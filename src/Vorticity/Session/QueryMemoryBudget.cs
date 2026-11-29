@@ -651,7 +651,11 @@ public sealed class QueryMemoryBudget
                 return true;
             }
 
-            LetGo(HeldMemory.GiveBack(Math.Max(bytes, Ceiling / KeptMarginShare)));
+            // What the reservation lacks, no more: what the memory kept lets go reaches the heap only at the collection that
+            // follows, and the work's next rents make again what it held. An eighth of the ceiling a time, a host at its ceiling
+            // made 4,884 slabs and asked for 795 collections in 8 s; what was lacking, 1,785 and 300, and it answered 48 % more
+            // (2026-11-29, vortex-queries --micro churn, 8 workers of 384 MiB under 4 GiB, server collector).
+            LetGo(HeldMemory.GiveBack(bytes));
             if (TryAdd(ref _reserved, bytes, Available()))
             {
                 return true;
@@ -1010,6 +1014,18 @@ public sealed class QueryMemoryBudget
     internal static void BlockFreed(long bytes) => Interlocked.Add(ref Process._pending, bytes);
 
     /// <summary>
+    /// Whether the process has room for a new slab's <paramref name="free"/> bytes past the piece its rent reserved: the
+    /// bound a reservation forced past the ceiling has (<see cref="Force"/>). Asked under the gate that makes slabs one at a
+    /// time, before the slab is made.
+    /// </summary>
+    internal static bool SlabRoom(long free)
+    {
+        QueryMemoryBudget process = Process;
+        process.Observe();
+        return process.ReservedBytes + process.RestBytes + free <= process.Ceiling;
+    }
+
+    /// <summary>
     /// A slab made for a rent, <paramref name="free"/> of its bytes past the rented piece: in the heap from now on and measured
     /// by no work, the rest's as the blocks the pool keeps are, which the pieces cut from it later take back. Unknown until the
     /// next full collection, the room of the slabs made since was taken back from a rest that never held it: a writer under a
@@ -1046,7 +1062,7 @@ public sealed class QueryMemoryBudget
             return;
         }
 
-        int collections = GC.CollectionCount(0);
+        int collections = GC.CollectionCount(GC.MaxGeneration);
         if (Volatile.Read(ref _keptGivenAt) == collections || Interlocked.Exchange(ref _keptGivenAt, collections) == collections)
         {
             return;

@@ -128,10 +128,20 @@ internal static class Slabs
                 return (held, array, offset, false);
             }
 
+            // A new slab holds more than the piece rented from it, which its account reserved: its free part is counted here,
+            // under the gate that makes slabs one at a time, and only when the process's budget has room for it. Counted after
+            // the slab was made and outside the gate, eight workers that each made a slab of 64 MiB for a block of 32 passed
+            // their reservations together, and the heap held to 1 GiB ran out (2026-11-29, vortex-queries --micro churn).
+            int span = SpanFor(bytes);
+            if (!QueryMemoryBudget.SlabRoom(span - bytes))
+            {
+                return null;
+            }
+
             Slab made;
             try
             {
-                made = new Slab(SpanFor(bytes));
+                made = new Slab(span);
             }
             catch (OutOfMemoryException)
             {
@@ -141,6 +151,7 @@ internal static class Slabs
             s_slabs.Add(made);
             Interlocked.Add(ref s_heldBytes, made.Bytes);
             Interlocked.Add(ref s_pieceBytes, bytes);
+            QueryMemoryBudget.SlabMade(made.Bytes - bytes);
             return (made, made.Array, made.Base + (made.TryTake(order) << PageShift), true);
         }
     }
