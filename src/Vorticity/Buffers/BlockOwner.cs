@@ -343,7 +343,7 @@ internal sealed class BlockOwner : SegmentOwner
     /// collection. Null when even that finds no room. Without it, a block of 32 MiB, whose slab spans 64, fell back to an
     /// array of its own of the same 64 MiB and failed the heap: a host held to 1 GiB had 959 MiB of slabs, 279 of them parked
     /// blocks and 228 free between pieces, none of it 32 MiB in one piece, and its process ended on the collector's
-    /// OutOfMemoryException (2026-11-29, <c>vortex-queries --micro churn</c>; o11y-line on turing, 7 in 80 minutes).
+    /// OutOfMemoryException (2026-11-29, <c>vortex-queries --micro churn</c>).
     /// </summary>
     private static (Slabs.Slab Slab, byte[] Array, int Offset, bool Made)? MakeRoom(BlockPool pool, int capacity)
     {

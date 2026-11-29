@@ -26,7 +26,7 @@ namespace Vorticity.Benchmarks.Queries;
 /// pins a block of 4 KiB for each request it buffers, 256 of them every 10 seconds, keeps one in a thousand for good, and
 /// makes <c>--garbage</c> MiB a second (64) of short-lived objects, as a service answering requests does. With
 /// <c>--segment-cache</c> MiB (0: none), the session keeps decrypted segments across scans, as a host that reads sealed
-/// data gives it a cache (o11y-line: 4 GiB of a 7.5 GiB heap).
+/// data gives it a cache (4 GiB of a 7.5 GiB heap, for instance).
 /// </para>
 /// <para>
 /// Every <c>--sample</c> seconds (30), a line: the pinned heap and its free space after the last full collection, the pinned
