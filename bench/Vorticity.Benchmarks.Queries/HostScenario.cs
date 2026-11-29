@@ -24,7 +24,9 @@ namespace Vorticity.Benchmarks.Queries;
 /// every dataset, attributes included, every <c>--period</c> seconds (5), through handles it keeps; <c>--clients</c> page
 /// clients (3), each asking a count by service of a dataset after another, without a pause; and the host's own work, which
 /// pins a block of 4 KiB for each request it buffers, 256 of them every 10 seconds, keeps one in a thousand for good, and
-/// makes <c>--garbage</c> MiB a second (64) of short-lived objects, as a service answering requests does.
+/// makes <c>--garbage</c> MiB a second (64) of short-lived objects, as a service answering requests does. With
+/// <c>--segment-cache</c> MiB (0: none), the session keeps decrypted segments across scans, as a host that reads sealed
+/// data gives it a cache (o11y-line: 4 GiB of a 7.5 GiB heap).
 /// </para>
 /// <para>
 /// Every <c>--sample</c> seconds (30), a line: the pinned heap and its free space after the last full collection, the pinned
@@ -39,7 +41,7 @@ internal static class HostScenario
     private static readonly DateTimeOffset Start = new DateTimeOffset(2026, 11, 24, 0, 0, 0, TimeSpan.Zero);
 
     internal static async Task<int> RunAsync(
-        string root, int datasets, int objects, int objectRows, int minutes, int period, int clients, int latency, int garbage, int sample)
+        string root, int datasets, int objects, int objectRows, int minutes, int period, int clients, int latency, int garbage, int sample, long segmentCache)
     {
         Fresh(root);
         IReadOnlyDictionary<string, object> settings = GC.GetConfigurationVariables();
@@ -48,7 +50,15 @@ internal static class HostScenario
             $"host: server collector {GCSettings.IsServerGC}, {settings.GetValueOrDefault("HeapCount")} heaps, dynamic adaptation {settings.GetValueOrDefault("GCDynamicAdaptationMode")}, heap limit {Mib(GC.GetGCMemoryInfo().TotalAvailableMemoryBytes)} MiB; {datasets} datasets of {objects} objects of {objectRows} rows, {minutes} min"));
 
         using VortexKeyring keyring = VortexKeyring.FromKeys(new VortexKey("host", new byte[32]));
-        await using VortexSession session = VortexSession.Create(options => options.Keyring = keyring);
+        SegmentCache? segments = segmentCache > 0 ? new SegmentCache(segmentCache) : null;
+        await using VortexSession session = VortexSession.Create(options =>
+        {
+            options.Keyring = keyring;
+            if (segments is not null)
+            {
+                options.SegmentCache = segments;
+            }
+        });
         List<VortexDataset> handles = [];
         LogGenerator generator = new LogGenerator(41);
         Stopwatch setup = Stopwatch.StartNew();
@@ -86,7 +96,8 @@ internal static class HostScenario
         Task[] pages = [.. Enumerable.Range(0, clients).Select(client => PagesAsync(handles, client, counts, stop.Token))];
         Task host = HostAsync(garbage, stop.Token);
 
-        Console.WriteLine("s\tpoh_MiB\tpoh_free_MiB\tslabs_MiB\tslabs_made\tgen2\tpaused_pct\tceiling_MiB\trest_MiB\treserved_MiB\tfollower_passes\tquestions\trefused");
+        Console.WriteLine("s\tpoh_MiB\tpoh_free_MiB\tslabs_MiB\tslabs_made\tgen2\tasked\tpaused_pct\tceiling_MiB\trest_MiB\treserved_MiB\tsegments_MiB\tfollower_passes\tquestions\trefused");
+        long askedBefore = QueryMemoryBudget.CollectionsAsked;
         List<(double Seconds, long PinnedFree)> samples = [];
         Stopwatch clock = Stopwatch.StartNew();
         long slabsBefore = Slabs.Slab.Made;
@@ -108,12 +119,14 @@ internal static class HostScenario
             MemoryReport report = VortexDiagnostics.GetMemoryReport();
             long slabsMade = Slabs.Slab.Made;
             int gen2 = GC.CollectionCount(2);
+            long asked = QueryMemoryBudget.CollectionsAsked;
             TimeSpan paused = GC.GetTotalPauseDuration();
             samples.Add((now, pinned.FragmentationAfterBytes));
             Console.WriteLine(string.Create(
                 CultureInfo.InvariantCulture,
-                $"{now:F0}\t{Mib(pinned.SizeAfterBytes)}\t{Mib(pinned.FragmentationAfterBytes)}\t{Mib(Slabs.HeldBytes)}\t{slabsMade - slabsBefore}\t{gen2 - gen2Before}\t{100 * (paused - pausedBefore).TotalSeconds / Math.Max(0.001, now - last):F1}\t{Mib(report.CeilingBytes)}\t{Mib(report.RestBytes)}\t{Mib(report.ReservedBytes)}\t{counts.FollowerPasses}\t{counts.Questions}\t{counts.Refused}"));
+                $"{now:F0}\t{Mib(pinned.SizeAfterBytes)}\t{Mib(pinned.FragmentationAfterBytes)}\t{Mib(Slabs.HeldBytes)}\t{slabsMade - slabsBefore}\t{gen2 - gen2Before}\t{asked - askedBefore}\t{100 * (paused - pausedBefore).TotalSeconds / Math.Max(0.001, now - last):F1}\t{Mib(report.CeilingBytes)}\t{Mib(report.RestBytes)}\t{Mib(report.ReservedBytes)}\t{Mib(segments?.HeldBytes ?? 0)}\t{counts.FollowerPasses}\t{counts.Questions}\t{counts.Refused}"));
             slabsBefore = slabsMade;
+            askedBefore = asked;
             gen2Before = gen2;
             pausedBefore = paused;
             last = now;

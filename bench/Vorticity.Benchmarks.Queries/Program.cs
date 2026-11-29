@@ -105,7 +105,8 @@ Dictionary<string, (string Help, Func<Task<int>> Run)> micros = new Dictionary<s
             Text(args, "--store") ?? BenchStores.Of("memory-host"), (int)Option(args, "--datasets", 4), (int)Option(args, "--objects", 6),
             (int)Option(args, "--object-rows", 100_000), (int)Option(args, "--minutes", 6), (int)Option(args, "--period", 5),
             args.Contains("--no-pages") ? 0 : (int)Option(args, "--clients", 3),
-            (int)Option(args, "--latency", 5), (int)Option(args, "--garbage", 64), (int)Option(args, "--sample", 30))),
+            (int)Option(args, "--latency", 5), (int)Option(args, "--garbage", 64), (int)Option(args, "--sample", 30),
+            (long)Option(args, "--segment-cache", 0) << 20)),
     ["maintainer"] = ("the memory of a maintainer, by sort: sealed datasets appended every flush and compacted in turn (MemoryScenarios.cs)", () =>
         MemoryScenarios.MaintainerAsync(
             Text(args, "--store") ?? BenchStores.Of("memory-maintainer"), (int)Option(args, "--datasets", 7), (int)Option(args, "--minutes", 20),
@@ -169,6 +170,8 @@ Dictionary<string, (string Help, Func<Task<int>> Run)> micros = new Dictionary<s
         ColumnBattery.Run(Option(args, "--hours", 4), Option(args, "--rate", 50), Text(args, "--only"), Text(args, "--trace"))),
     ["peercache"] = ("a question warm from the synopsis cache's own directory, and from another's of the same root (PeerCacheMicro.cs)", () =>
         PeerCacheMicro.Run(Text(args, "--store") ?? BenchStores.Of("peercache"), (int)Option(args, "--objects", 16), (int)Option(args, "--rows", 200_000), rounds)),
+    ["churn"] = ("the process's budget near its ceiling, its pool's slabs and the collections it asks for (ChurnMicro.cs)", () =>
+        Task.FromResult(ChurnMicro.Run((int)Option(args, "--threads", 8), (int)Option(args, "--hold", 96), (int)Option(args, "--seconds", 10), (int)Option(args, "--largest", 32)))),
     ["poolrent"] = ("what a question's rents of the pool cost, parked, cut from a slab kept, or from new slabs (PoolRentMicro.cs)", () =>
         Task.FromResult(PoolRentMicro.Run(rounds))),
     ["needles"] = ("what a needle's index weighs and what a probe costs, sorted run against a hashed index (NeedleMicro.cs)", () =>
