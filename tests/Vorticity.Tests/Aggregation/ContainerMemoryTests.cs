@@ -1,5 +1,5 @@
 // What the process reads of its container's memory: a limit, or none when unbounded; and a working set, what the
-// container uses less the inactive file pages the kernel reclaims first, as v2 and v1 name them.
+// container uses less its clean file pages, the page cache the kernel takes back by itself, as v2 and v1 name them.
 using System;
 using System.IO;
 using Xunit;
@@ -19,16 +19,26 @@ public sealed class ContainerMemoryTests
     }
 
     [Fact]
-    public void TheWorkingSetIsTheUseLessTheInactiveFilePages()
+    public void TheWorkingSetIsTheUseLessTheCleanFilePages()
     {
-        const string V2 = "anon 400\nfile 600\nkernel 50\nactive_file 200\ninactive_file 300\ninactive_file_extra 7\n";
-        const string V1 = "cache 600\nrss 400\ninactive_file 1\ntotal_active_file 200\ntotal_inactive_file 300\n";
-        Assert.Equal(700, ContainerMemory.WorkingSetOf(1_000, V2, "inactive_file"));
-        Assert.Equal(700, ContainerMemory.WorkingSetOf(1_000, V1, "total_inactive_file"));
+        // 1,000 used, 500 of them file pages, 30 of those dirty and 20 being written back: 550.
+        const string V2 = "anon 400\nfile 500\nkernel 50\nactive_file 200\ninactive_file 300\nfile_dirty 30\nfile_writeback 20\nfile_mapped 9\n";
+        const string V1 = "cache 600\nrss 400\ninactive_file 1\ntotal_active_file 200\ntotal_inactive_file 300\ntotal_dirty 30\ntotal_writeback 20\n";
+        ContainerMemory.CgroupFiles v2 = ContainerMemory.V2;
+        ContainerMemory.CgroupFiles v1 = ContainerMemory.V1;
+        Assert.Equal(550, ContainerMemory.WorkingSetOf(1_000, V2, v2.File, v2.Unclean));
+        Assert.Equal(550, ContainerMemory.WorkingSetOf(1_000, V1, v1.File, v1.Unclean));
 
-        // A stat that names none counts the use whole; one past the use counts nothing.
-        Assert.Equal(1_000, ContainerMemory.WorkingSetOf(1_000, "anon 400\n", "inactive_file"));
-        Assert.Equal(0, ContainerMemory.WorkingSetOf(100, V2, "inactive_file"));
+        // Regression: a host whose questions read a disk cache on its NVMe, 6.77 GiB used, 2.13 of them anonymous and 4.58 of
+        // file pages, 4.49 of these active: counted with them, as the kubelet does, its working set was 6.68 GiB, and the
+        // budget refused its questions; it holds 2.19 GiB (2026-11-29).
+        const long Gib = 1L << 30;
+        string host = $"anon {213 * Gib / 100}\nfile {458 * Gib / 100}\nkernel {5 * Gib / 100}\nactive_file {449 * Gib / 100}\ninactive_file {9 * Gib / 100}\nfile_dirty 0\nfile_writeback 0\n";
+        Assert.Equal((677 * Gib / 100) - (458 * Gib / 100), ContainerMemory.WorkingSetOf(677 * Gib / 100, host, v2.File, v2.Unclean));
+
+        // A stat that names no file page counts the use whole; one past the use counts nothing.
+        Assert.Equal(1_000, ContainerMemory.WorkingSetOf(1_000, "anon 400\n", v2.File, v2.Unclean));
+        Assert.Equal(0, ContainerMemory.WorkingSetOf(100, V2, v2.File, v2.Unclean));
     }
 
     /// <summary>The process's cgroup is the unified hierarchy's for v2, the memory controller's for v1, and the root when none is named.</summary>
@@ -57,7 +67,7 @@ public sealed class ContainerMemoryTests
             Directory.CreateDirectory(Path.Combine(root, "pod", "container"));
             System.IO.File.WriteAllText(Path.Combine(root, "pod", "memory.max"), "1073741824\n");
             System.IO.File.WriteAllText(Path.Combine(root, "pod", "memory.current"), "1000\n");
-            System.IO.File.WriteAllText(Path.Combine(root, "pod", "memory.stat"), "inactive_file 300\n");
+            System.IO.File.WriteAllText(Path.Combine(root, "pod", "memory.stat"), "file 300\n");
             System.IO.File.WriteAllText(Path.Combine(root, "pod", "container", "memory.max"), "max\n");
             System.IO.File.WriteAllText(Path.Combine(root, "pod", "container", "memory.current"), "900\n");
             ContainerMemory.CgroupFiles files = ContainerMemory.V2 with { Root = root };

@@ -132,13 +132,8 @@ internal sealed class BlockOwner : SegmentOwner
         if (length <= Slabs.LargestBytes)
         {
             int capacity = Math.Max(Slabs.LeastBytes, (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(length, 1)));
-            if (Slabs.TryTake(capacity) is (Slabs.Slab slab, byte[] slabArray, int start, bool made))
+            if (Slabs.TryTake(capacity) is (Slabs.Slab slab, byte[] slabArray, int start, _))
             {
-                if (made)
-                {
-                    QueryMemoryBudget.SlabMade(slab.Bytes - capacity);
-                }
-
                 return new BlockOwner(slabArray, start, capacity, length, exponent, pool: null, bucketIndex: -1, slab);
             }
         }
@@ -341,6 +336,33 @@ internal sealed class BlockOwner : SegmentOwner
         return (array, offset, fills ? array.Length - offset : 0);
     }
 
+    /// <summary>
+    /// A piece of <paramref name="capacity"/> bytes when the heap had no room for a new slab: the blocks the pool keeps go
+    /// back into their slabs, where a piece joins its free half and the two theirs, and the slabs that held nothing else go;
+    /// then a piece is cut from a slab alive, or, when what went has to be collected first, from a slab made after one
+    /// collection. Null when even that finds no room. Without it, a block of 32 MiB, whose slab spans 64, fell back to an
+    /// array of its own of the same 64 MiB and failed the heap: a host held to 1 GiB had 959 MiB of slabs, 279 of them parked
+    /// blocks and 228 free between pieces, none of it 32 MiB in one piece, and its process ended on the collector's
+    /// OutOfMemoryException (2026-11-29, <c>vortex-queries --micro churn</c>).
+    /// </summary>
+    private static (Slabs.Slab Slab, byte[] Array, int Offset, bool Made)? MakeRoom(BlockPool pool, int capacity)
+    {
+        long given = pool.GiveBack(KeptKind.Blocks, Slabs.SpanFor(capacity));
+        QueryMemoryBudget.Process.LetGoKept(given);
+        if (Slabs.TryTakeHeld(capacity) is (Slabs.Slab held, byte[] heldArray, int heldOffset))
+        {
+            return (held, heldArray, heldOffset, false);
+        }
+
+        if (given <= 0)
+        {
+            return null;
+        }
+
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+        return Slabs.TryTake(capacity);
+    }
+
     /// <summary>A block for a pool's class, of a piece of a slab or of an array of its own.</summary>
     /// <param name="pool">The pool the block returns to.</param>
     /// <param name="bucketIndex">Its class in the pool.</param>
@@ -358,15 +380,20 @@ internal sealed class BlockOwner : SegmentOwner
         // aligned to 64 satisfies every legal segment alignment, so buckets stay
         // alignment-agnostic and blocks are genuinely interchangeable. A class a slab cuts is a
         // piece of one, aligned to 64 as well.
-        if (Slabs.Cuts(capacity) && Slabs.TryTake(capacity) is (Slabs.Slab slab, byte[] slabArray, int start, bool made))
+        if (Slabs.Cuts(capacity))
         {
-            reused = !made;
-            if (made)
+            if ((Slabs.TryTake(capacity) ?? MakeRoom(pool, capacity)) is (Slabs.Slab slab, byte[] slabArray, int start, bool made))
             {
-                QueryMemoryBudget.SlabMade(slab.Bytes - capacity);
+                reused = !made;
+                return new BlockOwner(slabArray, start, capacity, length, VortexLimits.MaxAlignmentExponent, pool, bucketIndex, slab);
             }
 
-            return new BlockOwner(slabArray, start, capacity, length, VortexLimits.MaxAlignmentExponent, pool, bucketIndex, slab);
+            // A block of more than half a region has no array of its own but one its whole region's size, twice the block,
+            // which the budget never counted: refused, as the budget would, rather than allocated past it.
+            if (capacity > Slabs.SpanBytes / 2)
+            {
+                throw new InsufficientMemoryException($"No room for a slab of {Slabs.SpanFor(capacity):N0} bytes for a block of {capacity:N0}.");
+            }
         }
 
         // A block past the classes whose array fills its region holds every byte of it: the account takes them, and the

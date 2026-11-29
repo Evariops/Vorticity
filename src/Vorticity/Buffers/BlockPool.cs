@@ -236,6 +236,13 @@ internal sealed class BlockPool : IHeldMemory
         {
             owner = RentCore(length, alignment, out reused);
         }
+        catch (OutOfMemoryException)
+        {
+            // The heap held to its limit had no room for the block, the pool's own memory given back first: a refusal the
+            // work recovers from, as its budget's, rather than the collector's exception, which ends a host.
+            account.Give(capacity);
+            throw account.Refused(capacity);
+        }
         catch
         {
             account.Give(capacity);
