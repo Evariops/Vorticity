@@ -602,7 +602,16 @@ internal sealed class VariantDirectory
     /// <paramref name="value"/> by <paramref name="op"/>.
     /// </summary>
     internal static bool Within(
-        PathClass @class, long lowest, long highest, bool nans, byte[]? minText, byte[]? maxText, ComparisonOp op, FilterLiteral value)
+        PathClass @class, long lowest, long highest, bool nans, byte[]? minText, byte[]? maxText, ComparisonOp op, FilterLiteral value) =>
+        Within(@class, lowest, highest, nans, minText, minText is not null, maxText, maxText is not null, op, value);
+
+    /// <summary>
+    /// As <see cref="Within(PathClass, long, long, bool, byte[], byte[], ComparisonOp, FilterLiteral)"/>, the text bounds
+    /// as views, each said to be there or not by <paramref name="hasMin"/> and <paramref name="hasMax"/>.
+    /// </summary>
+    internal static bool Within(
+        PathClass @class, long lowest, long highest, bool nans, ReadOnlySpan<byte> minText, bool hasMin, ReadOnlySpan<byte> maxText, bool hasMax,
+        ComparisonOp op, FilterLiteral value)
     {
         if (op == ComparisonOp.NotEqual)
         {
@@ -627,11 +636,11 @@ internal sealed class VariantDirectory
 
             case PathClass.Boolean when value.Kind == FilterLiteralKind.Bool && op == ComparisonOp.Equal:
                 return (lowest & (value.BoolValue ? 2 : 1)) != 0;
-            case PathClass.String when value.Kind == FilterLiteralKind.Bytes && minText is { } min:
+            case PathClass.String when value.Kind == FilterLiteralKind.Bytes && hasMin:
             {
                 // The least bound is at or below every text; the greatest, when there is one, above or at.
-                int low = min.AsSpan().SequenceCompareTo(value.BytesValue);
-                int high = maxText is { } max ? max.AsSpan().SequenceCompareTo(value.BytesValue) : 1;
+                int low = minText.SequenceCompareTo(value.BytesValue);
+                int high = hasMax ? maxText.SequenceCompareTo(value.BytesValue) : 1;
                 return op switch
                 {
                     ComparisonOp.Equal => low <= 0 && high >= 0,

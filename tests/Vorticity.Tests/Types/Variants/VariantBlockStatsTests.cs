@@ -86,7 +86,8 @@ public sealed partial class VariantBlockStatsTests
             file, field, [("status", PathClass.Integer), ("route", PathClass.String), ("flag", PathClass.Boolean), ("duration", PathClass.Integer)], Ct);
         Assert.NotNull(stats);
         Assert.Equal(-1, stats.IndexOf("duration", PathClass.Integer));
-        Assert.Equal(20, stats.Blocks[stats.IndexOf("status", PathClass.Integer)].Length);
+        Assert.Equal(20, stats.BlocksOf(stats.IndexOf("status", PathClass.Integer)).Length);
+        stats.Dispose();
 
         Assert.Equal(5, (await file.Scan<Doc>().Where(r => r.Attributes["route"].AsString() == "/r/1").ExplainAsync(analyze: true, Ct)).LiveBlocks);
         Assert.Equal(500, await file.Scan<Doc>().Where(r => r.Attributes["route"].AsString() == "/r/1").CountAsync(Ct));
@@ -118,22 +119,25 @@ public sealed partial class VariantBlockStatsTests
         }
     }
 
-    /// <summary>Statistics read again give the same blocks, each its count, bounds and texts.</summary>
+    /// <summary>
+    /// Statistics read again give the same blocks, each its count, bounds and texts, those read before disposed, their blocks
+    /// and bodies back in the pool for the next read to take, poisoned as they go back (<see cref="PoisonedBlocks"/>).
+    /// </summary>
     [Fact]
     public async Task StatisticsReadAgainGiveTheSameBlocks()
     {
         await using VortexFile file = await OpenAsync(await WriteAsync(Rows()));
         int field = file.DType.IndexOfField(nameof(Doc.Attributes));
         (string, PathClass)[] keys = [("status", PathClass.Integer), ("route", PathClass.String)];
-        List<BlockBound[]> first = [];
+        List<string[]> first = [];
         for (int round = 0; round < 3; round++)
         {
             (VariantBlockStats? stats, int read, _) = await VariantBlockStats.ReadAsync(file, field, keys, Ct);
             Assert.NotNull(stats);
             Assert.True(read > 0);
-            for (int k = 0; k < stats.Blocks.Count; k++)
+            for (int k = 0; k < stats.Keys.Count; k++)
             {
-                BlockBound[] blocks = stats.Blocks[k].ToArray();
+                string[] blocks = Described(stats.BlocksOf(k), stats.BodyOf(k));
                 Assert.NotEmpty(blocks);
                 if (round == 0)
                 {
@@ -141,17 +145,27 @@ public sealed partial class VariantBlockStatsTests
                 }
                 else
                 {
-                    Assert.Equal(first[k].Length, blocks.Length);
-                    for (int b = 0; b < blocks.Length; b++)
-                    {
-                        BlockBound was = first[k][b];
-                        BlockBound now = blocks[b];
-                        Assert.Equal((was.Block, was.Values, was.Low, was.High), (now.Block, now.Values, now.Low, now.High));
-                        Assert.Equal(was.MinText, now.MinText);
-                        Assert.Equal(was.MaxText, now.MaxText);
-                    }
+                    Assert.Equal(first[k], blocks);
                 }
             }
+
+            stats.Dispose();
+        }
+
+        Assert.Contains(first.SelectMany(k => k), b => b.Contains("[/r/", StringComparison.Ordinal));
+
+        static string[] Described(ReadOnlySpan<BlockBound> blocks, ReadOnlySpan<byte> body)
+        {
+            string[] described = new string[blocks.Length];
+            for (int b = 0; b < blocks.Length; b++)
+            {
+                BlockBound block = blocks[b];
+                string min = block.HasMin ? System.Text.Encoding.UTF8.GetString(block.MinIn(body)) : "-";
+                string max = block.HasMax ? System.Text.Encoding.UTF8.GetString(block.MaxIn(body)) : "-";
+                described[b] = $"{block.Block} {block.Values} {block.Low} {block.High} [{min}] [{max}]";
+            }
+
+            return described;
         }
     }
 
