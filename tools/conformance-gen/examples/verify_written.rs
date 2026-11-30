@@ -32,7 +32,7 @@ use vortex::array::arrays::Extension;
 use vortex::array::arrays::Struct;
 use vortex::array::arrays::extension::ExtensionArrayExt;
 use vortex::array::arrays::struct_::StructArrayExt;
-use vortex::array::expr::stats::Stat;
+use vortex::array::stats::Stat;
 use vortex::array::stream::ArrayStreamExt;
 use vortex::dtype::DType;
 use vortex::expr::col;

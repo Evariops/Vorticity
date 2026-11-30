@@ -23,6 +23,7 @@ use std::io::Write;
 use std::sync::Arc;
 
 use vortex_array::ArrayRef;
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::BoolArray;
@@ -46,7 +47,7 @@ use vortex_row::convert_columns;
 use vortex_session::VortexSession;
 
 /// The Vortex release whose row format these vectors pin, as `RowEncoder.VortexVersion` names it:
-/// 0.86.1, whose bytes vortex-row 0.93.0 still writes, byte for byte. It moves when a regeneration
+/// 0.86.1, whose bytes vortex-row 0.95.0 still writes, byte for byte. It moves when a regeneration
 /// changes the bytes, never on a pin bump alone. A mismatch on the C# side is a loud failure rather
 /// than a silent re-baseline.
 const VORTEX_VERSION: &str = "0.86.1";
@@ -116,7 +117,8 @@ fn main() -> VortexResult<()> {
     emit(&mut out, "decimal_p18_i64", &[decimal_p18()], &[asc])?;
     emit(&mut out, "decimal_p38_i128", &[decimal_p38()], &[asc])?;
     emit(&mut out, "decimal_p38_i128_desc", &[decimal_p38()], &[desc])?;
-    // The narrowing case: declared precision 7 (an i32 key) stored physically as i64.
+    // The narrowing case: declared precision 7 (an i32 key) stored physically as i64 on
+    // Vorticity's side, given to the reference as i64 values it narrows (see decimal_narrowing).
     emit(&mut out, "decimal_p7_from_i64", &[decimal_narrowing()], &[asc])?;
     emit(&mut out, "decimal_nullable", &[decimal_nullable()], &[asc_nulls_last])?;
 
@@ -248,13 +250,23 @@ fn binary() -> ArrayRef {
 }
 
 fn decimal_p2() -> ArrayRef {
-    DecimalArray::new(buffer![-99i8, 0, 99], DecimalDType::new(2, 1), Validity::NonNullable)
-        .into_array()
+    DecimalArray::new(
+        buffer![-99i8, 0, 99],
+        DecimalDType::new(2, 1),
+        Validity::NonNullable,
+        &mut ctx(),
+    )
+    .into_array()
 }
 
 fn decimal_p4() -> ArrayRef {
-    DecimalArray::new(buffer![-9999i16, 0, 9999], DecimalDType::new(4, 2), Validity::NonNullable)
-        .into_array()
+    DecimalArray::new(
+        buffer![-9999i16, 0, 9999],
+        DecimalDType::new(4, 2),
+        Validity::NonNullable,
+        &mut ctx(),
+    )
+    .into_array()
 }
 
 fn decimal_p9() -> ArrayRef {
@@ -262,6 +274,7 @@ fn decimal_p9() -> ArrayRef {
         buffer![-999_999_999i32, 0, 999_999_999],
         DecimalDType::new(9, 3),
         Validity::NonNullable,
+        &mut ctx(),
     )
     .into_array()
 }
@@ -271,28 +284,38 @@ fn decimal_p18() -> ArrayRef {
         buffer![-999_999_999_999_999_999i64, 0, 999_999_999_999_999_999],
         DecimalDType::new(18, 6),
         Validity::NonNullable,
+        &mut ctx(),
     )
     .into_array()
 }
 
 fn decimal_p38() -> ArrayRef {
     let max: i128 = 99_999_999_999_999_999_999_999_999_999_999_999_999;
-    DecimalArray::new(buffer![-max, 0i128, max], DecimalDType::new(38, 10), Validity::NonNullable)
-        .into_array()
+    DecimalArray::new(
+        buffer![-max, 0i128, max],
+        DecimalDType::new(38, 10),
+        Validity::NonNullable,
+        &mut ctx(),
+    )
+    .into_array()
 }
 
 fn decimal_narrowing() -> ArrayRef {
-    DecimalArray::new(buffer![484i64, -5, 91], DecimalDType::new(7, 5), Validity::NonNullable)
-        .into_array()
+    // Since 0.94 a decimal array holds its values at the canonical width of its precision only, and
+    // a reader narrows a legacy wider node to it. from_iter does the same with these i64 values, so
+    // the reference keys the i32 a p7 column holds, the key Vorticity must reach from i64 storage.
+    DecimalArray::from_iter([484i64, -5, 91], DecimalDType::new(7, 5)).into_array()
 }
 
 fn decimal_nullable() -> ArrayRef {
     // The middle slot is null AND holds a value far too wide for the precision-7 key: a null
-    // slot's backing bytes are unspecified and must not be validated.
+    // slot's backing bytes are unspecified and must not be validated. The reference holds p7 at
+    // i32 now, so its garbage is i32::MAX; Vorticity's side keeps an i64 beyond any i32.
     DecimalArray::new(
-        buffer![484i64, 10_000_000_000_000, 91],
+        buffer![484i32, i32::MAX, 91],
         DecimalDType::new(7, 5),
         Validity::from_iter([true, false, true]),
+        &mut ctx(),
     )
     .into_array()
 }
@@ -402,8 +425,13 @@ fn emit<W: Write>(
     Ok(())
 }
 
+/// The context a checked decimal constructor reads its validity with.
+fn ctx() -> ExecutionCtx {
+    VortexSession::empty().create_execution_ctx()
+}
+
 fn collect_row_bytes(array: &ListViewArray) -> Vec<Vec<u8>> {
-    let mut ctx = VortexSession::empty().create_execution_ctx();
+    let mut ctx = ctx();
     (0..array.len())
         .map(|i| {
             let slice = array.list_elements_at(i, &mut ctx).unwrap();

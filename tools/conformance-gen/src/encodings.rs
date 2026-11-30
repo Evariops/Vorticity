@@ -278,10 +278,11 @@ fn b_fixed_size_list(_: &VortexSession, rows: usize) -> VortexResult<ArrayRef> {
     .into_array())
 }
 
-fn b_decimal(_: &VortexSession, rows: usize) -> VortexResult<ArrayRef> {
+fn b_decimal(session: &VortexSession, rows: usize) -> VortexResult<ArrayRef> {
     let decimal = DecimalDType::try_new(18, 4)?;
     let values: Buffer<i64> = (0..rows as i64).map(|i| i * 1_000_003 - 7).collect();
-    Ok(DecimalArray::try_new(values, decimal, Validity::NonNullable)?.into_array())
+    let mut ctx = session.create_execution_ctx();
+    Ok(DecimalArray::try_new(values, decimal, Validity::NonNullable, &mut ctx)?.into_array())
 }
 
 fn b_ext(_: &VortexSession, rows: usize) -> VortexResult<ArrayRef> {
@@ -376,13 +377,14 @@ fn b_chunked_mixed_validity(_: &VortexSession, rows: usize) -> VortexResult<Arra
 ///
 /// One decimal dtype across the chunks, because a chunked array requires it: what varies is the
 /// values, and what is exercised is the storage-width copy the concat does per chunk.
-fn b_chunked_decimal(_: &VortexSession, rows: usize) -> VortexResult<ArrayRef> {
+fn b_chunked_decimal(session: &VortexSession, rows: usize) -> VortexResult<ArrayRef> {
     let decimal = DecimalDType::try_new(18, 4)?;
+    let mut ctx = session.create_execution_ctx();
     let chunked = try_chunk_with(rows, |start, end, chunk| {
         let values: Buffer<i64> = (start..end)
             .map(|i| (i as i64) * 1_000_003 - 7 + (chunk as i64))
             .collect();
-        Ok(DecimalArray::try_new(values, decimal, Validity::NonNullable)?.into_array())
+        Ok(DecimalArray::try_new(values, decimal, Validity::NonNullable, &mut ctx)?.into_array())
     })?;
     Ok(StructArray::try_from_iter([("chunked", chunked)])?.into_array())
 }
@@ -416,7 +418,7 @@ fn chunk_with(
 /// `chunk_with` for a builder that can fail.
 fn try_chunk_with(
     rows: usize,
-    make: impl Fn(usize, usize, usize) -> VortexResult<ArrayRef>,
+    mut make: impl FnMut(usize, usize, usize) -> VortexResult<ArrayRef>,
 ) -> VortexResult<ArrayRef> {
     let mut chunks: Vec<ArrayRef> = Vec::with_capacity(4);
     let mut start = 0usize;

@@ -267,15 +267,9 @@ fn d_timestamp_ns_tz(n: Nullability) -> VortexResult<DType> {
 }
 fn d_uuid(n: Nullability) -> VortexResult<DType> {
     Ok(DType::Extension(
-        ExtDType::<Uuid>::try_new(
-            UuidMetadata::default(),
-            DType::FixedSizeList(
-                Arc::new(DType::Primitive(PType::U8, Nullability::NonNullable)),
-                16,
-                n,
-            ),
-        )?
-        .erased(),
+        // The extension declares its storage, 16 non-nullable bytes, and takes only the outer
+        // nullability.
+        ExtDType::<Uuid>::try_new(UuidMetadata::default(), n)?.erased(),
     ))
 }
 
@@ -679,6 +673,11 @@ fn v_extension(dtype: &DType, i: usize) -> VortexResult<Scalar> {
                     base.wrapping_add((i as i64).wrapping_mul(per_second.max(1) / 1_000 + 1)),
                     storage_nullability,
                 )
+            }
+            // Only the unstable edition declares vortex.duration, and no corpus file is written
+            // under it.
+            TemporalMetadata::Duration(_) => {
+                vortex_bail!("no corpus column is a vortex.duration: {dtype}")
             }
         };
         return Ok(Scalar::extension_ref(ext.clone(), storage));

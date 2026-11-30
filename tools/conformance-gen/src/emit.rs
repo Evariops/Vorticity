@@ -1691,7 +1691,7 @@ fn edition_table(edition_index: usize, rows: usize) -> VortexResult<ArrayRef> {
         let uuid = DType::Extension(
             vortex::dtype::extension::ExtDType::<vortex::encodings::uuid::Uuid>::try_new(
                 vortex::encodings::uuid::UuidMetadata::default(),
-                DType::FixedSizeList(Arc::new(DType::Primitive(PType::U8, nn)), 16, nn),
+                nn,
             )?
             .erased(),
         );
@@ -1995,13 +1995,13 @@ fn static_skips() -> Vec<SkipRecord> {
             id: "editions/vortex_0_36_0_floor".into(),
             dimension: "E".into(),
             description: "files written by Vortex 0.36.0, the read-forever floor".into(),
-            reason:
-                "This crate is pinned to exactly one release, 0.93.0, which is a conformance decision recorded \
-                 in docs/design/04-conformance.md §3, not a dependency choice. Files from the 0.36.0 \
+            reason: format!(
+                "This crate is pinned to exactly one release, {VORTEX_VERSION}, which is a conformance decision \
+                 recorded in docs/design/04-conformance.md §3, not a dependency choice. Files from the 0.36.0 \
                  floor have to come from a separately pinned generator; `editions/core2025.05.0` \
                  is the closest this one can get (the same component set, written by a modern \
                  writer)."
-                    .into(),
+            ),
         },
     ]
 }
