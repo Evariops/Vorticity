@@ -128,6 +128,12 @@ internal static partial class FastLanes
     /// </summary>
     internal static ReadOnlySpan<int> UntransposeTable => TransposeInverse;
 
+    /// <summary>
+    /// The forward permutation as a span: a block's transposed index to its logical one, which a kernel that writes a lane's
+    /// values where they belong reads once a lane.
+    /// </summary>
+    internal static ReadOnlySpan<int> TransposeTable => TransposeForward;
+
     /// <summary><c>output[transpose(i)] = input[i]</c> over a whole 1024-element block.</summary>
     /// <typeparam name="T">The element type.</typeparam>
     /// <param name="input">Exactly 1024 elements.</param>

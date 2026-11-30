@@ -266,6 +266,26 @@ internal sealed class DeltaDecoder : ArrayDecoder
                     continue;
                 }
 
+                if (typeof(T) == typeof(ushort) && (Sse2.IsSupported || AdvSimd.Arm64.IsSupported) && lanes == 64
+                    && wholeStart >= offset && wholeStart + BlockSize <= offset + length)
+                {
+                    AccumulateUntransposed(
+                        MemoryMarshal.Cast<T, ushort>(baseValues.Slice(b * lanes, lanes)),
+                        MemoryMarshal.Cast<T, ushort>(deltaBlock),
+                        MemoryMarshal.Cast<T, ushort>(output.Slice(wholeStart - offset, BlockSize)));
+                    continue;
+                }
+
+                if (typeof(T) == typeof(byte) && (Sse2.IsSupported || AdvSimd.Arm64.IsSupported) && lanes == 128
+                    && wholeStart >= offset && wholeStart + BlockSize <= offset + length)
+                {
+                    AccumulateUntransposed(
+                        MemoryMarshal.Cast<T, byte>(baseValues.Slice(b * lanes, lanes)),
+                        MemoryMarshal.Cast<T, byte>(deltaBlock),
+                        MemoryMarshal.Cast<T, byte>(output.Slice(wholeStart - offset, BlockSize)));
+                    continue;
+                }
+
                 if (Vector128.IsHardwareAccelerated && lanes == 8 * Vector128<T>.Count)
                 {
                     AccumulateInRegisters(baseValues.Slice(b * lanes, lanes), deltaBlock, block, rowsPerLane);
@@ -475,6 +495,154 @@ internal sealed class DeltaDecoder : ArrayDecoder
             }
         }
     }
+
+    /// <summary>
+    /// A whole block of 16-bit values, its prefix sums written where they belong in the output: each lane's sixteen sums
+    /// are contiguous there, from the place the transposition gives its first.
+    /// </summary>
+    /// <remarks>
+    /// A register holds eight lanes, and eight rows share an entry of the order: their eight registers of sums, transposed
+    /// as an eight-by-eight tile in three rounds of interleaves, give each of the eight lanes its eight consecutive sums,
+    /// one store each. The general path stored the block, then read the permutation, a value and a store a value: 0.54 ns
+    /// a value, where the 32- and 64-bit blocks took 0.10 and 0.16.
+    /// </remarks>
+    private static void AccumulateUntransposed(ReadOnlySpan<ushort> bases, ReadOnlySpan<ushort> deltaBlock, Span<ushort> output)
+    {
+        ref ushort start = ref MemoryMarshal.GetReference(bases);
+        ref ushort delta = ref MemoryMarshal.GetReference(deltaBlock);
+        ref ushort into = ref MemoryMarshal.GetReference(output);
+        ref byte order = ref MemoryMarshal.GetReference(FastLanes.Order);
+        ref int home = ref MemoryMarshal.GetReference(FastLanes.TransposeTable);
+
+        // One register of eight lanes at a time, its two groups of eight rows: its running sums stay in a register.
+        for (int lane = 0; lane < 64; lane += 8)
+        {
+            Vector128<ushort> running = Vector128.LoadUnsafe(ref start, (nuint)lane);
+            for (int group = 0; group < 2; group++)
+            {
+                nuint at = (nuint)((Unsafe.Add(ref order, group) * 16) + lane);
+                Vector128<ushort> s0 = running + Vector128.LoadUnsafe(ref delta, at);
+                Vector128<ushort> s1 = s0 + Vector128.LoadUnsafe(ref delta, at + 128);
+                Vector128<ushort> s2 = s1 + Vector128.LoadUnsafe(ref delta, at + 256);
+                Vector128<ushort> s3 = s2 + Vector128.LoadUnsafe(ref delta, at + 384);
+                Vector128<ushort> s4 = s3 + Vector128.LoadUnsafe(ref delta, at + 512);
+                Vector128<ushort> s5 = s4 + Vector128.LoadUnsafe(ref delta, at + 640);
+                Vector128<ushort> s6 = s5 + Vector128.LoadUnsafe(ref delta, at + 768);
+                running = s6 + Vector128.LoadUnsafe(ref delta, at + 896);
+
+                // Rows by twos, fours, then eights: lane l's eight sums end in one register.
+                Vector128<uint> a0 = Low(s0, s1).AsUInt32();
+                Vector128<uint> a1 = High(s0, s1).AsUInt32();
+                Vector128<uint> a2 = Low(s2, s3).AsUInt32();
+                Vector128<uint> a3 = High(s2, s3).AsUInt32();
+                Vector128<uint> a4 = Low(s4, s5).AsUInt32();
+                Vector128<uint> a5 = High(s4, s5).AsUInt32();
+                Vector128<uint> a6 = Low(s6, running).AsUInt32();
+                Vector128<uint> a7 = High(s6, running).AsUInt32();
+                Vector128<ulong> b0 = Low(a0, a2).AsUInt64();
+                Vector128<ulong> b1 = High(a0, a2).AsUInt64();
+                Vector128<ulong> b2 = Low(a1, a3).AsUInt64();
+                Vector128<ulong> b3 = High(a1, a3).AsUInt64();
+                Vector128<ulong> b4 = Low(a4, a6).AsUInt64();
+                Vector128<ulong> b5 = High(a4, a6).AsUInt64();
+                Vector128<ulong> b6 = Low(a5, a7).AsUInt64();
+                Vector128<ulong> b7 = High(a5, a7).AsUInt64();
+                nuint row = (nuint)(8 * group);
+                Low(b0, b4).AsUInt16().StoreUnsafe(ref into, (nuint)Unsafe.Add(ref home, lane) + row);
+                High(b0, b4).AsUInt16().StoreUnsafe(ref into, (nuint)Unsafe.Add(ref home, lane + 1) + row);
+                Low(b1, b5).AsUInt16().StoreUnsafe(ref into, (nuint)Unsafe.Add(ref home, lane + 2) + row);
+                High(b1, b5).AsUInt16().StoreUnsafe(ref into, (nuint)Unsafe.Add(ref home, lane + 3) + row);
+                Low(b2, b6).AsUInt16().StoreUnsafe(ref into, (nuint)Unsafe.Add(ref home, lane + 4) + row);
+                High(b2, b6).AsUInt16().StoreUnsafe(ref into, (nuint)Unsafe.Add(ref home, lane + 5) + row);
+                Low(b3, b7).AsUInt16().StoreUnsafe(ref into, (nuint)Unsafe.Add(ref home, lane + 6) + row);
+                High(b3, b7).AsUInt16().StoreUnsafe(ref into, (nuint)Unsafe.Add(ref home, lane + 7) + row);
+            }
+        }
+    }
+
+    /// <summary>
+    /// A whole block of 8-bit values, its prefix sums written where they belong in the output: each lane's eight sums are
+    /// contiguous there, a word, from the place the transposition gives its first.
+    /// </summary>
+    /// <remarks>
+    /// A register holds sixteen lanes, and a lane has eight rows: their eight registers of sums, transposed in three rounds
+    /// of interleaves, give two lanes' words a register, each stored on its own. The general path read the permutation a
+    /// value: 0.57 ns a value.
+    /// </remarks>
+    private static void AccumulateUntransposed(ReadOnlySpan<byte> bases, ReadOnlySpan<byte> deltaBlock, Span<byte> output)
+    {
+        ref byte start = ref MemoryMarshal.GetReference(bases);
+        ref byte delta = ref MemoryMarshal.GetReference(deltaBlock);
+        ref byte into = ref MemoryMarshal.GetReference(output);
+        ref int home = ref MemoryMarshal.GetReference(FastLanes.TransposeTable);
+
+        // The rows' order entry is the first, 0: row r of lane l is at r * 128 + l.
+        for (int lane = 0; lane < 128; lane += 16)
+        {
+            nuint at = (nuint)lane;
+            Vector128<byte> s0 = Vector128.LoadUnsafe(ref start, at) + Vector128.LoadUnsafe(ref delta, at);
+            Vector128<byte> s1 = s0 + Vector128.LoadUnsafe(ref delta, at + 128);
+            Vector128<byte> s2 = s1 + Vector128.LoadUnsafe(ref delta, at + 256);
+            Vector128<byte> s3 = s2 + Vector128.LoadUnsafe(ref delta, at + 384);
+            Vector128<byte> s4 = s3 + Vector128.LoadUnsafe(ref delta, at + 512);
+            Vector128<byte> s5 = s4 + Vector128.LoadUnsafe(ref delta, at + 640);
+            Vector128<byte> s6 = s5 + Vector128.LoadUnsafe(ref delta, at + 768);
+            Vector128<byte> s7 = s6 + Vector128.LoadUnsafe(ref delta, at + 896);
+
+            Vector128<ushort> a0 = Low(s0, s1).AsUInt16();
+            Vector128<ushort> a1 = High(s0, s1).AsUInt16();
+            Vector128<ushort> a2 = Low(s2, s3).AsUInt16();
+            Vector128<ushort> a3 = High(s2, s3).AsUInt16();
+            Vector128<ushort> a4 = Low(s4, s5).AsUInt16();
+            Vector128<ushort> a5 = High(s4, s5).AsUInt16();
+            Vector128<ushort> a6 = Low(s6, s7).AsUInt16();
+            Vector128<ushort> a7 = High(s6, s7).AsUInt16();
+            Vector128<uint> b0 = Low(a0, a2).AsUInt32();
+            Vector128<uint> b1 = High(a0, a2).AsUInt32();
+            Vector128<uint> b2 = Low(a1, a3).AsUInt32();
+            Vector128<uint> b3 = High(a1, a3).AsUInt32();
+            Vector128<uint> b4 = Low(a4, a6).AsUInt32();
+            Vector128<uint> b5 = High(a4, a6).AsUInt32();
+            Vector128<uint> b6 = Low(a5, a7).AsUInt32();
+            Vector128<uint> b7 = High(a5, a7).AsUInt32();
+            StorePair(Low(b0, b4).AsUInt64(), ref into, ref home, lane);
+            StorePair(High(b0, b4).AsUInt64(), ref into, ref home, lane + 2);
+            StorePair(Low(b1, b5).AsUInt64(), ref into, ref home, lane + 4);
+            StorePair(High(b1, b5).AsUInt64(), ref into, ref home, lane + 6);
+            StorePair(Low(b2, b6).AsUInt64(), ref into, ref home, lane + 8);
+            StorePair(High(b2, b6).AsUInt64(), ref into, ref home, lane + 10);
+            StorePair(Low(b3, b7).AsUInt64(), ref into, ref home, lane + 12);
+            StorePair(High(b3, b7).AsUInt64(), ref into, ref home, lane + 14);
+        }
+    }
+
+    /// <summary>The two words of <paramref name="pair"/>, lanes <paramref name="lane"/> and the next, each at its own place.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StorePair(Vector128<ulong> pair, ref byte into, ref int home, int lane)
+    {
+        Unsafe.WriteUnaligned(ref Unsafe.Add(ref into, Unsafe.Add(ref home, lane)), pair.GetElement(0));
+        Unsafe.WriteUnaligned(ref Unsafe.Add(ref into, Unsafe.Add(ref home, lane + 1)), pair.GetElement(1));
+    }
+
+    /// <summary>The first eight lanes of two registers interleaved.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<byte> Low(Vector128<byte> a, Vector128<byte> b) =>
+        AdvSimd.Arm64.IsSupported ? AdvSimd.Arm64.ZipLow(a, b) : Sse2.UnpackLow(a, b);
+
+    /// <summary>The last eight lanes of two registers interleaved.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<byte> High(Vector128<byte> a, Vector128<byte> b) =>
+        AdvSimd.Arm64.IsSupported ? AdvSimd.Arm64.ZipHigh(a, b) : Sse2.UnpackHigh(a, b);
+
+    /// <summary>The first four lanes of two registers interleaved.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<ushort> Low(Vector128<ushort> a, Vector128<ushort> b) =>
+        AdvSimd.Arm64.IsSupported ? AdvSimd.Arm64.ZipLow(a, b) : Sse2.UnpackLow(a, b);
+
+    /// <summary>The last four lanes of two registers interleaved.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<ushort> High(Vector128<ushort> a, Vector128<ushort> b) =>
+        AdvSimd.Arm64.IsSupported ? AdvSimd.Arm64.ZipHigh(a, b) : Sse2.UnpackHigh(a, b);
 
     /// <summary>The first two lanes of two registers interleaved.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
