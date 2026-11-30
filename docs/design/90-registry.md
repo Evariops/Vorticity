@@ -31,8 +31,8 @@ only the frames or chunks that hold them, while the others decode the chunk once
 | `vortex.masked` | a validity applied to a child | `core2025.10.0` | no | gather |
 | `fastlanes.bitpacked` | bit-packing in 1 024-value transposed blocks, with patches | `core2025.05.0` | yes | selective, through the inverse transposition |
 | `fastlanes.for` | frame of reference over bit-packing | `core2025.05.0` | yes | selective |
-| `fastlanes.rle` | run-length in FastLanes blocks | `core2025.10.0` | no. Without `fastlanes.delta`, which no edition carries, its per-row indices cost more than run-end's ends at every run length | gather |
-| `fastlanes.delta` | per-lane deltas | none, only written with edition enforcement off | no | gather |
+| `fastlanes.rle` | run-length in FastLanes blocks | `core2025.10.0` | no. Without `fastlanes.delta`, which no core edition carries, its per-row indices cost more than run-end's ends at every run length | gather |
+| `fastlanes.delta` | per-lane deltas | no core edition: `preview2026.08.0` since Vortex 0.95.0, before it only written with edition enforcement off | no | gather |
 | `vortex.zigzag` | signed integers made non-negative | `core2025.05.0` | yes | selective |
 | `vortex.sequence` | `base + i × step` | `core2025.06.0` | yes | selective |
 | `vortex.runend` | run ends and values | `core2025.05.0` | yes | selective, by a binary search in the ends |
@@ -117,7 +117,7 @@ a fixed field of `ArrayStats`, not in an aggregate.
 An id this library does not decode raises a `VortexUnsupportedException` naming the id and its kind,
 when a read needs it (see [unknown
 components](08-semantics.md#4-unknown-components-resolve-lazily-fail-on-use)). Every id any Rust
-release can write has a reader, so an id that reaches that exception comes from a future edition.
+release writes under a core edition has a reader, so an id that reaches that exception comes from a future edition, or from a preview or unstable one: `vortex.widen` and `vortex.decimal_byte_parts.v2`, which Vortex 0.95.0 declares in `preview2026.11.0`, have none.
 
 ## 5. The writer's schemes and their ids
 
