@@ -395,18 +395,31 @@ public sealed class SynopsisCache : IAsyncDisposable
     /// </summary>
     internal bool TryRead(UInt128 uid, IndexSegment region, out SegmentOwner owner)
     {
+        bool read = TryReadView(uid, region, out SegmentOwner parent, out VortexBuffer view);
+        owner = read ? Sliced(parent, view) : null!;
+        return read;
+    }
+
+    /// <summary>
+    /// As <see cref="TryRead"/>, the region handed over as the owner of the memory it lies in, a reference retained for
+    /// the caller, and its view in it: what a request set takes, with no owner made for the region alone.
+    /// </summary>
+    internal bool TryReadView(UInt128 uid, IndexSegment region, out SegmentOwner owner, out VortexBuffer buffer)
+    {
         owner = null!;
+        buffer = default;
+
         // The region's name made on the stack and looked up as it lies: a string made for each read was one an object
         // a question read.
         ReadOnlySpan<char> name = NameOf(uid, region, stackalloc char[MaxNameLength]);
-        if (TryPending(name, out owner))
+        if (TryPending(name, out owner, out buffer))
         {
             return true;
         }
 
         if (Find(name) is not { } entry)
         {
-            return _root is not null && TryPeerRegion(region, name, out owner);
+            return _root is not null && TryPeerRegion(region, name, out owner, out buffer);
         }
 
         // The entry's file mapped, once, while the cache keeps its handle: a region read is then a view of it, with no
@@ -416,7 +429,7 @@ public sealed class SynopsisCache : IAsyncDisposable
         int length = checked((int)region.Length);
         if (entry.Bytes == length && length > 0 && LeaseMap(entry) is { } map)
         {
-            bool held;
+            bool held = false;
             try
             {
                 // Its bytes verified once a mapping: no one writes a file once it is renamed, so a region its checksum
@@ -426,13 +439,18 @@ public sealed class SynopsisCache : IAsyncDisposable
                 held = ReferenceEquals(entry.Verified, map) || region.Holds(view.Span);
                 if (held)
                 {
+                    // The lease is the caller's reference.
                     entry.Verified = map;
-                    owner = new IO.SliceSegmentOwner(map, view);
+                    owner = map;
+                    buffer = view;
                 }
             }
             finally
             {
-                map.Release();
+                if (!held)
+                {
+                    map.Release();
+                }
             }
 
             // A torn file is let go of, its mapping first, then deleted.
@@ -447,6 +465,7 @@ public sealed class SynopsisCache : IAsyncDisposable
         }
 
         BlockOwner block = MemoryAccount.Kept.Rent(length, VortexLimits.MaxAlignment);
+        bool read = false;
         try
         {
             Span<byte> bytes = block.WritableSpan[..length];
@@ -456,13 +475,31 @@ public sealed class SynopsisCache : IAsyncDisposable
                 return false;
             }
 
-            owner = new IO.SliceSegmentOwner(block, VortexBuffer.FromPinned(bytes, region.AlignmentExponent));
+            read = true;
+            owner = block;
+            buffer = VortexBuffer.FromPinned(bytes, region.AlignmentExponent);
             Served(length);
             return true;
         }
         finally
         {
-            block.Release();
+            if (!read)
+            {
+                block.Release();
+            }
+        }
+    }
+
+    /// <summary>The view <paramref name="view"/> of <paramref name="parent"/> as an owner of its own, the parent's reference given over to it.</summary>
+    private static SegmentOwner Sliced(SegmentOwner parent, VortexBuffer view)
+    {
+        try
+        {
+            return new IO.SliceSegmentOwner(parent, view);
+        }
+        finally
+        {
+            parent.Release();
         }
     }
 
@@ -526,36 +563,50 @@ public sealed class SynopsisCache : IAsyncDisposable
     /// </summary>
     internal bool TryReadData(UInt128 uid, IndexSegment segment, MemoryAccount account, out SegmentOwner owner)
     {
+        bool read = TryReadDataView(uid, segment, account, out SegmentOwner parent, out VortexBuffer view);
+        owner = read ? Sliced(parent, view) : null!;
+        return read;
+    }
+
+    /// <summary>As <see cref="TryReadData"/>, the segment handed over as <see cref="TryReadView"/> hands a region over.</summary>
+    internal bool TryReadDataView(UInt128 uid, IndexSegment segment, MemoryAccount account, out SegmentOwner owner, out VortexBuffer buffer)
+    {
         owner = null!;
+        buffer = default;
         ReadOnlySpan<char> name = DataNameOf(uid, segment, stackalloc char[MaxDataNameLength]);
-        if (TryPending(name, out owner))
+        if (TryPending(name, out owner, out buffer))
         {
             return true;
         }
 
         if (Find(name) is not { } entry)
         {
-            return _root is not null && TryPeerData(segment, name, account, out owner);
+            return _root is not null && TryPeerData(segment, name, account, out owner, out buffer);
         }
 
         // Mapped and verified once a mapping, as a region is.
         int length = checked((int)segment.Length);
         if (entry.Bytes == length + DataTrailerBytes && LeaseMap(entry) is { } map)
         {
-            bool held;
+            bool held = false;
             try
             {
                 VortexBuffer view = map.View(0, length, segment.AlignmentExponent);
                 held = ReferenceEquals(entry.Verified, map) || HoldsTrailer(view.Span, map.View(length, DataTrailerBytes, 0).Span);
                 if (held)
                 {
+                    // The lease is the caller's reference.
                     entry.Verified = map;
-                    owner = new IO.SliceSegmentOwner(map, view);
+                    owner = map;
+                    buffer = view;
                 }
             }
             finally
             {
-                map.Release();
+                if (!held)
+                {
+                    map.Release();
+                }
             }
 
             if (!held)
@@ -569,6 +620,7 @@ public sealed class SynopsisCache : IAsyncDisposable
         }
 
         BlockOwner block = account.Rent(length + DataTrailerBytes, VortexLimits.MaxAlignment);
+        bool read = false;
         try
         {
             Span<byte> bytes = block.WritableSpan[..(length + DataTrailerBytes)];
@@ -578,13 +630,18 @@ public sealed class SynopsisCache : IAsyncDisposable
                 return false;
             }
 
-            owner = new IO.SliceSegmentOwner(block, VortexBuffer.FromPinned(bytes[..length], segment.AlignmentExponent));
+            read = true;
+            owner = block;
+            buffer = VortexBuffer.FromPinned(bytes[..length], segment.AlignmentExponent);
             Served(length);
             return true;
         }
         finally
         {
-            block.Release();
+            if (!read)
+            {
+                block.Release();
+            }
         }
     }
 
@@ -649,8 +706,9 @@ public sealed class SynopsisCache : IAsyncDisposable
         for (int kind = 0; kind < 2; kind++)
         {
             ReadOnlySpan<char> name = FrameNameOf(uid, cipherOffset, length, data: kind == 1, room);
-            if (TryPending(name, out frame))
+            if (TryPending(name, out SegmentOwner pending, out VortexBuffer bytes))
             {
+                frame = Sliced(pending, bytes);
                 return true;
             }
 
@@ -927,8 +985,9 @@ public sealed class SynopsisCache : IAsyncDisposable
     internal long FailedWrites => Count(ref _failedWrites);
 
     /// <summary>A region waiting for its write, served from the buffer its reader handed over, the read counted; false when none waits under <paramref name="name"/>.</summary>
-    private bool TryPending(ReadOnlySpan<char> name, out SegmentOwner owner)
+    private bool TryPending(ReadOnlySpan<char> name, out SegmentOwner owner, out VortexBuffer buffer)
     {
+        buffer = default;
         // No write waiting, the case of every read once the cache holds a question's regions: no gate taken. A count
         // read as a write is queued may say none, and the region is then read where it lies, as before its write.
         if (Volatile.Read(ref _pendingCount) == 0)
@@ -947,11 +1006,16 @@ public sealed class SynopsisCache : IAsyncDisposable
                 return false;
             }
 
-            pending.Hits = Math.Min(MaxHits, pending.Hits + 1);
-            owner = new IO.SliceSegmentOwner(held, pending.Bytes);
+            if (pending.Hits < MaxHits)
+            {
+                pending.Hits++;
+            }
+
+            owner = held.Retain();
+            buffer = pending.Bytes;
         }
 
-        Served(owner.Length);
+        Served(buffer.Length);
         return true;
     }
 
@@ -1173,7 +1237,12 @@ public sealed class SynopsisCache : IAsyncDisposable
             return null;
         }
 
-        entry.Hits = Math.Min(MaxHits, entry.Hits + 1);
+        // Written only below its ceiling: an entry every question reads, a table's, sat at it and was written by each.
+        if (entry.Hits < MaxHits)
+        {
+            entry.Hits++;
+        }
+
         return entry;
     }
 
@@ -1389,20 +1458,24 @@ public sealed class SynopsisCache : IAsyncDisposable
     /// checksum, counted a hit; false, counted a miss, when no directory holds it whole. It stays in that directory, which
     /// the other cache keeps or drops as its own reads say: a region the caches read is kept once.
     /// </summary>
-    private bool TryPeerRegion(IndexSegment region, ReadOnlySpan<char> name, out SegmentOwner owner)
+    private bool TryPeerRegion(IndexSegment region, ReadOnlySpan<char> name, out SegmentOwner owner, out VortexBuffer buffer)
     {
         owner = null!;
+        buffer = default;
         int length = checked((int)region.Length);
         if (LeasePeer(name, length) is { } file)
         {
             BlockOwner block = MemoryAccount.Kept.Rent(length, VortexLimits.MaxAlignment);
+            bool read = false;
             try
             {
                 Span<byte> bytes = block.WritableSpan[..length];
                 if (ReadPeer(file, bytes) && (file.Verified || region.Holds(bytes)))
                 {
                     file.Verified = true;
-                    owner = new IO.SliceSegmentOwner(block, VortexBuffer.FromPinned(bytes, region.AlignmentExponent));
+                    read = true;
+                    owner = block;
+                    buffer = VortexBuffer.FromPinned(bytes, region.AlignmentExponent);
                     ServedByPeer(length);
                     return true;
                 }
@@ -1411,7 +1484,11 @@ public sealed class SynopsisCache : IAsyncDisposable
             }
             finally
             {
-                block.Release();
+                if (!read)
+                {
+                    block.Release();
+                }
+
                 file.Handle.DangerousRelease();
             }
         }
@@ -1424,13 +1501,15 @@ public sealed class SynopsisCache : IAsyncDisposable
     /// As <see cref="TryPeerRegion"/>, for a data segment, checked against the checksum its file holds after it. It stays in
     /// that directory, so that a segment the caches read lies once on the disk.
     /// </summary>
-    private bool TryPeerData(IndexSegment segment, ReadOnlySpan<char> name, MemoryAccount account, out SegmentOwner owner)
+    private bool TryPeerData(IndexSegment segment, ReadOnlySpan<char> name, MemoryAccount account, out SegmentOwner owner, out VortexBuffer buffer)
     {
         owner = null!;
+        buffer = default;
         int length = checked((int)segment.Length);
         if (LeasePeer(name, length + DataTrailerBytes) is { } file)
         {
             BlockOwner block = account.Rent(length + DataTrailerBytes, VortexLimits.MaxAlignment);
+            bool read = false;
             try
             {
                 // Once its bytes held their checksum, a file's read leaves the checksum unread.
@@ -1439,7 +1518,9 @@ public sealed class SynopsisCache : IAsyncDisposable
                 if (ReadPeer(file, bytes) && (verified || HoldsTrailer(bytes[..length], bytes[length..])))
                 {
                     file.Verified = true;
-                    owner = new IO.SliceSegmentOwner(block, VortexBuffer.FromPinned(bytes[..length], segment.AlignmentExponent));
+                    read = true;
+                    owner = block;
+                    buffer = VortexBuffer.FromPinned(bytes[..length], segment.AlignmentExponent);
                     ServedByPeer(length);
                     return true;
                 }
@@ -1448,7 +1529,11 @@ public sealed class SynopsisCache : IAsyncDisposable
             }
             finally
             {
-                block.Release();
+                if (!read)
+                {
+                    block.Release();
+                }
+
                 file.Handle.DangerousRelease();
             }
         }
