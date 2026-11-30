@@ -167,7 +167,7 @@ internal sealed class DeltaDecoder : ArrayDecoder
     /// from its base even when only part of the block is wanted, because a row's value depends on
     /// every earlier row of its own lane - which is exactly why this cannot be a per-row take.
     /// </remarks>
-    private static void Undelta(
+    internal static void Undelta(
         ReadOnlySpan<byte> bases,
         ReadOnlySpan<byte> deltas,
         Span<byte> destination,
