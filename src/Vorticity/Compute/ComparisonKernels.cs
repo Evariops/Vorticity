@@ -915,14 +915,62 @@ internal static partial class ComparisonKernels
         switch (ptype)
         {
             case PType.F16:
-                CompareOp<Half, double>(bytes, mask, op, wanted, destination);
+                if (OnGrid<Half>(ref op, ref wanted, mask, destination))
+                {
+                    CompareOp<Half, double>(bytes, mask, op, wanted, destination);
+                }
+
                 break;
             case PType.F32:
-                CompareOp<float, double>(bytes, mask, op, wanted, destination);
+                if (OnGrid<float>(ref op, ref wanted, mask, destination))
+                {
+                    CompareOp<float, double>(bytes, mask, op, wanted, destination);
+                }
+
                 break;
             default:
                 CompareOp<double, double>(bytes, mask, op, wanted, destination);
                 break;
+        }
+    }
+
+    /// <summary>
+    /// Puts a literal no value of a <typeparamref name="TValue"/> column is exactly on the column's grid: an ordering
+    /// against <paramref name="wanted"/> becomes one against the nearest value on its side, which the column's own type
+    /// holds, so that the vectors compare in it; an equality, which no value meets, and an inequality, which every value
+    /// meets (a NaN included), are answered at once. False when the answer was filled.
+    /// </summary>
+    /// <remarks>
+    /// With <c>lo</c> the greatest value of the type below <paramref name="wanted"/> and <c>hi</c> the least above it,
+    /// <c>x &lt; w</c> and <c>x &lt;= w</c> are <c>x &lt;= lo</c>, <c>x &gt; w</c> and <c>x &gt;= w</c> are
+    /// <c>x &gt;= hi</c>, past the type's range too, where <c>lo</c> or <c>hi</c> is an infinity. A literal between two
+    /// floats, 0.1 against a float column, sent every row to the scalar loop: 0.57 ns a row against 0.03 for 0.5.
+    /// </remarks>
+    private static bool OnGrid<TValue>(ref ComparisonOp op, ref double wanted, ValidityMask mask, Span<byte> destination)
+        where TValue : unmanaged, IFloatingPointIeee754<TValue>
+    {
+        TValue near = TValue.CreateTruncating(wanted);
+        double back = double.CreateTruncating(near);
+        if (back == wanted || double.IsNaN(wanted))
+        {
+            return true;
+        }
+
+        switch (op)
+        {
+            case ComparisonOp.Equal:
+            case ComparisonOp.NotEqual:
+                FillFromOrder(mask, op, -1, destination);
+                return false;
+            case ComparisonOp.Less:
+            case ComparisonOp.LessOrEqual:
+                op = ComparisonOp.LessOrEqual;
+                wanted = double.CreateTruncating(back < wanted ? near : TValue.BitDecrement(near));
+                return true;
+            default:
+                op = ComparisonOp.GreaterOrEqual;
+                wanted = double.CreateTruncating(back > wanted ? near : TValue.BitIncrement(near));
+                return true;
         }
     }
 
@@ -962,6 +1010,21 @@ internal static partial class ComparisonKernels
         PType ptype, ReadOnlySpan<byte> values, ValidityMask mask, ComparisonOp op, long wanted,
         Span<byte> destination)
     {
+        // A literal past a narrow column's range is above or below every value: one answer, where the vectors, which compare
+        // in the column's type, could not take it and every row went to the scalar loop.
+        (long least, long most) = ptype switch
+        {
+            PType.I8 => (sbyte.MinValue, sbyte.MaxValue),
+            PType.I16 => (short.MinValue, short.MaxValue),
+            PType.I32 => (int.MinValue, (long)int.MaxValue),
+            _ => (long.MinValue, long.MaxValue),
+        };
+        if (wanted > most || wanted < least)
+        {
+            FillFromOrder(mask, op, wanted > most ? -1 : 1, destination);
+            return;
+        }
+
         switch (ptype)
         {
             case PType.I8:
@@ -1016,6 +1079,20 @@ internal static partial class ComparisonKernels
         PType ptype, ReadOnlySpan<byte> values, ValidityMask mask, ComparisonOp op, ulong wanted,
         Span<byte> destination)
     {
+        // As for a signed column: a literal above a narrow column's range answers every row at once.
+        ulong most = ptype switch
+        {
+            PType.U8 => byte.MaxValue,
+            PType.U16 => ushort.MaxValue,
+            PType.U32 => uint.MaxValue,
+            _ => ulong.MaxValue,
+        };
+        if (wanted > most)
+        {
+            FillFromOrder(mask, op, -1, destination);
+            return;
+        }
+
         switch (ptype)
         {
             case PType.U8:
