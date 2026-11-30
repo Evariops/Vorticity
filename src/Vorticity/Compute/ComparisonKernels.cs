@@ -713,6 +713,33 @@ internal static partial class ComparisonKernels
         MarkUnknown(mask.Bits, mask.BitOffset, destination);
     }
 
+    /// <summary>One state for every valid row and <see cref="Trilean.Unknown"/> for every null one, from the bitmap a word at a time.</summary>
+    /// <param name="mask">The column's validity, not all invalid.</param>
+    /// <param name="state">The valid rows' state.</param>
+    /// <param name="destination">Receives one state per row.</param>
+    internal static void FillValid(ValidityMask mask, byte state, Span<byte> destination)
+    {
+        if (mask.AllValid)
+        {
+            Trilean.Fill(destination, state);
+            return;
+        }
+
+        ExpandBits(mask.Bits, mask.BitOffset, destination, Trilean.Unknown, state);
+    }
+
+    /// <summary>
+    /// Overwrites with <see cref="Trilean.Unknown"/> the state of every null row of <paramref name="mask"/>, nothing when
+    /// every row is valid: the pass a kernel that answered every row as if valid ends with.
+    /// </summary>
+    internal static void MarkNulls(ValidityMask mask, Span<byte> destination)
+    {
+        if (!mask.AllValid)
+        {
+            MarkUnknown(mask.Bits, mask.BitOffset, destination);
+        }
+    }
+
     /// <summary>Overwrites with <see cref="Trilean.Unknown"/> the state of every row whose bit is clear.</summary>
     /// <param name="validity">The validity bitmap.</param>
     /// <param name="offset">The bit of row 0.</param>

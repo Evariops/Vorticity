@@ -379,28 +379,15 @@ internal sealed class InSet : CandidateSet
         ref TValue value = ref MemoryMarshal.GetReference(values);
         byte miss = _miss;
 
-        if (mask.AllValid)
-        {
-            for (int i = 0; i < destination.Length; i++)
-            {
-                ulong key = ulong.CreateTruncating(Unsafe.Add(ref value, i));
-                destination[i] = Holds(ref table, key) ? Trilean.True : miss;
-            }
-
-            return;
-        }
-
+        // Every row probed as if valid, a null row's slot holding some value of the type, then the nulls marked a word
+        // of the bitmap at a time: a test a row in the probe mispredicted on every scattered null.
         for (int i = 0; i < destination.Length; i++)
         {
-            if (!mask.IsValid(i))
-            {
-                destination[i] = Trilean.Unknown;
-                continue;
-            }
-
             ulong key = ulong.CreateTruncating(Unsafe.Add(ref value, i));
             destination[i] = Holds(ref table, key) ? Trilean.True : miss;
         }
+
+        ComparisonKernels.MarkNulls(mask, destination);
     }
 
     /// <summary>
@@ -420,18 +407,14 @@ internal sealed class InSet : CandidateSet
         ref ulong table = ref MemoryMarshal.GetArrayDataReference(_slots);
         ref TValue value = ref MemoryMarshal.GetReference(values);
         byte miss = _miss;
-        bool allValid = mask.AllValid;
         for (int i = 0; i < destination.Length; i++)
         {
-            if (!allValid && !mask.IsValid(i))
-            {
-                destination[i] = Trilean.Unknown;
-                continue;
-            }
-
             ulong key = FloatKey(double.CreateTruncating(Unsafe.Add(ref value, i)));
             destination[i] = Holds(ref table, key) ? Trilean.True : miss;
         }
+
+        // As Core: the nulls marked after, a word at a time.
+        ComparisonKernels.MarkNulls(mask, destination);
     }
 
     /// <summary>
