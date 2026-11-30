@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Threading;
 using Vorticity.Buffers;
@@ -18,9 +19,17 @@ namespace Vorticity;
 /// a coalesced read, is copied into a block of its own as it is kept. Thread-safe.
 /// </para>
 /// <para>
-/// A hit marks its entry used and moves nothing: an eviction that meets a used entry at the tail puts it back at the head,
-/// unmarked, and goes on. A hit that relinked its entry, a strict order of use, wrote to two neighbours' lines under the
-/// lock every lane of the process takes, and cost a lookup of 4,096 segments 30 to 40 % more.
+/// A lookup takes no lock. Each source's segments are in a table of their own, found once per request set, and a hit
+/// takes its reference on the entry's handle with <see cref="SegmentOwner.TryRetain"/>: a handle is a slice owner made
+/// for the entry and never pooled, so one that an eviction let go of stays at zero and the hit becomes a miss, where a
+/// pooled block let go of could have been rented again. Only keeping a segment and letting segments go take the cache's
+/// lock. Every lane of the process looked its splits up under that one lock, and 32 lanes reading files of their own
+/// found a segment 36 times slower than one lane did.
+/// </para>
+/// <para>
+/// A hit marks its entry used, and moves nothing: an eviction that meets a used entry at the tail puts it back at the
+/// head, unmarked, and goes on. The mark and the turn are written only when they change, so that the entries every
+/// question reads (dictionaries, zone maps) are not written by each lane at each split.
 /// </para>
 /// <para>
 /// What it holds is memory kept: the registry of kept memory takes back what it holds above its floor, the oldest
@@ -44,17 +53,23 @@ public sealed class SegmentCache : IHeldMemory
     // Whether the reads of the flow under way keep nothing new: a dataset's job's (Pass).
     private static readonly AsyncLocal<bool> s_passing = new AsyncLocal<bool>();
 
+    // Taken to keep a segment and to let segments go, never by a lookup.
     private readonly Lock _gate = new Lock();
-    private readonly Dictionary<Key, Entry> _entries = [];
 
-    // Each source's most recently kept entry, the head of its chain: a file that closes drops the
-    // entries it chains, and walks none of the others.
+    // Each source's table, by the source's equality: readers of one store's object that equal each other share theirs.
+    // Changed under the lock only, read by lookups without it.
+    private readonly ConcurrentDictionary<object, SourceTable> _tables = new ConcurrentDictionary<object, SourceTable>(concurrencyLevel: 1, capacity: 16);
+
+    // Each source's most recently kept entry, the head of its chain, by the reader that kept it: a file that closes drops
+    // the entries it chains, and walks none of the others.
     private readonly Dictionary<object, Entry> _sources = new Dictionary<object, Entry>(ReferenceEqualityComparer.Instance);
     private Entry? _newest;
     private Entry? _oldest;
     private long _size;
-    private long _hits;
-    private long _misses;
+    private int _count;
+
+    // Hits and misses, counted by processor in lines of their own: one shared count was written by every lane at each split.
+    private readonly StripedCounts _counts = new StripedCounts();
 
     // The turn of the registry's slow timer under way: an entry read or kept in it carries it.
     private int _turn;
@@ -90,10 +105,10 @@ public sealed class SegmentCache : IHeldMemory
     public long HeldBytes => Interlocked.Read(ref _size);
 
     /// <summary>Segments served from the cache since it was created.</summary>
-    public long Hits => Interlocked.Read(ref _hits);
+    public long Hits => _counts.Sum(StripedCounts.Hits);
 
     /// <summary>Segments looked up and not found since it was created.</summary>
-    public long Misses => Interlocked.Read(ref _misses);
+    public long Misses => _counts.Sum(StripedCounts.Misses);
 
     /// <summary>
     /// Has the reads of the flow under way, and of the tasks it starts, keep nothing new in a cache until the scope ends,
@@ -114,16 +129,17 @@ public sealed class SegmentCache : IHeldMemory
         List<SegmentOwner> released;
         lock (_gate)
         {
-            released = new List<SegmentOwner>(_entries.Count);
+            released = new List<SegmentOwner>(_count);
             for (Entry? entry = _newest; entry is not null; entry = entry.Older)
             {
-                released.Add(entry.Owner);
+                released.Add(entry.Handle);
             }
 
             _newest = null;
             _oldest = null;
-            _entries.Clear();
+            _tables.Clear();
             _sources.Clear();
+            _count = 0;
             Interlocked.Exchange(ref _size, 0);
         }
 
@@ -136,62 +152,59 @@ public sealed class SegmentCache : IHeldMemory
     /// <summary>The segment at <paramref name="offset"/> of <paramref name="source"/>, its owner retained for the caller.</summary>
     internal bool TryGet(object source, long offset, int length, out SegmentOwner owner, out VortexBuffer buffer)
     {
-        lock (_gate)
+        if (_tables.TryGetValue(source, out SourceTable? table)
+            && table.Entries.TryGetValue(new Place(offset, length), out Entry? entry)
+            && entry.Handle.TryRetain())
         {
-            if (_entries.TryGetValue(new Key(source, offset, length), out Entry? entry))
-            {
-                entry.Referenced = true;
-                entry.Turn = _turn;
-                owner = entry.Owner.Retain();
-                buffer = entry.Buffer;
-            }
-            else
-            {
-                owner = null!;
-                buffer = default;
-            }
+            Touch(entry);
+            owner = entry.Handle;
+            buffer = entry.Handle.Buffer;
+            _counts.Add(StripedCounts.Hits, 1);
+            VortexTelemetry.CacheHit(1);
+            return true;
         }
 
-        // Counted out of the lock, which every lane of every question takes.
-        Counted(owner is null ? 0 : 1, owner is null ? 1 : 0);
-        return owner is not null;
+        owner = null!;
+        buffer = default;
+        _counts.Add(StripedCounts.Misses, 1);
+        VortexTelemetry.CacheMiss(1);
+        return false;
     }
 
     /// <summary>
     /// Fills from the cache every slot of <paramref name="requests"/> no one filled yet, the segments of <paramref name="source"/>,
-    /// under one taking of the lock; whether every slot is filled after it.
+    /// with no lock taken; whether every slot is filled after it.
     /// </summary>
     /// <remarks>
-    /// A scan's request set asks for each segment of a split at once, and was looked up a segment at a time: a split of R
-    /// segments took the process's lock R times, with a relinking, a counter and a meter in it at each hit. A hit now only
-    /// marks its entry used (<see cref="Entry.Referenced"/>), and the set's hits and misses are counted once, out of the lock.
+    /// A scan's request set asks for each segment of a split at once: the source's table is found once for the set, each
+    /// hit marks its entry used (<see cref="Entry.Referenced"/>) when it was not, and the set's hits and misses are counted
+    /// once.
     /// </remarks>
     internal bool Fill(object source, SegmentRequestSet requests)
     {
         int hits = 0;
         int misses = 0;
-        lock (_gate)
+        _tables.TryGetValue(source, out SourceTable? table);
+        for (int slot = 0; slot < requests.Count; slot++)
         {
-            for (int slot = 0; slot < requests.Count; slot++)
+            if (requests.IsFilled(slot))
             {
-                if (requests.IsFilled(slot))
-                {
-                    continue;
-                }
+                continue;
+            }
 
-                Serialization.Schemas.SegmentSpec spec = requests.GetSpec(slot);
-                if (_entries.TryGetValue(new Key(source, (long)spec.Offset, (int)spec.Length), out Entry? entry))
-                {
-                    entry.Referenced = true;
-                    entry.Turn = _turn;
-                    requests.SetSharedResult(slot, entry.Owner, entry.Buffer);
-                    requests.NoteCacheHit();
-                    hits++;
-                }
-                else
-                {
-                    misses++;
-                }
+            Serialization.Schemas.SegmentSpec spec = requests.GetSpec(slot);
+            if (table is not null
+                && table.Entries.TryGetValue(new Place((long)spec.Offset, (int)spec.Length), out Entry? entry)
+                && entry.Handle.TryRetain())
+            {
+                Touch(entry);
+                requests.SetRetainedResult(slot, entry.Handle, entry.Handle.Buffer);
+                requests.NoteCacheHit();
+                hits++;
+            }
+            else
+            {
+                misses++;
             }
         }
 
@@ -199,18 +212,33 @@ public sealed class SegmentCache : IHeldMemory
         return misses == 0;
     }
 
+    /// <summary>Marks <paramref name="entry"/> used in the turn under way, writing only what changes.</summary>
+    private void Touch(Entry entry)
+    {
+        if (!entry.Referenced)
+        {
+            entry.Referenced = true;
+        }
+
+        int turn = Volatile.Read(ref _turn);
+        if (entry.Turn != turn)
+        {
+            entry.Turn = turn;
+        }
+    }
+
     /// <summary>Adds hits and misses to the cache's counts and to the process's meters.</summary>
     private void Counted(int hits, int misses)
     {
         if (hits > 0)
         {
-            Interlocked.Add(ref _hits, hits);
+            _counts.Add(StripedCounts.Hits, hits);
             VortexTelemetry.CacheHit(hits);
         }
 
         if (misses > 0)
         {
-            Interlocked.Add(ref _misses, misses);
+            _counts.Add(StripedCounts.Misses, misses);
             VortexTelemetry.CacheMiss(misses);
         }
     }
@@ -230,12 +258,12 @@ public sealed class SegmentCache : IHeldMemory
         }
 
         // The cache's own copy: memory it keeps, given back in the order the caches let go of theirs.
-        SegmentOwner? copy = owner.Buffer.Length > length ? Copy(buffer, MemoryAccount.Kept) : null;
+        BlockOwner? copy = owner.Buffer.Length > length ? Copy(buffer, MemoryAccount.Kept) : null;
         List<SegmentOwner>? evicted = null;
         lock (_gate)
         {
-            Key key = new Key(source, offset, length);
-            if (!_entries.ContainsKey(key))
+            Place place = new Place(offset, length);
+            if (!_tables.TryGetValue(source, out SourceTable? table) || !table.Entries.ContainsKey(place))
             {
                 while (_size + length > CapacityBytes && _oldest is { } last)
                 {
@@ -249,16 +277,23 @@ public sealed class SegmentCache : IHeldMemory
                         continue;
                     }
 
-                    UnlinkFromSource(last);
-                    _entries.Remove(last.Key);
-                    _size -= last.Buffer.Length;
-                    (evicted ??= []).Add(last.Owner);
+                    Drop(last);
+                    (evicted ??= []).Add(last.Handle);
                 }
 
-                Entry entry = copy is null ? new Entry(key, owner.Retain(), buffer) : new Entry(key, copy, copy.Buffer);
-                entry.Turn = _turn;
+                // Found again: the eviction may have emptied and dropped the table.
+                if (!_tables.TryGetValue(source, out table))
+                {
+                    table = new SourceTable();
+                    _tables[source] = table;
+                }
+
+                // The handle holds the cache's reference to the block, and is the owner a hit takes its reference on.
+                SegmentOwner handle = copy is null ? new SliceSegmentOwner(owner, buffer) : new SliceSegmentOwner(copy, copy.Buffer);
+                copy?.Release();
                 copy = null;
-                _entries[key] = entry;
+                Entry entry = new Entry(source, place, table, handle) { Turn = _turn };
+                table.Entries[place] = entry;
                 LinkNewest(entry);
                 if (_sources.TryGetValue(source, out Entry? head))
                 {
@@ -267,7 +302,8 @@ public sealed class SegmentCache : IHeldMemory
                 }
 
                 _sources[source] = entry;
-                _size += length;
+                _count++;
+                Interlocked.Add(ref _size, length);
             }
         }
 
@@ -288,14 +324,15 @@ public sealed class SegmentCache : IHeldMemory
         List<SegmentOwner>? released = null;
         lock (_gate)
         {
-            if (_sources.Remove(source, out Entry? entry))
+            if (_sources.TryGetValue(source, out Entry? entry))
             {
-                for (; entry is not null; entry = entry.NextOfSource)
+                while (entry is not null)
                 {
+                    Entry? next = entry.NextOfSource;
                     Unlink(entry);
-                    _entries.Remove(entry.Key);
-                    _size -= entry.Buffer.Length;
-                    (released ??= []).Add(entry.Owner);
+                    Drop(entry);
+                    (released ??= []).Add(entry.Handle);
+                    entry = next;
                 }
             }
         }
@@ -345,11 +382,9 @@ public sealed class SegmentCache : IHeldMemory
                 if (!stale || entry.Turn != _turn)
                 {
                     Unlink(entry);
-                    UnlinkFromSource(entry);
-                    _entries.Remove(entry.Key);
-                    _size -= entry.Buffer.Length;
-                    given += entry.Buffer.Length;
-                    (released ??= []).Add(entry.Owner);
+                    Drop(entry);
+                    given += entry.Length;
+                    (released ??= []).Add(entry.Handle);
                 }
 
                 entry = newer;
@@ -357,7 +392,7 @@ public sealed class SegmentCache : IHeldMemory
 
             if (stale)
             {
-                _turn++;
+                Volatile.Write(ref _turn, _turn + 1);
             }
         }
 
@@ -381,6 +416,24 @@ public sealed class SegmentCache : IHeldMemory
         BlockOwner copy = account.Rent(segment.Length, VortexLimits.MaxAlignment);
         segment.Span.CopyTo(copy.WritableSpan);
         return copy;
+    }
+
+    /// <summary>
+    /// Takes <paramref name="entry"/>, out of the order of use already, out of its source's chain and its table, the table
+    /// out of the cache once empty; the caller releases its handle once out of the lock.
+    /// </summary>
+    private void Drop(Entry entry)
+    {
+        UnlinkFromSource(entry);
+        SourceTable table = entry.Table;
+        table.Entries.TryRemove(entry.Place, out _);
+        if (table.Entries.IsEmpty && _tables.TryGetValue(entry.Source, out SourceTable? kept) && ReferenceEquals(kept, table))
+        {
+            _tables.TryRemove(entry.Source, out _);
+        }
+
+        _count--;
+        Interlocked.Add(ref _size, -entry.Length);
     }
 
     /// <summary>Puts <paramref name="entry"/>, out of the order of use, at its head: the most recently used.</summary>
@@ -429,11 +482,11 @@ public sealed class SegmentCache : IHeldMemory
         {
             if (entry.NextOfSource is null)
             {
-                _sources.Remove(entry.Key.Source);
+                _sources.Remove(entry.Source);
             }
             else
             {
-                _sources[entry.Key.Source] = entry.NextOfSource;
+                _sources[entry.Source] = entry.NextOfSource;
             }
         }
         else
@@ -450,7 +503,8 @@ public sealed class SegmentCache : IHeldMemory
         entry.NextOfSource = null;
     }
 
-    private readonly record struct Key(object Source, long Offset, int Length);
+    /// <summary>Where a segment is in its source.</summary>
+    private readonly record struct Place(long Offset, int Length);
 
     /// <summary>The scope of <see cref="Pass"/>, which gives the flow back what it kept before.</summary>
     internal readonly struct PassingScope(bool was) : IDisposable
@@ -464,14 +518,26 @@ public sealed class SegmentCache : IHeldMemory
         internal static readonly SegmentCache Cache = new SegmentCache(long.MaxValue);
     }
 
-    /// <summary>A segment kept, in the order of use and in its source's chain.</summary>
-    private sealed class Entry(Key key, SegmentOwner owner, VortexBuffer buffer)
+    /// <summary>One source's segments, by place: written under the cache's lock, read without it.</summary>
+    private sealed class SourceTable
     {
-        internal Key Key { get; } = key;
+        internal ConcurrentDictionary<Place, Entry> Entries { get; } = new ConcurrentDictionary<Place, Entry>(concurrencyLevel: 1, capacity: 16);
+    }
 
-        internal SegmentOwner Owner { get; } = owner;
+    /// <summary>A segment kept, in the order of use, in its source's chain and in its source's table.</summary>
+    private sealed class Entry(object source, Place place, SourceTable table, SegmentOwner handle)
+    {
+        /// <summary>The reader that kept it, which its chain is under.</summary>
+        internal object Source { get; } = source;
 
-        internal VortexBuffer Buffer { get; } = buffer;
+        internal Place Place { get; } = place;
+
+        internal SourceTable Table { get; } = table;
+
+        /// <summary>The cache's reference to the segment's block, and the owner every hit retains.</summary>
+        internal SegmentOwner Handle { get; } = handle;
+
+        internal int Length => Place.Length;
 
         internal Entry? Newer { get; set; }
 
@@ -486,5 +552,39 @@ public sealed class SegmentCache : IHeldMemory
 
         /// <summary>The timer's turn the entry was last kept or read in.</summary>
         internal int Turn { get; set; }
+    }
+
+    /// <summary>Counts kept by processor, each in a line of its own, summed when read.</summary>
+    private sealed class StripedCounts
+    {
+        internal const int Hits = 0;
+        internal const int Misses = 1;
+
+        // Sixteen longs, 128 bytes, a stripe: two lines, so that no prefetcher pairs two stripes.
+        private const int Stride = 16;
+
+        private readonly long[] _counts;
+        private readonly int _mask;
+
+        internal StripedCounts()
+        {
+            int stripes = (int)Math.Min(64, System.Numerics.BitOperations.RoundUpToPowerOf2((uint)Environment.ProcessorCount));
+            _mask = stripes - 1;
+            _counts = new long[(stripes * Stride) + Stride];
+        }
+
+        internal void Add(int which, long count) =>
+            Interlocked.Add(ref _counts[Stride + ((Thread.GetCurrentProcessorId() & _mask) * Stride) + which], count);
+
+        internal long Sum(int which)
+        {
+            long sum = 0;
+            for (int i = Stride + which; i < _counts.Length; i += Stride)
+            {
+                sum += Interlocked.Read(ref _counts[i]);
+            }
+
+            return sum;
+        }
     }
 }

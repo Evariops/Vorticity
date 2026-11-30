@@ -161,7 +161,10 @@ public sealed class SegmentCacheTests
             Assert.True(cache.TryGet(source, 2_048, 1_000, out SegmentOwner kept, out VortexBuffer view));
             try
             {
-                Assert.Same(read, kept);
+                // The read's own bytes, under the handle the cache made for the entry: no copy of them.
+                Assert.True(System.Runtime.CompilerServices.Unsafe.AreSame(
+                    ref System.Runtime.InteropServices.MemoryMarshal.GetReference(view.Span),
+                    ref System.Runtime.InteropServices.MemoryMarshal.GetReference(read.Buffer.Span)));
                 Assert.True(view.Span.SequenceEqual(content.AsSpan(2_048, 1_000)));
             }
             finally
