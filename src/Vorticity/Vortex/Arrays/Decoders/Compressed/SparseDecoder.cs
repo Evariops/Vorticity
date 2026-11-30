@@ -1,7 +1,9 @@
 using System;
 using System.Buffers.Binary;
+using Vorticity.Arrays.Decoders.Canonical;
 using Vorticity.Arrays.Metadata;
 using Vorticity.Buffers;
+using Vorticity.Layouts;
 using Vorticity.Types;
 using Vorticity.Types.Numerics;
 
@@ -218,6 +220,12 @@ internal sealed class SparseDecoder : ArrayDecoder
         TypedScalar fill = TypedScalarReader.Read(
             node.GetBuffer(0).Span, dtype, context.Scalars, context.Types);
 
+        if (context.Canonical.GetNode(valuesIndex).Kind
+            is not (CanonicalKind.Primitive or CanonicalKind.Decimal or CanonicalKind.Bool or CanonicalKind.VarBinView))
+        {
+            return Assemble(context, dtype, in fill, valuesIndex, in patches, wanted, selective, ranged, start, count);
+        }
+
         ValueReader values = ValueReader.Of(context.Canonical, valuesIndex, Id);
         ValidityReader valuesValidity = ValidityReader.Of(context.Canonical, values.Validity);
 
@@ -343,6 +351,136 @@ internal sealed class SparseDecoder : ArrayDecoder
         finally
         {
             dataBuffers.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// The rows of a sparse array whose patch values are not one flat buffer, a fixed-size list, a list or a struct: the
+    /// runs of the fill between the runs of patches, each a slice, concatenated once.
+    /// </summary>
+    /// <remarks>
+    /// Vortex 0.95 writes a column of 16-byte identifiers that is mostly one value as a sparse fixed-size list, which no
+    /// row-at-a-time copy of flat values can expand. The fill is built once at the output's length, every row of it the
+    /// same, so each gap is a slice of its first rows; each run of patches at consecutive rows is a slice of the values. A
+    /// slice is a record over the same bytes, and the concatenation writes the output once.
+    /// </remarks>
+    private static int Assemble(
+        ArrayDecodeContext context, DType dtype, scoped in TypedScalar fill, int valuesIndex, in Patches patches,
+        ReadOnlySpan<int> wanted, bool selective, bool ranged, int start, int count)
+    {
+        int produced = selective ? wanted.Length : count;
+        int fillIndex = ConstantCanonicalizer.Build(context, dtype, produced, in fill);
+        if (produced == 0)
+        {
+            return fillIndex;
+        }
+
+        int first = selective || !ranged ? 0 : Patches.FirstAtOrAfter(in patches, start, 0);
+        int last = selective || !ranged ? patches.Count : Patches.FirstAtOrAfter(in patches, start + count, first);
+        int placed = selective ? Math.Min(wanted.Length, patches.Count) : last - first;
+        if (placed == 0)
+        {
+            return fillIndex;
+        }
+
+        Span<int> stack = stackalloc int[32];
+        Scratch<int> scratch = new Scratch<int>((2 * placed) + 1, stack);
+        try
+        {
+            Span<int> parts = scratch.Span;
+            int partCount = 0;
+            if (selective)
+            {
+                // Each wanted row is the fill or one patch; runs of either become one slice.
+                int from = 0;
+                int fillRun = 0;
+                int patchRun = 0;
+                int patchFirst = 0;
+                for (int w = 0; w < wanted.Length; w++)
+                {
+                    int found = from < patches.Count ? Patches.Find(in patches, wanted[w], from) : ~patches.Count;
+                    if (found < 0)
+                    {
+                        from = ~found;
+                        if (patchRun > 0)
+                        {
+                            parts[partCount++] = CanonicalSlice.Slice(context, valuesIndex, patchFirst, patchRun);
+                            patchRun = 0;
+                        }
+
+                        fillRun++;
+                        continue;
+                    }
+
+                    from = found + 1;
+                    if (fillRun > 0)
+                    {
+                        parts[partCount++] = CanonicalSlice.Slice(context, fillIndex, 0, fillRun);
+                        fillRun = 0;
+                    }
+
+                    if (patchRun > 0 && found != patchFirst + patchRun)
+                    {
+                        parts[partCount++] = CanonicalSlice.Slice(context, valuesIndex, patchFirst, patchRun);
+                        patchRun = 0;
+                    }
+
+                    if (patchRun == 0)
+                    {
+                        patchFirst = found;
+                    }
+
+                    patchRun++;
+                }
+
+                if (patchRun > 0)
+                {
+                    parts[partCount++] = CanonicalSlice.Slice(context, valuesIndex, patchFirst, patchRun);
+                }
+
+                if (fillRun > 0)
+                {
+                    parts[partCount++] = CanonicalSlice.Slice(context, fillIndex, 0, fillRun);
+                }
+            }
+            else
+            {
+                int at = 0;
+                for (int i = first; i < last;)
+                {
+                    int row = patches.GetPosition(i) - start;
+                    if (row < at)
+                    {
+                        CompressedThrow.Format($"{Id} patch {i} at row {row + start} repeats or precedes the one before it.");
+                    }
+
+                    if (row > at)
+                    {
+                        parts[partCount++] = CanonicalSlice.Slice(context, fillIndex, 0, row - at);
+                    }
+
+                    int run = 1;
+                    while (i + run < last && patches.GetPosition(i + run) - start == row + run)
+                    {
+                        run++;
+                    }
+
+                    parts[partCount++] = CanonicalSlice.Slice(context, valuesIndex, i, run);
+                    at = row + run;
+                    i += run;
+                }
+
+                if (at < produced)
+                {
+                    parts[partCount++] = CanonicalSlice.Slice(context, fillIndex, 0, produced - at);
+                }
+            }
+
+            return partCount == 1 ? parts[0] : CanonicalConcat.Concat(context, dtype, produced, parts[..partCount]);
+        }
+        finally
+        {
+            scratch.Dispose();
         }
     }
 

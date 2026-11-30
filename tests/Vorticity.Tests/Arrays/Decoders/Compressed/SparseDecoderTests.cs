@@ -183,6 +183,78 @@ public sealed class SparseDecoderTests
         }
     }
 
+    /// <summary>
+    /// A sparse fixed-size list, as Vortex 0.95 writes a column of 16-byte identifiers that is mostly one value: the fill's
+    /// elements in every row no patch holds, each patch's in its own, read whole, by range and by selection.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AFixedSizeListIsTheFillBetweenItsPatches(bool nullFill)
+    {
+        ScalarStore store = new();
+        byte[] fill = nullFill
+            ? TestMetadata.Scalar(store.Null())
+            : TestMetadata.Scalar(store.List([store.Int64(7), store.Int64(8)]));
+        TestNode root = new TestNode("vortex.sparse")
+            .WithMetadata(TestMetadata.Sparse(PatchesMetadata.Create(3, 0, PType.U32)))
+            .WithBuffer(0)
+            .WithChild(new TestNode("vortex.primitive").WithBuffer(1))
+            .WithChild(new TestNode("vortex.fixed_size_list").WithChild(new TestNode("vortex.primitive").WithBuffer(2)));
+        using DecodeHarness harness = DecodeHarness.Load(
+            root, fill, TestBuffers.UInt32(1, 2, 5), TestBuffers.Int32(10, 11, 20, 21, 50, 51));
+
+        DType dtype = harness.Types.FixedSizeList(
+            harness.Types.Primitive(PType.I32, Nullability.NonNullable), 2,
+            nullFill ? Nullability.Nullable : Nullability.NonNullable);
+        int[]?[] rows = new int[]?[8];
+        for (int row = 0; row < rows.Length; row++)
+        {
+            rows[row] = row switch
+            {
+                1 => [10, 11],
+                2 => [20, 21],
+                5 => [50, 51],
+                _ => nullFill ? null : [7, 8],
+            };
+        }
+
+        AssertListRows(harness, harness.DecodeRoot(dtype, 8), rows);
+        foreach ((int start, int count) in new[] { (0, 1), (1, 2), (2, 4), (3, 2), (6, 2), (0, 8) })
+        {
+            AssertListRows(harness, harness.DecodeRootRange(dtype, 8, start, count), rows.AsSpan(start, count).ToArray());
+        }
+
+        foreach (int[] wanted in new[] { new[] { 0, 2, 5, 7 }, [1, 2], [3, 4], [5], [0, 1, 2, 3, 4, 5, 6, 7] })
+        {
+            int[]?[] expected = new int[]?[wanted.Length];
+            for (int i = 0; i < wanted.Length; i++)
+            {
+                expected[i] = rows[wanted[i]];
+            }
+
+            AssertListRows(harness, harness.DecodeRootSelected(dtype, 8, wanted), expected);
+        }
+    }
+
+    private static void AssertListRows(DecodeHarness harness, int index, int[]?[] expected)
+    {
+        CanonicalNode node = harness.Node(index);
+        Assert.Equal(CanonicalKind.FixedSizeList, node.Kind);
+        Assert.Equal(expected.Length, node.Length);
+        int[] elements = ForDecoderTests.ReadInt32(harness.Node(node.ElementsIndex));
+        Assert.Equal(expected.Length * 2, elements.Length);
+        for (int row = 0; row < expected.Length; row++)
+        {
+            int[]? values = expected[row];
+            Assert.Equal(values is not null, harness.IsValid(node, row));
+            if (values is not null)
+            {
+                Assert.Equal(values, elements.AsSpan(row * 2, 2).ToArray());
+            }
+        }
+    }
+
     [Fact]
     public void ANullPatchValueOverridesANonNullFill()
     {
