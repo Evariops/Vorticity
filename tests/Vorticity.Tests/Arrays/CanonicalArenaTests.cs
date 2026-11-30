@@ -467,4 +467,36 @@ public sealed class CanonicalArenaTests
             types.Primitive(PType.I64, Nullability.NonNullable), 4, Validity.NonNullable, default));
     }
 
+    /// <summary>
+    /// What a writer meets at its door: a decimal constant, as a column of one value that Vortex 0.95 writes reads, comes out
+    /// as its rows, the writers' passes reading a decimal's storage off it; a primitive constant stays one.
+    /// </summary>
+    [Fact]
+    public void ADecodedTreeExpandsADecimalConstantAndKeepsAPrimitiveOne()
+    {
+        DTypeArena types = new DTypeArena();
+        CanonicalArena arena = new CanonicalArena();
+        DType decimalType = types.Decimal(18, 4, Nullability.NonNullable);
+        DType longType = types.Primitive(PType.I64, Nullability.NonNullable);
+        ReadOnlySpan<byte> element = [0x39, 0x30, 0, 0, 0, 0, 0, 0];
+        Span<int> fields =
+        [
+            arena.AddConstant(decimalType, 3, Validity.NonNullable, element),
+            arena.AddConstant(longType, 3, Validity.NonNullable, element),
+        ];
+        DType rowType = types.Struct(["d", "l"], [decimalType, longType], Nullability.NonNullable);
+        int root = arena.AddStruct(rowType, 3, Validity.NonNullable, fields);
+
+        CanonicalNode decoded = arena.GetNode(arena.DecodedTree(root));
+        CanonicalNode decimals = arena.GetNode(decoded.GetFieldIndex(0));
+        Assert.Equal(CanonicalKind.Decimal, decimals.Kind);
+        Assert.Equal(DecimalStorageType.I64, decimals.Storage);
+        Assert.Equal(3, decimals.Length);
+        for (int row = 0; row < 3; row++)
+        {
+            Assert.True(element.SequenceEqual(decimals.Values.Span.Slice(row * 8, 8)));
+        }
+
+        Assert.Equal(CanonicalKind.Constant, arena.GetNode(decoded.GetFieldIndex(1)).Kind);
+    }
 }

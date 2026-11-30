@@ -268,6 +268,14 @@ internal readonly ref struct TypedScalar
     }
 
     /// <summary>
+    /// The same value interpreted against <paramref name="dtype"/>, validated again: a map's entries
+    /// read as the list of <c>{key, value}</c> structs a decode composes for them.
+    /// </summary>
+    /// <param name="dtype">The dtype the value must satisfy.</param>
+    /// <exception cref="VortexFormatException">The dtype does not admit the value.</exception>
+    internal TypedScalar Retyped(DType dtype) => TypedScalarReader.Interpret(_value, dtype);
+
+    /// <summary>
     /// Fills <paramref name="destination"/> with repeated copies of this value in
     /// <paramref name="ptype"/>'s native little-endian representation. A destination exactly one
     /// element wide writes exactly one value, which is what the sequence decoder wants; a longer
@@ -644,10 +652,26 @@ internal static class TypedScalarReader
             }
 
             case DTypeKind.Map:
-                // Map is out of scope: there is no canonical form for it, so a map scalar has
-                // nowhere to go.
-                ThrowUnsupportedScalar("vortex.map");
+            {
+                // A map scalar is its entries, each a non-nullable {key, value} struct, as the
+                // reference writes one: a column of one map row is a constant since 0.95.
+                DType key = Unwrap(dtype.KeyType);
+                DType mapValue = Unwrap(dtype.ValueType);
+                for (int i = 0; i < count; i++)
+                {
+                    ScalarValue entry = value.GetListElement(i);
+                    if (entry.Kind != ScalarValueKind.List || entry.ListCount != 2)
+                    {
+                        ArraysThrow.Format(
+                            $"A map scalar's entry {i} is not a {{key, value}} pair; the wire carries {entry.Kind}.");
+                    }
+
+                    Validate(entry.GetListElement(0), key, depth + 2);
+                    Validate(entry.GetListElement(1), mapValue, depth + 2);
+                }
+
                 return;
+            }
 
             default:
                 ArraysThrow.Format($"list_value cannot be interpreted as {dtype.Kind}.");

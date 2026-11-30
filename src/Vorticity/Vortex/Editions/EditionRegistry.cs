@@ -115,7 +115,7 @@ internal static class EditionRegistry
     /// <returns>
     /// <see langword="false"/> for an id no core edition contains, which includes both the
     /// genuinely unknown and the real-but-ungated - <c>vortex.patched</c> and
-    /// <c>fastlanes.delta</c> have wire ids and belong to no edition.
+    /// <c>fastlanes.delta</c> have wire ids and belong to no core edition.
     /// </returns>
     public static bool Contains(VortexEdition edition, ComponentKind kind, string id)
     {

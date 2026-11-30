@@ -143,7 +143,7 @@ internal static class ZoneMapSchema
     /// <param name="presentStats">The stat bitset, ascending by discriminant.</param>
     /// <returns>A non-nullable struct; <c>max</c> and <c>min</c> each add a truncation-flag column.</returns>
     /// <remarks>
-    /// The corpus's <c>containers/legacy_stats_zone_map</c>, which Vortex 0.93.0 writes under
+    /// The corpus's <c>containers/legacy_stats_zone_map</c>, which Vortex writes from 0.93.0 under
     /// <c>core2025.10.0</c>, holds four such tables (i64, a nullable i32, an f64 with
     /// <c>nan_count</c>, utf8), and the layout tree test holds this derivation to the dtype the
     /// reference gives each zones child.

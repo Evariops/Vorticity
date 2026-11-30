@@ -612,6 +612,52 @@ public sealed class ChunkedConstantTests
         }
     }
 
+    /// <summary>
+    /// A constant map is a list view of {key, value} entries that keeps the map dtype, as a map read delivers one, every
+    /// row pointing at one copy of the entries: what Vortex 0.95 writes for a map column of one row.
+    /// </summary>
+    [Fact]
+    public void AConstantMapIsOneCopyOfItsEntries()
+    {
+        using DecodeHarness h = new DecodeHarness();
+        DType dtype = h.Types.Map(
+            h.Types.Utf8(Nullability.NonNullable),
+            h.Types.Primitive(PType.I64, Nullability.Nullable),
+            keysSorted: false,
+            Nullability.Nullable);
+
+        byte[] scalar = TestMetadata.ScalarList(
+            TestMetadata.ScalarList(TestMetadata.ScalarString("a"u8), TestMetadata.ScalarInt64(1)),
+            TestMetadata.ScalarList(TestMetadata.ScalarString("bb"u8), TestMetadata.ScalarNull()));
+
+        int index = Constant(h, scalar, dtype, 3);
+        CanonicalNode node = h.Node(index);
+
+        Assert.Equal(CanonicalKind.ListView, node.Kind);
+        Assert.Equal(DTypeKind.Map, node.DType.Kind);
+        CanonicalNode entries = h.Node(node.ElementsIndex);
+        Assert.Equal(CanonicalKind.Struct, entries.Kind);
+        Assert.Equal(2, entries.Length);
+        for (int row = 0; row < 3; row++)
+        {
+            Assert.Equal(0UL, BinaryPrimitives.ReadUInt64LittleEndian(node.Offsets.Span.Slice(row * 8, 8)));
+            Assert.Equal(2UL, BinaryPrimitives.ReadUInt64LittleEndian(node.Sizes.Span.Slice(row * 8, 8)));
+        }
+
+        CanonicalNode keys = h.Node(Expanded(h, entries.GetFieldIndex(0)));
+        Assert.Equal("a", Compressed.DictDecoderTests.ReadValue(keys, 0));
+        Assert.Equal("bb", Compressed.DictDecoderTests.ReadValue(keys, 1));
+        CanonicalNode values = h.Node(Expanded(h, entries.GetFieldIndex(1)));
+        Assert.Equal(1L, BinaryPrimitives.ReadInt64LittleEndian(values.Values.Span[..8]));
+        Assert.Equal(ValidityKind.Bitmap, values.Validity.Kind);
+        CanonicalNode bits = h.Node(values.Validity.CanonicalNodeIndex);
+        Assert.True(CanonicalBits.Get(bits.Bits.Span, bits.BitOffset));
+        Assert.False(CanonicalBits.Get(bits.Bits.Span, bits.BitOffset + 1));
+    }
+
+    private static int Expanded(DecodeHarness h, int index) =>
+        h.Node(index).Kind == CanonicalKind.Constant ? h.Canonical.MaterializeConstant(index) : index;
+
     [Fact]
     public void AConstantFixedSizeListRejectsTheWrongElementCount()
     {

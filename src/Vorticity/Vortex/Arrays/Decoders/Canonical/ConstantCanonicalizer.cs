@@ -29,7 +29,7 @@ internal static class ConstantCanonicalizer
     /// <param name="scalar">The value, already interpreted against the dtype's storage.</param>
     /// <returns>The new canonical node's index.</returns>
     /// <exception cref="VortexFormatException">
-    /// The scalar cannot describe the dtype, or the dtype is a Map, Union or Variant.
+    /// The scalar cannot describe the dtype, or the dtype is a Union.
     /// </exception>
     internal static int Build(
         ArrayDecodeContext context, DType dtype, int length, scoped in TypedScalar scalar) =>
@@ -118,7 +118,10 @@ internal static class ConstantCanonicalizer
                 return BuildStruct(context, dtype, length, in scalar, validity, depth);
 
             case DTypeKind.List:
-                return BuildList(context, dtype, length, in scalar, validity, depth);
+                return BuildList(context, dtype, dtype.ElementType, length, in scalar, validity, depth);
+
+            case DTypeKind.Map:
+                return BuildMap(context, dtype, length, in scalar, validity, depth);
 
             case DTypeKind.FixedSizeList:
                 return BuildFixedSizeList(context, dtype, length, in scalar, validity, depth);
@@ -301,7 +304,16 @@ internal static class ConstantCanonicalizer
         }
     }
 
-    private static int BuildList(
+    /// <summary>
+    /// Builds a constant map column as a read delivers one (<see cref="MapDecoder"/>): a list view of
+    /// <c>{key, value}</c> entries that keeps the map dtype, every row pointing at one copy of the entries.
+    /// </summary>
+    /// <remarks>
+    /// The entries' struct is composed in the decode's arena, never in the file's, as the map decoder
+    /// composes it, and the scalar is read again against the list of those structs so that each entry
+    /// is built as a struct row.
+    /// </remarks>
+    private static int BuildMap(
         ArrayDecodeContext context,
         DType dtype,
         int length,
@@ -309,8 +321,24 @@ internal static class ConstantCanonicalizer
         Validity validity,
         int depth)
     {
+        DTypeArena types = context.Types;
+        Span<int> names = [types.InternName("key"u8), types.InternName("value"u8)];
+        Span<DType> fields = [DTypeImport.Into(types, dtype.KeyType), DTypeImport.Into(types, dtype.ValueType)];
+        DType entries = types.Struct(names, fields, Nullability.NonNullable);
+        TypedScalar entryList = scalar.Retyped(types.List(entries, dtype.Nullability));
+        return BuildList(context, dtype, entries, length, in entryList, validity, depth);
+    }
+
+    private static int BuildList(
+        ArrayDecodeContext context,
+        DType dtype,
+        DType element,
+        int length,
+        scoped in TypedScalar scalar,
+        Validity validity,
+        int depth)
+    {
         CanonicalArena arena = context.Canonical;
-        DType element = dtype.ElementType;
         int k = scalar.ElementCount;
 
         int elements = BuildPeriod(context, element, in scalar, k, depth);

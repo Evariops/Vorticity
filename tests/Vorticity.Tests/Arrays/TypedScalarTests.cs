@@ -369,8 +369,12 @@ public sealed class TypedScalarTests
         Assert.Equal(VortexComponentKind.DType, error.Kind);
     }
 
+    /// <summary>
+    /// A map scalar is its entries, each a {key, value} pair, as Vortex 0.95 writes the one row of a map column it folds
+    /// to a constant: the pairs are held to the key and value dtypes.
+    /// </summary>
     [Fact]
-    public void AMapScalarIsUnsupportedBecausePhaseOneHasNoCanonicalFormForIt()
+    public void AMapScalarIsItsKeyValuePairs()
     {
         DType mapType = _types.Map(
             _types.Utf8(Nullability.NonNullable),
@@ -378,10 +382,37 @@ public sealed class TypedScalarTests
             keysSorted: false,
             Nullability.NonNullable);
 
-        byte[] message = ScalarProtobuf.SerializeValue(_store.List([_store.Int64(1)]));
-        VortexUnsupportedException error = Assert.Throws<VortexUnsupportedException>(
-            () => { _ = Read(message, mapType).ElementCount; });
-        Assert.Equal(VortexComponentKind.DType, error.Kind);
+        byte[] message = ScalarProtobuf.SerializeValue(_store.List(
+        [
+            _store.List([_store.String("a"), _store.Int64(1)]),
+            _store.List([_store.String("b"), _store.Int64(2)]),
+        ]));
+        Assert.Equal(2, Read(message, mapType).ElementCount);
+    }
+
+    [Theory]
+    [InlineData("an entry that is no pair")]
+    [InlineData("an entry of three")]
+    [InlineData("a key of the wrong kind")]
+    [InlineData("a null entry")]
+    public void AMapScalarWhoseEntriesAreNotPairsIsMalformed(string shape)
+    {
+        DType mapType = _types.Map(
+            _types.Utf8(Nullability.NonNullable),
+            _types.Primitive(PType.I64, Nullability.NonNullable),
+            keysSorted: false,
+            Nullability.NonNullable);
+
+        ScalarValue entry = shape switch
+        {
+            "an entry that is no pair" => _store.Int64(1),
+            "an entry of three" => _store.List([_store.String("a"), _store.Int64(1), _store.Int64(2)]),
+            "a key of the wrong kind" => _store.List([_store.Int64(3), _store.Int64(1)]),
+            _ => _store.Null(),
+        };
+
+        byte[] message = ScalarProtobuf.SerializeValue(_store.List([entry]));
+        Assert.Throws<VortexFormatException>(() => { _ = Read(message, mapType).ElementCount; });
     }
 
     [Fact]

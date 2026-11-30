@@ -81,14 +81,18 @@ internal partial class CanonicalArena
     };
 
     /// <summary>
-    /// The node with every dictionary or run-end node beneath it decoded: the node itself when there
-    /// is none, otherwise new records along the path down to each one, sharing everything else.
+    /// The node with every dictionary or run-end node beneath it decoded, and every decimal constant
+    /// expanded: the node itself when there is none, otherwise new records along the path down to
+    /// each one, sharing everything else.
     /// </summary>
     /// <param name="nodeIndex">Any node.</param>
     /// <returns>A node no encoded node is reachable from.</returns>
     /// <remarks>
     /// For a consumer that walks a whole tree and reads values everywhere, the writer first among
-    /// them: one pass at its door spares every pass behind it a case of its own.
+    /// them: one pass at its door spares every pass behind it a case of its own. The writers' passes
+    /// take a constant of a primitive or of a string as it comes, and a decimal one as its rows: Vortex
+    /// 0.95 writes a column of one value as a constant whatever its type, and its decimals reach a
+    /// rewrite so.
     /// </remarks>
     internal int DecodedTree(int nodeIndex) => DecodedTree(nodeIndex, depth: 1);
 
@@ -106,6 +110,9 @@ internal partial class CanonicalArena
 
             case CanonicalKind.Shredded:
                 return MaterializeShredded(nodeIndex);
+
+            case CanonicalKind.Constant when record.DType.Kind == DTypeKind.Decimal:
+                return MaterializeConstant(nodeIndex);
 
             case CanonicalKind.Struct:
                 return DecodedFields(nodeIndex, in record, depth);

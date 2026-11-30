@@ -1,6 +1,6 @@
-# Vortex Rust API, notes for the corpus generator from 0.86.1 to 0.93.0
+# Vortex Rust API, notes for the corpus generator from 0.86.1 to 0.95.0
 
-Sections 0 to 6 are verified by compiling and running against `vortex = "=0.86.1"` on rustc 1.98.1 (macOS aarch64). Section 7 says what 0.90.0 changed, verified against `=0.90.0` the same way, and the second appendix is its run. Section 8 says what 0.93.0 changed, and how its run differs from that appendix. Two runnable artefacts back these notes:
+Sections 0 to 6 are verified by compiling and running against `vortex = "=0.86.1"` on rustc 1.98.1 (macOS aarch64). Section 7 says what 0.90.0 changed, verified against `=0.90.0` the same way, and the second appendix is its run. Section 8 says what 0.93.0 changed, and how its run differs from that appendix, and section 9 what 0.95.0 changed. Two runnable artefacts back these notes:
 
 | what | how to run |
 | --- | --- |
@@ -739,6 +739,21 @@ The generator moved to 0.93.0 on 2026-11-22. The corpus came out with the same a
 - `array_session()` is gone. A `VortexSession::empty()` builds each session variable on first use, which is what `row-vectors` now does, with `vortex-session` as one more crate from the same tag.
 - `OnPairScheme` is a value with a dictionary budget, and `OnPairScheme::default()` is the former unit struct, 12 bits.
 - `api_experiments` prints what the 0.90.0 appendix records, but for the `core2025.05.0` experiment. Its default strategy, which failed with `Aggregate vortex.max not permitted by ctx`, now writes 9 628 bytes with a `vortex.stats` zone map, and error messages lose their `Other error: ` prefix.
+
+## 9. What 0.95.0 changed
+
+The generator moved to 0.95.0 on 2026-11-30, through 0.94.0, which it skipped. The corpus came out with the same 894 files and the same array, layout, extension and aggregate ids in all, identical from one run to the next, every value the same. 546 files change bytes. Their sidecars change in the header's hash, 528 of them in the `layout` line and 80 of those in their `zone_map` lines too, and no other line moves. These are the changes in the API it uses and in what the writer produces.
+
+- A column whose rows all hold one value is written as one `vortex.flat` of a `vortex.constant`, with no zone map and no chunking (`ConstantStrategy`, `vortex-layout-0.95.0/src/layouts/constant.rs:45`, wired at `vortex-file-0.95.0/src/strategy.rs:314`). 75 more files are a single flat leaf, the all-null and constant distributions and the one-row files of the type matrix among them, and the 80 that lose their zone maps are those. A map column of one row is a constant whose scalar is a map, and a decimal column of one value a decimal constant, which Vorticity's reader and writer now take.
+- The compressor competes more schemes (`vortex-btrblocks-0.95.0/src/session.rs:58`): run-end and sparse over booleans, a dictionary over decimals, sparse over fixed-size lists, and the integer dictionary over chunks the dictionary layout rejects. A sparse array picks its fill by majority. A column of identifiers that is mostly one value is now a sparse `vortex.fixed_size_list`, a domain Vorticity's sparse decoder now covers, and some string columns are FSST where they were OnPair.
+- A `vortex.zoned` layout stores its aggregate specs as the `vortex.expr.AggregateFn` message, whose `metadata` it writes even empty (`12 00`), where 0.93.0 wrote a message of its own and omitted empty options (`vortex-layout-0.95.0/src/layouts/zoned/mod.rs:525`). The field numbers are the same, and either release reads the other's.
+- `vortex.alprd` writes its patches' chunk offsets, a fifth child that 0.93.0 left out and reads when present (`vortex-alp-0.95.0/src/alp_rd/mod.rs:73`).
+- `Stat` lives in `vortex::array::stats` (`vortex-array-0.95.0/src/stats/stat.rs:40`), since 0.94.0 moved the expressions into `vortex-expr`.
+- An extension declares its storage dtype, so `ExtDType::try_new` takes the metadata and the outer nullability alone (`vortex-array-0.95.0/src/dtype/extension/typed.rs:73`), and `try_from_storage` takes a storage dtype to check.
+- A decimal array holds its values at the canonical width of its precision only, and `DecimalArray::new` and `try_new` take an `ExecutionCtx` to check the valid values against the precision (`vortex-array-0.95.0/src/arrays/decimal/array.rs:318`). `row-vectors` therefore builds its precision-7 case from i64 values through `DecimalArray::from_iter`, which narrows them to i32, and the null slot of its nullable case holds `i32::MAX`. The vectors come out byte-identical.
+- `TemporalMetadata` gains `Duration`, the `vortex.duration` extension, which only the `UNSTABLE` edition declares (`vortex-edition-0.95.0/src/declarations/unstable/mod.rs:34`). No corpus column is one.
+- `vortex-parquet-variant` is built on the 60 family of arrow-rs, so the shredded-variant example takes `arrow-array`, `arrow-schema` and `parquet-variant-compute` at 60.2.0.
+- `fastlanes` moves from 0.7.2 to 0.8.3 underneath. Its transposition and its packing order keep the same formulas (`fastlanes-0.8.3/src/transpose/mod.rs:225`, `src/lib.rs:30`), and the corpus reads back value for value.
 
 ## Appendix — recorded output of `cargo run --release --example api_experiments`, at 0.86.1
 
