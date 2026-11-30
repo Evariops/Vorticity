@@ -120,13 +120,12 @@ internal sealed class DeltaDecoder : ArrayDecoder
         // Only the rows asked for are materialized, not the whole decoded run: a delta node of a
         // million rows asked for one batch has no reason to produce a million values.
         //
-        // The zero fill stays even though the loop below writes every element of the window. A
-        // buffer of this size comes back from the pool with its pages already faulted, so the fill
-        // is not a page-fault pass but a sequential prefetch of memory the untranspose loop is about
-        // to rewrite, and skipping it trades that for a cold miss per row. Only allocations too
-        // large for the pool, which get fresh pages on every scan, are worth leaving uninitialized:
-        // the rule is the size, not the encoding.
-        VortexBuffer output = CompressedValues.Allocate(
+        // Left uninitialized: the loop below writes every value of the window. A zero fill once
+        // stood in for a prefetch of the output, when every value was copied out through the
+        // permutation to scattered places; whole blocks of every width now write each lane's sums
+        // as a run, and the fill was a pass more, 5 % of a decode of 8-bit blocks and 41 % of one
+        // of 64-bit blocks.
+        VortexBuffer output = CompressedValues.AllocateUninitialized(
             context, ArrayDecodeContext.CheckedMultiply(count, width, Id), width, Id, out Span<byte> destination);
 
         int within = first - (firstBlock * BlockSize);

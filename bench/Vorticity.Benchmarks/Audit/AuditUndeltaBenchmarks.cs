@@ -46,4 +46,13 @@ public class AuditUndeltaBenchmarks
         DeltaDecoder.Undelta(_bases, _deltas, _output, Width, _lanes, 0, Values);
         return _output[^1];
     }
+
+    /// <summary>As <see cref="Undelta"/>, the output zeroed first, as a block allocated cleared is, by value.</summary>
+    [Benchmark(OperationsPerInvoke = Values)]
+    public byte Cleared()
+    {
+        _output.AsSpan().Clear();
+        DeltaDecoder.Undelta(_bases, _deltas, _output, Width, _lanes, 0, Values);
+        return _output[^1];
+    }
 }
