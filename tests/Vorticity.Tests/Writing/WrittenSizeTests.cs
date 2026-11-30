@@ -71,8 +71,15 @@ public sealed class WrittenSizeTests
     /// The 878 files before them rewrite in the same 10 325 296 bytes, and the whole corpus moved to
     /// 0.6420. The headroom is the same 0.0025.
     /// </para>
+    /// <para>
+    /// Raised from 0.6445 when the corpus moved to Vortex 0.95.0, whose writer is the one that got
+    /// smaller: the same 894 files in 16 532 353 bytes, 68 220 fewer than 0.93.0's 16 600 573, a column
+    /// of one value written as a flat constant with no zone map among them. This writer rewrites them
+    /// in 10 658 440 bytes, 128 more than the 10 658 312 it wrote from 0.93.0's, and the ratio moved
+    /// from 0.6420 to 0.6447. The headroom is the same 0.0025.
+    /// </para>
     /// </remarks>
-    private const double CorpusCeiling = 0.6445;
+    private const double CorpusCeiling = 0.6472;
 
     /// <summary>How many of the worst offenders to name, so the number is actionable.</summary>
     private const int Worst = 12;

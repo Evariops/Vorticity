@@ -26,7 +26,10 @@ namespace Vorticity.Tests.Layouts;
 public sealed class StatsLayoutForgedTests
 {
     /// <summary>A fully decodable file whose bytes contain <c>vortex.zoned</c> exactly once.</summary>
-    private const string SourceId = "distributions/all_null_i64_r1024";
+    /// <remarks>
+    /// Not the all-null column it was: Vortex 0.95 writes a column of one value as a flat constant, with no zone map.
+    /// </remarks>
+    private const string SourceId = "distributions/mostly_null_i64_r1024";
 
     [Fact]
     public async Task ForgingZonedIntoStatsKeepsTheFileReadable()
