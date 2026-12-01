@@ -398,7 +398,11 @@ internal sealed class FilterEvaluator
             {
                 int next = (int)((order >> (4 * place)) & 15);
                 int few = evaluated / (Costly(conjuncts[next]) ? CostlyOpenDivisor : CheapOpenDivisor);
-                int open = OpenUpTo(destination, Trilean.False, few);
+
+                // The rows left open, counted already: the first conjunct's by its count of false states, each next's by
+                // the conjunction that counts them as it combines. Counted again here, they took a pass over every state
+                // when few were open, the case a selective first conjunct makes.
+                int open = evaluated - ruledOut;
                 if (open == 0)
                 {
                     break;
