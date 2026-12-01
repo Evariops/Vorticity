@@ -1,7 +1,7 @@
 // What a Bloom index pays a row of a fixed-width column as a writer feeds it: each valid value hashed and its hash
 // gathered into its block's set.
 //
-// 65,536 64-bit integers drawn among 4,096, fed a block of 8,192 rows at a time, no null or one row in eight null.
+// 65,536 64-bit integers drawn among 4,096 or 1,048,576, fed a block of 8,192 rows at a time, no null or one row in eight null.
 using System;
 using System.Runtime.InteropServices;
 
@@ -26,6 +26,10 @@ public class AuditBloomFixedBenchmarks
     private CanonicalArena _arena = null!;
     private int _node;
 
+    /// <summary>The values drawn among: few, or about as many as rows.</summary>
+    [Params(4_096, 1 << 20)]
+    public int Distinct { get; set; } = 4_096;
+
     /// <summary>Whether one row in eight is null.</summary>
     [Params(false, true)]
     public bool Nulls { get; set; }
@@ -41,7 +45,7 @@ public class AuditBloomFixedBenchmarks
         Span<long> values = MemoryMarshal.Cast<byte, long>(bytes);
         for (int i = 0; i < Rows; i++)
         {
-            values[i] = random.Next(4_096) * 1_000_003L;
+            values[i] = random.Next(Distinct) * 1_000_003L;
         }
 
         Validity validity = Validity.NonNullable;
