@@ -1,4 +1,6 @@
 using System;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.IO;
@@ -150,7 +152,18 @@ internal static class SplitExecution
         }
 
         int origin = (int)split.Start;
-        for (int i = 0; i < count; i++)
+        int i = 0;
+        if (Vector256.IsHardwareAccelerated)
+        {
+            Vector256<int> by = Vector256.Create(origin);
+            ref int at = ref MemoryMarshal.GetReference(indices);
+            for (; i <= count - Vector256<int>.Count; i += Vector256<int>.Count)
+            {
+                (Vector256.LoadUnsafe(ref at, (nuint)i) + by).StoreUnsafe(ref at, (nuint)i);
+            }
+        }
+
+        for (; i < count; i++)
         {
             indices[i] += origin;
         }

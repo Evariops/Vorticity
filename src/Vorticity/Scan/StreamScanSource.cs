@@ -396,18 +396,44 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
     /// The rows of a batch from <paramref name="start"/> that the ascending <paramref name="taken"/> positions, all inside
     /// the batch, do not ask for, their states set false; the taken rows' states left as they are.
     /// </summary>
+    /// <remarks>
+    /// The taken rows' states held aside a block of them at a time, the batch's set false at once, and theirs put back:
+    /// a step a taken row and a fill, where a compare a row of the batch.
+    /// </remarks>
     internal static void LeaveOutUntaken(Span<byte> states, ReadOnlySpan<long> taken, long start)
     {
-        for (int row = 0, next = 0; row < states.Length; row++)
+        if (taken.Length == states.Length)
         {
-            if (next < taken.Length && taken[next] == start + row)
+            // Every row taken: nothing left out.
+            return;
+        }
+
+        Span<byte> held = stackalloc byte[256];
+        int from = 0;
+        while (from < taken.Length)
+        {
+            // A block of taken rows held, the rows below the next block's first cleared, the block's put back.
+            int count = Math.Min(held.Length, taken.Length - from);
+            ReadOnlySpan<long> block = taken.Slice(from, count);
+            for (int k = 0; k < count; k++)
             {
-                next++;
+                held[k] = states[(int)(block[k] - start)];
             }
-            else
+
+            int clearFrom = from == 0 ? 0 : (int)(taken[from - 1] - start) + 1;
+            int clearTo = from + count < taken.Length ? (int)(taken[from + count] - start) : states.Length;
+            states[clearFrom..clearTo].Fill(Trilean.False);
+            for (int k = 0; k < count; k++)
             {
-                states[row] = Trilean.False;
+                states[(int)(block[k] - start)] = held[k];
             }
+
+            from += count;
+        }
+
+        if (taken.IsEmpty)
+        {
+            states.Fill(Trilean.False);
         }
     }
 
