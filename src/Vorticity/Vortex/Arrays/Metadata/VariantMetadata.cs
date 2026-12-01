@@ -1,6 +1,8 @@
 using System;
 
 using Vorticity.Serialization.Protobuf;
+using Vorticity.Types;
+using Vorticity.Types.Serialization;
 
 namespace Vorticity.Arrays.Metadata;
 
@@ -70,6 +72,15 @@ internal readonly struct VariantMetadata : IEquatable<VariantMetadata>
             writer.WriteBytes(1, shredded);
         }
     }
+
+    /// <summary>
+    /// Writes the message body of a metadata whose shredded child is of <paramref name="shredded"/>, the dtype serialized in
+    /// place: the bytes <see cref="Write"/> writes of its <see cref="ShreddedDType"/>, without them as an array first.
+    /// </summary>
+    /// <param name="writer">Writer to append to; must be passed by reference.</param>
+    /// <param name="shredded">The shredded child's dtype.</param>
+    /// <exception cref="ArgumentException"><paramref name="shredded"/> is <c>default(DType)</c>.</exception>
+    public static void WriteShredded(ref ProtoWriter writer, DType shredded) => DTypeProtobuf.WriteField(ref writer, 1, shredded);
 
     /// <inheritdoc/>
     public bool Equals(VariantMetadata other) =>

@@ -105,6 +105,10 @@ internal static class VariantShredder
         private int _rows;
         private DTypeArena _types = null!;
 
+        // The arena the tree's dtypes are made in when the shredding writes the chunk itself (PrepareLeaves, Write): kept from
+        // one chunk to the next and emptied as each begins, when no dtype of the chunk before is held any more.
+        private DTypeArena? _ownTypes;
+
         /// <summary>
         /// A shredding of <paramref name="plan"/>. With <paramref name="ranged"/>, one whose rows another shredding of the plan
         /// takes ranges of once they are all in (<see cref="Index"/>, <see cref="AppendRange"/>): its nodes keep what a range
@@ -200,6 +204,7 @@ internal static class VariantShredder
             _reshaped = false;
             _replay.Clear();
             _root.Clear(store);
+            _ownTypes?.Clear();
             if (_root is ObjectGroup keys)
             {
                 keys.Count(bounds);
@@ -233,6 +238,7 @@ internal static class VariantShredder
             // Rows in a run of the same metadata share its dictionary, which each object node looks its keys up in once: a run
             // a source's rows, which the slice's sort keeps together.
             ReadOnlySpan<byte> previous = default;
+            VariantDictionary dictionary = default;
             int epoch = _epoch;
             bool started = false;
 
@@ -290,6 +296,7 @@ internal static class VariantShredder
                     started = true;
                     epoch++;
                     previous = metadataBytes;
+                    dictionary = VariantDictionary.Read(metadataBytes);
                 }
 
                 if (epoch == lastEpoch && bytes.SequenceEqual(lastValue))
@@ -311,7 +318,6 @@ internal static class VariantShredder
                     runCount = 0;
                 }
 
-                VariantDictionary dictionary = VariantDictionary.Read(metadataBytes);
                 _replay.Begin();
                 _root.Present(in dictionary, epoch, bytes, row);
                 lastEpoch = _replay.Whole ? epoch : -1;
@@ -454,6 +460,7 @@ internal static class VariantShredder
                 ViewValues metadataValues = new ViewValues(arena.GetNode(ArrayBlobWriter.Materialize(arena, metadata)));
                 ViewValues values = residual < 0 ? default : new ViewValues(arena.GetNode(residual));
                 ReadOnlySpan<byte> previous = default;
+                VariantDictionary dictionary = default;
                 int epoch = _epoch;
                 bool started = false;
                 for (int w = 0; w < words; w++)
@@ -478,9 +485,9 @@ internal static class VariantShredder
                             started = true;
                             epoch++;
                             previous = metadataBytes;
+                            dictionary = VariantDictionary.Read(metadataBytes);
                         }
 
-                        VariantDictionary dictionary = VariantDictionary.Read(metadataBytes);
                         _replay.Begin();
                         root.TakeKept(in dictionary, epoch, bytes, offset + at);
                     }
@@ -709,7 +716,7 @@ internal static class VariantShredder
 
             // The dtypes of the structs the list asks about are made in the arena the blob is grafted in (WriteGrafted): a
             // struct keeps its dtype, and no other arena takes it as a field.
-            _types = new DTypeArena();
+            _types = _ownTypes ??= new DTypeArena();
             ListVariant(_root, encodesValidity);
             return _jobCount;
         }
@@ -807,8 +814,9 @@ internal static class VariantShredder
                 return;
             }
 
-            // A dtype arena takes no two writers: the leaf's node is made in one of its own.
-            DTypeArena types = new DTypeArena();
+            // A dtype arena takes no two writers: the leaf.s node is made in the workspace.s, emptied for it.
+            DTypeArena types = work.LeafTypes;
+            types.Clear();
             CanonicalArena leaves = work.Leaves;
             bool encodes = work.EncodesValidity;
             encodings.Clear();
@@ -951,12 +959,13 @@ internal static class VariantShredder
                 throw new InvalidOperationException($"A leaf the blob comes to was not written: {Describe(kind, group)}.");
             }
 
-            // Its buffers past the blob's: the leaf's own the first time, the blob's then, copies of them each time the rows'
-            // metadata is named again, which comes after.
+            // Its buffers past the blob's: the leaf's own the first time, the blob's then, and the same bytes again, not rented,
+            // each time the rows' metadata is named again, which comes after: the blob copies every buffer it holds before it
+            // gives the first back.
             int shift = blob.Buffers.Count;
             for (int i = 0; i < made.Buffers.Count; i++)
             {
-                blob.Buffers.Add(job.Same is null ? made.Buffers[i] : Copied(made.Buffers[i]));
+                blob.Buffers.Add(job.Same is null ? made.Buffers[i] : made.Buffers[i].Alias());
             }
 
             made.Taken = true;
@@ -968,19 +977,6 @@ internal static class VariantShredder
             int budget = VortexLimits.MaxFlatBufferTables;
             FlatBufferTable root = FlatBufferTable.Root(made.Tree.AsSpan(0, made.TreeLength), ref budget);
             return Regraft(blob.Builder, encodings, root, made.Ids, shift, depth: 1);
-        }
-
-        /// <summary>A pending buffer of bytes of its own, copied from <paramref name="pending"/>'s: a view or zeros as they are.</summary>
-        private static ArrayBlobWriter.PendingBuffer Copied(ArrayBlobWriter.PendingBuffer pending)
-        {
-            if (pending.Bytes is null || pending.Length == 0)
-            {
-                return pending;
-            }
-
-            Block<byte> bytes = Blocks.Rent<byte>(pending.Length);
-            pending.CopyTo(bytes.AsSpan(0, pending.Length));
-            return new ArrayBlobWriter.PendingBuffer(bytes, pending.Length, pending.AlignmentExponent, rented: true);
         }
 
         /// <summary>
@@ -1025,7 +1021,7 @@ internal static class VariantShredder
         /// </summary>
         internal ArrayBlobWriter.BlobLease Write(ArrayBlobWriter.Workspace blob, EncodingDictionary encodings, bool compress)
         {
-            _types = new DTypeArena();
+            _types = _ownTypes ??= new DTypeArena();
             return Written(blob, encodings, compress);
         }
 
@@ -1283,7 +1279,17 @@ internal static class VariantShredder
             work.Buffers.Clear();
             Whole = work.Whole;
             PastNamed = work.PastNamed;
-            Ids = [.. encodings.Ids];
+            // The ids its tree names by index, in an array kept from one chunk to the next.
+            IReadOnlyList<string> ids = encodings.Ids;
+            if (Ids.Length < ids.Count)
+            {
+                Ids = new string[Math.Max(ids.Count, 2 * Ids.Length)];
+            }
+
+            for (int i = 0; i < ids.Count; i++)
+            {
+                Ids[i] = ids[i];
+            }
             Taken = false;
             Done = true;
         }
@@ -1833,6 +1839,10 @@ internal static class VariantShredder
         private int[] _written = [];
         private int _writtenCount = -1;
         private DType? _type;
+
+        // The names and dtypes of the fields its dtype is made of, kept from one chunk to the next.
+        private string[] _typeNames = [];
+        private DType[] _typeFields = [];
 
         internal ObjectGroup(VariantShredding plan)
         {
@@ -2549,8 +2559,14 @@ internal static class VariantShredder
             }
 
             int count = WrittenCount;
-            DType[] fields = new DType[count];
-            string[] names = new string[count];
+            if (_typeNames.Length < count)
+            {
+                _typeNames = new string[_plan.Keys.Count];
+                _typeFields = new DType[_plan.Keys.Count];
+            }
+
+            Span<string> names = _typeNames.AsSpan(0, count);
+            Span<DType> fields = _typeFields.AsSpan(0, count);
             for (int i = 0; i < count; i++)
             {
                 names[i] = _plan.Keys[_written[i]].Name;

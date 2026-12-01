@@ -2670,7 +2670,7 @@ internal static class ArrayBlobWriter
         }
 
         return Node(
-            blob, encodings, "vortex.variant"u8, VariantBytes(blob, DTypeProtobuf.Serialize(tree)), written, []);
+            blob, encodings, "vortex.variant"u8, VariantBytes(blob, tree), written, []);
     }
 
     /// <summary>
@@ -2744,11 +2744,10 @@ internal static class ArrayBlobWriter
         return true;
     }
 
-    private static ReadOnlySpan<byte> VariantBytes(Workspace blob, byte[] shreddedDType)
+    private static ReadOnlySpan<byte> VariantBytes(Workspace blob, DType shredded)
     {
         ref ProtoWriter writer = ref blob.Metadata();
-        VariantMetadata value = new VariantMetadata(shreddedDType);
-        VariantMetadata.Write(ref writer, in value);
+        VariantMetadata.WriteShredded(ref writer, shredded);
         return writer.WrittenSpan;
     }
 
@@ -3132,6 +3131,15 @@ internal static class ArrayBlobWriter
             Rented = false;
         }
 
+        private PendingBuffer(byte[] bytes, int offset, int length, int alignmentExponent)
+        {
+            _bytes = bytes;
+            Offset = offset;
+            Length = length;
+            AlignmentExponent = alignmentExponent;
+            Rented = false;
+        }
+
         private PendingBuffer(int length)
         {
             _zeros = true;
@@ -3157,6 +3165,13 @@ internal static class ArrayBlobWriter
 
         /// <summary>Whether <c>Write</c> must hand <see cref="Bytes"/> back to the pool.</summary>
         internal bool Rented { get; }
+
+        /// <summary>
+        /// The same bytes again, not rented: a buffer a blob names twice, whose bytes the first one gives back once the blob
+        /// has copied both (<see cref="ArrayBlobWriter.Assemble"/>, then <see cref="Workspace.Discard"/>). A view or zeros
+        /// are what they are.
+        /// </summary>
+        internal PendingBuffer Alias() => _bytes is null ? this : new PendingBuffer(_bytes, Offset, Length, AlignmentExponent);
 
         /// <summary>Writes the buffer into <paramref name="destination"/>, exactly <see cref="Length"/> bytes of it.</summary>
         internal void CopyTo(Span<byte> destination)
@@ -3404,12 +3419,19 @@ internal static class ArrayBlobWriter
 
         private CanonicalArena? _leaves;
         private VariantShredder.Shredding?[]? _shreddings;
+        private DTypeArena? _leafTypes;
 
         /// <summary>
         /// The arena a shredded chunk lays each of its typed columns out in, alone, while the blob writes it, and empties
         /// before the next (<see cref="VariantShredder"/>).
         /// </summary>
         internal CanonicalArena Leaves => _leaves ??= new CanonicalArena(64, Account);
+
+        /// <summary>
+        /// The arena the node of a leaf of a shredded chunk written apart makes its dtypes in, emptied by each leaf: a lane
+        /// writes one leaf at a time, and nothing of a leaf's dtypes outlives it (<see cref="VariantShredder.Shredding.WriteLeafApart"/>).
+        /// </summary>
+        internal DTypeArena LeafTypes => _leafTypes ??= new DTypeArena();
 
         /// <summary>
         /// The nodes of shredding <paramref name="plan"/>, which the workspace keeps from one chunk it shreds to the next
