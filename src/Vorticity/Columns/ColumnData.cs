@@ -38,6 +38,41 @@ internal static class ColumnData
     private static unsafe bool IsAligned(ReadOnlySpan<byte> values) =>
         ((nuint)Unsafe.AsPointer(ref MemoryMarshal.GetReference(values)) & (ValuesAlignment - 1)) == 0;
 
+    /// <summary>Whether a primitive node's value bytes are read as they lie, as <see cref="Values(CanonicalArena, int)"/> reads them.</summary>
+    internal static bool IsDirect(ReadOnlySpan<byte> values) => IsAligned(values);
+
+    /// <summary>
+    /// The value of row <paramref name="index"/> of <paramref name="column"/>: from its bytes held where they lie, or through
+    /// the node where they are not.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static T At<T, TColumn>(scoped in Column<TColumn> column, int index)
+        where T : unmanaged =>
+        column.Direct.IsEmpty ? Values<T>(column.Arena, column.Node)[index] : MemoryMarshal.Cast<byte, T>(column.Direct)[index];
+
+    /// <summary>
+    /// Whether row <paramref name="index"/> of <paramref name="column"/> holds a value, from the validity held with its
+    /// bytes where they are, through the node otherwise.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="index"/> is not a row of the column.</exception>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool IsValidAt<TColumn>(scoped in Column<TColumn> column, int index)
+    {
+        if (column.Direct.IsEmpty)
+        {
+            return ArenaWords.IsValid(column.Arena, column.Node, index);
+        }
+
+        if ((uint)index >= (uint)column.DirectLength)
+        {
+            throw new ArgumentOutOfRangeException(nameof(index), index, $"The column has {column.DirectLength} rows.");
+        }
+
+        ReadOnlySpan<byte> bits = column.DirectBits;
+        int bit = column.DirectBitOffset + index;
+        return bits.IsEmpty || ((bits[bit >> 3] >> (bit & 7)) & 1) != 0;
+    }
+
     /// <summary>
     /// Copies a node's values into an aligned block of its arena and repoints the node at it, once:
     /// a buffer read in place from a segment is only as aligned as the file laid the segment out.

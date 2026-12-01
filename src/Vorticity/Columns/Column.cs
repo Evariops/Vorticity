@@ -28,7 +28,38 @@ public readonly ref struct Column<T>
         }
 
         Node = node;
+
+        // A primitive column's values and validity as they lie, for the indexers to read a row with no lookup of the node:
+        // each row through the arena read the node's record, its kind and its buffer's alignment, and its validity's.
+        ref readonly CanonicalRecord record = ref arena.RecordRef(node);
+        Validity validity = record.Validity;
+        if (record.Kind == CanonicalKind.Primitive && validity.Kind != ValidityKind.AllInvalid && ColumnData.IsDirect(record.BufferA.Span))
+        {
+            Direct = record.BufferA.Span;
+            DirectLength = record.Length;
+            if (!validity.IsAllValid)
+            {
+                ref readonly CanonicalRecord bits = ref arena.RecordRef(validity.CanonicalNodeIndex);
+                DirectBits = bits.BufferA.Span;
+                DirectBitOffset = bits.BitOffset;
+            }
+        }
     }
+
+    /// <summary>
+    /// The value bytes of a primitive column held where they lie, aligned, which an indexer reads; empty where they must
+    /// first be decoded or realigned (<see cref="ColumnData.Values(CanonicalArena, int)"/>), or where every row is null.
+    /// </summary>
+    internal ReadOnlySpan<byte> Direct { get; }
+
+    /// <summary>The rows of a column whose values are <see cref="Direct"/>.</summary>
+    internal int DirectLength { get; }
+
+    /// <summary>The validity bits of a column whose values are <see cref="Direct"/>, from <see cref="DirectBitOffset"/>; empty when every row holds a value.</summary>
+    internal ReadOnlySpan<byte> DirectBits { get; }
+
+    /// <summary>The bit of row 0 in <see cref="DirectBits"/>.</summary>
+    internal int DirectBitOffset { get; }
 
     internal CanonicalArena Arena { get; }
 
