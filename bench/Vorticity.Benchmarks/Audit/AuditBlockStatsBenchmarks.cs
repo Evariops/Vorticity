@@ -25,6 +25,7 @@ public class AuditBlockStatsBenchmarks
     private int _nullable;
     private int _doubles;
     private int _floats;
+    private int _longColumn;
 
     /// <summary>Draws the values.</summary>
     [GlobalSetup]
@@ -68,6 +69,9 @@ public class AuditBlockStatsBenchmarks
 
         _doubles = _arena.AddPrimitive(types.Primitive(Types.PType.F64, Types.Nullability.NonNullable), Values, Arrays.Validity.NonNullable, Types.PType.F64, doubles);
         _floats = _arena.AddPrimitive(types.Primitive(Types.PType.F32, Types.Nullability.NonNullable), Values, Arrays.Validity.NonNullable, Types.PType.F32, floats);
+        Buffers.VortexBuffer longs = _arena.Allocate(Values * 8, 8, out Span<byte> longBytes);
+        _longs.AsSpan().CopyTo(System.Runtime.InteropServices.MemoryMarshal.Cast<byte, long>(longBytes));
+        _longColumn = _arena.AddPrimitive(types.Primitive(Types.PType.I64, Types.Nullability.NonNullable), Values, Arrays.Validity.NonNullable, Types.PType.I64, longs);
     }
 
     /// <summary>The bit widths of a block of 8,192 nullable ints, its nulls counted.</summary>
@@ -85,6 +89,15 @@ public class AuditBlockStatsBenchmarks
     {
         BlockStats stats = default;
         BlockStatsPass.Accumulate(_arena, _doubles, 0, Values, ref stats);
+        return stats.Rows;
+    }
+
+    /// <summary>The statistics of a block of 8,192 longs: their order, bounds, runs and widths.</summary>
+    [Benchmark(OperationsPerInvoke = Values)]
+    public double LongStats()
+    {
+        BlockStats stats = default;
+        BlockStatsPass.Accumulate(_arena, _longColumn, 0, Values, ref stats);
         return stats.Rows;
     }
 
