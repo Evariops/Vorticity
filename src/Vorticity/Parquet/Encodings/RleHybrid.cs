@@ -682,8 +682,9 @@ internal static class RleHybridEncoder
             }
             else
             {
+                // Into the rest of the destination, which the runs after this one write over.
                 ReadOnlySpan<uint> words = System.Runtime.InteropServices.MemoryMarshal.Cast<T, uint>(_values.Slice(start, count));
-                BitPacking.Pack32(words, bitWidth, body);
+                BitPacking.Pack32(words, bitWidth, _destination[Written..]);
             }
 
             // The values that pad the last group are zero.

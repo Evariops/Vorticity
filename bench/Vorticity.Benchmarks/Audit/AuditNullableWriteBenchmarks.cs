@@ -1,7 +1,8 @@
 // What a Parquet write pays a nullable column's values: each page's values of the rows that hold one packed back to back
-// in their PLAIN form, the null rows' left out. A UUID's sixteen bytes, and a boolean's bit.
+// in their PLAIN form, the null rows' left out, then encoded. A UUID's sixteen bytes and a boolean's bit, PLAIN, and a
+// long's deltas, DELTA_BINARY_PACKED (timestamps of a second or so apart).
 //
-// 262,144 rows, one in ten null, PLAIN, uncompressed, into a sink that keeps nothing.
+// 262,144 rows, one in ten null, uncompressed, into a sink that keeps nothing.
 #pragma warning disable VX0003 // The encoding hints are experimental.
 using System;
 using System.Collections.Generic;
@@ -25,6 +26,7 @@ public partial class AuditNullableWriteBenchmarks
 
     private Ident[] _idents = [];
     private Flag[] _flags = [];
+    private Stamp[] _stamps = [];
 
     /// <summary>A UUID or none.</summary>
     [VortexRecord]
@@ -34,6 +36,10 @@ public partial class AuditNullableWriteBenchmarks
     [VortexRecord]
     public partial record struct Flag(bool? On);
 
+    /// <summary>A count of microseconds or none.</summary>
+    [VortexRecord]
+    public partial record struct Stamp(long? At);
+
     /// <summary>Draws the rows.</summary>
     [GlobalSetup]
     public void Setup()
@@ -41,35 +47,43 @@ public partial class AuditNullableWriteBenchmarks
         Random random = new Random(257);
         _idents = new Ident[Rows];
         _flags = new Flag[Rows];
+        _stamps = new Stamp[Rows];
         byte[] bytes = new byte[16];
+        long at = 1_700_000_000_000_000;
         for (int i = 0; i < Rows; i++)
         {
             bool none = random.Next(10) == 0;
             random.NextBytes(bytes);
+            at += random.Next(2_000_000);
             _idents[i] = new Ident(none ? null : new Guid(bytes));
             _flags[i] = new Flag(none ? null : random.Next(2) == 0);
+            _stamps[i] = new Stamp(none ? null : at);
         }
     }
 
     /// <summary>The UUIDs written: a row.</summary>
     [Benchmark(OperationsPerInvoke = Rows)]
-    public Task Uuids() => WriteAsync(_idents, "Id");
+    public Task Uuids() => WriteAsync(_idents, "Id", ParquetEncodingHint.Plain);
 
     /// <summary>The booleans written: a row.</summary>
     [Benchmark(OperationsPerInvoke = Rows)]
-    public Task Booleans() => WriteAsync(_flags, "On");
+    public Task Booleans() => WriteAsync(_flags, "On", ParquetEncodingHint.Plain);
 
     /// <summary>The booleans written in the encoding the writer prices lower, RLE or PLAIN: a row.</summary>
     [Benchmark(OperationsPerInvoke = Rows)]
-    public Task BooleansPriced() => WriteAsync(_flags, null);
+    public Task BooleansPriced() => WriteAsync(_flags, null, ParquetEncodingHint.Auto);
 
-    private static async Task WriteAsync<TRecord>(TRecord[] rows, string? column)
+    /// <summary>The longs written as their deltas: a row.</summary>
+    [Benchmark(OperationsPerInvoke = Rows)]
+    public Task LongDeltas() => WriteAsync(_stamps, "At", ParquetEncodingHint.DeltaBinaryPacked);
+
+    private static async Task WriteAsync<TRecord>(TRecord[] rows, string? column, ParquetEncodingHint hint)
         where TRecord : IVortexRecord<TRecord>
     {
         ParquetWriteOptions options = new ParquetWriteOptions
         {
             Compression = ParquetCompression.Uncompressed,
-            Hints = column is null ? null : new Dictionary<string, ParquetEncodingHint> { [column] = ParquetEncodingHint.Plain },
+            Hints = column is null ? null : new Dictionary<string, ParquetEncodingHint> { [column] = hint },
         };
         await using ParquetFileWriter writer = VortexSession.Default.CreateParquetWriter(PipeWriter.Create(Stream.Null), TRecord.Schema, options);
         await writer.WriteAsync<TRecord>(rows, CancellationToken.None).ConfigureAwait(false);

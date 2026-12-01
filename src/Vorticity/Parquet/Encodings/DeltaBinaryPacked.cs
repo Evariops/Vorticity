@@ -131,13 +131,37 @@ internal static class DeltaBinaryPacked
         return last;
     }
 
-    /// <summary><see cref="RunningSums(ReadOnlySpan{uint}, uint, uint, Span{int})"/> of 64-bit values, four a vector.</summary>
+    /// <summary>
+    /// <see cref="RunningSums(ReadOnlySpan{uint}, uint, uint, Span{int})"/> of 64-bit values, eight a vector where 512-bit
+    /// vectors are the machine's, else four: the sum carried from one vector to the next is the only chain.
+    /// </summary>
     internal static ulong RunningSums(ReadOnlySpan<ulong> deltas, ulong minimum, ulong last, Span<long> destination)
     {
         int i = 0;
         ref ulong delta = ref MemoryMarshal.GetReference(deltas);
         ref long into = ref MemoryMarshal.GetReference(destination);
-        if (Vector256.IsHardwareAccelerated && deltas.Length >= Vector256<ulong>.Count)
+        if (Vector512.IsHardwareAccelerated && deltas.Length >= Vector512<ulong>.Count)
+        {
+            Vector512<ulong> carry = Vector512.Create(last);
+            Vector512<ulong> step = Vector512.Create(minimum);
+            Vector512<ulong> one = Vector512.Create(0UL, ~0UL, ~0UL, ~0UL, ~0UL, ~0UL, ~0UL, ~0UL);
+            Vector512<ulong> two = Vector512.Create(0UL, 0UL, ~0UL, ~0UL, ~0UL, ~0UL, ~0UL, ~0UL);
+            Vector512<ulong> four = Vector512.Create(0UL, 0UL, 0UL, 0UL, ~0UL, ~0UL, ~0UL, ~0UL);
+            for (; i <= deltas.Length - Vector512<ulong>.Count; i += Vector512<ulong>.Count)
+            {
+                Vector512<ulong> x = Vector512.LoadUnsafe(ref delta, (nuint)i) + step;
+                x += Vector512.Shuffle(x, Vector512.Create(0UL, 0, 1, 2, 3, 4, 5, 6)) & one;
+                x += Vector512.Shuffle(x, Vector512.Create(0UL, 0, 0, 1, 2, 3, 4, 5)) & two;
+                x += Vector512.Shuffle(x, Vector512.Create(0UL, 0, 0, 0, 0, 1, 2, 3)) & four;
+                x += carry;
+                x.AsInt64().StoreUnsafe(ref into, (nuint)i);
+                carry = Vector512.Shuffle(x, Vector512.Create(7UL));
+            }
+
+            last = carry.ToScalar();
+        }
+
+        if (Vector256.IsHardwareAccelerated && deltas.Length - i >= Vector256<ulong>.Count)
         {
             Vector256<ulong> carry = Vector256.Create(last);
             Vector256<ulong> step = Vector256.Create(minimum);
@@ -645,7 +669,7 @@ internal static class DeltaBinaryPacked
             int bytes = values.Length / 8 * width;
             if (!_measure)
             {
-                BitPacking.Pack32(values, width, _destination.Slice(Position, bytes));
+                BitPacking.Pack32(values, width, _destination[Position..]);
             }
 
             Position += bytes;
@@ -656,7 +680,7 @@ internal static class DeltaBinaryPacked
             int bytes = values.Length / 8 * width;
             if (!_measure)
             {
-                BitPacking.Pack64(values, width, _destination.Slice(Position, bytes));
+                BitPacking.Pack64(values, width, _destination[Position..]);
             }
 
             Position += bytes;

@@ -87,7 +87,7 @@ internal static class Alp
             Span<uint> deltas = MemoryMarshal.Cast<int, uint>(encoded);
             AddReference(deltas, unchecked(0u - (uint)least));
             int packed = (int)BitPacking.PackedBytes(vector.Length, width);
-            BitPacking.Pack32(deltas, width, output.Slice(9, packed));
+            BitPacking.Pack32(deltas, width, output[9..]);
             Span<byte> positions = output.Slice(9 + packed, exceptions * sizeof(ushort));
             Span<byte> patches = output.Slice(9 + packed + positions.Length, exceptions * sizeof(float));
             for (int j = 0; j < exceptions; j++)
@@ -128,7 +128,7 @@ internal static class Alp
             Span<ulong> deltas = MemoryMarshal.Cast<long, ulong>(encoded);
             AddReference(deltas, unchecked(0UL - (ulong)least));
             int packed = (int)BitPacking.PackedBytes(vector.Length, width);
-            BitPacking.Pack64(deltas, width, output.Slice(13, packed));
+            BitPacking.Pack64(deltas, width, output[13..]);
             Span<byte> positions = output.Slice(13 + packed, exceptions * sizeof(ushort));
             Span<byte> patches = output.Slice(13 + packed + positions.Length, exceptions * sizeof(double));
             for (int j = 0; j < exceptions; j++)
