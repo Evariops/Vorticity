@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Arrays;
@@ -9,6 +10,45 @@ using Vorticity.Buffers;
 using Vorticity.Writing;
 
 namespace Vorticity.Aggregating;
+
+/// <summary>
+/// The pairs of a group and a dictionary's code a slot's walks of one batch handed over, remembered in a table a slot
+/// each by a hash of the pair, a later pair taking an earlier one's slot: a pair is passed over only where its slot holds
+/// it, and a pair forgotten is handed over again, which a sink takes as once. The table is emptied at each batch, or
+/// column: within a batch, every window of rows reads the same groups and the same dictionary.
+/// </summary>
+internal struct SeenPairs
+{
+    /// <summary>The bits of a pair's slot: 2,048 slots, 16 KiB, half of a first level of cache.</summary>
+    internal const int Bits = 11;
+
+    private ScratchBlock<ulong> _pairs;
+    private long _batch;
+    private int _node;
+
+    /// <summary>The table for the batch and column of <paramref name="input"/>: as the walks before left it, or emptied for a new one.</summary>
+    internal Span<ulong> Of(in BatchInput input)
+    {
+        if (_pairs.IsDefault || input.Batch == 0 || _batch != input.Batch || _node != input.Node)
+        {
+            Scratch.Grow(ref _pairs, 1 << Bits);
+
+            // No pair is all ones: a group is never -1.
+            _pairs.AsSpan(0, 1 << Bits).Fill(ulong.MaxValue);
+            _batch = input.Batch;
+            _node = input.Node;
+        }
+
+        return _pairs.AsSpan(0, 1 << Bits);
+    }
+
+    /// <summary>Gives the table back to the pool.</summary>
+    internal void Release()
+    {
+        Scratch.Return(ref _pairs);
+        this = default;
+    }
+}
 
 /// <summary>What a text aggregate does with one value of one group; a struct, so the walk calls it without a virtual call.</summary>
 internal interface IBytesSink
@@ -126,7 +166,47 @@ internal static class BytesWalk
         }
     }
 
-    internal static void Rows<TSink>(ref TSink sink, in BatchInput input, ReadOnlySpan<int> groups, ref MaskCache mask)
+    /// <summary>
+    /// The rows of a dictionary block, each its group's value through its code: a pair of a group and a code met again
+    /// in the batch since it was last handed over is passed over, a sink taking a value of a group once as many times
+    /// (<see cref="SeenPairs"/>).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void Coded<TSink>(ref TSink sink, in BatchInput input, ReadOnlySpan<int> groups, ref MaskCache mask, ref SeenPairs seen)
+        where TSink : struct, IBytesSink
+    {
+        CanonicalArena arena = input.Arena;
+        int node = input.Node;
+        int entries = EncodedForms.Dictionary(arena, node, out ReadOnlySpan<uint> codes);
+        BytesBlock dictionary = BytesBlock.Canonical(arena, entries, out ReadOnlySpan<ulong> valid);
+        RowCursor rows = new RowCursor(mask.And(input, input.Selection, ArenaWords.Validity(arena, node)), input.Start, input.End);
+        ref ulong first = ref MemoryMarshal.GetReference(seen.Of(input));
+        while (rows.Next(out int row))
+        {
+            uint code = codes[row];
+            if (!StorageValues.IsValid(valid, (int)code))
+            {
+                continue;
+            }
+
+            int group = groups[row];
+            ulong pair = ((ulong)(uint)group << 32) | code;
+            ref ulong slot = ref Unsafe.Add(ref first, (nint)((pair * 0x9E37_79B9_7F4A_7C15UL) >> (64 - SeenPairs.Bits)));
+            if (slot == pair)
+            {
+                continue;
+            }
+
+            slot = pair;
+            sink.Take(group, dictionary[(int)code]);
+        }
+    }
+
+    /// <summary>
+    /// The rows of a block, each its group's value: once per row, but a dictionary's rows, whose pairs of a group and a
+    /// code met again are passed over (<see cref="Coded"/>).
+    /// </summary>
+    internal static void Rows<TSink>(ref TSink sink, in BatchInput input, ReadOnlySpan<int> groups, ref MaskCache mask, ref SeenPairs seen)
         where TSink : struct, IBytesSink
     {
         CanonicalArena arena = input.Arena;
@@ -146,21 +226,8 @@ internal static class BytesWalk
             }
 
             case ColumnEncoding.Dictionary:
-            {
-                int entries = EncodedForms.Dictionary(arena, node, out ReadOnlySpan<uint> codes);
-                BytesBlock dictionary = BytesBlock.Canonical(arena, entries, out ReadOnlySpan<ulong> valid);
-                RowCursor rows = new RowCursor(mask.And(input, input.Selection, ArenaWords.Validity(arena, node)), input.Start, input.End);
-                while (rows.Next(out int row))
-                {
-                    int code = (int)codes[row];
-                    if (StorageValues.IsValid(valid, code))
-                    {
-                        sink.Take(groups[row], dictionary[code]);
-                    }
-                }
-
+                Coded(ref sink, input, groups, ref mask, ref seen);
                 return;
-            }
 
             default:
             {
@@ -235,6 +302,7 @@ internal sealed class BytesExtremeSlot<TResult> : AggregateSlot<TResult>, IBytes
     private long _held;
 
     private MaskCache _rows;
+    private SeenPairs _seen;
     private CodeSet _distinct;
 
     // The account the slot's blocks and pages are rented under, the query's memory's.
@@ -264,6 +332,7 @@ internal sealed class BytesExtremeSlot<TResult> : AggregateSlot<TResult>, IBytes
         _lengths = default;
         _groups = 0;
         _rows.Release();
+        _seen.Release();
         _distinct.Release();
     }
 
@@ -320,7 +389,7 @@ internal sealed class BytesExtremeSlot<TResult> : AggregateSlot<TResult>, IBytes
         }
 
         Sink sink = new Sink(this);
-        BytesWalk.Rows(ref sink, input, groups, ref _rows);
+        BytesWalk.Rows(ref sink, input, groups, ref _rows, ref _seen);
     }
 
     /// <summary>The rows <see cref="Chunked"/> takes at a time: where their groups' values lie, on the stack.</summary>
@@ -600,6 +669,7 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
     private int _groups;
     private ScratchBlock<byte> _key;
     private MaskCache _rows;
+    private SeenPairs _met;
     private CodeSet _distinct;
 
     // Each pair chained to the pair its group met before, by their numbers in the table plus one, and
@@ -630,6 +700,7 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
         _first = default;
         _groups = 0;
         _rows.Release();
+        _met.Release();
         _distinct.Release();
     }
 
@@ -657,7 +728,7 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
     internal override void StepRows(in BatchInput input, ReadOnlySpan<int> groups)
     {
         Sink sink = new Sink(this);
-        BytesWalk.Rows(ref sink, input, groups, ref _rows);
+        BytesWalk.Rows(ref sink, input, groups, ref _rows, ref _met);
     }
 
     internal override void MergeFrom(AggregateSlot other, ReadOnlySpan<int> from, ReadOnlySpan<int> into)

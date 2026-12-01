@@ -487,6 +487,7 @@ internal sealed class FixedCardinalitySlot<TValue>(StorageKind kind) : Cardinali
 internal sealed class BytesCardinalitySlot : CardinalitySlot
 {
     private MaskCache _rows;
+    private SeenPairs _seen;
     private CodeSet _distinct;
 
     // A batch's dictionary entries hashed at their first row: each code's hash, and the batch it was hashed in.
@@ -499,6 +500,7 @@ internal sealed class BytesCardinalitySlot : CardinalitySlot
     {
         base.Release();
         _rows.Release();
+        _seen.Release();
         _distinct.Release();
         Scratch.Return(ref _hashes);
         Scratch.Return(ref _hashedIn);
@@ -519,7 +521,7 @@ internal sealed class BytesCardinalitySlot : CardinalitySlot
         }
 
         Sink sink = new Sink(this);
-        BytesWalk.Rows(ref sink, input, groups, ref _rows);
+        BytesWalk.Rows(ref sink, input, groups, ref _rows, ref _seen);
     }
 
     /// <summary>
