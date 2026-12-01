@@ -1728,7 +1728,7 @@ internal sealed class PathCensus(int stringBoundBytes = 0, long groupRows = 0)
         private static int ClassOf(ReadOnlySpan<byte> value) =>
             (value[0] & 0x03) is ParquetVariant.BasicObject or ParquetVariant.BasicArray
                 ? OtherSlot
-                : SlotOf(VariantScalar.Read(value).Kind);
+                : SlotOf(VariantScalar.KindOf(value));
 
         /// <summary>The slot of a scalar of <paramref name="kind"/>: its shreddable class, or anything else.</summary>
         private static int SlotOf(VariantKind kind) => VariantClasses.Of(kind) is { } @class ? (int)@class : OtherSlot;
