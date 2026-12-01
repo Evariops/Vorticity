@@ -3418,8 +3418,7 @@ internal static class ArrayBlobWriter
         }
 
         private CanonicalArena? _leaves;
-        private VariantShredder.Shredding?[]? _shreddings;
-        private DTypeArena? _leafTypes;
+        private ShreddedState? _shredded;
 
         /// <summary>
         /// The arena a shredded chunk lays each of its typed columns out in, alone, while the blob writes it, and empties
@@ -3431,7 +3430,7 @@ internal static class ArrayBlobWriter
         /// The arena the node of a leaf of a shredded chunk written apart makes its dtypes in, emptied by each leaf: a lane
         /// writes one leaf at a time, and nothing of a leaf's dtypes outlives it (<see cref="VariantShredder.Shredding.WriteLeafApart"/>).
         /// </summary>
-        internal DTypeArena LeafTypes => _leafTypes ??= new DTypeArena();
+        internal DTypeArena LeafTypes => (_shredded ??= new ShreddedState()).LeafTypes;
 
         /// <summary>
         /// The nodes of shredding <paramref name="plan"/>, which the workspace keeps from one chunk it shreds to the next
@@ -3439,7 +3438,7 @@ internal static class ArrayBlobWriter
         /// </summary>
         internal VariantShredder.Shredding Shredding(Types.Variants.VariantShredding plan)
         {
-            VariantShredder.Shredding?[] kept = _shreddings ??= new VariantShredder.Shredding?[4];
+            VariantShredder.Shredding?[] kept = (_shredded ??= new ShreddedState()).Kept;
             foreach (VariantShredder.Shredding? shredding in kept)
             {
                 if (shredding is not null && ReferenceEquals(shredding.Plan, plan))
@@ -3450,6 +3449,19 @@ internal static class ArrayBlobWriter
 
             kept.AsSpan(0, kept.Length - 1).CopyTo(kept.AsSpan(1));
             return kept[0] = new VariantShredder.Shredding(plan);
+        }
+
+        /// <summary>
+        /// What a workspace keeps for shredded chunks alone, made by the first it writes: the shreddings of a few plans and
+        /// the dtypes of the leaves it writes apart. A writer of no shredded column pays one reference for them.
+        /// </summary>
+        private sealed class ShreddedState
+        {
+            private DTypeArena? _leafTypes;
+
+            internal VariantShredder.Shredding?[] Kept { get; } = new VariantShredder.Shredding?[4];
+
+            internal DTypeArena LeafTypes => _leafTypes ??= new DTypeArena();
         }
 
         /// <summary>
