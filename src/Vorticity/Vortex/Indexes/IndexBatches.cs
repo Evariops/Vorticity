@@ -14,28 +14,36 @@ namespace Vorticity.Indexes;
 /// <typeparam name="T">What the caller keeps to decode each region once it is read.</typeparam>
 internal sealed class IndexBatches<T> : IDisposable
 {
-    private readonly SortedDictionary<int, Batch> _batches = [];
+    // The batches in origin order: a file's runs come from one origin, an appended one's from a few. A sorted dictionary made
+    // a tree, its nodes and, to walk it, a stack, at every lookup of every question.
+    private readonly List<KeyValuePair<int, Batch>> _batches = [];
 
     /// <summary>The batches, by origin, in origin order.</summary>
-    internal IEnumerable<KeyValuePair<int, Batch>> ByOrigin => _batches;
+    internal List<KeyValuePair<int, Batch>> ByOrigin => _batches;
 
     /// <summary>The batch of the origin <paramref name="run"/> is read from.</summary>
     /// <param name="run">A run of the file's directory.</param>
     /// <returns>Its batch, created on first use.</returns>
     internal Batch For(IndexRun run)
     {
-        if (!_batches.TryGetValue(run.Origin, out Batch? batch))
+        int origin = run.Origin;
+        int at = 0;
+        for (; at < _batches.Count && _batches[at].Key <= origin; at++)
         {
-            batch = new Batch();
-            _batches[run.Origin] = batch;
+            if (_batches[at].Key == origin)
+            {
+                return _batches[at].Value;
+            }
         }
 
+        Batch batch = new Batch();
+        _batches.Insert(at, new KeyValuePair<int, Batch>(origin, batch));
         return batch;
     }
 
     public void Dispose()
     {
-        foreach (Batch batch in _batches.Values)
+        foreach ((int _, Batch batch) in _batches)
         {
             batch.Dispose();
         }

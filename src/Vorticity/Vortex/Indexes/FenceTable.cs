@@ -15,7 +15,53 @@ namespace Vorticity.Indexes;
 /// <param name="Start">Its first entry's position in the run.</param>
 /// <param name="Bounds">Its entry count and first and last key.</param>
 /// <param name="Regions">Its arrays' regions, <c>stride</c> of them.</param>
-internal readonly record struct Fence(long Index, long Start, KeySegment Bounds, IndexSegment[] Regions);
+internal readonly record struct Fence(long Index, long Start, KeySegment Bounds, FenceRegions Regions);
+
+/// <summary>
+/// A segment's regions, one per array of its run: a view of the run's payload for a table held in its options, or of the
+/// regions its page parsed. A segment's were an array of its own, and a table's an array of them all, at every question.
+/// </summary>
+internal readonly struct FenceRegions : IReadOnlyList<IndexSegment>
+{
+    private readonly IReadOnlyList<IndexSegment>? _source;
+    private readonly int _start;
+
+    /// <summary>Regions <paramref name="start"/> to <paramref name="start"/> + <paramref name="count"/> of <paramref name="source"/>.</summary>
+    internal FenceRegions(IReadOnlyList<IndexSegment> source, int start, int count)
+    {
+        _source = source;
+        _start = start;
+        Count = count;
+    }
+
+    /// <summary>Every region of <paramref name="regions"/>.</summary>
+    internal FenceRegions(IndexSegment[] regions)
+        : this(regions, 0, regions.Length)
+    {
+    }
+
+    /// <summary>The regions.</summary>
+    public int Count { get; }
+
+    /// <summary>The regions, as an array counts them.</summary>
+    public int Length => Count;
+
+    /// <summary>Region <paramref name="index"/>.</summary>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="index"/> is not below <see cref="Count"/>.</exception>
+    public IndexSegment this[int index] =>
+        (uint)index < (uint)Count ? _source![_start + index] : throw new ArgumentOutOfRangeException(nameof(index));
+
+    /// <inheritdoc/>
+    public IEnumerator<IndexSegment> GetEnumerator()
+    {
+        for (int i = 0; i < Count; i++)
+        {
+            yield return _source![_start + i];
+        }
+    }
+
+    System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+}
 
 /// <summary>What a descent compares a fence's last key with.</summary>
 internal interface IFenceProbe
@@ -744,7 +790,7 @@ internal sealed class FenceTable
             int i = Upper(starts, target);
             if (page.Level == 0)
             {
-                return new Fence(baseSegment + i, baseEntry + page.EntryStarts[i], page.BoundsOf(i), page.RegionsOf(i));
+                return new Fence(baseSegment + i, baseEntry + page.EntryStarts[i], page.BoundsOf(i), new FenceRegions(page.RegionsOf(i)));
             }
 
             target -= starts[i];
@@ -780,34 +826,9 @@ internal sealed class FenceTable
         return Math.Max(low, 0);
     }
 
-    /// <summary>
-    /// A segment's regions, built once per segment, so that a step crossing into a segment already
-    /// loaded allocates nothing.
-    /// </summary>
-    private IndexSegment[] InlineRegions(int segment)
-    {
-        if (_run is null || _stride == 0)
-        {
-            return [];
-        }
-
-        _inlineRegions ??= new IndexSegment[]?[_inline!.Length];
-        if (_inlineRegions[segment] is { } built)
-        {
-            return built;
-        }
-
-        IndexSegment[] regions = new IndexSegment[_stride];
-        for (int a = 0; a < _stride; a++)
-        {
-            regions[a] = _run.Payload[(segment * _stride) + a];
-        }
-
-        _inlineRegions[segment] = regions;
-        return regions;
-    }
-
-    private IndexSegment[]?[]? _inlineRegions;
+    /// <summary>A segment's regions, a view of the run's payload: a step from segment to segment allocates nothing.</summary>
+    private FenceRegions InlineRegions(int segment) =>
+        _run is null || _stride == 0 ? default : new FenceRegions(_run.Payload, segment * _stride, _stride);
 
     /// <summary>The region of the page a read names, which a reader that keeps index regions keeps; one for the table's reads.</summary>
     private IndexSegment[]? _named;

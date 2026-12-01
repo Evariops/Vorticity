@@ -315,7 +315,7 @@ internal sealed class KeyIndexPruner
     /// <summary>Reads the runs and the dictionaries the scope reaches, and records what they claim.</summary>
     private async ValueTask ClaimAsync(IIndexHost file, BlockMask live, BlockMask? scope, CancellationToken cancellationToken)
     {
-        using IndexBatches<(Column Column, Run Run, Fence Fence, int Low, int High, int[] Slots)> batches = new();
+        using IndexBatches<(Column Column, Run Run, Fence Fence, int Low, int High, Slots Slots)> batches = new();
         foreach (Column column in _columns.Values)
         {
             // A dictionary is read from the chunks of an open file: a read with no open claims nothing by it.
@@ -354,10 +354,10 @@ internal sealed class KeyIndexPruner
                     Segments += run.Table.PagesRead - pagesBefore;
                 }
 
-                IndexBatches<(Column Column, Run Run, Fence Fence, int Low, int High, int[] Slots)>.Batch batch = batches.For(run.Meta);
+                IndexBatches<(Column Column, Run Run, Fence Fence, int Low, int High, Slots Slots)>.Batch batch = batches.For(run.Meta);
                 foreach ((Fence fence, int low, int high) in fences)
                 {
-                    int[] slots = new int[column.Stride];
+                    Slots slots = default;
                     for (int array = 0; array < column.Stride; array++)
                     {
                         slots[array] = batch.Add(fence.Regions[array]);
@@ -372,7 +372,7 @@ internal sealed class KeyIndexPruner
             }
         }
 
-        foreach ((int origin, IndexBatches<(Column Column, Run Run, Fence Fence, int Low, int High, int[] Slots)>.Batch batch) in batches.ByOrigin)
+        foreach ((int origin, IndexBatches<(Column Column, Run Run, Fence Fence, int Low, int High, Slots Slots)>.Batch batch) in batches.ByOrigin)
         {
             SegmentRequestSet requests = batch.Requests;
             if (requests.Count == 0)
@@ -387,11 +387,13 @@ internal sealed class KeyIndexPruner
             await reader.ReadRegionsAsync(requests, batch.Regions, cancellationToken).ConfigureAwait(false);
             using IndexContext lease = IndexContext.Of(file, origin);
             ScanContext context = lease.Context;
-            foreach ((Column column, Run run, Fence fence, int low, int high, int[] slots) in batch.Wanted)
+            foreach ((Column column, Run run, Fence fence, int low, int high, Slots held) in batch.Wanted)
             {
                 context.ResetBatch();
-                if (!Intact(requests, slots, fence)
-                    || !column.Lookup(context, requests, slots, run, fence, low, high, live.BlockRows))
+                Slots slots = held;
+                ReadOnlySpan<int> named = ((ReadOnlySpan<int>)slots)[..column.Stride];
+                if (!Intact(requests, named, fence)
+                    || !column.Lookup(context, requests, named, run, fence, low, high, live.BlockRows))
                 {
                     column.Uncover(run.Meta);
                 }
@@ -425,7 +427,7 @@ internal sealed class KeyIndexPruner
     /// Whether the regions a lookup read are the ones written; a lookup over torn bytes would
     /// prove a key absent from blocks that hold it.
     /// </summary>
-    private static bool Intact(SegmentRequestSet requests, int[] slots, Fence fence)
+    private static bool Intact(SegmentRequestSet requests, ReadOnlySpan<int> slots, Fence fence)
     {
         for (int array = 0; array < slots.Length; array++)
         {
@@ -716,6 +718,16 @@ internal sealed class KeyIndexPruner
     // ------------------------------------------------------------------------------ state
 
     private sealed record Run(IndexRun Meta, FenceTable Table);
+
+    /// <summary>
+    /// The slots of a segment's regions in its batch, one per array of the segment, three at most (a run of postings): held
+    /// in the lookup it names, where they were an array of their own for each segment read.
+    /// </summary>
+    [System.Runtime.CompilerServices.InlineArray(KeyRunOptions.PostingsStride)]
+    private struct Slots
+    {
+        private int _slot;
+    }
 
     /// <summary>Where a column's runs place a key.</summary>
     private enum Placing
@@ -1366,7 +1378,7 @@ internal sealed class KeyIndexPruner
         /// Decodes one segment's arrays and marks, for every literal, the blocks that hold it.
         /// </summary>
         /// <returns>Whether the segment made sense.</returns>
-        internal bool Lookup(ScanContext context, SegmentRequestSet requests, int[] slots, Run run, Fence fence, int low, int high, long blockRows)
+        internal bool Lookup(ScanContext context, SegmentRequestSet requests, ReadOnlySpan<int> slots, Run run, Fence fence, int low, int high, long blockRows)
         {
             ulong expected = fence.Bounds.Entries;
             if (expected > int.MaxValue)
@@ -1462,7 +1474,7 @@ internal sealed class KeyIndexPruner
         /// as the run's pair count says, walked beside the literals in hash order.
         /// </summary>
         /// <returns>Whether the segment made sense.</returns>
-        private bool LookupHashes(ScanContext context, SegmentRequestSet requests, int[] slots, Run run, Fence fence, int low, int high, int entries)
+        private bool LookupHashes(ScanContext context, SegmentRequestSet requests, ReadOnlySpan<int> slots, Run run, Fence fence, int low, int high, int entries)
         {
             if (fence.Bounds.Min.Length != sizeof(ulong))
             {
@@ -1800,7 +1812,7 @@ internal sealed class KeyIndexPruner
         /// when the lookup asks too many keys for it, which a whole decode then answers.
         /// </summary>
         /// <returns>Whether the segment made sense, or null.</returns>
-        private bool? Sampled(ScanContext context, SegmentRequestSet requests, int[] slots, Run run, int low, int high, int entries, long blockRows)
+        private bool? Sampled(ScanContext context, SegmentRequestSet requests, ReadOnlySpan<int> slots, Run run, int low, int high, int entries, long blockRows)
         {
             // A key's stretch is two samples apart at most: a whole decode reads every entry, the samples a sixteenth of
             // a stretch each, so a lookup of a few keys of a segment of many stretches is the one worth it.
@@ -1868,7 +1880,7 @@ internal sealed class KeyIndexPruner
         /// where every offset and every list of the segment were decoded for a key or two.
         /// </summary>
         /// <exception cref="VortexFormatException">A match's offsets go back, or end past the segment's lists.</exception>
-        private bool SampledPostings(ScanContext context, SegmentRequestSet requests, int[] slots, Run run, int entries)
+        private bool SampledPostings(ScanContext context, SegmentRequestSet requests, ReadOnlySpan<int> slots, Run run, int entries)
         {
             Block<int> offsets = Blocks.Rent<int>(_matches.Count);
             try
@@ -1946,7 +1958,7 @@ internal sealed class KeyIndexPruner
         }
 
         /// <summary>The rows of the entries <see cref="Sampled"/> matched, decoded match by match and marked.</summary>
-        private bool SampledRows(ScanContext context, SegmentRequestSet requests, int[] slots, Run run, int entries, long blockRows)
+        private bool SampledRows(ScanContext context, SegmentRequestSet requests, ReadOnlySpan<int> slots, Run run, int entries, long blockRows)
         {
             bool wide = run.Table.WideRows;
             PType width = wide ? PType.U64 : PType.U32;
