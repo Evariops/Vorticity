@@ -173,14 +173,29 @@ internal sealed class RowSelection
         return first < rows.Length && rows[first] < split.End;
     }
 
-    /// <summary>How many of <paramref name="rows"/>, ascending and unique, are selected.</summary>
+    /// <summary>
+    /// How many of <paramref name="rows"/>, ascending and unique, are selected: the two lists merged, from the first
+    /// selected row at or past the first of them, where two binary searches a row found the same count.
+    /// </summary>
     /// <param name="rows">Rows in file coordinates, in file order.</param>
     internal long CountAmong(ReadOnlySpan<long> rows)
     {
-        long count = 0;
-        foreach (long row in rows)
+        ReadOnlySpan<long> selected = Rows;
+        if (rows.IsEmpty)
         {
-            count += CountIn(new RowRange(row, row + 1));
+            return 0;
+        }
+
+        long count = 0;
+        int i = LowerBound(selected, rows[0]);
+        int j = 0;
+        while (i < selected.Length && j < rows.Length)
+        {
+            long a = selected[i];
+            long b = rows[j];
+            count += a == b ? 1 : 0;
+            i += a <= b ? 1 : 0;
+            j += b <= a ? 1 : 0;
         }
 
         return count;

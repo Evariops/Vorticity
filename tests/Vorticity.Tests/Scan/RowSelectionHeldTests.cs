@@ -69,4 +69,39 @@ public sealed class RowSelectionHeldTests
             Assert.Equal(want.AsSpan(0, expected.LocalIndices(split, want)).ToArray(), got.AsSpan(0, actual.LocalIndices(split, got)).ToArray());
         }
     }
+
+    /// <summary>The rows of a list in file order that a selection holds, counted by merging the two, as one row at a time counts them.</summary>
+    [Fact]
+    public void CountsTheRowsOfAnAscendingListItHolds()
+    {
+        Random random = new(347);
+        foreach (int taken in (int[])[0, 1, 50, 5_000])
+        {
+            foreach (int asked in (int[])[0, 1, 300, 20_000])
+            {
+                long[] take = new long[taken];
+                for (int i = 0; i < taken; i++)
+                {
+                    take[i] = random.NextInt64(100_000);
+                }
+
+                RowSelection selection = RowSelection.Create(take, 100_000);
+                System.Collections.Generic.SortedSet<long> rows = [];
+                while (rows.Count < asked)
+                {
+                    rows.Add(random.Next(4) == 0 && taken > 0 ? take[random.Next(taken)] : random.NextInt64(100_000));
+                }
+
+                long[] list = [.. rows];
+                System.Collections.Generic.HashSet<long> held = [.. take];
+                long expected = 0;
+                foreach (long row in list)
+                {
+                    expected += held.Contains(row) ? 1 : 0;
+                }
+
+                Assert.Equal(expected, selection.CountAmong(list));
+            }
+        }
+    }
 }
