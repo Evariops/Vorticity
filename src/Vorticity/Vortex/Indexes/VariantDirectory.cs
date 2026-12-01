@@ -167,22 +167,22 @@ internal sealed class VariantDirectory
         GroupRows = groupRows;
         Partial = partial;
         ValueBytes = valueBytes;
-        Dictionary<string, List<PathEntry>> grouped = new Dictionary<string, List<PathEntry>>(StringComparer.Ordinal);
+        // Each path's classes placed as they come, a path joined once for the entries of it that follow one another: a
+        // dictionary of lists, then one of arrays, and a path joined through a builder for each entry, were most of what a
+        // question's read of a few paths allocated.
+        _byPath = new Dictionary<string, PathEntry[]>(entries.Count, StringComparer.Ordinal);
+        string[]? lastPath = null;
+        string lastKey = string.Empty;
         foreach (PathEntry entry in entries)
         {
-            string key = Joined(entry.Path);
-            if (!grouped.TryGetValue(key, out List<PathEntry>? list))
+            if (lastPath is null || !lastPath.AsSpan().SequenceEqual(entry.Path))
             {
-                grouped[key] = list = [];
+                lastPath = entry.Path;
+                lastKey = Joined(entry.Path);
             }
 
-            list.Add(entry);
-        }
-
-        _byPath = new Dictionary<string, PathEntry[]>(grouped.Count, StringComparer.Ordinal);
-        foreach (KeyValuePair<string, List<PathEntry>> group in grouped)
-        {
-            _byPath[group.Key] = [.. group.Value];
+            ref PathEntry[]? held = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(_byPath, lastKey, out _);
+            held = held is null ? [entry] : [.. held, entry];
         }
 
         _byJoined = _byPath.GetAlternateLookup<ReadOnlySpan<char>>();
@@ -1162,14 +1162,25 @@ internal sealed class VariantDirectory
 
     private static string Joined(IReadOnlyList<string> keys)
     {
-        StringBuilder joined = new StringBuilder();
-        foreach (string key in keys)
+        // A key's length before it, so that no two paths join alike; written at its length, with no builder.
+        int length = 0;
+        for (int k = 0; k < keys.Count; k++)
         {
-            // A key's length before it, so that no two paths join alike.
-            joined.Append(key.Length).Append(':').Append(key);
+            length += Digits(keys[k].Length) + 1 + keys[k].Length;
         }
 
-        return joined.ToString();
+        return string.Create(length, keys, static (joined, keys) =>
+        {
+            int at = 0;
+            for (int k = 0; k < keys.Count; k++)
+            {
+                keys[k].Length.TryFormat(joined[at..], out int written, provider: CultureInfo.InvariantCulture);
+                at += written;
+                joined[at++] = ':';
+                keys[k].CopyTo(joined[at..]);
+                at += keys[k].Length;
+            }
+        });
     }
 
     private static ulong Zigzag(long value) => (ulong)((value << 1) ^ (value >> 63));
