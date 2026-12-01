@@ -72,6 +72,9 @@ internal sealed class ColumnChunkWriter : IDisposable
 
     /// <summary>The page's validity as the words the compressing kernel takes, a block's worth.</summary>
     private readonly ulong[] _mask;
+
+    /// <summary>A nullable boolean column's bits of the rows that hold one, packed, a block's worth; made at the first.</summary>
+    private ulong[]? _packed;
     private readonly List<PageLocation> _pages = [];
 
     /// <summary>Whether the column's values are of a kind a dictionary serves, under the profile or the hint.</summary>
@@ -915,9 +918,19 @@ internal sealed class ColumnChunkWriter : IDisposable
             }
             else if (!nested && column.Nullable)
             {
-                for (int row = 0; row < rows; row++)
+                // A word of the validity at a time, its rows' bits shifted out of a register.
+                ReadOnlySpan<byte> validity = writer._validity;
+                int valid = 0;
+                for (int row = 0; row < rows; row += 64)
                 {
-                    _values[row + 1] = _values[row] + (CanonicalSupport.BitAt(writer._validity, row) ? 1 : 0);
+                    ulong word = BitWords.Load(validity, row);
+                    int end = Math.Min(64, rows - row);
+                    for (int k = 0; k < end; k++)
+                    {
+                        valid += (int)(word & 1);
+                        word >>= 1;
+                        _values[row + k + 1] = valid;
+                    }
                 }
             }
             else
@@ -2123,54 +2136,71 @@ internal sealed class ColumnChunkWriter : IDisposable
         }
     }
 
+    /// <summary>The page's validity from row <paramref name="first"/>, a word of 64 rows at a time, <paramref name="count"/> rows of it.</summary>
+    private Span<ulong> ValidWords(int first, int count)
+    {
+        Span<ulong> mask = _mask.AsSpan(0, (count + 63) >> 6);
+        for (int k = 0; k < mask.Length; k++)
+        {
+            mask[k] = BitWords.Load(_validity, first + (k << 6));
+        }
+
+        if ((count & 63) != 0)
+        {
+            mask[^1] &= BitWords.Mask(count & 63);
+        }
+
+        return mask;
+    }
+
     /// <summary>
     /// The values of <paramref name="source"/> whose rows the page's validity sets from
     /// <paramref name="first"/>, packed into <paramref name="destination"/>: by the core's
-    /// compressing kernel at the widths it takes, a row at a time at the others.
+    /// compressing kernels at the widths they take, one to eight bytes and sixteen; at the others,
+    /// each word's set bits walked, a value copied for each.
     /// </summary>
     private void Compact(ReadOnlySpan<byte> source, int width, int first, int count, Span<byte> destination)
     {
-        if (width is 1 or 2 or 4 or 8)
+        Span<ulong> mask = ValidWords(first, count);
+        switch (width)
         {
-            Span<ulong> mask = _mask.AsSpan(0, (count + 63) >> 6);
-            for (int k = 0; k < mask.Length; k++)
-            {
-                mask[k] = BitWords.Load(_validity, first + (k << 6));
-            }
-
-            if ((count & 63) != 0)
-            {
-                mask[^1] &= BitWords.Mask(count & 63);
-            }
-
-            switch (width)
-            {
-                case 1:
-                    MaskFilter.Compress(source, mask, destination);
-                    return;
-                case 2:
-                    MaskFilter.Compress(MemoryMarshal.Cast<byte, ushort>(source), mask, MemoryMarshal.Cast<byte, ushort>(destination));
-                    return;
-                case 4:
-                    MaskFilter.Compress(MemoryMarshal.Cast<byte, uint>(source), mask, MemoryMarshal.Cast<byte, uint>(destination));
-                    return;
-                default:
-                    MaskFilter.Compress(MemoryMarshal.Cast<byte, ulong>(source), mask, MemoryMarshal.Cast<byte, ulong>(destination));
-                    return;
-            }
+            case 1:
+                MaskFilter.Compress(source, mask, destination);
+                return;
+            case 2:
+                MaskFilter.Compress(MemoryMarshal.Cast<byte, ushort>(source), mask, MemoryMarshal.Cast<byte, ushort>(destination));
+                return;
+            case 4:
+                MaskFilter.Compress(MemoryMarshal.Cast<byte, uint>(source), mask, MemoryMarshal.Cast<byte, uint>(destination));
+                return;
+            case 8:
+                MaskFilter.Compress(MemoryMarshal.Cast<byte, ulong>(source), mask, MemoryMarshal.Cast<byte, ulong>(destination));
+                return;
+            case 16:
+                MaskFilter.CompressPairs(MemoryMarshal.Cast<byte, ulong>(source), mask, MemoryMarshal.Cast<byte, ulong>(destination));
+                return;
         }
 
-        int at = 0;
-        for (int row = 0; row < count; row++)
+        ref byte from = ref MemoryMarshal.GetReference(source);
+        ref byte into = ref MemoryMarshal.GetReference(destination);
+        nuint at = 0;
+        for (int w = 0; w < mask.Length; w++)
         {
-            if (CanonicalSupport.BitAt(_validity, first + row))
+            ulong word = mask[w];
+            while (word != 0)
             {
-                source.Slice(row * width, width).CopyTo(destination.Slice(at, width));
-                at += width;
+                nuint row = (nuint)((w << 6) + BitOperations.TrailingZeroCount(word));
+                Unsafe.CopyBlockUnaligned(ref Unsafe.Add(ref into, at), ref Unsafe.Add(ref from, row * (nuint)width), (uint)width);
+                at += (nuint)width;
+                word &= word - 1;
             }
         }
     }
 
+    /// <summary>
+    /// The bits of the rows that hold a boolean appended to the page's: those of the rows the validity sets packed a
+    /// word of rows at a time, then copied after the bits before them.
+    /// </summary>
     private void StageBits(CanonicalNode node, int start, int count, bool dense, int first)
     {
         ReadOnlySpan<byte> bits = node.Bits.Span;
@@ -2189,22 +2219,18 @@ internal sealed class ColumnChunkWriter : IDisposable
             return;
         }
 
-        for (int row = 0; row < count; row++)
+        Span<ulong> mask = ValidWords(first, count);
+        Span<byte> packed = MemoryMarshal.AsBytes((_packed ??= new ulong[_mask.Length]).AsSpan(0, mask.Length));
+        packed.Clear();
+        MaskFilter.Bits(bits, offset, count, mask, packed);
+        int kept = 0;
+        foreach (ulong word in mask)
         {
-            if (CanonicalSupport.BitAt(_validity, first + row))
-            {
-                if (CanonicalSupport.BitAt(bits, offset + row))
-                {
-                    destination[_boolBits >> 3] |= (byte)(1 << (_boolBits & 7));
-                }
-                else
-                {
-                    destination[_boolBits >> 3] &= (byte)~(1 << (_boolBits & 7));
-                }
-
-                _boolBits++;
-            }
+            kept += BitOperations.PopCount(word);
         }
+
+        BitmapKernels.CopyRange(packed, 0, destination, _boolBits, kept);
+        _boolBits += kept;
     }
 
     /// <summary>
