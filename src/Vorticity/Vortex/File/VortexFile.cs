@@ -268,7 +268,7 @@ public sealed partial class VortexFile : IAsyncDisposable
     /// version before the tear. The source is disposed on failure when the file would own it.
     /// </summary>
     /// <remarks>
-    /// The tail of a local file is read on a thread of the I/O lane, so the open suspends there and ends on a thread of
+    /// The tail of a local file is read asynchronously, so the open suspends there and ends on a thread of
     /// the pool: its frames are ones the process keeps, which any thread finds again.
     /// </remarks>
     [AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]

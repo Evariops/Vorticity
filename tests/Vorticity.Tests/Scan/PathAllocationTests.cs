@@ -606,7 +606,7 @@ public sealed class PathAllocationTests
     /// Drives one path to completion, on whatever threads it runs: its result.
     /// </summary>
     /// <remarks>
-    /// A local file's positional reads run on the I/O lane and resume on the pool, its open's tail read among them, so a
+    /// A local file's positional reads are asynchronous and resume on the pool, its open's tail read among them, so a
     /// path does not end on this thread. The measurement counts every thread of the process
     /// (<see cref="GC.GetTotalAllocatedBytes(bool)"/>), which the class has to itself, running alone; and waiting for the
     /// path allocates nothing, so the figure is the path's alone.

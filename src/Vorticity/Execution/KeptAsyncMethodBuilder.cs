@@ -18,7 +18,7 @@ namespace Vorticity.Execution;
 /// <para>
 /// The runtime's <see cref="PoolingAsyncValueTaskMethodBuilder{TResult}"/> keeps a frame on the thread that gives it back,
 /// then on the processor it runs on, and finds one only on the thread or the processor that asks. A method that suspends
-/// on a read of the I/O lane starts on its caller's thread and ends on a thread of the pool, which gives the frame back
+/// on an asynchronous read starts on its caller's thread and ends on a thread of the pool, which gives the frame back
 /// where the next call does not look: a call in two found none, every frame of an open allocated anew, some 290 bytes
 /// for the tail's frame alone. Kept for the process, a frame given back on one thread is the next call's on any other.
 /// </para>

@@ -95,7 +95,7 @@ public class AuditSynopsisCacheBenchmarks
         for (int i = 0; i < count; i++)
         {
             (UInt128 uid, IndexSegment region) = _regions[(int)(((uint)start + (uint)(thread * 977) + ((uint)i * 13)) % (uint)_regions.Length)];
-            if (_cache.TryRead(uid, region, out SegmentOwner owner))
+            if (_cache.ReadAsync(uid, region).GetAwaiter().GetResult() is { } owner)
             {
                 owner.Release();
                 hits++;

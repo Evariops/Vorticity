@@ -316,7 +316,7 @@ public sealed class LocalFileSourceTests
     public async Task AReadTheCacheHoldsEndsInTheCallOnLinux()
     {
         // Linux serves what its page cache holds without waiting for the device (preadv2, RWF_NOWAIT): the read ends
-        // on the caller's thread, with no hop to a thread of the I/O lane. Elsewhere every read takes the hop, and the
+        // on the caller's thread, with no asynchronous read. Elsewhere every read is one, and the
         // bytes are the same.
         const int length = 1 << 20;
         byte[] content = Pattern(length);

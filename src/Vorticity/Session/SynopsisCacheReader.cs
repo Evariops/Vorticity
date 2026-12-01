@@ -89,7 +89,7 @@ internal sealed class SynopsisCacheReader : ISegmentReader, IIndexRegionReader
         _cache.Asked?.Invoke(_uid, region);
         for (bool waited = false; ; waited = true)
         {
-            if (_cache.TryRead(_uid, region, out SegmentOwner cached))
+            if (await _cache.ReadAsync(_uid, region).ConfigureAwait(false) is { } cached)
             {
                 return cached;
             }
@@ -128,7 +128,7 @@ internal sealed class SynopsisCacheReader : ISegmentReader, IIndexRegionReader
     {
         for (bool waited = false; ; waited = true)
         {
-            if (_cache.TryReadData(_uid, segment, MemoryAccount.Kept, out SegmentOwner cached))
+            if (await _cache.ReadDataAsync(_uid, segment, MemoryAccount.Kept).ConfigureAwait(false) is { } cached)
             {
                 return cached;
             }
@@ -198,8 +198,8 @@ internal sealed class SynopsisCacheReader : ISegmentReader, IIndexRegionReader
     }
 
     // The owner of the memory the region lies in and its view, with no owner made for the region alone: what a set takes.
-    private bool TryRead(IndexSegment region, bool data, MemoryAccount account, out SegmentOwner owner, out VortexBuffer buffer) =>
-        data ? _cache.TryReadDataView(_uid, region, account, out owner, out buffer) : _cache.TryReadView(_uid, region, out owner, out buffer);
+    private ValueTask<SynopsisCache.CachedView> ReadKeptAsync(IndexSegment region, bool data, MemoryAccount account) =>
+        data ? _cache.ReadDataViewAsync(_uid, region, account) : _cache.ReadViewAsync(_uid, region);
 
     private bool TryBeginRead(IndexSegment region, bool data, out TaskCompletionSource? mine, out Task? theirs) =>
         data ? _cache.TryBeginReadData(_uid, region, out mine, out theirs) : _cache.TryBeginRead(_uid, region, out mine, out theirs);
@@ -247,9 +247,9 @@ internal sealed class SynopsisCacheReader : ISegmentReader, IIndexRegionReader
                     _cache.Asked?.Invoke(_uid, region);
                 }
 
-                if (TryRead(region, data, requests.Account, out SegmentOwner cached, out VortexBuffer view))
+                if (await ReadKeptAsync(region, data, requests.Account).ConfigureAwait(false) is { Owner: { } cached } kept)
                 {
-                    requests.SetRetainedResult(slot, cached, view);
+                    requests.SetRetainedResult(slot, cached, kept.Buffer);
                     requests.NoteCacheHit();
                 }
                 else if (TryBeginRead(region, data, out TaskCompletionSource? reading, out Task? theirs))
@@ -386,9 +386,9 @@ internal sealed class SynopsisCacheReader : ISegmentReader, IIndexRegionReader
         List<(int Slot, int Late)> missed = [];
         foreach ((int slot, IndexSegment region, bool data, _) in waited)
         {
-            if (TryRead(region, data, requests.Account, out SegmentOwner cached, out VortexBuffer view))
+            if (await ReadKeptAsync(region, data, requests.Account).ConfigureAwait(false) is { Owner: { } cached } kept)
             {
-                requests.SetRetainedResult(slot, cached, view);
+                requests.SetRetainedResult(slot, cached, kept.Buffer);
                 requests.NoteCacheHit();
             }
             else
