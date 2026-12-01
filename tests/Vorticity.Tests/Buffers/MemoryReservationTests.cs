@@ -113,6 +113,43 @@ public sealed class MemoryReservationTests
         Assert.Equal(0, budget.ReservedBytes);
     }
 
+    /// <summary>
+    /// A reservation that throws as its turn comes fails its wait with what it threw, holding nothing, and the one behind it
+    /// is served in the same turn; the turns after it run. A turn that threw used to keep its mark, every turn after it out,
+    /// and every reservation waiting for good.
+    /// </summary>
+    [Fact]
+    public async Task AReservationThatThrowsLeavesItsTurnAndTheTurnsGoOn()
+    {
+        QueryMemoryBudget budget = Budget(Mib);
+        Assert.True(budget.TryReserve(Mib));
+        Task<MemoryGrant?> failing = budget.ReserveAsync(Mib / 2, Ct).AsTask();
+        Task<MemoryGrant?> behind = budget.ReserveAsync(Mib / 4, Ct).AsTask();
+        int faults = 0;
+        budget.ServeFault = () =>
+        {
+            if (Interlocked.Increment(ref faults) == 1)
+            {
+                throw new InvalidOperationException("the head's reservation");
+            }
+        };
+
+        budget.Release(Mib / 2);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => failing.WaitAsync(TimeSpan.FromSeconds(10), Ct));
+        MemoryGrant grant = (await behind.WaitAsync(TimeSpan.FromSeconds(10), Ct))!;
+        Assert.Equal((Mib / 2) + (Mib / 4), budget.ReservedBytes);
+
+        // A later turn runs: a reservation that waits for room is served once it is given back.
+        Task<MemoryGrant?> later = budget.ReserveAsync(Mib / 2, Ct).AsTask();
+        Assert.False(later.IsCompleted);
+        grant.Release();
+        MemoryGrant last = (await later.WaitAsync(TimeSpan.FromSeconds(10), Ct))!;
+        Assert.Equal(Mib, budget.ReservedBytes);
+        last.Release();
+        budget.Release(Mib / 2);
+        Assert.Equal(0, budget.ReservedBytes);
+    }
+
     /// <summary>A hundred reservations wait with no thread of theirs, and are all served in their turn.</summary>
     [Fact]
     public async Task AHundredReservationsWaitOnNoThreadAndAreAllServed()
