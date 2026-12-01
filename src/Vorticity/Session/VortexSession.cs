@@ -420,6 +420,11 @@ public sealed class VortexSession : IAsyncDisposable
     /// <exception cref="VortexFormatException">The file is not a well-formed Vortex file.</exception>
     /// <exception cref="InvalidOperationException">No store of the session serves the location.</exception>
     /// <exception cref="ObjectNotFoundException">The location names no object.</exception>
+    /// <remarks>
+    /// A local file's tail is read on a thread of the I/O lane where the system does not serve it at once, so the open
+    /// ends on a thread of the pool: its frame is one the process keeps, which any thread finds again.
+    /// </remarks>
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
     public async ValueTask<VortexFile> OpenAsync(string path, VortexOpenOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(path);

@@ -7,12 +7,20 @@ using Vorticity.Serialization.Schemas;
 
 namespace Vorticity.IO;
 
-/// <summary>A file read at offsets, on the caller's thread, as <see cref="CoalescedReads"/> reads its runs.</summary>
+/// <summary>A file read at offsets, as an <see cref="IoBatch"/> reads it.</summary>
 internal interface IPositionalReader
 {
-    /// <summary>Reads into <paramref name="destination"/> from <paramref name="offset"/>.</summary>
-    /// <returns>The bytes read, fewer than asked at the end of the file.</returns>
-    int Read(Span<byte> destination, long offset);
+    /// <summary>
+    /// The system's asynchronous read into <paramref name="destination"/> from <paramref name="offset"/>: the bytes read,
+    /// fewer than asked at the end of the file. The memory stays the caller's, and must stay valid, until the read ends.
+    /// </summary>
+    System.Threading.Tasks.ValueTask<int> ReadAsync(Memory<byte> destination, long offset, System.Threading.CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Reads into <paramref name="destination"/> from <paramref name="offset"/> what the system serves without waiting for
+    /// the device, on the caller's thread: the bytes read, as few as none; -1 where the platform cannot tell.
+    /// </summary>
+    int TryReadWithoutWaiting(Span<byte> destination, long offset);
 }
 
 /// <summary>
@@ -43,50 +51,6 @@ internal static class CoalescedReads
     /// 64 KiB is never worth a copy.
     /// </summary>
     private const int AlwaysSliceRunBytes = 64 * 1024;
-
-    /// <summary>
-    /// Reads every slot of <paramref name="requests"/> not yet filled, run after run, with
-    /// positional reads on the caller's thread; the caller completes the set, or abandons it when
-    /// this throws.
-    /// </summary>
-    /// <param name="requests">The batch.</param>
-    /// <param name="reader">The file, read at offsets.</param>
-    /// <param name="fileLength">The file's length, which every segment must lie within.</param>
-    /// <param name="options">The gap and size budgets the runs are planned with.</param>
-    internal static void ReadMany(SegmentRequestSet requests, IPositionalReader reader, long fileLength, SegmentReadOptions options)
-    {
-        int registered = requests.Count;
-        if (registered == 0)
-        {
-            return;
-        }
-
-        ReadScratch scratch = ReadScratch.Rent(registered);
-        try
-        {
-            int pending = CollectPending(requests, scratch.Order, scratch.Keys);
-            int runCount = pending == 0 ? 0 : PlanRuns(requests, scratch.Order, scratch.Keys, scratch.Sorted, scratch.Runs, pending, fileLength, options);
-            for (int r = 0; r < runCount; r++)
-            {
-                CoalescedRun run = scratch.Runs[r];
-                BlockOwner block = RentBlock(run.Length, requests.Account);
-                try
-                {
-                    ReadExact(reader, block.WritableSpan[..run.Length], run.Start);
-                    Publish(requests, block, in run, scratch.Sorted, scratch.Order, options);
-                }
-                finally
-                {
-                    // Gives back this method's own reference: each published slot took its own.
-                    block.Release();
-                }
-            }
-        }
-        finally
-        {
-            scratch.Return();
-        }
-    }
 
     /// <summary>Collects the slots that still need bytes, keyed by offset for the sort.</summary>
     internal static int CollectPending(SegmentRequestSet requests, Span<int> order, Span<ulong> keys)
@@ -272,24 +236,6 @@ internal static class CoalescedReads
                 bytes.Slice((int)relative, (int)spec.Length), spec.AlignmentExponent);
 
             requests.SetSharedResult(order[k], block, view);
-        }
-    }
-
-    /// <summary>Reads exactly the destination's bytes at <paramref name="offset"/>, on the caller's thread.</summary>
-    private static void ReadExact(IPositionalReader reader, Span<byte> destination, long offset)
-    {
-        int done = 0;
-        while (done < destination.Length)
-        {
-            // A short count is legal and not the end; none at all is a file shorter than its
-            // footer says.
-            int read = reader.Read(destination[done..], offset + done);
-            if (read <= 0)
-            {
-                SegmentIo.ThrowTruncatedRead(offset, destination.Length, done);
-            }
-
-            done += read;
         }
     }
 

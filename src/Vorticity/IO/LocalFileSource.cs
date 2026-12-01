@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -62,23 +61,13 @@ internal interface IReadAnticipation
 /// lanes. Segments this library writes stay under 256 KiB, and its scans are read.
 /// </para>
 /// <para>
-/// A positional read is a <c>pread</c> on the caller's thread into a pooled buffer, completed
-/// before the call returns, as a read from the mapping is: a page the cache does not hold blocks
-/// either one the same way, and a hop to the thread pool would cost more than the read. What it
-/// serves before a mapping is the tail and the few structures a plan reads before it decides, so
-/// its segments are read one by one, without coalescing. On a slow device, a volume over the network
-/// or a cold disk, each lane then holds its thread for the device's latency: the reads are the
-/// thread's, as a mapping's faults are.
-/// </para>
-/// <para>
-/// Windows runs the reads of a handle opened for synchronous I/O one at a time, whatever their
-/// offsets, so the lanes of a scan copied from the system cache at one thread's pace: a group by
-/// over 48 MB of a file took the same 5.3 ms on one lane as on four. Once the reads that found
-/// another under way on the handle have waited on 2 MiB, the next opens a twin of it for
-/// overlapped I/O, whose reads run side by side, and every read that finds the handle busy reads
-/// through the twin from then on: that group by takes 3.5 ms on four lanes, 2.9 on eight, 4.2 rather
-/// than 7.0 on 32. A read through the twin costs 0.8 µs more, which a scan of small reads on one
-/// lane lost 3 to 7 % to when every read took it: such a scan never opens it.
+/// A positional read never waits on a thread: it is the system's asynchronous read into a block of the pool
+/// (<see cref="IoBatch"/>), which the caller awaits. Windows opens the file for asynchronous reads, which the completion
+/// port ends, and runs them side by side, where it runs the reads of a handle opened for synchronous I/O one at a time.
+/// Linux first serves on the caller's thread what its page cache holds (<c>preadv2</c> with <c>RWF_NOWAIT</c>), and only
+/// what it lacks goes to the framework's asynchronous read. What a reader serves before a mapping is the tail and the few
+/// structures a plan reads before it decides, so its segments are read one by one, without coalescing, every read of a
+/// batch in flight together. A page of a mapping the cache does not hold still holds the thread that faults it in.
 /// </para>
 /// <para>
 /// With the session's <see cref="MappedFileCache"/>, the mapping outlives the reader: the next open
@@ -119,32 +108,14 @@ internal sealed class LocalFileSource : ISegmentReader, IReadAnticipation, IPosi
     /// <summary>The segments smaller than a page a positional reader maps the file for, rather than read.</summary>
     private const long MappedSegmentsAtLeast = 64;
 
-    /// <summary>
-    /// The bytes of the reads that found another under way on the handle past which a read opens its
-    /// overlapped twin: what the system cache copies one read at a time in 200 µs, about twice what
-    /// the open and the close cost.
-    /// </summary>
-    /// <remarks>
-    /// The lanes of a scan start together, and their first reads are the queue the twin takes away.
-    /// At 4 MiB it came as that queue drained: a take of 1,000 rows on 32 lanes from a file Vortex
-    /// Rust wrote, 6 MB read, paid its open and close for a dozen reads, 3.2 ms then 3.4 to 3.6. Opened
-    /// by the first read that found another, it served a projection of that file small reads it
-    /// costs more on than it saves, 2.4 ms then 3.3.
-    /// </remarks>
-    private const long TwinAfterBytes = 2 << 20;
-
-    // The fields of _reads: the reads under way on the handle in the low bits, the KiB of those that
-    // found one before them above, and the sign once a read opens the twin, or fails to.
-    private const long UnderWay = 0xFFFF;
-    private const int WaitedShift = 16;
+    // A handle is bound to the completion port once; readers bind theirs rarely, at their first read.
+    private static readonly Lock BindGate = new Lock();
 
     // Null when the open took over a kept mapping without opening the file.
     private readonly SafeFileHandle? _handle;
 
-    // The handle's twin opened for overlapped I/O with the events its reads are signalled with, null until reads that
-    // waited on another passed TwinAfterBytes, and the reads of the handle, one field: 16 bytes an open.
-    private OverlappedTwin? _twin;
-    private long _reads;
+    // The handle bound to the completion port on Windows, at its first read (OverlappedReads).
+    private ThreadPoolBoundHandle? _bound;
     private readonly string _path;
     private readonly MappedFileCache? _mappings;
 
@@ -158,6 +129,18 @@ internal sealed class LocalFileSource : ISegmentReader, IReadAnticipation, IPosi
     /// keeps none, until a scan of many segments smaller than a page has the file mapped.
     /// </summary>
     private bool _positional;
+
+    /// <summary>
+    /// Whether the file's system refused a read without waiting, which it then refuses to every read of the file: each
+    /// goes to the system's asynchronous read without asking. In the object's padding, no byte an open.
+    /// </summary>
+    private bool _readsWait;
+
+    /// <summary>Whether the framework bound the handle at its open, so that its reads are the framework's. In the padding.</summary>
+    private bool _frameworkBound;
+
+    /// <summary>Whether a read the system ends in the call queues no completion on the bound handle. In the padding.</summary>
+    private bool _skips;
 
     private LocalFileSource(SafeFileHandle handle, string path, MappedFileCache? mappings, long length)
     {
@@ -208,9 +191,6 @@ internal sealed class LocalFileSource : ISegmentReader, IReadAnticipation, IPosi
 
     /// <summary>Whether a positional read served a large segment it touched little of from a mapping.</summary>
     internal bool MapsSparseSegments => _positional && IsMapped;
-
-    /// <summary>Whether reads that find another under way on the handle read beside it, through its overlapped twin.</summary>
-    internal bool ReadsBeside => Volatile.Read(ref _twin) is not null;
 
     /// <inheritdoc/>
     public void AnticipateData() => AnticipateData(0, 0);
@@ -270,7 +250,9 @@ internal sealed class LocalFileSource : ISegmentReader, IReadAnticipation, IPosi
         {
             SegmentIo.ValidateSpec(in spec, out long offset, out int length);
             SegmentIo.CheckInFile(offset, length, Length);
-            return new ValueTask<SegmentOwner>(length == 0 ? new EmptySegmentOwner() : ReadPositionally(offset, length, MemoryAccount.Kept));
+            return length == 0
+                ? new ValueTask<SegmentOwner>(new EmptySegmentOwner())
+                : ReadPositionallyAsync(offset, length, MemoryAccount.Kept, cancellationToken);
         }
 
         try
@@ -295,27 +277,14 @@ internal sealed class LocalFileSource : ISegmentReader, IReadAnticipation, IPosi
 
         // Where scans read positionally, a mapping serves only the segments a decode touches little of.
         MappedFileOwner? mapping = _positional ? null : Borrow();
-        if (mapping is null && !_positional && Pending(requests) >= ParallelBatch)
+        if (mapping is null)
         {
-            return ReadManyInParallelAsync(requests, cancellationToken);
+            return _positional ? ReadRunsAsync(requests, cancellationToken) : ReadEachAsync(requests, cancellationToken);
         }
 
         try
         {
-            if (mapping is not null)
-            {
-                mapping.ReadMany(requests, Length);
-            }
-            else if (_positional)
-            {
-                ServeSparse(requests);
-                CoalescedReads.ReadMany(requests, this, Length, Runs);
-            }
-            else
-            {
-                ReadManyPositionally(requests);
-            }
-
+            mapping.ReadMany(requests, Length);
             requests.Complete();
         }
         catch
@@ -325,7 +294,7 @@ internal sealed class LocalFileSource : ISegmentReader, IReadAnticipation, IPosi
         }
         finally
         {
-            mapping?.Release();
+            mapping.Release();
         }
 
         return ValueTask.CompletedTask;
@@ -340,7 +309,9 @@ internal sealed class LocalFileSource : ISegmentReader, IReadAnticipation, IPosi
         if (mapping is null)
         {
             int actual = SegmentIo.ClampRange(offset, length, alignment, Length);
-            return new ValueTask<SegmentOwner>(actual == 0 ? new EmptySegmentOwner() : ReadPositionally(offset, actual, MemoryAccount.Kept));
+            return actual == 0
+                ? new ValueTask<SegmentOwner>(new EmptySegmentOwner())
+                : ReadPositionallyAsync(offset, actual, MemoryAccount.Kept, cancellationToken);
         }
 
         try
@@ -371,91 +342,79 @@ internal sealed class LocalFileSource : ISegmentReader, IReadAnticipation, IPosi
         }
 
         Interlocked.Exchange(ref _mapping, null)?.Release();
+        if (OperatingSystem.IsWindows())
+        {
+            Interlocked.Exchange(ref _bound, null)?.Dispose();
+        }
+
         _handle?.Dispose();
-        Interlocked.Exchange(ref _twin, null)?.Dispose();
         return ValueTask.CompletedTask;
     }
 
     /// <inheritdoc/>
-    int IPositionalReader.Read(Span<byte> destination, long offset) => ReadAt(destination, offset);
+    /// <remarks>
+    /// Windows reads through the completion port the handle is bound to at its first such read (<see cref="OverlappedReads"/>),
+    /// with nothing allocated a read; elsewhere the framework's read. Only a disposed reader without a handle has none: its
+    /// mapping is gone with its dispose.
+    /// </remarks>
+    ValueTask<int> IPositionalReader.ReadAsync(Memory<byte> destination, long offset, CancellationToken cancellationToken)
+    {
+        SafeFileHandle handle = _handle ?? throw new ObjectDisposedException(nameof(LocalFileSource));
+        return OperatingSystem.IsWindows() && OverlappedReads.Available && handle.IsAsync
+            && (Volatile.Read(ref _bound) ?? Bind(handle)) is { } bound
+                ? OverlappedReads.ReadAsync(handle, bound, _skips, destination, offset, cancellationToken)
+                : RandomAccess.ReadAsync(handle, destination, offset, cancellationToken);
+    }
 
     /// <summary>
-    /// Reads at <paramref name="offset"/> on the caller's thread: through the handle, or, where another
-    /// read is under way on it, through its overlapped twin, which reads beside it.
+    /// The handle bound to the completion port, once for the reader's life; null for a handle the framework bound at its
+    /// open, whose reads are the framework's.
     /// </summary>
-    private int ReadAt(Span<byte> destination, long offset)
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private ThreadPoolBoundHandle? Bind(SafeFileHandle handle)
     {
-        // Only a disposed reader without a handle gets here: its mapping is gone with its dispose.
-        SafeFileHandle handle = _handle ?? throw new ObjectDisposedException(nameof(LocalFileSource));
-        if ((Interlocked.Increment(ref _reads) & UnderWay) > 1 && Twin(destination.Length) is { } twin)
+        lock (BindGate)
         {
-            Interlocked.Decrement(ref _reads);
-            int read = NativeFile.ReadOverlapped(twin.Handle, twin.Signals, destination, offset);
-            if (read >= 0)
+            if (_bound is null && !_frameworkBound)
             {
-                return read;
+                try
+                {
+                    ThreadPoolBoundHandle bound = OverlappedReads.Bind(handle, out bool skips);
+                    _skips = skips;
+                    Volatile.Write(ref _bound, bound);
+                }
+                catch (ArgumentException)
+                {
+                    _frameworkBound = true;
+                }
             }
 
-            // A failure is the handle's read to report, with the exception it throws.
-            Interlocked.Increment(ref _reads);
-        }
-
-        try
-        {
-            return NativeFile.Read(handle, destination, offset);
-        }
-        finally
-        {
-            Interlocked.Decrement(ref _reads);
+            return _bound;
         }
     }
 
-    /// <summary>
-    /// The twin a read that found another under way on the handle reads through: opened by the read
-    /// whose bytes take those that waited past <see cref="TwinAfterBytes"/>; null before, where the
-    /// platform has none, and while that read opens it.
-    /// </summary>
-    private OverlappedTwin? Twin(int length)
+    /// <summary>Whether a read the system cache holds ends in the call, with no asynchronous read: on Linux, unless the file's system refuses it.</summary>
+    internal bool ReadsWithoutWaiting => _handle is not null && !_readsWait && NativeFile.ReadsWithoutWaiting;
+
+    /// <inheritdoc/>
+    int IPositionalReader.TryReadWithoutWaiting(Span<byte> destination, long offset)
     {
-        if (Volatile.Read(ref _twin) is { } twin)
+        if (_readsWait || _handle is not { } handle)
         {
-            return twin;
+            return -1;
         }
 
-        // The KiB waited counted above the reads under way; once the sign is set, a read took the open.
-        if (!OperatingSystem.IsWindows()
-            || Interlocked.Add(ref _reads, (long)(length >> 10) << WaitedShift) >> WaitedShift < TwinAfterBytes >> 10
-            || Interlocked.Or(ref _reads, long.MinValue) < 0)
+        int read = NativeFile.TryReadWithoutWaiting(handle, destination, offset);
+        if (read == NativeFile.NeverWithoutWaiting)
         {
-            return null;
+            // A benign race: two reads that both find out set it both.
+            _readsWait = true;
+            return -1;
         }
 
-        OverlappedTwin? opened = NativeFile.TryOpenOverlapped(_handle!) is { } handle ? new OverlappedTwin(handle) : null;
-        Volatile.Write(ref _twin, opened);
-        if (Volatile.Read(ref _disposed) != 0 && Interlocked.Exchange(ref _twin, null) is { } late)
-        {
-            // A dispose ran between the open and the publication and found nothing to close.
-            late.Dispose();
-            return null;
-        }
-
-        return opened;
+        return read;
     }
 
-    /// <summary>The overlapped twin of the handle and the events its reads are signalled with, which go with it.</summary>
-    private sealed class OverlappedTwin(SafeFileHandle handle) : IDisposable
-    {
-        internal SafeFileHandle Handle { get; } = handle;
-
-        internal NativeFile.OverlappedSignals Signals { get; } = new NativeFile.OverlappedSignals();
-
-        /// <summary>Closes the twin, once the reads under way on it release it, and the events kept; a read under way closes its own.</summary>
-        public void Dispose()
-        {
-            Handle.Dispose();
-            Signals.Dispose();
-        }
-    }
 
     /// <summary>
     /// Fills, from a mapping of the file, every slot not yet filled whose segment is at least
@@ -517,36 +476,69 @@ internal sealed class LocalFileSource : ISegmentReader, IReadAnticipation, IPosi
     }
 
     /// <summary>
-    /// A batch of this many reads before a mapping is read on several threads at once: a cold file
-    /// serves each read at the device's latency, which reads one after another add up and reads in
-    /// flight together share. An append that keeps a file's chunks reads the end of each chunk's
-    /// every segment, hundreds of them, before anything maps the file.
+    /// Every slot not yet filled, where scans read positionally: the large segments a decode touches little of from a
+    /// mapping, the others in runs coalesced over gaps a read costs less than, each run read into one block its segments
+    /// are views of, the runs of a batch in flight together.
     /// </summary>
-    private const int ParallelBatch = 16;
-
-    /// <summary>The reads of such a batch in flight at once.</summary>
-    private const int ReadLanes = 8;
-
-    /// <summary>The slots not yet filled.</summary>
-    private static int Pending(SegmentRequestSet requests)
+    private ValueTask ReadRunsAsync(SegmentRequestSet requests, CancellationToken cancellationToken)
     {
-        int pending = 0;
-        for (int slot = 0; slot < requests.Count; slot++)
+        ReadScratch scratch = default;
+        IoBatch? batch = null;
+        int runCount = 0;
+        try
         {
-            pending += requests.IsFilled(slot) ? 0 : 1;
+            ServeSparse(requests);
+            int registered = requests.Count;
+            if (registered > 0)
+            {
+                scratch = ReadScratch.Rent(registered);
+                int pending = CoalescedReads.CollectPending(requests, scratch.Order, scratch.Keys);
+                runCount = pending == 0 ? 0 : CoalescedReads.PlanRuns(requests, scratch.Order, scratch.Keys, scratch.Sorted, scratch.Runs, pending, Length, Runs);
+            }
+
+            if (runCount == 0)
+            {
+                requests.Complete();
+                if (registered > 0)
+                {
+                    scratch.Return();
+                }
+
+                return ValueTask.CompletedTask;
+            }
+
+            batch = IoBatch.Rent(this, cancellationToken);
+            for (int r = 0; r < runCount; r++)
+            {
+                CoalescedRun run = scratch.Runs[r];
+                batch.Add(CoalescedReads.RentBlock(run.Length, requests.Account), run.Length, run.Start);
+            }
+        }
+        catch
+        {
+            batch?.Discard();
+            if (!scratch.Runs.IsDefault)
+            {
+                scratch.Return();
+            }
+
+            requests.AbandonPending();
+            throw;
         }
 
-        return pending;
+        return batch.PublishAsync(requests, scratch, Runs);
     }
 
     /// <summary>
-    /// Every slot not yet filled, as <see cref="ReadManyPositionally"/> reads them, by
-    /// <see cref="ReadLanes"/> threads that take the next read as each finishes one: the buffers go
-    /// to their slots once every read is in, and back to the pool if any read failed.
+    /// Every slot not yet filled, before a mapping, each segment in a block of its own that the slot takes over, the reads
+    /// in flight together: a cold file serves each read at the device's latency, which reads one after another add up and
+    /// reads in flight together share. An append that keeps a file's chunks reads the end of each chunk's every segment,
+    /// hundreds of them, before anything maps the file. The blocks go to their slots once every read is in, and back to the
+    /// pool if any read failed.
     /// </summary>
-    private async ValueTask ReadManyInParallelAsync(SegmentRequestSet requests, CancellationToken cancellationToken)
+    private ValueTask ReadEachAsync(SegmentRequestSet requests, CancellationToken cancellationToken)
     {
-        List<(int Slot, long Offset, int Length)> reads = new List<(int, long, int)>(requests.Count);
+        IoBatch batch = IoBatch.Rent(this, cancellationToken);
         try
         {
             for (int slot = 0; slot < requests.Count; slot++)
@@ -559,90 +551,30 @@ internal sealed class LocalFileSource : ISegmentReader, IReadAnticipation, IPosi
                 SegmentSpec spec = requests.GetSpec(slot);
                 SegmentIo.ValidateSpec(in spec, out long offset, out int length);
                 SegmentIo.CheckInFile(offset, length, Length);
-                reads.Add((slot, offset, length));
+                if (length == 0)
+                {
+                    requests.SetResult(slot, new EmptySegmentOwner());
+                    continue;
+                }
+
+                batch.Add(requests.Account.Rent(length, VortexLimits.MaxAlignment), length, offset, slot);
             }
         }
         catch
         {
+            batch.Discard();
             requests.AbandonPending();
             throw;
         }
 
-        SegmentOwner?[] owners = new SegmentOwner?[reads.Count];
-        int next = -1;
-        try
-        {
-            Task[] lanes = new Task[Math.Min(ReadLanes, reads.Count)];
-            for (int lane = 0; lane < lanes.Length; lane++)
-            {
-                // Reads of the disk, which block their thread and compute nothing: beside the session's degree.
-                lanes[lane] = Execution.Waits.StartBlockingAsync(
-                    () =>
-                    {
-                        try
-                        {
-                            for (int i = Interlocked.Increment(ref next); i < reads.Count; i = Interlocked.Increment(ref next))
-                            {
-                                cancellationToken.ThrowIfCancellationRequested();
-                                (_, long offset, int length) = reads[i];
-                                owners[i] = length == 0 ? new EmptySegmentOwner() : ReadPositionally(offset, length, requests.Account);
-                            }
-                        }
-                        catch
-                        {
-                            // The batch fails with the first read that does: the other lanes claim no read after it, where
-                            // they read the whole batch before the failure came out.
-                            Volatile.Write(ref next, reads.Count);
-                            throw;
-                        }
-                    },
-                    cancellationToken);
-            }
-
-            await Task.WhenAll(lanes).ConfigureAwait(false);
-            for (int i = 0; i < reads.Count; i++)
-            {
-                requests.SetResult(reads[i].Slot, owners[i]!);
-                owners[i] = null;
-            }
-
-            requests.Complete();
-        }
-        catch
-        {
-            foreach (SegmentOwner? owner in owners)
-            {
-                owner?.Dispose();
-            }
-
-            requests.AbandonPending();
-            throw;
-        }
-    }
-
-    /// <summary>Every slot not yet filled, each segment in a buffer of its own that the slot takes over.</summary>
-    private void ReadManyPositionally(SegmentRequestSet requests)
-    {
-        int count = requests.Count;
-        for (int slot = 0; slot < count; slot++)
-        {
-            if (requests.IsFilled(slot))
-            {
-                continue;
-            }
-
-            SegmentSpec spec = requests.GetSpec(slot);
-            SegmentIo.ValidateSpec(in spec, out long offset, out int length);
-            SegmentIo.CheckInFile(offset, length, Length);
-            requests.SetResult(slot, length == 0 ? new EmptySegmentOwner() : ReadPositionally(offset, length, requests.Account));
-        }
+        return batch.FillAsync(requests);
     }
 
     /// <summary>
-    /// <paramref name="length"/> bytes at <paramref name="offset"/>, validated against the file
-    /// already, into a buffer whose 64-byte base satisfies every alignment a segment may declare.
+    /// <paramref name="length"/> bytes at <paramref name="offset"/>, validated against the file already, into a block whose
+    /// 64-byte base satisfies every alignment a segment may declare: the system's asynchronous read, the caller awaiting.
     /// </summary>
-    private BlockOwner ReadPositionally(long offset, int length, MemoryAccount account)
+    private ValueTask<SegmentOwner> ReadPositionallyAsync(long offset, int length, MemoryAccount account, CancellationToken cancellationToken)
     {
         // Only a disposed reader without a handle gets here: its mapping is gone with its dispose.
         if (_handle is null)
@@ -652,30 +584,9 @@ internal sealed class LocalFileSource : ISegmentReader, IReadAnticipation, IPosi
 
         // The shared pool keeps a block past its classes as well, for the next read of a segment that large.
         BlockOwner owner = account.Rent(length, VortexLimits.MaxAlignment);
-        try
-        {
-            Span<byte> destination = owner.WritableSpan[..length];
-            int done = 0;
-            while (done < length)
-            {
-                // A short count is legal and not the end; none at all is a file shorter than its
-                // footer says.
-                int read = ReadAt(destination[done..], offset + done);
-                if (read <= 0)
-                {
-                    SegmentIo.ThrowTruncatedRead(offset, length, done);
-                }
-
-                done += read;
-            }
-
-            return owner;
-        }
-        catch
-        {
-            owner.Dispose();
-            throw;
-        }
+        IoBatch batch = IoBatch.Rent(this, cancellationToken);
+        batch.Add(owner, length, offset);
+        return batch.ReadOneAsync();
     }
 
     /// <summary>

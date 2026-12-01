@@ -37,9 +37,11 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Vorticity.Execution;
 using Vorticity.Expressions;
 using Vorticity.IO;
 using Vorticity.Scanning;
@@ -591,37 +593,50 @@ public sealed class PathAllocationTests
     /// </remarks>
     private static long Measure(Func<string, ValueTask<long>> path, string file)
     {
-        long before = GC.GetAllocatedBytesForCurrentThread();
+        long before = GC.GetTotalAllocatedBytes(precise: true);
         Complete(path(file));
-        return GC.GetAllocatedBytesForCurrentThread() - before;
+        return GC.GetTotalAllocatedBytes(precise: true) - before;
     }
 
+    // What drives a path that did not end in the call to its end, made once: waiting for it allocates nothing.
+    private static readonly ManualResetEventSlim Ended = new ManualResetEventSlim(false);
+    private static readonly Action End = () => Ended.Set();
+
     /// <summary>
-    /// Drives one path to completion, and asserts it never left this thread.
+    /// Drives one path to completion, on whatever threads it runs: its result.
     /// </summary>
     /// <remarks>
-    /// This is the precondition of the whole measurement, not a bonus check.
-    /// <see cref="GC.GetAllocatedBytesForCurrentThread"/> counts THIS thread, so a continuation that
-    /// resumed on the pool would have its allocations silently omitted and the ceiling would be
-    /// guarding a fraction of the path. Over a memory-mapped file nothing here is truly
-    /// asynchronous, so the assertion holds - and if a read ever goes to the pool, this fails
-    /// loudly instead of quietly under-counting.
+    /// A local file's positional reads run on the I/O lane and resume on the pool, its open's tail read among them, so a
+    /// path does not end on this thread. The measurement counts every thread of the process
+    /// (<see cref="GC.GetTotalAllocatedBytes(bool)"/>), which the class has to itself, running alone; and waiting for the
+    /// path allocates nothing, so the figure is the path's alone.
+    /// <para>
+    /// The paths keep their frames as the library keeps its own (<see cref="KeptAsyncMethodBuilder{TResult}"/>). A path
+    /// whose open suspends on its tail read would otherwise pay its frame as a box of the runtime every run, 144 bytes for
+    /// the footer alone and 240 for a scan: on Windows, which serves no read without waiting, and not on Linux, which serves
+    /// a read of its cache on the caller's thread. A figure that moved with the platform would say nothing of the library.
+    /// </para>
     /// </remarks>
     private static long Complete(ValueTask<long> work)
     {
-        Assert.True(
-            work.IsCompletedSuccessfully,
-            "the path did not complete synchronously, so a per-thread allocation figure would " +
-            "count only the part of it that ran on this thread");
-        return work.Result;
+        if (!work.IsCompleted)
+        {
+            Ended.Reset();
+            work.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(End);
+            Ended.Wait();
+        }
+
+        return work.GetAwaiter().GetResult();
     }
 
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
     private static async ValueTask<long> FooterOnly(string path)
     {
         await using VortexFile file = await VortexFile.OpenAsync(path, CancellationToken.None);
         return file.RowCount;
     }
 
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
     private static async ValueTask<long> FirstBatch(string path)
     {
         await using VortexFile file = await VortexFile.OpenAsync(path, CancellationToken.None);
@@ -634,6 +649,7 @@ public sealed class PathAllocationTests
         return 0;
     }
 
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
     private static async ValueTask<long> FullScan(string path)
     {
         await using VortexFile file = await VortexFile.OpenAsync(path, CancellationToken.None);
@@ -647,6 +663,7 @@ public sealed class PathAllocationTests
         return rows;
     }
 
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
     private static async ValueTask<long> ProjectedScan(string path)
     {
         await using VortexFile file = await VortexFile.OpenAsync(path, CancellationToken.None);
@@ -660,6 +677,7 @@ public sealed class PathAllocationTests
         return rows;
     }
 
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
     private static async ValueTask<long> ScatteredTake(string path)
     {
         // One row from each of the file's 64 splits of 1024, the take axis of `--ratio-check`'s shape.
@@ -681,6 +699,7 @@ public sealed class PathAllocationTests
     }
 
     /// <summary>A narrow band of the sorted column: ~100 rows of 65 536, pruning's own case.</summary>
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
     private static async ValueTask<long> PrunedFilter(string path)
     {
         return await Band(path, pruning: true);
@@ -689,6 +708,7 @@ public sealed class PathAllocationTests
     /// <summary>The same band with pruning off: every split decoded, then masked.</summary>
     private static ValueTask<long> UnprunedFilter(string path) => Band(path, pruning: false);
 
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
     private static async ValueTask<long> Band(string path, bool pruning)
     {
         VortexExpr filter = Expr.And(

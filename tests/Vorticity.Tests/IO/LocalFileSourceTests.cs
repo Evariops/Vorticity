@@ -284,7 +284,7 @@ public sealed class LocalFileSourceTests
     }
 
     [Fact]
-    public async Task LanesReadingAtOnceReadBesideEachOtherOnWindows()
+    public async Task LanesReadingAtOnceEachGetTheirOwnBytes()
     {
         // Every word its own offset, so that a read handed another's bytes shows.
         const int length = 32 << 20;
@@ -300,10 +300,8 @@ public sealed class LocalFileSourceTests
         source.AnticipateData();
         ISegmentReader reader = source;
 
-        // Rounds of lanes reading a megabyte each at once, until reads that waited on another opened
-        // the twin, and some more through it.
-        int beside = 0;
-        for (int round = 0; round < 40 && beside < 4; round++)
+        // Rounds of lanes reading a megabyte each at once, each read the system's asynchronous one where nothing is mapped.
+        for (int round = 0; round < 8; round++)
         {
             await Parallel.ForAsync(0, 16, new ParallelOptions { MaxDegreeOfParallelism = 16 }, async (lane, ct) =>
             {
@@ -311,11 +309,36 @@ public sealed class LocalFileSourceTests
                 using SegmentOwner owner = await reader.ReadRangeAsync(offset, range, 64, ct);
                 Assert.True(owner.Buffer.Span.SequenceEqual(content.AsSpan((int)offset, range)), $"{offset}");
             });
+        }
+    }
 
-            beside += source.ReadsBeside ? 1 : 0;
+    [Fact]
+    public async Task AReadTheCacheHoldsEndsInTheCallOnLinux()
+    {
+        // Linux serves what its page cache holds without waiting for the device (preadv2, RWF_NOWAIT): the read ends
+        // on the caller's thread, with no hop to a thread of the I/O lane. Elsewhere every read takes the hop, and the
+        // bytes are the same.
+        const int length = 1 << 20;
+        byte[] content = Pattern(length);
+        using TempFile file = new TempFile(content);
+        await using LocalFileSource source = LocalFileSource.Open(file.Path_);
+        ISegmentReader reader = source;
+
+        // The file was just written, and this read puts back in the cache what the system let go of since.
+        using (SegmentOwner whole = await reader.ReadRangeAsync(0, length, 64, TestContext.Current.CancellationToken))
+        {
+            Assert.True(whole.Buffer.Span.SequenceEqual(content));
         }
 
-        Assert.Equal(OperatingSystem.IsWindows() && Environment.ProcessorCount > 1, source.ReadsBeside);
+        // A read the lane serves may have ended by the time it is looked at, so only the read that takes no hop is held
+        // to have ended.
+        ValueTask<SegmentOwner> read = reader.ReadRangeAsync(4_096, 64 * 1024, 64, TestContext.Current.CancellationToken);
+        Assert.True(read.IsCompleted || !source.ReadsWithoutWaiting);
+        using SegmentOwner owner = await read;
+        Assert.True(owner.Buffer.Span.SequenceEqual(content.AsSpan(4_096, 64 * 1024)));
+
+        // The test files lie on a system that takes such reads wherever the suite runs on Linux.
+        Assert.Equal(OperatingSystem.IsLinux(), source.ReadsWithoutWaiting);
     }
 
     [Fact]
