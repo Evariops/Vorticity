@@ -413,20 +413,30 @@ public readonly struct Variant : IEquatable<Variant>
     /// <returns>The variant.</returns>
     public static Variant Array(params ReadOnlySpan<Variant> elements)
     {
-        SortedSet<byte[]> names = new(VariantEncoding.KeyOrder);
+        List<byte[]> keys = [];
+        int bytes = 0;
         foreach (Variant element in elements)
         {
-            VariantEncoding.CollectKeys(element.MetadataSpan, element.ValueSpan, names);
+            VariantEncoding.CollectKeys(element.MetadataSpan, element.ValueSpan, keys);
+            bytes += element.ValueSpan.Length;
         }
 
-        List<byte[]> keys = [.. names];
-        List<byte[]> values = new(elements.Length);
-        foreach (Variant element in elements)
+        VariantEncoding.Composer composer = new(2 * bytes);
+        try
         {
-            values.Add(VariantEncoding.Rewrite(element.MetadataSpan, element.ValueSpan, keys));
-        }
+            Span<(int, int, int)> nodes = elements.Length <= 32 ? stackalloc (int, int, int)[elements.Length] : new (int, int, int)[elements.Length];
+            for (int i = 0; i < elements.Length; i++)
+            {
+                (int start, int length) = composer.Rewrite(elements[i].MetadataSpan, elements[i].ValueSpan, keys);
+                nodes[i] = (0, start, length);
+            }
 
-        return new Variant(VariantEncoding.Metadata(keys), VariantEncoding.Array(values));
+            return new Variant(VariantEncoding.Metadata(keys), composer.Bytes(composer.Array(nodes)).ToArray());
+        }
+        finally
+        {
+            composer.Dispose();
+        }
     }
 
     /// <summary>An array of <paramref name="elements"/>.</summary>
@@ -617,21 +627,33 @@ public readonly struct Variant : IEquatable<Variant>
             return new Variant(VariantEncoding.Metadata(own), VariantEncoding.Object(values));
         }
 
-        SortedSet<byte[]> names = new(VariantEncoding.KeyOrder);
+        List<byte[]> keys = [];
+        int bytes = 0;
         for (int i = 0; i < fields.Count; i++)
         {
-            _ = names.Add(fields[i].Key);
-            VariantEncoding.CollectKeys(fields[i].Value.MetadataSpan, fields[i].Value.ValueSpan, names);
+            VariantEncoding.AddKey(keys, fields[i].Key);
+            VariantEncoding.CollectKeys(fields[i].Value.MetadataSpan, fields[i].Value.ValueSpan, keys);
+            bytes += fields[i].Value.ValueSpan.Length;
         }
 
-        List<byte[]> keys = [.. names];
-        List<(int Id, byte[] Value)> members = new(fields.Count);
-        foreach ((byte[] key, Variant value) in fields)
+        // The fields are sorted by key, and so are the keys: their ids climb as they go.
+        VariantEncoding.Composer composer = new(2 * bytes);
+        try
         {
-            members.Add((keys.BinarySearch(key, VariantEncoding.KeyOrder), VariantEncoding.Rewrite(value.MetadataSpan, value.ValueSpan, keys)));
-        }
+            Span<(int, int, int)> members = fields.Count <= 32 ? stackalloc (int, int, int)[fields.Count] : new (int, int, int)[fields.Count];
+            for (int i = 0; i < fields.Count; i++)
+            {
+                (byte[] key, Variant value) = fields[i];
+                (int start, int length) = composer.Rewrite(value.MetadataSpan, value.ValueSpan, keys);
+                members[i] = (VariantEncoding.FindKey(keys, key), start, length);
+            }
 
-        return new Variant(VariantEncoding.Metadata(keys), VariantEncoding.Object(members));
+            return new Variant(VariantEncoding.Metadata(keys), composer.Bytes(composer.Object(members)).ToArray());
+        }
+        finally
+        {
+            composer.Dispose();
+        }
     }
 
     private static Variant Primitive(byte[] value) => new(VariantEncoding.EmptyMetadata, value);
