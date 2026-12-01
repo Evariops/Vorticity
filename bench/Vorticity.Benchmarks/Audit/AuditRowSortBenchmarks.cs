@@ -1,6 +1,6 @@
 // What an ORDER BY of a result without a limit costs a row: the rows held, their positions sorted by the order's columns, the rows
 // read back in that order. 1,048,576 rows from memory, sorted by a 64-bit integer, by a double, or by a nullable 32-bit
-// integer descending; each row's id is read.
+// integer descending, or rows of a text and an integer by the integer; each row's id, or name, is read.
 using System;
 using System.IO;
 using System.Threading;
@@ -23,12 +23,12 @@ public partial class AuditRowSortBenchmarks
     private VortexFile _file = null!;
 
     /// <summary>The column sorted by.</summary>
-    [Params("long", "double", "int?")]
+    [Params("long", "double", "int?", "text")]
     public string By { get; set; } = "long";
 
     /// <summary>A row.</summary>
     [VortexRecord]
-    public partial record struct Item(long Id, long Value, double Score, int? Code);
+    public partial record struct Item(long Id, long Value, double Score, int? Code, string Name);
 
     /// <summary>A row's id and value, as a result projects them.</summary>
     [VortexRecord]
@@ -41,6 +41,10 @@ public partial class AuditRowSortBenchmarks
     /// <summary>A row's id and code.</summary>
     [VortexRecord]
     public partial record struct ByCode(long Id, int? Code);
+
+    /// <summary>A row's name and value.</summary>
+    [VortexRecord]
+    public partial record struct ByName(string Name, long Value);
 
     /// <summary>Writes the file and opens it from memory.</summary>
     [GlobalSetup]
@@ -66,7 +70,7 @@ public partial class AuditRowSortBenchmarks
         Random random = new Random(379);
         for (int i = 0; i < Rows; i++)
         {
-            rows[i] = new Item(i, random.NextInt64(), random.NextDouble(), random.Next(10) == 0 ? null : random.Next());
+            rows[i] = new Item(i, random.NextInt64(), random.NextDouble(), random.Next(10) == 0 ? null : random.Next(), $"row-{random.Next():D10}-{i:D8}");
         }
 
         await using VortexFileWriter writer = VortexSession.Default.CreateWriter<Item>(path);
@@ -89,6 +93,7 @@ public partial class AuditRowSortBenchmarks
         {
             "long" => await IdsAsync(scan.Select(r => (r.Id, r.Value)).As<ByValue>().OrderBy(r => r.Value), static r => r.Id).ConfigureAwait(false),
             "double" => await IdsAsync(scan.Select(r => (r.Id, r.Score)).As<ByScore>().OrderBy(r => r.Score), static r => r.Id).ConfigureAwait(false),
+            "text" => await IdsAsync(scan.Select(r => (r.Name, r.Value)).As<ByName>().OrderBy(r => r.Value), static r => r.Name.Length).ConfigureAwait(false),
             _ => await IdsAsync(scan.Select(r => (r.Id, r.Code)).As<ByCode>().OrderByDescending(r => r.Code), static r => r.Id).ConfigureAwait(false),
         };
     }
