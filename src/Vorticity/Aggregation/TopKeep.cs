@@ -46,6 +46,9 @@ internal sealed class TopKeep : IDisposable
 
     /// <summary>Whether most rows of the last batch judged against the edge beat it: the batches come against the order.</summary>
     private bool _against;
+
+    /// <summary>The store and arena a trim gave back, every buffer let go, which the next trim fills.</summary>
+    private (StructStore Store, CanonicalArena Arena)? _spare;
     private ScratchBlock<int> _rows;
     private long _held;
 
@@ -197,7 +200,10 @@ internal sealed class TopKeep : IDisposable
         values.Release();
         places.Release();
         int gathered = CanonicalFilter.Apply(_arena, root, _rows.AsSpan(0, kept));
-        (StructStore store, CanonicalArena arena) = Create();
+
+        // The store the trim before gave back, its buffers let go, or a new one.
+        (StructStore store, CanonicalArena arena) = _spare ?? Create();
+        _spare = null;
         StoreRows.Append(store, _arena, gathered, validated: true);
         store.Commit();
         if (kept == _keep)
@@ -207,6 +213,7 @@ internal sealed class TopKeep : IDisposable
 
         _store.Release();
         _arena.Reset();
+        _spare = (_store, _arena);
         (_store, _arena) = (store, arena);
         Reserve();
     }
@@ -215,11 +222,19 @@ internal sealed class TopKeep : IDisposable
     private void SetEdge(CanonicalArena arena, int root, int row)
     {
         _edge?.Release();
-        _edgeStore?.Release();
-        _edgeArena?.Reset();
-        VortexSessionOptions options = _session.Options;
-        _edgeStore = (StructStore)ColumnStores.Create(_dtype, QueryMemory.AccountOf(_memory), options.Extensions);
-        _edgeArena = new CanonicalArena(8, QueryMemory.AccountOf(_memory));
+        if (_edgeStore is null)
+        {
+            VortexSessionOptions options = _session.Options;
+            _edgeStore = (StructStore)ColumnStores.Create(_dtype, QueryMemory.AccountOf(_memory), options.Extensions);
+            _edgeArena = new CanonicalArena(8, QueryMemory.AccountOf(_memory));
+        }
+        else
+        {
+            // The edge before, one row, emptied: its store and arena serve the next.
+            _edgeStore.Truncate(0);
+            _edgeArena!.ResetKeepingBlocks();
+        }
+
         StoreRows.Append(_edgeStore, arena, CanonicalFilter.Apply(arena, root, [row]), validated: true);
         _edgeStore.Commit();
         _edgeRoot = _edgeStore.Build(_edgeArena, 1);
