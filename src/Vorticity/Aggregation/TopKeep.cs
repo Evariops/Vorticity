@@ -1,4 +1,5 @@
 using System;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Threading;
 using Vorticity.Arrays;
@@ -40,6 +41,8 @@ internal sealed class TopKeep : IDisposable
     private int _edgeRoot;
     private long _edgePlace;
     private FilterLiteral? _edgeInteger;
+    private ulong? _edgeFloat;
+    private PType _edgeFloatType;
     private ScratchBlock<int> _rows;
     private long _held;
 
@@ -81,11 +84,14 @@ internal sealed class TopKeep : IDisposable
     {
         Scratch.Grow(ref _rows, rows);
 
-        // Against an integer edge, the rows that beat it are judged on vectors; otherwise one comparison a row.
+        // Against an integer edge, the rows that beat it are judged on vectors; against a float edge, by their keys in a loop
+        // of their type; otherwise one comparison a row.
         bool vectors = _edgeInteger is not null && IsInteger(arena, node);
-        ColumnOrder? order = _edge is null || vectors ? null : ColumnOrder.For(arena, node, _type, _descending);
-        int count = vectors ? Beating(arena, node, rows, selection, startRow, _edgeInteger!.Value) : 0;
-        for (int row = 0; !vectors && row < rows; row++)
+        int floats = vectors || _edgeFloat is null ? -1 : FloatBeating(arena, node, rows, selection, startRow, _edgeFloat.Value);
+        bool judged = vectors || floats >= 0;
+        ColumnOrder? order = _edge is null || judged ? null : ColumnOrder.For(arena, node, _type, _descending);
+        int count = vectors ? Beating(arena, node, rows, selection, startRow, _edgeInteger!.Value) : Math.Max(floats, 0);
+        for (int row = 0; !judged && row < rows; row++)
         {
             if (!selection.IsEmpty && ((selection[row >> 6] >> (row & 63)) & 1) == 0)
             {
@@ -213,6 +219,90 @@ internal sealed class TopKeep : IDisposable
             && LiteralReader.TryRead(_edgeArena, edge.GetFieldIndex(0), 0, out FilterLiteral literal) && literal.Kind != FilterLiteralKind.Null
                 ? literal
                 : null;
+
+        // A float edge, the key of its value in the order (FloatBeating); null for another, or a null value.
+        _edgeFloat = null;
+        int value = Unwrapped(_edgeArena, edge.GetFieldIndex(0));
+        ref readonly CanonicalRecord record = ref _edgeArena.RecordRef(value);
+        if (record.Kind == CanonicalKind.Primitive && ArenaWords.IsValid(_edgeArena, value, 0))
+        {
+            _edgeFloatType = record.PType;
+            _edgeFloat = record.PType switch
+            {
+                PType.F64 => ColumnOrder.FloatKey(record.BufferA.Cast<double>()[0]) ^ ColumnOrder.FloatKeyFlip<double>(_descending),
+                PType.F32 => ColumnOrder.FloatKey(record.BufferA.Cast<float>()[0]) ^ ColumnOrder.FloatKeyFlip<float>(_descending),
+                PType.F16 => ColumnOrder.FloatKey(record.BufferA.Cast<Half>()[0]) ^ ColumnOrder.FloatKeyFlip<Half>(_descending),
+                _ => null,
+            };
+        }
+    }
+
+    /// <summary>
+    /// <paramref name="node"/> with its extension unwrapped and its encoding decoded where it has one, as
+    /// <see cref="ColumnOrder.For"/> reads it.
+    /// </summary>
+    private static int Unwrapped(CanonicalArena arena, int node)
+    {
+        while (arena.RecordRef(node).Kind == CanonicalKind.Extension)
+        {
+            node = arena.GetNode(node).StorageIndex;
+        }
+
+        return EncodedForms.Canonical(arena, node);
+    }
+
+    /// <summary>
+    /// Writes into <see cref="_rows"/> the rows of <paramref name="node"/>, a column of floats of the edge's width, that
+    /// <paramref name="selection"/> keeps and that beat the edge, whose key in the order is <paramref name="edge"/>: a key
+    /// below it, or the edge's own at a place no later, as <see cref="ColumnOrder.CompareAcross"/> would judge them. A null
+    /// row does not beat a value. Returns how many; -1 when the column is not one of such floats.
+    /// </summary>
+    private int FloatBeating(CanonicalArena arena, int node, int rows, ReadOnlySpan<ulong> selection, long startRow, ulong edge)
+    {
+        node = Unwrapped(arena, node);
+        ref readonly CanonicalRecord record = ref arena.RecordRef(node);
+        if (record.Kind != CanonicalKind.Primitive || record.PType != _edgeFloatType)
+        {
+            return -1;
+        }
+
+        ReadOnlySpan<ulong> validity = ArenaWords.Validity(arena, node);
+        int tied = (int)Math.Clamp(_edgePlace - startRow + 1, 0, rows);
+        Span<int> into = _rows.AsSpan(0, rows);
+        return _edgeFloatType switch
+        {
+            PType.F64 => FloatBeating(record.BufferA.Cast<double>()[..rows], validity, selection, edge, tied, _descending, into),
+            PType.F32 => FloatBeating(record.BufferA.Cast<float>()[..rows], validity, selection, edge, tied, _descending, into),
+            _ => FloatBeating(record.BufferA.Cast<Half>()[..rows], validity, selection, edge, tied, _descending, into),
+        };
+    }
+
+    private static int FloatBeating<T>(
+        ReadOnlySpan<T> values, ReadOnlySpan<ulong> validity, ReadOnlySpan<ulong> selection, ulong edge, int tied, bool descending, Span<int> into)
+        where T : unmanaged, IFloatingPointIeee754<T>
+    {
+        // The rows the selection keeps and that hold a value, a word of 64 at a time: a filter the edge was pushed into
+        // leaves few, whose keys alone are made.
+        ulong flip = ColumnOrder.FloatKeyFlip<T>(descending);
+        int count = 0;
+        int rows = values.Length;
+        int words = (rows + 63) >> 6;
+        for (int w = 0; w < words; w++)
+        {
+            ulong candidates = w == words - 1 && (rows & 63) != 0 ? (1UL << (rows & 63)) - 1 : ulong.MaxValue;
+            candidates &= selection.IsEmpty ? ulong.MaxValue : selection[w];
+            candidates &= validity.IsEmpty ? ulong.MaxValue : validity[w];
+            while (candidates != 0)
+            {
+                int row = (w << 6) + BitOperations.TrailingZeroCount(candidates);
+                candidates &= candidates - 1;
+                ulong key = ColumnOrder.FloatKey(values[row]) ^ flip;
+                into[count] = row;
+                count += key < edge || (key == edge && row < tied) ? 1 : 0;
+            }
+        }
+
+        return count;
     }
 
     /// <summary>Whether <paramref name="node"/>, its extension unwrapped, is a column of integers: its comparison with a literal is its order's.</summary>

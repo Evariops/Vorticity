@@ -294,50 +294,58 @@ internal abstract class ColumnOrder
         }
     }
 
+    /// <summary>
+    /// A float's bits as a key whose unsigned order is a float order's, ascending: both zeros one key, every NaN one key
+    /// past every number, a negative value's bits all turned, a positive's sign bit set. As wide as the float; turning its
+    /// bits (<see cref="FloatKeyFlip{T}"/>) gives the descending order's key.
+    /// </summary>
+    internal static ulong FloatKey<T>(T value)
+        where T : unmanaged, IFloatingPointIeee754<T>
+    {
+        int bits = Unsafe.SizeOf<T>() * 8;
+        ulong sign = 1UL << (bits - 1);
+        ulong mask = bits == 64 ? ulong.MaxValue : (1UL << bits) - 1;
+        if (T.IsNaN(value))
+        {
+            return mask;
+        }
+
+        if (value == T.Zero)
+        {
+            return sign;
+        }
+
+        ulong raw = bits switch
+        {
+            16 => BitConverter.HalfToUInt16Bits((Half)(object)value),
+            32 => BitConverter.SingleToUInt32Bits((float)(object)value),
+            _ => BitConverter.DoubleToUInt64Bits((double)(object)value),
+        };
+        return (raw & sign) != 0 ? ~raw & mask : raw | sign;
+    }
+
+    /// <summary>What turns a <see cref="FloatKey{T}"/> into the key of a descending order: its bits, or none for an ascending one.</summary>
+    internal static ulong FloatKeyFlip<T>(bool descending)
+        where T : unmanaged, IFloatingPointIeee754<T> =>
+        !descending ? 0 : Unsafe.SizeOf<T>() == 8 ? ulong.MaxValue : (1UL << (Unsafe.SizeOf<T>() * 8)) - 1;
+
     private sealed class FloatOrder<T>(Buffers.VortexBuffer values, ulong[] validity, bool descending) : ColumnOrder(validity, descending)
         where T : unmanaged, IFloatingPointIeee754<T>
     {
-        /// <summary>
-        /// A float's bits as a key whose unsigned order is <see cref="Compare"/>'s: both zeros one key, every NaN one key
-        /// past every number, a negative value's bits all turned, a positive's sign bit set.
-        /// </summary>
+        /// <summary>Each value's <see cref="FloatKey{T}"/>, whose unsigned order is <see cref="Compare"/>'s.</summary>
         internal override bool TryKeys(Span<ulong> into)
         {
-            int bits = Unsafe.SizeOf<T>() * 8;
             ReadOnlySpan<T> all = MemoryMarshal.Cast<byte, T>(values.Span);
             for (int i = 0; i < into.Length; i++)
             {
-                into[i] = Key(all[i], bits);
+                into[i] = FloatKey(all[i]);
             }
 
-            Fold(into, bits);
+            Fold(into, Unsafe.SizeOf<T>() * 8);
             return true;
         }
 
         internal override bool KeysLeaveNulls => Nullable;
-
-        private static ulong Key(T value, int bits)
-        {
-            ulong sign = 1UL << (bits - 1);
-            ulong mask = bits == 64 ? ulong.MaxValue : (1UL << bits) - 1;
-            if (T.IsNaN(value))
-            {
-                return mask;
-            }
-
-            if (value == T.Zero)
-            {
-                return sign;
-            }
-
-            ulong raw = bits switch
-            {
-                16 => BitConverter.HalfToUInt16Bits((Half)(object)value),
-                32 => BitConverter.SingleToUInt32Bits((float)(object)value),
-                _ => BitConverter.DoubleToUInt64Bits((double)(object)value),
-            };
-            return (raw & sign) != 0 ? ~raw & mask : raw | sign;
-        }
 
         protected override int CompareValues(int a, int b) => Compare(Value(a), Value(b));
 
