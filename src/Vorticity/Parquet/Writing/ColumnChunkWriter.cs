@@ -2343,8 +2343,9 @@ internal sealed class ColumnChunkWriter : IDisposable
     private int Widen<T>(ReadOnlySpan<T> source, bool dense, int first, Span<int> into)
         where T : unmanaged, IBinaryInteger<T>
     {
-        if (!dense)
+        if (!dense && !Bmi1.X64.IsSupported)
         {
+            // Without BMI1 a set bit's index and its clearing take more than a row's test: a row at a time.
             int at = 0;
             for (int row = 0; row < source.Length; row++)
             {
@@ -2357,7 +2358,64 @@ internal sealed class ColumnChunkWriter : IDisposable
             return at;
         }
 
+        if (!dense)
+        {
+            // The rows that hold one, each validity word's set bits walked.
+            Span<ulong> mask = ValidWords(first, source.Length);
+            ref T value = ref MemoryMarshal.GetReference(source);
+            ref int target = ref MemoryMarshal.GetReference(into);
+            int at = 0;
+            for (int w = 0; w < mask.Length; w++)
+            {
+                for (ulong word = mask[w]; word != 0; word &= word - 1)
+                {
+                    Unsafe.Add(ref target, at++) = int.CreateTruncating(Unsafe.Add(ref value, (w << 6) + BitOperations.TrailingZeroCount(word)));
+                }
+            }
+
+            return at;
+        }
+
         int i = 0;
+        if (!Avx2.IsSupported && Vector128.IsHardwareAccelerated)
+        {
+            // Sixteen values a step, as 128-bit vectors are the machine's widest, as on ARM64: widened twice, or once.
+            ref T from = ref MemoryMarshal.GetReference(source);
+            ref int to = ref MemoryMarshal.GetReference(into);
+            for (; i <= source.Length - 16; i += 16)
+            {
+                ref byte at = ref Unsafe.As<T, byte>(ref Unsafe.Add(ref from, i));
+                if (Unsafe.SizeOf<T>() == 1)
+                {
+                    Vector128<byte> bytes = Vector128.LoadUnsafe(ref at);
+                    (Vector128<short> low, Vector128<short> high) = typeof(T) == typeof(sbyte)
+                        ? Vector128.Widen(bytes.AsSByte())
+                        : (Vector128.WidenLower(bytes).AsInt16(), Vector128.WidenUpper(bytes).AsInt16());
+                    Store(ref to, i, low, typeof(T) == typeof(sbyte));
+                    Store(ref to, i + 8, high, typeof(T) == typeof(sbyte));
+                }
+                else
+                {
+                    Store(ref to, i, Vector128.LoadUnsafe(ref at).AsInt16(), typeof(T) == typeof(short));
+                    Store(ref to, i + 8, Vector128.LoadUnsafe(ref at, 16).AsInt16(), typeof(T) == typeof(short));
+                }
+            }
+
+            static void Store(ref int to, int at, Vector128<short> values, bool signed)
+            {
+                if (signed)
+                {
+                    Vector128.WidenLower(values).StoreUnsafe(ref to, (nuint)at);
+                    Vector128.WidenUpper(values).StoreUnsafe(ref to, (nuint)(at + 4));
+                }
+                else
+                {
+                    Vector128.WidenLower(values.AsUInt16()).AsInt32().StoreUnsafe(ref to, (nuint)at);
+                    Vector128.WidenUpper(values.AsUInt16()).AsInt32().StoreUnsafe(ref to, (nuint)(at + 4));
+                }
+            }
+        }
+
         if (Avx2.IsSupported)
         {
             ref T from = ref MemoryMarshal.GetReference(source);

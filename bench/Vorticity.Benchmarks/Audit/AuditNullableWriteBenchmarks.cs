@@ -1,6 +1,7 @@
 // What a Parquet write pays a nullable column's values: each page's values of the rows that hold one packed back to back
 // in their PLAIN form, the null rows' left out, then encoded. A UUID's sixteen bytes and a boolean's bit, PLAIN, and a
-// long's deltas, DELTA_BINARY_PACKED (timestamps of a second or so apart), and a category's dictionary code.
+// long's deltas, DELTA_BINARY_PACKED (timestamps of a second or so apart), a category's dictionary code, and bytes
+// and shorts widened to INT32 (the bytes every row set).
 //
 // 262,144 rows, one in ten null, uncompressed, into a sink that keeps nothing.
 #pragma warning disable VX0003 // The encoding hints are experimental.
@@ -28,6 +29,8 @@ public partial class AuditNullableWriteBenchmarks
     private Flag[] _flags = [];
     private Stamp[] _stamps = [];
     private Category[] _categories = [];
+    private Tiny[] _tinies = [];
+    private Small[] _smalls = [];
 
     /// <summary>A UUID or none.</summary>
     [VortexRecord]
@@ -45,6 +48,14 @@ public partial class AuditNullableWriteBenchmarks
     [VortexRecord]
     public partial record struct Category(int? Of);
 
+    /// <summary>A byte-wide count.</summary>
+    [VortexRecord]
+    public partial record struct Tiny(sbyte Count);
+
+    /// <summary>A short count or none.</summary>
+    [VortexRecord]
+    public partial record struct Small(short? Count);
+
     /// <summary>Draws the rows.</summary>
     [GlobalSetup]
     public void Setup()
@@ -54,6 +65,8 @@ public partial class AuditNullableWriteBenchmarks
         _flags = new Flag[Rows];
         _stamps = new Stamp[Rows];
         _categories = new Category[Rows];
+        _tinies = new Tiny[Rows];
+        _smalls = new Small[Rows];
         byte[] bytes = new byte[16];
         long at = 1_700_000_000_000_000;
         for (int i = 0; i < Rows; i++)
@@ -65,6 +78,8 @@ public partial class AuditNullableWriteBenchmarks
             _flags[i] = new Flag(none ? null : random.Next(2) == 0);
             _stamps[i] = new Stamp(none ? null : at);
             _categories[i] = new Category(none ? null : random.Next(100));
+            _tinies[i] = new Tiny((sbyte)random.Next(-128, 128));
+            _smalls[i] = new Small(none ? null : (short)random.Next(-30_000, 30_000));
         }
     }
 
@@ -87,6 +102,14 @@ public partial class AuditNullableWriteBenchmarks
     /// <summary>The categories written as a dictionary's codes: a row.</summary>
     [Benchmark(OperationsPerInvoke = Rows)]
     public Task Codes() => WriteAsync(_categories, "Of", ParquetEncodingHint.Dictionary);
+
+    /// <summary>Bytes widened to INT32, every row set: a row.</summary>
+    [Benchmark(OperationsPerInvoke = Rows)]
+    public Task Bytes() => WriteAsync(_tinies, "Count", ParquetEncodingHint.Plain);
+
+    /// <summary>Shorts widened to INT32, one row in ten null: a row.</summary>
+    [Benchmark(OperationsPerInvoke = Rows)]
+    public Task Shorts() => WriteAsync(_smalls, "Count", ParquetEncodingHint.Plain);
 
     private static async Task WriteAsync<TRecord>(TRecord[] rows, string? column, ParquetEncodingHint hint)
         where TRecord : IVortexRecord<TRecord>
