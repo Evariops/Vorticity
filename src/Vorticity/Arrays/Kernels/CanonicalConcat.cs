@@ -721,8 +721,8 @@ internal static class CanonicalConcat
                 }
                 else
                 {
-                    ConcatViewsMasked(
-                        context, chunk, source, writable, ref row, bufferBase, i);
+                    ValidityMask mask = ValidityMask.From(context, chunk.Validity);
+                    ConcatViewsMasked(in mask, chunk.Length, chunk.DataBufferCount, source, writable, ref row, bufferBase, i);
                 }
 
                 for (int b = 0; b < chunk.DataBufferCount; b++)
@@ -915,18 +915,17 @@ internal static class CanonicalConcat
     }
 
     /// <summary>The row-at-a-time path, for a chunk that has null rows to skip over.</summary>
-    private static void ConcatViewsMasked(
-        ArrayDecodeContext context,
-        in CanonicalNode chunk,
+    internal static void ConcatViewsMasked(
+        in ValidityMask mask,
+        int length,
+        int dataBufferCount,
         ReadOnlySpan<byte> source,
         Span<byte> writable,
         ref int row,
         int bufferBase,
         int chunkIndex)
     {
-        ValidityMask mask = ValidityMask.From(context, chunk.Validity);
-
-        for (int j = 0; j < chunk.Length; j++, row++)
+        for (int j = 0; j < length; j++, row++)
         {
             if (!mask.IsValid(j))
             {
@@ -950,11 +949,11 @@ internal static class CanonicalConcat
 
             uint index =
                 System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(view[8..12]);
-            if (index >= (uint)chunk.DataBufferCount)
+            if (index >= (uint)dataBufferCount)
             {
                 throw new VortexFormatException(
                     $"Row {j} of chunk {chunkIndex} references data buffer {index}; the chunk has " +
-                    $"{chunk.DataBufferCount}.");
+                    $"{dataBufferCount}.");
             }
 
             System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(
