@@ -43,6 +43,9 @@ internal sealed class TopKeep : IDisposable
     private FilterLiteral? _edgeInteger;
     private ulong? _edgeFloat;
     private PType _edgeFloatType;
+
+    /// <summary>Whether most rows of the last batch judged against the edge beat it: the batches come against the order.</summary>
+    private bool _against;
     private ScratchBlock<int> _rows;
     private long _held;
 
@@ -111,6 +114,9 @@ internal sealed class TopKeep : IDisposable
         }
 
         order?.Release();
+
+        // Most rows of a batch beating the edge: the batches come against the order, and the next trim ranks every row.
+        _against = _edge is not null && 2 * count > rows;
         if (count == 0)
         {
             return;
@@ -180,7 +186,14 @@ internal sealed class TopKeep : IDisposable
             _rows[i] = i;
         }
 
-        int kept = GroupSort.Sort(_rows, rows, new ChainOrder([values, places]), _keep, _memory, cancellationToken);
+        // A heap of the kept rows, each other row compared with its top, costs a comparison a row while few rows enter it.
+        // When the batches come against the order, nearly every row enters it, at a dozen comparisons each: the rows are
+        // then sorted whole by radix over keys of their values and places, where the value's order gives keys and the
+        // query's budget grants them.
+        ColumnOrder[] chain = [values, places];
+        int kept = _against && GroupSort.TrySortByKeys(_rows, rows, chain, _memory, cancellationToken)
+            ? Math.Min(rows, _keep)
+            : GroupSort.Sort(_rows, rows, new ChainOrder(chain), _keep, _memory, cancellationToken);
         values.Release();
         places.Release();
         int gathered = CanonicalFilter.Apply(_arena, root, _rows.AsSpan(0, kept));

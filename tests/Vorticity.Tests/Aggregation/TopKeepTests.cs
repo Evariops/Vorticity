@@ -141,6 +141,67 @@ public sealed class TopKeepTests
         Assert.Equal(expected, kept);
     }
 
+    /// <summary>
+    /// Batches that come against the order, each of rows that beat every row before, trim the top by a sort of every row
+    /// (TopKeep.Trim, by radix): the batches come at places that fall, and runs of equal values span two batches, so a
+    /// tie between rows of two batches goes to the earlier place, not to the row that came first; nulls come last.
+    /// </summary>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void KeepsTheBestRowsOfBatchesThatComeAgainstTheOrder(bool descending, bool nulls)
+    {
+        // The value at each place: batch k of the arrival lies at places (Batches - 1 - k) * BatchRows on, and its values
+        // pass every value of the batches before it, a run of 1,500 equal values at a time.
+        long?[] values = new long?[Batches * BatchRows];
+        for (int k = 0; k < Batches; k++)
+        {
+            for (int row = 0; row < BatchRows; row++)
+            {
+                int place = ((Batches - 1 - k) * BatchRows) + row;
+                long run = ((long)k * BatchRows + row) / 1_500;
+                values[place] = nulls && place % 13 == 0 ? null : descending ? run : -run;
+            }
+        }
+
+        DTypeArena types = new DTypeArena();
+        DType i64 = types.Primitive(PType.I64, nulls ? Nullability.Nullable : Nullability.NonNullable);
+        List<long> kept = [];
+        using (TopKeep top = new TopKeep(VortexSession.Default, nulls ? VortexType.Int64.Nullable : VortexType.Int64, descending, Keep, memory: null))
+        {
+            for (int k = 0; k < Batches; k++)
+            {
+                int start = (Batches - 1 - k) * BatchRows;
+                CanonicalArena arena = new CanonicalArena();
+                VortexBuffer buffer = arena.Allocate(BatchRows * sizeof(long), sizeof(long), out Span<byte> bytes);
+                Span<long> held = MemoryMarshal.Cast<byte, long>(bytes);
+                bool[] valid = new bool[BatchRows];
+                for (int row = 0; row < BatchRows; row++)
+                {
+                    long? value = values[start + row];
+                    held[row] = value ?? 0;
+                    valid[row] = value is not null;
+                }
+
+                int node = arena.AddPrimitive(i64, BatchRows, nulls ? Bitmap(arena, valid) : Validity.NonNullable, PType.I64, buffer);
+                top.Add(arena, node, BatchRows, [], start, TestContext.Current.CancellationToken);
+            }
+
+            kept.AddRange(top.Places(TestContext.Current.CancellationToken));
+        }
+
+        List<long> expected = [.. Enumerable.Range(0, values.Length)
+            .OrderBy(i => values[i] is null)
+            .ThenBy(i => descending ? -(values[i] ?? 0) : values[i] ?? 0)
+            .ThenBy(i => i)
+            .Take(Keep)
+            .Select(i => (long)i)
+            .Order()];
+        Assert.Equal(expected, kept);
+    }
+
     /// <summary>The rows of batch <paramref name="batch"/> a selection keeps: two in three.</summary>
     private static ulong[] Selection(int batch)
     {
