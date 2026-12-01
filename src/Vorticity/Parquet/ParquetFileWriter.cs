@@ -83,7 +83,7 @@ public sealed class ParquetFileWriter : IAsyncDisposable
     /// <summary>The threads the columns stage their rows and close their pages on, the writing one included.</summary>
     private readonly int _lanes;
 
-    /// <summary>The loops that run the writer's pieces beside its caller, made with the first piece, ended as it is disposed.</summary>
+    /// <summary>The loops that run the writer's pages and pieces beside its caller, ended as it is disposed; none on one lane.</summary>
     private Execution.LaneCrew? _crew;
     private Execution.CrewPiece? _fan;
     private BlockWork? _blockWork;
@@ -153,8 +153,10 @@ public sealed class ParquetFileWriter : IAsyncDisposable
 
         _columns = new ColumnChunkWriter[map.Columns.Length];
 
-        // The lanes every column's pages compress on, while the columns encode the pages after them.
-        PageLanes? lanes = _lanes > 1 ? new PageLanes(_lanes, session.Lanes) : null;
+        // The loops every column's pages compress on, while the columns encode the pages after them, and its blocks' columns
+        // stage on.
+        _crew = _lanes > 1 ? new LaneCrew(session.Lanes, _lanes - 1) : null;
+        PageLanes? lanes = _crew is { } crew ? new PageLanes(_lanes, crew) : null;
         HashSet<string> blooms = options.BloomFilters is { } named ? new(named.Keys, StringComparer.Ordinal) : [];
         HashSet<string> codecs = options.ColumnCompression is { } own ? new(own.Keys, StringComparer.Ordinal) : [];
         HashSet<string> hints = options.Hints is { } pinned ? new(pinned.Keys, StringComparer.Ordinal) : [];
@@ -647,7 +649,7 @@ public sealed class ParquetFileWriter : IAsyncDisposable
         if (across || closes)
         {
             Execution.CrewPiece fan = _fan ??= Execution.CrewPiece.Rent(
-                _crew ??= new Execution.LaneCrew(_session.Lanes, _lanes - 1), Math.Min(_lanes, StageLanes));
+                _crew, Math.Min(_lanes, StageLanes));
             BlockWork work = _blockWork ??= new BlockWork(this);
             work.Start = start;
             work.Stages = across;

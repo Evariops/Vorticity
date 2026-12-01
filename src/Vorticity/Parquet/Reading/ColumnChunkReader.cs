@@ -1411,7 +1411,7 @@ internal sealed partial class ColumnChunkReader : IDisposable
                     return;
                 }
 
-                if (!lanes.TryTake(out long entered))
+                if (!lanes.TryTake())
                 {
                     lanes.Unreserve(size);
                     _walked = position;
@@ -1429,15 +1429,15 @@ internal sealed partial class ColumnChunkReader : IDisposable
                 catch
                 {
                     // The account refused a block: the page is not queued, so nothing else gives back
-                    // the lane, the session's lane taken with it, or the bytes reserved for it.
+                    // the room taken for it, or the bytes reserved for it.
                     block?.Dispose();
-                    lanes.Give(entered);
+                    lanes.Give();
                     lanes.Unreserve(size);
                     throw;
                 }
 
                 AheadPage page = new(this, position, header, at, stored, _chunk.Slice(at + offset, stored - offset), _codec, block, lanes, size, views, values);
-                page.Queue(entered);
+                page.Queue();
                 Counters?.AddAhead();
                 _ahead.Enqueue(page);
                 _aheadBytes += size;

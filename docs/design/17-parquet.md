@@ -509,25 +509,7 @@ The degree is the session's or the scan's, 1 unless set ([09-contracts.md](09-co
 An aggregation's lanes decode splits side by side, each on a context and arenas of its own, nothing
 shared; a large row group is cut into splits at its page boundaries so that it spreads.
 
-A scan that delivers its batches reads them as one stream, in row order, and its lanes decompress
-pages instead: a column chunk read whole, compressed and in plaintext has its data pages
-decompressed on them ahead of the read, from the chunk's start, its dictionary page passed over, up
-to eight pages or 8 MiB decompressed ahead a column, eight of the megabyte pages other writers cut,
-and 2 MiB a lane for the scan's columns together, 48 MiB at least, six columns' worth, which a
-column's first page ahead may pass; as many at once as the degree, shared by the columns, so that a
-wide file's columns and a narrow one's next pages alike keep them busy. Under 16 MiB, ClickBench's
-four columns of long text shared two columns' worth on 8 lanes, and its scan took 34 ms against 29.
-A page worth less than a hand-off to
-another thread, about ten microseconds of its codec's work — 64 KiB decompressed under SNAPPY and
-LZ4_RAW, 16 KiB under ZSTD, 4 KiB under GZIP and BROTLI — is decompressed where it is read: the
-report's projection of one column takes 0.28 ms on 32 lanes as on one, where taking its small pages
-ahead made it 0.47. A page whose lane has not begun when its read comes to it is decompressed by the
-read itself, which never waits for a lane the pool has not run, and a page a skip steps over is
-dropped. No thread waits for a lane either: a page a lane is still decompressing is awaited before
-the read that takes it first, and a read that runs on into another decompresses it again; a page
-given up while its lane runs is given back by that lane, and the scan awaits every lane still at
-work on a chunk before the chunk's bytes go. A chunk read in windows has its own read-ahead (§5.3),
-an encrypted one none.
+A scan that delivers its batches reads them as one stream, in row order, and the loops of its crew decompress pages instead, each on a lane of the session's it takes as it wakes: a column chunk read whole, compressed and in plaintext has its data pages decompressed on them ahead of the read, from the chunk's start, its dictionary page passed over, up to eight pages or 8 MiB decompressed ahead a column, eight of the megabyte pages other writers cut, and 2 MiB a lane for the scan's columns together, 48 MiB at least, six columns' worth, which a column's first page ahead may pass; as many at once as the degree, shared by the columns, so that a wide file's columns and a narrow one's next pages alike keep them busy. Under 16 MiB, ClickBench's four columns of long text shared two columns' worth on 8 lanes, and its scan took 34 ms against 29. A page worth less than a hand-off to another thread, about ten microseconds of its codec's work — 64 KiB decompressed under SNAPPY and LZ4_RAW, 16 KiB under ZSTD, 4 KiB under GZIP and BROTLI — is decompressed where it is read: the report's projection of one column takes 0.28 ms on 32 lanes as on one, where taking its small pages ahead made it 0.47. A page no loop has begun when its read comes to it is decompressed by the read itself, which never waits for a loop, and leaves the crew's queue, and a page a skip steps over is dropped. No thread waits for a lane either: a page a loop is still decompressing is awaited before the read that takes it first, and a read that runs on into another decompresses it again; a page given up while its loop runs is given back by that loop, and the scan awaits every loop still at work on a chunk before the chunk's bytes go. A chunk read in windows has its own read-ahead (§5.3), an encrypted one none.
 
 The fields of a batch decode side by side on the scan's lanes, each into a context and an arena of
 its own, the longest first by what each took the batch before; the batch's arena then references
@@ -539,35 +521,9 @@ page, while the others idle, and so they take six lanes at most: past six, each 
 more than the lanes share, a file of 22 fields and six lists scanning in 31 ms on 32 lanes against
 24 on six.
 
-So a row group whose fields are all flat and whose rows are read in place decodes ahead of the read
-a field at a time: each field's batches one after the other, those the page index leaves, each
-after the rows it rules out before it, which the field steps over, up to two past the last the read
-released, each into a context of its own. A lane takes first a field it decoded last, of the
-earliest batch it has one of, else the field of the earliest batch that may run: a field's
-dictionary and the blocks its contexts keep from batch to batch stay in one core's cache, where on
-32 lanes a gather of views out of a small dictionary cost 5.3 ns a row taking whichever field came,
-against 0.31 on one lane. The fields decode on the degree's lanes, one for two of the machine's
-threads at most: the read waits on the chains of its slowest fields, not on the sum of their work,
-and a chain whose lane shares its core runs slower, ClickBench's timestamps taking 8.5 ms of each
-scan on 32 lanes of sixteen cores against 3.7 on 10. The read awaits every field of the batch it
-asks for, goes on on the lane that completes it, and releases each batch as it asks for the next,
-which frees its slot for the batch two on; a reader holds the pages a batch retires until the read
-releases it, and a row group ends with every batch released. A field whose next batch begins in a
-page a lane still decompresses is put aside, its lane counted still but its thread given back to the
-pool, and the lane that finishes the page resumes it, on the thread that has the page in its cache.
-A row group read in windows (§5.3), a take's among them, decodes a batch at a time.
+So a row group whose fields are all flat and whose rows are read in place decodes ahead of the read a field at a time: each field's batches one after the other, those the page index leaves, each after the rows it rules out before it, which the field steps over, up to two past the last the read released, each into a context of its own. The decode is a work of the scan's crew, offered for as many turns as fields may run, and a loop's turn decodes fields while one may run. A turn takes first a field its thread decoded last, of the earliest batch it has one of, else the field of the earliest batch that may run: a field's dictionary and the blocks its contexts keep from batch to batch stay in one core's cache, where on 32 lanes a gather of views out of a small dictionary cost 5.3 ns a row taking whichever field came, against 0.31 on one lane. The fields decode on as many turns at once as the degree, one for two of the machine's threads at most: the read waits on the chains of its slowest fields, not on the sum of their work, and a chain whose lane shares its core runs slower, ClickBench's timestamps taking 8.5 ms of each scan on 32 lanes of sixteen cores against 3.7 on 10. The read decodes itself the fields of the batch it asks for that no loop took, and awaits the others, each a loop's that holds a lane. It goes on on the thread of the loop that completes the batch, once that loop gave its lane back, and releases each batch as it asks for the next, which frees its slot for the batch two on; a reader holds the pages a batch retires until the read releases it, and a row group ends with every batch released. A field whose next batch begins in a page a loop still decompresses is put aside, holding no lane, and the loop that finishes the page makes it runnable again and takes its turn with the lane it holds, on the thread that has the page in its cache. A row group read in windows (§5.3), a take's among them, decodes a batch at a time.
 
-A lane of the pipeline runs, before each field, the pages that wait for a lane: they queue to the
-lanes' own queue as well as the pool's, and the pipeline's lanes would otherwise hold the pool's
-threads while the pages its longest fields wait for queue behind them. A flat column's page of
-PLAIN byte arrays is cut into views by the lane that decompresses it, while its bytes lie in that
-lane's cache: cut on another core, each length of the cut's chain waits for its line, and
-ClickBench's `Title`, a third of its file's bytes, cut its views in 17 ms of each scan on 32 lanes
-against 0.5. The read takes the lane's views where they are its page's values whole, and cuts the
-values again where they are not, which says what is wrong with them. The January 2023 yellow taxi
-trips, every page GZIP's, scan in 18.6 ms on 32 lanes, 27.5 on 8 and 155 on one; ClickBench's first
-file, 105 columns under SNAPPY, in 27 to 29 on 8 to 32 lanes, against 38 to 41 with its views cut
-where they are read, and 125 on one, 65 of which inflate its pages.
+The pages go ahead of the fields in the crew's queue, and a turn leaves room for the pages that wait between two of its fields: the loops would otherwise decode fields while the pages the longest fields wait for queue behind them. A flat column's page of PLAIN byte arrays is cut into views by the lane that decompresses it, while its bytes lie in that lane's cache: cut on another core, each length of the cut's chain waits for its line, and ClickBench's `Title`, a third of its file's bytes, cut its views in 17 ms of each scan on 32 lanes against 0.5. The read takes the lane's views where they are its page's values whole, and cuts the values again where they are not, which says what is wrong with them. The January 2023 yellow taxi trips, every page GZIP's, scan in 18.6 ms on 32 lanes, 27.5 on 8 and 155 on one; ClickBench's first file, 105 columns under SNAPPY, in 27 to 29 on 8 to 32 lanes, against 38 to 41 with its views cut where they are read, and 125 on one, 65 of which inflate its pages.
 
 The answers are the same bits at every degree.
 

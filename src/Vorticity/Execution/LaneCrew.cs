@@ -36,16 +36,18 @@ internal sealed class LaneCrew
     private static readonly ContextCallback StartLoop = static state => ((Helper)state!).Start();
 
     private readonly Lock _gate = new Lock();
-    private readonly Helper[] _helpers;
-    private readonly Helper[] _idle;
+
+    // The loops parked, the last parked on top; a slot never used holds null, its loop made as it is first taken.
+    private readonly Helper?[] _idle;
     private readonly ExecutionContext? _context;
 
-    // What the end awaits: closed by the last loop to stop once the crew ends.
-    private readonly LaneSignal<bool> _stopped = new LaneSignal<bool>();
+    // What the end awaits, made then when a loop is still to stop: closed by the last loop to stop.
+    private LaneSignal<bool>? _stopped;
     private CrewWork? _head;
     private CrewWork? _tail;
     private int _idleCount;
     private int _queued;
+    private int _urgent;
     private int _pending;
     private int _live;
     private bool _ending;
@@ -63,13 +65,7 @@ internal sealed class LaneCrew
     {
         ArgumentOutOfRangeException.ThrowIfNegative(helpers);
         Lanes = lanes;
-        _helpers = new Helper[helpers];
-        _idle = new Helper[helpers];
-        for (int i = 0; i < helpers; i++)
-        {
-            _helpers[i] = _idle[i] = new Helper(this);
-        }
-
+        _idle = new Helper?[helpers];
         _idleCount = helpers;
         _context = ExecutionContext.Capture();
     }
@@ -78,31 +74,57 @@ internal sealed class LaneCrew
     internal LaneBudget Lanes { get; }
 
     /// <summary>The loops at most.</summary>
-    internal int Helpers => _helpers.Length;
+    internal int Helpers => _idle.Length;
+
+    /// <summary>Whether work offered as urgent waits in the queue, which a loop running a long claim leaves room for.</summary>
+    internal bool HasUrgent => Volatile.Read(ref _urgent) > 0;
 
     /// <summary>
     /// Queues <paramref name="work"/> for <paramref name="claims"/> loops at most, and wakes as many as lanes are free now; the
     /// claims left wait for lanes given back. A work still queued stays where it is, and only more loops wake for it.
+    /// <paramref name="urgent"/> work goes ahead of the queue: a page a column will read next, before the fields that read
+    /// it.
     /// </summary>
-    internal void Offer(CrewWork work, int claims)
+    internal void Offer(CrewWork work, int claims, bool urgent = false)
     {
         lock (_gate)
         {
             if (!work.Queued)
             {
                 work.Queued = true;
-                work.Previous = _tail;
-                work.Next = null;
-                if (_tail is { } tail)
+                work.Urgent = urgent;
+                if (urgent)
                 {
-                    tail.Next = work;
+                    work.Previous = null;
+                    work.Next = _head;
+                    if (_head is { } head)
+                    {
+                        head.Previous = work;
+                    }
+                    else
+                    {
+                        _tail = work;
+                    }
+
+                    _head = work;
+                    _urgent++;
                 }
                 else
                 {
-                    _head = work;
+                    work.Previous = _tail;
+                    work.Next = null;
+                    if (_tail is { } tail)
+                    {
+                        tail.Next = work;
+                    }
+                    else
+                    {
+                        _head = work;
+                    }
+
+                    _tail = work;
                 }
 
-                _tail = work;
                 _queued++;
             }
         }
@@ -144,7 +166,7 @@ internal sealed class LaneCrew
     internal ValueTask EndAsync()
     {
         int idle;
-        int live;
+        LaneSignal<bool>? stopped = null;
         lock (_gate)
         {
             if (_ending)
@@ -155,21 +177,24 @@ internal sealed class LaneCrew
             _ending = true;
             idle = _idleCount;
             _idleCount = 0;
-            live = _live;
+            if (_live > 0)
+            {
+                stopped = _stopped = new LaneSignal<bool>();
+            }
         }
 
         Lanes.Unwant(this);
         for (int i = 0; i < idle; i++)
         {
-            _idle[i].Stop();
+            _idle[i]?.Stop();
         }
 
-        return live == 0 ? default : EveryLoopStoppedAsync();
+        return stopped is null ? default : EveryLoopStoppedAsync(stopped);
     }
 
-    private async ValueTask EveryLoopStoppedAsync()
+    private async ValueTask EveryLoopStoppedAsync(LaneSignal<bool> stopped)
     {
-        await _stopped.WaitAsync().ConfigureAwait(false);
+        await stopped.WaitAsync().ConfigureAwait(false);
         if (_fault is { } fault)
         {
             ExceptionDispatchInfo.Throw(fault);
@@ -179,7 +204,7 @@ internal sealed class LaneCrew
     /// <summary>A loop stopped: the last of them once the crew ends lets the end go on.</summary>
     private void LoopEnded(Exception? fault)
     {
-        bool last;
+        LaneSignal<bool>? last = null;
         lock (_gate)
         {
             if (fault is not null)
@@ -187,13 +212,13 @@ internal sealed class LaneCrew
                 _fault ??= fault;
             }
 
-            last = --_live == 0 && _ending;
+            if (--_live == 0 && _ending)
+            {
+                last = _stopped;
+            }
         }
 
-        if (last)
-        {
-            _stopped.Set(true);
-        }
+        last?.Set(true);
     }
 
     /// <summary>
@@ -216,7 +241,7 @@ internal sealed class LaneCrew
 
                 if (Lanes.Lanes - Lanes.Held - _pending > 0)
                 {
-                    helper = _idle[--_idleCount];
+                    helper = _idle[--_idleCount] ??= new Helper(this);
                     _pending++;
                     if (!helper.Started)
                     {
@@ -389,6 +414,11 @@ internal sealed class LaneCrew
         work.Next = null;
         work.Queued = false;
         _queued--;
+        if (work.Urgent)
+        {
+            work.Urgent = false;
+            _urgent--;
+        }
     }
 
     /// <summary>One loop of the crew, and what wakes it.</summary>
@@ -486,6 +516,9 @@ internal abstract class CrewWork
 
     /// <summary>Whether the work is in the queue, under the crew's lock.</summary>
     internal bool Queued;
+
+    /// <summary>Whether the work was queued ahead of the others, under the crew's lock.</summary>
+    internal bool Urgent;
 
     /// <summary>
     /// Under the crew's lock: a claim of the work for the loop that will <see cref="Run"/> it, and whether the work stays

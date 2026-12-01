@@ -15,7 +15,7 @@ public sealed class LaneWorkTests
 {
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
-    private static PageLanes Lanes() => new PageLanes(2, new Vorticity.Execution.LaneBudget(2));
+    private static PageLanes Lanes() => new PageLanes(2, new Vorticity.Execution.LaneCrew(new Vorticity.Execution.LaneBudget(2), 1));
 
     [Fact]
     public void APageNoLaneHasBegunRunsWhereTheColumnComesToIt()

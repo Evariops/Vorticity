@@ -85,7 +85,10 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
     /// <summary>The lanes the columns decompress their next pages on, shared by every column of the scan; none on one lane.</summary>
     private readonly PageLanes? _lanes;
 
-    /// <summary>The loops that decode a batch's fields beside the reading thread, made with the first piece, ended as the scan is disposed.</summary>
+    /// <summary>
+    /// The loops that decompress the columns' pages and decode the batches' fields beside the reading thread, ended as the scan
+    /// is disposed; none on one lane.
+    /// </summary>
     private LaneCrew? _crew;
     private CrewPiece? _fan;
     private FieldDecoding? _decoding;
@@ -247,7 +250,8 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
         // A scan given lanes decompresses each column's next pages on them while the pages before are
         // read: as many at once as its degree, shared by the columns.
         int degree = spec.Options.DegreeOfParallelism > 0 ? spec.Options.DegreeOfParallelism : file.Session.Options.MaxDegreeOfParallelism;
-        PageLanes? lanes = degree > 1 ? new PageLanes(degree, file.Session.Lanes) : null;
+        _crew = degree > 1 ? new LaneCrew(file.Session.Lanes, degree - 1) : null;
+        PageLanes? lanes = _crew is { } crew ? new PageLanes(degree, crew) : null;
         _lanes = lanes;
         _degree = degree;
         _mayDecodeAcross = degree > 1 && fields.Length > 1;
@@ -392,7 +396,7 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
             ScanContext[] fieldContexts = _fieldContexts ??= FieldContexts();
             // The fields side by side, each into its own arena, whose nodes the batch's then
             // references: their bytes stay where they were decoded, until the batch is dead.
-            CrewPiece fan = _fan ??= CrewPiece.Rent(_crew ??= new LaneCrew(_file.Session.Lanes, _degree - 1), Math.Min(_degree, FanLanes));
+            CrewPiece fan = _fan ??= CrewPiece.Rent(_crew, Math.Min(_degree, FanLanes));
             FieldDecoding decoding = _decoding ??= new FieldDecoding(this);
             await PagesReadyAsync(rows, running: true).ConfigureAwait(false);
             decoding.Order(fan.Items(_nodes.Length));
@@ -553,7 +557,7 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
                 readers[i] = _readers[_flat[i]];
             }
 
-            _pipeline = new FieldPipeline(readers, _context.Options, PipelineLanes(_degree), _lanes, _file.Session.Lanes, _account);
+            _pipeline = new FieldPipeline(readers, _context.Options, PipelineLanes(_degree), _lanes, _crew!, _account);
         }
 
         _pipeline.Start(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_steps));

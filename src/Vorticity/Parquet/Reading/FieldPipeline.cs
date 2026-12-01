@@ -3,24 +3,24 @@ using System.Collections.Generic;
 using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Threading.Tasks.Sources;
 using Vorticity.Arrays;
+using Vorticity.Execution;
 using Vorticity.File;
 using Vorticity.Parquet.Codecs;
 
 namespace Vorticity.Parquet.Reading;
 
 /// <summary>
-/// A row group's batches decoded a field at a time ahead of the scan's read, on the lanes of the pool
-/// the scan gives it: each field's batches one after the other, up to <see cref="Slots"/>
-/// batches past the last one the read released, each into a context of its own, so that a batch no
-/// longer waits for the field that begins a page in it while the others idle.
+/// A row group's batches decoded a field at a time ahead of the scan's read, by the loops of the scan's crew and by the read
+/// itself: each field's batches one after the other, up to <see cref="Slots"/> batches past the last one the read released,
+/// each into a context of its own, so that a batch no longer waits for the field that begins a page in it while the others
+/// idle.
 /// </summary>
 /// <remarks>
 /// <para>
 /// A field decodes batch <c>j</c> into slot <c>j % Slots</c> once the read has released batch
 /// <c>j - Slots</c>, the slot's last: the slot's context reset, and the pages its reader held for the
-/// batches released given back. A lane takes a field it decoded last, of the earliest batch it has
+/// batches released given back. A loop takes a field it decoded last, of the earliest batch it has
 /// one of, before another's: the field's dictionary and the blocks its contexts keep from batch to
 /// batch lie in that thread's cache. Else it takes the field of the earliest batch that may run. The
 /// read awaits every field of the batch it asks for, rethrows the first error one met, and
@@ -33,31 +33,33 @@ namespace Vorticity.Parquet.Reading;
 /// stepping over those it rules out before each of its own.
 /// </para>
 /// <para>
-/// No thread waits. The read awaits its batch (<see cref="WaitAsync"/>) and the lanes' end
-/// (<see cref="FinishAsync"/>), the pipeline itself the source of what it awaits, and goes on on the
-/// lane that completes it. A field whose next batch begins in a page a lane of the scan still
-/// decompresses is put aside until that lane is done, which resumes it: its own lane, still counted,
-/// gives its thread back to the pool meanwhile, as many lanes at work or waiting as when a lane
-/// waited on its thread.
+/// A work of the crew, offered for as many turns as fields may run, up to <c>lanes</c> at once: a turn is a loop's, on a lane
+/// it holds, and decodes fields while one may run, leaving room between two of them for the pages that wait. The read
+/// decodes the fields of the batch it waits for itself while no loop took them, so that it never waits on a lane. A field
+/// whose next batch begins in a page a loop still decompresses is put aside until that page is done, which makes it runnable
+/// again: no lane is held for it meanwhile.
+/// </para>
+/// <para>
+/// No thread waits. The read awaits its batch (<see cref="WaitAsync"/>) and the turns' end (<see cref="FinishAsync"/>),
+/// the pipeline itself the source of what it awaits, and goes on on the thread of the loop that completes it, once that
+/// loop gave its lane back.
 /// </para>
 /// </remarks>
-internal sealed class FieldPipeline : IThreadPoolWorkItem, IValueTaskSource<int>, IDisposable
+internal sealed class FieldPipeline : CrewWork, IDisposable
 {
     /// <summary>The batches of a field decoded ahead of the read's, the one it holds included.</summary>
     internal const int Slots = 2;
 
-    // What the read awaits: a batch's slot, every field of it decoded; the lanes' end; or nothing.
+    // What the read awaits: a batch's slot, every field of it decoded; the turns' end; or nothing.
     private const int Nothing = -1;
     private const int Ending = -2;
 
     private readonly ColumnChunkReader[] _readers;
     private readonly PageLanes? _pages;
-    private readonly int _lanes;
-    private readonly Execution.LaneBudget _session;
+    private readonly LaneCrew _crew;
 
-    /// <summary>The entries of the session's lanes the runners hold, one per runner, the last taken on top.</summary>
-    private readonly long[] _entered;
-    private int _held;
+    /// <summary>The turns that run at once at most.</summary>
+    private readonly int _most;
     private readonly ScanContext[] _contexts;
     private readonly int[] _nodes;
     private readonly int[] _next;
@@ -72,10 +74,10 @@ internal sealed class FieldPipeline : IThreadPoolWorkItem, IValueTaskSource<int>
     private ExceptionDispatchInfo? _failed;
     private readonly List<int> _runnable = [];
     private readonly object _gate = new();
-    private int _runners;
 
-    /// <summary>The lanes queued that have not yet taken a field.</summary>
-    private int _starting;
+    /// <summary>The turns offered to the crew and not yet claimed, and those a loop runs.</summary>
+    private int _offered;
+    private int _running;
     private int _batches;
 
     /// <summary>Per batch of the row group, the rows its fields step over before it, pruned, and its own.</summary>
@@ -83,31 +85,33 @@ internal sealed class FieldPipeline : IThreadPoolWorkItem, IValueTaskSource<int>
     private int _released;
     private bool _stopping;
 
-    // What the read awaits, completed past the gate by whichever lane makes it due, which runs the read on, holding no field
-    // meanwhile: the read handed to a thread of the pool's after each batch it awaited took 15.6 ms against 15.1 to scan
-    // five zstd columns (v1 pages) at sixteen lanes.
-    private ManualResetValueTaskSourceCore<int> _ready;
+    // What the read awaits, closed past the gate by whichever makes it due: a loop's turn, once the loop gave its lane back,
+    // which runs the read on on its thread. The read handed to a thread of the pool's after each batch it awaited took
+    // 15.6 ms against 15.1 to scan five zstd columns (v1 pages) at sixteen lanes.
+    private readonly LaneSignal<int> _ready = new LaneSignal<int>(inline: true);
     private int _awaited = Nothing;
 
-    /// <summary>The fields put aside until a lane finishes the page their next batch begins in.</summary>
+    // What a turn that made the read due completes it with, once its loop gave its lane back (Signal).
+    private int _dueSlot;
+    private ExceptionDispatchInfo? _dueError;
+
+    /// <summary>The fields put aside until a loop finishes the page their next batch begins in.</summary>
     private int _parked;
 
     /// <summary>Per field, what makes it runnable again once that page is done.</summary>
     private readonly Action[] _resume;
 
     /// <summary>
-    /// A pipeline of <paramref name="readers"/>, a field each, on <paramref name="lanes"/> lanes at most,
-    /// which run the pages <paramref name="pages"/> queues ahead before each field, their contexts' blocks counted for
-    /// <paramref name="account"/>, the scan's. Each runner holds a lane of <paramref name="session"/>'s, the session's, from
-    /// its queuing to its end.
+    /// A pipeline of <paramref name="readers"/>, a field each, on <paramref name="lanes"/> turns of <paramref name="crew"/>'s
+    /// at most, which run the pages <paramref name="pages"/> queues ahead before the fields, their contexts' blocks counted
+    /// for <paramref name="account"/>, the scan's.
     /// </summary>
-    internal FieldPipeline(ColumnChunkReader[] readers, VortexReadOptions options, int lanes, PageLanes? pages, Execution.LaneBudget session, Buffers.MemoryAccount account)
+    internal FieldPipeline(ColumnChunkReader[] readers, VortexReadOptions options, int lanes, PageLanes? pages, LaneCrew crew, Buffers.MemoryAccount account)
     {
         _readers = readers;
         _pages = pages;
-        _lanes = lanes;
-        _session = session;
-        _entered = new long[lanes];
+        _most = lanes;
+        _crew = crew;
         _contexts = new ScanContext[readers.Length * Slots];
         for (int i = 0; i < _contexts.Length; i++)
         {
@@ -132,7 +136,7 @@ internal sealed class FieldPipeline : IThreadPoolWorkItem, IValueTaskSource<int>
     /// </summary>
     internal void Start(ReadOnlySpan<(int Skip, int Rows)> steps)
     {
-        int wake;
+        int offer;
         lock (_gate)
         {
             if (_steps.Length < steps.Length)
@@ -162,74 +166,65 @@ internal sealed class FieldPipeline : IThreadPoolWorkItem, IValueTaskSource<int>
                 }
             }
 
-            wake = Wake();
+            offer = Offers();
         }
 
-        Queue(wake);
+        Offer(offer);
     }
 
     /// <summary>
     /// Completes once every field of batch <paramref name="batch"/> is decoded, with the slot its nodes lie in; rethrows
-    /// the first error a field met.
+    /// the first error a field met. The read decodes itself the fields of the batch no loop took, and completes then with
+    /// no async state; else it awaits the loops at work on the others, a field decoded or one put aside for its page.
     /// </summary>
     internal ValueTask<int> WaitAsync(int batch, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         int slot = batch % Slots;
-        lock (_gate)
-        {
-            if (_pending[slot] > 0 && _failed is null)
-            {
-                // Fields to decode and no runner, the session's lanes all held when they became runnable: the read waits
-                // for one, holding none, and starts a runner on it.
-                if (_runners == 0 && _runnable.Count > 0)
-                {
-                    return RunnerThenWaitAsync(batch, cancellationToken);
-                }
-
-                _ready.Reset();
-                _awaited = slot;
-                return new ValueTask<int>(this, _ready.Version);
-            }
-
-            if (_pending[slot] > 0)
-            {
-                _failed!.Throw();
-            }
-
-            _errors[slot]?.Throw();
-            return new ValueTask<int>(slot);
-        }
+        return TryDecodeOwn(slot, out int ready) ? new ValueTask<int>(ready) : _ready.ResultAsync();
     }
 
     /// <summary>
-    /// Waits for a lane of the session's, starts a runner on it unless one started meanwhile, then waits for
-    /// <paramref name="batch"/>; a scan cancelled while every lane is held stops waiting for one.
+    /// The read's own decode of what batch slot <paramref name="slot"/> waits for, the fields no loop took: whether the batch
+    /// is ready then, its slot in <paramref name="ready"/>; else what the read awaits is set. Every field of the batch not
+    /// decoded is a loop's then, which holds a lane: one decoding it, or one decompressing the page it was put aside for,
+    /// which takes its turn as the page is done.
     /// </summary>
-    private async ValueTask<int> RunnerThenWaitAsync(int batch, CancellationToken cancellationToken)
+    private bool TryDecodeOwn(int slot, out int ready)
     {
-        long entered = await _session.EnterAsync(cancellationToken).ConfigureAwait(false);
-        bool start;
-        lock (_gate)
+        int thread = Environment.CurrentManagedThreadId;
+        while (true)
         {
-            start = _runners == 0 && _runnable.Count > 0;
-            if (start)
+            int field;
+            lock (_gate)
             {
-                _entered[_held++] = entered;
-                _runners++;
-                _starting++;
+                if (_pending[slot] == 0 || _failed is not null)
+                {
+                    if (_pending[slot] > 0)
+                    {
+                        _failed!.Throw();
+                    }
+
+                    _errors[slot]?.Throw();
+                    ready = slot;
+                    return true;
+                }
+
+                field = _stopping ? -1 : Take(thread);
+                if (field < 0)
+                {
+                    _ready.Reset();
+                    _awaited = slot;
+                    ready = -1;
+                    return false;
+                }
+            }
+
+            if (!Park(field))
+            {
+                _ = Decode(field, thread, turn: false);
             }
         }
-
-        if (start)
-        {
-            Queue(1);
-        }
-        else
-        {
-            _session.Exit(entered);
-        }
-
-        return await WaitAsync(batch, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Field <paramref name="field"/>'s node in slot <paramref name="slot"/>, and the context whose arena holds it.</summary>
@@ -242,7 +237,7 @@ internal sealed class FieldPipeline : IThreadPoolWorkItem, IValueTaskSource<int>
     /// <summary>Releases batch <paramref name="batch"/>, dead: its slot is free for the batch <see cref="Slots"/> on.</summary>
     internal void Release(int batch)
     {
-        int wake;
+        int offer;
         lock (_gate)
         {
             int slot = batch % Slots;
@@ -262,41 +257,45 @@ internal sealed class FieldPipeline : IThreadPoolWorkItem, IValueTaskSource<int>
                 }
             }
 
-            wake = Wake();
+            offer = Offers();
         }
 
-        Queue(wake);
+        Offer(offer);
     }
 
     /// <summary>
-    /// Ends the decode: the lanes awaited, and the fields put aside, then the fields' pages held given
-    /// back. Every batch the read asked for must be released first.
+    /// Ends the decode: the turns running awaited, and the fields put aside, then the fields' pages held given back. Every
+    /// batch the read asked for must be released first.
     /// </summary>
     internal ValueTask FinishAsync()
     {
         lock (_gate)
         {
+            // The turns offered and not yet claimed are refused as a loop comes to them (TryClaim).
             _stopping = true;
             _runnable.Clear();
-            if (_runners > 0 || _parked > 0)
+            _offered = 0;
+            if (_running > 0 || _parked > 0)
             {
                 _ready.Reset();
                 _awaited = Ending;
-                return EndAsync(new ValueTask<int>(this, _ready.Version));
+                return EndAsync(_ready.ResultAsync());
             }
         }
 
+        _crew.TryWithdraw(this);
         Ended();
         return default;
     }
 
-    private async ValueTask EndAsync(ValueTask<int> lanes)
+    private async ValueTask EndAsync(ValueTask<int> turns)
     {
-        await lanes.ConfigureAwait(false);
+        await turns.ConfigureAwait(false);
+        _crew.TryWithdraw(this);
         Ended();
     }
 
-    /// <summary>The fields' pages held given back, no lane at work.</summary>
+    /// <summary>The fields' pages held given back, no loop at work.</summary>
     private void Ended()
     {
         foreach (ColumnChunkReader reader in _readers)
@@ -306,12 +305,90 @@ internal sealed class FieldPipeline : IThreadPoolWorkItem, IValueTaskSource<int>
         }
     }
 
-    int IValueTaskSource<int>.GetResult(short token) => _ready.GetResult(token);
+    public void Dispose()
+    {
+        foreach (ScanContext context in _contexts)
+        {
+            DetachedContexts.Shared.Return(context);
+        }
+    }
 
-    ValueTaskSourceStatus IValueTaskSource<int>.GetStatus(short token) => _ready.GetStatus(token);
+    /// <summary>A turn for a loop, under the crew's lock, while one is offered: none once the decode ends.</summary>
+    internal override bool TryClaim(out bool more, out long ticket)
+    {
+        ticket = 0;
+        lock (_gate)
+        {
+            if (_stopping || _offered <= 0)
+            {
+                _offered = 0;
+                more = false;
+                return false;
+            }
 
-    void IValueTaskSource<int>.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
-        _ready.OnCompleted(continuation, state, token, flags);
+            _offered--;
+            _running++;
+            more = _offered > 0;
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// A loop's turn: the fields of the earliest batches decoded, a batch at a time, while one may run and no page waits for
+    /// a loop, the next taken in the same turn of the gate as the last one ends. Whether it made the read due, which the loop
+    /// completes once it gave its lane back (<see cref="Signal"/>).
+    /// </summary>
+    internal override bool Run(long ticket)
+    {
+        int thread = Environment.CurrentManagedThreadId;
+        int field;
+        lock (_gate)
+        {
+            field = _stopping ? -1 : Take(thread);
+        }
+
+        bool due = false;
+        while (field >= 0)
+        {
+            // A field whose next batch begins in a page a loop still decompresses waits aside for it, holding no lane, and the
+            // turn takes another.
+            if (Park(field))
+            {
+                lock (_gate)
+                {
+                    field = _stopping || _pages?.Waiting == true ? -1 : Take(thread);
+                }
+
+                continue;
+            }
+
+            (field, due) = Decode(field, thread, turn: true);
+            if (due)
+            {
+                break;
+            }
+        }
+
+        int offer;
+        lock (_gate)
+        {
+            _running--;
+            if (!due && Due(out int slot, out ExceptionDispatchInfo? error))
+            {
+                due = true;
+                _dueSlot = slot;
+                _dueError = error;
+            }
+
+            offer = Offers();
+        }
+
+        Offer(offer);
+        return due;
+    }
+
+    /// <summary>Completes what the read awaits, once the loop whose turn made it due gave its lane back.</summary>
+    internal override void Signal() => Complete(_dueSlot, _dueError);
 
     /// <summary>
     /// Under the gate: whether what the read awaits is due, cleared then, with the slot it completes with or the error it
@@ -330,7 +407,7 @@ internal sealed class FieldPipeline : IThreadPoolWorkItem, IValueTaskSource<int>
 
             error = _pending[slot] > 0 ? _failed : _errors[slot];
         }
-        else if (slot != Ending || _runners > 0 || _parked > 0)
+        else if (slot != Ending || _running > 0 || _parked > 0)
         {
             return false;
         }
@@ -344,17 +421,17 @@ internal sealed class FieldPipeline : IThreadPoolWorkItem, IValueTaskSource<int>
     {
         if (error is not null)
         {
-            _ready.SetException(error.SourceException);
+            _ready.Fail(error.SourceException);
         }
         else
         {
-            _ready.SetResult(slot);
+            _ready.Set(slot);
         }
     }
 
     /// <summary>
-    /// Puts field <paramref name="field"/> aside when its next batch begins in a page a lane still decompresses, the read
-    /// being unable to await it: runnable again once the lane is done (<see cref="Resume"/>). Whether it did.
+    /// Puts field <paramref name="field"/> aside when its next batch begins in a page a loop still decompresses, the read
+    /// being unable to await it: runnable again once the page is done (<see cref="Resume"/>). Whether it did.
     /// </summary>
     private bool Park(int field)
     {
@@ -370,7 +447,7 @@ internal sealed class FieldPipeline : IThreadPoolWorkItem, IValueTaskSource<int>
             return false;
         }
 
-        // Counted aside before the lane can finish and resume it.
+        // Counted aside before the loop can finish and resume it.
         lock (_gate)
         {
             _parked++;
@@ -391,117 +468,42 @@ internal sealed class FieldPipeline : IThreadPoolWorkItem, IValueTaskSource<int>
         return false;
     }
 
-    /// <summary>The page field <paramref name="field"/> was put aside for is done: the field runnable again, unless the decode ends.</summary>
+    /// <summary>
+    /// The page field <paramref name="field"/> was put aside for is done, on the thread of the loop that decompressed it: the
+    /// field runnable again, unless the decode ends, and offered to the crew, whose loop takes the turn as it leaves the page
+    /// with its lane, if no other did first. The end of the decode completes here, the last field aside resumed.
+    /// </summary>
     private void Resume(int field)
     {
-        int wake;
+        int offer;
         bool due;
         int slot;
         ExceptionDispatchInfo? error;
         lock (_gate)
         {
-            // The lane the field was put aside with, still counted among the runners, starts again.
             _parked--;
-            _starting++;
             if (!_stopping)
             {
                 _runnable.Add(field);
             }
 
-            wake = Wake();
             due = Due(out slot, out error);
+            offer = Offers();
         }
 
+        Offer(offer);
         if (due)
         {
             Complete(slot, error);
         }
-
-        Queue(1, here: true);
-        Queue(wake);
     }
 
     /// <summary>
-    /// A lane: the fields of the earliest batches decoded, a batch at a time, while one may run, the
-    /// next taken in the same turn of the gate as the last one ends, and before each the pages
-    /// decompressing ahead that wait for a lane. The lanes would otherwise hold the pool's threads
-    /// while those pages queue behind them, and a field of large pages, which takes longest, would
-    /// decompress each one itself.
+    /// Decodes field <paramref name="field"/>'s next batch into its slot, then makes it runnable again, or idle until a release.
+    /// On a loop's <paramref name="turn"/>, the field the turn takes next in the same turn of the gate, or -1 when none may run
+    /// or pages wait for a loop, which go first; and whether the decode made the read due, which ends the turn.
     /// </summary>
-    public void Execute()
-    {
-        int thread = Environment.CurrentManagedThreadId;
-        bool fresh = true;
-        int field = -1;
-        while (true)
-        {
-            if (field < 0)
-            {
-                if (_pages is { } pages && pages.Help())
-                {
-                    continue;
-                }
-
-                bool due = false;
-                int slot = 0;
-                ExceptionDispatchInfo? error = null;
-                long entered = 0;
-                lock (_gate)
-                {
-                    if (fresh)
-                    {
-                        _starting--;
-                        fresh = false;
-                    }
-
-                    field = _stopping ? -1 : Take(thread);
-                    if (field < 0)
-                    {
-                        _runners--;
-                        entered = _entered[--_held];
-                        due = Due(out slot, out error);
-                    }
-                }
-
-                if (field < 0)
-                {
-                    // The runner's lane of the session's given back past the gate: it may start a pump of the core.
-                    _session.Exit(entered);
-                    if (due)
-                    {
-                        Complete(slot, error);
-                    }
-
-                    return;
-                }
-            }
-
-            // A field whose next batch begins in a page a lane still decompresses waits aside for it, and the lane leaves
-            // its thread to the pool, still counted: the scan's degree is the lanes at work or waiting, as when a lane
-            // waited on its thread, and the field's resume takes the lane up again.
-            if (Park(field))
-            {
-                return;
-            }
-
-            field = Decode(field, thread);
-        }
-    }
-
-    public void Dispose()
-    {
-        foreach (ScanContext context in _contexts)
-        {
-            DetachedContexts.Shared.Return(context);
-        }
-    }
-
-    /// <summary>
-    /// Decodes field <paramref name="field"/>'s next batch into its slot, then makes it runnable again,
-    /// or idle until a release; the field the lane takes next in the same turn of the gate, or -1 when
-    /// none may run or pages wait for a lane, which go first.
-    /// </summary>
-    private int Decode(int field, int thread)
+    private (int Next, bool Due) Decode(int field, int thread, bool turn)
     {
         int batch = _next[field];
         int slot = batch % Slots;
@@ -528,11 +530,9 @@ internal sealed class FieldPipeline : IThreadPoolWorkItem, IValueTaskSource<int>
             error = ExceptionDispatchInfo.Capture(exception);
         }
 
-        int wake;
+        int offer;
         int next = -1;
-        bool due;
-        int ready;
-        ExceptionDispatchInfo? failed;
+        bool due = false;
         lock (_gate)
         {
             _next[field] = batch + 1;
@@ -554,28 +554,31 @@ internal sealed class FieldPipeline : IThreadPoolWorkItem, IValueTaskSource<int>
             }
 
             _pending[slot]--;
-            due = Due(out ready, out failed);
-
-            // The lane that completes what the read awaits runs the read on, on its thread, and holds no field meanwhile.
-            if (!due && !_stopping && _pages?.Waiting != true)
+            if (turn)
             {
-                next = Take(thread);
+                // The turn that makes what the read awaits due completes it once its loop gave its lane back, holding no field
+                // meanwhile.
+                if (Due(out int ready, out ExceptionDispatchInfo? failed))
+                {
+                    due = true;
+                    _dueSlot = ready;
+                    _dueError = failed;
+                }
+                else if (!_stopping && _pages?.Waiting != true)
+                {
+                    next = Take(thread);
+                }
             }
 
-            wake = Wake();
+            offer = Offers();
         }
 
-        Queue(wake);
-        if (due)
-        {
-            Complete(ready, failed);
-        }
-
-        return next;
+        Offer(offer);
+        return (next, due);
     }
 
     /// <summary>
-    /// The runnable field the lane on <paramref name="thread"/> decodes next, or -1; under the gate: one
+    /// The runnable field the turn on <paramref name="thread"/> decodes next, or -1; under the gate: one
     /// it decoded last, of the earliest batch it has one of, else the field of the earliest batch.
     /// </summary>
     private int Take(int thread)
@@ -613,34 +616,32 @@ internal sealed class FieldPipeline : IThreadPoolWorkItem, IValueTaskSource<int>
     }
 
     /// <summary>
-    /// The lanes to queue for the runnable fields, as many as the lanes allow and the session has free, each holding one of
-    /// the session's, counted as running; under the gate. None when the session has none free: the read takes one as it
-    /// waits for a batch no runner decodes (<see cref="WaitAsync"/>).
+    /// The turns to offer the crew for the runnable fields, under the gate: as many as fields no turn offered already will
+    /// take, the turns running and offered at most <see cref="_most"/>. None once the decode ends.
     /// </summary>
-    private int Wake()
+    private int Offers()
     {
-        int wake = 0;
-        while (_runners < _lanes && _starting < _runnable.Count && Execution.Lanes.TryTake(_session, out long entered))
+        if (_stopping)
         {
-            _entered[_held++] = entered;
-            _runners++;
-            _starting++;
-            wake++;
+            return 0;
         }
 
-        return wake;
+        int offer = Math.Min(_most - _running - _offered, _runnable.Count - _offered);
+        if (offer <= 0)
+        {
+            return 0;
+        }
+
+        _offered += offer;
+        return offer;
     }
 
-    /// <summary>
-    /// Queues <paramref name="lanes"/> lanes on the pool, past the gate: a queue may wake a thread, microseconds the gate
-    /// would be held for. <paramref name="here"/>: for a field the lane that finished its page resumed, on that thread's own
-    /// queue, which it runs next with the page in its cache, rather than behind the pages queued for the pool's.
-    /// </summary>
-    private void Queue(int lanes, bool here = false)
+    /// <summary>Offers <paramref name="turns"/> turns to the crew, past the gate: an offer may wake a loop, which the gate would be held for.</summary>
+    private void Offer(int turns)
     {
-        for (int i = 0; i < lanes; i++)
+        if (turns > 0)
         {
-            Execution.LaneWorkers.Queue(this, here);
+            _crew.Offer(this, turns);
         }
     }
 }
