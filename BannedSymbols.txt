@@ -4,9 +4,10 @@
 # Format: one `T:`, `M:` or `P:` docid per line, then `;`, then the message the compiler prints.
 # The message has to say what to do INSTEAD, because it is the only thing the person who hit it
 # will read. Blank lines are NOT allowed -- the analyzer reads them as an empty symbol (RS0031).
-# A genuinely unavoidable use is suppressed at the site with `#pragma warning disable RS0030` and
-# a comment saying why. That is the point: the exception becomes visible in review instead of
-# being indistinguishable from the ninety uses that were never thought about.
+# A ban is never suppressed at a site: no `#pragma warning disable RS0030`. A use that cannot be
+# avoided goes behind one entry point of the library's that says why, as Execution.Lanes holds the
+# one way of leaving the caller's thread, or the ban itself changes. Every exception then lives in
+# one reviewed place instead of hiding among the uses that were never thought about.
 # ---------------------------------------------------------------- scratch ownership
 T:System.ThreadStaticAttribute; a thread-static is correct only while no await separates taking the state from finishing with it, and both entry points into this library (ScanBuilder, VortexFileWriter) are async -- so the property is never local to the code that relies on it. Put scratch on the context that owns the work (ScanContext on the read path), rent it for the decode that uses it (Scratch<T>), or transfer ownership of one cached instance explicitly (FsstSymbols.TrainingTables.Take/Give).
 # ---------------------------------------------------------------- sync over async
