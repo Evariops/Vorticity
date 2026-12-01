@@ -342,6 +342,27 @@ internal sealed class AlpRdDecoder : ArrayDecoder
                     .StoreUnsafe(ref output, (nuint)at);
             }
         }
+        else if (Avx2.IsSupported && typeof(TCode) != typeof(ulong))
+        {
+            // The eight entries of 64 bits are two registers of their halves on AVX2: each code twice in the 32-bit
+            // lanes of its row, a permute of the low halves and one of the high, blended into the row's 64 bits.
+            Span<uint> halves = stackalloc uint[2 * MaxDictionarySize];
+            for (int i = 0; i < MaxDictionarySize; i++)
+            {
+                ulong entry = Unsafe.Add(ref wideTable, i);
+                (halves[i], halves[MaxDictionarySize + i]) = ((uint)entry, (uint)(entry >> 32));
+            }
+
+            Vector256<uint> lows = Vector256.Create<uint>(halves[..MaxDictionarySize]);
+            Vector256<uint> highs = Vector256.Create<uint>(halves[MaxDictionarySize..]);
+            for (; at <= length - 4; at += 4)
+            {
+                Vector256<uint> four = Codes4x64(ref Unsafe.Add(ref code, at));
+                Vector256<uint> both = four | Avx2.ShiftLeftLogical(four.AsUInt64(), 32).AsUInt32();
+                Vector256<uint> entries = Avx2.Blend(Avx2.PermuteVar8x32(lows, both), Avx2.PermuteVar8x32(highs, both), 0b1010_1010);
+                (entries.AsUInt64() | Vector256.LoadUnsafe(ref wide, (nuint)at)).StoreUnsafe(ref output, (nuint)at);
+            }
+        }
 
         for (; at < length; at++)
         {
@@ -373,6 +394,30 @@ internal sealed class AlpRdDecoder : ArrayDecoder
         // Eight bytes and no more: a sixteen-byte load could reach past the last row.
         return Avx512F.ConvertToVector512UInt64(
             Vector128.CreateScalarUnsafe(Unsafe.ReadUnaligned<ulong>(ref Unsafe.As<TCode, byte>(ref code))).AsByte());
+    }
+
+    /// <summary>
+    /// Four codes at <paramref name="code"/>, zero-extended each to a 64-bit lane, as the 32-bit lanes of an AVX2 permute
+    /// read them: the code in the low half, zero in the high; never a 64-bit code.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<uint> Codes4x64<TCode>(ref TCode code)
+        where TCode : unmanaged
+    {
+        if (typeof(TCode) == typeof(uint))
+        {
+            return Avx2.ConvertToVector256Int64(Vector128.LoadUnsafe(ref Unsafe.As<TCode, uint>(ref code))).AsUInt32();
+        }
+
+        if (typeof(TCode) == typeof(ushort))
+        {
+            // Four codes of two bytes and no more: a sixteen-byte load could reach past the last row.
+            return Avx2.ConvertToVector256Int64(
+                Vector128.CreateScalarUnsafe(Unsafe.ReadUnaligned<ulong>(ref Unsafe.As<TCode, byte>(ref code))).AsUInt16()).AsUInt32();
+        }
+
+        return Avx2.ConvertToVector256Int64(
+            Vector128.CreateScalarUnsafe(Unsafe.ReadUnaligned<uint>(ref Unsafe.As<TCode, byte>(ref code))).AsByte()).AsUInt32();
     }
 
     /// <summary>Eight codes at <paramref name="code"/>, zero-extended to the lanes of AVX2's 32-bit permute; never a 64-bit code.</summary>
