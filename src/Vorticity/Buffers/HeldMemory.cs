@@ -229,13 +229,18 @@ internal static class HeldMemory
             return;
         }
 
-        // A failure is said, where no caller hears of it, and the next high load asks again.
         _ = Execution.Waits.UpkeepAsync<object?>(
             static _ =>
             {
                 try
                 {
                     GiveBack(long.MaxValue);
+                }
+                catch (Exception e) when (e is not OutOfMemoryException)
+                {
+                    // Beside the caller, where nobody hears of a failure and the process ends on what escapes: said, and the
+                    // next high load asks again.
+                    VortexEventSource.Log.UpkeepFailed("kept memory", e.ToString());
                 }
                 finally
                 {

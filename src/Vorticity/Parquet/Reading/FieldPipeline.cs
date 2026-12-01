@@ -41,8 +41,8 @@ namespace Vorticity.Parquet.Reading;
 /// </para>
 /// <para>
 /// No thread waits. The read awaits its batch (<see cref="WaitAsync"/>) and the turns' end (<see cref="FinishAsync"/>),
-/// the pipeline itself the source of what it awaits, and goes on on the thread of the loop that completes it, once that
-/// loop gave its lane back.
+/// the pipeline itself the source of what it awaits, and goes on on the pool once the loop that completes it gave its lane
+/// back.
 /// </para>
 /// </remarks>
 internal sealed class FieldPipeline : CrewWork, IDisposable
@@ -86,9 +86,9 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
     private bool _stopping;
 
     // What the read awaits, closed past the gate by whichever makes it due: a loop's turn, once the loop gave its lane back,
-    // which runs the read on on its thread. The read handed to a thread of the pool's after each batch it awaited took
-    // 15.6 ms against 15.1 to scan five zstd columns (v1 pages) at sixteen lanes.
-    private readonly LaneSignal<int> _ready = new LaneSignal<int>(inline: true);
+    // or the loop that finishes the page the last field aside waited for. The read goes on on the pool: on the loop's thread,
+    // it held the loop until the consumer of the batch awaited again, and the fields of the next batch waited for it.
+    private readonly LaneSignal<int> _ready = new LaneSignal<int>();
     private int _awaited = Nothing;
 
     // What a turn that made the read due completes it with, once its loop gave its lane back (Signal).

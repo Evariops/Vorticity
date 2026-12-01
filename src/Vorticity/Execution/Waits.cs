@@ -70,8 +70,11 @@ internal static class Waits
     /// <summary>
     /// Starts <paramref name="work"/> on <paramref name="state"/> beside the caller and under no caller's context: the upkeep
     /// of what no session owns, which writes to the disk or gives memory back to the system, such as a cache's writes or the
-    /// process's held memory relieved. Its task, for what ends with it to await, never faults: a failure is published under
-    /// <paramref name="holder"/> (<see cref="VortexEventSource.UpkeepFailed"/>) rather than thrown to the pool.
+    /// process's held memory relieved. The work handles the failures it expects itself, and says them where it must
+    /// (<see cref="VortexEventSource.UpkeepFailed"/>): what escapes it ends the process
+    /// (<see cref="Environment.FailFast(string, Exception)"/>), as an exception on a thread of the pool did, with the dump
+    /// the host writes on a crash. Left in a task nobody reads, an out-of-memory or a broken invariant would leave no trace,
+    /// and the state the work kept, such as the turn of a budget's reservations, held for good.
     /// </summary>
     /// <remarks>
     /// The one start that may go unawaited, since what starts it, a release or a cancellation, has nothing to wait in. It
@@ -97,9 +100,9 @@ internal static class Waits
         {
             work(state);
         }
-        catch (Exception e) when (e is not OutOfMemoryException)
+        catch (Exception e)
         {
-            VortexEventSource.Log.UpkeepFailed(holder, e.ToString());
+            Environment.FailFast("The upkeep of the " + holder + " failed, and nothing awaits it to hear of it.", e);
         }
     }
 }

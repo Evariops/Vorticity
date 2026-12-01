@@ -1397,9 +1397,9 @@ public sealed partial class VortexFileWriter
         private bool _epiloguing;
         private Exception? _error;
 
-        // What the owner awaits: the flights landed it waits for, or an action of its own. Its flow goes on on the thread of
-        // the loop that wakes it, once that loop gave its lane back.
-        private readonly LaneSignal<bool> _wake = new LaneSignal<bool>(inline: true);
+        // What the owner awaits: the flights landed it waits for, or an action of its own. Its flow goes on on the pool once
+        // the loop that wakes it gave its lane back.
+        private readonly LaneSignal<bool> _wake = new LaneSignal<bool>();
         private bool _ownerWaits;
         private long _ownerTarget;
 

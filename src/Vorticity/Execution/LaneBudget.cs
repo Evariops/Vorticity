@@ -119,11 +119,16 @@ internal sealed class LaneBudget
     /// Gives back the lane taken at <paramref name="entered"/>: to the work that waits for one first, else to a crew whose work
     /// waits for one.
     /// </summary>
+    /// <remarks>
+    /// A crew is called only while the lane is free: one the semaphore gave to a waiter, or another took meanwhile, would
+    /// call the first crew for nothing, which would find no lane and ask again behind the others. The lane taken meanwhile
+    /// calls it as it is given back.
+    /// </remarks>
     internal void Exit(long entered)
     {
         Interlocked.Add(ref _held, Stopwatch.GetTimestamp() - entered);
         _free.Release();
-        if (Volatile.Read(ref _wanting) > 0)
+        if (Volatile.Read(ref _wanting) > 0 && _free.CurrentCount > 0)
         {
             CallWanting();
         }

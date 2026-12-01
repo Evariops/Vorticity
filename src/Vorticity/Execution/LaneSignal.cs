@@ -15,9 +15,10 @@ namespace Vorticity.Execution;
 /// A cycle is closed once and awaited once.
 /// </para>
 /// <para>
-/// By default the waiter's flow goes on on the pool, so that none of its code runs inside the close. A signal made
-/// <c>inline</c> runs it inside the close, on the closer's thread: for a closer that gave back its lane first and has nothing
-/// left to do, which spares the waiter a trip through the pool.
+/// The waiter's flow goes on on the pool, never inside the close: the closer goes on with its own work. A crew's loop that
+/// closes what its owner awaits takes its next claim, or parks and leaves its thread to the owner, which the pool queued
+/// on that thread first. Run inside the close, the owner's flow, and the code of whoever consumes it, held the loop on its
+/// stack until its next await: the work queued meanwhile waited for it.
 /// </para>
 /// </remarks>
 /// <typeparam name="T">What a close carries to the waiter.</typeparam>
@@ -25,8 +26,7 @@ internal sealed class LaneSignal<T> : IValueTaskSource<T>, IValueTaskSource
 {
     private ManualResetValueTaskSourceCore<T> _core;
 
-    /// <param name="inline">Whether the waiter's flow goes on inside the close, on the closer's thread.</param>
-    internal LaneSignal(bool inline = false) => _core.RunContinuationsAsynchronously = !inline;
+    internal LaneSignal() => _core.RunContinuationsAsynchronously = true;
 
     /// <summary>Whether the cycle open now was closed: set, or failed.</summary>
     internal bool IsClosed => _core.GetStatus(_core.Version) != ValueTaskSourceStatus.Pending;

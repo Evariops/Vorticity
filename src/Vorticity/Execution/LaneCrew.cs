@@ -51,7 +51,6 @@ internal sealed class LaneCrew
     private int _pending;
     private int _live;
     private bool _ending;
-    private Exception? _fault;
 
     /// <summary>The crew after this one among those that want a lane, under the lane budget's lock.</summary>
     internal LaneCrew? NextWanting;
@@ -76,9 +75,6 @@ internal sealed class LaneCrew
 
     /// <summary>The lanes the loops compute on.</summary>
     internal LaneBudget Lanes { get; }
-
-    /// <summary>The loops at most.</summary>
-    internal int Helpers => _idle.Length;
 
     /// <summary>Whether work offered as urgent waits in the queue, which a loop running a long claim leaves room for.</summary>
     internal bool HasUrgent => Volatile.Read(ref _urgent) > 0;
@@ -193,29 +189,15 @@ internal sealed class LaneCrew
             _idle[i]?.Stop();
         }
 
-        return stopped is null ? default : EveryLoopStoppedAsync(stopped);
-    }
-
-    private async ValueTask EveryLoopStoppedAsync(LaneSignal<bool> stopped)
-    {
-        await stopped.WaitAsync().ConfigureAwait(false);
-        if (_fault is { } fault)
-        {
-            ExceptionDispatchInfo.Throw(fault);
-        }
+        return stopped is null ? default : stopped.WaitAsync();
     }
 
     /// <summary>A loop stopped: the last of them once the crew ends lets the end go on.</summary>
-    private void LoopEnded(Exception? fault)
+    private void LoopEnded()
     {
         LaneSignal<bool>? last = null;
         lock (_gate)
         {
-            if (fault is not null)
-            {
-                _fault ??= fault;
-            }
-
             if (--_live == 0 && _ending)
             {
                 last = _stopped;
@@ -343,8 +325,8 @@ internal sealed class LaneCrew
                 Lanes.NoteEntryRun();
                 if (awaited)
                 {
-                    // The work's owner awaits it and holds its own lane: this one goes back first, then the owner's flow goes
-                    // on on this thread.
+                    // The work's owner awaits it and holds its own lane: this one goes back first, then the owner is told,
+                    // whose flow the pool queues on this thread, which the loop leaves to it as it parks.
                     lock (_gate)
                     {
                         goesOn = Park(helper);
@@ -476,7 +458,6 @@ internal sealed class LaneCrew
 
         private async Task LoopAsync()
         {
-            Exception? fault = null;
             try
             {
                 while (await _called.ResultAsync().ConfigureAwait(false))
@@ -491,13 +472,13 @@ internal sealed class LaneCrew
             }
             catch (Exception error)
             {
-                // A claim threw, against its contract: the crew's end throws it rather than the pool.
-                fault = error;
+                // A claim threw, against its contract, on a loop nobody awaits: the process ends on it, as it did on a thread
+                // of the pool, rather than the crew going on a loop short and the owner of the claim waiting for a signal no
+                // loop will close.
+                Environment.FailFast("A claim of a crew's work threw, which its contract forbids.", error);
             }
-            finally
-            {
-                crew.LoopEnded(fault);
-            }
+
+            crew.LoopEnded();
         }
     }
 }
@@ -533,7 +514,7 @@ internal abstract class CrewWork
     /// <summary>Runs the claim <paramref name="ticket"/> names, on the lane of the loop that took it. Never throws.</summary>
     /// <returns>
     /// Whether the claim ended the work while its owner awaits it: the loop gives its lane back, then <see cref="Signal"/>s
-    /// the owner, whose flow goes on on the loop's thread under the owner's own lane.
+    /// the owner, whose flow goes on on the pool under the owner's own lane.
     /// </returns>
     internal abstract bool Run(long ticket);
 
@@ -555,8 +536,8 @@ internal abstract class AheadUnit : CrewWork
     private const int Awaited = 1;
     private const int Done = 2;
 
-    // What the owner awaits, closed by the loop that ran the unit once it gave its lane back: the owner goes on there.
-    private readonly LaneSignal<bool> _done = new LaneSignal<bool>(inline: true);
+    // What the owner awaits, closed by the loop that ran the unit once it gave its lane back: the owner goes on on the pool.
+    private readonly LaneSignal<bool> _done = new LaneSignal<bool>();
     private Exception? _error;
     private int _state = Done;
 
@@ -694,7 +675,7 @@ internal sealed class CrewPiece : CrewWork
     private static int _pooled;
 
     // What the caller awaits once it has run every item left: closed by the last loop to leave, the piece closed.
-    private readonly LaneSignal<bool> _left = new LaneSignal<bool>(inline: true);
+    private readonly LaneSignal<bool> _left = new LaneSignal<bool>();
     private int[] _items = [];
     private IPieceWork? _work;
     private int _count;
@@ -777,7 +758,7 @@ internal sealed class CrewPiece : CrewWork
     /// <summary>
     /// Runs items <c>[0, count)</c> of <paramref name="work"/>, which read <paramref name="state"/> and
     /// <paramref name="value"/> back from the piece, and rethrows the first an item threw. Completes at once when no loop
-    /// is still at work once the caller has run every item left; else once the last loop leaves, on its thread.
+    /// is still at work once the caller has run every item left; else once the last loop leaves, on the pool.
     /// </summary>
     /// <exception cref="InvalidOperationException">A piece is running already: an item started another.</exception>
     internal ValueTask RunAsync(IPieceWork work, int count, object? state = null, int value = 0)

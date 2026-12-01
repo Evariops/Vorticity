@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Linq;
 using System.Threading;
@@ -9,9 +10,9 @@ using Xunit;
 namespace Vorticity.Tests.Execution;
 
 /// <summary>
-/// An owner's crew: its loops run every piece of work once, never past the lanes, under the owner's context; a failure is
-/// thrown to the owner; a loop gives its lane to a waiter; a lane given back calls the crew that wanted one; and the end
-/// waits for every loop.
+/// An owner's crew: its loops run every piece of work once, never past the lanes, under the owner's context, urgent work
+/// first; a failure is thrown to the owner, who goes on off the loop that woke it; a loop gives its lane to a waiter; a lane
+/// given back calls the crew that wanted one, never one that ended; and the end waits for every loop.
 /// </summary>
 public sealed class LaneCrewTests
 {
@@ -182,6 +183,101 @@ public sealed class LaneCrewTests
     }
 
     /// <summary>
+    /// The owner a loop wakes goes on off that loop's stack: while the owner holds its thread without awaiting, a unit it
+    /// offers runs on the crew's one loop all the same. Woken on the loop's stack, the owner held the loop with it, and the
+    /// unit waited until the owner awaited again.
+    /// </summary>
+    [Fact]
+    public async Task AnOwnerALoopWakesLeavesTheLoopFree()
+    {
+        LaneBudget budget = new LaneBudget(2);
+        LaneCrew crew = new LaneCrew(budget, 1);
+        using ManualResetEventSlim arrived = new ManualResetEventSlim(false);
+        Lingering first = new Lingering(arrived);
+        first.Offer(crew);
+        Assert.True(first.Started.Wait(TimeSpan.FromSeconds(10), Ct), "no loop ran the unit");
+
+        // The loop holds the unit: the owner awaits it, and the loop wakes the owner as it ends it.
+        ValueTask awaited = first.RunOrWaitAsync(crew);
+        arrived.Set();
+        await awaited;
+
+        Gated second = new Gated(null);
+        second.Offer(crew);
+        bool ranBeside = second.Started.Wait(TimeSpan.FromSeconds(10), Ct);
+        await second.RunOrWaitAsync(crew);
+        Assert.True(ranBeside, "the unit waited for the owner to let its loop go");
+        await crew.EndAsync();
+        await AssertEveryLaneBackAsync(budget);
+    }
+
+    /// <summary>The end waits for a loop at work, and completes once the loop parks.</summary>
+    [Fact]
+    public async Task TheEndWaitsForALoopAtWork()
+    {
+        LaneBudget budget = new LaneBudget(2);
+        LaneCrew crew = new LaneCrew(budget, 1);
+        using ManualResetEventSlim gate = new ManualResetEventSlim(false);
+        Gated unit = new Gated(gate);
+        unit.Offer(crew);
+        Assert.True(unit.Started.Wait(TimeSpan.FromSeconds(10), Ct), "no loop ran the unit");
+        Task ending = crew.EndAsync().AsTask();
+        await Task.Delay(50, Ct);
+        Assert.False(ending.IsCompleted, "the end went on while a loop ran a unit");
+        gate.Set();
+        await ending.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        await unit.RunOrWaitAsync(crew);
+        await AssertEveryLaneBackAsync(budget);
+    }
+
+    /// <summary>Work offered as urgent goes ahead of the queue: the loop takes it before the work offered earlier.</summary>
+    [Fact]
+    public async Task UrgentWorkGoesAheadOfTheQueue()
+    {
+        LaneBudget budget = new LaneBudget(2);
+        LaneCrew crew = new LaneCrew(budget, 1);
+        using ManualResetEventSlim gate = new ManualResetEventSlim(false);
+        Gated holding = new Gated(gate);
+        holding.Offer(crew);
+        Assert.True(holding.Started.Wait(TimeSpan.FromSeconds(10), Ct), "no loop ran the unit");
+        ConcurrentQueue<string> order = new ConcurrentQueue<string>();
+        Noted early = new Noted("early", order);
+        Noted urgent = new Noted("urgent", order);
+        crew.Offer(early, 1);
+        crew.Offer(urgent, 1, urgent: true);
+        gate.Set();
+        Assert.True(early.Ran.Wait(TimeSpan.FromSeconds(10), Ct), "no loop ran the work offered first");
+        Assert.True(urgent.Ran.Wait(TimeSpan.FromSeconds(10), Ct), "no loop ran the urgent work");
+        Assert.Equal(["urgent", "early"], order.ToArray());
+        await holding.RunOrWaitAsync(crew);
+        await crew.EndAsync();
+        await AssertEveryLaneBackAsync(budget);
+    }
+
+    /// <summary>
+    /// A crew that ended leaves the crews that want a lane: the lane given back next calls the one behind it, whose work runs
+    /// on it. Left first in line, the ended crew took the call and ran nothing.
+    /// </summary>
+    [Fact]
+    public async Task ACrewThatEndedLeavesTheCrewsThatWantALane()
+    {
+        LaneBudget budget = new LaneBudget(1);
+        Assert.True(budget.TryEnter(out long held));
+        LaneCrew ended = new LaneCrew(budget, 1);
+        LaneCrew wanting = new LaneCrew(budget, 1);
+        ConcurrentQueue<string> order = new ConcurrentQueue<string>();
+        ended.Offer(new Noted("ended", order), 1);
+        Noted work = new Noted("wanting", order);
+        wanting.Offer(work, 1);
+        await ended.EndAsync();
+        budget.Exit(held);
+        Assert.True(work.Ran.Wait(TimeSpan.FromSeconds(10), Ct), "the lane given back called the crew that ended");
+        Assert.Equal(["wanting"], order.ToArray());
+        await wanting.EndAsync();
+        await AssertEveryLaneBackAsync(budget);
+    }
+
+    /// <summary>
     /// A piece whose first item throws on one lane, the caller's, leaves the items not claimed yet: it fails with the first
     /// error, and runs none of the rest for a result nobody takes.
     /// </summary>
@@ -303,6 +399,58 @@ public sealed class LaneCrewTests
         {
             Started.Set();
             gate?.Wait(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    /// <summary>
+    /// A unit that says it started, waits for its owner to await it, then runs a while longer: the owner's wait is the loop's
+    /// to end.
+    /// </summary>
+    private sealed class Lingering(ManualResetEventSlim arrived) : AheadUnit
+    {
+        internal ManualResetEventSlim Started { get; } = new ManualResetEventSlim(false);
+
+        protected override void Execute()
+        {
+            Started.Set();
+            arrived.Wait(TimeSpan.FromSeconds(10));
+            long until = Stopwatch.GetTimestamp() + (Stopwatch.Frequency / 20);
+            while (Stopwatch.GetTimestamp() < until)
+            {
+                Thread.SpinWait(100);
+            }
+        }
+    }
+
+    /// <summary>Work of one claim that notes its name as a loop runs it.</summary>
+    private sealed class Noted(string name, ConcurrentQueue<string> order) : CrewWork
+    {
+        private bool _claimed;
+
+        internal ManualResetEventSlim Ran { get; } = new ManualResetEventSlim(false);
+
+        internal override bool TryClaim(out bool more, out long ticket)
+        {
+            more = false;
+            ticket = 0;
+            if (_claimed)
+            {
+                return false;
+            }
+
+            _claimed = true;
+            return true;
+        }
+
+        internal override bool Run(long ticket)
+        {
+            order.Enqueue(name);
+            Ran.Set();
+            return false;
+        }
+
+        internal override void Signal()
+        {
         }
     }
 
