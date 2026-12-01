@@ -1479,13 +1479,24 @@ internal sealed class AggregationPartition
     private bool _spreadJudged;
 
     /// <summary>
+    /// A range the lane read, begun at <paramref name="started"/> (a <see cref="Stopwatch"/> timestamp), ended: its
+    /// settled blocks folded, its time and the groups counted. Here, not in the lane's async method: code the JIT has
+    /// not optimized keeps what it read into a temporary until the method returns, and a lane that resumed on a read's
+    /// completion returns only once the merge and the first batch of its reader ran above it, on its stack. A merge in
+    /// series drops the other lanes' keys, which that temporary kept alive.
+    /// <para>
     /// The lane's first range ended before <see cref="JudgedRows"/> rows: it judges its key on that range's
     /// rows alone, rather than on rows the queue hands it next, which come from elsewhere in the source
     /// and differ from one run to the next. The ranges near the queue's end are the shortest, and a fan
     /// starts a lane there.
+    /// </para>
     /// </summary>
-    internal void RangeEnded()
+    internal void RangeEnded(long started)
     {
+        Finish();
+        ActiveTicks += Stopwatch.GetTimestamp() - started;
+        Ranges++;
+        GroupsAtEnd = Keys?.Count ?? 1;
         if (TurnOnNew && !_judged && Ranges == 1 && _rowsFolded > 0 && Pressure is { } pressure && Keys is { NumberedByValue: false } keys)
         {
             _judged = true;
@@ -5371,11 +5382,7 @@ internal static class AggregationEngine
             }
         }
 
-        partition.Finish();
-        partition.ActiveTicks += Stopwatch.GetTimestamp() - start;
-        partition.Ranges++;
-        partition.GroupsAtEnd = partition.Keys?.Count ?? 1;
-        partition.RangeEnded();
+        partition.RangeEnded(start);
     }
 
     /// <summary>What the partitions did, gathered once they have merged into the first: the plan's last run.</summary>
