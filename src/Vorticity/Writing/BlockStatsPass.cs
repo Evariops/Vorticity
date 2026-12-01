@@ -995,6 +995,32 @@ internal static class BlockStatsPass
                 boundaries += ((long)steps * wide) - matches;
             }
         }
+        else if (Vector256.IsHardwareAccelerated && Vector256<T>.IsSupported && values.Length > Vector256<T>.Count)
+        {
+            // Twice as wide as the 128-bit count, where the machine has 256-bit vectors and no 512-bit ones (AVX2).
+            int half = Vector256<T>.Count;
+            ref T head = ref MemoryMarshal.GetReference(values);
+            int last = values.Length - half;
+            while (i <= last)
+            {
+                Vector256<T> equal = Vector256<T>.Zero;
+                int steps = Math.Min(255, ((last - i) / half) + 1);
+                for (int step = 0; step < steps; step++, i += half)
+                {
+                    Vector256<T> here = Vector256.LoadUnsafe(ref head, (nuint)i);
+                    Vector256<T> before = Vector256.LoadUnsafe(ref head, (nuint)(i - 1));
+                    equal -= Vector256.Equals(here, before);
+                }
+
+                long matches = 0;
+                for (int lane = 0; lane < half; lane++)
+                {
+                    matches += long.CreateTruncating(equal.GetElement(lane));
+                }
+
+                boundaries += ((long)steps * half) - matches;
+            }
+        }
         else if (Vector128.IsHardwareAccelerated && lanes > 0 && values.Length > lanes)
         {
             ref T head = ref MemoryMarshal.GetReference(values);
@@ -2248,6 +2274,46 @@ internal static class BlockStatsPass
             Vector512<T> low = Vector512.Min(lowA, lowB);
             Vector512<T> high = Vector512.Max(highA, highB);
             for (int lane = 0; lane < wide; lane++)
+            {
+                T small = low.GetElement(lane);
+                T large = high.GetElement(lane);
+                if (small < min)
+                {
+                    min = small;
+                }
+
+                if (large > max)
+                {
+                    max = large;
+                }
+            }
+        }
+        else if (Vector256.IsHardwareAccelerated && Vector256<T>.IsSupported && values.Length >= Vector256<T>.Count * 2)
+        {
+            // Where there are 256-bit registers and no 512-bit ones (AVX2): twice the 128-bit loop's values a step, which
+            // such machines ran their bounds at.
+            int half = Vector256<T>.Count;
+            ref T head = ref MemoryMarshal.GetReference(values);
+            Vector256<T> lowA = Vector256.LoadUnsafe(ref head);
+            Vector256<T> lowB = Vector256.LoadUnsafe(ref head, (nuint)half);
+            Vector256<T> highA = lowA;
+            Vector256<T> highB = lowB;
+
+            int step = half * 2;
+            int last = values.Length - step;
+            for (i = step; i <= last; i += step)
+            {
+                Vector256<T> a = Vector256.LoadUnsafe(ref head, (nuint)i);
+                Vector256<T> b = Vector256.LoadUnsafe(ref head, (nuint)(i + half));
+                lowA = Vector256.Min(lowA, a);
+                lowB = Vector256.Min(lowB, b);
+                highA = Vector256.Max(highA, a);
+                highB = Vector256.Max(highB, b);
+            }
+
+            Vector256<T> low = Vector256.Min(lowA, lowB);
+            Vector256<T> high = Vector256.Max(highA, highB);
+            for (int lane = 0; lane < half; lane++)
             {
                 T small = low.GetElement(lane);
                 T large = high.GetElement(lane);
