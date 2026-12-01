@@ -1,7 +1,7 @@
 // What the writer's distinct table pays for a nullable fixed-width column: a column with a validity bitmap took every row
 // one at a time, where a column without one takes its rows through a compare with few values and a hash that skips runs.
 //
-// Eight columns of 65,536 64-bit integers drawn among 16 or 4,096 values of their own, in runs of 32 rows or none, one row
+// Eight columns of 65,536 64-bit integers drawn among 16, 4,096 or 65,536 values of their own, in runs of 32 rows or none, one row
 // in eight null or none; probed a block of 8,192 rows at a time, as the writer probes them.
 using System;
 using System.Runtime.InteropServices;
@@ -29,7 +29,7 @@ public class AuditNullableDistinctBenchmarks
     private CanonicalArena _arena = null!;
 
     /// <summary>The distinct values of each column.</summary>
-    [Params(16, 4_096)]
+    [Params(16, 4_096, 65_536)]
     public int Distinct { get; set; }
 
     /// <summary>The rows of a run of one value: 1 for none.</summary>
