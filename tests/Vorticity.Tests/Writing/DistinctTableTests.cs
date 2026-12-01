@@ -90,11 +90,13 @@ public sealed class DistinctTableTests
         DTypeArena types = new DTypeArena();
         foreach (int distinct in new[] { 1, 2, 7, 31, 32, 33, 40 })
         {
-            foreach (bool withNull in new[] { false, true })
+            foreach (int nulls in new[] { 0, 1, 5 })
             {
                 // Blocks of rows that end inside a vector of eight, the values drawn in no order,
                 // some of them only past the middle of a block, and a block that holds a null
-                // before a block of rows equal to zero, which the null's code must not take.
+                // before a block of rows equal to zero, which the null's code must not take; or a
+                // null one row in five, scattered, whose valid rows are coded gathered.
+                bool withNull = nulls > 0;
                 const int Rows = 3_001;
                 ulong[] pool = new ulong[distinct];
                 for (int i = 0; i < distinct; i++)
@@ -108,7 +110,7 @@ public sealed class DistinctTableTests
                 {
                     int reach = i < Rows / 2 ? Math.Max(1, distinct / 2) : distinct;
                     values[i] = pool[random.Next(reach)];
-                    valid[i] = !withNull || i != 700;
+                    valid[i] = nulls switch { 0 => true, 1 => i != 700, _ => random.Next(nulls) != 0 };
                 }
 
                 CanonicalArena arena = new CanonicalArena();
