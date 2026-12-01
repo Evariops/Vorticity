@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 
 using Vorticity.Arrays;
 using Vorticity.Buffers;
@@ -411,7 +412,23 @@ internal sealed class PcoPlan
             for (int o = 0; o < order; o++)
             {
                 moments[o] = rest.IsEmpty ? 0 : rest[0];
-                for (int i = rest.Length - 1; i >= 1; i--)
+
+                // From the end down, each difference reads latents not yet written: four a vector, the latents at i and at
+                // i - 1 loaded before their difference is stored over the first.
+                ref ulong first = ref MemoryMarshal.GetReference(rest);
+                int i = rest.Length - 1;
+                if (Vector256.IsHardwareAccelerated)
+                {
+                    Vector256<ulong> masks = Vector256.Create(mask);
+                    for (; i - 3 >= 1; i -= 4)
+                    {
+                        Vector256<ulong> at = Vector256.LoadUnsafe(ref first, (nuint)(i - 3));
+                        Vector256<ulong> before = Vector256.LoadUnsafe(ref first, (nuint)(i - 4));
+                        ((at - before) & masks).StoreUnsafe(ref first, (nuint)(i - 3));
+                    }
+                }
+
+                for (; i >= 1; i--)
                 {
                     rest[i] = unchecked(rest[i] - rest[i - 1]) & mask;
                 }
@@ -422,7 +439,19 @@ internal sealed class PcoPlan
             if (order > 0)
             {
                 ulong mid = _mid;
-                for (int i = 0; i < rest.Length; i++)
+                int i = 0;
+                if (Vector256.IsHardwareAccelerated)
+                {
+                    ref ulong first = ref MemoryMarshal.GetReference(rest);
+                    Vector256<ulong> mids = Vector256.Create(mid);
+                    Vector256<ulong> masks = Vector256.Create(mask);
+                    for (; i <= rest.Length - 4; i += 4)
+                    {
+                        ((Vector256.LoadUnsafe(ref first, (nuint)i) + mids) & masks).StoreUnsafe(ref first, (nuint)i);
+                    }
+                }
+
+                for (; i < rest.Length; i++)
                 {
                     rest[i] = unchecked(rest[i] + mid) & mask;
                 }
