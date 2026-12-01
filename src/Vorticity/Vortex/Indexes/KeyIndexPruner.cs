@@ -1804,7 +1804,7 @@ internal sealed class KeyIndexPruner
         {
             // A key's stretch is two samples apart at most: a whole decode reads every entry, the samples a sixteenth of
             // a stretch each, so a lookup of a few keys of a segment of many stretches is the one worth it.
-            if (!_rows || entries < 8 * SampleStride || (long)(high - low) * 8 * SampleStride > entries)
+            if (entries < 8 * SampleStride || (long)(high - low) * 8 * SampleStride > entries)
             {
                 return null;
             }
@@ -1853,12 +1853,96 @@ internal sealed class KeyIndexPruner
                     }
                 }
 
-                return _matches.Count == 0 || SampledRows(context, requests, slots, run, entries, blockRows);
+                return _matches.Count == 0
+                    || (_rows ? SampledRows(context, requests, slots, run, entries, blockRows) : SampledPostings(context, requests, slots, run, entries));
             }
             finally
             {
                 Blocks.Return(wanted);
             }
+        }
+
+        /// <summary>
+        /// The blocks of the entries <see cref="Sampled"/> matched, from a segment of postings: each match's offsets alone,
+        /// its entries' and the one past its last, then the stretch of the lists between its first and its last offset,
+        /// where every offset and every list of the segment were decoded for a key or two.
+        /// </summary>
+        /// <exception cref="VortexFormatException">A match's offsets go back, or end past the segment's lists.</exception>
+        private bool SampledPostings(ScanContext context, SegmentRequestSet requests, int[] slots, Run run, int entries)
+        {
+            Block<int> offsets = Blocks.Rent<int>(_matches.Count);
+            try
+            {
+                // The lists' length, the last offset, then each match's offsets, decoded in the context's arena.
+                context.Decode.LoadBlob(requests.GetBuffer(slots[1]));
+                ArrayNode root = context.Nodes.Root;
+                CanonicalNode last = context.Canonical.GetNode(context.Decode.DecodeRootRange(in root, _u32, entries + 1, entries, 1, keepEncoding: false));
+                if (!IsU32(last, 1))
+                {
+                    return false;
+                }
+
+                uint listLength = last.Values.Cast<uint>()[0];
+                for (int m = 0; m < _matches.Count; m++)
+                {
+                    (_, int first, int end) = _matches[m];
+                    root = context.Nodes.Root;
+                    offsets[m] = context.Decode.DecodeRootRange(in root, _u32, entries + 1, first, end - first + 1, keepEncoding: false);
+                    if (!IsU32(context.Canonical.GetNode(offsets[m]), end - first + 1))
+                    {
+                        return false;
+                    }
+                }
+
+                context.Decode.LoadBlob(requests.GetBuffer(slots[2]));
+                ulong firstBlock = run.Meta.FirstBlock;
+                for (int m = 0; m < _matches.Count; m++)
+                {
+                    ReadOnlySpan<uint> starts = context.Canonical.GetNode(offsets[m]).Values.Cast<uint>();
+                    for (int k = 1; k < starts.Length; k++)
+                    {
+                        if (starts[k] < starts[k - 1])
+                        {
+                            throw new VortexFormatException($"A postings offset goes back from {starts[k - 1]} to {starts[k]}.");
+                        }
+                    }
+
+                    if (starts[^1] > listLength)
+                    {
+                        throw new VortexFormatException($"A postings list ends at {starts[^1]}, past the {listLength} blocks its segment lists.");
+                    }
+
+                    int count = checked((int)(starts[^1] - starts[0]));
+                    if (count == 0)
+                    {
+                        continue;
+                    }
+
+                    root = context.Nodes.Root;
+                    CanonicalNode lists = context.Canonical.GetNode(
+                        context.Decode.DecodeRootRange(in root, _u32, checked((int)listLength), (int)starts[0], count, keepEncoding: false));
+                    if (!IsU32(lists, count))
+                    {
+                        return false;
+                    }
+
+                    ReadOnlySpan<uint> blocks = lists.Values.Cast<uint>();
+                    int literal = _matches[m].Literal;
+                    foreach (uint block in blocks)
+                    {
+                        Present(literal, firstBlock + block);
+                    }
+                }
+
+                return true;
+            }
+            finally
+            {
+                Blocks.Return(offsets);
+            }
+
+            static bool IsU32(CanonicalNode node, int length) =>
+                node.Kind == CanonicalKind.Primitive && node.PType == PType.U32 && node.Length == length;
         }
 
         /// <summary>The rows of the entries <see cref="Sampled"/> matched, decoded match by match and marked.</summary>
