@@ -29,6 +29,7 @@ public sealed partial class MustNotCompileTests
     [Theory]
     [InlineData("Declarations")]
     [InlineData("Bodies")]
+    [InlineData("Bans")]
     public async Task EachCaseRaisesTheDiagnosticItsMarkerNamesAndNothingElse(string project)
     {
         string directory = Path.Combine(RepositoryRoot(), "tests", "MustNotCompile", project);

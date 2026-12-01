@@ -399,7 +399,7 @@ internal sealed class ObjectSegmentSink : ISegmentSink, IAsyncDisposable
     /// </summary>
     private async Task<(PutOutcome Outcome, long StoredLength)> PutStreamedAsync(PipeReader content)
     {
-        await Task.Yield();
+        await Execution.Lanes.Leave();
         PutCondition condition = SealedObjectStore.TryUid(_key, out _) ? PutCondition.None : PutCondition.IfAbsent;
         if (_store is SealedObjectStore sealedStore)
         {

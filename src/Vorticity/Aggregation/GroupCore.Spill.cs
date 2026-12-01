@@ -107,7 +107,7 @@ internal sealed partial class GroupCore
     {
         while (!part.Gate.TryEnter())
         {
-            await Task.Yield();
+            await Execution.Lanes.YieldBehind();
         }
 
         SubTable[] taken;

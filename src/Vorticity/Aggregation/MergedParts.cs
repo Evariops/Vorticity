@@ -439,7 +439,7 @@ internal sealed class MergedParts : ResultParts
             }
 
             // The pool's queue: the reader's continuation behind the workers' own gets its turn.
-            await Task.Yield();
+            await Execution.Lanes.YieldBehind();
         }
     }
 

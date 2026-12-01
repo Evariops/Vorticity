@@ -1160,7 +1160,7 @@ internal sealed partial class GroupCore
 
             // The result's reader goes on in the pool's queue, behind the workers, which hold every
             // thread of it: each worker queues itself behind it after each part.
-            await Task.Yield();
+            await Execution.Lanes.YieldBehind();
         }
 
         applier.Release();

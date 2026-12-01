@@ -13,9 +13,25 @@ T:System.ThreadStaticAttribute; a thread-static is correct only while no await s
 # Blocking on a task is a deadlock on any caller with a synchronization context and a thread-pool
 # starvation on every other. The whole read and write surface of this library is async; there is
 # no correct place to bridge back. Await it, or make the caller async too.
+# A method's line without parameters bans its overload without parameters alone: each overload is named.
 M:System.Threading.Tasks.Task.Wait; await the task instead of blocking on it.
-M:System.Threading.Tasks.Task.WaitAll; await the tasks instead of blocking on them (Task.WhenAll).
-M:System.Threading.Tasks.Task.WaitAny; await the tasks instead of blocking on them (Task.WhenAny).
+M:System.Threading.Tasks.Task.Wait(System.Int32); await the task instead of blocking on it.
+M:System.Threading.Tasks.Task.Wait(System.TimeSpan); await the task instead of blocking on it.
+M:System.Threading.Tasks.Task.Wait(System.Threading.CancellationToken); await the task instead of blocking on it.
+M:System.Threading.Tasks.Task.Wait(System.Int32,System.Threading.CancellationToken); await the task instead of blocking on it.
+M:System.Threading.Tasks.Task.Wait(System.TimeSpan,System.Threading.CancellationToken); await the task instead of blocking on it.
+M:System.Threading.Tasks.Task.WaitAll(System.Threading.Tasks.Task[]); await the tasks instead of blocking on them (Task.WhenAll).
+M:System.Threading.Tasks.Task.WaitAll(System.Threading.Tasks.Task[],System.Int32); await the tasks instead of blocking on them (Task.WhenAll).
+M:System.Threading.Tasks.Task.WaitAll(System.Threading.Tasks.Task[],System.TimeSpan); await the tasks instead of blocking on them (Task.WhenAll).
+M:System.Threading.Tasks.Task.WaitAll(System.Threading.Tasks.Task[],System.Threading.CancellationToken); await the tasks instead of blocking on them (Task.WhenAll).
+M:System.Threading.Tasks.Task.WaitAll(System.Threading.Tasks.Task[],System.Int32,System.Threading.CancellationToken); await the tasks instead of blocking on them (Task.WhenAll).
+M:System.Threading.Tasks.Task.WaitAll(System.ReadOnlySpan{System.Threading.Tasks.Task}); await the tasks instead of blocking on them (Task.WhenAll).
+M:System.Threading.Tasks.Task.WaitAll(System.Collections.Generic.IEnumerable{System.Threading.Tasks.Task},System.Threading.CancellationToken); await the tasks instead of blocking on them (Task.WhenAll).
+M:System.Threading.Tasks.Task.WaitAny(System.Threading.Tasks.Task[]); await the tasks instead of blocking on them (Task.WhenAny).
+M:System.Threading.Tasks.Task.WaitAny(System.Threading.Tasks.Task[],System.Int32); await the tasks instead of blocking on them (Task.WhenAny).
+M:System.Threading.Tasks.Task.WaitAny(System.Threading.Tasks.Task[],System.TimeSpan); await the tasks instead of blocking on them (Task.WhenAny).
+M:System.Threading.Tasks.Task.WaitAny(System.Threading.Tasks.Task[],System.Threading.CancellationToken); await the tasks instead of blocking on them (Task.WhenAny).
+M:System.Threading.Tasks.Task.WaitAny(System.Threading.Tasks.Task[],System.Int32,System.Threading.CancellationToken); await the tasks instead of blocking on them (Task.WhenAny).
 P:System.Threading.Tasks.Task`1.Result; await the task instead of blocking on it.
 P:System.Threading.Tasks.ValueTask`1.Result; await the value task; reading Result before it completes is undefined, and blocking on it is worse.
 M:System.Runtime.CompilerServices.TaskAwaiter.GetResult; await the task. Legitimate only to observe an ALREADY-completed task, which needs a suppression saying so.
@@ -23,7 +39,31 @@ M:System.Runtime.CompilerServices.TaskAwaiter`1.GetResult; await the task. Legit
 M:System.Runtime.CompilerServices.ValueTaskAwaiter.GetResult; await the value task. Legitimate only to observe one whose IsCompletedSuccessfully has just been checked, which needs a suppression saying so.
 M:System.Runtime.CompilerServices.ValueTaskAwaiter`1.GetResult; await the value task. Legitimate only to observe one whose IsCompletedSuccessfully has just been checked, which needs a suppression saying so.
 M:System.Threading.Tasks.Task.RunSynchronously; there is no synchronous path through this library.
+M:System.Threading.Tasks.Task.RunSynchronously(System.Threading.Tasks.TaskScheduler); there is no synchronous path through this library.
 M:System.Threading.Thread.Sleep(System.Int32); blocking a pool thread. Use Task.Delay in async code; in a test, wait on the thing that actually changes.
+# ---------------------------------------------------------------- work beside the caller
+# Work the library starts beside its caller is an async method its owner awaits, which leaves the caller's thread by
+# Execution.Lanes.Leave and takes its lane of the session's as it starts: its owner's context and activity go with it, its
+# failure goes to whoever awaits it, and the degree counts it. A work item queued on the pool by hand, a task run, a
+# parallel loop or a thread has none of that (SPEC-EXECUTION-ASYNC, the threads guide).
+T:System.Threading.ThreadPool; start work beside the caller with Execution.Lanes (ForAsync, RunAsync, Start, RunOnAsync, RunHeldAsync), run an owner's work that comes ready piece after piece on its LaneCrew, start what waits on the store with Execution.Waits.
+T:System.Threading.IThreadPoolWorkItem; work for the pool is an async method its owner awaits (Execution.Lanes), or a CrewWork its owner's LaneCrew runs.
+M:System.Threading.Tasks.Task.Run(System.Action); start work beside the caller with Execution.Lanes, or with Execution.Waits for what waits on the store or the disk: its helpers take their lane as they start.
+M:System.Threading.Tasks.Task.Run(System.Action,System.Threading.CancellationToken); start work beside the caller with Execution.Lanes, or with Execution.Waits for what waits on the store or the disk: its helpers take their lane as they start.
+M:System.Threading.Tasks.Task.Run``1(System.Func{``0}); start work beside the caller with Execution.Lanes, or with Execution.Waits for what waits on the store or the disk: its helpers take their lane as they start.
+M:System.Threading.Tasks.Task.Run``1(System.Func{``0},System.Threading.CancellationToken); start work beside the caller with Execution.Lanes, or with Execution.Waits for what waits on the store or the disk: its helpers take their lane as they start.
+M:System.Threading.Tasks.Task.Run(System.Func{System.Threading.Tasks.Task}); start work beside the caller with Execution.Lanes, or with Execution.Waits for what waits on the store or the disk: its helpers take their lane as they start.
+M:System.Threading.Tasks.Task.Run(System.Func{System.Threading.Tasks.Task},System.Threading.CancellationToken); start work beside the caller with Execution.Lanes, or with Execution.Waits for what waits on the store or the disk: its helpers take their lane as they start.
+M:System.Threading.Tasks.Task.Run``1(System.Func{System.Threading.Tasks.Task{``0}}); start work beside the caller with Execution.Lanes, or with Execution.Waits for what waits on the store or the disk: its helpers take their lane as they start.
+M:System.Threading.Tasks.Task.Run``1(System.Func{System.Threading.Tasks.Task{``0}},System.Threading.CancellationToken); start work beside the caller with Execution.Lanes, or with Execution.Waits for what waits on the store or the disk: its helpers take their lane as they start.
+P:System.Threading.Tasks.Task.Factory; start work beside the caller with Execution.Lanes, or with Execution.Waits for what waits on the store or the disk.
+T:System.Threading.Tasks.TaskFactory; start work beside the caller with Execution.Lanes, or with Execution.Waits for what waits on the store or the disk.
+T:System.Threading.Tasks.TaskFactory`1; start work beside the caller with Execution.Lanes, or with Execution.Waits for what waits on the store or the disk.
+T:System.Threading.Tasks.Parallel; spread items over the session's lanes with Execution.Lanes.ForAsync, or fan requests out with Execution.Waits.ForAsync.
+M:System.Threading.Thread.#ctor(System.Threading.ThreadStart); the library creates no thread: start the work with Execution.Lanes, or run it on its owner's LaneCrew.
+M:System.Threading.Thread.#ctor(System.Threading.ThreadStart,System.Int32); the library creates no thread: start the work with Execution.Lanes, or run it on its owner's LaneCrew.
+M:System.Threading.Thread.#ctor(System.Threading.ParameterizedThreadStart); the library creates no thread: start the work with Execution.Lanes, or run it on its owner's LaneCrew.
+M:System.Threading.Thread.#ctor(System.Threading.ParameterizedThreadStart,System.Int32); the library creates no thread: start the work with Execution.Lanes, or run it on its owner's LaneCrew.
 # ---------------------------------------------------------------- zstd
 # vortex.zstd, vortex.zstd_buffers and Parquet's ZSTD go through ManagedCompressions.Zstd, a managed
 # zstd: nothing native per scan or per writer, and faster than the runtime's libzstd at decompression.

@@ -101,7 +101,7 @@ internal static class CompactionLoop
 
         // Off the caller's thread from the first turn: against a store that answers at once, the jobs
         // due would otherwise all run before the caller got its task back.
-        await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+        await Execution.Lanes.Leave();
         JobStoppedException? stopped = null;
 
         // The first vacuum within the first four idle turns, at random, so that loops started together spread: a period of

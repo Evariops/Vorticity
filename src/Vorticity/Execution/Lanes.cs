@@ -36,6 +36,17 @@ internal static class Lanes
     internal static ConfiguredTaskAwaitable Leave() => Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
 
     /// <summary>
+    /// What a flow awaits to go on behind the work the pool has queued already: a reader that takes its turn behind the
+    /// workers that hold every thread of the pool, a wait on a lock another flow holds a while.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="Leave"/> puts the rest of the method on the queue of the thread that leaves, which runs it next: no turn
+    /// for the others. This goes to the pool's own queue, behind them. It is the pool's only where the caller has no
+    /// synchronization context, which the library's flows, past their first await, have not.
+    /// </remarks>
+    internal static YieldAwaitable YieldBehind() => Task.Yield();
+
+    /// <summary>
     /// Runs <paramref name="body"/> for each of items <c>[0, count)</c>, on the caller and on up to <paramref name="most"/>
     /// − 1 helpers beside it, every one taking the next item as it finishes one; rethrows the first an item threw, the items
     /// no one claimed yet left. An item cancelled by <paramref name="cancellationToken"/> runs no further.
