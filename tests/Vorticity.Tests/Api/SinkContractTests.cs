@@ -123,6 +123,95 @@ public sealed class SinkContractTests
         Assert.Same(caller, Activity.Current);
     }
 
+    /// <summary>
+    /// The reads a scan makes, on its consumer's flow or on its lanes beside it, are its activity's children, the scan's
+    /// activity current where they are made, while the consumer's loop keeps its own current between the batches.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task AScansReadsAreChildrenOfItsActivity(int degree)
+    {
+        await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = degree);
+        ActivityNotingSource source = new ActivityNotingSource(new MemoryMappedSegmentSource(await ContractFile.PathAsync()));
+        await using VortexFile file = await session.OpenAsync(source, cancellationToken: TestContext.Current.CancellationToken);
+        using Activity caller = new Activity("caller").Start();
+        using ActivityListener listener = new ActivityListener
+        {
+            ShouldListenTo = listened => listened.Name == VortexDiagnostics.ActivitySourceName,
+            Sample = (ref ActivityCreationOptions<ActivityContext> options) => ActivitySamplingResult.AllData,
+        };
+        ActivitySource.AddActivityListener(listener);
+
+        int opened = source.Noted.Length;
+        long rows = 0;
+        await foreach (Reading reading in file.Scan<Reading>().ToRecordsAsync(TestContext.Current.CancellationToken))
+        {
+            Assert.Same(caller, Activity.Current);
+            rows++;
+        }
+
+        int enumerated = source.Noted.Length;
+        await foreach (Columns<Reading> columns in file.Scan<Reading>().WithCancellation(TestContext.Current.CancellationToken))
+        {
+            Assert.Same(caller, Activity.Current);
+        }
+
+        Assert.Same(caller, Activity.Current);
+        Assert.Equal((long)ContractFile.Rows, rows);
+        Activity?[] read = source.Noted[opened..];
+        Assert.True(read.Length > 0, "the scans read nothing past the open");
+        Assert.True(enumerated > opened, "the first scan read nothing past the open");
+        Assert.All(read, activity =>
+        {
+            Assert.NotNull(activity);
+            Assert.Equal("vortex.scan.typed", activity.OperationName);
+            Assert.Same(caller, activity.Parent);
+        });
+    }
+
+    /// <summary>A caller's source that notes the activity current at each read it is asked for.</summary>
+    private sealed class ActivityNotingSource(ISegmentSource inner) : ISegmentSource
+    {
+        private readonly System.Collections.Generic.List<Activity?> _noted = [];
+
+        public long Length => inner.Length;
+
+        /// <summary>The activity current at each read so far, in the order they were asked.</summary>
+        public Activity?[] Noted
+        {
+            get
+            {
+                lock (_noted)
+                {
+                    return [.. _noted];
+                }
+            }
+        }
+
+        public ValueTask<SegmentLease> ReadAsync(SegmentRange range, CancellationToken cancellationToken)
+        {
+            Note();
+            return inner.ReadAsync(range, cancellationToken);
+        }
+
+        public ValueTask ReadAsync(ReadOnlyMemory<SegmentRange> ranges, Memory<SegmentLease> leases, CancellationToken cancellationToken)
+        {
+            Note();
+            return inner.ReadAsync(ranges, leases, cancellationToken);
+        }
+
+        public ValueTask DisposeAsync() => inner.DisposeAsync();
+
+        private void Note()
+        {
+            lock (_noted)
+            {
+                _noted.Add(Activity.Current);
+            }
+        }
+    }
+
     private static void Count(Activity activity, Activity parent, ref int counter)
     {
         if (ReferenceEquals(activity.Parent, parent))

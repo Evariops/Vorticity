@@ -72,6 +72,7 @@ public sealed partial class Scan<TRecord>
     private async ValueTask<VariantPaths[]> PathsOfAsync(ColumnSym[] columns, PathsOptions? options, CancellationToken cancellationToken)
     {
         Begin();
+        VortexTelemetry.MakeCurrent(_activity);
         try
         {
             return await PathQuestions.AskAsync(_source, Query(RowsShape.All), columns, options, _counters, cancellationToken).ConfigureAwait(false);
@@ -116,6 +117,7 @@ public sealed partial class Scan
         }
 
         Begin();
+        VortexTelemetry.MakeCurrent(_activity);
         try
         {
             return await PathQuestions.AskAsync(_source, Query(RowsShape.All), asked, options, _counters, cancellationToken).ConfigureAwait(false);

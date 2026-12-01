@@ -147,7 +147,7 @@ public sealed partial class Scan
     {
         Begin();
         CancellationToken token = cancellationToken.CanBeCanceled ? cancellationToken : _cancellation;
-        return new AsyncEnumerator(this, _source.Rows.BatchesAsync(Spec(), _counters).GetAsyncEnumerator(token), Schema, _source.Session);
+        return new AsyncEnumerator(this, TracedAsync(_source.Rows.BatchesAsync(Spec(), _counters)).GetAsyncEnumerator(token), Schema, _source.Session);
     }
 
     /// <summary>The batches, each owned by the caller, who disposes it.</summary>
@@ -158,7 +158,7 @@ public sealed partial class Scan
         Begin();
         try
         {
-            await foreach (RecordBatch batch in _source.Rows.BatchesAsync(Spec(), _counters).WithCancellation(cancellationToken).ConfigureAwait(false))
+            await foreach (RecordBatch batch in TracedAsync(_source.Rows.BatchesAsync(Spec(), _counters)).WithCancellation(cancellationToken).ConfigureAwait(false))
             {
                 yield return RecordBatch.Own(batch.Arena, batch.RootIndex, batch.StartRow, Schema, _source.Session, batch.SelectionWords, batch.SelectedRows);
             }
@@ -175,6 +175,7 @@ public sealed partial class Scan
     public async ValueTask<long> CountAsync(CancellationToken cancellationToken = default)
     {
         Begin();
+        VortexTelemetry.MakeCurrent(_activity);
         try
         {
             return (await _source.Rows.AnswerAsync(Query(LogicalShape.Count).Spec().Reading([]), LogicalShape.Count, _counters, cancellationToken).ConfigureAwait(false)).Rows;
@@ -191,6 +192,7 @@ public sealed partial class Scan
     public async ValueTask<bool> AnyAsync(CancellationToken cancellationToken = default)
     {
         Begin();
+        VortexTelemetry.MakeCurrent(_activity);
         try
         {
             return (await _source.Rows.AnswerAsync(Query(LogicalShape.Any).Spec().Reading([]), LogicalShape.Any, _counters, cancellationToken).ConfigureAwait(false)).Rows > 0;
@@ -233,6 +235,7 @@ public sealed partial class Scan
         }
 
         _activity = VortexTelemetry.StartScan("tool");
+        _within = VortexTelemetry.Within(_activity);
     }
 
     private void End()
@@ -241,10 +244,17 @@ public sealed partial class Scan
         {
             VortexTelemetry.ScanEnded(_counters, _activity);
             _activity = null;
+            _within = null;
         }
     }
 
+    /// <summary>The scan's batches, enumerated under its activity: its reads, its lanes and its helpers are the activity's children.</summary>
+    private IAsyncEnumerable<RecordBatch> TracedAsync(IAsyncEnumerable<RecordBatch> batches) => VortexTelemetry.UnderAsync(batches, _within);
+
     private System.Diagnostics.Activity? _activity;
+
+    // The caller's context with the scan's activity current, which the scan's own work runs under; null when nothing listens.
+    private System.Threading.ExecutionContext? _within;
     private int _ended;
 
     /// <summary>Enumerates the batches of a tool scan as borrowed <see cref="BatchView"/>s.</summary>

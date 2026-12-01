@@ -3,7 +3,6 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Threading.Tasks.Sources;
 using Vorticity.Buffers;
 using Vorticity.IO;
 using Vorticity.Serialization.Schemas;
@@ -738,9 +737,11 @@ internal sealed class ScanSegments : IDisposable
 }
 
 /// <summary>A batch under construction that can wait for a segment another batch of its scan is reading.</summary>
-internal abstract class SegmentWaiter : IValueTaskSource
+internal abstract class SegmentWaiter
 {
-    private ManualResetValueTaskSourceCore<bool> _read = new() { RunContinuationsAsynchronously = true };
+    // What the batch awaits while others read its segments, made as it first parks: a scan whose batches never wait for one
+    // another makes none. Its flow goes on on the pool.
+    private Execution.LaneSignal<bool>? _read;
 
     /// <summary>The set whose slots the batch waits on, while it waits.</summary>
     internal SegmentRequestSet? Requests { get; private set; }
@@ -748,12 +749,12 @@ internal abstract class SegmentWaiter : IValueTaskSource
     /// <summary>The number of the batch that waits.</summary>
     internal long Batch { get; private set; }
 
-    /// <summary>Completes once no segment the batch needs is being read by another batch.</summary>
-    internal ValueTask ReadByOthersAsync() => new ValueTask(this, _read.Version);
+    /// <summary>Completes once no segment the batch needs is being read by another batch; awaited only once parked.</summary>
+    internal ValueTask ReadByOthersAsync() => _read!.WaitAsync();
 
     internal void Park(SegmentRequestSet requests, long batch)
     {
-        _read.Reset();
+        (_read ??= new Execution.LaneSignal<bool>()).Reset();
         Requests = requests;
         Batch = batch;
     }
@@ -761,13 +762,6 @@ internal abstract class SegmentWaiter : IValueTaskSource
     internal void Wake()
     {
         Requests = null;
-        _read.SetResult(true);
+        _read!.Set(true);
     }
-
-    void IValueTaskSource.GetResult(short token) => _read.GetResult(token);
-
-    ValueTaskSourceStatus IValueTaskSource.GetStatus(short token) => _read.GetStatus(token);
-
-    void IValueTaskSource.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
-        _read.OnCompleted(continuation, state, token, flags);
 }

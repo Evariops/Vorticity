@@ -4036,8 +4036,11 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     /// <summary>The writer's threads, or null when it has one.</summary>
     private CrewPiece? Fan => _lanes > 1 ? _fan ??= CrewPiece.Rent(Crew, _lanes) : null;
 
-    /// <summary>The writer's crew, made with the first work that uses it (<see cref="_crew"/>).</summary>
-    private LaneCrew Crew => _crew ??= new LaneCrew(_budget ?? LaneBudget.Process, Math.Max(0, _lanes - 1));
+    /// <summary>
+    /// The writer's crew, made with the first work that uses it (<see cref="_crew"/>), its loops under the write's activity
+    /// when something listens: what they run is the activity's.
+    /// </summary>
+    private LaneCrew Crew => _crew ??= new LaneCrew(_budget ?? LaneBudget.Process, Math.Max(0, _lanes - 1), VortexTelemetry.Within(_activity));
 
     /// <summary>The arena the pending rows live in, created on first use.</summary>
     private CanonicalArena Transit()

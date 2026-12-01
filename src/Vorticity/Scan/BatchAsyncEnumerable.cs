@@ -3962,10 +3962,12 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         internal bool Dropped;
     }
 
-    private sealed class Lane : SegmentWaiter, IValueTaskSource<bool>, IValueTaskSource<int>
+    private sealed class Lane : SegmentWaiter
     {
-        private ManualResetValueTaskSourceCore<bool> _go = new() { RunContinuationsAsynchronously = true };
-        private ManualResetValueTaskSourceCore<int> _done = new() { RunContinuationsAsynchronously = true };
+        // What the lane's loop awaits for its next split, and what the consumer awaits of the split in flight, made as the lane
+        // is first given a split: a lane the consumer runs alone makes neither. Both go on on the pool.
+        private Execution.LaneSignal<bool>? _go;
+        private Execution.LaneSignal<int>? _done;
         private Task? _loop;
 
         internal Lane(ScanContext context) => Context = context;
@@ -4113,10 +4115,10 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         }
 
         /// <summary>Whether the split's decode ended and reported its batch, which the consumer has not taken yet.</summary>
-        internal bool Decoded => _done.GetStatus(_done.Version) == ValueTaskSourceStatus.Succeeded;
+        internal bool Decoded => _done is { IsSet: true };
 
         /// <summary>The split in flight, to be awaited once.</summary>
-        internal ValueTask<int> Completion => new ValueTask<int>(this, _done.Version);
+        internal ValueTask<int> Completion => _done!.ResultAsync();
 
         /// <summary>Gives the lane the split in <see cref="Rows"/>, starting its loop with the first one.</summary>
         internal void Assign(BatchAsyncEnumerator owner)
@@ -4135,32 +4137,33 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
                 hand.BatchRaised = false;
             }
 
-            _done.Reset();
+            (_done ??= new Execution.LaneSignal<int>()).Reset();
+            _go ??= new Execution.LaneSignal<bool>();
             _loop ??= owner.LaneLoopAsync(this);
         }
 
         /// <summary>Lets the lane's loop run the split it was given.</summary>
-        internal void Go() => _go.SetResult(true);
+        internal void Go() => _go!.Set(true);
 
         /// <summary>Ends the loop; the lane holds no split.</summary>
         internal void Stop()
         {
             if (_loop is not null && !Running)
             {
-                _go.SetResult(false);
+                _go!.Set(false);
                 _loop = null;
             }
         }
 
         /// <summary>The next split, or false once the lane is stopped.</summary>
-        internal ValueTask<bool> NextAsync() => new ValueTask<bool>(this, _go.Version);
+        internal ValueTask<bool> NextAsync() => _go!.ResultAsync();
 
         /// <summary>Makes the lane ready for its next split; called by the loop before it reports.</summary>
-        internal void Taken() => _go.Reset();
+        internal void Taken() => _go!.Reset();
 
-        internal void Done(int root) => _done.SetResult(root);
+        internal void Done(int root) => _done!.Set(root);
 
-        internal void Failed(Exception error) => _done.SetException(error);
+        internal void Failed(Exception error) => _done!.Fail(error);
 
         /// <summary>
         /// What the loop does when one of its own steps throws: the split in flight fails with the error unless it already
@@ -4169,25 +4172,11 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         internal void LoopFailed(Exception error)
         {
             _loop = null;
-            if (_done.GetStatus(_done.Version) == ValueTaskSourceStatus.Pending)
+            if (_done is { IsClosed: false } done)
             {
-                _done.SetException(error);
+                done.Fail(error);
             }
         }
-
-        bool IValueTaskSource<bool>.GetResult(short token) => _go.GetResult(token);
-
-        ValueTaskSourceStatus IValueTaskSource<bool>.GetStatus(short token) => _go.GetStatus(token);
-
-        void IValueTaskSource<bool>.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
-            _go.OnCompleted(continuation, state, token, flags);
-
-        int IValueTaskSource<int>.GetResult(short token) => _done.GetResult(token);
-
-        ValueTaskSourceStatus IValueTaskSource<int>.GetStatus(short token) => _done.GetStatus(token);
-
-        void IValueTaskSource<int>.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
-            _done.OnCompleted(continuation, state, token, flags);
 
         /// <summary>The rows the filter kept, as words in the batch's arena, when the block is delivered whole.</summary>
         internal Buffers.VortexBuffer Selection { get; set; }

@@ -61,13 +61,17 @@ internal sealed class LaneCrew
 
     /// <param name="lanes">The lanes the loops compute on, shared with everything else of the session.</param>
     /// <param name="helpers">The loops at most: the owner's degree less the owner's own lane.</param>
-    internal LaneCrew(LaneBudget lanes, int helpers)
+    /// <param name="context">
+    /// The context the loops run under: the owner's with its activity current (<see cref="VortexTelemetry.Within"/>), or
+    /// null for the caller's as the crew is made.
+    /// </param>
+    internal LaneCrew(LaneBudget lanes, int helpers, ExecutionContext? context = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(helpers);
         Lanes = lanes;
         _idle = new Helper?[helpers];
         _idleCount = helpers;
-        _context = ExecutionContext.Capture();
+        _context = context ?? ExecutionContext.Capture();
     }
 
     /// <summary>The lanes the loops compute on.</summary>
