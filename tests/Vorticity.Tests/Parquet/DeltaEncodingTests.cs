@@ -219,6 +219,13 @@ public sealed class DeltaEncodingTests
     [InlineData(2)]
     [InlineData(12)]
     [InlineData(16)]
+    [InlineData(1)]
+    [InlineData(3)]
+    [InlineData(5)]
+    [InlineData(15)]
+    [InlineData(17)]
+    [InlineData(32)]
+    [InlineData(37)]
     public void SplitsAndGathersStreamsAtEveryWidth(int width)
     {
         foreach (int count in Counts)
