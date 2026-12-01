@@ -500,7 +500,7 @@ internal sealed class SpanReader : IDisposable
         }
 
         ChunkGeometry geometry = marks.Chunks[chunk.Ordinal];
-        (long Start, long Length)[] layout = ArrayBlobReader.BufferLayout(geometry.Tree.Span, out long regionLength);
+        (long Start, long Length)[] layout = granules.LayoutOf(geometry.Tree.Span, out _, out long regionLength);
         if (regionLength > chunk.Length || regionLength <= 0)
         {
             return null;

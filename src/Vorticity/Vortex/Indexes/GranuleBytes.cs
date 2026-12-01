@@ -42,6 +42,21 @@ internal sealed class GranuleBytes
     /// <summary>The ranges of the region the last plan reads, sorted and merged.</summary>
     internal IReadOnlyList<(long Start, long End)> Ranges => _ranges;
 
+    // Where each buffer of the chunk being planned lies in its region (LayoutOf), kept from one chunk to the next.
+    private (long Start, long Length)[] _layoutRoom = [];
+
+    /// <summary>
+    /// Where each buffer of the blob of tree <paramref name="tree"/> lies in its region, its first <paramref name="buffers"/>
+    /// entries, in an array the planner keeps from one chunk to the next: valid until it is asked again. The region's
+    /// length. A chunk's layout took an array of its own, at every column of every split or span.
+    /// </summary>
+    /// <exception cref="VortexFormatException">The tree is malformed, or declares a buffer compression.</exception>
+    internal (long Start, long Length)[] LayoutOf(ReadOnlySpan<byte> tree, out int buffers, out long regionLength)
+    {
+        buffers = ArrayBlobReader.BufferLayout(tree, ref _layoutRoom, out regionLength);
+        return _layoutRoom;
+    }
+
     /// <summary>The ranges of the last plan, as a span of the planner's list: valid until it plans again.</summary>
     internal ReadOnlySpan<(long Start, long End)> RangeSpan => System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_ranges);
 

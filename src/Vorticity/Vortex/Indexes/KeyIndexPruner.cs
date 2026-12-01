@@ -196,7 +196,7 @@ internal sealed class KeyIndexPruner
                 }
 
                 layout = new KeyLayout(KeyShape.Bytes, 0, default);
-                storage = new DTypeArena().Binary(Nullability.NonNullable);
+                storage = KeyTypes.Binary;
             }
             else if (!equalities.ContainsKey(path) || !KeyLayout.TryOf(dtype, out layout))
             {

@@ -216,10 +216,6 @@ internal sealed class GranulePlans(
     // Whether each chunk the scan reads every row of is read by its live granules, by its segment's offset.
     private readonly Dictionary<ulong, bool> _sparse = scratch?.Sparse() ?? [];
 
-    // Where each buffer of the chunk being planned lies in its region, its first entries; the lane's, kept from one scan to
-    // the next. A chunk's took an array of its own, at every column of every split.
-    private (long Start, long Length)[] _layout = scratch?.Layout ?? [];
-
     /// <summary>
     /// A part of a chunk read by its granules: its rows, the chunk's tree, the ranges of the chunk's region of buffers read,
     /// that region's length and alignment. A value: the split that reads the part copies it out as it decodes, and a chunk's
@@ -249,7 +245,7 @@ internal sealed class GranulePlans(
             return false;
         }
 
-        (long Start, long Length)[] layout = LayoutOf(chunk.Tree.Span, out _, out long regionLength);
+        (long Start, long Length)[] layout = _planner.LayoutOf(chunk.Tree.Span, out _, out long regionLength);
         // A region past what one buffer holds, of a segment of up to 4 GiB, is read whole as the chunk: planned, the read cast
         // its length to an int, checked, and threw the arithmetic's overflow.
         if (regionLength <= 0 || regionLength > spec.Length || regionLength > Array.MaxLength)
@@ -300,21 +296,6 @@ internal sealed class GranulePlans(
     }
 
     /// <summary>
-    /// Where each buffer of the blob of tree <paramref name="tree"/> lies in its region, in the lane's array, its first
-    /// <paramref name="buffers"/> entries; the region's length.
-    /// </summary>
-    private (long Start, long Length)[] LayoutOf(ReadOnlySpan<byte> tree, out int buffers, out long regionLength)
-    {
-        buffers = ArrayBlobReader.BufferLayout(tree, ref _layout, out regionLength);
-        if (scratch is not null)
-        {
-            scratch.Layout = _layout;
-        }
-
-        return _layout;
-    }
-
-    /// <summary>
     /// Registers in <paramref name="segments"/> the ranges of the shredded key <paramref name="part"/>'s buffers that rows
     /// <paramref name="rows"/> of its chunk hold, the key read as <paramref name="dtype"/>, its typed column, and keeps the
     /// plan (spec E, 4.1): when the split reads the chunk's live granules apart, as a column's by
@@ -332,7 +313,7 @@ internal sealed class GranulePlans(
             return false;
         }
 
-        (long Start, long Length)[] layout = LayoutOf(part.Tree.Span, out int buffers, out long regionLength);
+        (long Start, long Length)[] layout = _planner.LayoutOf(part.Tree.Span, out int buffers, out long regionLength);
         if (regionLength <= 0 || regionLength > part.Length || regionLength > Array.MaxLength)
         {
             return false;
@@ -537,9 +518,6 @@ internal sealed class GranuleScratch
 
     /// <summary>The planner of a part's ranges.</summary>
     internal GranuleBytes Planner { get; } = new GranuleBytes();
-
-    /// <summary>Where each buffer of the chunk being planned lies in its region, grown by the plans as they need.</summary>
-    internal (long Start, long Length)[] Layout { get; set; } = [];
 
     /// <summary>The plans by chunk, emptied, the lists of the scan before kept for the chunks of this one.</summary>
     internal Dictionary<ulong, List<GranulePlans.Plan>> Plans()
