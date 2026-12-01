@@ -420,7 +420,7 @@ internal static class Snappy
                 }
                 while (Unsafe.ReadUnaligned<uint>(ip) != Unsafe.ReadUnaligned<uint>(candidate));
 
-                op = EmitLiteral(op, literal, (int)(ip - literal));
+                op = EmitLiteralBeforeMatch(op, literal, (int)(ip - literal));
 
                 // Emit the match and every match that follows it at once.
                 do
@@ -485,6 +485,24 @@ internal static class Snappy
         }
 
         return matched;
+    }
+
+    /// <summary>
+    /// The literal before a match: one of up to sixteen bytes, as most are, its tag then sixteen bytes copied whole. A match
+    /// starts at least the input margin, fifteen bytes, before its block's end, so the bytes past the literal are input,
+    /// and the copy's bytes past it in the output are written over by the match's, within the bound the output holds.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe byte* EmitLiteralBeforeMatch(byte* op, byte* literal, int length)
+    {
+        if ((uint)(length - 1) < 16)
+        {
+            *op = (byte)((length - 1) << 2);
+            Unsafe.WriteUnaligned(op + 1, Unsafe.ReadUnaligned<Vector128<byte>>(literal));
+            return op + 1 + length;
+        }
+
+        return EmitLiteral(op, literal, length);
     }
 
     private static unsafe byte* EmitLiteral(byte* op, byte* literal, int length)
