@@ -803,21 +803,53 @@ internal static class ColumnCompressor
 
         int runCount = 1;
         starts[0] = 0;
-
-        bool wide = Vector.IsHardwareAccelerated && Vector<T>.Count > 1;
-        int step = Vector<T>.Count;
         int i = 1;
+
+        // A vector of rows against the vector one row behind it: its lanes that differ are the boundaries, each taken from
+        // the mask by its trailing zeros, where a vector holding one fell to a row at a time and loaded two vectors again
+        // at each row. A column of no runs, the one whose count is given up at the ceiling, paid a vector compare a row.
+        if (Vector512.IsHardwareAccelerated && Vector512<T>.IsSupported)
+        {
+            int lanes = Vector512<T>.Count;
+            for (; i + lanes <= length; i += lanes)
+            {
+                ulong differ = ~Vector512.Equals(Vector512.LoadUnsafe(ref first, (nuint)i), Vector512.LoadUnsafe(ref first, (nuint)(i - 1))).ExtractMostSignificantBits()
+                    & (lanes == 64 ? ulong.MaxValue : (1UL << lanes) - 1);
+                if (!Note(differ, i, ref runCount, ceiling, starts, ends))
+                {
+                    return runCount;
+                }
+            }
+        }
+        else if (Vector256.IsHardwareAccelerated && Vector256<T>.IsSupported)
+        {
+            int lanes = Vector256<T>.Count;
+            for (; i + lanes <= length; i += lanes)
+            {
+                ulong differ = ~(ulong)Vector256.Equals(Vector256.LoadUnsafe(ref first, (nuint)i), Vector256.LoadUnsafe(ref first, (nuint)(i - 1))).ExtractMostSignificantBits()
+                    & ((1UL << lanes) - 1);
+                if (!Note(differ, i, ref runCount, ceiling, starts, ends))
+                {
+                    return runCount;
+                }
+            }
+        }
+        else if (Vector128.IsHardwareAccelerated && Vector128<T>.IsSupported)
+        {
+            int lanes = Vector128<T>.Count;
+            for (; i + lanes <= length; i += lanes)
+            {
+                ulong differ = ~(ulong)Vector128.Equals(Vector128.LoadUnsafe(ref first, (nuint)i), Vector128.LoadUnsafe(ref first, (nuint)(i - 1))).ExtractMostSignificantBits()
+                    & ((1UL << lanes) - 1);
+                if (!Note(differ, i, ref runCount, ceiling, starts, ends))
+                {
+                    return runCount;
+                }
+            }
+        }
+
         while (i < length)
         {
-            if (wide && i + step <= length
-                && Vector.EqualsAll(
-                    Vector.LoadUnsafe(ref first, (nuint)i),
-                    Vector.LoadUnsafe(ref first, (nuint)(i - 1))))
-            {
-                i += step;
-                continue;
-            }
-
             if (Unsafe.Add(ref first, i).Equals(Unsafe.Add(ref first, i - 1)))
             {
                 i++;
@@ -836,6 +868,30 @@ internal static class ColumnCompressor
         }
 
         return runCount;
+    }
+
+    /// <summary>
+    /// Notes the boundaries <paramref name="differ"/> holds a bit of, the lanes from row <paramref name="at"/> on: false, the
+    /// count past <paramref name="ceiling"/>, once it would note one more than the ceiling allows.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool Note(ulong differ, int at, ref int runCount, int ceiling, Span<int> starts, Span<int> ends)
+    {
+        while (differ != 0)
+        {
+            if (runCount > ceiling)
+            {
+                return false;
+            }
+
+            int boundary = at + BitOperations.TrailingZeroCount(differ);
+            ends[runCount - 1] = boundary;
+            starts[runCount] = boundary;
+            runCount++;
+            differ &= differ - 1;
+        }
+
+        return true;
     }
 
     /// <summary>The same count over an all-valid bitmap, a word at a time.</summary>
