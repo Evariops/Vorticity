@@ -338,7 +338,7 @@ internal sealed class ChunkStatistics(WriteColumn column)
     /// The least and greatest non-NaN floats in IEEE 754's total order, by their bits; the NaNs.
     /// When every value is NaN, the least and greatest NaN, as the standard asks.
     /// </summary>
-    private static long FloatExtremes(ReadOnlySpan<int> bits, out int low, out int high)
+    internal static long FloatExtremes(ReadOnlySpan<int> bits, out int low, out int high)
     {
         long nans = 0;
         int lowKey = int.MaxValue;
@@ -400,7 +400,7 @@ internal sealed class ChunkStatistics(WriteColumn column)
     }
 
     /// <summary><see cref="FloatExtremes"/> of doubles.</summary>
-    private static long DoubleExtremes(ReadOnlySpan<long> bits, out long low, out long high)
+    internal static long DoubleExtremes(ReadOnlySpan<long> bits, out long low, out long high)
     {
         long nans = 0;
         long lowKey = long.MaxValue;
