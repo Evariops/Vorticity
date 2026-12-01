@@ -638,8 +638,8 @@ internal sealed class VariantKeyReads
 
                 Buffers.VortexBuffer region = default;
                 ReadOnlyMemory<byte> tree = part.Tree;
-                GranulePlans.Plan? plan = part.Length > 0 ? plans?.Find(part.Offset, rows) : null;
-                if (plan is not null)
+                GranulePlans.Plan? planned = part.Length > 0 ? plans?.Find(part.Offset, rows) : null;
+                if (planned is { } plan)
                 {
                     tree = plan.Tree;
                     region = Region(context, part, plan);
@@ -656,7 +656,7 @@ internal sealed class VariantKeyReads
                 // end's ends and values, are retained for the scan's other parts of the chunk, which decompressed them again,
                 // a frame in two of a question of the services under 5xx over the last quarter of an hour (2026-11-02). A
                 // key read by its granules decodes from a region of their ranges alone, which no other part shares.
-                uint? scope = plan is null && part.Length > 0 && KeyScope(segment, k) is uint own ? own : null;
+                uint? scope = planned is null && part.Length > 0 && KeyScope(segment, k) is uint own ? own : null;
                 uint? outer = scope is uint opened ? context.Decode.BeginNodeCheckScope(opened) : null;
                 int metadata;
                 int values;
@@ -722,7 +722,7 @@ internal sealed class VariantKeyReads
         {
             SegmentRequestSet segments = context.Segments;
             Buffers.VortexBuffer region = context.Canonical.AllocateUninitialized(checked((int)plan.RegionLength), 1 << plan.Alignment, out Span<byte> bytes);
-            foreach ((long start, long end) in plan.Ranges)
+            foreach ((long start, long end) in plan.Ranges.Span)
             {
                 int slot = segments.Add(new SegmentSpec(part.Offset + (ulong)start, checked((uint)(end - start)), 0, 0, 0));
                 segments.GetBuffer(slot).Span[..(int)(end - start)].CopyTo(bytes[(int)start..]);

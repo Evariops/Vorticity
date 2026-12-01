@@ -31,4 +31,33 @@ public sealed class GranuleScratchTests
         scratch.Sparse()[7] = true;
         Assert.Empty(scratch.Sparse());
     }
+
+    /// <summary>
+    /// A scan's plans take their ranges from the lane's store, one after the other, none over another's, until it is full;
+    /// past it, arrays of their own. The next scan's plans take the store again from its start.
+    /// </summary>
+    [Fact]
+    public void RangesComeFromTheLanesStoreUntilItIsFull()
+    {
+        GranuleScratch scratch = new GranuleScratch();
+        _ = scratch.Plans();
+        ArraySegment<(long Start, long End)> first = Segment(scratch.Ranges(1_000));
+        ArraySegment<(long Start, long End)> second = Segment(scratch.Ranges(24));
+        ArraySegment<(long Start, long End)> past = Segment(scratch.Ranges(1));
+        Assert.Same(first.Array, second.Array);
+        Assert.Equal((0, 1_000), (first.Offset, first.Count));
+        Assert.Equal((1_000, 24), (second.Offset, second.Count));
+        Assert.NotSame(first.Array, past.Array);
+        Assert.Single(past.Array!);
+
+        _ = scratch.Plans();
+        ArraySegment<(long Start, long End)> again = Segment(scratch.Ranges(4));
+        Assert.Same(first.Array, again.Array);
+        Assert.Equal(0, again.Offset);
+
+        static ArraySegment<(long Start, long End)> Segment(Memory<(long Start, long End)> ranges) =>
+            System.Runtime.InteropServices.MemoryMarshal.TryGetArray<(long Start, long End)>(ranges, out ArraySegment<(long Start, long End)> segment)
+                ? segment
+                : throw new InvalidOperationException("ranges outside an array");
+    }
 }

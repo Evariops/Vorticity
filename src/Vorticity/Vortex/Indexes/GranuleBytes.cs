@@ -42,6 +42,9 @@ internal sealed class GranuleBytes
     /// <summary>The ranges of the region the last plan reads, sorted and merged.</summary>
     internal IReadOnlyList<(long Start, long End)> Ranges => _ranges;
 
+    /// <summary>The ranges of the last plan, as a span of the planner's list: valid until it plans again.</summary>
+    internal ReadOnlySpan<(long Start, long End)> RangeSpan => System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_ranges);
+
     /// <summary>The bytes the last plan reads.</summary>
     internal long Bytes { get; private set; }
 
