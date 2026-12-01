@@ -3,8 +3,8 @@
 // What starts work beside its caller by hand, a work item of the pool, a task run, a parallel loop, a thread, is banned
 // outright (BannedSymbols.txt, proven by tests/MustNotCompile/Bans). What the bans cannot say is held here, on the lines of
 // code of `src`, never in comments, the way `PerRowDispatchTests` reads them: one source of waits written by hand
-// (`LaneSignal`), and the ways of leaving the caller's thread and of taking a lane written in `src/Vorticity/Execution`
-// alone.
+// (`LaneSignal`), the ways of leaving the caller's thread and of entering a lane written in `src/Vorticity/Execution` alone,
+// and the callers that take a lane to hand it over named one by one.
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -28,9 +28,13 @@ public sealed partial class ExecutionShapeTests
     [GeneratedRegex(@"ConfigureAwaitOptions\.ForceYielding|Task\.Yield\(")]
     private static partial Regex Leaving();
 
-    /// <summary>A lane of the session's taken by hand.</summary>
+    /// <summary>A lane of the session's entered directly.</summary>
     [GeneratedRegex(@"\.TryEnter\(out ")]
-    private static partial Regex LaneTaken();
+    private static partial Regex LaneEntered();
+
+    /// <summary>A lane taken by a caller to hand over to work beside it.</summary>
+    [GeneratedRegex(@"\bLanes\.(TryTake|Take|TakeInto)\(")]
+    private static partial Regex LaneHandedOver();
 
     /// <summary>One class of the library writes a source of waits by hand: <c>LaneSignal</c>, which every other wait uses.</summary>
     [Fact]
@@ -43,12 +47,30 @@ public sealed partial class ExecutionShapeTests
         Assert.All(Files(Leaving()), file => Assert.StartsWith(Execution, file, StringComparison.Ordinal));
 
     /// <summary>
-    /// Only the execution takes a lane of the session's by hand: a crew's loop as it wakes, a helper as it starts, the lane a
-    /// caller hands over.
+    /// Only the execution enters a lane of the session's directly: a crew's loop as it wakes, a helper as it starts, and the
+    /// calls that take one for a caller to hand over.
     /// </summary>
     [Fact]
-    public void OnlyTheExecutionTakesALaneByHand() =>
-        Assert.All(Files(LaneTaken()), file => Assert.StartsWith(Execution, file, StringComparison.Ordinal));
+    public void OnlyTheExecutionEntersALane() =>
+        Assert.All(Files(LaneEntered()), file => Assert.StartsWith(Execution, file, StringComparison.Ordinal));
+
+    /// <summary>
+    /// The callers that take a lane to hand it over to the work they start beside them (<c>Lanes.RunOnAsync</c>), the one
+    /// exception to a helper taking its own as it starts: these seven, so that an eighth is a decision a review sees.
+    /// </summary>
+    [Fact]
+    public void TheCallersThatHandALaneOverAreThese() =>
+        Assert.Equal(
+            [
+                "Vorticity.Dataset/SlicedMerge.cs",
+                "Vorticity/Aggregation/AggregationEngine.cs",
+                "Vorticity/Aggregation/GrowthReads.cs",
+                "Vorticity/Scan/BatchAsyncEnumerable.cs",
+                "Vorticity/Scan/KeyOrderedBatches.cs",
+                "Vorticity/Vortex/Writing/KeyIndexBuilder.cs",
+                "Vorticity/Vortex/Writing/VortexFileWriter.cs",
+            ],
+            Files(LaneHandedOver()).Where(file => !file.StartsWith(Execution, StringComparison.Ordinal)).ToArray());
 
     /// <summary>The files of <c>src</c> with a line of code <paramref name="pattern"/> matches, relative to <c>src</c>, in order.</summary>
     private static string[] Files(Regex pattern)
