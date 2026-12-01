@@ -37,6 +37,14 @@ internal static class CanonicalSlice
         Slice(context.Canonical, context.Canonical, nodeIndex, start, length, depth: 1);
 
     /// <summary>
+    /// A window of <paramref name="length"/> rows from <paramref name="start"/> of node <paramref name="nodeIndex"/> of
+    /// <paramref name="arena"/>, its records appended to the same arena, views over the node's storage.
+    /// </summary>
+    /// <exception cref="VortexFormatException">The range escapes the node, or its dtype cannot be sliced.</exception>
+    internal static int Slice(CanonicalArena arena, int nodeIndex, int start, int length) =>
+        Slice(arena, arena, nodeIndex, start, length, depth: 1);
+
+    /// <summary>
     /// Narrows a node held by <paramref name="source"/> into records appended to
     /// <paramref name="destination"/>.
     /// </summary>
