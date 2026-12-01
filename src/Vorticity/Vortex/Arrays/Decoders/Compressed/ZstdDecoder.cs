@@ -716,6 +716,25 @@ internal sealed class ZstdDecoder : ArrayDecoder
             return AttachHeap(context, dtype, length, validity, views, values);
         }
 
+        int written = PlaceViews(heap, writable, in mask, length, requireUtf8);
+        if (written != valueCount)
+        {
+            CompressedThrow.Format(
+                $"{Id}: the decompressed frames hold {written} values for the {valueCount} valid " +
+                "rows of this array.");
+        }
+
+        return AttachHeap(context, dtype, length, validity, views, values);
+    }
+
+    /// <summary>
+    /// The views of the valid rows of <paramref name="writable"/>, zeroed, over the length-prefixed values of
+    /// <paramref name="heap"/> in order, each value checked as UTF-8 with <paramref name="requireUtf8"/>: a null row keeps
+    /// its empty view. How many values it placed.
+    /// </summary>
+    /// <exception cref="VortexFormatException">A prefix or a value runs past the stream, or a value is not UTF-8.</exception>
+    internal static int PlaceViews(ReadOnlySpan<byte> heap, Span<byte> writable, in ValidityMask mask, int length, bool requireUtf8)
+    {
         int offset = 0;
         int written = 0;
         for (int row = 0; row < length; row++)
@@ -760,14 +779,7 @@ internal sealed class ZstdDecoder : ArrayDecoder
             written++;
         }
 
-        if (written != valueCount)
-        {
-            CompressedThrow.Format(
-                $"{Id}: the decompressed frames hold {written} values for the {valueCount} valid " +
-                "rows of this array.");
-        }
-
-        return AttachHeap(context, dtype, length, validity, views, values);
+        return written;
     }
 
     /// <summary>
