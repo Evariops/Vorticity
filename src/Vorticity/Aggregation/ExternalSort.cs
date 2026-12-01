@@ -227,7 +227,14 @@ internal sealed class ExternalSort : IAsyncDisposable
             positions[i] = i;
         }
 
-        GroupSort.Sort(positions, rows, new ChainOrder(chain), long.MaxValue, memory: null, cancellationToken);
+        // Keys of 64 bits where every column of the order gives them, sorted by radix, stable, so that the positions, in
+        // their first order, break ties as the last of the chain would; comparisons otherwise, or where the query's
+        // budget does not grant the keys.
+        if (!GroupSort.TrySortByKeys(positions, rows, chain[..^1], _memory, cancellationToken))
+        {
+            GroupSort.Sort(positions, rows, new ChainOrder(chain), long.MaxValue, memory: null, cancellationToken);
+        }
+
         return positions;
     }
 

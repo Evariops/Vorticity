@@ -177,14 +177,16 @@ public sealed partial class ExternalSortTests
         return budget.PeakBytes;
     }
 
-    /// <summary>Names of a few dozen bytes, values a few thousand share, NaN and null among them.</summary>
+    /// <summary>
+    /// Names of a few dozen bytes, values a few thousand share, negative and positive, both zeros, NaN and null among them.
+    /// </summary>
     private static Row[] Rows_()
     {
         Row[] rows = new Row[Rows];
         for (int row = 0; row < Rows; row++)
         {
             ulong mix = (ulong)row * 0x9E37_79B9_7F4A_7C15UL;
-            double? value = row % 97 == 0 ? null : row % 89 == 0 ? double.NaN : row % 83 == 0 ? (row % 2 == 0 ? 0.0 : -0.0) : (double)((mix >> 20) % 5_000) / 4;
+            double? value = row % 97 == 0 ? null : row % 89 == 0 ? double.NaN : row % 83 == 0 ? (row % 2 == 0 ? 0.0 : -0.0) : ((double)((mix >> 20) % 5_000) / 4) - 625;
             rows[row] = new Row(row, $"name-{(mix >> 30) % 100_000:D6}-{row}", value);
         }
 
