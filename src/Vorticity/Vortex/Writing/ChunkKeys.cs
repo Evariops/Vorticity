@@ -132,10 +132,27 @@ internal sealed class ChunkKeys : IDisposable
     /// </remarks>
     internal void Cut(long end, ChunkKeys taken)
     {
-        int split = 0;
-        while (split < _log.Count && _log[split].Position < end)
+        // The positions climb as the pairs are noted, and the cut is most often past the last: that one asked first,
+        // then the first pair at or past the end found by halves.
+        int split = _log.Count;
+        if (split > 0 && _log[split - 1].Position >= end)
         {
-            split++;
+            int low = 0;
+            int high = split - 1;
+            while (low < high)
+            {
+                int middle = low + ((high - low) >> 1);
+                if (_log[middle].Position < end)
+                {
+                    low = middle + 1;
+                }
+                else
+                {
+                    high = middle;
+                }
+            }
+
+            split = low;
         }
 
         taken.Exchange(this);

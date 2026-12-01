@@ -46,7 +46,8 @@ internal sealed class KeyIndexBuilder : IndexBuilder
     private readonly int _unitBlocks = 1;
 
     private readonly ChunkKeys _spare = new ChunkKeys();
-    private readonly List<int> _lastBlock = [];
+    /// <summary>Per key id, the last block it was noted in, -1 for none: an array grown by doubling, read and set by reference.</summary>
+    private int[] _lastBlock = [];
     private ChunkKeys _table;
     private long _row;
     private int _block;
@@ -338,7 +339,11 @@ internal sealed class KeyIndexBuilder : IndexBuilder
                 {
                     // The rows hashed together, a batch at a time and in vectors for four- and eight-byte values, as a Bloom
                     // filter and a sheet hash theirs, where each row's bytes went through XXH3 alone.
+                    // The block's unit and where its hashes go are the call's, taken once for its rows.
                     Span<ulong> hashes = stackalloc ulong[XxHash3Fixed.RowBatch];
+                    uint unit = checked((uint)(_block / _unitBlocks));
+                    IHashTap? tap = _tap;
+                    HashedBuckets? buckets = tap is null ? Buckets : null;
                     for (int from = start; from < start + count; from += XxHash3Fixed.RowBatch)
                     {
                         int stop = Math.Min(from + XxHash3Fixed.RowBatch, start + count);
@@ -347,7 +352,14 @@ internal sealed class KeyIndexBuilder : IndexBuilder
                         {
                             if (allValid || (own.IsValid(row) && wrapper.IsValid(row)))
                             {
-                                Hashed(hashes[row - from]);
+                                if (tap is null)
+                                {
+                                    buckets!.Note(hashes[row - from], unit);
+                                }
+                                else
+                                {
+                                    tap.Note(hashes[row - from], unit);
+                                }
                             }
                         }
                     }
@@ -485,16 +497,26 @@ internal sealed class KeyIndexBuilder : IndexBuilder
             return;
         }
 
-        while (_lastBlock.Count <= id)
+        if ((uint)id >= (uint)_lastBlock.Length)
         {
-            _lastBlock.Add(-1);
+            GrowLastBlocks(id);
         }
 
-        if (_lastBlock[id] != _block)
+        ref int last = ref _lastBlock[id];
+        if (last != _block)
         {
-            _lastBlock[id] = _block;
+            last = _block;
             _table.Note(id, _block);
         }
+    }
+
+    /// <summary>Grows the last blocks to hold <paramref name="id"/>'s, by doubling, the new ones none (-1).</summary>
+    private void GrowLastBlocks(int id)
+    {
+        int[] grown = new int[Math.Max(id + 1, Math.Max(_lastBlock.Length * 2, 256))];
+        _lastBlock.CopyTo(grown, 0);
+        grown.AsSpan(_lastBlock.Length).Fill(-1);
+        _lastBlock = grown;
     }
 
     internal override void CloseBlock()
@@ -572,12 +594,12 @@ internal sealed class KeyIndexBuilder : IndexBuilder
         if (!_rows)
         {
             // The carried suffix was re-interned: its ids are new, and so are their last blocks.
-            _lastBlock.Clear();
+            _lastBlock.AsSpan().Fill(-1);
             foreach ((int key, long position) in _table.Log)
             {
-                while (_lastBlock.Count <= key)
+                if ((uint)key >= (uint)_lastBlock.Length)
                 {
-                    _lastBlock.Add(-1);
+                    GrowLastBlocks(key);
                 }
 
                 _lastBlock[key] = (int)position;
