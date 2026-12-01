@@ -73,7 +73,7 @@ internal sealed class SizeCollector
         return sizes;
     }
 
-    private static void Histogram(ReadOnlySpan<byte> levels, int count, List<long> into)
+    internal static void Histogram(ReadOnlySpan<byte> levels, int count, List<long> into)
     {
         Span<long> counts = stackalloc long[count];
         counts.Clear();
