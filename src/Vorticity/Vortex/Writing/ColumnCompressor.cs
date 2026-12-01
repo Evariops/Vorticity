@@ -794,7 +794,7 @@ internal static class ColumnCompressor
     /// the scalar step, which finds its exact position. The unaligned second load is the point, not
     /// an oversight.
     /// </remarks>
-    private static int TypedRuns<T>(
+    internal static int TypedRuns<T>(
         ReadOnlySpan<byte> bytes, int length, int ceiling, Span<int> starts, Span<int> ends)
         where T : unmanaged, IEquatable<T>
     {
