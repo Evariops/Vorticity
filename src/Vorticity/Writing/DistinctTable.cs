@@ -560,7 +560,7 @@ internal sealed class DistinctTable
     /// <summary>Where the <paramref name="n"/>th set bit of <paramref name="word"/> lies, counted from 0.</summary>
     private static int NthSet(ulong word, int n)
     {
-        if (System.Runtime.Intrinsics.X86.Bmi2.X64.IsSupported)
+        if (Vorticity.Arrays.Kernels.FastBitDeposits.IsSupported)
         {
             return BitOperations.TrailingZeroCount(System.Runtime.Intrinsics.X86.Bmi2.X64.ParallelBitDeposit(1UL << n, word));
         }

@@ -126,7 +126,7 @@ internal static class BitPacking
         int group = 0;
         ref byte input = ref MemoryMarshal.GetReference(source);
         ref byte output = ref MemoryMarshal.GetReference(destination);
-        if (Bmi2.X64.IsSupported && BitConverter.IsLittleEndian)
+        if (Vorticity.Arrays.Kernels.FastBitDeposits.IsSupported && BitConverter.IsLittleEndian)
         {
             ulong lanes = 0x0101010101010101UL * ((1UL << bitWidth) - 1);
 
@@ -362,7 +362,7 @@ internal static class BitPacking
 
         int groups = count >> 3;
         int group = 0;
-        if (Bmi2.X64.IsSupported && BitConverter.IsLittleEndian)
+        if (Vorticity.Arrays.Kernels.FastBitDeposits.IsSupported && BitConverter.IsLittleEndian)
         {
             ulong lanes = 0x0101010101010101UL * ((1UL << bitWidth) - 1);
             ref byte input = ref MemoryMarshal.GetReference(values);

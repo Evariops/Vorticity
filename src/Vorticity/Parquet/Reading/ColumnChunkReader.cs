@@ -2312,7 +2312,7 @@ internal sealed partial class ColumnChunkReader : IDisposable
 
             ulong values = BitWords.Load(dense, taken) & BitWords.Mask(set);
             ulong word;
-            if (Bmi2.X64.IsSupported)
+            if (Vorticity.Arrays.Kernels.FastBitDeposits.IsSupported)
             {
                 word = Bmi2.X64.ParallelBitDeposit(values, mask);
             }

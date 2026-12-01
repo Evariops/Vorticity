@@ -221,7 +221,7 @@ internal static class MaskFilter
             }
 
             ulong source = BitWords.Load(bits, offset + (w << 6));
-            ulong packed = Bmi2.X64.IsSupported ? Bmi2.X64.ParallelBitExtract(source, keep) : Extract(source, keep);
+            ulong packed = Vorticity.Arrays.Kernels.FastBitDeposits.IsSupported ? Bmi2.X64.ParallelBitExtract(source, keep) : Extract(source, keep);
             int count = BitOperations.PopCount(keep);
             set += BitOperations.PopCount(packed);
 

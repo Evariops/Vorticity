@@ -97,7 +97,7 @@ internal struct RleHybridDecoder
         int count = destination.Length;
         ref byte output = ref MemoryMarshal.GetReference(destination);
         ref byte input = ref MemoryMarshal.GetReference(data);
-        bool deposits = Bmi2.X64.IsSupported && BitConverter.IsLittleEndian && _bitWidth is > 0 and < 8;
+        bool deposits = Vorticity.Arrays.Kernels.FastBitDeposits.IsSupported && BitConverter.IsLittleEndian && _bitWidth is > 0 and < 8;
         ulong lanes = 0x0101010101010101UL * ((1UL << _bitWidth) - 1);
         int done = 0;
         while (done < count)
