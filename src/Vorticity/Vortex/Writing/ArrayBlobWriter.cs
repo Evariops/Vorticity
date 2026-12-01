@@ -1634,22 +1634,8 @@ internal static class ArrayBlobWriter
                 }
             }
 
-            for (int i = 0; i < valid; i++)
-            {
-                switch (width)
-                {
-                    case 1:
-                        into[i] = (byte)positions[i];
-                        break;
-                    case 2:
-                        BinaryPrimitives.WriteUInt16LittleEndian(into[(i * 2)..], (ushort)positions[i]);
-                        break;
-                    default:
-                        BinaryPrimitives.WriteUInt32LittleEndian(into[(i * 4)..], (uint)positions[i]);
-                        break;
-                }
-            }
-
+            // The positions narrowed to their width on vectors, as the indices of a block are.
+            WriteIndices(positions[..valid], width, into);
             values = CanonicalFilter.Apply(arena, nodeIndex, positions[..valid]);
         }
         finally
