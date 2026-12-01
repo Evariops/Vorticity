@@ -173,6 +173,19 @@ internal sealed class RowSelection
         return first < rows.Length && rows[first] < split.End;
     }
 
+    /// <summary>How many of <paramref name="rows"/>, ascending and unique, are selected.</summary>
+    /// <param name="rows">Rows in file coordinates, in file order.</param>
+    internal long CountAmong(ReadOnlySpan<long> rows)
+    {
+        long count = 0;
+        foreach (long row in rows)
+        {
+            count += CountIn(new RowRange(row, row + 1));
+        }
+
+        return count;
+    }
+
     /// <summary>How many selected rows fall in <paramref name="split"/>: two binary searches.</summary>
     /// <param name="split">A row range, in file coordinates.</param>
     internal int CountIn(RowRange split)

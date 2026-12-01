@@ -670,13 +670,8 @@ internal sealed class TerminalScan
             return rows.Length;
         }
 
-        long count = 0;
-        foreach (long row in rows)
-        {
-            count += _take.CountIn(new RowRange(row, row + 1));
-        }
-
-        return count;
+        // The cover's rows come in file order, as the take's are kept.
+        return _take.CountAmong(rows);
     }
 
     /// <summary>
