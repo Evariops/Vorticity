@@ -1,6 +1,6 @@
 // Integers reduced into one state, as a granule's record takes them, against the fold of every row into its entry's state
 // with every row in the same entry: the count, the exact sum past a word and the extremes, signed or as their bits, with
-// and without nulls, over values drawn at random, at the ends of the type and all null.
+// and without nulls, over values drawn at random, at the ends of the type, all negative, and all null.
 using System;
 using System.Linq;
 using Vorticity.Aggregating;
@@ -22,6 +22,8 @@ public sealed class IntegerReduceTests
     [InlineData(false, true, 1)]
     [InlineData(true, true, 2)]
     [InlineData(false, true, 2)]
+    [InlineData(true, true, 3)]
+    [InlineData(false, true, 3)]
     public void AReductionIsTheFoldOfEveryRowIntoOneEntry(bool signed, bool nulls, int draw)
     {
         Random random = new Random((signed ? 1 : 0) + (nulls ? 2 : 0) + (4 * draw));
@@ -36,6 +38,7 @@ public sealed class IntegerReduceTests
                 {
                     0 => random.NextInt64(long.MinValue, long.MaxValue),
                     1 => random.Next(4) switch { 0 => long.MinValue, 1 => long.MaxValue, 2 => -1, _ => 0 },
+                    3 => random.NextInt64(long.MinValue, -1),
                     _ => random.NextInt64(),
                 };
                 valid[i] = draw == 2 ? (byte)0 : (byte)(random.Next(10) == 0 ? 0 : 1);
@@ -44,7 +47,7 @@ public sealed class IntegerReduceTests
             // The state a granule opens with, then a batch folded in already.
             long[] expected = Opened(signed);
             long[] actual = Opened(signed);
-            long[] first = [.. Enumerable.Range(0, 7).Select(_ => random.NextInt64(-1_000, 1_000))];
+            long[] first = [.. Enumerable.Range(0, 7).Select(_ => random.NextInt64(-1_000, draw == 3 ? -1 : 1_000))];
             ColumnCountsBuilder.Reduce(ref expected[0], first, default, signed);
             ColumnCountsBuilder.Reduce(ref actual[0], first, default, signed);
 

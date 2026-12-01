@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using Vorticity.Aggregating;
 using Vorticity.Arrays;
 using Vorticity.Arrays.Decoders.Canonical;
@@ -1087,7 +1088,13 @@ internal sealed class ColumnCountsBuilder : IndexBuilder
         // A null row adds nothing, and stands for the bound each extreme starts at: no branch a row.
         long lowest = signed ? long.MaxValue : -1;
         long highest = signed ? long.MinValue : 0;
-        for (int i = 0; i < integers.Length; i++)
+        int i = 0;
+        if (System.Runtime.Intrinsics.X86.Avx2.IsSupported && integers.Length >= 8)
+        {
+            i = ReduceVectors(integers, valid, signed, ref values, ref low, ref high, ref least, ref greatest);
+        }
+
+        for (; i < integers.Length; i++)
         {
             long keep = valid.IsEmpty ? -1 : -(long)valid[i];
             long value = integers[i] & keep;
@@ -1117,6 +1124,57 @@ internal sealed class ColumnCountsBuilder : IndexBuilder
         Unsafe.Add(ref state, MeasureLayout.Sum + 1) += high + (sum < before ? 1 : 0);
         Unsafe.Add(ref state, MeasureLayout.IntegerLeast) = least;
         Unsafe.Add(ref state, MeasureLayout.IntegerGreatest) = greatest;
+    }
+
+    /// <summary>
+    /// The whole vectors of four of <see cref="Reduce"/>: each value masked by its row's flag, counted, summed exactly as
+    /// its two halves of 32 bits in lanes of 64, the low ones unsigned and the high ones with the value's sign, which no
+    /// batch of fewer than 2^31 values overflows; and its extremes, a null row standing for the bound each starts at, an
+    /// unsigned value's taken with its top bit turned so that the signed comparisons rank it. How many rows it took.
+    /// </summary>
+    private static int ReduceVectors(
+        ReadOnlySpan<long> integers, ReadOnlySpan<byte> valid, bool signed, ref long values, ref ulong low, ref long high, ref long least, ref long greatest)
+    {
+        ref long first = ref MemoryMarshal.GetReference(integers);
+        ref byte flags = ref MemoryMarshal.GetReference(valid);
+        Vector256<long> flip = signed ? Vector256<long>.Zero : Vector256.Create(long.MinValue);
+        Vector256<long> lowest = Vector256.Create(signed ? long.MaxValue : -1);
+        Vector256<long> highest = Vector256.Create(signed ? long.MinValue : 0);
+        Vector256<long> lows = Vector256<long>.Zero;
+        Vector256<long> highs = Vector256<long>.Zero;
+        Vector256<long> counted = Vector256<long>.Zero;
+        Vector256<long> small = Vector256.Create(least) ^ flip;
+        Vector256<long> large = Vector256.Create(greatest) ^ flip;
+        Vector256<long> halfMask = Vector256.Create(0xFFFF_FFFFL);
+        Vector256<long> halfSign = Vector256.Create(0x8000_0000L);
+        int i = 0;
+        for (; i <= integers.Length - 4; i += 4)
+        {
+            Vector256<long> keep = valid.IsEmpty
+                ? Vector256<long>.AllBitsSet
+                : Vector256<long>.Zero - System.Runtime.Intrinsics.X86.Avx2.ConvertToVector256Int64(
+                    Vector128.CreateScalarUnsafe(Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref flags, i))).AsByte());
+            Vector256<long> value = Vector256.LoadUnsafe(ref first, (nuint)i) & keep;
+            counted -= keep;
+            lows += value & halfMask;
+            Vector256<long> top = (value.AsUInt64() >>> 32).AsInt64();
+            highs += signed ? (top ^ halfSign) - halfSign : top;
+            small = Vector256.Min(small, (value | Vector256.AndNot(lowest, keep)) ^ flip);
+            large = Vector256.Max(large, (value | Vector256.AndNot(highest, keep)) ^ flip);
+        }
+
+        values += Vector256.Sum(counted);
+        Int128 total = ((Int128)Vector256.Sum(highs) << 32) + (ulong)Vector256.Sum(lows);
+        ulong after = low + (ulong)total;
+        high += (long)(total >> 64) + (after < low ? 1 : 0);
+        low = after;
+        for (int lane = 0; lane < 4; lane++)
+        {
+            least = Math.Min(least ^ (signed ? 0 : long.MinValue), small.GetElement(lane)) ^ (signed ? 0 : long.MinValue);
+            greatest = Math.Max(greatest ^ (signed ? 0 : long.MinValue), large.GetElement(lane)) ^ (signed ? 0 : long.MinValue);
+        }
+
+        return i;
     }
 
     internal override void CloseBlock()
