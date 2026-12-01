@@ -4,6 +4,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using System.Text;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
@@ -512,12 +513,10 @@ internal static class ColumnData
     /// <summary>Copies the rows of an i64 node as <see cref="TimeSpan"/> ticks.</summary>
     internal static void CopySpans(CanonicalArena arena, int node, Span<TimeSpan> destination)
     {
+        // A TimeSpan is its ticks and nothing else: the ticks copied as they lie.
         ReadOnlySpan<long> ticks = Values<long>(arena, node);
         Span<TimeSpan> into = Destination(destination, ticks.Length);
-        for (int i = 0; i < into.Length; i++)
-        {
-            into[i] = new TimeSpan(ticks[i]);
-        }
+        ticks[..into.Length].CopyTo(MemoryMarshal.Cast<TimeSpan, long>(into));
     }
 
     /// <summary>Copies the rows of a nullable i64 node as <see cref="TimeSpan"/> ticks, a null for a null row.</summary>
@@ -538,7 +537,21 @@ internal static class ColumnData
         CanonicalNode list = arena.GetNode(node);
         ReadOnlySpan<byte> bytes = Values(arena, list.ElementsIndex);
         Span<Guid> into = Destination(destination, list.Length);
-        for (int i = 0; i < into.Length; i++)
+        int i = 0;
+        if (BitConverter.IsLittleEndian && Vector128.IsHardwareAccelerated)
+        {
+            // A Guid read big-endian turns its first four bytes, then two and two, and keeps the last eight: one byte
+            // shuffle a value, stored as the Guid's own bytes, where its constructor read each part.
+            Vector128<byte> order = Vector128.Create((byte)3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15);
+            ref byte from = ref MemoryMarshal.GetReference(bytes);
+            ref byte to = ref Unsafe.As<Guid, byte>(ref MemoryMarshal.GetReference(into));
+            for (; i < into.Length; i++)
+            {
+                Vector128.Shuffle(Vector128.LoadUnsafe(ref from, (nuint)(i * 16)), order).StoreUnsafe(ref to, (nuint)(i * 16));
+            }
+        }
+
+        for (; i < into.Length; i++)
         {
             into[i] = new Guid(bytes.Slice(i * 16, 16), bigEndian: true);
         }
