@@ -148,14 +148,9 @@ internal struct WideColumn<TWide>
     }
 
     private static void Widen<TFrom, TTo>(ReadOnlySpan<TFrom> from, Span<TTo> into)
-        where TFrom : INumberBase<TFrom>
-        where TTo : INumberBase<TTo>
-    {
-        for (int i = 0; i < into.Length; i++)
-        {
-            into[i] = TTo.CreateTruncating(from[i]);
-        }
-    }
+        where TFrom : unmanaged, INumberBase<TFrom>
+        where TTo : unmanaged, INumberBase<TTo> =>
+        Arrays.Kernels.NumberWidening.Widen(from, into);
 }
 
 /// <summary>
