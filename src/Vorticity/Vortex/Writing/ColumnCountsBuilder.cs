@@ -320,11 +320,7 @@ internal sealed class CountsPlan
                 }
                 else
                 {
-                    ReadOnlySpan<float> narrow = MemoryMarshal.Cast<byte, float>(values);
-                    for (int row = 0; row < rows; row++)
-                    {
-                        into[row] = narrow[row];
-                    }
+                    Arrays.Kernels.NumberWidening.Widen(MemoryMarshal.Cast<byte, float>(values), into);
                 }
             }
             else
@@ -404,13 +400,8 @@ internal sealed class CountsPlan
     }
 
     private static void Widen<T>(ReadOnlySpan<T> values, Span<long> into)
-        where T : unmanaged, System.Numerics.IBinaryInteger<T>
-    {
-        for (int row = 0; row < into.Length; row++)
-        {
-            into[row] = long.CreateTruncating(values[row]);
-        }
-    }
+        where T : unmanaged, System.Numerics.IBinaryInteger<T> =>
+        Arrays.Kernels.NumberWidening.Widen(values, into);
 
     /// <summary>The integer at <paramref name="at"/> of <paramref name="value"/>'s values of <paramref name="width"/> bytes, unsigned ones as their bits.</summary>
     internal static long Integer(ReadOnlySpan<byte> value, int width, int at, bool signed) => (width, signed) switch
