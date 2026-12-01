@@ -314,11 +314,40 @@ internal sealed class ChunkStatistics(WriteColumn column)
         return key;
     }
 
-    /// <summary>The least and greatest of values of the column's fixed width, in the domain's order.</summary>
+    /// <summary>
+    /// The least and greatest of values of the column's fixed width, in the domain's order: from eight bytes on, each
+    /// value's first eight as a big-endian key, a decimal's sign bit flipped so that its two's complement orders as the
+    /// key does unsigned, its bytes past them compared, unsigned in either domain, only where its key ties a bound's.
+    /// </summary>
     private void FixedExtremes(ReadOnlySpan<byte> plain, int count, out ReadOnlySpan<byte> low, out ReadOnlySpan<byte> high)
     {
         low = plain[.._width];
         high = low;
+        if (_width >= sizeof(ulong) && _domain is StatisticsDomain.Decimal or StatisticsDomain.Fixed)
+        {
+            ulong flip = _domain == StatisticsDomain.Decimal ? 1UL << 63 : 0;
+            ulong lowKey = BinaryPrimitives.ReadUInt64BigEndian(low) ^ flip;
+            ulong highKey = lowKey;
+            for (int i = 1; i < count; i++)
+            {
+                ReadOnlySpan<byte> value = plain.Slice(i * _width, _width);
+                ulong key = BinaryPrimitives.ReadUInt64BigEndian(value) ^ flip;
+                if (key < lowKey || (key == lowKey && value[sizeof(ulong)..].SequenceCompareTo(low[sizeof(ulong)..]) < 0))
+                {
+                    low = value;
+                    lowKey = key;
+                }
+
+                if (key > highKey || (key == highKey && value[sizeof(ulong)..].SequenceCompareTo(high[sizeof(ulong)..]) > 0))
+                {
+                    high = value;
+                    highKey = key;
+                }
+            }
+
+            return;
+        }
+
         for (int i = 1; i < count; i++)
         {
             ReadOnlySpan<byte> value = plain.Slice(i * _width, _width);
