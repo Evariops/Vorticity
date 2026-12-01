@@ -677,7 +677,7 @@ internal sealed class ColumnChunkWriter : IDisposable
         if (Lanes is { } lanes && Encryptor is null)
         {
             // On a lane when one is free, else here, but behind the pages before it either way.
-            bool queued = lanes.TryTake(out long entered);
+            bool queued = lanes.TryTake();
             if (queued || _pending.Count > 0)
             {
                 PendingPage page = new(this, lanes, header, levels, input, tally);
@@ -685,7 +685,7 @@ internal sealed class ColumnChunkWriter : IDisposable
                 _pendingBound += page.Bound;
                 if (queued)
                 {
-                    page.Queue(entered);
+                    page.Queue();
                 }
                 else
                 {

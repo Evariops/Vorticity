@@ -340,6 +340,7 @@ public sealed class QueryMemoryBudget
     /// early, or gives way.
     /// </remarks>
     /// <exception cref="OperationCanceledException">The wait was cancelled; nothing is reserved.</exception>
+    /// <exception cref="Exception">What the reservation threw as its turn came, but an out-of-memory; nothing is reserved.</exception>
     internal ValueTask<MemoryGrant?> ReserveAsync(long bytes, CancellationToken cancellationToken)
     {
         if (bytes <= 0)
@@ -401,8 +402,17 @@ public sealed class QueryMemoryBudget
                 return;
             }
 
-            ServeTurn();
-            Volatile.Write(ref _serving, 0);
+            try
+            {
+                ServeTurn();
+            }
+            finally
+            {
+                // Left whatever the turn met: a turn that threw and kept the mark kept every turn after it out, and every
+                // reservation waiting for good, with no trace of why.
+                Volatile.Write(ref _serving, 0);
+            }
+
             if (Interlocked.Exchange(ref _serveAgain, 0) == 0)
             {
                 return;
@@ -418,70 +428,93 @@ public sealed class QueryMemoryBudget
     /// <remarks>
     /// The head's reservation is tried out of the gate: the process's may let go of the memory kept and run a full
     /// collection, which every caller of <see cref="ReserveAsync"/> waited on to queue. The head stays the head meanwhile:
-    /// only a turn takes waiters out, and one turn runs at a time.
+    /// only a turn takes waiters out, and one turn runs at a time. A reservation that throws, but for an out-of-memory, is
+    /// the head's failure: the head is told so and leaves its turn, and the ones behind it are served on.
     /// </remarks>
     private void ServeTurn()
     {
         Waiter? served = null;
         Waiter? lastServed = null;
-        while (true)
+        try
         {
-            Waiter? head;
-            lock (_waitGate)
+            while (true)
             {
-                head = _firstWaiter;
-            }
-
-            if (head is null)
-            {
-                break;
-            }
-
-            bool cancelled = head.Task.IsCompleted;
-            bool granted = !cancelled && CanReserve(head.Bytes) && TryReserve(head.Bytes);
-            if (!cancelled && !granted && ReservedBytes > 0)
-            {
-                break;
-            }
-
-            lock (_waitGate)
-            {
-                _firstWaiter = head.Next;
-                if (_firstWaiter is null)
+                Waiter? head;
+                lock (_waitGate)
                 {
-                    _lastWaiter = null;
+                    head = _firstWaiter;
                 }
 
-                Interlocked.Decrement(ref _waiting);
-                head.Next = null;
-            }
-
-            if (!cancelled)
-            {
-                // Kept in their order, ended in it.
-                head.Granted = granted;
-                if (lastServed is null)
+                if (head is null)
                 {
-                    served = head;
-                }
-                else
-                {
-                    lastServed.Next = head;
+                    break;
                 }
 
-                lastServed = head;
+                bool cancelled = head.Task.IsCompleted;
+                bool granted = false;
+                if (!cancelled)
+                {
+                    try
+                    {
+                        ServeFault?.Invoke();
+                        granted = CanReserve(head.Bytes) && TryReserve(head.Bytes);
+                    }
+                    catch (Exception failure) when (failure is not OutOfMemoryException)
+                    {
+                        // Met again at every turn, it would hold the ones behind for good: the head leaves with it.
+                        head.Failure = failure;
+                    }
+                }
+
+                if (!cancelled && !granted && head.Failure is null && ReservedBytes > 0)
+                {
+                    break;
+                }
+
+                lock (_waitGate)
+                {
+                    _firstWaiter = head.Next;
+                    if (_firstWaiter is null)
+                    {
+                        _lastWaiter = null;
+                    }
+
+                    Interlocked.Decrement(ref _waiting);
+                    head.Next = null;
+                }
+
+                if (!cancelled)
+                {
+                    // Kept in their order, ended in it.
+                    head.Granted = granted;
+                    if (lastServed is null)
+                    {
+                        served = head;
+                    }
+                    else
+                    {
+                        lastServed.Next = head;
+                    }
+
+                    lastServed = head;
+                }
             }
         }
-
-        // Ended past the gate: a continuation runs elsewhere (RunContinuationsAsynchronously), and a grant whose waiter was
-        // cancelled meanwhile goes back.
-        while (served is { } waiter)
+        finally
         {
-            served = waiter.Next;
-            waiter.Next = null;
-            waiter.End(this);
+            // Ended past the gate, whatever the turn met: a continuation runs elsewhere (RunContinuationsAsynchronously), and
+            // a grant whose waiter was cancelled meanwhile goes back.
+            while (served is { } waiter)
+            {
+                served = waiter.Next;
+                waiter.Next = null;
+                waiter.End(this);
+            }
         }
     }
+
+    /// <summary>What a turn calls before it reserves for the head, for a test to make the reservation throw.</summary>
+    internal Action? ServeFault { get; set; }
 
     /// <summary>A reservation waiting its turn: its bytes, its task, and the next one.</summary>
     private sealed class Waiter(long bytes) : TaskCompletionSource<MemoryGrant?>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -489,14 +522,22 @@ public sealed class QueryMemoryBudget
         internal readonly long Bytes = bytes;
         internal Waiter? Next;
         internal bool Granted;
+        internal Exception? Failure;
         internal CancellationTokenRegistration Cancellation;
         internal QueryMemoryBudget? Budget;
 
-        /// <summary>Ends the wait, granted or told no; a grant no one takes any more goes back to <paramref name="budget"/>.</summary>
+        /// <summary>
+        /// Ends the wait, granted, told no, or failed by its reservation; a grant no one takes any more goes back to
+        /// <paramref name="budget"/>.
+        /// </summary>
         internal void End(QueryMemoryBudget budget)
         {
             Cancellation.Dispose();
-            if (!Granted)
+            if (Failure is { } failure)
+            {
+                TrySetException(failure);
+            }
+            else if (!Granted)
             {
                 TrySetResult(null);
             }
@@ -511,9 +552,9 @@ public sealed class QueryMemoryBudget
         {
             if (TrySetCanceled(token) && Budget is { } budget)
             {
-                // Served on a thread of the pool rather than on the one that cancels, which runs this in its callback: a
-                // turn may let go of the memory kept and run a full collection.
-                Execution.Waits.Upkeep(static budget => budget.Serve(), budget);
+                // Served beside the one that cancels, which runs this in its callback: a turn may let go of the memory kept
+                // and run a full collection.
+                _ = Execution.Waits.UpkeepAsync(static budget => budget.Serve(), budget, "memory budget");
             }
         }
     }

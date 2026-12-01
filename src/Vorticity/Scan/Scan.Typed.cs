@@ -314,7 +314,7 @@ public sealed partial class Scan<TRecord>
         // The one sink whose consumer can read a column encoded: Column<T>.Encoding and its views.
         ScanSpec spec = Spec() with { KeepEncodings = true };
         CancellationToken token = cancellationToken.CanBeCanceled ? cancellationToken : _cancellation;
-        return new AsyncEnumerator(this, _source.Rows.BatchesAsync(spec, _counters).GetAsyncEnumerator(token), binding);
+        return new AsyncEnumerator(this, TracedAsync(_source.Rows.BatchesAsync(spec, _counters)).GetAsyncEnumerator(token), binding);
     }
 
     /// <summary>The batches, each owned by the caller, who disposes it.</summary>
@@ -325,7 +325,7 @@ public sealed partial class Scan<TRecord>
         Begin();
         try
         {
-            await foreach (RecordBatch batch in _source.Rows.BatchesAsync(Spec(), _counters).WithCancellation(cancellationToken).ConfigureAwait(false))
+            await foreach (RecordBatch batch in TracedAsync(_source.Rows.BatchesAsync(Spec(), _counters)).WithCancellation(cancellationToken).ConfigureAwait(false))
             {
                 yield return Own(batch);
             }
@@ -347,7 +347,7 @@ public sealed partial class Scan<TRecord>
         RecordScratch scratch = new();
         try
         {
-            await foreach (RecordBatch batch in _source.Rows.BatchesAsync(Spec(), _counters).WithCancellation(cancellationToken).ConfigureAwait(false))
+            await foreach (RecordBatch batch in TracedAsync(_source.Rows.BatchesAsync(Spec(), _counters)).WithCancellation(cancellationToken).ConfigureAwait(false))
             {
                 int count = Fill(batch, binding, ref rows, scratch);
                 for (int i = 0; i < count; i++)
@@ -368,6 +368,7 @@ public sealed partial class Scan<TRecord>
     public async ValueTask<long> CountAsync(CancellationToken cancellationToken = default)
     {
         Begin();
+        VortexTelemetry.MakeCurrent(_activity);
         try
         {
             return (await _source.Rows.AnswerAsync(Query(LogicalShape.Count).Spec().Reading([]), LogicalShape.Count, _counters, cancellationToken).ConfigureAwait(false)).Rows;
@@ -384,6 +385,7 @@ public sealed partial class Scan<TRecord>
     public async ValueTask<bool> AnyAsync(CancellationToken cancellationToken = default)
     {
         Begin();
+        VortexTelemetry.MakeCurrent(_activity);
         try
         {
             return (await _source.Rows.AnswerAsync(Query(LogicalShape.Any).Spec().Reading([]), LogicalShape.Any, _counters, cancellationToken).ConfigureAwait(false)).Rows > 0;
@@ -455,6 +457,7 @@ public sealed partial class Scan<TRecord>
         }
 
         _activity = VortexTelemetry.StartScan("typed");
+        _within = VortexTelemetry.Within(_activity);
     }
 
     /// <summary>Closes the sink: its statistics, its activity and the process counters; a second call does nothing.</summary>
@@ -467,9 +470,16 @@ public sealed partial class Scan<TRecord>
 
         VortexTelemetry.ScanEnded(_counters, _activity);
         _activity = null;
+        _within = null;
     }
 
+    /// <summary>The scan's batches, enumerated under its activity: its reads, its lanes and its helpers are the activity's children.</summary>
+    private IAsyncEnumerable<RecordBatch> TracedAsync(IAsyncEnumerable<RecordBatch> batches) => VortexTelemetry.UnderAsync(batches, _within);
+
     private System.Diagnostics.Activity? _activity;
+
+    // The caller's context with the scan's activity current, which the scan's own work runs under; null when nothing listens.
+    private System.Threading.ExecutionContext? _within;
     private int _ended;
 
     private async ValueTask<T?> ExtremeAsync<T>(Func<Probe<TRecord>, Sym<T>> column, bool min, CancellationToken cancellationToken)
@@ -477,6 +487,7 @@ public sealed partial class Scan<TRecord>
         ArgumentNullException.ThrowIfNull(column);
         ColumnSym target = column(new Probe<TRecord>(Binding)).Column;
         Begin();
+        VortexTelemetry.MakeCurrent(_activity);
         FilterLiteral value;
         try
         {

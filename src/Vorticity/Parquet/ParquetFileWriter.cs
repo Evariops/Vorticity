@@ -82,7 +82,10 @@ public sealed class ParquetFileWriter : IAsyncDisposable
 
     /// <summary>The threads the columns stage their rows and close their pages on, the writing one included.</summary>
     private readonly int _lanes;
-    private CoreBatch? _fan;
+
+    /// <summary>The loops that run the writer's pages and pieces beside its caller, ended as it is disposed; none on one lane.</summary>
+    private Execution.LaneCrew? _crew;
+    private Execution.CrewPiece? _fan;
     private BlockWork? _blockWork;
     private readonly ColumnChunkWriter[] _columns;
 
@@ -150,8 +153,10 @@ public sealed class ParquetFileWriter : IAsyncDisposable
 
         _columns = new ColumnChunkWriter[map.Columns.Length];
 
-        // The lanes every column's pages compress on, while the columns encode the pages after them.
-        PageLanes? lanes = _lanes > 1 ? new PageLanes(_lanes, session.Lanes) : null;
+        // The loops every column's pages compress on, while the columns encode the pages after them, and its blocks' columns
+        // stage on.
+        _crew = _lanes > 1 ? new LaneCrew(session.Lanes, _lanes - 1) : null;
+        PageLanes? lanes = _crew is { } crew ? new PageLanes(_lanes, crew) : null;
         HashSet<string> blooms = options.BloomFilters is { } named ? new(named.Keys, StringComparer.Ordinal) : [];
         HashSet<string> codecs = options.ColumnCompression is { } own ? new(own.Keys, StringComparer.Ordinal) : [];
         HashSet<string> hints = options.Hints is { } pinned ? new(pinned.Keys, StringComparer.Ordinal) : [];
@@ -499,7 +504,7 @@ public sealed class ParquetFileWriter : IAsyncDisposable
         }
 
         ReleaseWriter();
-        return ValueTask.CompletedTask;
+        return EndCrewAsync();
     }
 
     /// <summary><see cref="DisposeAsync"/> once the pages lanes still compress are done, <paramref name="quiet"/> the first column's.</summary>
@@ -512,6 +517,7 @@ public sealed class ParquetFileWriter : IAsyncDisposable
         }
 
         ReleaseWriter();
+        await EndCrewAsync().ConfigureAwait(false);
     }
 
     /// <summary>What <see cref="DisposeAsync"/> gives back, no lane at work for the writer.</summary>
@@ -521,12 +527,24 @@ public sealed class ParquetFileWriter : IAsyncDisposable
         _encryptor?.Dispose();
         if (_fan is { } fan)
         {
-            CoreBatch.Return(fan);
+            Execution.CrewPiece.Return(fan);
             _fan = null;
         }
 
         // Last: what the writer's blocks still hold goes back to its budget.
         Account.Dispose();
+    }
+
+    /// <summary>The crew's loops stopped, each awaited, once nothing is left for them: at once when none started.</summary>
+    private ValueTask EndCrewAsync()
+    {
+        if (_crew is not { } crew)
+        {
+            return ValueTask.CompletedTask;
+        }
+
+        _crew = null;
+        return crew.EndAsync();
     }
 
     /// <summary>
@@ -630,7 +648,8 @@ public sealed class ParquetFileWriter : IAsyncDisposable
 
         if (across || closes)
         {
-            CoreBatch fan = _fan ??= CoreBatch.Rent(_session.Core, Math.Min(_lanes, StageLanes));
+            Execution.CrewPiece fan = _fan ??= Execution.CrewPiece.Rent(
+                _crew, Math.Min(_lanes, StageLanes));
             BlockWork work = _blockWork ??= new BlockWork(this);
             work.Start = start;
             work.Stages = across;
@@ -643,7 +662,7 @@ public sealed class ParquetFileWriter : IAsyncDisposable
     }
 
     /// <summary>
-    /// A block's work for the core's pumps, a column an item, on whichever of the writer's lanes claims
+    /// A block's work for the crew's loops, a column an item, on whichever of the writer's lanes claims
     /// it: the column's rows staged, but a nested column's, and its page closed when the rows end the
     /// block.
     /// </summary>
@@ -652,7 +671,7 @@ public sealed class ParquetFileWriter : IAsyncDisposable
     /// claims the first while the others wake, and a column that holds every block is not the one
     /// that waits for a thread.
     /// </remarks>
-    private sealed class BlockWork(ParquetFileWriter writer) : IBatchWork
+    private sealed class BlockWork(ParquetFileWriter writer) : Execution.IPieceWork
     {
         /// <summary>Per column, the ticks its item took the last time it ran.</summary>
         private readonly long[] _took = new long[writer._columns.Length];
@@ -671,7 +690,7 @@ public sealed class ParquetFileWriter : IAsyncDisposable
         /// <summary>Lays the columns out in <paramref name="order"/>, longest first.</summary>
         internal void Order(Span<int> order) => _order.Order(_took, order);
 
-        public void Run(CoreBatch fan, int item)
+        public void Run(Execution.CrewPiece fan, int item)
         {
             int index = fan.Item(item);
             long began = Stopwatch.GetTimestamp();
@@ -679,7 +698,7 @@ public sealed class ParquetFileWriter : IAsyncDisposable
             _took[index] = Stopwatch.GetTimestamp() - began;
         }
 
-        private void RunColumn(CoreBatch fan, int item)
+        private void RunColumn(Execution.CrewPiece fan, int item)
         {
             ColumnChunkWriter column = writer._columns[item];
             if (Stages && !column.Column.Nested)

@@ -351,7 +351,7 @@ internal static class DatasetRowChanges
         }
 
         // The caller and lanes of the session's free, as many as the memory admitted at most.
-        await Execution.LaneWorkers.ForAsync(
+        await Execution.Lanes.ForAsync(
             dataset.Session.Lanes, read.Count, admitted,
             async (i, token) =>
             {

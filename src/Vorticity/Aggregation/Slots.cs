@@ -723,38 +723,20 @@ internal static class PairedParts
     }
 }
 
-/// <summary>Work items run side by side on the lanes of the session's core, the caller's among them.</summary>
+/// <summary>Work items run side by side on the lanes of the session's, the caller's among them.</summary>
 internal static class SideBySide
 {
-    /// <summary>Runs <paramref name="work"/> on items 0 to <paramref name="count"/> − 1, on up to <paramref name="spread"/>'s degree of lanes of its core.</summary>
+    /// <summary>Runs <paramref name="work"/> on items 0 to <paramref name="count"/> − 1, on up to <paramref name="spread"/>'s degree of its lanes.</summary>
     internal static async Task RunAsync(int count, Action<int> work, Execution.Spread spread, CancellationToken cancellationToken) =>
-        await Execution.CoreFor.RunAsync(spread.Core, Math.Clamp(spread.Degree, 1, Math.Max(1, count)), count, work, cancellationToken).ConfigureAwait(false);
+        await Execution.Lanes.ForAsync(spread.Lanes, count, Math.Clamp(spread.Degree, 1, Math.Max(1, count)), work, cancellationToken).ConfigureAwait(false);
 
     /// <summary>
     /// As <see cref="RunAsync(int, Action{int}, Execution.Spread, CancellationToken)"/>, for work that waits on reads: the
     /// caller and workers beside it, each on a lane of the session's it holds, a worker taking the next item as it finishes
     /// one; one failure cancels the others.
     /// </summary>
-    internal static async Task RunAsync(int count, Func<int, CancellationToken, ValueTask> work, Execution.Spread spread, CancellationToken cancellationToken)
-    {
-        int workers = Math.Clamp(spread.Degree, 1, Math.Max(1, count));
-        int[] next = [-1];
-        using CancellationTokenSource failed = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        CancellationToken token = failed.Token;
-        await Execution.LaneWorkers.RunAsync(
-            spread.Core.Lanes,
-            workers,
-            async _ =>
-            {
-                int item;
-                while ((item = Interlocked.Increment(ref next[0])) < count)
-                {
-                    token.ThrowIfCancellationRequested();
-                    await work(item, token).ConfigureAwait(false);
-                }
-            },
-            failed).ConfigureAwait(false);
-    }
+    internal static async Task RunAsync(int count, Func<int, CancellationToken, ValueTask> work, Execution.Spread spread, CancellationToken cancellationToken) =>
+        await Execution.Lanes.ForAsync(spread.Lanes, count, Math.Clamp(spread.Degree, 1, Math.Max(1, count)), work, cancellationToken).ConfigureAwait(false);
 }
 
 /// <summary>What the slots and keys merged in parts share: which part holds a group.</summary>

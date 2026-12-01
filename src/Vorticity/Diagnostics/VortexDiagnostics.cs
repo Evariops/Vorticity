@@ -159,7 +159,8 @@ internal static class VortexTelemetry
     /// The activity is a child of whatever the caller had current, and the caller keeps that one
     /// current: a scan starts where its enumerator is built and ends inside an awaited step, whose
     /// execution context does not flow back, so an activity left current would outlive its stop on
-    /// the caller's side and parent every span the caller opened after the scan.
+    /// the caller's side and parent every span the caller opened after the scan. The scan's own work
+    /// runs under the context <see cref="Within"/> makes of it.
     /// </remarks>
     internal static Activity? StartScan(string kind) => Start("vortex.scan." + kind);
 
@@ -174,6 +175,45 @@ internal static class VortexTelemetry
 
         return started;
     }
+
+    /// <summary>
+    /// The caller's execution context with <paramref name="activity"/> current, for the work of a scan or a write to run under,
+    /// its reads, its loops and its helpers then the activity's children: null without an activity, or where the caller's
+    /// context does not flow. The caller's own current is left as it was.
+    /// </summary>
+    internal static System.Threading.ExecutionContext? Within(Activity? activity)
+    {
+        if (activity is null || System.Threading.ExecutionContext.IsFlowSuppressed())
+        {
+            return null;
+        }
+
+        Activity? ambient = Activity.Current;
+        Activity.Current = activity;
+        System.Threading.ExecutionContext? context = System.Threading.ExecutionContext.Capture();
+        Activity.Current = ambient;
+        return context;
+    }
+
+    /// <summary>
+    /// Makes <paramref name="activity"/> current for the rest of the async method that calls this, its awaits and what it
+    /// starts: only from an async method, whose context does not flow back to its caller.
+    /// </summary>
+    internal static void MakeCurrent(Activity? activity)
+    {
+        if (activity is not null)
+        {
+            Activity.Current = activity;
+        }
+    }
+
+    /// <summary>
+    /// <paramref name="items"/> enumerated under <paramref name="context"/> (<see cref="Within"/>): each step of the
+    /// enumeration, and what it starts, under the scan's activity, the caller's own current kept between the steps. The items
+    /// as they are without a context.
+    /// </summary>
+    internal static IAsyncEnumerable<T> UnderAsync<T>(IAsyncEnumerable<T> items, System.Threading.ExecutionContext? context) =>
+        context is null ? items : new Execution.UnderContext<T>(items, context);
 
     /// <summary>Adds what a finished scan did to the counters, and to its activity.</summary>
     internal static void ScanEnded(ScanCounters metrics, Activity? activity)

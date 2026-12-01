@@ -4647,7 +4647,7 @@ internal static class AggregationEngine
                     if (inputs[s] != AggregationPartition.Settled && Array.Exists(partitions, partition => partition.Slots[s].Spilled))
                     {
                         AggregateSlot[] lanes = Array.ConvertAll(partitions, partition => partition.Slots[s]);
-                        await biggest.Slots[s].MergeSpilledAsync(lanes, spill!, new Execution.Spread(source.Session.Core, degree), memory, cancellationToken).ConfigureAwait(false);
+                        await biggest.Slots[s].MergeSpilledAsync(lanes, spill!, new Execution.Spread(source.Session.Lanes, degree), memory, cancellationToken).ConfigureAwait(false);
                     }
                 }
             }
@@ -4679,7 +4679,7 @@ internal static class AggregationEngine
 
             if (apart is not null)
             {
-                await MergePairedAsync(partitions, largest, maps!, apart, new Execution.Spread(source.Session.Core, degree), memory, cancellationToken).ConfigureAwait(false);
+                await MergePairedAsync(partitions, largest, maps!, apart, new Execution.Spread(source.Session.Lanes, degree), memory, cancellationToken).ConfigureAwait(false);
             }
 
             return (biggest.Keys, biggest.Slots, partitions.Length - 1, 0, null, serial);
@@ -4695,7 +4695,7 @@ internal static class AggregationEngine
         }
 
         // What the partitions share is merged once: a composite's indexes of its columns.
-        await keysOf[0].RebaseAsync(keysOf, source.Session.Core, degree, token).ConfigureAwait(false);
+        await keysOf[0].RebaseAsync(keysOf, source.Session.Lanes, degree, token).ConfigureAwait(false);
 
         biggest.Trim();
         long laneBytes = 0;
@@ -4731,8 +4731,8 @@ internal static class AggregationEngine
         Block<int>[] starts = new Block<int>[partitions.Length];
 
         // Each partition cut on a lane of the session's, the caller's among them, the question's degree at most.
-        await Execution.CoreFor.RunAsync(
-            source.Session.Core, degree, partitions.Length,
+        await Execution.Lanes.ForAsync(
+            source.Session.Lanes, partitions.Length, degree,
             partition => (placed[partition], starts[partition]) = Cut(keysOf[partition], seed, shift, parts, byValue), token).ConfigureAwait(false);
 
         // Each part merged from every partition, the parts taken from a queue. A part's groups are
@@ -4754,8 +4754,8 @@ internal static class AggregationEngine
         AggregateSlot[][] partSlots = new AggregateSlot[parts][];
 
         // Each part merged by an item on a lane of the session's, the parts taken from the merge's queue in its order.
-        await Execution.CoreFor.RunAsync(
-            source.Session.Core, Math.Min(degree, parts), parts,
+        await Execution.Lanes.ForAsync(
+            source.Session.Lanes, parts, Math.Min(degree, parts),
             item =>
             {
                 int part = merge.Take();
@@ -5428,7 +5428,7 @@ internal static class AggregationEngine
         // session's it holds while it reads, as many as are free now. A question and a job together never compute past the
         // session's degree: each partition ran on a task of the pool the degree did not count. A partition left without a lane
         // reads nothing, and ends empty for the merge.
-        long[] entered = partitions.Length > 1 ? Execution.LaneWorkers.Take(source.Session.Lanes, partitions.Length - 1) : [];
+        long[] entered = partitions.Length > 1 ? Execution.Lanes.Take(source.Session.Lanes, partitions.Length - 1) : [];
         int running = 1 + entered.Length;
 
         // The ranges the fan's first ranges took, each its lane's before any lane starts, which the queue
@@ -5498,7 +5498,7 @@ internal static class AggregationEngine
         for (int p = 1; p < running; p++)
         {
             int partition = p;
-            lanes[p] = Execution.LaneWorkers.RunOnAsync(source.Session.Lanes, entered[p - 1], () => ReadAsync(partition));
+            lanes[p] = Execution.Lanes.RunOnAsync(source.Session.Lanes, entered[p - 1], () => new ValueTask(ReadAsync(partition)));
         }
 
         lanes[0] = ReadAsync(0);

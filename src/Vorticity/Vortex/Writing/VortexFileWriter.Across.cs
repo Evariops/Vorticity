@@ -19,7 +19,7 @@ public sealed partial class VortexFileWriter
     /// <summary>The columns that gather a chunk of the file side by side; made with the first chunk that is.</summary>
     private ChunkColumns? _chunkColumns;
 
-    /// <summary>Column chunks a pump of the session's core compressed, emitted by a task of their own on more than one lane.</summary>
+    /// <summary>Column chunks a loop of the writer's crew compressed, emitted by a task of their own on more than one lane.</summary>
     internal int ColumnChunksAcross { get; private set; }
 
     /// <summary>Column chunks emitted apart whose blob was renumbered onto ids the file met first as they landed.</summary>
@@ -166,7 +166,7 @@ public sealed partial class VortexFileWriter
     /// The columns that gather of one chunk of the file, on the writer's threads: what each reads, the gathering it adds the
     /// chunk's rows to, and the chunk it took from that gathering once due.
     /// </summary>
-    private sealed class ChunkColumns : IBatchWork
+    private sealed class ChunkColumns : IPieceWork
     {
         /// <summary>The writer whose chunks the columns are, for the one write that holds them.</summary>
         private VortexFileWriter? _writer;
@@ -246,7 +246,7 @@ public sealed partial class VortexFileWriter
         /// Adds the chunk's rows of the column item <paramref name="item"/> names to its gathering, and once that is due takes
         /// what it gathered as a chunk of its own, for an emission: the gathering and the column's ingest state alone.
         /// </summary>
-        public void Run(CoreBatch fan, int item)
+        public void Run(CrewPiece fan, int item)
         {
             int field = fan.Item(item);
             Gathering gathering = _gathered[field]!;

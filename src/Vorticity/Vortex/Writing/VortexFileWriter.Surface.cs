@@ -505,8 +505,15 @@ public sealed partial class VortexFileWriter
     /// <returns>A task that completes when everything is released.</returns>
     public async ValueTask DisposeAsync()
     {
-        // Rows in flight write with what the abandon releases: they land first.
+        // Rows in flight write with what the abandon releases: they land first. Then the crew's loops, which have nothing left
+        // to run, stop, each awaited.
         await SettleAsync().ConfigureAwait(false);
+        if (_crew is { } crew)
+        {
+            _crew = null;
+            await crew.EndAsync().ConfigureAwait(false);
+        }
+
         if (!_finished)
         {
             Abandon();
@@ -580,7 +587,7 @@ public sealed partial class VortexFileWriter
         if (_fan is { } fan)
         {
             _fan = null;
-            CoreBatch.Return(fan);
+            CrewPiece.Return(fan);
         }
 
         // What the columns kept per block, which the zone maps and the statistics have read, and

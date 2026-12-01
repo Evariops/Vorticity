@@ -406,7 +406,7 @@ internal sealed partial class DatasetScanBuilder
                 {
                     await slots.WaitAsync(stop.Token).ConfigureAwait(false);
                     // The object answered on a lane of the session's it holds, waited for holding none.
-                    running.Add(Execution.LaneWorkers.RunHeldAsync(_dataset.Session.Lanes, () => LaneAsync(held), CancellationToken.None));
+                    running.Add(Execution.Lanes.RunHeldAsync(_dataset.Session.Lanes, () => new ValueTask(LaneAsync(held)), CancellationToken.None));
                 }
 
                 if (state.Ended)

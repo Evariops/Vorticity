@@ -110,7 +110,7 @@ public sealed partial class VortexFileWriter
         try
         {
             // The caller writes a part, and each lane of the session's free now another, the parts taken in their order.
-            await Execution.LaneWorkers.ForAsync(
+            await Execution.Lanes.ForAsync(
                 Session.Lanes,
                 count,
                 degree,

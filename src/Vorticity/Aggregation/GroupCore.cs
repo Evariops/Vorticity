@@ -919,7 +919,7 @@ internal sealed partial class GroupCore
     {
         using CancellationTokenSource failed = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         CancellationToken token = failed.Token;
-        await CloseAsync(Core, lanes, failed).ConfigureAwait(false);
+        await CloseAsync(SessionLanes, lanes, failed).ConfigureAwait(false);
 
         // The parts applied by the caller and by workers beside it, each on a lane of the session's it holds.
         int[] queue = [-1];
@@ -930,7 +930,7 @@ internal sealed partial class GroupCore
         }
         else
         {
-            await Execution.LaneWorkers.RunAsync(Core.Lanes, workers, _ => ApplyPartsAsync(queue, token).AsTask(), failed).ConfigureAwait(false);
+            await Execution.Lanes.RunAsync(SessionLanes, workers, _ => ApplyPartsAsync(queue, token), failed).ConfigureAwait(false);
         }
 
         long bytes = (Interlocked.Read(ref _batches) * _batchWords * sizeof(ulong)) + MergeNulls(lanes);
@@ -1017,11 +1017,11 @@ internal sealed partial class GroupCore
     internal long PeakGroups => Volatile.Read(ref _peakGroups);
 
     /// <summary>Every lane's cache and open batches deposited, the lanes side by side, for the end to apply.</summary>
-    private static ValueTask CloseAsync(Execution.FlowCore core, AggregationPartition[] lanes, CancellationTokenSource failed) =>
-        Execution.CoreFor.RunAsync(core, lanes.Length, lanes.Length, l => lanes[l].Core!.Close(lanes[l]), failed.Token);
+    private static ValueTask CloseAsync(Execution.LaneBudget budget, AggregationPartition[] lanes, CancellationTokenSource failed) =>
+        Execution.Lanes.ForAsync(budget, lanes.Length, lanes.Length, l => lanes[l].Core!.Close(lanes[l]), failed.Token);
 
-    /// <summary>The session's core, whose lanes the end of the pass spreads over; the process's for a core of no source.</summary>
-    private Execution.FlowCore Core => _source?.Session.Core ?? Execution.FlowCore.Process;
+    /// <summary>The session's lanes, which the end of the pass spreads over; the process's for a core of no source.</summary>
+    private Execution.LaneBudget SessionLanes => _source?.Session.Lanes ?? Execution.LaneBudget.Process;
 
     /// <summary>
     /// A lane's cache, and the partition it bypasses it with, keep their null group, which no batch
@@ -1058,7 +1058,7 @@ internal sealed partial class GroupCore
         CancellationTokenSource stopping = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         try
         {
-            await CloseAsync(Core, lanes, stopping).ConfigureAwait(false);
+            await CloseAsync(SessionLanes, lanes, stopping).ConfigureAwait(false);
         }
         catch
         {
@@ -1077,7 +1077,7 @@ internal sealed partial class GroupCore
         CancellationToken token = stopping.Token;
 
         // Each worker on a lane of the session's it holds, as many as are free: the reader builds the parts none took.
-        Task[] applying = Execution.LaneWorkers.Start(Core.Lanes, workers, _ => PublishPartsAsync(queue, built.Writer, builder, token).AsTask());
+        Task[] applying = Execution.Lanes.Start(SessionLanes, workers, _ => PublishPartsAsync(queue, built.Writer, builder, token));
         _ = CompleteAsync(applying, built.Writer, stopping);
         return new CoreParts(this, built.Reader, queue, stopping, plan, builder, nulls);
     }
@@ -1160,7 +1160,7 @@ internal sealed partial class GroupCore
 
             // The result's reader goes on in the pool's queue, behind the workers, which hold every
             // thread of it: each worker queues itself behind it after each part.
-            await Task.Yield();
+            await Execution.Lanes.YieldBehind();
         }
 
         applier.Release();

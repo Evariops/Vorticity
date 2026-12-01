@@ -169,11 +169,7 @@ activity vortex.write [Unset]: vortex.rows=2, vortex.bytes=3148, vortex.complete
 activity vortex.write [Error]: vortex.rows=1, vortex.bytes=0, vortex.completed=False
 ```
 
-A write that is abandoned, or disposed without `CompleteAsync`, ends its activity with
-`vortex.completed=False` and the status `Error`, described as `abandoned`. Activities are children of
-whatever activity is current when the scan or the writer starts, so a request's trace shows the
-scans it ran. `ExplainAsync(analyze: true)` reads statistics and zone maps without starting one, and
-`ExplainAsync()` reads nothing.
+A write that is abandoned, or disposed without `CompleteAsync`, ends its activity with `vortex.completed=False` and the status `Error`, described as `abandoned`. Activities are children of whatever activity is current when the scan or the writer starts, so a request's trace shows the scans it ran. A scan's own work runs under its activity: the reads it asks of its source, on your loop's flow or on its lanes beside it, are made with the scan's activity current, so that an object store's requests, or the spans your own source opens, are its children. Your loop's body keeps the activity it had, between the batches as after the scan. A write's helpers run under the write's activity the same way. What the scan's work sees is the execution context of the scan's first step, the scan's activity made current in it: an `AsyncLocal` your code sets after the scan began, a logging scope or a tenant your store client reads, is not seen by the reads the scan makes from then on. This holds for the scan's batches and records, its counts, its minimums and maximums and its variant paths. An aggregation, a group by or a sum makes its reads with your activity current, beside its scan's. `ExplainAsync(analyze: true)` reads statistics and zone maps without starting one, and `ExplainAsync()` reads nothing.
 
 A dataset's commit, compaction and vacuum get one activity each, `vortex.dataset.commit` over all of
 a commit's attempts, `vortex.dataset.compaction`, whose passes and commit are its children, and

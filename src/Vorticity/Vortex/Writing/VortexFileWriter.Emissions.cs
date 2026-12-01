@@ -245,7 +245,7 @@ public sealed partial class VortexFileWriter
     /// <see cref="Held"/> counts it at; and once compressed, its blob, the ids it met past the file's when it began, and a
     /// shredded column's block bounds.
     /// </summary>
-    private sealed class ColumnEmission(VortexFileWriter writer) : CoreUnit
+    private sealed class ColumnEmission(VortexFileWriter writer) : AheadUnit
     {
         internal int Field;
 
@@ -262,7 +262,7 @@ public sealed partial class VortexFileWriter
         /// <inheritdoc cref="Arena"/>
         internal SharedRows? Shared;
 
-        /// <summary>Whether it is compressed on the writer's flow as it leaves rather than by a unit of the core.</summary>
+        /// <summary>Whether it is compressed on the writer's flow as it leaves rather than by a unit of the writer's crew.</summary>
         internal bool Inline;
 
         /// <summary>Whether its segment measures its column's rate as it lands (<see cref="Gathering.Measures"/>).</summary>
@@ -287,11 +287,11 @@ public sealed partial class VortexFileWriter
         /// <summary>What the column's ingest knew of the chunk as it was taken (<see cref="ColumnWriter.Freeze"/>); null once landed.</summary>
         internal ChunkSnapshot? Stats;
 
-        /// <summary>Whether it was handed to the core, to be waited for before it is written: offered, or due to be by the emission before it.</summary>
+        /// <summary>Whether it was handed to the writer's crew, to be waited for before it is written: offered, or due to be by the emission before it.</summary>
         internal bool Offered;
 
         /// <summary>
-        /// While it goes on in a piece of the core past its unit: the lane a shredded chunk's rows were taken in and its blob is
+        /// While it goes on in a piece of the writer's crew past its unit: the lane a shredded chunk's rows were taken in and its blob is
         /// grafted in, or a column's lane its frames' last item writes it in; the shredding; the piece and what it completes.
         /// </summary>
         internal CompressionLane? Lane;
@@ -300,7 +300,7 @@ public sealed partial class VortexFileWriter
         internal VariantShredder.Shredding? Shredding;
 
         /// <inheritdoc cref="Lane"/>
-        internal CoreBatch? Batch;
+        internal CrewPiece? Batch;
 
         /// <inheritdoc cref="Lane"/>
         internal Task? Piece;
@@ -345,7 +345,7 @@ public sealed partial class VortexFileWriter
     /// A leaf of a shredded chunk of column <see cref="Field"/> written apart (<see cref="VariantShredder.Shredding.WriteLeafApart"/>),
     /// an item of the piece the chunk's leaves run as: in a lane of its own, taken for the leaf and given back after it.
     /// </summary>
-    private sealed class LeafWork(VortexFileWriter writer) : IBatchWork
+    private sealed class LeafWork(VortexFileWriter writer) : IPieceWork
     {
         /// <summary>The shredding whose leaves the piece writes.</summary>
         internal VariantShredder.Shredding? Shredding;
@@ -353,7 +353,7 @@ public sealed partial class VortexFileWriter
         /// <summary>The column the chunk is of, whose zstd level its leaves compress at.</summary>
         internal int Field;
 
-        public void Run(CoreBatch batch, int item)
+        public void Run(CrewPiece batch, int item)
         {
             CompressionLane lane = CompressionLane.Take(writer);
             try
@@ -373,9 +373,9 @@ public sealed partial class VortexFileWriter
     /// A run of the zstd frames of a column's chunk, an item of its emission's piece (<see cref="ZstdPlan.Ahead.Run"/>): the
     /// item that ends last writes the column, its trial taking the frames.
     /// </summary>
-    private sealed class FrameWork(VortexFileWriter writer, ColumnEmission chunk) : IBatchWork
+    private sealed class FrameWork(VortexFileWriter writer, ColumnEmission chunk) : IPieceWork
     {
-        public void Run(CoreBatch batch, int item)
+        public void Run(CrewPiece batch, int item)
         {
             try
             {
@@ -408,7 +408,7 @@ public sealed partial class VortexFileWriter
     /// core, the caller's flow running its share, then the blob grafted from them, the bytes of the blob written in one go.
     /// </summary>
     private async ValueTask<ArrayBlobWriter.BlobLease> WriteLeavesAsync(
-        VariantShredder.Shredding shredding, int field, ArrayBlobWriter.Workspace blobs, EncodingDictionary encodings, CoreBatch fan)
+        VariantShredder.Shredding shredding, int field, ArrayBlobWriter.Workspace blobs, EncodingDictionary encodings, CrewPiece fan)
     {
         int leaves = shredding.PrepareLeaves(blobs.EncodesValidity, _compress, encodings.Target);
         LeafWork work = _leafWork ??= new LeafWork(this);
@@ -554,8 +554,8 @@ public sealed partial class VortexFileWriter
     }
 
     /// <summary>
-    /// Emits <paramref name="chunk"/>, taken from its column's gathering (<see cref="Detach"/>), as a unit of the core: a pump
-    /// compresses it while the blocks after it go through, or the writer's flow does as it writes the chunk; inline on one
+    /// Emits <paramref name="chunk"/>, taken from its column's gathering (<see cref="Detach"/>), as a unit of the writer's crew:
+    /// a loop compresses it while the blocks after it go through, or the writer's flow does as it writes the chunk; inline on one
     /// lane. Its blob is written when its column's chunk after next is due, or at a flush, the end of a group or the
     /// completion (<see cref="LandEmissionsAsync(int, CancellationToken, int)"/>), the column's chunks before it first. A
     /// column with a memory of its plans emits its chunks one after another, each offered as the one before ends; a
@@ -612,7 +612,7 @@ public sealed partial class VortexFileWriter
             }
         }
 
-        chunk.Offer(_core, Flow.Write);
+        chunk.Offer(Crew);
     }
 
     /// <summary>
@@ -654,7 +654,7 @@ public sealed partial class VortexFileWriter
     /// <summary>
     /// Compresses <paramref name="chunk"/> into its blob, on whichever thread runs it, and lets its rows go. On more than one
     /// lane, a shredded chunk's rows are taken here, or were on the line, and each leaf of its blob, the rows' metadata, a
-    /// key's values or its typed column, is written apart as an item of a piece of the core, beside the others, the writer's
+    /// key's values or its typed column, is written apart as an item of a piece of the writer's crew, beside the others, the writer's
     /// flow awaiting the piece as the chunk lands, then grafting the blob from them (<see cref="EmittedAsync"/>).
     /// </summary>
     /// <remarks>
@@ -718,7 +718,7 @@ public sealed partial class VortexFileWriter
             int leaves = shredding.PrepareLeaves(lane.Blobs.EncodesValidity, _compress, lane.Encodings.Target);
             chunk.Lane = lane;
             chunk.Shredding = shredding;
-            chunk.Batch = CoreBatch.Rent(_core, LeavesAtOnce(chunk, shredding, leaves));
+            chunk.Batch = CrewPiece.Rent(Crew, LeavesAtOnce(chunk, shredding, leaves));
             apart = true;
 
             // The piece is awaited, and the blob grafted, by the writer's flow as the chunk lands (EmittedAsync): its value
@@ -797,7 +797,7 @@ public sealed partial class VortexFileWriter
 
     /// <summary>
     /// Compresses <paramref name="chunk"/> of a column that is not shredded, under what its ingest knew of it: its zstd frames
-    /// watched for its trial, and compressed beside it as items of a piece of the core when the column's last trial priced
+    /// watched for its trial, and compressed beside it as items of a piece of the writer's crew when the column's last trial priced
     /// zstd on its values, the item that ends last then writing the column (<see cref="WriteFramed"/>). The column's next
     /// emission is offered once this one ended, whatever became of it.
     /// </summary>
@@ -828,7 +828,7 @@ public sealed partial class VortexFileWriter
                 chunk.FramesLeft = items;
                 chunk.FramesFailed = false;
                 chunk.FramesError = null;
-                chunk.Batch = CoreBatch.Rent(_core, _lanes);
+                chunk.Batch = CrewPiece.Rent(Crew, _lanes);
                 apart = true;
                 FrameWork work = chunk.Frames ??= new FrameWork(this, chunk);
                 chunk.Piece = chunk.Batch.RunAsync(work, items).AsTask();
@@ -910,7 +910,7 @@ public sealed partial class VortexFileWriter
         {
             if (Interlocked.Exchange(ref chunk.Then, ChainEnded) is { } then)
             {
-                then.Offer(_core, Flow.Write);
+                then.Offer(Crew);
             }
         }
     }
@@ -943,7 +943,7 @@ public sealed partial class VortexFileWriter
         if (chunk.Batch is { } batch)
         {
             chunk.Batch = null;
-            CoreBatch.Return(batch);
+            CrewPiece.Return(batch);
         }
 
         chunk.Piece = null;
@@ -995,7 +995,7 @@ public sealed partial class VortexFileWriter
     }
 
     /// <summary>
-    /// Waits for <paramref name="chunk"/>'s emission: its unit, run here when no pump took it yet, then the piece it goes on
+    /// Waits for <paramref name="chunk"/>'s emission: its unit, run here when no loop took it yet, then the piece it goes on
     /// in, a shredded chunk's blob grafted from its leaves. What failed it is thrown, its piece let go.
     /// </summary>
     private async ValueTask EmittedAsync(ColumnEmission chunk)
@@ -1005,7 +1005,7 @@ public sealed partial class VortexFileWriter
             if (chunk.Offered)
             {
                 chunk.Offered = false;
-                await chunk.RunOrWaitAsync(_core).ConfigureAwait(false);
+                await chunk.RunOrWaitAsync(Crew).ConfigureAwait(false);
             }
 
             if (chunk.Piece is not { } piece)

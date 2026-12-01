@@ -35,7 +35,7 @@ namespace Vorticity;
 /// A writer is used by one thread at a time. Disposing it without <see cref="CompleteAsync"/>
 /// abandons the file, as <see cref="Abandon"/> does.
 /// </remarks>
-public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, IBatchWork
+public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, IPieceWork
 {
     /// <summary>
     /// The root fields whose scratch a step keeps on the stack, a kibibyte of indexes: a schema wider takes a pooled block,
@@ -812,13 +812,14 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     private LaneBudget? _budget;
 
     /// <summary>
-    /// The core whose pumps run the writer's pieces and units beside its caller: the session's, or the process's for a
-    /// writer made without one.
+    /// The loops that run the writer's pieces and units beside its caller, made with the first work that uses them, and ended
+    /// as the writer is disposed: as many as its degree less its caller's lane, on the session's lanes, or the process's for
+    /// a writer made without one.
     /// </summary>
-    private FlowCore _core = FlowCore.Process;
+    private LaneCrew? _crew;
 
     /// <summary>The lanes above one, rented with the first piece of work that uses them.</summary>
-    private CoreBatch? _fan;
+    private CrewPiece? _fan;
 
     // What the completed file holds by kind, as its report says it (BuildReport). Five numbers, as the report's six are with
     // their total, which is their sum: a writer's object grows by none, and its allocations are held to the byte.
@@ -1123,7 +1124,6 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
             _automaticChunks = options.AutomaticChunks,
             _lanes = options.DegreeOfParallelism > 0 ? options.DegreeOfParallelism : session?.Options.MaxDegreeOfParallelism ?? 1,
             _budget = session?.Lanes,
-            _core = session?.Core ?? FlowCore.Process,
             _located = options.Located,
             _zones = options.Zones && !rootNullable,
             _zoneMapsOfOneZone = options.ZoneMapsOfOneZone,
@@ -1619,9 +1619,9 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
 
     /// <summary>
     /// Counts the paths of the rows of <paramref name="root"/> into each variant column's census, made ready here, which may
-    /// add nodes to the arena: on one lane, here, at once; on more, in slices offered to the core, which its pumps count
-    /// while the writer takes the same rows, and which <see cref="CountedPathsAsync"/> waits for, counting itself those no
-    /// pump took. The first slice counts into the census, each other into a census of its own merged into it in order
+    /// add nodes to the arena: on one lane, here, at once; on more, in slices offered to the writer's crew, which its loops
+    /// count while the writer takes the same rows, and which <see cref="CountedPathsAsync"/> waits for, counting itself those
+    /// no loop took. The first slice counts into the census, each other into a census of its own merged into it in order
     /// (<see cref="PathCensus.Merge"/>): the census the rows counted in order make.
     /// </summary>
     /// <returns>Whether slices are offered, which <see cref="CountedPathsAsync"/> must then wait for.</returns>
@@ -1686,7 +1686,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
             unit.At = slice;
             unit.Start = (int)((long)rows * slice / slices);
             unit.End = (int)((long)rows * (slice + 1) / slices);
-            unit.Offer(_core, Flow.Write);
+            unit.Offer(Crew);
         }
 
         _censusOffered = slices;
@@ -1694,7 +1694,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     }
 
     /// <summary>
-    /// Waits for the slices <see cref="CountPaths"/> offered, counting here those no pump took, then merges them in order;
+    /// Waits for the slices <see cref="CountPaths"/> offered, counting here those no loop took, then merges them in order;
     /// <paramref name="quietly"/>, for a write that failed, without the merge and without throwing.
     /// </summary>
     private async ValueTask CountedPathsAsync(bool quietly)
@@ -1706,7 +1706,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         {
             try
             {
-                await _censusSlices[slice]!.RunOrWaitAsync(_core).ConfigureAwait(false);
+                await _censusSlices[slice]!.RunOrWaitAsync(Crew).ConfigureAwait(false);
             }
             catch (Exception error)
             {
@@ -1769,8 +1769,8 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     /// <summary>The slices of the census offered and not yet waited for; 0 when none is.</summary>
     private int _censusOffered;
 
-    /// <summary>A slice of a call's rows, counted into the census of its slice by a pump of the core, or by the writer.</summary>
-    private sealed class CensusSlice(VortexFileWriter writer) : CoreUnit
+    /// <summary>A slice of a call's rows, counted into the census of its slice by a loop of the writer's crew, or by the writer.</summary>
+    private sealed class CensusSlice(VortexFileWriter writer) : AheadUnit
     {
         internal PathCensus.Counting[] Ready = [];
         internal int At;
@@ -1783,7 +1783,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     /// <summary>
     /// Takes a call of a block or more a block at a time, as a merge hands its writer its blocks: the rows staged before it
     /// completed to a block from the call's first rows, copied in; then each whole block of the call, held where it lies in the
-    /// caller's arena and copied as its block is assembled, by a pump of the core when the writer has lanes; and the rows past
+    /// caller's arena and copied as its block is assembled, by a loop of the writer's crew when it has lanes; and the rows past
     /// the last whole block staged for the next call. Every cut is made in the caller's arena before a block flies: the
     /// assemblies read it, and a slice made meanwhile would grow it under them. The call returns once every block landed, so
     /// that the caller may reset its arena.
@@ -3222,7 +3222,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
 
         LaneBudget? budget = _lanes > 1 ? _budget : null;
 
-        // The block is assembled at once, a unit of the core that a pump runs while the block before it still goes through:
+        // The block is assembled at once, a unit of the writer's crew that a loop runs while the block before it still goes through:
         // its runs copied out of the merge's inputs and concatenated, a third of a block's time on the one lane the blocks
         // pass through one after another (2026-11-16). Two blocks may be assembled side by side. Assembled one after
         // another, the blocks made a chain of 6 s of a consolidation's 9.6 (2026-11-17). Its copies done, the merge's ledger
@@ -3230,7 +3230,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         bool offered = _lanes > 1;
         if (offered)
         {
-            (staging.Assembly ??= new AssemblyUnit(this, staging)).Offer(_core, Flow.Write);
+            (staging.Assembly ??= new AssemblyUnit(this, staging)).Offer(Crew);
         }
         else
         {
@@ -3248,7 +3248,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
             {
                 try
                 {
-                    await staging.Assembly!.RunOrWaitAsync(_core).ConfigureAwait(false);
+                    await staging.Assembly!.RunOrWaitAsync(Crew).ConfigureAwait(false);
                 }
                 catch (Exception failure) when (VortexTelemetry.LetsGo(failure, "writer.block_after_failure"))
                 {
@@ -3261,12 +3261,12 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
 
         // The flight before landed: this one is the next.
         _flown++;
-        if (budget is null || !Execution.LaneWorkers.TryTake(budget, out long entered))
+        if (budget is null || !Execution.Lanes.TryTake(budget, out long entered))
         {
             // No lane free: the block goes through on the merge's thread, and its staging takes the next rows.
             if (offered)
             {
-                await staging.Assembly!.RunOrWaitAsync(_core).ConfigureAwait(false);
+                await staging.Assembly!.RunOrWaitAsync(Crew).ConfigureAwait(false);
             }
 
             await WriteStagedAsync(staging, cancellationToken, flown: true).ConfigureAwait(false);
@@ -3276,13 +3276,13 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         _staging = null;
         _flying = staging;
         BatchesFlown++;
-        _flight = Execution.LaneWorkers.RunOnAsync(
+        _flight = Execution.Lanes.RunOnAsync(
             budget,
             entered,
             async () =>
             {
-                // Its assembly, run here on the flight's lane when no pump took it yet.
-                await staging.Assembly!.RunOrWaitAsync(_core).ConfigureAwait(false);
+                // Its assembly, run here on the flight's lane when no loop took it yet.
+                await staging.Assembly!.RunOrWaitAsync(Crew).ConfigureAwait(false);
                 await WriteStagedAsync(staging, cancellationToken, flown: true).ConfigureAwait(false);
             });
     }
@@ -3322,7 +3322,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         BatchesFlown++;
         line.Admit(staging, flight);
         staging.Flight!.Raised = raised;
-        (staging.Assembly ??= new AssemblyUnit(this, staging)).Offer(_core, Flow.Write);
+        (staging.Assembly ??= new AssemblyUnit(this, staging)).Offer(Crew);
         await line.SettleAsync(alone ? flight : flight - FlightDepth + 1, quietly: false, cancellationToken).ConfigureAwait(false);
     }
 
@@ -3334,14 +3334,14 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         Math.Max(0, staging.Bytes - staging.Context.Canonical.HeldBytes(out _));
 
 
-    /// <summary>The assembly of a staging's block, a unit of the core (<see cref="Assemble"/>).</summary>
-    private sealed class AssemblyUnit(VortexFileWriter writer, Staging staging) : CoreUnit
+    /// <summary>The assembly of a staging's block, a unit of the writer's crew (<see cref="Assemble"/>).</summary>
+    private sealed class AssemblyUnit(VortexFileWriter writer, Staging staging) : AheadUnit
     {
         protected override void Execute() => staging.Assembled = writer.Assemble(staging);
 
         /// <summary>
         /// On the line, the block's prologue may run, in order: told once the unit's result is set, since the flight may go
-        /// all the way through and its staging be staged and offered again before a pump that ran the unit leaves it.
+        /// all the way through and its staging be staged and offered again before a loop that ran the unit leaves it.
         /// </summary>
         protected override void Ended()
         {
@@ -3628,7 +3628,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     /// feeds them the batch block by block as the ingest on one thread does.
     /// </remarks>
     [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder))]
-    private async ValueTask IngestAcrossAsync(CoreBatch fan, CanonicalArena arena, int rows)
+    private async ValueTask IngestAcrossAsync(CrewPiece fan, CanonicalArena arena, int rows)
     {
         _ingestGathered = _gatherInIngest;
         Flight flight = _across ??= new Flight();
@@ -3677,7 +3677,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     /// ingested their column, held every block of a merge of log records at fourteen lanes.
     /// </summary>
     [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder))]
-    private async ValueTask IngestKeysApartAsync(CoreBatch fan, IndexWriter indexes, Flight flight, int groups)
+    private async ValueTask IngestKeysApartAsync(CrewPiece fan, IndexWriter indexes, Flight flight, int groups)
     {
         try
         {
@@ -3727,7 +3727,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     }
 
     /// <summary>The items of an ingest across <paramref name="fan"/>'s threads, laid in its room: how many there are.</summary>
-    private int ItemsOf(CoreBatch fan, Flight flight)
+    private int ItemsOf(CrewPiece fan, Flight flight)
     {
         Span<int> items = fan.Items((_fieldCount * 5) + 1);
         int count = GatherItems(items, 0);
@@ -3803,7 +3803,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     }
 
     /// <summary>Runs one accumulator of <see cref="IngestAcrossAsync"/> over the batch, block by block, or one column's index builders.</summary>
-    void IBatchWork.Run(CoreBatch fan, int item) => RunItem((Flight)fan.State!, fan.Item(item));
+    void IPieceWork.Run(CrewPiece fan, int item) => RunItem((Flight)fan.State!, fan.Item(item));
 
     /// <summary>Runs ingest item <paramref name="entry"/> of <paramref name="flight"/>: an accumulator over the batch, block by block, a column's index builders, a gathering or a part of the keys fed apart.</summary>
     private void RunItem(Flight flight, int entry)
@@ -4034,7 +4034,13 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     };
 
     /// <summary>The writer's threads, or null when it has one.</summary>
-    private CoreBatch? Fan => _lanes > 1 ? _fan ??= CoreBatch.Rent(_core, _lanes) : null;
+    private CrewPiece? Fan => _lanes > 1 ? _fan ??= CrewPiece.Rent(Crew, _lanes) : null;
+
+    /// <summary>
+    /// The writer's crew, made with the first work that uses it (<see cref="_crew"/>), its loops under the write's activity
+    /// when something listens: what they run is the activity's.
+    /// </summary>
+    private LaneCrew Crew => _crew ??= new LaneCrew(_budget ?? LaneBudget.Process, Math.Max(0, _lanes - 1), VortexTelemetry.Within(_activity));
 
     /// <summary>The arena the pending rows live in, created on first use.</summary>
     private CanonicalArena Transit()

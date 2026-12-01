@@ -601,7 +601,7 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
             int splits = _splits.Count;
             int taken = _lanes is null || splits < 2
                 ? 0
-                : Execution.LaneWorkers.TakeInto(_scan.File.Session.Lanes, _entered.AsSpan(0, Math.Min(_lanes.Length, splits) - 1));
+                : Execution.Lanes.TakeInto(_scan.File.Session.Lanes, _entered.AsSpan(0, Math.Min(_lanes.Length, splits) - 1));
             return taken == 0
                 ? await DecodeGroupAsync(_context, null, 0, splits, selection).ConfigureAwait(false)
                 : await DecodeLanesAsync(taken + 1, selection).ConfigureAwait(false);
@@ -623,7 +623,7 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
                 GroupWaiter waiter = _waiters![g];
                 int from = g * splits / groups;
                 int to = (g + 1) * splits / groups;
-                work[g] = Execution.LaneWorkers.RunOnAsync(budget, _entered[g - 1], () => DecodeGroupAsync(lane, waiter, from, to, selection).AsTask());
+                work[g] = Execution.Lanes.RunOnAsync(budget, _entered[g - 1], () => DecodeGroupAsync(lane, waiter, from, to, selection));
             }
 
             work[0] = DecodeGroupAsync(_lanes![0], _waiters![0], 0, splits / groups, selection).AsTask();

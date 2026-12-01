@@ -807,7 +807,7 @@ internal sealed class StreamingRanges : IAsyncDisposable
     private async Task<AggregationPartition> GroupedAsync(RowRange rows, CancellationToken token)
     {
         AggregationPartition? grouped = null;
-        await Execution.LaneWorkers.RunHeldAsync(_lanes, async () => grouped = await _group(rows, token).ConfigureAwait(false), token).ConfigureAwait(false);
+        await Execution.Lanes.RunHeldAsync(_lanes, async () => grouped = await _group(rows, token).ConfigureAwait(false), token).ConfigureAwait(false);
         return grouped!;
     }
 

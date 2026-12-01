@@ -332,7 +332,7 @@ internal sealed class MergedParts : ResultParts
 
         // Each worker on a lane of the session's it holds while it builds, as many as are free: the reader merges and builds
         // the parts none took.
-        Task[] running = Execution.LaneWorkers.Start(lanes, workers, _ => PublishAsync(built.Writer, token));
+        Task[] running = Execution.Lanes.Start(lanes, workers, _ => new ValueTask(PublishAsync(built.Writer, token)));
         _ = CompleteAsync(running, built.Writer);
     }
 
@@ -439,7 +439,7 @@ internal sealed class MergedParts : ResultParts
             }
 
             // The pool's queue: the reader's continuation behind the workers' own gets its turn.
-            await Task.Yield();
+            await Execution.Lanes.YieldBehind();
         }
     }
 

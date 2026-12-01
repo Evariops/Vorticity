@@ -305,7 +305,7 @@ internal sealed class EstimateRun
         int[] next = [-1];
         using CancellationTokenSource failed = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         CancellationToken token = failed.Token;
-        await Execution.LaneWorkers.RunAsync(
+        await Execution.Lanes.RunAsync(
             source.Session.Lanes,
             Math.Max(1, workers),
             async _ =>
