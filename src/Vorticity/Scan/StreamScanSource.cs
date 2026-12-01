@@ -392,6 +392,25 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
     /// The source's batches with the spec applied to each: the rows it keeps, by position and by
     /// filter, compacted or selected, and the columns it delivers.
     /// </summary>
+    /// <summary>
+    /// The rows of a batch from <paramref name="start"/> that the ascending <paramref name="taken"/> positions, all inside
+    /// the batch, do not ask for, their states set false; the taken rows' states left as they are.
+    /// </summary>
+    internal static void LeaveOutUntaken(Span<byte> states, ReadOnlySpan<long> taken, long start)
+    {
+        for (int row = 0, next = 0; row < states.Length; row++)
+        {
+            if (next < taken.Length && taken[next] == start + row)
+            {
+                next++;
+            }
+            else
+            {
+                states[row] = Trilean.False;
+            }
+        }
+    }
+
     private sealed class Enumerator : IAsyncEnumerator<RecordBatch>
     {
         private readonly ScanSpec _spec;
@@ -508,17 +527,7 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
                     _taken++;
                 }
 
-                for (int row = 0, next = first; row < rows; row++)
-                {
-                    if (next < _taken && take[next] == start + row)
-                    {
-                        next++;
-                    }
-                    else
-                    {
-                        states[row] = Trilean.False;
-                    }
-                }
+                LeaveOutUntaken(states[..rows], take[first.._taken], start);
             }
 
             int selected = Trilean.CountTrue(states);
