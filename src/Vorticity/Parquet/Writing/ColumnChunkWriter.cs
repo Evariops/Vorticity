@@ -68,7 +68,6 @@ internal sealed class ColumnChunkWriter : IDisposable
     private readonly BlockBytes _compressed;
     private readonly ChunkBytes _chunk;
     private readonly byte[] _validity;
-    private BlockOwner? _levelBytes;
 
     /// <summary>The page's validity as the words the compressing kernel takes, a block's worth.</summary>
     private readonly ulong[] _mask;
@@ -461,12 +460,6 @@ internal sealed class ColumnChunkWriter : IDisposable
             return;
         }
 
-        if (!nested && _column.Nullable)
-        {
-            // Every row's level, of which each page encodes its own.
-            BitPacking.Unpack8(_validity, 1, Scratch<byte>(ref _levelBytes, rows));
-        }
-
         // The dictionary weighs the whole page first: a page it codes is never cut.
         Coding coding = Coding.Plain;
         if (_dictionary && _pageFirstCode >= 0)
@@ -586,7 +579,8 @@ internal sealed class ColumnChunkWriter : IDisposable
         }
         else if (_column.Nullable)
         {
-            _levels.Truncate(RleHybridEncoder.Encode(Held<byte>(_levelBytes).Slice(range.From, rows), 1, _levels.Reserve(RleHybridEncoder.MaxSize(rows, 1))));
+            // A row's level is its validity's bit, encoded from the bitmap.
+            _levels.Truncate(RleHybridEncoder.EncodeBits(_validity, range.From, rows, _levels.Reserve(RleHybridEncoder.MaxSize(rows, 1))));
         }
 
         ReadOnlySpan<byte> body = _column.Conversion == ValueConversion.Bool
@@ -1225,7 +1219,6 @@ internal sealed class ColumnChunkWriter : IDisposable
         _shredder?.Dispose();
         _definitionLevels?.Dispose();
         _table?.Reset();
-        _levelBytes?.Dispose();
         _pageCodes?.Dispose();
         _firstOccurrences?.Dispose();
         _lengths?.Dispose();
@@ -1563,7 +1556,7 @@ internal sealed class ColumnChunkWriter : IDisposable
                     return ParquetEncoding.Plain;
                 }
 
-                body = Runs(count, size);
+                body = Runs(body, count, size);
                 return ParquetEncoding.Rle;
             }
 
@@ -1714,7 +1707,7 @@ internal sealed class ColumnChunkWriter : IDisposable
             }
 
             case ParquetEncoding.Rle:
-                return Runs(count, RunsSize(body, count));
+                return Runs(body, count, RunsSize(body, count));
 
             default:
                 return body;
@@ -1736,24 +1729,16 @@ internal sealed class ColumnChunkWriter : IDisposable
         _ => ParquetEncoding.Plain,
     };
 
-    /// <summary>
-    /// The bytes of a boolean page as RLE, behind its four-byte length: its bits unpacked into a byte
-    /// each first, which <see cref="Runs"/> then encodes.
-    /// </summary>
-    private int RunsSize(ReadOnlySpan<byte> body, int count)
-    {
-        Span<byte> values = Scratch<byte>(ref _levelBytes, count);
-        BitPacking.Unpack8(body, 1, values);
-        return sizeof(int) + RleHybridEncoder.Size(values, 1);
-    }
+    /// <summary>The bytes of a boolean page as RLE, behind its four-byte length: its PLAIN bitmap planned as it lies.</summary>
+    private static int RunsSize(ReadOnlySpan<byte> body, int count) => sizeof(int) + RleHybridEncoder.SizeBits(body, 0, count);
 
-    /// <summary>The booleans <see cref="RunsSize"/> unpacked, as RLE behind their length in <paramref name="size"/> bytes.</summary>
-    private ReadOnlySpan<byte> Runs(int count, int size)
+    /// <summary>The booleans of <paramref name="body"/>, a bitmap, as RLE behind their length in <paramref name="size"/> bytes.</summary>
+    private ReadOnlySpan<byte> Runs(ReadOnlySpan<byte> body, int count, int size)
     {
         _encoded.Clear();
         Span<byte> into = _encoded.Reserve(size);
         BinaryPrimitives.WriteInt32LittleEndian(into, size - sizeof(int));
-        RleHybridEncoder.Encode(Held<byte>(_levelBytes)[..count], 1, into[sizeof(int)..]);
+        RleHybridEncoder.EncodeBits(body, 0, count, into[sizeof(int)..]);
         return _encoded.WrittenSpan;
     }
 

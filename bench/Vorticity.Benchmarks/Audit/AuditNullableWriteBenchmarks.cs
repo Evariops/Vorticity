@@ -59,13 +59,17 @@ public partial class AuditNullableWriteBenchmarks
     [Benchmark(OperationsPerInvoke = Rows)]
     public Task Booleans() => WriteAsync(_flags, "On");
 
-    private static async Task WriteAsync<TRecord>(TRecord[] rows, string column)
+    /// <summary>The booleans written in the encoding the writer prices lower, RLE or PLAIN: a row.</summary>
+    [Benchmark(OperationsPerInvoke = Rows)]
+    public Task BooleansPriced() => WriteAsync(_flags, null);
+
+    private static async Task WriteAsync<TRecord>(TRecord[] rows, string? column)
         where TRecord : IVortexRecord<TRecord>
     {
         ParquetWriteOptions options = new ParquetWriteOptions
         {
             Compression = ParquetCompression.Uncompressed,
-            Hints = new Dictionary<string, ParquetEncodingHint> { [column] = ParquetEncodingHint.Plain },
+            Hints = column is null ? null : new Dictionary<string, ParquetEncodingHint> { [column] = ParquetEncodingHint.Plain },
         };
         await using ParquetFileWriter writer = VortexSession.Default.CreateParquetWriter(PipeWriter.Create(Stream.Null), TRecord.Schema, options);
         await writer.WriteAsync<TRecord>(rows, CancellationToken.None).ConfigureAwait(false);

@@ -132,6 +132,38 @@ public sealed class RleHybridTests
     }
 
     [Fact]
+    public void BitsPlanAsTheirBytesDo()
+    {
+        // One-bit values planned from the bitmap they lie in, at every bit offset: the same bytes as
+        // their levels a byte each, runs of every length about the minimum among them.
+        Random random = new(10);
+        foreach (int count in (int[])[0, 1, 7, 8, 9, 31, 32, 33, 63, 64, 65, 100, 1_000, 8_192, 30_000])
+        {
+            for (int trial = 0; trial < 8; trial++)
+            {
+                byte[] values = Array.ConvertAll(trial < 4 ? Runs(random, count, 1) : CleanRuns(random, count, 1), v => (byte)v);
+                int offset = random.Next(130);
+                byte[] bits = new byte[((offset + count + 7) / 8) + random.Next(2)];
+                random.NextBytes(bits);
+                for (int i = 0; i < count; i++)
+                {
+                    int bit = offset + i;
+                    bits[bit >> 3] = (byte)((bits[bit >> 3] & ~(1 << (bit & 7))) | (values[i] << (bit & 7)));
+                }
+
+                byte[] fromBytes = new byte[RleHybridEncoder.MaxSize(count, 1)];
+                byte[] fromBits = new byte[RleHybridEncoder.MaxSize(count, 1)];
+                fromBits.AsSpan().Fill(0xA5);
+                int byteSize = RleHybridEncoder.Encode(values, 1, fromBytes);
+                int bitSize = RleHybridEncoder.EncodeBits(bits, offset, count, fromBits);
+                Assert.Equal(byteSize, bitSize);
+                Assert.Equal(fromBytes.AsSpan(0, byteSize).ToArray(), fromBits.AsSpan(0, bitSize).ToArray());
+                Assert.Equal(byteSize, RleHybridEncoder.SizeBits(bits, offset, count));
+            }
+        }
+    }
+
+    [Fact]
     public void ByteValuesRoundTripAsLevels()
     {
         Random random = new(8);
