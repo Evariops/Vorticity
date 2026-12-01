@@ -851,9 +851,10 @@ public sealed class SynopsisCache : IAsyncDisposable
     }
 
     /// <summary>
-    /// Writes the regions waiting, the oldest first, until none is left. A region whose write fails, whatever the
-    /// failure, is counted and left to the store: the cache only spares reads, and a writer that ended on an exception
-    /// would end its thread of the pool and leave a flush waiting for it.
+    /// Writes the regions waiting, the oldest first, until none is left. A region whose write fails is counted and left
+    /// to the store: the cache only spares reads, and a writer that ended on an exception would end its thread of the pool
+    /// and leave a flush waiting for it. An out-of-memory is no write's failure: it ends the process, as it would on any
+    /// thread of the pool, with the dump that says what filled the heap, rather than being counted as a region left.
     /// </summary>
     private void Drain()
     {
@@ -878,7 +879,7 @@ public sealed class SynopsisCache : IAsyncDisposable
             {
                 Settle(pending);
             }
-            catch (Exception)
+            catch (Exception failure) when (failure is not OutOfMemoryException)
             {
                 lock (_gate)
                 {
