@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 
@@ -706,24 +707,91 @@ internal sealed class PcoPlan
             ReadOnlySpan<int> widths = bins.OffsetBits;
             Span<ulong> offsets = _offsets;
             Span<byte> offsetBits = _offsetBits;
-            Span<uint> ansValues = _ansValues;
-            Span<byte> ansBits = _ansBits;
-            bool single = bins.Count == 1;
-            for (int i = latents.Length - 1; i >= 0; i--)
+            if (bins.Count == 1)
             {
-                ulong latent = latents[i];
-                int bin = single ? 0 : bins.BinOf(latent);
-                offsets[i] = latent - lowers[bin];
-                offsetBits[i] = (byte)widths[bin];
-                if (!single)
+                ulong lower = lowers[0];
+                byte width = (byte)widths[0];
+                for (int i = latents.Length - 1; i >= 0; i--)
                 {
-                    int lane = i & 3;
-                    uint state = _states[lane];
-                    uint next = encoder.Encode(state, bin, out int shed);
-                    ansValues[i] = state & ((1u << shed) - 1);
-                    ansBits[i] = (byte)shed;
-                    _states[lane] = next;
+                    offsets[i] = latents[i] - lower;
+                    offsetBits[i] = width;
                 }
+
+                return;
+            }
+
+            // Latent i is encoded by lane i & 3, last to first. The lanes' states live in locals: the
+            // rows past the last whole four touch lanes 2, 1 and 0 once each, then every four rows
+            // step lanes 3 to 0.
+            Lanes lanes = new Lanes(latents, bins, encoder, offsets, offsetBits, _ansValues, _ansBits);
+            uint s0 = initial;
+            uint s1 = initial;
+            uint s2 = initial;
+            uint s3 = initial;
+            int whole = latents.Length & ~3;
+            int over = latents.Length & 3;
+            if (over > 2)
+            {
+                s2 = lanes.Step(s2, whole + 2);
+            }
+
+            if (over > 1)
+            {
+                s1 = lanes.Step(s1, whole + 1);
+            }
+
+            if (over > 0)
+            {
+                s0 = lanes.Step(s0, whole);
+            }
+
+            for (int i = whole - 4; i >= 0; i -= 4)
+            {
+                s3 = lanes.Step(s3, i + 3);
+                s2 = lanes.Step(s2, i + 2);
+                s1 = lanes.Step(s1, i + 1);
+                s0 = lanes.Step(s0, i);
+            }
+
+            _states[0] = s0;
+            _states[1] = s1;
+            _states[2] = s2;
+            _states[3] = s3;
+        }
+
+        /// <summary>What dissecting one latent reads and writes, held for the walk over a page.</summary>
+        private readonly ref struct Lanes(
+            ReadOnlySpan<ulong> latents,
+            PcoBinTrainer bins,
+            PcoAnsEncoder encoder,
+            Span<ulong> offsets,
+            Span<byte> offsetBits,
+            Span<uint> ansValues,
+            Span<byte> ansBits)
+        {
+            private readonly ReadOnlySpan<ulong> _latents = latents;
+            private readonly PcoBinTrainer _bins = bins;
+            private readonly ReadOnlySpan<ulong> _lowers = bins.Lowers;
+            private readonly ReadOnlySpan<int> _widths = bins.OffsetBits;
+            private readonly ReadOnlySpan<PcoAnsEncoder.Symbol> _symbols = encoder.Symbols;
+            private readonly ReadOnlySpan<uint> _nextStates = encoder.NextStates;
+            private readonly Span<ulong> _offsets = offsets;
+            private readonly Span<byte> _offsetBits = offsetBits;
+            private readonly Span<uint> _ansValues = ansValues;
+            private readonly Span<byte> _ansBits = ansBits;
+
+            /// <summary>Latent <paramref name="i"/>'s bin, offset and shed bits from its lane's <paramref name="state"/>; the lane's next state.</summary>
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal uint Step(uint state, int i)
+            {
+                ulong latent = _latents[i];
+                int bin = _bins.BinOf(latent);
+                _offsets[i] = latent - _lowers[bin];
+                _offsetBits[i] = (byte)_widths[bin];
+                uint next = PcoAnsEncoder.Encode(_symbols, _nextStates, state, bin, out int shed);
+                _ansValues[i] = state & ((1u << shed) - 1);
+                _ansBits[i] = (byte)shed;
+                return next;
             }
         }
 
