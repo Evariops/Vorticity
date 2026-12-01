@@ -1,6 +1,6 @@
 // What a Parquet write pays a nullable column's values: each page's values of the rows that hold one packed back to back
 // in their PLAIN form, the null rows' left out, then encoded. A UUID's sixteen bytes and a boolean's bit, PLAIN, and a
-// long's deltas, DELTA_BINARY_PACKED (timestamps of a second or so apart).
+// long's deltas, DELTA_BINARY_PACKED (timestamps of a second or so apart), and a category's dictionary code.
 //
 // 262,144 rows, one in ten null, uncompressed, into a sink that keeps nothing.
 #pragma warning disable VX0003 // The encoding hints are experimental.
@@ -27,6 +27,7 @@ public partial class AuditNullableWriteBenchmarks
     private Ident[] _idents = [];
     private Flag[] _flags = [];
     private Stamp[] _stamps = [];
+    private Category[] _categories = [];
 
     /// <summary>A UUID or none.</summary>
     [VortexRecord]
@@ -40,6 +41,10 @@ public partial class AuditNullableWriteBenchmarks
     [VortexRecord]
     public partial record struct Stamp(long? At);
 
+    /// <summary>One of a hundred categories or none.</summary>
+    [VortexRecord]
+    public partial record struct Category(int? Of);
+
     /// <summary>Draws the rows.</summary>
     [GlobalSetup]
     public void Setup()
@@ -48,6 +53,7 @@ public partial class AuditNullableWriteBenchmarks
         _idents = new Ident[Rows];
         _flags = new Flag[Rows];
         _stamps = new Stamp[Rows];
+        _categories = new Category[Rows];
         byte[] bytes = new byte[16];
         long at = 1_700_000_000_000_000;
         for (int i = 0; i < Rows; i++)
@@ -58,6 +64,7 @@ public partial class AuditNullableWriteBenchmarks
             _idents[i] = new Ident(none ? null : new Guid(bytes));
             _flags[i] = new Flag(none ? null : random.Next(2) == 0);
             _stamps[i] = new Stamp(none ? null : at);
+            _categories[i] = new Category(none ? null : random.Next(100));
         }
     }
 
@@ -76,6 +83,10 @@ public partial class AuditNullableWriteBenchmarks
     /// <summary>The longs written as their deltas: a row.</summary>
     [Benchmark(OperationsPerInvoke = Rows)]
     public Task LongDeltas() => WriteAsync(_stamps, "At", ParquetEncodingHint.DeltaBinaryPacked);
+
+    /// <summary>The categories written as a dictionary's codes: a row.</summary>
+    [Benchmark(OperationsPerInvoke = Rows)]
+    public Task Codes() => WriteAsync(_categories, "Of", ParquetEncodingHint.Dictionary);
 
     private static async Task WriteAsync<TRecord>(TRecord[] rows, string? column, ParquetEncodingHint hint)
         where TRecord : IVortexRecord<TRecord>

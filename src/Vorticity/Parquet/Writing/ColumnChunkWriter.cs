@@ -1370,20 +1370,28 @@ internal sealed class ColumnChunkWriter : IDisposable
         }
         else
         {
-            // The null rows hold no index, and the null's code holds no entry.
+            // The null rows hold no index, and the null's code holds no entry: the valid rows' codes packed by the
+            // compressing kernel, a validity word at a time, then each past the null's taken down by one.
             Span<uint> kept = Scratch<uint>(ref _pageCodes, rows);
-            for (int row = 0; row < rows; row++)
+            ReadOnlySpan<uint> all = MemoryMarshal.Cast<int, uint>(codes);
+            if (_rowValidity)
             {
-                if (_rowValidity && !CanonicalSupport.BitAt(_validity, row))
+                Span<ulong> mask = ValidWords(0, rows);
+                foreach (ulong word in mask)
                 {
-                    continue;
+                    count += BitOperations.PopCount(word);
                 }
 
-                int code = codes[row];
-                kept[count++] = (uint)(code > nullCode ? code - 1 : code);
+                MaskFilter.Compress(all, mask, kept[..count]);
+            }
+            else
+            {
+                all.CopyTo(kept);
+                count = rows;
             }
 
             pageCodes = kept[..count];
+            PastTheNull(kept[..count], (uint)nullCode);
         }
 
         _codedEntries = 0;
@@ -1422,6 +1430,37 @@ internal sealed class ColumnChunkWriter : IDisposable
         _codeBytes += size;
         _plainBytes += plain;
         return Coding.Codes;
+    }
+
+    /// <summary>Each code past <paramref name="nullCode"/> taken down by one, a vector at a time: the entries' indices, the null's code holding none.</summary>
+    private static void PastTheNull(Span<uint> codes, uint nullCode)
+    {
+        int i = 0;
+        ref uint code = ref MemoryMarshal.GetReference(codes);
+        if (Vector256.IsHardwareAccelerated)
+        {
+            Vector256<uint> bound = Vector256.Create(nullCode);
+            for (; i <= codes.Length - Vector256<uint>.Count; i += Vector256<uint>.Count)
+            {
+                Vector256<uint> lanes = Vector256.LoadUnsafe(ref code, (nuint)i);
+                (lanes + Vector256.GreaterThan(lanes, bound)).StoreUnsafe(ref code, (nuint)i);
+            }
+        }
+        else if (Vector128.IsHardwareAccelerated)
+        {
+            Vector128<uint> bound = Vector128.Create(nullCode);
+            for (; i <= codes.Length - Vector128<uint>.Count; i += Vector128<uint>.Count)
+            {
+                Vector128<uint> lanes = Vector128.LoadUnsafe(ref code, (nuint)i);
+                (lanes + Vector128.GreaterThan(lanes, bound)).StoreUnsafe(ref code, (nuint)i);
+            }
+        }
+
+        for (; i < codes.Length; i++)
+        {
+            uint value = Unsafe.Add(ref code, i);
+            Unsafe.Add(ref code, i) = value > nullCode ? value - 1 : value;
+        }
     }
 
     /// <summary>The entries <paramref name="codes"/> take, a bit each, all below <see cref="BoundedEntries"/>.</summary>
