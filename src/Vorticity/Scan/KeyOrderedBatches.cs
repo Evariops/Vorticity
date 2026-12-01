@@ -102,6 +102,10 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
 
         /// <summary>The entries of the lanes of the session's a window's decode took, one per group past the caller's.</summary>
         private readonly long[] _entered = [];
+
+        // Each lane's decode of a window's group, awaited once a window, and each group's root, kept from one window to the next.
+        private readonly ValueTask<int>[] _groups = [];
+        private readonly int[] _roots = [];
         private readonly ScanSegments _held;
         private readonly RetainedChunks _retained;
         private readonly Block<long> _rows;
@@ -169,6 +173,8 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
                 _lanes = new ScanContext[_scan.Degree];
                 _waiters = new GroupWaiter[_scan.Degree];
                 _entered = new long[_scan.Degree - 1];
+                _groups = new ValueTask<int>[_scan.Degree];
+                _roots = new int[_scan.Degree];
                 for (int i = 0; i < _lanes.Length; i++)
                 {
                     _lanes[i] = Lent();
@@ -609,28 +615,58 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
 
         /// <summary>
         /// The splits cut into <paramref name="groups"/> contiguous groups, the first the caller's and each other on a lane
-        /// <see cref="DecodeAsync"/> took. Its own method because its lambda captures the selection, and a captured parameter
-        /// costs its closure at the entry of the method that declares it -- on the sequential path too.
+        /// <see cref="DecodeAsync"/> took, handed over to the group's decode.
         /// </summary>
-        private async Task<int> DecodeLanesAsync(int groups, RowSelection selection)
+        [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+        private async ValueTask<int> DecodeLanesAsync(int groups, RowSelection selection)
         {
             int splits = _splits.Count;
-            Task<int>[] work = new Task<int>[groups];
             Execution.LaneBudget budget = _scan.File.Session.Lanes;
             for (int g = 1; g < groups; g++)
             {
-                ScanContext lane = _lanes![g];
-                GroupWaiter waiter = _waiters![g];
-                int from = g * splits / groups;
-                int to = (g + 1) * splits / groups;
-                work[g] = Execution.Lanes.RunOnAsync(budget, _entered[g - 1], () => DecodeGroupAsync(lane, waiter, from, to, selection));
+                // The group goes to a static worker as state rather than captured: a window costs no closure or delegate. Kept
+                // to be awaited below, exactly once.
+#pragma warning disable CA2012
+                _groups[g] = Execution.Lanes.RunOnAsync(
+                    budget,
+                    _entered[g - 1],
+                    (Owner: this, Group: g, From: g * splits / groups, To: (g + 1) * splits / groups, Selection: selection),
+                    static work => work.Owner.DecodeGroupAsync(work.Owner._lanes![work.Group], work.Owner._waiters![work.Group], work.From, work.To, work.Selection));
+#pragma warning restore CA2012
             }
 
-            work[0] = DecodeGroupAsync(_lanes![0], _waiters![0], 0, splits / groups, selection).AsTask();
+            // Every lane is observed before a failure surfaces: an abandoned one would still be decoding into a context the
+            // caller's disposal is about to reset. The first failure in the groups' order is the one thrown.
+            Exception? failure = null;
+            try
+            {
+                _roots[0] = await DecodeGroupAsync(_lanes![0], _waiters![0], 0, splits / groups, selection).ConfigureAwait(false);
+            }
+            catch (Exception error)
+            {
+                failure = error;
+            }
 
-            // Every lane is observed before a failure surfaces: an abandoned one would still be
-            // decoding into a context the caller's disposal is about to reset.
-            int[] roots = await Task.WhenAll(work).ConfigureAwait(false);
+            for (int g = 1; g < groups; g++)
+            {
+                try
+                {
+                    _roots[g] = await _groups[g].ConfigureAwait(false);
+                }
+                catch (Exception error)
+                {
+                    failure ??= error;
+                }
+
+                _groups[g] = default;
+            }
+
+            if (failure is not null)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
+            }
+
+            Span<int> roots = _roots.AsSpan(0, groups);
             for (int g = 0; g < groups; g++)
             {
                 // Records, not bytes: the lane keeps the storage until the batch is released.
@@ -644,6 +680,7 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
         /// Registers, reads and executes the splits in <c>[from, to)</c> in one context, reading
         /// only what the scan does not hold and waiting for what another group is reading.
         /// </summary>
+        [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
         private async ValueTask<int> DecodeGroupAsync(ScanContext context, GroupWaiter? waiter, int from, int to, RowSelection selection)
         {
             LayoutTree tree = _scan.Tree;
