@@ -229,6 +229,21 @@ internal static partial class ComparisonKernels
     private static int EqualInline(
         ref byte views, int rows, ulong head, ulong headMask, ulong tail, ulong tailMask, ref byte into, byte hit, byte miss)
     {
+        // The states of four rows by which of them equal the literal, a bit each: written in one store, where each row's was
+        // drawn from its two words' bits and stored alone.
+        Span<uint> states = stackalloc uint[16];
+        for (int equalRows = 0; equalRows < states.Length; equalRows++)
+        {
+            uint packed = 0;
+            for (int k = 0; k < 4; k++)
+            {
+                packed |= (uint)(((equalRows >> k) & 1) != 0 ? hit : miss) << (8 * k);
+            }
+
+            states[equalRows] = packed;
+        }
+
+        ref uint state0 = ref MemoryMarshal.GetReference(states);
         int i = 0;
         if (Vector512.IsHardwareAccelerated)
         {
@@ -237,11 +252,8 @@ internal static partial class ComparisonKernels
             for (; i <= rows - 4; i += 4)
             {
                 Vector512<ulong> found = Vector512.LoadUnsafe(ref Unsafe.Add(ref views, i * ViewBytes)).AsUInt64();
-                ulong words = Vector512.Equals((found ^ expected) & masks, Vector512<ulong>.Zero).ExtractMostSignificantBits();
-                for (int k = 0; k < 4; k++)
-                {
-                    Unsafe.Add(ref into, i + k) = ((words >> (2 * k)) & 3) == 3 ? hit : miss;
-                }
+                uint words = (uint)Vector512.Equals((found ^ expected) & masks, Vector512<ulong>.Zero).ExtractMostSignificantBits();
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref into, i), Unsafe.Add(ref state0, (nint)RowsEqual(words)));
             }
 
             return i;
@@ -249,15 +261,22 @@ internal static partial class ComparisonKernels
 
         Vector256<ulong> pair = Vector256.Create(head, tail, head, tail);
         Vector256<ulong> pairMasks = Vector256.Create(headMask, tailMask, headMask, tailMask);
-        for (; i <= rows - 2; i += 2)
+        for (; i <= rows - 4; i += 4)
         {
-            Vector256<ulong> found = Vector256.LoadUnsafe(ref Unsafe.Add(ref views, i * ViewBytes)).AsUInt64();
-            uint words = Vector256.Equals((found ^ pair) & pairMasks, Vector256<ulong>.Zero).ExtractMostSignificantBits();
-            Unsafe.Add(ref into, i) = (words & 3) == 3 ? hit : miss;
-            Unsafe.Add(ref into, i + 1) = (words & 12) == 12 ? hit : miss;
+            ref byte at = ref Unsafe.Add(ref views, i * ViewBytes);
+            uint low = Vector256.Equals((Vector256.LoadUnsafe(ref at).AsUInt64() ^ pair) & pairMasks, Vector256<ulong>.Zero).ExtractMostSignificantBits();
+            uint high = Vector256.Equals((Vector256.LoadUnsafe(ref at, 32).AsUInt64() ^ pair) & pairMasks, Vector256<ulong>.Zero).ExtractMostSignificantBits();
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref into, i), Unsafe.Add(ref state0, (nint)RowsEqual(low | (high << 4))));
         }
 
         return i;
+
+        // A bit per row from its two words' bits: set where both are.
+        static uint RowsEqual(uint words)
+        {
+            uint both = words & (words >> 1) & 0x55;
+            return (both & 1) | ((both >> 1) & 2) | ((both >> 2) & 4) | ((both >> 3) & 8);
+        }
     }
 
     /// <summary>

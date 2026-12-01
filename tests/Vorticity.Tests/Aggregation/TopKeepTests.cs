@@ -82,6 +82,126 @@ public sealed class TopKeepTests
         Assert.Equal(expected, kept);
     }
 
+    /// <summary>
+    /// Float rows past the first trim are judged by their keys in the order against the edge's (TopKeep.FloatBeating):
+    /// NaN after every number, so last ascending and first descending, both zeros one value, a null last either way.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Cases))]
+    public void KeepsTheBestFloatRowsAsTheOrderRanksThem(bool descending, bool nulls, bool selected)
+    {
+        Random random = new Random(8 + (descending ? 1 : 0) + (nulls ? 2 : 0) + (selected ? 4 : 0));
+        double?[] values = new double?[Batches * BatchRows];
+        for (int i = 0; i < values.Length; i++)
+        {
+            values[i] = nulls && i % 17 == 0 ? null
+                : i % 23 == 0 ? double.NaN
+                : i % 29 == 0 ? -0.0
+                : i % 31 == 0 ? 0.0
+                : random.Next(-12, 12) / 4.0;
+        }
+
+        int[] order = [.. Enumerable.Range(0, Batches)];
+        random.Shuffle(order);
+        DTypeArena types = new DTypeArena();
+        DType f64 = types.Primitive(PType.F64, nulls ? Nullability.Nullable : Nullability.NonNullable);
+        List<long> kept = [];
+        using (TopKeep top = new TopKeep(VortexSession.Default, nulls ? VortexType.Float64.Nullable : VortexType.Float64, descending, Keep, memory: null))
+        {
+            foreach (int batch in order)
+            {
+                CanonicalArena arena = new CanonicalArena();
+                VortexBuffer buffer = arena.Allocate(BatchRows * sizeof(double), sizeof(double), out Span<byte> bytes);
+                Span<double> held = MemoryMarshal.Cast<byte, double>(bytes);
+                bool[] valid = new bool[BatchRows];
+                for (int row = 0; row < BatchRows; row++)
+                {
+                    double? value = values[(batch * BatchRows) + row];
+                    held[row] = value ?? 0;
+                    valid[row] = value is not null;
+                }
+
+                int node = arena.AddPrimitive(f64, BatchRows, nulls ? Bitmap(arena, valid) : Validity.NonNullable, PType.F64, buffer);
+                ulong[] selection = selected ? Selection(batch) : [];
+                top.Add(arena, node, BatchRows, selection, (long)batch * BatchRows, TestContext.Current.CancellationToken);
+            }
+
+            kept.AddRange(top.Places(TestContext.Current.CancellationToken));
+        }
+
+        IEnumerable<int> candidates = Enumerable.Range(0, values.Length).Where(i => !selected || (Selection(i / BatchRows)[(i % BatchRows) >> 6] >> (i % BatchRows & 63) & 1) != 0);
+        List<long> expected = [.. candidates
+            .OrderBy(i => values[i] is null)
+            .ThenBy(i => values[i] is double v && double.IsNaN(v) != descending)
+            .ThenBy(i => values[i] is double v && !double.IsNaN(v) ? (descending ? -v : v) : 0)
+            .ThenBy(i => i)
+            .Take(Keep)
+            .Select(i => (long)i)
+            .Order()];
+        Assert.Equal(expected, kept);
+    }
+
+    /// <summary>
+    /// Batches that come against the order, each of rows that beat every row before, trim the top by a sort of every row
+    /// (TopKeep.Trim, by radix): the batches come at places that fall, and runs of equal values span two batches, so a
+    /// tie between rows of two batches goes to the earlier place, not to the row that came first; nulls come last.
+    /// </summary>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void KeepsTheBestRowsOfBatchesThatComeAgainstTheOrder(bool descending, bool nulls)
+    {
+        // The value at each place: batch k of the arrival lies at places (Batches - 1 - k) * BatchRows on, and its values
+        // pass every value of the batches before it, a run of 1,500 equal values at a time.
+        long?[] values = new long?[Batches * BatchRows];
+        for (int k = 0; k < Batches; k++)
+        {
+            for (int row = 0; row < BatchRows; row++)
+            {
+                int place = ((Batches - 1 - k) * BatchRows) + row;
+                long run = ((long)k * BatchRows + row) / 1_500;
+                values[place] = nulls && place % 13 == 0 ? null : descending ? run : -run;
+            }
+        }
+
+        DTypeArena types = new DTypeArena();
+        DType i64 = types.Primitive(PType.I64, nulls ? Nullability.Nullable : Nullability.NonNullable);
+        List<long> kept = [];
+        using (TopKeep top = new TopKeep(VortexSession.Default, nulls ? VortexType.Int64.Nullable : VortexType.Int64, descending, Keep, memory: null))
+        {
+            for (int k = 0; k < Batches; k++)
+            {
+                int start = (Batches - 1 - k) * BatchRows;
+                CanonicalArena arena = new CanonicalArena();
+                VortexBuffer buffer = arena.Allocate(BatchRows * sizeof(long), sizeof(long), out Span<byte> bytes);
+                Span<long> held = MemoryMarshal.Cast<byte, long>(bytes);
+                bool[] valid = new bool[BatchRows];
+                for (int row = 0; row < BatchRows; row++)
+                {
+                    long? value = values[start + row];
+                    held[row] = value ?? 0;
+                    valid[row] = value is not null;
+                }
+
+                int node = arena.AddPrimitive(i64, BatchRows, nulls ? Bitmap(arena, valid) : Validity.NonNullable, PType.I64, buffer);
+                top.Add(arena, node, BatchRows, [], start, TestContext.Current.CancellationToken);
+            }
+
+            kept.AddRange(top.Places(TestContext.Current.CancellationToken));
+        }
+
+        List<long> expected = [.. Enumerable.Range(0, values.Length)
+            .OrderBy(i => values[i] is null)
+            .ThenBy(i => descending ? -(values[i] ?? 0) : values[i] ?? 0)
+            .ThenBy(i => i)
+            .Take(Keep)
+            .Select(i => (long)i)
+            .Order()];
+        Assert.Equal(expected, kept);
+    }
+
     /// <summary>The rows of batch <paramref name="batch"/> a selection keeps: two in three.</summary>
     private static ulong[] Selection(int batch)
     {

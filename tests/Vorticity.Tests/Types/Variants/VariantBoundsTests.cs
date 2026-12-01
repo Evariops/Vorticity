@@ -50,8 +50,19 @@ public sealed class VariantBoundsTests
         Assert.Throws<VortexFormatException>(() => VariantEncoding.Json(FourKeys, overlapping));
         Assert.Throws<VortexFormatException>(() => VariantEncoding.ValueHash(FourKeys, overlapping));
         Assert.Throws<VortexFormatException>(() => VariantEncoding.ValueEquals(FourKeys, overlapping, FourKeys, overlapping));
-        Assert.Throws<VortexFormatException>(() => VariantEncoding.CollectKeys(FourKeys, overlapping, new SortedSet<byte[]>(VariantEncoding.KeyOrder)));
-        Assert.Throws<VortexFormatException>(() => VariantEncoding.Rewrite(FourKeys, overlapping, [[(byte)'a'], [(byte)'b'], [(byte)'c'], [(byte)'d']]));
+        Assert.Throws<VortexFormatException>(() => VariantEncoding.CollectKeys(FourKeys, overlapping, new List<byte[]>()));
+        Assert.Throws<VortexFormatException>(() =>
+        {
+            VariantEncoding.Composer composer = new(64);
+            try
+            {
+                composer.Rewrite(FourKeys, overlapping, [[(byte)'a'], [(byte)'b'], [(byte)'c'], [(byte)'d']]);
+            }
+            finally
+            {
+                composer.Dispose();
+            }
+        });
 
         // The same shape with its fields apart reads.
         Assert.Equal(VariantKind.Object, Variant.FromBytes(FourKeys, Apart(depth: 3)).Kind);

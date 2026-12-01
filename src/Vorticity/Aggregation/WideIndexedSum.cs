@@ -211,11 +211,7 @@ internal readonly struct WideIndexedFloatSum<TValue> : IValueOp<TValue, WideInde
         for (int start = 0; start < values.Length; start += IndexedSum.Chunk)
         {
             ReadOnlySpan<TValue> chunk = values.Slice(start, Math.Min(IndexedSum.Chunk, values.Length - start));
-            for (int i = 0; i < chunk.Length; i++)
-            {
-                widened[i] = double.CreateTruncating(chunk[i]);
-            }
-
+            Arrays.Kernels.NumberWidening.Widen(chunk, widened[..chunk.Length]);
             state.AddSpan(widened[..chunk.Length]);
         }
     }

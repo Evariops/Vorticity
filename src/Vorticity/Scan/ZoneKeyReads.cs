@@ -576,23 +576,46 @@ internal sealed class ZoneKeyReads
                 return runs;
             }
 
-            long origin = context.SelectionBase;
-            ReadOnlySpan<int> selected = context.Selection;
-            for (int i = 0; i < selected.Length; i++)
-            {
-                int zone = (int)((origin + selected[i]) / _zoneLength);
-                if (runs > 0 && zones[runs - 1] == zone)
-                {
-                    ends[runs - 1]++;
-                    continue;
-                }
+            return SelectedEnds(context.Selection, context.SelectionBase, _zoneLength, ends, zones);
+        }
+    }
 
-                zones[runs] = zone;
-                ends[runs] = runs == 0 ? 1u : ends[runs - 1] + 1;
-                runs++;
+    /// <summary>
+    /// The runs of the ascending <paramref name="selected"/> rows, from <paramref name="origin"/>, by zone of
+    /// <paramref name="zoneLength"/> rows: each run's end, the rows selected up to it, and its zone. Returns the runs.
+    /// </summary>
+    /// <remarks>
+    /// A zone at a time: the zone of its first row divided out, then the first row past the zone's end found by halves,
+    /// where a division a selected row found each row's zone.
+    /// </remarks>
+    internal static int SelectedEnds(ReadOnlySpan<int> selected, long origin, long zoneLength, Span<uint> ends, Span<int> zones)
+    {
+        int runs = 0;
+        int i = 0;
+        while (i < selected.Length)
+        {
+            int zone = (int)((origin + selected[i]) / zoneLength);
+            long past = ((zone + 1L) * zoneLength) - origin;
+            int low = i + 1;
+            int high = selected.Length;
+            while (low < high)
+            {
+                int middle = low + ((high - low) >> 1);
+                if (selected[middle] < past)
+                {
+                    low = middle + 1;
+                }
+                else
+                {
+                    high = middle;
+                }
             }
 
-            return runs;
+            zones[runs] = zone;
+            ends[runs++] = (uint)low;
+            i = low;
         }
+
+        return runs;
     }
 }

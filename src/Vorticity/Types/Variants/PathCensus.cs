@@ -30,22 +30,49 @@ internal sealed class PathCensus(int stringBoundBytes = 0, long groupRows = 0)
     // The name of the key being looked up, decoded: a key met before is found by it, without a string.
     private char[] _chars = new char[64];
 
-    // The run of rows of the same metadata being counted, which the counts' field ids are kept for; and the ids the counts
-    // keep, every count together.
+    // The form of the rows being counted, a metadata the census met, whose epoch the counts' field ids are kept for; the
+    // last epoch handed out; and the ids the counts keep, every count together.
     private int _epoch;
+    private int _epochs;
     private long _heldIds;
 
-    // The run's metadata, its bytes and their length, -1 before a row; and the rows of the run so far, the row being counted's included.
+    // The current form's metadata, its bytes and their length, -1 before a row: the bytes of the form's slot.
     private byte[] _metadata = [];
     private int _metadataLength = -1;
-    private int _runRows;
 
-    // The names met, numbered: a count finds its keys by a name's number, where it decoded the name and looked it up as
-    // characters at every key of every row. The number of each field id of the run's metadata, stamped with the run; and the
-    // generation of the numbers, which what is found by them is valid for.
-    private readonly Aggregating.ByteKeyTable _names = new Aggregating.ByteKeyTable();
+    // The forms met last, a slot each, taken in turn: a metadata's bytes, their hash and length, the epoch the form was
+    // given and the rows counted under it since; and the number of each of its field ids' names, stamped with its epoch.
+    // Rows whose forms interleave, records of a few sources one after the other, find their form again, the names of its
+    // ids and the counts' ids with it, where each row started a form of its own, hashed every name and found every key
+    // by it.
+    //
+    // Rows whose metadata is never met again, a dictionary of their own each, find no form: past ProbedMisses of them in a
+    // row, the census looks among the forms only every ProbeEvery changes and counts the others in a slot of their own,
+    // Scratch, as a census of one metadata at a time did -- the search cost such rows five percent. Rows whose forms come
+    // back meet them again at a probe within a few, and are looked up at every change again.
+    private const int Forms = 4;
+    private const int Scratch = Forms;
+    private const int Slots = Forms + 1;
+    private const int ProbedMisses = 32;
+    private const int ProbeEvery = 64;
+    private readonly byte[][] _formBytes = [[], [], [], [], []];
+    private readonly int[] _formLengths = [-1, -1, -1, -1, -1];
+    private readonly ulong[] _formHashes = new ulong[Slots];
+    private readonly int[] _formEpochs = new int[Slots];
+    private readonly long[] _formRows = new long[Slots];
+    private readonly int[][] _formNumbers = [[], [], [], [], []];
+    private readonly int[][] _formStamps = [[], [], [], [], []];
+    private int _formMisses;
+    private int _form;
+    private int _nextForm;
+
+    // The current form's numbers and stamps, its slot's arrays: what a key's name is found by, one load from the census.
     private int[] _nameNumbers = [];
     private int[] _nameStamps = [];
+
+    // The names met, numbered: a count finds its keys by a name's number, where it decoded the name and looked it up as
+    // characters at every key of every row; and the generation of the numbers, which what is found by them is valid for.
+    private readonly Aggregating.ByteKeyTable _names = new Aggregating.ByteKeyTable();
     private int _generation;
 
     /// <summary>
@@ -183,7 +210,7 @@ internal sealed class PathCensus(int stringBoundBytes = 0, long groupRows = 0)
         _metadataLength = -1;
         _repeats = 0;
         _lastLength = -1;
-        _epoch++;
+        ForgetForms();
         // The keys found by number forgotten too: one past the keys counted then may be counted now.
         _generation++;
         _root.Clear();
@@ -330,18 +357,10 @@ internal sealed class PathCensus(int stringBoundBytes = 0, long groupRows = 0)
         ValueBytes += value.Length;
         if (metadata.Length != _metadataLength || !metadata.SequenceEqual(_metadata.AsSpan(0, _metadataLength)))
         {
-            if (_metadata.Length < metadata.Length)
-            {
-                _metadata = new byte[Math.Max(metadata.Length, 2 * _metadata.Length)];
-            }
-
-            metadata.CopyTo(_metadata);
-            _metadataLength = metadata.Length;
-            _epoch++;
-            _runRows = 0;
+            EnterForm(metadata);
         }
 
-        _runRows++;
+        _formRows[_form]++;
         VariantDictionary dictionary = VariantDictionary.Read(metadata);
         _visits = value.Length;
         _root.Add(this, in dictionary, value, depth: 1);
@@ -381,19 +400,104 @@ internal sealed class PathCensus(int stringBoundBytes = 0, long groupRows = 0)
     {
         if (metadata.Length != _metadataLength || !metadata.SequenceEqual(_metadata.AsSpan(0, _metadataLength)))
         {
-            if (_metadata.Length < metadata.Length)
-            {
-                _metadata = new byte[Math.Max(metadata.Length, 2 * _metadata.Length)];
-            }
-
-            metadata.CopyTo(_metadata);
-            _metadataLength = metadata.Length;
-            _epoch++;
-            _runRows = 0;
+            EnterForm(metadata);
         }
 
-        _runRows++;
+        _formRows[_form]++;
         return VariantDictionary.Read(metadata);
+    }
+
+    /// <summary>
+    /// Makes <paramref name="metadata"/> the current form: one of the forms met last when its bytes are one's, which keeps its
+    /// epoch, its names' numbers and the counts' ids; otherwise a form of its own, in the slot taken longest ago, under an
+    /// epoch of its own.
+    /// </summary>
+    private void EnterForm(ReadOnlySpan<byte> metadata)
+    {
+        int slot;
+        ulong hash = 0;
+        if (_formMisses < ProbedMisses || _formMisses % ProbeEvery == 0)
+        {
+            hash = Fingerprint(metadata);
+            for (int f = 0; f < Forms; f++)
+            {
+                if (_formHashes[f] == hash && _formLengths[f] == metadata.Length && metadata.SequenceEqual(_formBytes[f].AsSpan(0, metadata.Length)))
+                {
+                    _formMisses = 0;
+                    UseForm(f);
+                    return;
+                }
+            }
+
+            slot = _nextForm;
+            _nextForm = (slot + 1) % Forms;
+        }
+        else
+        {
+            slot = Scratch;
+        }
+
+        _formMisses++;
+        if (_formBytes[slot].Length < metadata.Length)
+        {
+            _formBytes[slot] = new byte[Math.Max(metadata.Length, 2 * _formBytes[slot].Length)];
+        }
+
+        metadata.CopyTo(_formBytes[slot]);
+        _formLengths[slot] = metadata.Length;
+        _formHashes[slot] = hash;
+        _formEpochs[slot] = ++_epochs;
+        _formRows[slot] = 0;
+        UseForm(slot);
+    }
+
+    /// <summary>
+    /// What tells a metadata from the forms' at a glance: its length and three words of it, its first, its middle and its
+    /// last, where the field ids' offsets and names differ. Equal fingerprints are compared byte for byte; a hash of every
+    /// byte cost a census of rows each of a dictionary of its own three percent.
+    /// </summary>
+    private static ulong Fingerprint(ReadOnlySpan<byte> metadata)
+    {
+        int length = metadata.Length;
+        if (length < sizeof(ulong))
+        {
+            ulong small = (ulong)length;
+            foreach (byte b in metadata)
+            {
+                small = (small << 8) | b;
+            }
+
+            return small;
+        }
+
+        ulong first = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(metadata);
+        ulong middle = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(metadata[((length - sizeof(ulong)) / 2)..]);
+        ulong last = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(metadata[(length - sizeof(ulong))..]);
+        return first ^ System.Numerics.BitOperations.RotateLeft(middle, 21) ^ System.Numerics.BitOperations.RotateLeft(last, 42) ^ ((ulong)length * 0x9E37_79B9_7F4A_7C15UL);
+    }
+
+    private void UseForm(int form)
+    {
+        _form = form;
+        _epoch = _formEpochs[form];
+        _metadata = _formBytes[form];
+        _metadataLength = _formLengths[form];
+        _nameNumbers = _formNumbers[form];
+        _nameStamps = _formStamps[form];
+    }
+
+    /// <summary>Forgets every form: none is found again, and the rows after count under an epoch no count has kept ids for.</summary>
+    private void ForgetForms()
+    {
+        for (int f = 0; f < Forms; f++)
+        {
+            _formLengths[f] = -1;
+        }
+
+        _nextForm = 0;
+        _formMisses = 0;
+        _metadataLength = -1;
+        _epoch = ++_epochs;
     }
 
     /// <summary>
@@ -581,17 +685,23 @@ internal sealed class PathCensus(int stringBoundBytes = 0, long groupRows = 0)
 
         if (_names.Count >= MaxNames)
         {
-            // Every number forgotten, those of the run's ids with them: the counts find their keys by name again.
+            // Every number forgotten, those of every form's ids with them: the counts find their keys by name again, the
+            // current form under an epoch of its own, the others not found again.
             _names.Clear();
             _generation++;
-            _epoch++;
+            int length = _metadataLength;
+            ForgetForms();
+            _formLengths[_form] = _metadataLength = length;
+            _formEpochs[_form] = _epoch;
         }
 
         if (_nameStamps.Length <= id)
         {
             int length = Math.Max(id + 1, Math.Max(dictionary.Count, 2 * _nameStamps.Length));
-            Array.Resize(ref _nameStamps, length);
-            Array.Resize(ref _nameNumbers, length);
+            Array.Resize(ref _formStamps[_form], length);
+            Array.Resize(ref _formNumbers[_form], length);
+            _nameStamps = _formStamps[_form];
+            _nameNumbers = _formNumbers[_form];
         }
 
         int number = _names.GetOrAdd(dictionary[id], out _);
@@ -600,11 +710,8 @@ internal sealed class PathCensus(int stringBoundBytes = 0, long groupRows = 0)
         return number;
     }
 
-    /// <summary>
-    /// Room in <paramref name="byId"/> for the counts of the current metadata's <paramref name="ids"/> ids, cleared, as far
-    /// as <see cref="MaxHeldIds"/> lets the counts' rooms grow together: the ids it keeps, from the first.
-    /// </summary>
-    private int KeepIds(ref PathCount?[] byId, int ids)
+    /// <summary>Room in <paramref name="byId"/> for <paramref name="ids"/> ids, as <see cref="KeepIds"/> makes it, nothing cleared: a form's first row's.</summary>
+    private void RoomForIds(ref PathCount?[] byId, int ids)
     {
         if (byId.Length < ids && _heldIds < MaxHeldIds)
         {
@@ -612,7 +719,15 @@ internal sealed class PathCensus(int stringBoundBytes = 0, long groupRows = 0)
             _heldIds += length - byId.Length;
             byId = new PathCount?[length];
         }
+    }
 
+    /// <summary>
+    /// Room in <paramref name="byId"/> for the counts of the current metadata's <paramref name="ids"/> ids, cleared, as far
+    /// as <see cref="MaxHeldIds"/> lets the counts' rooms grow together: the ids it keeps, from the first.
+    /// </summary>
+    private int KeepIds(ref PathCount?[] byId, int ids)
+    {
+        RoomForIds(ref byId, ids);
         int kept = Math.Min(byId.Length, ids);
         Array.Clear(byId, 0, kept);
         return kept;
@@ -642,12 +757,12 @@ internal sealed class PathCensus(int stringBoundBytes = 0, long groupRows = 0)
 
         private Dictionary<string, PathCount>? _keys;
 
-        // The count of each field id of the run's metadata, the first ids of it the census lets this count keep, and the
-        // census's epoch they were kept for, -1 before; and what a key past the census's keys stands for, counted as its
-        // object's other keys.
-        private PathCount?[] _byId = [];
-        private int _keptIds;
-        private int _byIdEpoch = -1;
+        // For each of the census's forms, the count of each field id of its metadata, the first ids of it the census lets this
+        // count keep, and the epoch of the form they were kept for, -1 before, made with the first object counted under a
+        // form met twice; and what a key past the census's keys stands for, counted as its object's other keys.
+        private PathCount?[][]? _byId;
+        private int[]? _keptIds;
+        private int[]? _byIdEpoch;
         private static readonly PathCount Uncounted = new PathCount();
 
         // The keys met, by the number of their name in the census, a key past the census's keys among them, and the
@@ -945,8 +1060,7 @@ internal sealed class PathCensus(int stringBoundBytes = 0, long groupRows = 0)
             _minTextLength = -1;
             _maxTextLength = -1;
             _maxTextCut = false;
-            _keptIds = 0;
-            _byIdEpoch = -1;
+            _byIdEpoch?.AsSpan().Fill(-1);
             if (_keys is { } keys)
             {
                 foreach (PathCount key in keys.Values)
@@ -1014,32 +1128,48 @@ internal sealed class PathCensus(int stringBoundBytes = 0, long groupRows = 0)
                     VariantNested fields = VariantNested.Read(value);
                     _keys ??= new Dictionary<string, PathCount>(StringComparer.Ordinal);
 
-                    // The count of each field id of the metadata the rows of the run share, found by its name once a run:
-                    // rows of one source share their metadata, whose names would otherwise be hashed and looked up again
-                    // at every row. Kept from a run's second row: a run of one row, interleaved sources' rows each, would
-                    // clear and fill the ids for nothing.
-                    int kept = 0;
-                    if (census._runRows > 1)
+                    // The count of each field id of the metadata the rows share, found by its name once a form: rows of one
+                    // source share their metadata, whose names would otherwise be hashed and looked up again at every row,
+                    // and the forms of a few sources' rows, one after the other, are each found again. Kept from a form's
+                    // second row: a form met once would clear and fill the ids for nothing. Its table is made on its first
+                    // row, once a slot, the slots taken again in the same order after a Clear: counting rows of keys met
+                    // before allocates nothing.
+                    int form = census._form;
+                    if (_byId is null)
                     {
-                        if (_byIdEpoch != census._epoch)
+                        _byId = [[], [], [], [], []];
+                        _keptIds = new int[Slots];
+                        _byIdEpoch = [-1, -1, -1, -1, -1];
+                    }
+
+                    int kept = 0;
+                    PathCount?[] byId = [];
+                    if (census._formRows[form] > 1)
+                    {
+                        if (_byIdEpoch![form] != census._epoch)
                         {
-                            _byIdEpoch = census._epoch;
-                            _keptIds = census.KeepIds(ref _byId, dictionary.Count);
+                            _byIdEpoch[form] = census._epoch;
+                            _keptIds![form] = census.KeepIds(ref _byId[form], dictionary.Count);
                         }
 
-                        kept = _keptIds;
+                        kept = _keptIds![form];
+                        byId = _byId[form];
+                    }
+                    else if (_byId[form].Length < dictionary.Count)
+                    {
+                        census.RoomForIds(ref _byId[form], dictionary.Count);
                     }
 
                     for (int i = 0; i < fields.Count; i++)
                     {
                         int id = fields.IdAt(i);
-                        PathCount? key = (uint)id < (uint)kept ? _byId[id] : null;
+                        PathCount? key = (uint)id < (uint)kept ? byId[id] : null;
                         if (key is null)
                         {
                             key = Child(census, in dictionary, id);
                             if ((uint)id < (uint)kept)
                             {
-                                _byId[id] = key;
+                                byId[id] = key;
                             }
                         }
 
@@ -1728,7 +1858,7 @@ internal sealed class PathCensus(int stringBoundBytes = 0, long groupRows = 0)
         private static int ClassOf(ReadOnlySpan<byte> value) =>
             (value[0] & 0x03) is ParquetVariant.BasicObject or ParquetVariant.BasicArray
                 ? OtherSlot
-                : SlotOf(VariantScalar.Read(value).Kind);
+                : SlotOf(VariantScalar.KindOf(value));
 
         /// <summary>The slot of a scalar of <paramref name="kind"/>: its shreddable class, or anything else.</summary>
         private static int SlotOf(VariantKind kind) => VariantClasses.Of(kind) is { } @class ? (int)@class : OtherSlot;

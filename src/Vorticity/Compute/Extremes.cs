@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Vorticity.Arrays;
 using Vorticity.Aggregating;
@@ -235,6 +236,22 @@ internal static class Extremes
             // where a row at a time compared and branched on each.
             T extreme = Extreme(values[..count], wantMin);
             bestRow = values[..count].IndexOf(extreme);
+            return true;
+        }
+
+        if (!listed && allValid && (typeof(T) == typeof(double) || typeof(T) == typeof(float)) && Vector.IsHardwareAccelerated && count >= Vector<T>.Count)
+        {
+            // Floats of every row: the extreme by the dense kernel, NaN skipped and -0.0 below +0.0, then the first row that
+            // holds its very bits, which tells a zero's sign as the loop below does and finds the first of equal values.
+            if (!(wantMin ? ExtremeKernels.TryMin(values[..count], out T extreme) : ExtremeKernels.TryMax(values[..count], out extreme)))
+            {
+                bestRow = -1;
+                return false;
+            }
+
+            bestRow = typeof(T) == typeof(double)
+                ? MemoryMarshal.Cast<T, ulong>(values[..count]).IndexOf(Unsafe.As<T, ulong>(ref extreme))
+                : MemoryMarshal.Cast<T, uint>(values[..count]).IndexOf(Unsafe.As<T, uint>(ref extreme));
             return true;
         }
 

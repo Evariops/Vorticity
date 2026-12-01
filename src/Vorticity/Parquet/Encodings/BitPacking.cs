@@ -126,7 +126,7 @@ internal static class BitPacking
         int group = 0;
         ref byte input = ref MemoryMarshal.GetReference(source);
         ref byte output = ref MemoryMarshal.GetReference(destination);
-        if (Bmi2.X64.IsSupported && BitConverter.IsLittleEndian)
+        if (Vorticity.Arrays.Kernels.FastBitDeposits.IsSupported && BitConverter.IsLittleEndian)
         {
             ulong lanes = 0x0101010101010101UL * ((1UL << bitWidth) - 1);
 
@@ -197,7 +197,7 @@ internal static class BitPacking
 
         ulong mask = (1UL << bitWidth) - 1;
         ref byte input = ref MemoryMarshal.GetReference(source);
-        int i = 0;
+        int i = Unpack64Vectors(source, bitWidth, destination);
 
         // A value starts at most 7 bits into its first byte, so a width up to 57 fits one 64-bit
         // load; a wider one takes a second.
@@ -235,6 +235,86 @@ internal static class BitPacking
     }
 
     /// <summary>
+    /// The values of <paramref name="bitWidth"/> bits, 1 to 57, that vectors unpack, eight at a time: eight values take
+    /// exactly <paramref name="bitWidth"/> bytes, so a block of them starts on a byte, and each value's eight bytes, from
+    /// the byte it starts in, hold it, shifted by the bits it starts into that byte. AVX-512 VBMI picks the eight values'
+    /// bytes out of one 64-byte load by one byte permute and shifts each lane by its own count; AVX2 and AdvSimd take two
+    /// values from each sixteen bytes loaded at the first one's byte, by a byte shuffle within the lane. The blocks stop
+    /// where a load would pass the source; the values unpacked, a multiple of eight.
+    /// </summary>
+    private static int Unpack64Vectors(ReadOnlySpan<byte> source, int bitWidth, Span<ulong> destination)
+    {
+        int count = destination.Length;
+        if ((uint)(bitWidth - 1) > 56 || !BitConverter.IsLittleEndian || count < 8)
+        {
+            return 0;
+        }
+
+        ref byte from = ref MemoryMarshal.GetReference(source);
+        ref ulong to = ref MemoryMarshal.GetReference(destination);
+        ulong mask = (1UL << bitWidth) - 1;
+        int i = 0;
+        if (Avx512Vbmi.IsSupported)
+        {
+            Vector512<byte> index = Blocks8.Index[bitWidth];
+            Vector512<ulong> shifts = Blocks8.Shifts[bitWidth];
+            Vector512<ulong> keep = Vector512.Create(mask);
+            for (; i + 8 <= count && ((long)(i >> 3) * bitWidth) + 64 <= source.Length; i += 8)
+            {
+                Vector512<byte> block = Vector512.LoadUnsafe(ref from, (nuint)((i >> 3) * bitWidth));
+                Vector512<ulong> lanes = Avx512Vbmi.PermuteVar64x8(block, index).AsUInt64();
+                (Avx512F.ShiftRightLogicalVariable(lanes, shifts) & keep).StoreUnsafe(ref to, (nuint)i);
+            }
+
+            return i;
+        }
+
+        int pair = bitWidth * 4;
+        ReadOnlySpan<int> offsets = Blocks8.Offsets.AsSpan(pair, 4);
+        ReadOnlySpan<Vector128<byte>> pairs = Blocks8.Pairs.AsSpan(pair, 4);
+        ReadOnlySpan<Vector128<long>> pairShifts = Blocks8.PairShifts.AsSpan(pair, 4);
+        int reach = offsets[3] + 16;
+        if (Avx2.IsSupported)
+        {
+            Vector256<byte> low = Vector256.Create(pairs[0], pairs[1]);
+            Vector256<byte> high = Vector256.Create(pairs[2], pairs[3]);
+            Vector256<ulong> lowShifts = Vector256.Create(pairShifts[0], pairShifts[1]).AsUInt64();
+            Vector256<ulong> highShifts = Vector256.Create(pairShifts[2], pairShifts[3]).AsUInt64();
+            Vector256<ulong> keep = Vector256.Create(mask);
+            nuint o0 = (nuint)offsets[0], o1 = (nuint)offsets[1], o2 = (nuint)offsets[2], o3 = (nuint)offsets[3];
+            for (; i + 8 <= count && ((long)(i >> 3) * bitWidth) + reach <= source.Length; i += 8)
+            {
+                nuint at = (nuint)((i >> 3) * bitWidth);
+                Vector256<byte> first = Vector256.Create(Vector128.LoadUnsafe(ref from, at + o0), Vector128.LoadUnsafe(ref from, at + o1));
+                Vector256<byte> second = Vector256.Create(Vector128.LoadUnsafe(ref from, at + o2), Vector128.LoadUnsafe(ref from, at + o3));
+                (Avx2.ShiftRightLogicalVariable(Avx2.Shuffle(first, low).AsUInt64(), lowShifts) & keep).StoreUnsafe(ref to, (nuint)i);
+                (Avx2.ShiftRightLogicalVariable(Avx2.Shuffle(second, high).AsUInt64(), highShifts) & keep).StoreUnsafe(ref to, (nuint)i + 4);
+            }
+
+            return i;
+        }
+
+        if (AdvSimd.Arm64.IsSupported)
+        {
+            // USHL shifts right by a negative count.
+            Vector128<byte> m0 = pairs[0], m1 = pairs[1], m2 = pairs[2], m3 = pairs[3];
+            Vector128<long> s0 = -pairShifts[0], s1 = -pairShifts[1], s2 = -pairShifts[2], s3 = -pairShifts[3];
+            Vector128<ulong> keep = Vector128.Create(mask);
+            nuint o0 = (nuint)offsets[0], o1 = (nuint)offsets[1], o2 = (nuint)offsets[2], o3 = (nuint)offsets[3];
+            for (; i + 8 <= count && ((long)(i >> 3) * bitWidth) + reach <= source.Length; i += 8)
+            {
+                nuint at = (nuint)((i >> 3) * bitWidth);
+                (AdvSimd.ShiftLogical(AdvSimd.Arm64.VectorTableLookup(Vector128.LoadUnsafe(ref from, at + o0), m0).AsUInt64(), s0) & keep).StoreUnsafe(ref to, (nuint)i);
+                (AdvSimd.ShiftLogical(AdvSimd.Arm64.VectorTableLookup(Vector128.LoadUnsafe(ref from, at + o1), m1).AsUInt64(), s1) & keep).StoreUnsafe(ref to, (nuint)i + 2);
+                (AdvSimd.ShiftLogical(AdvSimd.Arm64.VectorTableLookup(Vector128.LoadUnsafe(ref from, at + o2), m2).AsUInt64(), s2) & keep).StoreUnsafe(ref to, (nuint)i + 4);
+                (AdvSimd.ShiftLogical(AdvSimd.Arm64.VectorTableLookup(Vector128.LoadUnsafe(ref from, at + o3), m3).AsUInt64(), s3) & keep).StoreUnsafe(ref to, (nuint)i + 6);
+            }
+        }
+
+        return i;
+    }
+
+    /// <summary>
     /// Unpacks <c>destination.Length</c> deltas of <paramref name="bitWidth"/> bits, 1 to 57, and
     /// writes their running sum from <paramref name="last"/>, each delta raised by
     /// <paramref name="minimum"/>, wrapping: DELTA_BINARY_PACKED's INT64 miniblock in one pass, no
@@ -256,6 +336,18 @@ internal static class BitPacking
         if (source.Length < PackedBytes(count, bitWidth))
         {
             ParquetThrow.Truncated("bit-packed run");
+        }
+
+        // Where vectors unpack the deltas, they are unpacked first, a block of eight at a time, then summed four a vector.
+        if (Unpack64Vectors(source, bitWidth, MemoryMarshal.Cast<long, ulong>(destination)) is int unpacked && unpacked > 0)
+        {
+            Span<ulong> deltas = MemoryMarshal.Cast<long, ulong>(destination);
+            if (unpacked < count)
+            {
+                Unpack64(source[(int)PackedBytes(unpacked, bitWidth)..], bitWidth, deltas[unpacked..]);
+            }
+
+            return DeltaBinaryPacked.RunningSums(deltas, minimum, last, destination);
         }
 
         ulong mask = (1UL << bitWidth) - 1;
@@ -295,7 +387,8 @@ internal static class BitPacking
     /// <summary>
     /// Packs <c>values</c>, each below 2^<paramref name="bitWidth"/>, into
     /// <see cref="PackedBytes"/> bytes of <paramref name="destination"/>; the last byte's unused
-    /// bits are zero.
+    /// bits are zero. The destination's bytes past them may be written over: a caller that writes on
+    /// after the packed values passes the rest of its buffer, so that vectors store whole blocks.
     /// </summary>
     internal static void Pack32(ReadOnlySpan<uint> values, int bitWidth, Span<byte> destination)
     {
@@ -313,6 +406,13 @@ internal static class BitPacking
         if (bitWidth == 0)
         {
             return;
+        }
+
+        int vectored = Pack64Vectors(values, bitWidth, destination);
+        if (vectored > 0)
+        {
+            values = values[vectored..];
+            destination = destination[(int)PackedBytes(vectored, bitWidth)..];
         }
 
         // Fewer than 32 bits wait before each value, so that a value always fits the word: each
@@ -362,7 +462,7 @@ internal static class BitPacking
 
         int groups = count >> 3;
         int group = 0;
-        if (Bmi2.X64.IsSupported && BitConverter.IsLittleEndian)
+        if (Vorticity.Arrays.Kernels.FastBitDeposits.IsSupported && BitConverter.IsLittleEndian)
         {
             ulong lanes = 0x0101010101010101UL * ((1UL << bitWidth) - 1);
             ref byte input = ref MemoryMarshal.GetReference(values);
@@ -396,7 +496,152 @@ internal static class BitPacking
         }
     }
 
-    /// <summary>Packs values of <paramref name="bitWidth"/> bits, 0 to 64.</summary>
+    /// <summary>
+    /// The values that AVX-512 VBMI packs, eight at a time into the <paramref name="bitWidth"/> bytes they take, 1 to 57
+    /// bits: each lane shifted left by the bits its value starts into its first byte, then each byte of the block taken
+    /// from the lanes whose values cover it, at most <c>8 / width + 2</c> of them, one byte permute each from the lanes and
+    /// a zero vector, and their bytes or-ed. A block is stored whole, its 64 bytes past it written over by the next or by
+    /// the scalar tail; the blocks stop where a store would pass the destination. The values packed, a multiple of eight,
+    /// read eight at a time as 32-bit or 64-bit values, each masked to the width.
+    /// </summary>
+    private static int Pack64Vectors<T>(ReadOnlySpan<T> values, int bitWidth, Span<byte> destination)
+        where T : unmanaged
+    {
+        int count = values.Length;
+        if (!Avx512Vbmi.IsSupported || (uint)(bitWidth - 1) > 56 || count < 8 || destination.Length < 64)
+        {
+            return 0;
+        }
+
+        Vector512<byte>[] picks = Blocks8.Picks[bitWidth];
+        Vector512<ulong> shifts = Blocks8.Shifts[bitWidth];
+        Vector512<ulong> keep = Vector512.Create((1UL << bitWidth) - 1);
+        Vector512<byte> p0 = picks[0];
+        Vector512<byte> p1 = picks[1];
+        ref T from = ref MemoryMarshal.GetReference(values);
+        ref byte to = ref MemoryMarshal.GetReference(destination);
+        int i = 0;
+        for (; i + 8 <= count && ((long)(i >> 3) * bitWidth) + 64 <= destination.Length; i += 8)
+        {
+            Vector512<ulong> lanes = Unsafe.SizeOf<T>() == sizeof(uint)
+                ? Avx512F.ConvertToVector512UInt64(Vector256.LoadUnsafe(ref Unsafe.As<T, uint>(ref Unsafe.Add(ref from, i))))
+                : Vector512.LoadUnsafe(ref Unsafe.As<T, ulong>(ref Unsafe.Add(ref from, i)));
+            Vector512<byte> placed = Avx512F.ShiftLeftLogicalVariable(lanes & keep, shifts).AsByte();
+            Vector512<byte> block = Avx512Vbmi.PermuteVar64x8x2(placed, p0, Vector512<byte>.Zero) | Avx512Vbmi.PermuteVar64x8x2(placed, p1, Vector512<byte>.Zero);
+            for (int k = 2; k < picks.Length; k++)
+            {
+                block |= Avx512Vbmi.PermuteVar64x8x2(placed, picks[k], Vector512<byte>.Zero);
+            }
+
+            block.StoreUnsafe(ref to, (nuint)((i >> 3) * bitWidth));
+        }
+
+        return i;
+    }
+
+    /// <summary>
+    /// How a block of eight values of each width, 1 to 57, is unpacked and packed, made once for the vectors the machine
+    /// has: the block's bytes take exactly the width's, and a value's eight bytes from the byte it starts in hold it,
+    /// shifted by the bits it starts into that byte.
+    /// </summary>
+    private static class Blocks8
+    {
+        /// <summary>AVX-512 VBMI, by width: each lane's eight bytes, from the byte its value starts in.</summary>
+        internal static readonly Vector512<byte>[] Index = new Vector512<byte>[58];
+
+        /// <summary>AVX-512 VBMI, by width: the bits each lane's value starts into its first byte.</summary>
+        internal static readonly Vector512<ulong>[] Shifts = new Vector512<ulong>[58];
+
+        /// <summary>
+        /// AVX-512 VBMI, by width: the rounds of a pack, in each, for every byte of the block, the byte of the next lane
+        /// whose value covers it, or of the zero table past the lanes; at least two.
+        /// </summary>
+        internal static readonly Vector512<byte>[][] Picks = new Vector512<byte>[58][];
+
+        /// <summary>
+        /// AVX2 and AdvSimd, four by width: pair p, values 2p and 2p + 1, sixteen bytes from the byte the first starts in,
+        /// its eight bytes first, then the second's, which starts at most eight bytes on.
+        /// </summary>
+        internal static readonly Vector128<byte>[] Pairs = new Vector128<byte>[58 * 4];
+
+        /// <summary>AVX2 and AdvSimd, four by width: the bits each of the pair's values starts into its first byte.</summary>
+        internal static readonly Vector128<long>[] PairShifts = new Vector128<long>[58 * 4];
+
+        /// <summary>AVX2 and AdvSimd, four by width: the byte of the block each pair is loaded from.</summary>
+        internal static readonly int[] Offsets = new int[58 * 4];
+
+        static Blocks8()
+        {
+            Span<byte> bytes = stackalloc byte[64];
+            Span<ulong> counts = stackalloc ulong[8];
+            for (int width = 1; width <= 57; width++)
+            {
+                for (int lane = 0; lane < 8; lane++)
+                {
+                    int bit = lane * width;
+                    counts[lane] = (ulong)(bit & 7);
+                    for (int k = 0; k < 8; k++)
+                    {
+                        bytes[(lane * 8) + k] = (byte)((bit >> 3) + k);
+                    }
+                }
+
+                Index[width] = Vector512.Create<byte>(bytes);
+                Shifts[width] = Vector512.Create<ulong>(counts);
+                Picks[width] = PackRounds(width);
+                for (int p = 0; p < 4; p++)
+                {
+                    int first = 2 * p * width;
+                    int second = first + width;
+                    Offsets[(width * 4) + p] = first >> 3;
+                    PairShifts[(width * 4) + p] = Vector128.Create((long)(first & 7), second & 7);
+                    for (int k = 0; k < 8; k++)
+                    {
+                        bytes[k] = (byte)k;
+                        bytes[8 + k] = (byte)((second >> 3) - (first >> 3) + k);
+                    }
+
+                    Pairs[(width * 4) + p] = Vector128.Create<byte>(bytes[..16]);
+                }
+            }
+        }
+
+        private static Vector512<byte>[] PackRounds(int width)
+        {
+            Span<byte> picks = stackalloc byte[9 * 64];
+            picks.Fill(64);
+            int rounds = 2;
+            for (int b = 0; b < width; b++)
+            {
+                int k = 0;
+                for (int lane = 0; lane < 8; lane++)
+                {
+                    int first = (lane * width) >> 3;
+                    int last = (((lane + 1) * width) - 1) >> 3;
+                    if (b >= first && b <= last)
+                    {
+                        picks[(k * 64) + b] = (byte)((lane * 8) + b - first);
+                        k++;
+                    }
+                }
+
+                rounds = Math.Max(rounds, k);
+            }
+
+            Vector512<byte>[] made = new Vector512<byte>[rounds];
+            for (int k = 0; k < rounds; k++)
+            {
+                made[k] = Vector512.Create<byte>(picks.Slice(k * 64, 64));
+            }
+
+            return made;
+        }
+    }
+
+    /// <summary>
+    /// Packs values of <paramref name="bitWidth"/> bits, 0 to 64, as <see cref="Pack32"/> does, the destination's bytes
+    /// past them written over as it may.
+    /// </summary>
     internal static void Pack64(ReadOnlySpan<ulong> values, int bitWidth, Span<byte> destination)
     {
         if ((uint)bitWidth > 64)
@@ -413,6 +658,14 @@ internal static class BitPacking
         if (bitWidth == 0)
         {
             return;
+        }
+
+        // Blocks of eight in vectors where the machine has them; the rest from where they stopped.
+        int packed = Pack64Vectors(values, bitWidth, destination);
+        if (packed > 0)
+        {
+            values = values[packed..];
+            destination = destination[(int)PackedBytes(packed, bitWidth)..];
         }
 
         // Fewer than 64 bits wait before each value: what fills the word goes out in one store, and

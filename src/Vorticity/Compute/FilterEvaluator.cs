@@ -398,7 +398,11 @@ internal sealed class FilterEvaluator
             {
                 int next = (int)((order >> (4 * place)) & 15);
                 int few = evaluated / (Costly(conjuncts[next]) ? CostlyOpenDivisor : CheapOpenDivisor);
-                int open = OpenUpTo(destination, Trilean.False, few);
+
+                // The rows left open, counted already: the first conjunct's by its count of false states, each next's by
+                // the conjunction that counts them as it combines. Counted again here, they took a pass over every state
+                // when few were open, the case a selective first conjunct makes.
+                int open = evaluated - ruledOut;
                 if (open == 0)
                 {
                     break;
@@ -774,7 +778,7 @@ internal sealed class FilterEvaluator
         ReadOnlySpan<byte> states, byte decided, int open, Span<byte> other, int depth)
     {
         // The places and the batch rows in one block, the answers in another.
-        Block<int> positions = Blocks.Rent<int>(2 * open);
+        Block<int> positions = Blocks.Rent<int>(selection.IsEmpty ? open : 2 * open);
         Block<byte> answers = Blocks.Rent<byte>(open);
         try
         {
@@ -784,12 +788,18 @@ internal sealed class FilterEvaluator
             int found = RowIndices.Except(states, decided, at);
             System.Diagnostics.Debug.Assert(found == open, "The states hold as many open rows as counted.");
 
-            // Where each open row is in the batch: its place, or the batch row the selection had
+            // Where each open row is in the batch: its place itself, or the batch row the selection had
             // there when this node already evaluates a selection.
-            Span<int> gathered = positions.AsSpan(open, open);
-            for (int n = 0; n < open; n++)
+            ReadOnlySpan<int> gathered = at;
+            if (!selection.IsEmpty)
             {
-                gathered[n] = selection.IsEmpty ? at[n] : selection[at[n]];
+                Span<int> selected = positions.AsSpan(open, open);
+                for (int n = 0; n < open; n++)
+                {
+                    selected[n] = selection[at[n]];
+                }
+
+                gathered = selected;
             }
 
             Span<byte> answered = answers;

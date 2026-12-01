@@ -4,6 +4,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.Arm;
+using System.Runtime.Intrinsics.X86;
 using Vorticity.Buffers;
 using Vorticity.Types;
 using Vorticity.Types.Numerics;
@@ -721,8 +722,8 @@ internal static class CanonicalConcat
                 }
                 else
                 {
-                    ConcatViewsMasked(
-                        context, chunk, source, writable, ref row, bufferBase, i);
+                    ValidityMask mask = ValidityMask.From(context, chunk.Validity);
+                    ConcatViewsMasked(in mask, chunk.Length, chunk.DataBufferCount, source, writable, ref row, bufferBase, i);
                 }
 
                 for (int b = 0; b < chunk.DataBufferCount; b++)
@@ -818,11 +819,12 @@ internal static class CanonicalConcat
     /// <remarks>
     /// On Arm, four views at a time in one pass: loaded with their words taken apart, lengths,
     /// prefixes, buffer indices and offsets, a referencing view is one whose length is past the
-    /// inline limit, its index is moved by a mask of that, an index past the chunk's buffers is
-    /// gathered by or, and the four go back together into place. A chunk with a bad index is
-    /// walked again view by view to name it. Where there are 512-bit vectors, four views are one
-    /// register as they lie, the same tests by lane masks. Elsewhere the views are copied and then
-    /// rebased.
+    /// inline limit, its index is moved by a mask of that, and the four go back together into
+    /// place. Where there are 512-bit vectors, four views are one register as they lie, the same
+    /// tests by lane masks; on AVX2 two. A step whose views hold an index past the chunk's buffers
+    /// stops before it writes them, and the walk view by view from there names the first: so
+    /// <paramref name="source"/> and <paramref name="block"/> may be the same views, rebased in
+    /// place, with no view moved twice. Elsewhere the views are copied and then rebased.
     /// </remarks>
     internal static unsafe void RebaseInto(
         ReadOnlySpan<byte> source, Span<byte> block, int rows, int bufferBase, int dataBufferCount, int chunkIndex)
@@ -836,21 +838,19 @@ internal static class CanonicalConcat
                 Vector128<uint> inline = Vector128.Create((uint)CanonicalSupport.MaxInlineViewLength);
                 Vector128<uint> limit = Vector128.Create((uint)dataBufferCount);
                 Vector128<uint> shift = Vector128.Create((uint)bufferBase);
-                Vector128<uint> bad = Vector128<uint>.Zero;
                 for (; j <= rows - 4; j += 4)
                 {
                     (Vector128<uint> sizes, Vector128<uint> prefixes, Vector128<uint> indices, Vector128<uint> offsets) =
                         AdvSimd.Arm64.Load4xVector128AndUnzip((uint*)(from + (j * CanonicalSupport.ViewSize)));
                     Vector128<uint> referencing = Vector128.GreaterThan(sizes, inline);
-                    bad |= referencing & Vector128.GreaterThanOrEqual(indices, limit);
+                    if ((referencing & Vector128.GreaterThanOrEqual(indices, limit)) != Vector128<uint>.Zero)
+                    {
+                        break;
+                    }
+
                     AdvSimd.Arm64.StoreVectorAndZip(
                         (uint*)(into + (j * CanonicalSupport.ViewSize)),
                         (sizes, prefixes, indices + (shift & referencing), offsets));
-                }
-
-                if (bad != Vector128<uint>.Zero)
-                {
-                    j = 0;
                 }
             }
         }
@@ -868,19 +868,40 @@ internal static class CanonicalConcat
             Vector512<uint> sizes = Vector512.Create(0u, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12);
             Vector512<uint> indexWords = Vector512.Create(
                 0u, 0, uint.MaxValue, 0, 0, 0, uint.MaxValue, 0, 0, 0, uint.MaxValue, 0, 0, 0, uint.MaxValue, 0);
-            Vector512<uint> bad = Vector512<uint>.Zero;
             for (; j <= rows - 4; j += 4)
             {
                 nuint at = (nuint)(j * 4);
                 Vector512<uint> views = Vector512.LoadUnsafe(ref from, at);
-                Vector512<uint> referencing = Vector512.GreaterThan(Vector512.Shuffle(views, sizes), inline) & indexWords;
-                bad |= referencing & Vector512.GreaterThanOrEqual(views, limit);
+                Vector512<uint> referencing = Vector512.GreaterThan(Avx512F.IsSupported ? Avx512F.PermuteVar16x32(views, sizes) : Vector512.Shuffle(views, sizes), inline) & indexWords;
+                if ((referencing & Vector512.GreaterThanOrEqual(views, limit)) != Vector512<uint>.Zero)
+                {
+                    break;
+                }
+
                 (views + (shift & referencing)).StoreUnsafe(ref into, at);
             }
-
-            if (bad != Vector512<uint>.Zero)
+        }
+        else if (Avx2.IsSupported)
+        {
+            // The same, two views a register: each view's size spread over its lane by a permute.
+            ref uint from = ref Unsafe.As<byte, uint>(ref MemoryMarshal.GetReference(source));
+            ref uint into = ref Unsafe.As<byte, uint>(ref MemoryMarshal.GetReference(block));
+            Vector256<uint> inline = Vector256.Create((uint)CanonicalSupport.MaxInlineViewLength);
+            Vector256<uint> limit = Vector256.Create((uint)dataBufferCount);
+            Vector256<uint> shift = Vector256.Create((uint)bufferBase);
+            Vector256<uint> sizes = Vector256.Create(0u, 0, 0, 0, 4, 4, 4, 4);
+            Vector256<uint> indexWords = Vector256.Create(0u, 0, uint.MaxValue, 0, 0, 0, uint.MaxValue, 0);
+            for (; j <= rows - 2; j += 2)
             {
-                j = 0;
+                nuint at = (nuint)(j * 4);
+                Vector256<uint> views = Vector256.LoadUnsafe(ref from, at);
+                Vector256<uint> referencing = Vector256.GreaterThan(Avx2.PermuteVar8x32(views, sizes), inline) & indexWords;
+                if ((referencing & Vector256.GreaterThanOrEqual(views, limit)) != Vector256<uint>.Zero)
+                {
+                    break;
+                }
+
+                (views + (shift & referencing)).StoreUnsafe(ref into, at);
             }
         }
 
@@ -914,52 +935,27 @@ internal static class CanonicalConcat
         }
     }
 
-    /// <summary>The row-at-a-time path, for a chunk that has null rows to skip over.</summary>
-    private static void ConcatViewsMasked(
-        ArrayDecodeContext context,
-        in CanonicalNode chunk,
+    /// <summary>
+    /// A chunk with null rows: its views copied in one block, each null row's emptied, then rebased in place as an
+    /// all-valid chunk's are. Null rows keep the empty view; their stored view was never validated and must not be rebased,
+    /// which the empty view, inline, is not. Where a row at a time copied each valid view and tested each row's bit.
+    /// </summary>
+    internal static void ConcatViewsMasked(
+        in ValidityMask mask,
+        int length,
+        int dataBufferCount,
         ReadOnlySpan<byte> source,
         Span<byte> writable,
         ref int row,
         int bufferBase,
         int chunkIndex)
     {
-        ValidityMask mask = ValidityMask.From(context, chunk.Validity);
-
-        for (int j = 0; j < chunk.Length; j++, row++)
-        {
-            if (!mask.IsValid(j))
-            {
-                // Null rows keep the empty view; their stored view was never validated and must
-                // not be rebased. This is also the one thing that stops the caller from using
-                // `AllocateUninitialized`: the zeroes are the empty view.
-                continue;
-            }
-
-            ReadOnlySpan<byte> view =
-                source.Slice(j * CanonicalSupport.ViewSize, CanonicalSupport.ViewSize);
-            Span<byte> target =
-                writable.Slice(row * CanonicalSupport.ViewSize, CanonicalSupport.ViewSize);
-            view.CopyTo(target);
-
-            uint size = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(view);
-            if (size <= CanonicalSupport.MaxInlineViewLength)
-            {
-                continue;
-            }
-
-            uint index =
-                System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(view[8..12]);
-            if (index >= (uint)chunk.DataBufferCount)
-            {
-                throw new VortexFormatException(
-                    $"Row {j} of chunk {chunkIndex} references data buffer {index}; the chunk has " +
-                    $"{chunk.DataBufferCount}.");
-            }
-
-            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(
-                target[8..12], (uint)(bufferBase + (int)index));
-        }
+        int bytes = length * CanonicalSupport.ViewSize;
+        Span<byte> block = writable.Slice(row * CanonicalSupport.ViewSize, bytes);
+        source[..bytes].CopyTo(block);
+        ViewKernels.EmptyNullViews(block, in mask, length);
+        RebaseInto(block, block, length, bufferBase, dataBufferCount, chunkIndex);
+        row += length;
     }
 
     // --------------------------------------------------------------------------- nested kinds

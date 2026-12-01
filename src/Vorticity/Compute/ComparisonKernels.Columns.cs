@@ -549,15 +549,40 @@ internal static partial class ComparisonKernels
         }
     }
 
-    /// <summary>Two byte columns in ordinal byte order, which for utf8 is code-point order.</summary>
+    /// <summary>The rows of a batch whose two values <see cref="ViewColumnsCore{TOp}"/> decides by their views first, to learn whether they do.</summary>
+    private const int ViewProbeRows = 128;
+
+    /// <summary>
+    /// Two byte columns in ordinal byte order, which for utf8 is code-point order: the first rows by their views, as against
+    /// a literal; the rest the same way when the views decided most of them, by their values otherwise, a column whose values
+    /// share their first bytes and lie out of line paying a view's reading for nothing.
+    /// </summary>
     private static void ViewColumnsCore<TOp>(
         CanonicalNode left, CanonicalNode right, in BothValid valid, Span<byte> destination)
+        where TOp : struct, IOrderOp
+    {
+        int rows = destination.Length;
+        int probe = Math.Min(rows, ViewProbeRows);
+        int read = ViewColumnsByViews<TOp>(left, right, in valid, destination, 0, probe);
+        if (read * 2 > probe)
+        {
+            ViewColumnsByValues<TOp>(left, right, in valid, destination, probe, rows);
+        }
+        else
+        {
+            ViewColumnsByViews<TOp>(left, right, in valid, destination, probe, rows);
+        }
+    }
+
+    /// <summary>Rows <paramref name="from"/> to <paramref name="to"/> of two byte columns, each by its two values.</summary>
+    private static void ViewColumnsByValues<TOp>(
+        CanonicalNode left, CanonicalNode right, in BothValid valid, Span<byte> destination, int from, int to)
         where TOp : struct, IOrderOp
     {
         ViewValues leftValues = new ViewValues(left);
         ViewValues rightValues = new ViewValues(right);
         bool allValid = valid.AllValid;
-        for (int i = 0; i < destination.Length; i++)
+        for (int i = from; i < to; i++)
         {
             if (!allValid && !valid.IsValid(i))
             {
@@ -568,6 +593,69 @@ internal static partial class ComparisonKernels
             int order = leftValues.At(i).SequenceCompareTo(rightValues.At(i));
             destination[i] = TOp.Holds(order, 0) ? Trilean.True : Trilean.False;
         }
+    }
+
+    /// <summary>
+    /// Rows <paramref name="from"/> to <paramref name="to"/> of two byte columns, decided by their views where they can be:
+    /// their first four bytes as big-endian keys, each cut to its value's length, then the next eight of two values held
+    /// inline, then the lengths; an equality, the lengths first. Only the rest read their values: how many.
+    /// </summary>
+    private static int ViewColumnsByViews<TOp>(
+        CanonicalNode left, CanonicalNode right, in BothValid valid, Span<byte> destination, int from, int to)
+        where TOp : struct, IOrderOp
+    {
+        ViewValues leftValues = new ViewValues(left);
+        ViewValues rightValues = new ViewValues(right);
+        bool allValid = valid.AllValid;
+        bool equality = typeof(TOp) == typeof(EqualOp) || typeof(TOp) == typeof(NotEqualOp);
+        ref byte leftViews = ref MemoryMarshal.GetReference(left.Views.Span[..(destination.Length * ViewBytes)]);
+        ref byte rightViews = ref MemoryMarshal.GetReference(right.Views.Span[..(destination.Length * ViewBytes)]);
+        ref uint headMasks = ref MemoryMarshal.GetReference(HeadKeyMasks);
+        ref ulong tailMasks = ref MemoryMarshal.GetReference(TailKeyMasks);
+        int read = 0;
+        for (int i = from; i < to; i++)
+        {
+            if (!allValid && !valid.IsValid(i))
+            {
+                destination[i] = Trilean.Unknown;
+                continue;
+            }
+
+            ref byte leftView = ref Unsafe.Add(ref leftViews, i * ViewBytes);
+            ref byte rightView = ref Unsafe.Add(ref rightViews, i * ViewBytes);
+            uint leftSize = Unsafe.ReadUnaligned<uint>(ref leftView);
+            uint rightSize = Unsafe.ReadUnaligned<uint>(ref rightView);
+            uint leftKey = BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref leftView, 4)))
+                & Unsafe.Add(ref headMasks, (nint)Math.Min(leftSize, 4u));
+            uint rightKey = BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref rightView, 4)))
+                & Unsafe.Add(ref headMasks, (nint)Math.Min(rightSize, 4u));
+            int order;
+            if (equality && leftSize != rightSize)
+            {
+                order = 1;
+            }
+            else if (leftKey != rightKey)
+            {
+                order = Sign(leftKey, rightKey);
+            }
+            else if (leftSize <= InlineLength && rightSize <= InlineLength)
+            {
+                ulong leftTail = BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref leftView, 8)))
+                    & Unsafe.Add(ref tailMasks, (nint)(leftSize <= 4 ? 0 : leftSize - 4));
+                ulong rightTail = BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref rightView, 8)))
+                    & Unsafe.Add(ref tailMasks, (nint)(rightSize <= 4 ? 0 : rightSize - 4));
+                order = leftTail != rightTail ? Sign(leftTail, rightTail) : Sign(leftSize, rightSize);
+            }
+            else
+            {
+                order = leftValues.At(i).SequenceCompareTo(rightValues.At(i));
+                read++;
+            }
+
+            destination[i] = TOp.Holds(order, 0) ? Trilean.True : Trilean.False;
+        }
+
+        return read;
     }
 
     private static void CompareFixedColumns(

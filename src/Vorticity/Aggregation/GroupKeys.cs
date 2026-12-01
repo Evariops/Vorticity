@@ -2837,6 +2837,12 @@ internal sealed class BytesKeys : GroupKeys
             return false;
         }
 
+        if (!_table.Reseeded)
+        {
+            Gathered(canonical, validity, selection, rows, rowGroups);
+            return false;
+        }
+
         RowCursor selected = new RowCursor(selection, 0, rows);
         int lastRow = -1;
         int lastGroup = -1;
@@ -3036,7 +3042,7 @@ internal sealed class BytesKeys : GroupKeys
     /// <summary>
     /// Every row's group, <see cref="TextChunk"/> rows at a time: their
     /// hashes, then each found where its home slot holds it, the table read with no row waiting on
-    /// another (<see cref="ByteKeyTable.FindAtHome"/>); then, in their order, the rows left through the
+    /// another (<see cref="ByteKeyTable.FindAtHome(ReadOnlySpan{ulong}, BytesBlock, int, ReadOnlySpan{ulong}, Span{int})"/>); then, in their order, the rows left through the
     /// whole lookup, their hashes known, which numbers a key as it first comes.
     /// </summary>
     [SkipLocalsInit]
@@ -3062,6 +3068,50 @@ internal sealed class BytesKeys : GroupKeys
                 rowGroups[row] = found[i] >= 0 ? found[i]
                     : StorageValues.IsValid(validity, row) ? Lookup(canonical[row], chunk[i])
                     : NullGroup();
+            }
+        }
+    }
+
+    /// <summary>
+    /// <see cref="Chunked"/> of the rows <paramref name="selection"/> keeps: their indices gathered a chunk at a time, a
+    /// null's group given at once, the others hashed and their homes probed together, where each kept row was hashed and
+    /// probed alone, its slot a miss its lookup waited on.
+    /// </summary>
+    [SkipLocalsInit]
+    private void Gathered(BytesBlock canonical, ReadOnlySpan<ulong> validity, ReadOnlySpan<ulong> selection, int rows, Block<int> rowGroups)
+    {
+        Span<int> gathered = stackalloc int[TextChunk];
+        Span<ulong> hashes = stackalloc ulong[TextChunk];
+        Span<int> found = stackalloc int[TextChunk];
+        ulong seed = MergeHash.Seed;
+        RowCursor selected = new RowCursor(selection, 0, rows);
+        bool more = true;
+        while (more)
+        {
+            int count = 0;
+            while (count < TextChunk && (more = selected.Next(out int row)))
+            {
+                if (!StorageValues.IsValid(validity, row))
+                {
+                    rowGroups[row] = NullGroup();
+                    continue;
+                }
+
+                gathered[count] = row;
+                hashes[count] = MergeHash.Of(canonical[row], seed);
+                count++;
+            }
+
+            if (count == 0)
+            {
+                continue;
+            }
+
+            _table.FindAtHome(hashes[..count], canonical, gathered[..count], found);
+            for (int i = 0; i < count; i++)
+            {
+                int row = gathered[i];
+                rowGroups[row] = found[i] >= 0 ? found[i] : Lookup(canonical[row], hashes[i]);
             }
         }
     }

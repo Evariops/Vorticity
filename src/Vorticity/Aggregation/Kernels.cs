@@ -545,18 +545,7 @@ internal static class ExtremeKernels
         T best = values[i++];
         if (Vector.IsHardwareAccelerated && Vector<T>.IsSupported && values.Length - i >= Vector<T>.Count)
         {
-            Vector<T> acc = new Vector<T>(best);
-            for (; i <= values.Length - Vector<T>.Count; i += Vector<T>.Count)
-            {
-                Vector<T> v = new Vector<T>(values.Slice(i));
-                if (typeof(T) == typeof(double) || typeof(T) == typeof(float))
-                {
-                    v = Vector.ConditionalSelect(Vector.Equals(v, v), v, acc);
-                }
-
-                acc = Vector.Min(acc, v);
-            }
-
+            Vector<T> acc = Lanes(values, ref i, best, most: false);
             for (int lane = 0; lane < Vector<T>.Count; lane++)
             {
                 if (acc[lane] < best || ExtremeOps.ZeroBelow(acc[lane], best))
@@ -594,18 +583,7 @@ internal static class ExtremeKernels
         T best = values[i++];
         if (Vector.IsHardwareAccelerated && Vector<T>.IsSupported && values.Length - i >= Vector<T>.Count)
         {
-            Vector<T> acc = new Vector<T>(best);
-            for (; i <= values.Length - Vector<T>.Count; i += Vector<T>.Count)
-            {
-                Vector<T> v = new Vector<T>(values.Slice(i));
-                if (typeof(T) == typeof(double) || typeof(T) == typeof(float))
-                {
-                    v = Vector.ConditionalSelect(Vector.Equals(v, v), v, acc);
-                }
-
-                acc = Vector.Max(acc, v);
-            }
-
+            Vector<T> acc = Lanes(values, ref i, best, most: true);
             for (int lane = 0; lane < Vector<T>.Count; lane++)
             {
                 if (acc[lane] > best || ExtremeOps.ZeroAbove(acc[lane], best))
@@ -626,6 +604,52 @@ internal static class ExtremeKernels
 
         result = best;
         return true;
+    }
+
+    /// <summary>
+    /// The least, or with <paramref name="most"/> the greatest, of each lane over the whole vectors of
+    /// <paramref name="values"/> from <paramref name="i"/>, which it moves past them, started from <paramref name="best"/>;
+    /// a NaN lane keeps what its lane held. Four vectors a step into four accumulators, so that a step waits on no
+    /// minimum of the one before; joined lane by lane, which the IEEE 754 minimum and maximum the vectors take allow in
+    /// any order, -0.0 below +0.0.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector<T> Lanes<T>(ReadOnlySpan<T> values, ref int i, T best, bool most)
+        where T : unmanaged, INumber<T>
+    {
+        ref T first = ref MemoryMarshal.GetReference(values);
+        int width = Vector<T>.Count;
+        Vector<T> a = new Vector<T>(best);
+        Vector<T> b = a;
+        Vector<T> c = a;
+        Vector<T> d = a;
+        for (; i <= values.Length - (4 * width); i += 4 * width)
+        {
+            a = Step(a, Vector.LoadUnsafe(ref first, (nuint)i), most);
+            b = Step(b, Vector.LoadUnsafe(ref first, (nuint)(i + width)), most);
+            c = Step(c, Vector.LoadUnsafe(ref first, (nuint)(i + (2 * width))), most);
+            d = Step(d, Vector.LoadUnsafe(ref first, (nuint)(i + (3 * width))), most);
+        }
+
+        for (; i <= values.Length - width; i += width)
+        {
+            a = Step(a, Vector.LoadUnsafe(ref first, (nuint)i), most);
+        }
+
+        return most ? Vector.Max(Vector.Max(a, b), Vector.Max(c, d)) : Vector.Min(Vector.Min(a, b), Vector.Min(c, d));
+    }
+
+    /// <summary>One vector taken into an accumulator: its NaN lanes left out.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector<T> Step<T>(Vector<T> acc, Vector<T> v, bool most)
+        where T : unmanaged, INumber<T>
+    {
+        if (typeof(T) == typeof(double) || typeof(T) == typeof(float))
+        {
+            v = Vector.ConditionalSelect(Vector.Equals(v, v), v, acc);
+        }
+
+        return most ? Vector.Max(acc, v) : Vector.Min(acc, v);
     }
 
     private static int FirstNumber<T>(ReadOnlySpan<T> values)

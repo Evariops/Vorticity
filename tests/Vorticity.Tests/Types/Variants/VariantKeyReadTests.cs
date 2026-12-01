@@ -251,6 +251,31 @@ public sealed partial class VariantKeyReadTests
         }
     }
 
+    /// <summary>
+    /// Keys every row holds in one class, an integer and a double, read with conversions: their typed columns read whole
+    /// answer as the rows written whole, an integer to a double the double nearest, a double to an integer where it is one.
+    /// </summary>
+    [Fact]
+    public async Task KeysOfOneClassReadWithAConversionAnswerAsTheWholeColumn()
+    {
+        Random random = new Random(12);
+        Doc[] rows = [.. Enumerable.Range(0, 3_000).Select(i => new Doc(i, Variant.Object(
+        [
+            ("status", Variant.From(random.NextInt64(-1L << 60, 1L << 60))),
+            ("score", Variant.From(i % 4 == 0 ? Math.Round(random.NextDouble() * 1_000) : random.NextDouble() * 1_000)),
+        ])))];
+        await using VortexFile shredded = await OpenAsync(await WriteAsync(rows, Plan), out _);
+        await using VortexFile whole = await OpenAsync(await WriteAsync(rows, null), out _);
+        foreach (VortexFile file in new[] { shredded, whole })
+        {
+            Assert.Equal(rows.Select(r => r.Attributes["status"]?.ToDouble()), await file.Scan<Doc>().Select(r => r.Attributes["status"].ToDouble()).ToListAsync(Ct));
+            Assert.Equal(rows.Select(r => r.Attributes["status"]?.ToInt64()), await file.Scan<Doc>().Select(r => r.Attributes["status"].ToInt64()).ToListAsync(Ct));
+            Assert.Equal(rows.Select(r => r.Attributes["score"]?.ToDouble()), await file.Scan<Doc>().Select(r => r.Attributes["score"].ToDouble()).ToListAsync(Ct));
+            Assert.Equal(rows.Select(r => r.Attributes["score"]?.AsDouble()), await file.Scan<Doc>().Select(r => r.Attributes["score"].AsDouble()).ToListAsync(Ct));
+            Assert.Equal(rows.Select(r => r.Attributes["score"]?.ToInt64()), await file.Scan<Doc>().Select(r => r.Attributes["score"].ToInt64()).ToListAsync(Ct));
+        }
+    }
+
     private static Doc[] Rows()
     {
         Random random = new Random(8);

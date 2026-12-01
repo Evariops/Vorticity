@@ -4,6 +4,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using System.Text;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
@@ -36,6 +37,41 @@ internal static class ColumnData
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static unsafe bool IsAligned(ReadOnlySpan<byte> values) =>
         ((nuint)Unsafe.AsPointer(ref MemoryMarshal.GetReference(values)) & (ValuesAlignment - 1)) == 0;
+
+    /// <summary>Whether a primitive node's value bytes are read as they lie, as <see cref="Values(CanonicalArena, int)"/> reads them.</summary>
+    internal static bool IsDirect(ReadOnlySpan<byte> values) => IsAligned(values);
+
+    /// <summary>
+    /// The value of row <paramref name="index"/> of <paramref name="column"/>: from its bytes held where they lie, or through
+    /// the node where they are not.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static T At<T, TColumn>(scoped in Column<TColumn> column, int index)
+        where T : unmanaged =>
+        column.Direct.IsEmpty ? Values<T>(column.Arena, column.Node)[index] : MemoryMarshal.Cast<byte, T>(column.Direct)[index];
+
+    /// <summary>
+    /// Whether row <paramref name="index"/> of <paramref name="column"/> holds a value, from the validity held with its
+    /// bytes where they are, through the node otherwise.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="index"/> is not a row of the column.</exception>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool IsValidAt<TColumn>(scoped in Column<TColumn> column, int index)
+    {
+        if (column.Direct.IsEmpty)
+        {
+            return ArenaWords.IsValid(column.Arena, column.Node, index);
+        }
+
+        if ((uint)index >= (uint)column.DirectLength)
+        {
+            throw new ArgumentOutOfRangeException(nameof(index), index, $"The column has {column.DirectLength} rows.");
+        }
+
+        ReadOnlySpan<byte> bits = column.DirectBits;
+        int bit = column.DirectBitOffset + index;
+        return bits.IsEmpty || ((bits[bit >> 3] >> (bit & 7)) & 1) != 0;
+    }
 
     /// <summary>
     /// Copies a node's values into an aligned block of its arena and repoints the node at it, once:
@@ -512,12 +548,10 @@ internal static class ColumnData
     /// <summary>Copies the rows of an i64 node as <see cref="TimeSpan"/> ticks.</summary>
     internal static void CopySpans(CanonicalArena arena, int node, Span<TimeSpan> destination)
     {
+        // A TimeSpan is its ticks and nothing else: the ticks copied as they lie.
         ReadOnlySpan<long> ticks = Values<long>(arena, node);
         Span<TimeSpan> into = Destination(destination, ticks.Length);
-        for (int i = 0; i < into.Length; i++)
-        {
-            into[i] = new TimeSpan(ticks[i]);
-        }
+        ticks[..into.Length].CopyTo(MemoryMarshal.Cast<TimeSpan, long>(into));
     }
 
     /// <summary>Copies the rows of a nullable i64 node as <see cref="TimeSpan"/> ticks, a null for a null row.</summary>
@@ -538,7 +572,21 @@ internal static class ColumnData
         CanonicalNode list = arena.GetNode(node);
         ReadOnlySpan<byte> bytes = Values(arena, list.ElementsIndex);
         Span<Guid> into = Destination(destination, list.Length);
-        for (int i = 0; i < into.Length; i++)
+        int i = 0;
+        if (BitConverter.IsLittleEndian && Vector128.IsHardwareAccelerated)
+        {
+            // A Guid read big-endian turns its first four bytes, then two and two, and keeps the last eight: one byte
+            // shuffle a value, stored as the Guid's own bytes, where its constructor read each part.
+            Vector128<byte> order = Vector128.Create((byte)3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15);
+            ref byte from = ref MemoryMarshal.GetReference(bytes);
+            ref byte to = ref Unsafe.As<Guid, byte>(ref MemoryMarshal.GetReference(into));
+            for (; i < into.Length; i++)
+            {
+                Vector128.Shuffle(Vector128.LoadUnsafe(ref from, (nuint)(i * 16)), order).StoreUnsafe(ref to, (nuint)(i * 16));
+            }
+        }
+
+        for (; i < into.Length; i++)
         {
             into[i] = new Guid(bytes.Slice(i * 16, 16), bigEndian: true);
         }

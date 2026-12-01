@@ -1956,6 +1956,24 @@ internal partial class CanonicalArena
 
             bytes = (long)Vector512.Sum(sum);
         }
+        else if (Vector256.IsHardwareAccelerated)
+        {
+            // The same, two views a load on two sums: their lengths lanes 0 and 4.
+            ref uint from = ref Unsafe.As<byte, uint>(ref MemoryMarshal.GetReference(used));
+            Vector256<uint> inline = Vector256.Create(MaxInline);
+            Vector256<uint> lengths = Vector256.Create(uint.MaxValue, 0, 0, 0, uint.MaxValue, 0, 0, 0);
+            Vector256<ulong> first = Vector256<ulong>.Zero;
+            Vector256<ulong> second = Vector256<ulong>.Zero;
+            for (; row <= rows - 4; row += 4)
+            {
+                Vector256<uint> a = Vector256.LoadUnsafe(ref from, (nuint)(row * 4));
+                Vector256<uint> b = Vector256.LoadUnsafe(ref from, (nuint)((row + 2) * 4));
+                first += (a & Vector256.GreaterThan(a, inline) & lengths).AsUInt64();
+                second += (b & Vector256.GreaterThan(b, inline) & lengths).AsUInt64();
+            }
+
+            bytes = (long)Vector256.Sum(first + second);
+        }
 
         ReadOnlySpan<uint> words = MemoryMarshal.Cast<byte, uint>(used);
         for (int word = row * (ViewSize / sizeof(uint)); word < words.Length; word += ViewSize / sizeof(uint))

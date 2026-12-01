@@ -497,46 +497,59 @@ internal static class ZonePruningPlan
         int segments = 0;
         long bytes = 0;
 
-        foreach ((string column, List<(string Key, Types.Variants.PathClass Class)> wanted) in keys)
+        // The statistics read, whose bounds' texts are views of bodies they hold: given back once the blocks are judged.
+        List<Indexes.VariantBlockStats>? read = null;
+        try
         {
-            int field = file.DType.Kind == DTypeKind.Struct ? file.DType.IndexOfField(column) : -1;
-            if (field < 0)
+            foreach ((string column, List<(string Key, Types.Variants.PathClass Class)> wanted) in keys)
             {
-                continue;
-            }
-
-            (Indexes.VariantBlockStats? read, int count, long readBytes) =
-                await Indexes.VariantBlockStats.ReadAsync(file, field, wanted, cancellationToken).ConfigureAwait(false);
-            segments += count;
-            bytes += readBytes;
-            if (read is null)
-            {
-                continue;
-            }
-
-            foreach ((string key, Types.Variants.PathClass @class) in wanted)
-            {
-                if (read.IndexOf(key, @class) is int at and >= 0)
+                int field = file.DType.Kind == DTypeKind.Struct ? file.DType.IndexOfField(column) : -1;
+                if (field < 0)
                 {
-                    (stats ??= new KeyStats()).Add(column, key, @class, read.Blocks[at]);
+                    continue;
+                }
+
+                (Indexes.VariantBlockStats? columnStats, int count, long readBytes) =
+                    await Indexes.VariantBlockStats.ReadAsync(file, field, wanted, cancellationToken).ConfigureAwait(false);
+                segments += count;
+                bytes += readBytes;
+                if (columnStats is null)
+                {
+                    continue;
+                }
+
+                (read ??= []).Add(columnStats);
+                foreach ((string key, Types.Variants.PathClass @class) in wanted)
+                {
+                    if (columnStats.IndexOf(key, @class) is int at and >= 0)
+                    {
+                        (stats ??= new KeyStats()).Add(column, key, @class, columnStats, at);
+                    }
                 }
             }
-        }
 
-        if (stats is null)
-        {
+            if (stats is null)
+            {
+                return (segments, bytes);
+            }
+
+            for (int block = 0; block < live.BlockCount; block++)
+            {
+                if (live.IsLive(block) && !BlockMayMatch(filter, stats, block))
+                {
+                    live.Kill(block);
+                }
+            }
+
             return (segments, bytes);
         }
-
-        for (int block = 0; block < live.BlockCount; block++)
+        finally
         {
-            if (live.IsLive(block) && !BlockMayMatch(filter, stats, block))
+            foreach (Indexes.VariantBlockStats held in read ?? [])
             {
-                live.Kill(block);
+                held.Dispose();
             }
         }
-
-        return (segments, bytes);
     }
 
     /// <summary>
@@ -560,23 +573,25 @@ internal static class ZonePruningPlan
     /// </summary>
     private sealed class KeyStats
     {
-        private readonly Dictionary<(string Column, string Key, Types.Variants.PathClass Class), ReadOnlyMemory<Indexes.BlockBound>> _byKey = [];
-        private readonly Dictionary<VariantFieldExpr, (Types.Variants.PathClass Class, ReadOnlyMemory<Indexes.BlockBound>? Blocks)> _byPath =
-            new Dictionary<VariantFieldExpr, (Types.Variants.PathClass, ReadOnlyMemory<Indexes.BlockBound>?)>(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<(string Column, string Key, Types.Variants.PathClass Class), (Indexes.VariantBlockStats Stats, int At)> _byKey = [];
+        private readonly Dictionary<VariantFieldExpr, (Types.Variants.PathClass Class, Indexes.VariantBlockStats? Stats, int At)> _byPath =
+            new Dictionary<VariantFieldExpr, (Types.Variants.PathClass, Indexes.VariantBlockStats?, int)>(ReferenceEqualityComparer.Instance);
 
-        internal void Add(string column, string key, Types.Variants.PathClass @class, ReadOnlyMemory<Indexes.BlockBound> blocks) => _byKey[(column, key, @class)] = blocks;
+        /// <summary>Notes that key <paramref name="at"/> of <paramref name="stats"/> is <paramref name="key"/> of <paramref name="class"/> in <paramref name="column"/>.</summary>
+        internal void Add(string column, string key, Types.Variants.PathClass @class, Indexes.VariantBlockStats stats, int at) =>
+            _byKey[(column, key, @class)] = (stats, at);
 
-        /// <summary>The blocks of the key <paramref name="path"/> reads, and its class; null blocks when the statistics do not cover it.</summary>
-        internal (Types.Variants.PathClass Class, ReadOnlyMemory<Indexes.BlockBound>? Blocks) Of(VariantFieldExpr path)
+        /// <summary>
+        /// The statistics that hold the key <paramref name="path"/> reads, and its place there and class; no statistics when
+        /// none cover it, which is not a key held in no block.
+        /// </summary>
+        internal (Types.Variants.PathClass Class, Indexes.VariantBlockStats? Stats, int At) Of(VariantFieldExpr path)
         {
-            if (!_byPath.TryGetValue(path, out (Types.Variants.PathClass Class, ReadOnlyMemory<Indexes.BlockBound>? Blocks) found))
+            if (!_byPath.TryGetValue(path, out (Types.Variants.PathClass Class, Indexes.VariantBlockStats? Stats, int At) found))
             {
-                // The blocks typed nullable in the branch that finds them: typed as memory, the other branch's null took the
-                // conversion from an array and became an empty memory, a key the statistics leave out held in no block, which
-                // refuted every block of a filter that reads it beside a key they cover.
-                found = KeyOf(path) is { } key && _byKey.TryGetValue((path.Column.Path, key.Key, key.Class), out ReadOnlyMemory<Indexes.BlockBound> blocks)
-                    ? (key.Class, (ReadOnlyMemory<Indexes.BlockBound>?)blocks)
-                    : (default, null);
+                found = KeyOf(path) is { } key && _byKey.TryGetValue((path.Column.Path, key.Key, key.Class), out (Indexes.VariantBlockStats Stats, int At) held)
+                    ? (key.Class, held.Stats, held.At)
+                    : (default, null, -1);
                 _byPath[path] = found;
             }
 
@@ -590,18 +605,18 @@ internal static class ZonePruningPlan
         switch (predicate)
         {
             case ComparisonExpr { Field: VariantFieldExpr path } comparison:
-                return !Entry(path, stats, block, out Types.Variants.PathClass @class, out bool holds, out Indexes.BlockBound entry)
-                    || (holds && Within(@class, entry, comparison.Op, comparison.Value));
+                return !Entry(path, stats, block, out Types.Variants.PathClass @class, out bool holds, out Indexes.BlockBound entry, out ReadOnlySpan<byte> body)
+                    || (holds && Within(@class, entry, body, comparison.Op, comparison.Value));
             case InExpr { Field: VariantFieldExpr path } membership:
             {
-                if (!Entry(path, stats, block, out Types.Variants.PathClass memberClass, out bool memberHolds, out Indexes.BlockBound member))
+                if (!Entry(path, stats, block, out Types.Variants.PathClass memberClass, out bool memberHolds, out Indexes.BlockBound member, out ReadOnlySpan<byte> memberBody))
                 {
                     return true;
                 }
 
                 foreach (FilterLiteral literal in membership.Literals)
                 {
-                    if (memberHolds && Within(memberClass, member, ComparisonOp.Equal, literal))
+                    if (memberHolds && Within(memberClass, member, memberBody, ComparisonOp.Equal, literal))
                     {
                         return true;
                     }
@@ -611,32 +626,39 @@ internal static class ZonePruningPlan
             }
 
             case NullCheckExpr { Field: VariantFieldExpr path, IsNull: false }:
-                return !Entry(path, stats, block, out _, out bool held, out _) || held;
+                return !Entry(path, stats, block, out _, out bool held, out _, out _) || held;
             default:
                 return true;
         }
     }
 
-    /// <summary>Whether a value of <paramref name="class"/> within <paramref name="entry"/>'s bounds may compare to <paramref name="value"/> by <paramref name="op"/>.</summary>
-    private static bool Within(Types.Variants.PathClass @class, in Indexes.BlockBound entry, ComparisonOp op, FilterLiteral value) =>
-        Indexes.VariantDirectory.Within(@class, entry.Low, entry.High, nans: false, entry.MinText, entry.MaxText, op, value);
+    /// <summary>
+    /// Whether a value of <paramref name="class"/> within <paramref name="entry"/>'s bounds, its texts in <paramref name="body"/>,
+    /// may compare to <paramref name="value"/> by <paramref name="op"/>.
+    /// </summary>
+    private static bool Within(Types.Variants.PathClass @class, in Indexes.BlockBound entry, ReadOnlySpan<byte> body, ComparisonOp op, FilterLiteral value) =>
+        Indexes.VariantDirectory.Within(@class, entry.Low, entry.High, nans: false, entry.MinIn(body), entry.HasMin, entry.MaxIn(body), entry.HasMax, op, value);
 
     /// <summary>
     /// Whether the statistics cover <paramref name="path"/>; and when they do, whether block <paramref name="block"/> holds
-    /// values of it (<paramref name="holds"/>), <paramref name="entry"/> then its bounds, and the key's class.
+    /// values of it (<paramref name="holds"/>), <paramref name="entry"/> then its bounds and <paramref name="body"/> the body
+    /// its texts lie in, and the key's class.
     /// </summary>
     private static bool Entry(
-        VariantFieldExpr path, KeyStats stats, int block, out Types.Variants.PathClass @class, out bool holds, out Indexes.BlockBound entry)
+        VariantFieldExpr path, KeyStats stats, int block, out Types.Variants.PathClass @class, out bool holds, out Indexes.BlockBound entry,
+        out ReadOnlySpan<byte> body)
     {
         holds = false;
         entry = default;
-        (@class, ReadOnlyMemory<Indexes.BlockBound>? held) = stats.Of(path);
-        if (held is not { } memory)
+        body = default;
+        (@class, Indexes.VariantBlockStats? held, int key) = stats.Of(path);
+        if (held is null)
         {
             return false;
         }
 
-        ReadOnlySpan<Indexes.BlockBound> blocks = memory.Span;
+        ReadOnlySpan<Indexes.BlockBound> blocks = held.BlocksOf(key);
+        body = held.BodyOf(key);
         int low = 0;
         int high = blocks.Length - 1;
         while (low <= high)

@@ -132,10 +132,27 @@ internal sealed class ChunkKeys : IDisposable
     /// </remarks>
     internal void Cut(long end, ChunkKeys taken)
     {
-        int split = 0;
-        while (split < _log.Count && _log[split].Position < end)
+        // The positions climb as the pairs are noted, and the cut is most often past the last: that one asked first,
+        // then the first pair at or past the end found by halves.
+        int split = _log.Count;
+        if (split > 0 && _log[split - 1].Position >= end)
         {
-            split++;
+            int low = 0;
+            int high = split - 1;
+            while (low < high)
+            {
+                int middle = low + ((high - low) >> 1);
+                if (_log[middle].Position < end)
+                {
+                    low = middle + 1;
+                }
+                else
+                {
+                    high = middle;
+                }
+            }
+
+            split = low;
         }
 
         taken.Exchange(this);
@@ -253,16 +270,54 @@ internal sealed class ChunkKeys : IDisposable
         // integer in its total order, so the primitive sort -- no comparer, no byte reads per
         // comparison -- gives the order the comparer would, ties being impossible. Sorting such a
         // column through the comparer instead dominates the cost of writing a sorted run.
+        Span<ulong> order = _order.AsSpan(0, count);
+        ulong least = ulong.MaxValue;
+        ulong most = 0;
         for (int i = 0; i < count; i++)
         {
-            _order[i] = layout.SortKey(KeyBytes(ranked[i]));
+            ulong key = layout.SortKey(KeyBytes(ranked[i]));
+            order[i] = key;
+            least = Math.Min(least, key);
+            most = Math.Max(most, key);
         }
 
-        _order.AsSpan(0, count).Sort(ranked.AsSpan(0, count));
+        // Sorted by their distance from the least, as many bits as the widest takes, eleven a pass: a chunk's keys sorted
+        // by comparisons took a fifth of a write of unique keys under a sorted-runs index.
+        if (count < RadixRun)
+        {
+            order.Sort(ranked.AsSpan(0, count));
+            return count;
+        }
+
+        for (int i = 0; i < count; i++)
+        {
+            order[i] -= least;
+        }
+
+        if (_spareOrder.Length < count)
+        {
+            _spareOrder = new ulong[_order.Length];
+            _spareIds = new int[_order.Length];
+        }
+
+        int bits = 64 - BitOperations.LeadingZeroCount(most - least);
+        if (Compute.RadixSort.Sort(order, ranked.AsSpan(0, count), _spareOrder.AsSpan(0, count), _spareIds.AsSpan(0, count), bits, _counts))
+        {
+            _spareIds.AsSpan(0, count).CopyTo(ranked.AsSpan(0, count));
+        }
+
         return count;
     }
 
     private ulong[] _order = [];
+
+    // The radix sort's spares and counts, grown once to the largest chunk as the sort keys are.
+    private ulong[] _spareOrder = [];
+    private int[] _spareIds = [];
+    private readonly int[] _counts = new int[Compute.RadixSort.Counts];
+
+    /// <summary>Below this many keys, a chunk's fixed-width keys are sorted by comparisons, which cost less than the passes.</summary>
+    private const int RadixRun = 1_024;
 
     /// <summary>Below this many ids, a run is sorted by the comparer.</summary>
     private const int SmallRun = 16;

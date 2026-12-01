@@ -89,6 +89,115 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
     public IAsyncEnumerator<RecordBatch> GetAsyncEnumerator(CancellationToken cancellationToken = default) =>
         new Enumerator(this, cancellationToken);
 
+    /// <summary>
+    /// The distinct rows of <paramref name="window"/> in file order into <paramref name="sorted"/>, and each row's place
+    /// among them, in the window's order, into <paramref name="at"/>: their count. A source holds a row once; a lying one
+    /// may not, and the take collapses duplicates.
+    /// </summary>
+    /// <remarks>
+    /// A window already in file order, a sorted column's read ascending, is copied. Any other is sorted once with each
+    /// row's position packed below it, which gives both the order and each position's place; a binary search of the
+    /// sorted rows for each of the window's rows took log2 of the window's scattered reads a row.
+    /// </remarks>
+    internal static int InFileOrder(ReadOnlySpan<long> window, Span<long> sorted, Span<int> at)
+    {
+        int count = window.Length;
+        bool ascending = true;
+        long largest = count == 0 ? 0 : window[0];
+        for (int i = 1; i < count; i++)
+        {
+            ascending &= window[i] > window[i - 1];
+            largest = Math.Max(largest, window[i]);
+        }
+
+        if (ascending)
+        {
+            window.CopyTo(sorted);
+            for (int i = 0; i < count; i++)
+            {
+                at[i] = i;
+            }
+
+            return count;
+        }
+
+        int bits = 32 - System.Numerics.BitOperations.LeadingZeroCount((uint)Math.Max(count - 1, 1));
+        if (largest > long.MaxValue >> bits)
+        {
+            return InFileOrderSearched(window, sorted, at);
+        }
+
+        for (int i = 0; i < count; i++)
+        {
+            sorted[i] = (window[i] << bits) | (long)i;
+        }
+
+        SpanSort.Sort(sorted);
+        long positions = (1L << bits) - 1;
+        int distinct = 0;
+        for (int j = 0; j < count; j++)
+        {
+            // Read before the write: the distinct rows are written over the packed ones at or before this one.
+            long packed = sorted[j];
+            long row = packed >> bits;
+            if (distinct == 0 || row != sorted[distinct - 1])
+            {
+                sorted[distinct++] = row;
+            }
+
+            at[(int)(packed & positions)] = distinct - 1;
+        }
+
+        return distinct;
+    }
+
+    /// <summary><see cref="InFileOrder"/> for rows too large to pack a position below: sorted alone, each row searched for.</summary>
+    private static int InFileOrderSearched(ReadOnlySpan<long> window, Span<long> sorted, Span<int> at)
+    {
+        window.CopyTo(sorted);
+        SpanSort.Sort(sorted);
+        int distinct = 1;
+        for (int i = 1; i < sorted.Length; i++)
+        {
+            if (sorted[i] != sorted[distinct - 1])
+            {
+                sorted[distinct++] = sorted[i];
+            }
+        }
+
+        ReadOnlySpan<long> rows = sorted[..distinct];
+        for (int i = 0; i < window.Length; i++)
+        {
+            at[i] = IndexOf(rows, window[i]);
+        }
+
+        return distinct;
+    }
+
+    /// <summary>
+    /// The position of a row the sorted rows hold. Written out: the span overload that takes a
+    /// value binds to <c>IComparable&lt;long&gt;</c> and boxes it.
+    /// </summary>
+    private static int IndexOf(ReadOnlySpan<long> rows, long row)
+    {
+        int low = 0;
+        int high = rows.Length - 1;
+        while (low < high)
+        {
+            int mid = (int)(((uint)low + (uint)high) >> 1);
+            if (rows[mid] < row)
+            {
+                low = mid + 1;
+            }
+            else
+            {
+                high = mid;
+            }
+        }
+
+        return low;
+    }
+
     private sealed class Enumerator : IAsyncEnumerator<RecordBatch>
     {
         private readonly KeyOrderedBatches _owner;
@@ -102,10 +211,18 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
 
         /// <summary>The entries of the lanes of the session's a window's decode took, one per group past the caller's.</summary>
         private readonly long[] _entered = [];
+
+        // Each lane's decode of a window's group, awaited once a window, and each group's root, kept from one window to the next.
+        private readonly ValueTask<int>[] _groups = [];
+        private readonly int[] _roots = [];
         private readonly ScanSegments _held;
         private readonly RetainedChunks _retained;
         private readonly Block<long> _rows;
         private readonly Block<long> _sorted;
+
+        // Each of the window's rows', in the window's order, place among its distinct rows in file order (Plan): what lays the
+        // decoded rows back out in key order (Arrange).
+        private readonly Block<int> _at;
         private readonly RowSelection _selection;
         private readonly List<RowRange> _splits = [];
         private KeySource? _source;
@@ -160,6 +277,7 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
             // arrays of that many longs would be the large object heap's from a modest block size up.
             _rows = Blocks.Rent<long>(owner._window);
             _sorted = Blocks.Rent<long>(owner._window);
+            _at = Blocks.Rent<int>(owner._window);
 
             // The window's rows, sorted, deduplicated and bounded by `Plan` and `CollectAsync`:
             // one selection per scan, refilled per window.
@@ -169,6 +287,8 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
                 _lanes = new ScanContext[_scan.Degree];
                 _waiters = new GroupWaiter[_scan.Degree];
                 _entered = new long[_scan.Degree - 1];
+                _groups = new ValueTask<int>[_scan.Degree];
+                _roots = new int[_scan.Degree];
                 for (int i = 0; i < _lanes.Length; i++)
                 {
                     _lanes[i] = Lent();
@@ -289,6 +409,7 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
             _retained.Dispose();
             Blocks.Return(_rows);
             Blocks.Return(_sorted);
+            Blocks.Return(_at);
 
             // Last: what the walk's blocks still hold goes back to its budget; a batch the caller keeps is the caller's.
             _ownAccount?.Dispose();
@@ -407,23 +528,19 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
                         $"The key source of '{_owner._path}' names row {row} of a {rowCount}-row file.");
                 }
 
-                bool live = _live is null || _live.IsLive((int)(row / _live.BlockRows));
-                if (!live && source is SortedColumnWalker walker)
+                if (source is SortedColumnWalker sorted)
                 {
-                    // A sorted column's entries are its rows, so the walk passes the dead blocks in one seek, to the next
-                    // live block's first row (its last, descending), where a step at a time decoded every zone of the key
-                    // in them. A landing past the slice ends it.
-                    long past = PastDead(_live!, row, descending);
-                    long skipped = descending ? row - past : past - row;
-                    if (skipped >= _left)
+                    // A sorted column's entries are its rows: the slice's rows are counted out rather than stepped to, which
+                    // loaded the key's zone at every step, and the walk is put on the row after them once.
+                    long next = TakeRows(row, rowCount, descending, ref count);
+                    if (_left == 0)
                     {
                         _positioned = false;
                         _slice++;
                         continue;
                     }
 
-                    _left -= skipped;
-                    _positioned = await source.SeekRankAsync(past - walker.FirstRow, _token).ConfigureAwait(false);
+                    _positioned = await source.SeekRankAsync(next - sorted.FirstRow, _token).ConfigureAwait(false);
                     if (!_positioned)
                     {
                         _slice++;
@@ -432,6 +549,7 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
                     continue;
                 }
 
+                bool live = _live is null || _live.IsLive((int)(row / _live.BlockRows));
                 if (live && (_owner.Excluded is not { } excluded || !excluded.Excludes(row)))
                 {
                     _rows[count++] = row;
@@ -454,6 +572,66 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
             }
 
             return count;
+        }
+
+        /// <summary>
+        /// Takes a sorted column's rows of the slice from <paramref name="row"/> on, its entries being its rows, until the
+        /// window or the slice is full (<see cref="_left"/> 0 then): a run of a live block's rows at a time, each block the
+        /// mask has pruned passed in one step to the next live block's first row (its last, descending), the rows the
+        /// exclusion names passed over. The row after the last one passed.
+        /// </summary>
+        private long TakeRows(long row, long rowCount, bool descending, ref int count)
+        {
+            int window = _owner._window;
+            IRowExclusion? excluded = _owner.Excluded;
+            long step = descending ? -1 : 1;
+            Span<long> rows = _rows.AsSpan();
+            while (count < window && _left > 0)
+            {
+                long run = Math.Min(_left, window - count);
+                if (_live is { } live)
+                {
+                    int block = (int)(row / live.BlockRows);
+                    if (!live.IsLive(block))
+                    {
+                        // A landing past the slice, or past the file's rows, ends the slice.
+                        long past = PastDead(live, row, descending);
+                        long skipped = descending ? row - past : past - row;
+                        if (skipped >= _left || (ulong)past >= (ulong)rowCount)
+                        {
+                            _left = 0;
+                            return past;
+                        }
+
+                        _left -= skipped;
+                        row = past;
+                        continue;
+                    }
+
+                    long blockStart = (long)block * live.BlockRows;
+                    run = Math.Min(run, descending ? row - blockStart + 1 : blockStart + live.BlockRows - row);
+                }
+
+                long last = row + (step * (run - 1));
+                if ((ulong)row >= (ulong)rowCount || (ulong)last >= (ulong)rowCount)
+                {
+                    throw new VortexFormatException(
+                        $"The key source of '{_owner._path}' names row {Math.Max(row, last)} of a {rowCount}-row file.");
+                }
+
+                for (long k = 0, at = row; k < run; k++, at += step)
+                {
+                    if (excluded is null || !excluded.Excludes(at))
+                    {
+                        rows[count++] = at;
+                    }
+                }
+
+                _left -= run;
+                row += step * run;
+            }
+
+            return row;
         }
 
         /// <summary>
@@ -513,22 +691,14 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
             metrics.AddBlocksDecoded(blocks);
         }
 
-        /// <summary>Sorts the window's rows into file order and lists the splits they touch; the distinct rows.</summary>
+        /// <summary>
+        /// Sorts the window's rows into file order, notes each row's place among the distinct ones (<see cref="_at"/>) and
+        /// lists the splits they touch; the distinct rows.
+        /// </summary>
         private int Plan(int count)
         {
-            Span<long> sorted = _sorted.AsSpan(0, count);
-            _rows.AsSpan(0, count).CopyTo(sorted);
-            SpanSort.Sort(sorted);
-
-            // A source holds a row once; a lying one may not, and the take collapses duplicates.
-            int distinct = 1;
-            for (int i = 1; i < sorted.Length; i++)
-            {
-                if (sorted[i] != sorted[distinct - 1])
-                {
-                    sorted[distinct++] = sorted[i];
-                }
-            }
+            int distinct = InFileOrder(_rows.AsSpan(0, count), _sorted.AsSpan(0, count), _at.AsSpan(0, count));
+            ReadOnlySpan<long> sorted = _sorted.AsSpan(0, distinct);
 
             // The splits the window touches, each once, in file order.
             _splits.Clear();
@@ -549,7 +719,6 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
         /// <summary>Filters the decoded rows and gathers the survivors in the window's key order, then trims.</summary>
         private int Arrange(int root, int count, int distinct)
         {
-            ReadOnlySpan<long> window = _rows.AsSpan(0, count);
             Block<int> permutation = Blocks.Rent<int>(count);
             Block<byte> states = Blocks.Rent<byte>(distinct);
             try
@@ -564,11 +733,9 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
                     _owner._evaluator!.Evaluate(_context.Canonical, root, distinct, verdicts);
                 }
 
-                ReadOnlySpan<long> rows = _sorted.AsSpan(0, distinct);
                 int kept = 0;
-                foreach (long row in window)
+                foreach (int at in _at.AsSpan(0, count))
                 {
-                    int at = IndexOf(rows, row);
                     if (verdicts[at] == Trilean.True)
                     {
                         permutation[kept++] = at;
@@ -609,28 +776,58 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
 
         /// <summary>
         /// The splits cut into <paramref name="groups"/> contiguous groups, the first the caller's and each other on a lane
-        /// <see cref="DecodeAsync"/> took. Its own method because its lambda captures the selection, and a captured parameter
-        /// costs its closure at the entry of the method that declares it -- on the sequential path too.
+        /// <see cref="DecodeAsync"/> took, handed over to the group's decode.
         /// </summary>
-        private async Task<int> DecodeLanesAsync(int groups, RowSelection selection)
+        [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+        private async ValueTask<int> DecodeLanesAsync(int groups, RowSelection selection)
         {
             int splits = _splits.Count;
-            Task<int>[] work = new Task<int>[groups];
             Execution.LaneBudget budget = _scan.File.Session.Lanes;
             for (int g = 1; g < groups; g++)
             {
-                ScanContext lane = _lanes![g];
-                GroupWaiter waiter = _waiters![g];
-                int from = g * splits / groups;
-                int to = (g + 1) * splits / groups;
-                work[g] = Execution.Lanes.RunOnAsync(budget, _entered[g - 1], () => DecodeGroupAsync(lane, waiter, from, to, selection));
+                // The group goes to a static worker as state rather than captured: a window costs no closure or delegate. Kept
+                // to be awaited below, exactly once.
+#pragma warning disable CA2012
+                _groups[g] = Execution.Lanes.RunOnAsync(
+                    budget,
+                    _entered[g - 1],
+                    (Owner: this, Group: g, From: g * splits / groups, To: (g + 1) * splits / groups, Selection: selection),
+                    static work => work.Owner.DecodeGroupAsync(work.Owner._lanes![work.Group], work.Owner._waiters![work.Group], work.From, work.To, work.Selection));
+#pragma warning restore CA2012
             }
 
-            work[0] = DecodeGroupAsync(_lanes![0], _waiters![0], 0, splits / groups, selection).AsTask();
+            // Every lane is observed before a failure surfaces: an abandoned one would still be decoding into a context the
+            // caller's disposal is about to reset. The first failure in the groups' order is the one thrown.
+            Exception? failure = null;
+            try
+            {
+                _roots[0] = await DecodeGroupAsync(_lanes![0], _waiters![0], 0, splits / groups, selection).ConfigureAwait(false);
+            }
+            catch (Exception error)
+            {
+                failure = error;
+            }
 
-            // Every lane is observed before a failure surfaces: an abandoned one would still be
-            // decoding into a context the caller's disposal is about to reset.
-            int[] roots = await Task.WhenAll(work).ConfigureAwait(false);
+            for (int g = 1; g < groups; g++)
+            {
+                try
+                {
+                    _roots[g] = await _groups[g].ConfigureAwait(false);
+                }
+                catch (Exception error)
+                {
+                    failure ??= error;
+                }
+
+                _groups[g] = default;
+            }
+
+            if (failure is not null)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
+            }
+
+            Span<int> roots = _roots.AsSpan(0, groups);
             for (int g = 0; g < groups; g++)
             {
                 // Records, not bytes: the lane keeps the storage until the batch is released.
@@ -644,6 +841,7 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
         /// Registers, reads and executes the splits in <c>[from, to)</c> in one context, reading
         /// only what the scan does not hold and waiting for what another group is reading.
         /// </summary>
+        [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
         private async ValueTask<int> DecodeGroupAsync(ScanContext context, GroupWaiter? waiter, int from, int to, RowSelection selection)
         {
             LayoutTree tree = _scan.Tree;
@@ -700,30 +898,6 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
             {
                 Blocks.Return(parts);
             }
-        }
-
-        /// <summary>
-        /// The position of a row the sorted rows hold. Written out: the span overload that takes a
-        /// value binds to <c>IComparable&lt;long&gt;</c> and boxes it.
-        /// </summary>
-        private static int IndexOf(ReadOnlySpan<long> rows, long row)
-        {
-            int low = 0;
-            int high = rows.Length - 1;
-            while (low < high)
-            {
-                int mid = (int)(((uint)low + (uint)high) >> 1);
-                if (rows[mid] < row)
-                {
-                    low = mid + 1;
-                }
-                else
-                {
-                    high = mid;
-                }
-            }
-
-            return low;
         }
 
         private static bool IsIdentity(ReadOnlySpan<int> order)

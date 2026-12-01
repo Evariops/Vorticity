@@ -255,10 +255,13 @@ internal static class RunAbsorb
         CanonicalNode keys = context.Canonical.GetNode(nodes.Keys);
         if (hasRows)
         {
+            // The rows' view made once, not once an entry.
             CanonicalNode rows = context.Canonical.GetNode(nodes.Values);
+            ReadOnlySpan<ulong> wideRows = wide ? rows.Values.Cast<ulong>() : default;
+            ReadOnlySpan<uint> narrowRows = wide ? default : rows.Values.Cast<uint>();
             for (int i = from; i < entries; i++)
             {
-                long relative = wide ? checked((long)rows.Values.Cast<ulong>()[i]) : rows.Values.Cast<uint>()[i];
+                long relative = wide ? checked((long)wideRows[i]) : narrowRows[i];
                 if (writer.Add(KeyAt(keys, layout, i), firstRow + relative))
                 {
                     return i + 1;

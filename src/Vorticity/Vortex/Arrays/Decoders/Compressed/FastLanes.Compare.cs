@@ -306,7 +306,15 @@ internal static partial class FastLanes
         {
             UnpackBlock(packed.Slice(block * wordsPerBlock, wordsPerBlock), bitWidth, values);
             Span<ulong> answer = words.Slice(block * BlockWords, BlockWords);
-            if (Vectorizable<T>() && Vector128.IsHardwareAccelerated)
+            if (Vectorizable<T>() && Vector512.IsHardwareAccelerated)
+            {
+                AnyOf512(values, members, answer);
+            }
+            else if (Vectorizable<T>() && Vector256.IsHardwareAccelerated)
+            {
+                AnyOf256(values, members, answer);
+            }
+            else if (Vectorizable<T>() && Vector128.IsHardwareAccelerated)
             {
                 AnyOf128(values, members, answer);
             }
@@ -314,6 +322,51 @@ internal static partial class FastLanes
             {
                 AnyOfScalar(values, members, answer);
             }
+        }
+    }
+
+    /// <summary>
+    /// One unpacked block's rows equal to one of the members, over 512-bit vectors: each vector of rows loaded once and
+    /// compared with every member, its verdicts placed once. The block was compared at 128 bits, a pass a member.
+    /// </summary>
+    private static void AnyOf512<T>(ReadOnlySpan<T> values, ReadOnlySpan<T> members, Span<ulong> answer)
+        where T : unmanaged, IBinaryInteger<T>, IUnsignedNumber<T>
+    {
+        answer.Clear();
+        ref T from = ref MemoryMarshal.GetReference(values);
+        ref ulong into = ref MemoryMarshal.GetReference(answer);
+        int step = Vector512<T>.Count;
+        for (int row = 0; row < BlockSize; row += step)
+        {
+            Vector512<T> value = Vector512.LoadUnsafe(ref from, (nuint)row);
+            Vector512<T> any = Vector512<T>.Zero;
+            foreach (T member in members)
+            {
+                any |= Vector512.Equals(value, Vector512.Create(member));
+            }
+
+            Place(ref into, row, any.ExtractMostSignificantBits());
+        }
+    }
+
+    /// <summary><see cref="AnyOf512{T}"/> over 256-bit vectors.</summary>
+    private static void AnyOf256<T>(ReadOnlySpan<T> values, ReadOnlySpan<T> members, Span<ulong> answer)
+        where T : unmanaged, IBinaryInteger<T>, IUnsignedNumber<T>
+    {
+        answer.Clear();
+        ref T from = ref MemoryMarshal.GetReference(values);
+        ref ulong into = ref MemoryMarshal.GetReference(answer);
+        int step = Vector256<T>.Count;
+        for (int row = 0; row < BlockSize; row += step)
+        {
+            Vector256<T> value = Vector256.LoadUnsafe(ref from, (nuint)row);
+            Vector256<T> any = Vector256<T>.Zero;
+            foreach (T member in members)
+            {
+                any |= Vector256.Equals(value, Vector256.Create(member));
+            }
+
+            Place(ref into, row, any.ExtractMostSignificantBits());
         }
     }
 
@@ -325,13 +378,16 @@ internal static partial class FastLanes
         ref T from = ref MemoryMarshal.GetReference(values);
         ref ulong into = ref MemoryMarshal.GetReference(answer);
         int step = Vector128<T>.Count;
-        for (int m = 0; m < members.Length; m++)
+        for (int row = 0; row < BlockSize; row += step)
         {
-            Vector128<T> member = Vector128.Create(members[m]);
-            for (int row = 0; row < BlockSize; row += step)
+            Vector128<T> value = Vector128.LoadUnsafe(ref from, (nuint)row);
+            Vector128<T> any = Vector128<T>.Zero;
+            foreach (T member in members)
             {
-                Place(ref into, row, Vector128.Equals(Vector128.LoadUnsafe(ref from, (nuint)row), member).ExtractMostSignificantBits());
+                any |= Vector128.Equals(value, Vector128.Create(member));
             }
+
+            Place(ref into, row, any.ExtractMostSignificantBits());
         }
     }
 

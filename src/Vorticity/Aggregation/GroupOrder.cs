@@ -95,13 +95,69 @@ internal abstract class ColumnOrder
 
     /// <summary>
     /// Writes into <paramref name="into"/> a key of 64 bits for each position from 0 to its length, whose unsigned order is
-    /// this order's, its direction and its nulls folded in; false, when the order gives none, which a sort of its positions
-    /// then compares (<see cref="GroupSort.TrySortByKeys"/>).
+    /// this order's, its direction folded in, and its nulls too unless <see cref="KeysLeaveNulls"/>; false, when the order
+    /// gives none, which a sort of its positions then compares (<see cref="GroupSort.TrySortByKeys"/>).
     /// </summary>
     internal virtual bool TryKeys(Span<ulong> into) => false;
 
+    /// <summary>
+    /// Whether the keys of <see cref="TryKeys"/> leave the nulls out, a null's key whatever its slot holds: the sort then
+    /// moves the nulls after the values in a stable pass of their own, once the keys have ranked the values.
+    /// </summary>
+    internal virtual bool KeysLeaveNulls => false;
+
     /// <summary>Whether <paramref name="position"/>'s value is present: not a null the validity marks.</summary>
-    protected bool Present(int position) => _validity.Length == 0 || ((_validity[position >> 6] >> (position & 63)) & 1) != 0;
+    internal bool Present(int position) => _validity.Length == 0 || ((_validity[position >> 6] >> (position & 63)) & 1) != 0;
+
+    /// <summary>
+    /// How many of the positions of <paramref name="keys"/> hold a value, each null's key made the first value's, that the
+    /// nulls widen none of the bytes the keys differ in.
+    /// </summary>
+    internal int KeysOverNulls(Span<ulong> keys)
+    {
+        int count = keys.Length;
+        int words = (count + 63) >> 6;
+        int first = -1;
+        int present = 0;
+        for (int w = 0; w < words; w++)
+        {
+            ulong held = w < _validity.Length ? _validity[w] : ulong.MaxValue;
+            if (w == words - 1 && (count & 63) != 0)
+            {
+                held &= (1UL << (count & 63)) - 1;
+            }
+
+            if (first < 0 && held != 0)
+            {
+                first = (w << 6) + BitOperations.TrailingZeroCount(held);
+            }
+
+            present += BitOperations.PopCount(held);
+        }
+
+        if (first < 0 || present == count)
+        {
+            return present;
+        }
+
+        ulong key = keys[first];
+        for (int w = 0; w < words; w++)
+        {
+            ulong nulls = ~(w < _validity.Length ? _validity[w] : ulong.MaxValue);
+            if (w == words - 1 && (count & 63) != 0)
+            {
+                nulls &= (1UL << (count & 63)) - 1;
+            }
+
+            while (nulls != 0)
+            {
+                keys[(w << 6) + BitOperations.TrailingZeroCount(nulls)] = key;
+                nulls &= nulls - 1;
+            }
+        }
+
+        return present;
+    }
 
     /// <summary>
     /// <see cref="GroupSort.TopTied"/> by this order alone: through <see cref="Compare"/>, or in a
@@ -188,19 +244,109 @@ internal abstract class ColumnOrder
         }
     }
 
+    /// <summary>Whether a position may hold a null: the validity marks some.</summary>
+    protected bool Nullable => _validity.Length > 0;
+
+    /// <summary>
+    /// The keys of <see cref="TryKeys"/> from the ascending keys of the positions' values, <paramref name="bits"/> wide, that
+    /// <paramref name="into"/> holds: the bits turned for a descending order. The nulls' keys are left as they are, the
+    /// order's keys leaving them out (<see cref="KeysLeaveNulls"/>).
+    /// </summary>
+    protected void Fold(Span<ulong> into, int bits)
+    {
+        if (!_descending)
+        {
+            return;
+        }
+
+        ulong flip = bits == 64 ? ulong.MaxValue : (1UL << bits) - 1;
+        for (int i = 0; i < into.Length; i++)
+        {
+            into[i] ^= flip;
+        }
+    }
+
     private sealed class IntegerOrder<T>(Buffers.VortexBuffer values, ulong[] validity, bool descending) : ColumnOrder(validity, descending)
-        where T : unmanaged, IComparable<T>
+        where T : unmanaged, IComparable<T>, IBinaryInteger<T>, IMinMaxValue<T>
     {
         protected override int CompareValues(int a, int b) => Value(a).CompareTo(Value(b));
 
         protected override int CompareValuesAcross(int a, ColumnOrder other, int b) => Value(a).CompareTo(((IntegerOrder<T>)other).Value(b));
 
         private T Value(int position) => MemoryMarshal.Cast<byte, T>(values.Span)[position];
+
+        internal override bool KeysLeaveNulls => Nullable;
+
+        /// <summary>Each value less the type's least, its unsigned order the signed one's: a radix sort's keys.</summary>
+        internal override bool TryKeys(Span<ulong> into)
+        {
+            int bits = Unsafe.SizeOf<T>() * 8;
+            ReadOnlySpan<T> all = MemoryMarshal.Cast<byte, T>(values.Span);
+            ulong bias = T.IsNegative(T.MinValue) ? 1UL << (bits - 1) : 0;
+            ulong mask = bits == 64 ? ulong.MaxValue : (1UL << bits) - 1;
+            for (int i = 0; i < into.Length; i++)
+            {
+                into[i] = (ulong.CreateTruncating(all[i]) & mask) ^ bias;
+            }
+
+            Fold(into, bits);
+            return true;
+        }
     }
+
+    /// <summary>
+    /// A float's bits as a key whose unsigned order is a float order's, ascending: both zeros one key, every NaN one key
+    /// past every number, a negative value's bits all turned, a positive's sign bit set. As wide as the float; turning its
+    /// bits (<see cref="FloatKeyFlip{T}"/>) gives the descending order's key.
+    /// </summary>
+    internal static ulong FloatKey<T>(T value)
+        where T : unmanaged, IFloatingPointIeee754<T>
+    {
+        int bits = Unsafe.SizeOf<T>() * 8;
+        ulong sign = 1UL << (bits - 1);
+        ulong mask = bits == 64 ? ulong.MaxValue : (1UL << bits) - 1;
+        if (T.IsNaN(value))
+        {
+            return mask;
+        }
+
+        if (value == T.Zero)
+        {
+            return sign;
+        }
+
+        ulong raw = bits switch
+        {
+            16 => BitConverter.HalfToUInt16Bits((Half)(object)value),
+            32 => BitConverter.SingleToUInt32Bits((float)(object)value),
+            _ => BitConverter.DoubleToUInt64Bits((double)(object)value),
+        };
+        return (raw & sign) != 0 ? ~raw & mask : raw | sign;
+    }
+
+    /// <summary>What turns a <see cref="FloatKey{T}"/> into the key of a descending order: its bits, or none for an ascending one.</summary>
+    internal static ulong FloatKeyFlip<T>(bool descending)
+        where T : unmanaged, IFloatingPointIeee754<T> =>
+        !descending ? 0 : Unsafe.SizeOf<T>() == 8 ? ulong.MaxValue : (1UL << (Unsafe.SizeOf<T>() * 8)) - 1;
 
     private sealed class FloatOrder<T>(Buffers.VortexBuffer values, ulong[] validity, bool descending) : ColumnOrder(validity, descending)
         where T : unmanaged, IFloatingPointIeee754<T>
     {
+        /// <summary>Each value's <see cref="FloatKey{T}"/>, whose unsigned order is <see cref="Compare"/>'s.</summary>
+        internal override bool TryKeys(Span<ulong> into)
+        {
+            ReadOnlySpan<T> all = MemoryMarshal.Cast<byte, T>(values.Span);
+            for (int i = 0; i < into.Length; i++)
+            {
+                into[i] = FloatKey(all[i]);
+            }
+
+            Fold(into, Unsafe.SizeOf<T>() * 8);
+            return true;
+        }
+
+        internal override bool KeysLeaveNulls => Nullable;
+
         protected override int CompareValues(int a, int b) => Compare(Value(a), Value(b));
 
         protected override int CompareValuesAcross(int a, ColumnOrder other, int b) => Compare(Value(a), ((FloatOrder<T>)other).Value(b));
@@ -258,6 +404,20 @@ internal abstract class ColumnOrder
         protected override int CompareValues(int a, int b) => Bit(a).CompareTo(Bit(b));
 
         protected override int CompareValuesAcross(int a, ColumnOrder other, int b) => Bit(a).CompareTo(((BoolOrder)other).Bit(b));
+
+        /// <summary>The bit itself as a key, false before true.</summary>
+        internal override bool TryKeys(Span<ulong> into)
+        {
+            for (int i = 0; i < into.Length; i++)
+            {
+                into[i] = Bit(i) ? 1UL : 0UL;
+            }
+
+            Fold(into, 1);
+            return true;
+        }
+
+        internal override bool KeysLeaveNulls => Nullable;
 
         private bool Bit(int row)
         {
@@ -592,14 +752,16 @@ internal static class GroupSort
 
         Block<int> from = positions;
         Block<int> into = spare;
-        Span<int> histogram = stackalloc int[256];
+        Span<int> histograms = stackalloc int[8 * 256];
+        Span<int> shifts = stackalloc int[8];
         try
         {
             for (int o = orders.Length - 1; o >= 0; o--)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 Span<ulong> keyed = keys.AsSpan(0, count);
-                if (!orders[o].TryKeys(keyed))
+                ColumnOrder order = orders[o];
+                if (!order.TryKeys(keyed))
                 {
                     // The positions back in their first order, which every order before kept them in.
                     for (int i = 0; i < count; i++)
@@ -610,6 +772,13 @@ internal static class GroupSort
                     return false;
                 }
 
+                int present = order.KeysLeaveNulls ? order.KeysOverNulls(keyed) : count;
+                if (present == 0)
+                {
+                    // Every position a null: ties all, left in the order they have.
+                    continue;
+                }
+
                 // The bytes the keys differ in: a pass for each, the others the same for every key.
                 ulong first = keyed[0];
                 ulong differ = 0;
@@ -618,29 +787,54 @@ internal static class GroupSort
                     differ |= key ^ first;
                 }
 
+                int digits = 0;
                 for (int shift = 0; shift < 64; shift += 8)
                 {
-                    if (((differ >> shift) & 0xFF) == 0)
+                    if (((differ >> shift) & 0xFF) != 0)
                     {
-                        continue;
+                        shifts[digits++] = shift;
                     }
+                }
 
-                    histogram.Clear();
-                    for (int i = 0; i < count; i++)
+                // Every byte's counts in one pass over the keys in their own order, which the counts do not depend on.
+                Span<int> counts = histograms[..(digits << 8)];
+                counts.Clear();
+                foreach (ulong key in keyed)
+                {
+                    for (int d = 0; d < digits; d++)
                     {
-                        histogram[(int)(keyed[from[i]] >> shift) & 0xFF]++;
+                        counts[(d << 8) + (int)((key >> shifts[d]) & 0xFF)]++;
                     }
+                }
 
+                for (int d = 0; d < digits; d++)
+                {
+                    Span<int> histogram = counts.Slice(d << 8, 256);
+                    int shift = shifts[d];
                     int start = 0;
-                    for (int d = 0; d < 256; d++)
+                    for (int b = 0; b < 256; b++)
                     {
-                        (histogram[d], start) = (start, start + histogram[d]);
+                        (histogram[b], start) = (start, start + histogram[b]);
                     }
 
                     for (int i = 0; i < count; i++)
                     {
                         int position = from[i];
                         into[histogram[(int)(keyed[position] >> shift) & 0xFF]++] = position;
+                    }
+
+                    (from, into) = (into, from);
+                }
+
+                if (present < count)
+                {
+                    // The nulls after the values, in the order the keys left them: last whichever the direction.
+                    int value = 0;
+                    int none = present;
+                    for (int i = 0; i < count; i++)
+                    {
+                        int position = from[i];
+                        into[order.Present(position) ? value++ : none++] = position;
                     }
 
                     (from, into) = (into, from);

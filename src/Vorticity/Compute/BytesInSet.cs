@@ -311,16 +311,7 @@ internal sealed class BytesInSet : CandidateSet
             destination[i] = held ? Trilean.True : miss;
         }
 
-        if (!mask.AllValid)
-        {
-            for (int i = 0; i < destination.Length; i++)
-            {
-                if (!mask.IsValid(i))
-                {
-                    destination[i] = Trilean.Unknown;
-                }
-            }
-        }
+        ComparisonKernels.MarkNulls(mask, destination);
     }
 
     /// <summary>Writes one state per row of <paramref name="width"/> bytes into <paramref name="destination"/>.</summary>
@@ -342,18 +333,14 @@ internal sealed class BytesInSet : CandidateSet
             return;
         }
 
+        // Every row of fixed width probed, a null one's bytes some value, then the nulls marked a word at a time.
         byte miss = _miss;
-        bool allValid = mask.AllValid;
         for (int i = 0; i < destination.Length; i++)
         {
-            if (!allValid && !mask.IsValid(i))
-            {
-                destination[i] = Trilean.Unknown;
-                continue;
-            }
-
             destination[i] = Holds(values.Slice(i * width, width)) ? Trilean.True : miss;
         }
+
+        ComparisonKernels.MarkNulls(mask, destination);
     }
 
     /// <summary>
@@ -373,15 +360,8 @@ internal sealed class BytesInSet : CandidateSet
         ref byte rows = ref MemoryMarshal.GetReference(values);
         ref ulong slots = ref MemoryMarshal.GetArrayDataReference(_slots);
         int tableMask = _mask;
-        bool allValid = mask.AllValid;
         for (int i = 0; i < destination.Length; i++)
         {
-            if (!allValid && !mask.IsValid(i))
-            {
-                destination[i] = Trilean.Unknown;
-                continue;
-            }
-
             ref byte row = ref Unsafe.Add(ref rows, (nint)i * 16);
             ulong low = Unsafe.ReadUnaligned<ulong>(ref row);
             ulong high = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref row, 8));
@@ -392,6 +372,8 @@ internal sealed class BytesInSet : CandidateSet
                 (IsCandidate16(slot, hash, low, high) || AfterCollision(values.Slice(i * 16, 16), hash, at));
             destination[i] = holds ? Trilean.True : miss;
         }
+
+        ComparisonKernels.MarkNulls(mask, destination);
     }
 
     /// <summary>Whether the candidate in <paramref name="slot"/> is the sixteen bytes of <paramref name="low"/> and <paramref name="high"/>.</summary>
@@ -415,19 +397,8 @@ internal sealed class BytesInSet : CandidateSet
     }
 
     /// <summary>A miss for every valid row and unknown for a null one.</summary>
-    private static void FillMisses(ValidityMask mask, byte miss, Span<byte> destination)
-    {
-        if (mask.AllValid)
-        {
-            Trilean.Fill(destination, miss);
-            return;
-        }
-
-        for (int i = 0; i < destination.Length; i++)
-        {
-            destination[i] = mask.IsValid(i) ? miss : Trilean.Unknown;
-        }
-    }
+    private static void FillMisses(ValidityMask mask, byte miss, Span<byte> destination) =>
+        ComparisonKernels.FillValid(mask, miss, destination);
 
     /// <summary>Whether <paramref name="value"/> is a candidate.</summary>
     /// <remarks>

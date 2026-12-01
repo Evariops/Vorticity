@@ -92,6 +92,20 @@ internal sealed class DistinctPairs<TValue>
     internal bool Add(int group, TValue value) => Add(group, value, chained: true);
 
     /// <summary>
+    /// Adds the pairs (<c>groups[i]</c>, <c>values[i]</c>), each new one counted at its group in <paramref name="counts"/>.
+    /// </summary>
+    internal void AddMany(ReadOnlySpan<int> groups, ReadOnlySpan<TValue> values, Span<long> counts)
+    {
+        for (int i = 0; i < groups.Length; i++)
+        {
+            if (Add(groups[i], values[i], chained: true))
+            {
+                counts[groups[i]]++;
+            }
+        }
+    }
+
+    /// <summary>
     /// Adds the pair (<paramref name="group"/>, <paramref name="value"/>) to a table that only counts them, its groups' chains
     /// not kept: no room for them asked (<see cref="EnsureGroups"/>), and no pair of it walked by its group after; whether it
     /// was new.

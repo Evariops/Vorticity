@@ -310,14 +310,17 @@ internal static class VariantEncoding
         Visit(ref visits);
     }
 
-    /// <summary>Adds every key the objects of <paramref name="value"/> use to <paramref name="keys"/>.</summary>
-    internal static void CollectKeys(ReadOnlySpan<byte> metadata, ReadOnlySpan<byte> value, SortedSet<byte[]> keys)
+    /// <summary>
+    /// Adds every key the objects of <paramref name="value"/> use to <paramref name="keys"/>, sorted by bytes and unique:
+    /// a key already there found by its bytes, and copied only where it is new.
+    /// </summary>
+    internal static void CollectKeys(ReadOnlySpan<byte> metadata, ReadOnlySpan<byte> value, List<byte[]> keys)
     {
         int visits = value.Length;
         CollectKeys(metadata, value, keys, ref visits, depth: 1);
     }
 
-    private static void CollectKeys(ReadOnlySpan<byte> metadata, ReadOnlySpan<byte> value, SortedSet<byte[]> keys, ref int visits, int depth)
+    private static void CollectKeys(ReadOnlySpan<byte> metadata, ReadOnlySpan<byte> value, List<byte[]> keys, ref int visits, int depth)
     {
         Enter(ref visits, depth);
         VariantKind kind = VariantScalar.KindOf(value);
@@ -332,57 +335,235 @@ internal static class VariantEncoding
         {
             if (kind == VariantKind.Object)
             {
-                // The set orders by bytes, so a key already in it is not added twice.
-                _ = keys.Add(dictionary[nested.IdAt(i)].ToArray());
+                AddKey(keys, dictionary[nested.IdAt(i)]);
             }
 
             CollectKeys(metadata, nested.ValueAt(i), keys, ref visits, depth + 1);
         }
     }
 
-    /// <summary>
-    /// <paramref name="value"/>, read under <paramref name="metadata"/>, written again under the
-    /// dictionary <paramref name="keys"/>, which holds every key it uses.
-    /// </summary>
-    internal static byte[] Rewrite(ReadOnlySpan<byte> metadata, ReadOnlySpan<byte> value, List<byte[]> keys)
+    /// <summary>Adds <paramref name="key"/> to the sorted, unique <paramref name="keys"/> where it is not there yet.</summary>
+    internal static void AddKey(List<byte[]> keys, ReadOnlySpan<byte> key)
     {
-        int visits = value.Length;
-        return Rewrite(metadata, value, keys, ref visits, depth: 1);
+        int at = FindKey(keys, key);
+        if (at < 0)
+        {
+            keys.Insert(~at, key.ToArray());
+        }
     }
 
-    private static byte[] Rewrite(ReadOnlySpan<byte> metadata, ReadOnlySpan<byte> value, List<byte[]> keys, ref int visits, int depth)
+    /// <summary>The index of <paramref name="key"/> in the sorted <paramref name="keys"/>, or its complement where it would go.</summary>
+    internal static int FindKey(List<byte[]> keys, ReadOnlySpan<byte> key)
     {
-        Enter(ref visits, depth);
-        VariantKind kind = VariantScalar.KindOf(value);
-        if (kind == VariantKind.Array)
+        int low = 0;
+        int high = keys.Count - 1;
+        while (low <= high)
         {
-            VariantNested array = VariantNested.Read(value);
-            List<byte[]> elements = new(array.Count);
-            for (int i = 0; i < array.Count; i++)
+            int middle = low + ((high - low) >> 1);
+            int order = keys[middle].AsSpan().SequenceCompareTo(key);
+            if (order == 0)
             {
-                elements.Add(Rewrite(metadata, array.ValueAt(i), keys, ref visits, depth + 1));
+                return middle;
             }
 
-            return Array(elements);
+            if (order < 0)
+            {
+                low = middle + 1;
+            }
+            else
+            {
+                high = middle - 1;
+            }
         }
 
-        if (kind != VariantKind.Object)
+        return ~low;
+    }
+
+    /// <summary>
+    /// Variant values written again under one dictionary, into one buffer of the pool: each node appended once its
+    /// children are, as its header and their bytes copied after it, and named by where it lies, so that a composition
+    /// makes an array for its whole value alone, where it made one, and a list, for every node.
+    /// </summary>
+    internal ref struct Composer
+    {
+        private byte[] _buffer;
+        private int _length;
+
+        internal Composer(int capacity) => _buffer = VortexBytePool.Instance.Rent(Math.Max(capacity, 256));
+
+        /// <summary>The bytes of a node written.</summary>
+        internal readonly ReadOnlySpan<byte> Bytes((int Start, int Length) node) => _buffer.AsSpan(node.Start, node.Length);
+
+        /// <summary>Gives the buffer back.</summary>
+        public void Dispose()
         {
-            return value[..ParquetVariant.SizeOf(value)].ToArray();
+            VortexBytePool.Instance.Return(_buffer);
+            _buffer = [];
         }
 
-        VariantNested nested = VariantNested.Read(value);
-        VariantDictionary dictionary = VariantDictionary.Read(metadata);
-        List<(int Id, byte[] Value)> fields = new(nested.Count);
-        for (int i = 0; i < nested.Count; i++)
+        /// <summary>
+        /// <paramref name="value"/>, read under <paramref name="metadata"/>, written again under the dictionary
+        /// <paramref name="keys"/>, which holds every key it uses; where it lies.
+        /// </summary>
+        internal (int Start, int Length) Rewrite(ReadOnlySpan<byte> metadata, ReadOnlySpan<byte> value, List<byte[]> keys)
         {
-            int id = keys.BinarySearch(dictionary[nested.IdAt(i)].ToArray(), KeyOrder);
-            fields.Add((id, Rewrite(metadata, nested.ValueAt(i), keys, ref visits, depth + 1)));
+            int visits = value.Length;
+            return Rewrite(metadata, value, keys, ref visits, depth: 1);
         }
 
-        // The new ids follow the keys' order, which is the order the fields are written in.
-        fields.Sort(static (a, b) => a.Id.CompareTo(b.Id));
-        return Object(fields);
+        private (int Start, int Length) Rewrite(ReadOnlySpan<byte> metadata, ReadOnlySpan<byte> value, List<byte[]> keys, ref int visits, int depth)
+        {
+            Enter(ref visits, depth);
+            VariantKind kind = VariantScalar.KindOf(value);
+            if (kind is not (VariantKind.Object or VariantKind.Array))
+            {
+                ReadOnlySpan<byte> scalar = value[..ParquetVariant.SizeOf(value)];
+                int start = _length;
+                scalar.CopyTo(Append(scalar.Length));
+                return (start, scalar.Length);
+            }
+
+            VariantNested nested = VariantNested.Read(value);
+            int count = nested.Count;
+            Block<(int Id, int Start, int Length)> rented = count > 32 ? Blocks.Rent<(int, int, int)>(count) : default;
+            Span<(int Id, int Start, int Length)> children = count <= 32 ? stackalloc (int, int, int)[count] : rented.AsSpan()[..count];
+            try
+            {
+                VariantDictionary dictionary = kind == VariantKind.Object ? VariantDictionary.Read(metadata) : default;
+                for (int i = 0; i < count; i++)
+                {
+                    int id = kind == VariantKind.Object ? FindKey(keys, dictionary[nested.IdAt(i)]) : 0;
+                    (int start, int length) = Rewrite(metadata, nested.ValueAt(i), keys, ref visits, depth + 1);
+                    children[i] = (id, start, length);
+                }
+
+                if (kind == VariantKind.Array)
+                {
+                    return Array(children);
+                }
+
+                // The new ids follow the keys' order, which is the order the fields are written in.
+                for (int i = 1; i < count; i++)
+                {
+                    (int Id, int Start, int Length) field = children[i];
+                    int j = i - 1;
+                    for (; j >= 0 && children[j].Id > field.Id; j--)
+                    {
+                        children[j + 1] = children[j];
+                    }
+
+                    children[j + 1] = field;
+                }
+
+                return Object(children);
+            }
+            finally
+            {
+                Blocks.Return(rented);
+            }
+        }
+
+        /// <summary>A node of <paramref name="bytes"/> as they are: a scalar a caller holds.</summary>
+        internal (int Start, int Length) Scalar(ReadOnlySpan<byte> bytes)
+        {
+            int start = _length;
+            bytes.CopyTo(Append(bytes.Length));
+            return (start, bytes.Length);
+        }
+
+        /// <summary>An array of the nodes <paramref name="elements"/>, written, as <see cref="VariantEncoding.Array"/> writes one.</summary>
+        internal (int Start, int Length) Array(scoped ReadOnlySpan<(int Id, int Start, int Length)> elements)
+        {
+            int count = elements.Length;
+            int size = 0;
+            foreach ((_, _, int length) in elements)
+            {
+                size = checked(size + length);
+            }
+
+            int countWidth = count > 0xFF ? 4 : 1;
+            int offsetWidth = ParquetVariant.WidthOf((uint)size);
+            int total = checked(1 + countWidth + ((count + 1) * offsetWidth) + size);
+            int start = _length;
+            Span<byte> result = Append(total);
+            result[0] = (byte)(((((countWidth == 4 ? 1 : 0) << 2) | (offsetWidth - 1)) << 2) | ParquetVariant.BasicArray);
+            int at = 1;
+            ParquetVariant.Put(result, ref at, (uint)count, countWidth);
+            int offset = 0;
+            foreach ((_, _, int length) in elements)
+            {
+                ParquetVariant.Put(result, ref at, (uint)offset, offsetWidth);
+                offset += length;
+            }
+
+            ParquetVariant.Put(result, ref at, (uint)offset, offsetWidth);
+            foreach ((_, int from, int length) in elements)
+            {
+                _buffer.AsSpan(from, length).CopyTo(result[at..]);
+                at += length;
+            }
+
+            return (start, total);
+        }
+
+        /// <summary>An object of the nodes <paramref name="fields"/>, sorted by id, written as <see cref="VariantEncoding.Object"/> writes one.</summary>
+        internal (int Start, int Length) Object(scoped ReadOnlySpan<(int Id, int Start, int Length)> fields)
+        {
+            int count = fields.Length;
+            int maxId = 0;
+            int size = 0;
+            foreach ((int id, _, int length) in fields)
+            {
+                maxId = Math.Max(maxId, id);
+                size = checked(size + length);
+            }
+
+            int countWidth = count > 0xFF ? 4 : 1;
+            int idWidth = ParquetVariant.WidthOf((uint)maxId);
+            int offsetWidth = ParquetVariant.WidthOf((uint)size);
+            int total = checked(1 + countWidth + (count * idWidth) + ((count + 1) * offsetWidth) + size);
+            int start = _length;
+            Span<byte> result = Append(total);
+            result[0] = (byte)(((((countWidth == 4 ? 1 : 0) << 4) | ((idWidth - 1) << 2) | (offsetWidth - 1)) << 2) | ParquetVariant.BasicObject);
+            int at = 1;
+            ParquetVariant.Put(result, ref at, (uint)count, countWidth);
+            foreach ((int id, _, _) in fields)
+            {
+                ParquetVariant.Put(result, ref at, (uint)id, idWidth);
+            }
+
+            int offset = 0;
+            foreach ((_, _, int length) in fields)
+            {
+                ParquetVariant.Put(result, ref at, (uint)offset, offsetWidth);
+                offset += length;
+            }
+
+            ParquetVariant.Put(result, ref at, (uint)offset, offsetWidth);
+            foreach ((_, int from, int length) in fields)
+            {
+                _buffer.AsSpan(from, length).CopyTo(result[at..]);
+                at += length;
+            }
+
+            return (start, total);
+        }
+
+        /// <summary><paramref name="count"/> bytes at the buffer's end, the buffer grown into a larger one of the pool where it is full.</summary>
+        private Span<byte> Append(int count)
+        {
+            if (_buffer.Length - _length < count)
+            {
+                byte[] larger = VortexBytePool.Instance.Rent(Math.Max(checked(_length + count), _buffer.Length * 2));
+                _buffer.AsSpan(0, _length).CopyTo(larger);
+                VortexBytePool.Instance.Return(_buffer);
+                _buffer = larger;
+            }
+
+            Span<byte> span = _buffer.AsSpan(_length, count);
+            _length += count;
+            return span;
+        }
     }
 
     /// <summary>The value of key <paramref name="name"/> in the object <paramref name="value"/>, or false when it has no such key.</summary>

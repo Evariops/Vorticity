@@ -291,9 +291,14 @@ internal sealed class VariantFieldExpr : FieldExpr
             return shared;
         }
 
+        bool hasValues = values.Validity.Kind != ValidityKind.AllInvalid;
+        if (!hasValues && Converted(arena, typed) is int converted)
+        {
+            return converted;
+        }
+
         ReadOnlySpan<ulong> valueValid = ArenaWords.Validity(arena, valueIndex);
         ReadOnlySpan<ulong> typedValid = ArenaWords.Validity(arena, typedIndex);
-        bool hasValues = values.Validity.Kind != ValidityKind.AllInvalid;
         ReadOnlySpan<byte> valueViews = hasValues ? values.Views.Span : default;
         Output output = new(arena, Read, rows);
         Span<byte> scratch = stackalloc byte[ShortString + 1];
@@ -348,6 +353,44 @@ internal sealed class VariantFieldExpr : FieldExpr
 
             case VariantRead.AsBool when typed.Kind == CanonicalKind.Bool:
                 return arena.AddBool(BoolType, typed.Length, typed.Validity, typed.Bits, typed.BitOffset);
+            default:
+                return null;
+        }
+    }
+
+    /// <summary>
+    /// The typed column read as a whole with a conversion, where no row holds a value of another class: a conversion of
+    /// integers to integers, or of doubles to doubles, the column itself, its buffers shared; of integers to doubles, each
+    /// the double nearest, a column made at once. Each row read, encoded as the variant it stands for and decoded took
+    /// tens of nanoseconds. Null for any other read, or another typed column.
+    /// </summary>
+    private int? Converted(CanonicalArena arena, in CanonicalNode typed)
+    {
+        if (typed.Kind != CanonicalKind.Primitive)
+        {
+            return null;
+        }
+
+        switch (Read)
+        {
+            case VariantRead.ToInt64 when typed.PType == PType.I64:
+                return arena.AddPrimitive(Int64Type, typed.Length, typed.Validity, PType.I64, typed.Values);
+            case VariantRead.ToDouble or VariantRead.AsDouble when typed.PType == PType.F64:
+                return arena.AddPrimitive(DoubleType, typed.Length, typed.Validity, PType.F64, typed.Values);
+            case VariantRead.ToDouble when typed.PType == PType.I64:
+            {
+                int rows = typed.Length;
+                VortexBuffer doubles = arena.AllocateUninitialized(Math.Max(rows * sizeof(double), sizeof(double)), 64, out Span<byte> into);
+                ReadOnlySpan<long> integers = MemoryMarshal.Cast<byte, long>(typed.Values.Span)[..rows];
+                Span<double> numbers = MemoryMarshal.Cast<byte, double>(into)[..rows];
+                for (int row = 0; row < rows; row++)
+                {
+                    numbers[row] = integers[row];
+                }
+
+                return arena.AddPrimitive(DoubleType, rows, typed.Validity, PType.F64, doubles);
+            }
+
             default:
                 return null;
         }

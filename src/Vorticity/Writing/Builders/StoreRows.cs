@@ -139,6 +139,40 @@ internal static class StoreRows
                 throw new NotSupportedException($"The lists of {rows} rows name {total:N0} elements together, past what one store holds.");
             }
 
+            // Lists back to back in row order, the ordinary shape of a decoded list view: their elements one range, appended at
+            // once as a window of the elements, where each element took an index and a take.
+            long first = -1;
+            long end = 0;
+            bool contiguous = true;
+            for (int r = 0; r < rows && contiguous; r++)
+            {
+                int count = counts[r];
+                if (count == 0)
+                {
+                    continue;
+                }
+
+                if (first < 0)
+                {
+                    first = offsets[r];
+                    end = first;
+                }
+
+                contiguous = offsets[r] == end;
+                end += count;
+            }
+
+            if (contiguous)
+            {
+                if (total > 0)
+                {
+                    Append(list.Elements, arena, Vorticity.Layouts.CanonicalSlice.Slice(arena, elements, checked((int)first), (int)total), validated);
+                }
+
+                list.AppendLists(counts.AsSpan(0, rows), valid);
+                return;
+            }
+
             // The elements gathered a window of them at a time, in their order: views that overlap name elements many times
             // over, and an index for each of them at once was gigabytes rented before a single element was read.
             indices = Blocks.Rent<int>((int)Math.Clamp(total, 1, GatherWindow));

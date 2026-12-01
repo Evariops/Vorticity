@@ -357,8 +357,8 @@ internal sealed partial class GroupCore
                         cancellationToken.ThrowIfCancellationRequested();
                         int entries = (int)Math.Min(perPage, left);
                         int bytes = entries * entryBytes;
-                        await _scratch!.ReadAsync(offset, Page().AsMemory(0, bytes), cancellationToken).ConfigureAwait(false);
-                        _page.AsSpan(0, bytes).CopyTo(MemoryMarshal.AsBytes(_words.AsSpan()));
+                        // Read into the words the batch is applied from, where they lie: no copy of the page.
+                        await _scratch!.ReadAsync(offset, _words.Bytes.AsMemory(0, bytes), cancellationToken).ConfigureAwait(false);
                         PartBatch batch = new PartBatch(_words, 0, entries) { Count = entries };
                         Pend(entries);
                         applier.Apply(part, batch, burst: false);

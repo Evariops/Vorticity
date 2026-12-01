@@ -219,6 +219,13 @@ public sealed class DeltaEncodingTests
     [InlineData(2)]
     [InlineData(12)]
     [InlineData(16)]
+    [InlineData(1)]
+    [InlineData(3)]
+    [InlineData(5)]
+    [InlineData(15)]
+    [InlineData(17)]
+    [InlineData(32)]
+    [InlineData(37)]
     public void SplitsAndGathersStreamsAtEveryWidth(int width)
     {
         foreach (int count in Counts)
@@ -268,6 +275,12 @@ public sealed class DeltaEncodingTests
             int rest = DeltaByteArrays.Prefixes(data, lengths, prefixes, suffixes);
             byte[] encoded = new byte[DeltaByteArrays.SizePrefixes(prefixes, suffixes, rest)];
             DeltaByteArrays.EncodePrefixes(data, lengths, prefixes, suffixes, encoded);
+
+            // Each prefix the longest the value shares with the one before it, not only one that rebuilds it.
+            for (int i = 0; i < count; i++)
+            {
+                Assert.Equal(i == 0 ? 0 : values[i].AsSpan().CommonPrefixLength(values[i - 1]), prefixes[i]);
+            }
 
             foreach (int slack in (int[])[0, DeltaByteArrays.RebuildSlack])
             {

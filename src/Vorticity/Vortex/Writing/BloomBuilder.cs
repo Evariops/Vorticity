@@ -550,14 +550,35 @@ internal sealed class BloomBuilder : IndexBuilder
         bool checks = capacity > 0 && AutoShare > 0 && BlockRows > 0;
         int end = start + count;
         int row = start;
-        bool inline = hash == BloomHash.XxHash3 && allValid && width <= 16;
+        bool inline = hash == BloomHash.XxHash3 && width <= 16;
         Span<ulong> hashes = stackalloc ulong[CheckStride];
         while (row < end)
         {
             int stop = Math.Min(end, row + CheckStride);
-            if (inline)
+            if (inline && allValid)
             {
                 HashRows(values, width, row, stop, block, hashes);
+                row = stop;
+            }
+            else if (inline)
+            {
+                // Every row of the stride hashed in a batch, then the valid rows' hashes kept a word of validity at a time: a
+                // column with a bitmap hashed each valid row alone, by the general hash.
+                Span<ulong> stride = hashes[..(stop - row)];
+                XxHash3Fixed.HashRows(values, width, row, stop, stride);
+                int kept = 0;
+                for (int at = 0; at < stride.Length; at += 64)
+                {
+                    ulong valid = Word(in own, row + at) & Word(in wrapper, row + at);
+                    int words = Math.Min(64, stride.Length - at);
+                    for (int j = 0; j < words; j++)
+                    {
+                        stride[kept] = stride[at + j];
+                        kept += (int)((valid >> j) & 1);
+                    }
+                }
+
+                block.AddRange(stride[..kept]);
                 row = stop;
             }
 
@@ -578,6 +599,10 @@ internal sealed class BloomBuilder : IndexBuilder
             }
         }
     }
+
+    /// <summary>Sixty-four rows' validity from <paramref name="row"/> on, a bit each: all set for a mask of no null.</summary>
+    private static ulong Word(in ValidityMask mask, int row) =>
+        mask.AllValid ? ulong.MaxValue : mask.AllInvalid ? 0 : Arrays.Decoders.Canonical.BitWords.Load(mask.Bits, mask.BitOffset + row);
 
     /// <summary>
     /// Gathers <paramref name="value"/> unless it is a recent hash, which the set holds already or

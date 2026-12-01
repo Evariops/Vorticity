@@ -393,6 +393,19 @@ internal sealed class SegmentRequestSet : IDisposable
     /// </summary>
     internal int CacheHits => _cacheHits;
 
+    /// <summary>
+    /// <see cref="SetSharedResult"/> for an owner whose reference the caller took for the slot already: a cache's, which
+    /// takes it with <see cref="SegmentOwner.TryRetain"/> because another thread may let the owner go meanwhile.
+    /// </summary>
+    internal void SetRetainedResult(int slot, SegmentOwner owner, VortexBuffer buffer)
+    {
+        CheckFillable(slot);
+        CheckLength(slot, buffer.Length);
+        _owners[slot] = owner;
+        _buffers[slot] = buffer;
+        _states[slot] = StatePending;
+    }
+
     /// <summary>Records that the cache filled one slot of the read in flight.</summary>
     internal void NoteCacheHit() => _cacheHits++;
 

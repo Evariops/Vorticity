@@ -2086,26 +2086,24 @@ internal sealed partial class ColumnChunkReader : IDisposable
         {
             Cut(values.Span, Slots(page, Sized(rows,CanonicalSupport.ViewSize)).WritableSpan, valid);
         }
+        else if (cut is null)
+        {
+            // Cut into the page's last slots and spread in place.
+            Span<byte> into = Slots(page, Sized(rows,CanonicalSupport.ViewSize)).WritableSpan;
+            Cut(values.Span, into.Slice((rows - valid) * CanonicalSupport.ViewSize, valid * CanonicalSupport.ViewSize), valid);
+            ValidRows.SpreadFromTail(into, ValidityMask.Bitmap(page.Validity.Buffer.Span, 0), rows, valid, CanonicalSupport.ViewSize, Encoding);
+        }
         else
         {
             Span<byte> into = Slots(page, Sized(rows,CanonicalSupport.ViewSize)).WritableSpan;
-            BlockOwner dense = cut ?? _account.Rent(Math.Max(valid, 1) * CanonicalSupport.ViewSize, 64);
             try
             {
-                if (cut is null)
-                {
-                    Cut(values.Span, dense.WritableSpan, valid);
-                }
-                else
-                {
-                    Counters?.AddViewsAhead();
-                }
-
-                ValidRows.SpreadOver(dense.WritableSpan[..(valid * CanonicalSupport.ViewSize)], into, ValidityMask.Bitmap(page.Validity.Buffer.Span, 0), rows, CanonicalSupport.ViewSize, Encoding);
+                Counters?.AddViewsAhead();
+                ValidRows.SpreadOver(cut.WritableSpan[..(valid * CanonicalSupport.ViewSize)], into, ValidityMask.Bitmap(page.Validity.Buffer.Span, 0), rows, CanonicalSupport.ViewSize, Encoding);
             }
             finally
             {
-                dense.Dispose();
+                cut.Dispose();
             }
         }
 
@@ -2150,41 +2148,29 @@ internal sealed partial class ColumnChunkReader : IDisposable
             }
         }
 
-        Span<byte> dense = Dense(page, valid, out BlockOwner? spread);
-        try
-        {
-            IntegerNarrowing.Truncate(ints, _slot == sizeof(byte) ? PType.I8 : PType.I16, dense);
-            Spread(page, dense, spread);
-        }
-        finally
-        {
-            spread?.Dispose();
-        }
+        Span<byte> dense = Dense(page, valid);
+        IntegerNarrowing.Truncate(ints, _slot == sizeof(byte) ? PType.I8 : PType.I16, dense);
+        Spread(page, valid);
     }
 
     /// <summary>
-    /// Where <paramref name="valid"/> values of the slot's width are decoded: the page's own slots when
-    /// it holds no null, so that nothing is copied after; else a block of <paramref name="spread"/>,
-    /// which <see cref="Spread"/> spreads over the page's rows and the caller gives back.
+    /// Where <paramref name="valid"/> values of the slot's width are decoded: the page's slots, from the first when it
+    /// holds no null, so that nothing is copied after; else its last ones, which <see cref="Spread"/> spreads over the
+    /// page's rows in place, with no block between.
     /// </summary>
-    private Span<byte> Dense(Page page, int valid, out BlockOwner? spread)
+    private Span<byte> Dense(Page page, int valid)
     {
-        if (page.Validity is null)
-        {
-            spread = null;
-            return Slots(page, Sized(page.Rows, _slot)).WritableSpan[..(valid * _slot)];
-        }
-
-        spread = _account.Rent(Sized(Math.Max(valid, 1),_slot), 64);
-        return spread.WritableSpan[..(valid * _slot)];
+        int rows = page.Rows;
+        Span<byte> slots = Slots(page, Sized(rows, _slot)).WritableSpan;
+        return page.Validity is null ? slots[..(valid * _slot)] : slots.Slice((rows - valid) * _slot, valid * _slot);
     }
 
-    /// <summary>The values <see cref="Dense"/> gave a block for spread over the page's rows; nothing where they are its slots.</summary>
-    private void Spread(Page page, ReadOnlySpan<byte> dense, BlockOwner? spread)
+    /// <summary>The values <see cref="Dense"/> placed in the page's last slots spread over its rows; nothing where they are its first.</summary>
+    private void Spread(Page page, int valid)
     {
-        if (spread is not null)
+        if (page.Validity is not null)
         {
-            Place(page, dense);
+            ValidRows.SpreadFromTail(page.Slots!.WritableSpan, ValidityMask.Bitmap(page.Validity.Buffer.Span, 0), page.Rows, valid, _slot, Encoding);
         }
     }
 
@@ -2204,46 +2190,39 @@ internal sealed partial class ColumnChunkReader : IDisposable
             }
         }
 
-        Span<byte> wide = Dense(page, valid, out BlockOwner? spread);
-        try
+        Span<byte> wide = Dense(page, valid);
+        if (_width > 0)
         {
-            if (_width > 0)
+            BigEndianDecimals.WidenFixed(source, _width, wide, _slot, valid);
+        }
+        else
+        {
+            int position = 0;
+            for (int i = 0; i < valid; i++)
             {
-                BigEndianDecimals.WidenFixed(source, _width, wide, _slot, valid);
-            }
-            else
-            {
-                int position = 0;
-                for (int i = 0; i < valid; i++)
+                if (source.Length - position < sizeof(int))
                 {
-                    if (source.Length - position < sizeof(int))
-                    {
-                        ParquetThrow.Format($"A decimal of '{Name}' runs past its page.");
-                    }
-
-                    int length = BinaryPrimitives.ReadInt32LittleEndian(source[position..]);
-                    position += sizeof(int);
-                    if (length < 0 || length > source.Length - position)
-                    {
-                        ParquetThrow.Format($"A decimal of '{Name}' runs past its page.");
-                    }
-
-                    BigEndianDecimals.Widen(source, position, length, wide.Slice(i * _slot, _slot));
-                    position += length;
+                    ParquetThrow.Format($"A decimal of '{Name}' runs past its page.");
                 }
 
-                if (position != source.Length)
+                int length = BinaryPrimitives.ReadInt32LittleEndian(source[position..]);
+                position += sizeof(int);
+                if (length < 0 || length > source.Length - position)
                 {
-                    ParquetThrow.Format($"A page of '{Name}' holds bytes past its {valid} decimals.");
+                    ParquetThrow.Format($"A decimal of '{Name}' runs past its page.");
                 }
+
+                BigEndianDecimals.Widen(source, position, length, wide.Slice(i * _slot, _slot));
+                position += length;
             }
 
-            Spread(page, wide, spread);
+            if (position != source.Length)
+            {
+                ParquetThrow.Format($"A page of '{Name}' holds bytes past its {valid} decimals.");
+            }
         }
-        finally
-        {
-            spread?.Dispose();
-        }
+
+        Spread(page, valid);
     }
 
     /// <summary>
@@ -2253,28 +2232,21 @@ internal sealed partial class ColumnChunkReader : IDisposable
     /// </summary>
     private void Widen(Page page, ReadOnlySpan<byte> heap, ReadOnlySpan<int> lengths, int valid)
     {
-        Span<byte> wide = Dense(page, valid, out BlockOwner? spread);
-        try
+        Span<byte> wide = Dense(page, valid);
+        int position = 0;
+        for (int i = 0; i < valid; i++)
         {
-            int position = 0;
-            for (int i = 0; i < valid; i++)
+            int length = lengths[i];
+            if (_width > 0 && length != _width)
             {
-                int length = lengths[i];
-                if (_width > 0 && length != _width)
-                {
-                    ParquetThrow.Format($"A decimal of '{Name}' takes {length} bytes where its type's length is {_width}.");
-                }
-
-                BigEndianDecimals.Widen(heap, position, length, wide.Slice(i * _slot, _slot));
-                position += length;
+                ParquetThrow.Format($"A decimal of '{Name}' takes {length} bytes where its type's length is {_width}.");
             }
 
-            Spread(page, wide, spread);
+            BigEndianDecimals.Widen(heap, position, length, wide.Slice(i * _slot, _slot));
+            position += length;
         }
-        finally
-        {
-            spread?.Dispose();
-        }
+
+        Spread(page, valid);
     }
 
     /// <summary>Dense values of the slot's width copied into the page's slots, spread over its rows when it has a null.</summary>
@@ -2312,7 +2284,7 @@ internal sealed partial class ColumnChunkReader : IDisposable
 
             ulong values = BitWords.Load(dense, taken) & BitWords.Mask(set);
             ulong word;
-            if (Bmi2.X64.IsSupported)
+            if (Vorticity.Arrays.Kernels.FastBitDeposits.IsSupported)
             {
                 word = Bmi2.X64.ParallelBitDeposit(values, mask);
             }
@@ -2453,6 +2425,23 @@ internal sealed partial class ColumnChunkReader : IDisposable
             return;
         }
 
+        if (_form != LeafForm.Narrowed && _slot == width)
+        {
+            // Into the page's slots, its last ones where it holds a null, spread in place.
+            Span<byte> slots = Dense(page, valid);
+            if (wide)
+            {
+                DeltaBinaryPacked.Decode64(source, MemoryMarshal.Cast<byte, long>(slots));
+            }
+            else
+            {
+                DeltaBinaryPacked.Decode32(source, MemoryMarshal.Cast<byte, int>(slots));
+            }
+
+            Spread(page, valid);
+            return;
+        }
+
         BlockOwner dense = _account.Rent(Sized(Math.Max(valid, 1),width), 64);
         try
         {
@@ -2576,6 +2565,14 @@ internal sealed partial class ColumnChunkReader : IDisposable
             return;
         }
 
+        if (kept && _slot == _width)
+        {
+            // Into the page's last slots, spread in place.
+            ByteStreamSplit.Decode(source, _width, Dense(page, valid));
+            Spread(page, valid);
+            return;
+        }
+
         BlockOwner dense = _account.Rent(Sized(Math.Max(valid, 1),_width), 64);
         try
         {
@@ -2613,9 +2610,11 @@ internal sealed partial class ColumnChunkReader : IDisposable
         BlockOwner? dense = null;
         try
         {
+            // Into the page's slots, its last ones where it holds a null, spread in place.
+            bool inPlace = page.Validity is null || _slot == width;
             Span<byte> into = page.Validity is null
                 ? Slots(page, Sized(rows,width)).WritableSpan[..(rows * width)]
-                : (dense = _account.Rent(Sized(Math.Max(valid, 1),width), 64)).WritableSpan[..(valid * width)];
+                : inPlace ? Dense(page, valid) : (dense = _account.Rent(Sized(Math.Max(valid, 1),width), 64)).WritableSpan[..(valid * width)];
             if (wide)
             {
                 Encodings.Alp.Decode(source, MemoryMarshal.Cast<byte, double>(into), MemoryMarshal.Cast<byte, ulong>(scratch.WritableSpan));
@@ -2628,6 +2627,10 @@ internal sealed partial class ColumnChunkReader : IDisposable
             if (dense is not null)
             {
                 Place(page, into);
+            }
+            else
+            {
+                Spread(page, valid);
             }
         }
         finally
@@ -2679,27 +2682,21 @@ internal sealed partial class ColumnChunkReader : IDisposable
         int rows = page.Rows;
         BlockOwner views = Slots(page, Sized(rows,CanonicalSupport.ViewSize));
         Span<byte> into = views.WritableSpan;
-        BlockOwner? dense = page.Validity is null ? null : _account.Rent(Math.Max(valid, 1) * CanonicalSupport.ViewSize, 64);
+
+        // Where the page holds a null, the views are cut into its last slots and spread in place.
+        Span<byte> cut = page.Validity is null ? into : into.Slice((rows - valid) * CanonicalSupport.ViewSize, valid * CanonicalSupport.ViewSize);
         try
         {
-            Span<byte> cut = dense is null ? into : dense.WritableSpan[..(valid * CanonicalSupport.ViewSize)];
-            try
-            {
-                ViewKernels.BuildFromLengths(MemoryMarshal.AsBytes(lengths), PType.I32, default, heap.Span, cut, valid, requireUtf8: _form == LeafForm.Utf8);
-            }
-            catch (VortexFormatException invalid)
-            {
-                throw new ParquetFormatException($"A value of the text column '{Name}' is not UTF-8.", invalid);
-            }
-
-            if (dense is not null)
-            {
-                ValidRows.SpreadOver(cut, into, ValidityMask.Bitmap(page.Validity!.Buffer.Span, 0), rows, CanonicalSupport.ViewSize, Encoding);
-            }
+            ViewKernels.BuildFromLengths(MemoryMarshal.AsBytes(lengths), PType.I32, default, heap.Span, cut, valid, requireUtf8: _form == LeafForm.Utf8);
         }
-        finally
+        catch (VortexFormatException invalid)
         {
-            dense?.Dispose();
+            throw new ParquetFormatException($"A value of the text column '{Name}' is not UTF-8.", invalid);
+        }
+
+        if (page.Validity is not null)
+        {
+            ValidRows.SpreadFromTail(into, ValidityMask.Bitmap(page.Validity.Buffer.Span, 0), rows, valid, CanonicalSupport.ViewSize, Encoding);
         }
     }
 
@@ -2851,11 +2848,16 @@ internal sealed partial class ColumnChunkReader : IDisposable
         }
 
         int width = source[0];
-        BlockOwner codes = _account.Rent(Sized(valid, sizeof(uint)), 64);
+
+        // The core keeps a dictionary over booleans, primitives, decimals and views; a fixed-size
+        // list of bytes is gathered. Codes kept are decoded into the last of a code per row, and
+        // spread over the rows in place.
+        bool keep = KeepEncodings && _form is not (LeafForm.Bool or LeafForm.FixedBytes or LeafForm.Null);
+        BlockOwner? codes = _account.Rent(Sized(keep ? rows : valid, sizeof(uint)), 64);
         BlockOwner? dense = null;
         try
         {
-            Span<uint> span = MemoryMarshal.Cast<byte, uint>(codes.WritableSpan)[..valid];
+            Span<uint> span = MemoryMarshal.Cast<byte, uint>(codes.WritableSpan).Slice(keep ? rows - valid : 0, valid);
             if (width == 0)
             {
                 span.Clear();
@@ -2865,11 +2867,10 @@ internal sealed partial class ColumnChunkReader : IDisposable
                 new RleHybridDecoder(width).Read(source[1..], span);
             }
 
-            // The core keeps a dictionary over booleans, primitives, decimals and views; a fixed-size
-            // list of bytes is gathered.
-            if (KeepEncodings && _form is not (LeafForm.Bool or LeafForm.FixedBytes or LeafForm.Null))
+            if (keep)
             {
-                Keep(page, span, dictionary.Rows);
+                Keep(page, codes, valid, dictionary.Rows);
+                codes = null;
                 return;
             }
 
@@ -2904,55 +2905,46 @@ internal sealed partial class ColumnChunkReader : IDisposable
                 return;
             }
 
+            // Gathered into the page's slots, its last ones where it holds a null, spread in place.
             ReadOnlySpan<byte> codeBytes = MemoryMarshal.AsBytes((ReadOnlySpan<uint>)span);
-            BlockOwner slots = Slots(page, Sized(rows,_slot));
-            Span<byte> target = page.Validity is null ? slots.WritableSpan : (dense = _account.Rent(valid * _slot, 64)).WritableSpan;
-            int bad = RowKernels.Gather(codeBytes, PType.U32, dictionary.Values.Span, _slot, dictionary.Rows, target[..(valid * _slot)], valid);
+            Span<byte> target = Dense(page, valid);
+            int bad = RowKernels.Gather(codeBytes, PType.U32, dictionary.Values.Span, _slot, dictionary.Rows, target, valid);
             if (bad >= 0)
             {
                 ParquetThrow.Format($"A code of '{Name}', {span[bad]}, passes its dictionary's {dictionary.Rows} entries.");
             }
 
-            if (page.Validity is not null)
-            {
-                Span<byte> into = slots.WritableSpan;
-                ValidRows.SpreadOver(target[..(valid * _slot)], into, ValidityMask.Bitmap(page.Validity.Buffer.Span, 0), rows, _slot, Encoding);
-            }
+            Spread(page, valid);
 
             // Gathered views point into the dictionary's bytes, which the chunk keeps.
             page.Data = dictionary.Data;
         }
         finally
         {
-            codes.Dispose();
+            codes?.Dispose();
             dense?.Dispose();
         }
     }
 
     /// <summary>
-    /// Keeps a dictionary-encoded page as a code per row: its <paramref name="dense"/> codes, one a value,
-    /// held to the dictionary's <paramref name="entries"/> and spread over its rows, a null one coding 0.
+    /// Keeps a dictionary-encoded page as a code per row: the <paramref name="valid"/> codes the last slots of
+    /// <paramref name="codes"/> hold, one a value, held to the dictionary's <paramref name="entries"/> and spread over its
+    /// rows in place, a null one coding 0. The page takes the block.
     /// </summary>
-    private void Keep(Page page, ReadOnlySpan<uint> dense, int entries)
+    private void Keep(Page page, BlockOwner codes, int valid, int entries)
     {
+        int rows = page.Rows;
+        Span<byte> into = codes.WritableSpan[..(rows * sizeof(uint))];
+        ReadOnlySpan<uint> dense = MemoryMarshal.Cast<byte, uint>(into).Slice(rows - valid, valid);
         int outside = RowKernels.FirstCodeOutside(dense, (uint)entries);
         if (outside >= 0)
         {
             ParquetThrow.Format($"A code of '{Name}', {dense[outside]}, passes its dictionary's {entries} entries.");
         }
 
-        int rows = page.Rows;
-        Cap((long)rows * sizeof(uint));
-        BlockOwner codes = _account.Rent(Math.Max(rows * sizeof(uint), 1), 64);
-        Span<byte> into = codes.WritableSpan[..(rows * sizeof(uint))];
-        ReadOnlySpan<byte> source = MemoryMarshal.AsBytes(dense);
-        if (page.Validity is null)
+        if (page.Validity is not null)
         {
-            source.CopyTo(into);
-        }
-        else
-        {
-            ValidRows.SpreadOver(source, into, ValidityMask.Bitmap(page.Validity.Buffer.Span, 0), rows, sizeof(uint), Encoding);
+            ValidRows.SpreadFromTail(into, ValidityMask.Bitmap(page.Validity.Buffer.Span, 0), rows, valid, sizeof(uint), Encoding);
         }
 
         page.Codes = codes;

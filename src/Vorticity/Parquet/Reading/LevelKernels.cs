@@ -312,7 +312,7 @@ internal static class LevelKernels
             return value;
         }
 
-        if (Bmi2.X64.IsSupported)
+        if (Vorticity.Arrays.Kernels.FastBitDeposits.IsSupported)
         {
             return Bmi2.X64.ParallelBitExtract(value, mask);
         }
@@ -368,7 +368,7 @@ internal static class LevelKernels
     /// <summary>The position of the set bit of <paramref name="mask"/> that <paramref name="n"/> set bits precede.</summary>
     private static int Select(uint mask, int n)
     {
-        if (Bmi2.IsSupported)
+        if (Vorticity.Arrays.Kernels.FastBitDeposits.IsSupported)
         {
             return BitOperations.TrailingZeroCount(Bmi2.ParallelBitDeposit(1u << n, mask));
         }

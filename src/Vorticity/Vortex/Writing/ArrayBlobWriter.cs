@@ -1634,22 +1634,8 @@ internal static class ArrayBlobWriter
                 }
             }
 
-            for (int i = 0; i < valid; i++)
-            {
-                switch (width)
-                {
-                    case 1:
-                        into[i] = (byte)positions[i];
-                        break;
-                    case 2:
-                        BinaryPrimitives.WriteUInt16LittleEndian(into[(i * 2)..], (ushort)positions[i]);
-                        break;
-                    default:
-                        BinaryPrimitives.WriteUInt32LittleEndian(into[(i * 4)..], (uint)positions[i]);
-                        break;
-                }
-            }
-
+            // The positions narrowed to their width on vectors, as the indices of a block are.
+            WriteIndices(positions[..valid], width, into);
             values = CanonicalFilter.Apply(arena, nodeIndex, positions[..valid]);
         }
         finally
@@ -2684,7 +2670,7 @@ internal static class ArrayBlobWriter
         }
 
         return Node(
-            blob, encodings, "vortex.variant"u8, VariantBytes(blob, DTypeProtobuf.Serialize(tree)), written, []);
+            blob, encodings, "vortex.variant"u8, VariantBytes(blob, tree), written, []);
     }
 
     /// <summary>
@@ -2758,11 +2744,10 @@ internal static class ArrayBlobWriter
         return true;
     }
 
-    private static ReadOnlySpan<byte> VariantBytes(Workspace blob, byte[] shreddedDType)
+    private static ReadOnlySpan<byte> VariantBytes(Workspace blob, DType shredded)
     {
         ref ProtoWriter writer = ref blob.Metadata();
-        VariantMetadata value = new VariantMetadata(shreddedDType);
-        VariantMetadata.Write(ref writer, in value);
+        VariantMetadata.WriteShredded(ref writer, shredded);
         return writer.WrittenSpan;
     }
 
@@ -3146,6 +3131,15 @@ internal static class ArrayBlobWriter
             Rented = false;
         }
 
+        private PendingBuffer(byte[] bytes, int offset, int length, int alignmentExponent)
+        {
+            _bytes = bytes;
+            Offset = offset;
+            Length = length;
+            AlignmentExponent = alignmentExponent;
+            Rented = false;
+        }
+
         private PendingBuffer(int length)
         {
             _zeros = true;
@@ -3171,6 +3165,13 @@ internal static class ArrayBlobWriter
 
         /// <summary>Whether <c>Write</c> must hand <see cref="Bytes"/> back to the pool.</summary>
         internal bool Rented { get; }
+
+        /// <summary>
+        /// The same bytes again, not rented: a buffer a blob names twice, whose bytes the first one gives back once the blob
+        /// has copied both (<see cref="ArrayBlobWriter.Assemble"/>, then <see cref="Workspace.Discard"/>). A view or zeros
+        /// are what they are.
+        /// </summary>
+        internal PendingBuffer Alias() => _bytes is null ? this : new PendingBuffer(_bytes, Offset, Length, AlignmentExponent);
 
         /// <summary>Writes the buffer into <paramref name="destination"/>, exactly <see cref="Length"/> bytes of it.</summary>
         internal void CopyTo(Span<byte> destination)
@@ -3417,7 +3418,7 @@ internal static class ArrayBlobWriter
         }
 
         private CanonicalArena? _leaves;
-        private VariantShredder.Shredding?[]? _shreddings;
+        private ShreddedState? _shredded;
 
         /// <summary>
         /// The arena a shredded chunk lays each of its typed columns out in, alone, while the blob writes it, and empties
@@ -3426,12 +3427,18 @@ internal static class ArrayBlobWriter
         internal CanonicalArena Leaves => _leaves ??= new CanonicalArena(64, Account);
 
         /// <summary>
+        /// The arena the node of a leaf of a shredded chunk written apart makes its dtypes in, emptied by each leaf: a lane
+        /// writes one leaf at a time, and nothing of a leaf's dtypes outlives it (<see cref="VariantShredder.Shredding.WriteLeafApart"/>).
+        /// </summary>
+        internal DTypeArena LeafTypes => (_shredded ??= new ShreddedState()).LeafTypes;
+
+        /// <summary>
         /// The nodes of shredding <paramref name="plan"/>, which the workspace keeps from one chunk it shreds to the next
         /// of the same plan: a few plans, a writer's variant columns, the one made longest ago giving its place.
         /// </summary>
         internal VariantShredder.Shredding Shredding(Types.Variants.VariantShredding plan)
         {
-            VariantShredder.Shredding?[] kept = _shreddings ??= new VariantShredder.Shredding?[4];
+            VariantShredder.Shredding?[] kept = (_shredded ??= new ShreddedState()).Kept;
             foreach (VariantShredder.Shredding? shredding in kept)
             {
                 if (shredding is not null && ReferenceEquals(shredding.Plan, plan))
@@ -3442,6 +3449,19 @@ internal static class ArrayBlobWriter
 
             kept.AsSpan(0, kept.Length - 1).CopyTo(kept.AsSpan(1));
             return kept[0] = new VariantShredder.Shredding(plan);
+        }
+
+        /// <summary>
+        /// What a workspace keeps for shredded chunks alone, made by the first it writes: the shreddings of a few plans and
+        /// the dtypes of the leaves it writes apart. A writer of no shredded column pays one reference for them.
+        /// </summary>
+        private sealed class ShreddedState
+        {
+            private DTypeArena? _leafTypes;
+
+            internal VariantShredder.Shredding?[] Kept { get; } = new VariantShredder.Shredding?[4];
+
+            internal DTypeArena LeafTypes => _leafTypes ??= new DTypeArena();
         }
 
         /// <summary>

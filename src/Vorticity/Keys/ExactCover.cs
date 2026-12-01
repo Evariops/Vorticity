@@ -253,6 +253,11 @@ internal sealed class ExactCover : IAsyncDisposable
 
     private async ValueTask<long[]> WalkAsync(RowRange bounds, CancellationToken cancellationToken)
     {
+        if (_source is SortedColumnWalker walker)
+        {
+            return Ranged(walker.FirstRow, bounds);
+        }
+
         long[] rows = new long[Count];
         int kept = 0;
         foreach ((long low, long high) in Slices)
@@ -275,6 +280,32 @@ internal sealed class ExactCover : IAsyncDisposable
 
         Array.Resize(ref rows, kept);
         Compute.SpanSort.Sort(rows);
+        return rows;
+    }
+
+    /// <summary>
+    /// The rows of a sorted column's slices, whose ranks are rows from <paramref name="first"/> on: each slice a range of
+    /// rows, kept where it falls in <paramref name="bounds"/>, with no zone decoded and no entry stepped through. In file
+    /// order as they come, the slices being in key order, that is in rank order.
+    /// </summary>
+    private long[] Ranged(long first, RowRange bounds)
+    {
+        long kept = 0;
+        foreach ((long low, long high) in Slices)
+        {
+            kept += Math.Max(0, Math.Min(first + high, bounds.End) - Math.Max(first + low, bounds.Start));
+        }
+
+        long[] rows = new long[kept];
+        int at = 0;
+        foreach ((long low, long high) in Slices)
+        {
+            for (long row = Math.Max(first + low, bounds.Start), end = Math.Min(first + high, bounds.End); row < end; row++)
+            {
+                rows[at++] = row;
+            }
+        }
+
         return rows;
     }
 

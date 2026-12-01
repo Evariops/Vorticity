@@ -97,7 +97,7 @@ internal struct RleHybridDecoder
         int count = destination.Length;
         ref byte output = ref MemoryMarshal.GetReference(destination);
         ref byte input = ref MemoryMarshal.GetReference(data);
-        bool deposits = Bmi2.X64.IsSupported && BitConverter.IsLittleEndian && _bitWidth is > 0 and < 8;
+        bool deposits = Vorticity.Arrays.Kernels.FastBitDeposits.IsSupported && BitConverter.IsLittleEndian && _bitWidth is > 0 and < 8;
         ulong lanes = 0x0101010101010101UL * ((1UL << _bitWidth) - 1);
         int done = 0;
         while (done < count)
@@ -409,6 +409,132 @@ internal static class RleHybridEncoder
         return writer.Written;
     }
 
+    /// <summary>
+    /// The bytes <see cref="EncodeBits"/> writes for the <paramref name="count"/> bits of <paramref name="bits"/> from bit
+    /// <paramref name="offset"/>.
+    /// </summary>
+    internal static int SizeBits(ReadOnlySpan<byte> bits, int offset, int count)
+    {
+        Sizer sizer = new(1);
+        PlanBits(bits, offset, count, ref sizer);
+        return sizer.Bytes;
+    }
+
+    /// <summary>
+    /// Encodes values of one bit as they lie in a bitmap, least significant bit first: a validity's levels, or booleans.
+    /// The same bytes <see cref="Encode(ReadOnlySpan{byte}, int, Span{byte})"/> writes for them a byte each, with no byte
+    /// a value: a packed run of one bit is the bitmap's own bytes, copied.
+    /// </summary>
+    internal static int EncodeBits(ReadOnlySpan<byte> bits, int offset, int count, Span<byte> destination)
+    {
+        BitsWriter writer = new(bits, offset, destination);
+        PlanBits(bits, offset, count, ref writer);
+        return writer.Written;
+    }
+
+    /// <summary>
+    /// <see cref="Plan"/> over a bitmap, 64 values a word: the values that differ from the one before them are the word's
+    /// bits that differ from the bit below, and a value one bit wide flips at each, so a run's value is the first's
+    /// flipped as many times. A word of one value is passed over whole.
+    /// </summary>
+    private static void PlanBits<TSink>(ReadOnlySpan<byte> bits, int offset, int count, ref TSink sink)
+        where TSink : struct, IRunSink, allows ref struct
+    {
+        if (count == 0)
+        {
+            return;
+        }
+
+        int minimum = MinimumRun(1);
+        int pending = 0;
+        int start = 0;
+        ulong word = BitWords.Load(bits, offset);
+        uint value = (uint)(word & 1);
+        ulong previous = word & 1;
+        for (int at = 0; at < count; at += 64)
+        {
+            if (at > 0)
+            {
+                word = BitWords.Load(bits, offset + at);
+            }
+
+            int span = Math.Min(64, count - at);
+            ulong changes = (word ^ ((word << 1) | previous)) & BitWords.Mask(span);
+            previous = word >> 63;
+            if (changes == 0)
+            {
+                continue;
+            }
+
+            // The runs that start and end inside the word are long enough to repeat only where 32 values in a row
+            // between its first change and its last do not change: without one, the word's first change closes the
+            // run before it, its last starts the next, and the changes between are passed over.
+            int first = BitOperations.TrailingZeroCount(changes);
+            int last = 63 - BitOperations.LeadingZeroCount(changes);
+            ulong inside = ~changes & (BitWords.Mask(last) & ~BitWords.Mask(first + 1));
+            inside &= inside >> 1;
+            inside &= inside >> 2;
+            inside &= inside >> 4;
+            inside &= inside >> 8;
+            inside &= inside >> 16;
+            if (inside == 0)
+            {
+                if (at + first - start >= minimum)
+                {
+                    Close(start, at + first, value, minimum, ref pending, ref sink);
+                }
+
+                start = at + last;
+                value ^= (uint)BitOperations.PopCount(changes) & 1;
+                continue;
+            }
+
+            for (; changes != 0; changes &= changes - 1)
+            {
+                int end = at + BitOperations.TrailingZeroCount(changes);
+                if (end - start >= minimum)
+                {
+                    Close(start, end, value, minimum, ref pending, ref sink);
+                }
+
+                start = end;
+                value ^= 1;
+            }
+        }
+
+        Close(start, count, value, minimum, ref pending, ref sink);
+        if (pending < count)
+        {
+            sink.Packed(pending, count - pending, last: true);
+        }
+    }
+
+    /// <summary>The run of <paramref name="value"/> from <paramref name="start"/> to <paramref name="end"/>, as <see cref="Close{T, TSink}"/> closes one.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Close<TSink>(int start, int end, uint value, int minimum, ref int pending, ref TSink sink)
+        where TSink : struct, IRunSink, allows ref struct
+    {
+        int length = end - start;
+        if (length < minimum)
+        {
+            return;
+        }
+
+        int borrow = (8 - ((start - pending) & 7)) & 7;
+        if (length - borrow < minimum)
+        {
+            return;
+        }
+
+        if (start + borrow > pending)
+        {
+            sink.Packed(pending, start + borrow - pending, last: false);
+        }
+
+        sink.Repeated(value, length - borrow);
+        pending = end;
+    }
+
     /// <summary>The fewest repeats a repeated run of <paramref name="bitWidth"/> must hold to be taken.</summary>
     internal static int MinimumRun(int bitWidth)
     {
@@ -556,8 +682,9 @@ internal static class RleHybridEncoder
             }
             else
             {
+                // Into the rest of the destination, which the runs after this one write over.
                 ReadOnlySpan<uint> words = System.Runtime.InteropServices.MemoryMarshal.Cast<T, uint>(_values.Slice(start, count));
-                BitPacking.Pack32(words, bitWidth, body);
+                BitPacking.Pack32(words, bitWidth, _destination[Written..]);
             }
 
             // The values that pad the last group are zero.
@@ -574,6 +701,32 @@ internal static class RleHybridEncoder
             BinaryPrimitives.WriteUInt32LittleEndian(buffer, value);
             buffer[..valueBytes].CopyTo(_destination[Written..]);
             Written += valueBytes;
+        }
+    }
+
+    /// <summary>The runs of one-bit values written from the bitmap they lie in.</summary>
+    private ref struct BitsWriter(ReadOnlySpan<byte> bits, int offset, Span<byte> destination) : IRunSink
+    {
+        private readonly ReadOnlySpan<byte> _bits = bits;
+        private readonly Span<byte> _destination = destination;
+        internal int Written;
+
+        public void Packed(int start, int count, bool last)
+        {
+            int groups = (count + 7) >> 3;
+            Written += Varint.Write(_destination[Written..], ((uint)groups << 1) | 1);
+
+            // A group of eight one-bit values is a byte of the bitmap; the bits that pad the last are zero.
+            Span<byte> body = _destination.Slice(Written, groups);
+            body[^1] = 0;
+            BitmapKernels.CopyRange(_bits, offset + start, body, 0, count);
+            Written += groups;
+        }
+
+        public void Repeated(uint value, int count)
+        {
+            Written += Varint.Write(_destination[Written..], (uint)count << 1);
+            _destination[Written++] = (byte)value;
         }
     }
 }

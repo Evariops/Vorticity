@@ -143,6 +143,72 @@ public sealed partial class StoreRowsTests
         }
     }
 
+    /// <summary>
+    /// Lists back to back in row order, as a decoded list view holds them, are appended as one window of their elements: from
+    /// element 10 on, empty lists among them, and null rows whose views point elsewhere, which hold none.
+    /// </summary>
+    [Fact]
+    public void ListsBackToBackAreAppendedAsOneWindow()
+    {
+        DTypeArena types = new DTypeArena();
+        DType i64 = types.Primitive(PType.I64, Nullability.NonNullable);
+        DType list = types.List(i64, Nullability.Nullable);
+        const int Elements = 1_000;
+        const int Rows = 200;
+        CanonicalArena arena = new CanonicalArena();
+        VortexBuffer values = arena.Allocate(Elements * sizeof(long), sizeof(long), out Span<byte> valueBytes);
+        Span<long> elements = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, long>(valueBytes);
+        for (int e = 0; e < Elements; e++)
+        {
+            elements[e] = (e * 5L) - 7;
+        }
+
+        int elementsNode = arena.AddPrimitive(i64, Elements, Validity.NonNullable, PType.I64, values);
+        VortexBuffer offsets = arena.Allocate(Rows * sizeof(int), sizeof(int), out Span<byte> offsetBytes);
+        VortexBuffer sizes = arena.Allocate(Rows * sizeof(int), sizeof(int), out Span<byte> sizeBytes);
+        VortexBuffer bits = arena.Allocate((Rows + 7) / 8, 8, out Span<byte> bitBytes);
+        bitBytes.Clear();
+        Span<int> starts = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, int>(offsetBytes);
+        Span<int> lengths = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, int>(sizeBytes);
+        List<long[]> expected = [];
+        int next = 10;
+        for (int row = 0; row < Rows; row++)
+        {
+            bool present = row % 9 != 4;
+            int length = row % 3;
+            (starts[row], lengths[row]) = present ? (next, length) : (0, 5);
+            next += present ? length : 0;
+            bitBytes[row >> 3] |= present ? (byte)(1 << (row & 7)) : (byte)0;
+            expected.Add(present ? elements.Slice(starts[row], lengths[row]).ToArray() : []);
+        }
+
+        int valid = arena.AddBool(types.Bool(Nullability.NonNullable), Rows, Validity.NonNullable, bits, 0);
+        int node = arena.AddListView(list, Rows, Validity.Bitmap(valid), elementsNode, offsets, PType.I32, sizes, PType.I32);
+        ColumnStore store = ColumnStores.Create(list, TestAccount.Shared, VortexSession.Default.Options.Extensions);
+        CanonicalArena built = new CanonicalArena(16, TestAccount.Shared);
+        try
+        {
+            StoreRows.Append(store, arena, node);
+            Assert.Equal(Rows, store.Rows);
+            CanonicalNode read = built.GetNode(store.Build(built, Rows));
+            long[] at = new long[Rows];
+            long[] counts = new long[Rows];
+            Vorticity.Arrays.Decoders.Canonical.CanonicalSupport.ReadIntegers(read.Offsets.Span, read.OffsetPType, 0, at);
+            Vorticity.Arrays.Decoders.Canonical.CanonicalSupport.ReadIntegers(read.Sizes.Span, read.SizePType, 0, counts);
+            ReadOnlySpan<long> stored = built.GetNode(read.ElementsIndex).Values.Cast<long>();
+            for (int row = 0; row < Rows; row++)
+            {
+                Assert.Equal(expected[row], stored.Slice((int)at[row], (int)counts[row]).ToArray());
+            }
+        }
+        finally
+        {
+            store.Release();
+            built.Reset();
+            arena.Reset();
+        }
+    }
+
     [Fact]
     public void ATextThatIsNotUtf8LeavesTheRowsBeforeItWithTheirNulls()
     {

@@ -516,42 +516,163 @@ internal sealed class DistinctTable
         ReadOnlySpan<T> values = MemoryMarshal.Cast<byte, T>(node.Values.Span).Slice(start, count);
         if (mask.AllValid)
         {
-            int i = 0;
-            if (Vector256.IsHardwareAccelerated && (typeof(T) == typeof(ulong) || typeof(T) == typeof(uint)))
-            {
-                // While the table holds few values, every row is compared with each of them at once,
-                // a vector of rows at a time; the rows of a vector one of which the table does not
-                // hold go through it, which takes the new value.
-                int lanes = Vector256<uint>.Count;
-                while (i < values.Length && _distinct <= FewValues && !_abandoned)
-                {
-                    i = typeof(T) == typeof(ulong)
-                        ? ProbeFew(MemoryMarshal.Cast<T, ulong>(values), i)
-                        : ProbeFew(MemoryMarshal.Cast<T, uint>(values), i);
-                    for (int stop = Math.Min(values.Length, i + lanes); i < stop && !_abandoned; i++)
-                    {
-                        InsertFixed(ulong.CreateTruncating(values[i]));
-                    }
-                }
-            }
+            ProbeValid(values);
+            return;
+        }
 
-            if (i < values.Length && !_abandoned)
+        // The valid rows gathered and coded together through the paths of a column without nulls, which skip runs and
+        // compare few values at once, their codes then spread back to their rows and the null code to the others: every
+        if (mask.AllInvalid)
+        {
+            for (int i = 0; i < count && !_abandoned; i++)
             {
-                ProbeHashed(values, i);
+                NullRow();
             }
 
             return;
         }
 
-        for (int i = 0; i < values.Length && !_abandoned; i++)
+        // row of a nullable column went one at a time. Codes are numbered as their values first come, so the rows up to the
+        // first null, which numbers the null code, go as before.
+        ReadOnlySpan<byte> bits = mask.Bits;
+        int offset = mask.BitOffset + start;
+        int row = 0;
+        if (_nullCode < 0)
         {
-            if (!mask.IsValid(start + i))
+            for (; row < count && !_abandoned && CanonicalSupport.BitAt(bits, offset + row); row++)
             {
-                NullRow();
-                continue;
+                InsertFixed(ulong.CreateTruncating(values[row]));
             }
 
-            InsertFixed(ulong.CreateTruncating(values[i]));
+            if (row < count && !_abandoned)
+            {
+                NullRow();
+                row++;
+            }
+        }
+
+        if (row < count && !_abandoned)
+        {
+            ProbeGathered(values[row..], bits, offset + row);
+        }
+    }
+
+    /// <summary>Where the <paramref name="n"/>th set bit of <paramref name="word"/> lies, counted from 0.</summary>
+    private static int NthSet(ulong word, int n)
+    {
+        if (Vorticity.Arrays.Kernels.FastBitDeposits.IsSupported)
+        {
+            return BitOperations.TrailingZeroCount(System.Runtime.Intrinsics.X86.Bmi2.X64.ParallelBitDeposit(1UL << n, word));
+        }
+
+        for (int k = 0; k < n; k++)
+        {
+            word &= word - 1;
+        }
+
+        return BitOperations.TrailingZeroCount(word);
+    }
+
+    /// <summary>
+    /// Codes <paramref name="values"/>, whose validity starts at bit <paramref name="bit"/> of <paramref name="bits"/>, once the
+    /// table has a null code: the valid values gathered and coded at once, their codes spread back to their rows from the
+    /// last, the null code to the others.
+    /// </summary>
+    private void ProbeGathered<T>(ReadOnlySpan<T> values, ReadOnlySpan<byte> bits, int bit)
+        where T : unmanaged, IBinaryInteger<T>, IUnsignedNumber<T>
+    {
+        int rows = values.Length;
+        Block<T> gathered = Blocks.Rent<T>(rows);
+        try
+        {
+            // A word of validity at a time, each row written and kept when valid, with no branch.
+            Span<T> into = gathered.AsSpan(0, rows);
+            int valid = 0;
+            for (int r = 0; r < rows; r += 64)
+            {
+                ulong word = BitWords.Load(bits, bit + r);
+                int stop = Math.Min(64, rows - r);
+                for (int j = 0; j < stop; j++)
+                {
+                    into[valid] = values[r + j];
+                    valid += (int)((word >> j) & 1);
+                }
+            }
+
+            int first = _rows;
+            int created = _distinct;
+            ProbeValid<T>(into[..valid]);
+            if (_abandoned)
+            {
+                return;
+            }
+
+            // Spread from the last row back, so that no code is overwritten before it moves: a word of validity at a time.
+            Span<int> codes = _codes.AsSpan(first, rows);
+            int nullCode = _nullCode;
+            int from = valid - 1;
+            for (int r = (rows - 1) & ~63; r >= 0; r -= 64)
+            {
+                ulong word = BitWords.Load(bits, bit + r);
+                for (int j = Math.Min(64, rows - r) - 1; j >= 0; j--)
+                {
+                    bool held = ((word >> j) & 1) != 0;
+                    codes[r + j] = held ? codes[Math.Max(from, 0)] : nullCode;
+                    from -= held ? 1 : 0;
+                }
+            }
+
+            // A code this pass made noted its first row as its value's place among the gathered ones; the codes come in the
+            // order of those places, so one walk of the validity turns each into its row.
+            Span<int> firstRows = _firstRows.AsSpan(0, _distinct);
+            int code = created;
+            int before = 0;
+            for (int r = 0; r < rows && code < firstRows.Length; r += 64)
+            {
+                ulong word = BitWords.Load(bits, bit + r) & BitWords.Mask(Math.Min(64, rows - r));
+                int held = BitOperations.PopCount(word);
+                for (; code < firstRows.Length && firstRows[code] - first < before + held; code++)
+                {
+                    firstRows[code] = first + r + NthSet(word, firstRows[code] - first - before);
+                }
+
+                before += held;
+            }
+
+            _rows = first + rows;
+        }
+        finally
+        {
+            Blocks.Return(gathered);
+        }
+    }
+
+    /// <summary>The rows of <paramref name="values"/>, all valid: through the compare with few values, then the hash.</summary>
+    private void ProbeValid<T>(ReadOnlySpan<T> values)
+        where T : unmanaged, IBinaryInteger<T>, IUnsignedNumber<T>
+    {
+        int i = 0;
+        if (Vector256.IsHardwareAccelerated && (typeof(T) == typeof(ulong) || typeof(T) == typeof(uint)))
+        {
+            // While the table holds few values, every row is compared with each of them at once,
+            // a vector of rows at a time; the rows of a vector one of which the table does not
+            // hold go through it, which takes the new value.
+            int lanes = Vector256<uint>.Count;
+            while (i < values.Length && _distinct <= FewValues && !_abandoned)
+            {
+                i = typeof(T) == typeof(ulong)
+                    ? ProbeFew(MemoryMarshal.Cast<T, ulong>(values), i)
+                    : ProbeFew(MemoryMarshal.Cast<T, uint>(values), i);
+                for (int stop = Math.Min(values.Length, i + lanes); i < stop && !_abandoned; i++)
+                {
+                    InsertFixed(ulong.CreateTruncating(values[i]));
+                }
+            }
+        }
+
+        if (i < values.Length && !_abandoned)
+        {
+            ProbeHashed(values, i);
         }
     }
 

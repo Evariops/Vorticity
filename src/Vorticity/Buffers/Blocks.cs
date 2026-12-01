@@ -494,18 +494,154 @@ internal static class Blocks
         return classes;
     }
 
-    /// <summary>One class: a stack of its blocks, under its own lock, above a floor the registry leaves it.</summary>
+    /// <summary>
+    /// One class: its blocks in stacks by thread, each under its own lock, above a floor the registry leaves the class.
+    /// </summary>
+    /// <remarks>
+    /// A rent takes from the stack of the thread it runs on, and from the others' only when that one is empty; a block
+    /// given back goes to the thread's. One stack under one lock was what every lane of every question rented a batch's
+    /// blocks from: 32 lanes renting and giving back a batch's two blocks took 7 µs a batch where one lane took 40 ns. A
+    /// lane that rents and gives back on its thread meets no other lane, and rents again the block it gave back, warm in
+    /// its caches. By processor rather than by thread, a lane whose thread moved from one processor to another stole from
+    /// the stack it left, and one lane alone took a batch 30 % longer. The class keeps the blocks it
+    /// kept, spread over its stacks rather than in one, and the floor and the counts are the class's: what is let go is
+    /// let go from the stacks that keep the most.
+    /// </remarks>
     private sealed class Stack(int size, int floor)
     {
+        private static readonly int s_mask = (int)Math.Min(64, BitOperations.RoundUpToPowerOf2((uint)Environment.ProcessorCount)) - 1;
+
+        // Made all at once at the class's first block given back, each with room for a few blocks, so that no thread's first
+        // block given back allocates: a class no one gave a block to has none.
+        private Stripe[]? _stripes;
+
+        /// <summary>The bytes the class keeps, read without its locks: a count, for the memory report.</summary>
+        internal long Bytes
+        {
+            get
+            {
+                long count = 0;
+                foreach (Stripe stripe in Volatile.Read(ref _stripes) ?? [])
+                {
+                    count += stripe.Count;
+                }
+
+                return count * size;
+            }
+        }
+
+        internal byte[]? Take()
+        {
+            int home = Environment.CurrentManagedThreadId & s_mask;
+            if (Volatile.Read(ref _stripes) is not { } stripes)
+            {
+                return null;
+            }
+
+            if (stripes[home].Take() is { } bytes)
+            {
+                return bytes;
+            }
+
+            // The other threads' stacks, those that hold a block, once each.
+            for (int step = 1; step < stripes.Length; step++)
+            {
+                if (stripes[(home + step) & s_mask] is { Count: > 0 } other && other.Take() is { } stolen)
+                {
+                    return stolen;
+                }
+            }
+
+            return null;
+        }
+
+        internal void Give(byte[] bytes)
+        {
+            int home = Environment.CurrentManagedThreadId & s_mask;
+            (Volatile.Read(ref _stripes) ?? Made())[home].Give(bytes);
+        }
+
+        private Stripe[] Made()
+        {
+            Stripe[] made = new Stripe[s_mask + 1];
+            for (int i = 0; i < made.Length; i++)
+            {
+                made[i] = new Stripe();
+            }
+
+            return Interlocked.CompareExchange(ref _stripes, made, null) ?? made;
+        }
+
+        /// <summary>
+        /// How many blocks sat kept since the class was last asked, the fewest each stack kept in between summed, and from now
+        /// on counted again from what they keep.
+        /// </summary>
+        internal int Unused()
+        {
+            int unused = 0;
+            foreach (Stripe stripe in Volatile.Read(ref _stripes) ?? [])
+            {
+                unused += stripe.Unused();
+            }
+
+            return unused;
+        }
+
+        /// <summary>Lets go of up to <paramref name="count"/> blocks, above the class's floor or all of them: how many.</summary>
+        internal int LetGo(int count, bool aboveFloor)
+        {
+            Stripe[] stripes = Volatile.Read(ref _stripes) ?? [];
+            int kept = 0;
+            foreach (Stripe stripe in stripes)
+            {
+                kept += stripe.Count;
+            }
+
+            int left = Math.Min(count, aboveFloor ? Math.Max(0, kept - floor) : kept);
+            int gone = 0;
+            while (left > 0)
+            {
+                // The stack that keeps the most first.
+                Stripe? fullest = null;
+                foreach (Stripe stripe in stripes)
+                {
+                    if (stripe.Count > 0 && (fullest is null || stripe.Count > fullest.Count))
+                    {
+                        fullest = stripe;
+                    }
+                }
+
+                if (fullest is null)
+                {
+                    break;
+                }
+
+                int taken = fullest.LetGo(left);
+                if (taken == 0)
+                {
+                    break;
+                }
+
+                gone += taken;
+                left -= taken;
+            }
+
+            return gone;
+        }
+    }
+
+    /// <summary>One thread's stack of a class's blocks, threads sharing one past the stacks' count, under its own lock.</summary>
+    private sealed class Stripe
+    {
         private readonly Lock _gate = new Lock();
-        private byte[]?[] _items = [];
+        private byte[]?[] _items = new byte[]?[4];
         private int _count;
 
-        /// <summary>The fewest blocks the class kept since it was last asked what it did not use: none of them was taken.</summary>
+        /// <summary>The fewest blocks the stack kept since it was last asked what it did not use: none of them was taken.</summary>
         private int _fewest;
 
-        /// <summary>The bytes the class keeps, read without its lock: a count, for the memory report.</summary>
-        internal long Bytes => (long)Volatile.Read(ref _count) * size;
+        /// <summary>The blocks it keeps, read without its lock.</summary>
+        internal int Count => Volatile.Read(ref _count);
 
         internal byte[]? Take()
         {
@@ -540,10 +676,6 @@ internal static class Blocks
             }
         }
 
-        /// <summary>
-        /// How many blocks sat kept since the class was last asked, the fewest it kept in between, and from now on counted
-        /// again from what it keeps.
-        /// </summary>
         internal int Unused()
         {
             lock (_gate)
@@ -554,13 +686,13 @@ internal static class Blocks
             }
         }
 
-        /// <summary>Lets go of up to <paramref name="count"/> blocks, above the floor or all of them: how many.</summary>
-        internal int LetGo(int count, bool aboveFloor)
+        /// <summary>Lets go of up to <paramref name="count"/> blocks: how many.</summary>
+        internal int LetGo(int count)
         {
             lock (_gate)
             {
-                int gone = Math.Min(count, aboveFloor ? Math.Max(0, _count - floor) : _count);
-                if (gone == 0)
+                int gone = Math.Min(count, _count);
+                if (gone <= 0)
                 {
                     return 0;
                 }

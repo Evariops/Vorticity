@@ -87,6 +87,11 @@ internal static class CodeAnswers
             // Without VBMI: a dictionary of sixteen values or fewer coded in bytes, sixteen rows a byte shuffle.
             row = Shuffled(answers, MemoryMarshal.AsBytes(codes), (byte)limit, validity, validityOffset, allValid, destination);
         }
+        else if (Unsafe.SizeOf<T>() <= 4 && answers.Length <= GatheredAnswers && limit > 0 && Avx2.IsSupported && WordBytes.IsAccelerated128)
+        {
+            // Without VBMI, a larger dictionary or wider codes: sixteen rows two gathers of AVX2.
+            row = Gathered(answers, codes, (uint)limit, validity, validityOffset, allValid, destination);
+        }
 
         if (limit == 0)
         {
@@ -139,6 +144,84 @@ internal static class CodeAnswers
 
         return row;
     }
+
+    /// <summary>The most answers <see cref="Gathered"/> copies to the stack to gather from: 4 KiB.</summary>
+    private const int GatheredAnswers = 4_096;
+
+    /// <summary>
+    /// The rows of a dictionary of at most <see cref="GatheredAnswers"/> values coded in 32 bits or fewer, sixteen rows
+    /// two gathers of eight on AVX2: each code held to the table, its answer gathered as the low byte of four read from
+    /// it (the answers copied to the stack with room past the last), the nulls made unknown from their bits; where
+    /// AVX-512 VBMI's permute is not, the rows took a load and a store each.
+    /// </summary>
+    /// <returns>
+    /// The rows answered, a multiple of sixteen: the block where a valid row's code is at or past
+    /// <paramref name="limit"/> is left to the scalar loops, which report it.
+    /// </returns>
+    private static unsafe int Gathered<T>(
+        ReadOnlySpan<byte> answers, ReadOnlySpan<T> codes, uint limit,
+        ReadOnlySpan<byte> validity, int validityOffset, bool allValid, Span<byte> destination)
+        where T : unmanaged
+    {
+        Span<byte> padded = stackalloc byte[answers.Length + sizeof(int)];
+        answers.CopyTo(padded);
+        Vector256<uint> top = Vector256.Create(limit);
+        Vector256<uint> lowest = Vector256.Create(limit - 1);
+        Vector256<uint> lowByte = Vector256.Create(0xFFu);
+        Vector128<byte> unknown = Vector128.Create(Trilean.Unknown);
+        ref T code0 = ref MemoryMarshal.GetReference(codes);
+        ref byte into = ref MemoryMarshal.GetReference(destination);
+        int rows = destination.Length;
+        int row = 0;
+        fixed (byte* table = padded)
+        {
+            for (; row <= rows - 16; row += 16)
+            {
+                Vector256<uint> first = Codes8(ref Unsafe.Add(ref code0, row));
+                Vector256<uint> second = Codes8(ref Unsafe.Add(ref code0, row + 8));
+                Vector128<byte> past = Bytes(Vector256.GreaterThanOrEqual(first, top), Vector256.GreaterThanOrEqual(second, top));
+                Vector128<byte> nulls = allValid ? Vector128<byte>.Zero : WordBytes.Clear128((ushort)BitWords.Load(validity, validityOffset + row));
+                if ((past & ~nulls) != Vector128<byte>.Zero)
+                {
+                    break;
+                }
+
+                // A null row's code may be anything: it is held to the table before the gather, and its verdict is unknown.
+                Vector256<uint> low = Avx2.GatherVector256((int*)table, Vector256.Min(first, lowest).AsInt32(), 1).AsUInt32() & lowByte;
+                Vector256<uint> high = Avx2.GatherVector256((int*)table, Vector256.Min(second, lowest).AsInt32(), 1).AsUInt32() & lowByte;
+                Vector128.ConditionalSelect(nulls, unknown, Bytes(low, high)).StoreUnsafe(ref into, (nuint)row);
+            }
+        }
+
+        return row;
+    }
+
+    /// <summary>Eight codes at <paramref name="code"/>, of 32 bits or fewer, zero-extended to 32-bit lanes.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<uint> Codes8<T>(ref T code)
+        where T : unmanaged
+    {
+        if (Unsafe.SizeOf<T>() == 4)
+        {
+            return Vector256.LoadUnsafe(ref Unsafe.As<T, uint>(ref code));
+        }
+
+        if (Unsafe.SizeOf<T>() == 2)
+        {
+            return Avx2.ConvertToVector256Int32(Vector128.LoadUnsafe(ref Unsafe.As<T, ushort>(ref code))).AsUInt32();
+        }
+
+        // Eight bytes and no more: a sixteen-byte load could reach past the last row.
+        return Avx2.ConvertToVector256Int32(
+            Vector128.CreateScalarUnsafe(Unsafe.ReadUnaligned<ulong>(ref Unsafe.As<T, byte>(ref code))).AsByte()).AsUInt32();
+    }
+
+    /// <summary>The low bytes of sixteen 32-bit lanes, in their order.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<byte> Bytes(Vector256<uint> first, Vector256<uint> second) =>
+        Vector128.Narrow(
+            Vector128.Narrow(first.GetLower(), first.GetUpper()),
+            Vector128.Narrow(second.GetLower(), second.GetUpper()));
 
     /// <summary>Rows <c>[from, to)</c> of a column without nulls, a load and a store each.</summary>
     /// <returns>-1, or the first row whose code is past the limit.</returns>

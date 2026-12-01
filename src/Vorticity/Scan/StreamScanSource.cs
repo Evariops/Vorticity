@@ -392,6 +392,51 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
     /// The source's batches with the spec applied to each: the rows it keeps, by position and by
     /// filter, compacted or selected, and the columns it delivers.
     /// </summary>
+    /// <summary>
+    /// The rows of a batch from <paramref name="start"/> that the ascending <paramref name="taken"/> positions, all inside
+    /// the batch, do not ask for, their states set false; the taken rows' states left as they are.
+    /// </summary>
+    /// <remarks>
+    /// The taken rows' states held aside a block of them at a time, the batch's set false at once, and theirs put back:
+    /// a step a taken row and a fill, where a compare a row of the batch.
+    /// </remarks>
+    internal static void LeaveOutUntaken(Span<byte> states, ReadOnlySpan<long> taken, long start)
+    {
+        if (taken.Length == states.Length)
+        {
+            // Every row taken: nothing left out.
+            return;
+        }
+
+        Span<byte> held = stackalloc byte[256];
+        int from = 0;
+        while (from < taken.Length)
+        {
+            // A block of taken rows held, the rows below the next block's first cleared, the block's put back.
+            int count = Math.Min(held.Length, taken.Length - from);
+            ReadOnlySpan<long> block = taken.Slice(from, count);
+            for (int k = 0; k < count; k++)
+            {
+                held[k] = states[(int)(block[k] - start)];
+            }
+
+            int clearFrom = from == 0 ? 0 : (int)(taken[from - 1] - start) + 1;
+            int clearTo = from + count < taken.Length ? (int)(taken[from + count] - start) : states.Length;
+            states[clearFrom..clearTo].Fill(Trilean.False);
+            for (int k = 0; k < count; k++)
+            {
+                states[(int)(block[k] - start)] = held[k];
+            }
+
+            from += count;
+        }
+
+        if (taken.IsEmpty)
+        {
+            states.Fill(Trilean.False);
+        }
+    }
+
     private sealed class Enumerator : IAsyncEnumerator<RecordBatch>
     {
         private readonly ScanSpec _spec;
@@ -508,17 +553,7 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
                     _taken++;
                 }
 
-                for (int row = 0, next = first; row < rows; row++)
-                {
-                    if (next < _taken && take[next] == start + row)
-                    {
-                        next++;
-                    }
-                    else
-                    {
-                        states[row] = Trilean.False;
-                    }
-                }
+                LeaveOutUntaken(states[..rows], take[first.._taken], start);
             }
 
             int selected = Trilean.CountTrue(states);

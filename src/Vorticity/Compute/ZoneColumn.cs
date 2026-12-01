@@ -63,7 +63,7 @@ internal sealed class ZoneColumn
     /// A column of one zone whose bounds its caller sets before each question (<see cref="SetSingle"/>): what a pruner of
     /// summaries asks of extents one after another, with no column made a question. None before.
     /// </summary>
-    internal static ZoneColumn Single(FieldExpr field) => new ZoneColumn(field, 0, 0, new ZoneBounds[1]);
+    internal static ZoneColumn Single(FieldExpr field, bool isDecimal = false) => new ZoneColumn(field, 0, 0, new ZoneBounds[1], isDecimal);
 
     /// <summary>
     /// Sets the one zone of a column <see cref="Single"/> made to <paramref name="bounds"/> over <paramref name="rows"/>

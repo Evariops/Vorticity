@@ -87,12 +87,12 @@ internal static class BloomPruning
 
         ScanCounters.Note(metrics, asked, bytes);
         await file.Reader.ReadManyAsync(requests, cancellationToken).ConfigureAwait(false);
-        uint[]?[] words = new uint[columns][];
 
-        // A filter's words are copied out of the read, up to 128 MiB a column: the scan's account
-        // counts them until the group is judged.
-        MemoryAccount account = requests.Account;
-        long held = 0;
+        // A probe reads one block of 32 bytes: the words are probed where the read put them, which the
+        // scan's account already counts, and a filter of a row group, often past a megabyte, is never
+        // copied. A bitset the first read stopped short of is read again, all of them in one request.
+        Bitset[] bitsets = new Bitset[columns];
+        SegmentRequestSet? again = null;
         try
         {
             for (int i = 0; i < columns; i++)
@@ -103,29 +103,47 @@ internal static class BloomPruning
                 }
 
                 ColumnChunkMetadata chunk = footer.Chunk(group, filter.Columns[i]);
-                words[i] = chunk.IsEncrypted
-                    ? Decrypted(file, chunk, group, filter.Columns[i], requests.GetBuffer(slots[i]).Span, account)
-                    : await WordsAsync(file, chunk, requests.GetBuffer(slots[i]), metrics, account, cancellationToken).ConfigureAwait(false);
-                held += (long)(words[i]?.Length ?? 0) * sizeof(uint);
+                VortexBuffer read = requests.GetBuffer(slots[i]);
+                if (chunk.IsEncrypted)
+                {
+                    bitsets[i] = new Bitset(default, Decrypted(file, chunk, group, filter.Columns[i], read.Span), -1);
+                    continue;
+                }
+
+                if (!TryLocate(file, chunk, read.Span, out int header, out int bitset, out bool shortRead))
+                {
+                    continue;
+                }
+
+                if (!shortRead)
+                {
+                    bitsets[i] = new Bitset(read.Slice(header, bitset), null, -1);
+                    continue;
+                }
+
+                again ??= new SegmentRequestSet { Account = requests.Account };
+                bitsets[i] = new Bitset(default, null, again.Add(new SegmentSpec((ulong)chunk.BloomFilterOffset + (ulong)header, (uint)bitset, 0, 0, 0)));
+                ScanCounters.Note(metrics, 1, bitset);
             }
 
-            return Absent(filter.Filter, filter, words);
+            if (again is not null)
+            {
+                await file.Reader.ReadManyAsync(again, cancellationToken).ConfigureAwait(false);
+                for (int i = 0; i < columns; i++)
+                {
+                    if (bitsets[i].Again >= 0)
+                    {
+                        bitsets[i] = new Bitset(again.GetBuffer(bitsets[i].Again), null, -1);
+                    }
+                }
+            }
+
+            return Absent(filter.Filter, filter, bitsets);
         }
         finally
         {
-            account.Give(held);
+            again?.Dispose();
         }
-    }
-
-    /// <summary>The words of <paramref name="bitset"/>, copied once <paramref name="account"/> took their bytes.</summary>
-    private static uint[] Copy(ReadOnlySpan<byte> bitset, MemoryAccount account)
-    {
-        if (!account.TryTake(bitset.Length))
-        {
-            throw account.Refused(bitset.Length);
-        }
-
-        return SplitBlockBloom.Words(bitset).ToArray();
     }
 
     /// <summary>The words of a chunk's filter, read alone; null when it has none this build reads.</summary>
@@ -141,9 +159,28 @@ internal static class BloomPruning
         int slot = requests.Add(new SegmentSpec((ulong)chunk.BloomFilterOffset, (uint)length, 0, 0, 0));
         ScanCounters.Note(metrics, 1, length);
         await file.Reader.ReadManyAsync(requests, cancellationToken).ConfigureAwait(false);
-        uint[]? words = await WordsAsync(file, chunk, requests.GetBuffer(slot), metrics, MemoryAccount.Kept, cancellationToken).ConfigureAwait(false);
-        requests.Release();
-        return words;
+        if (!TryLocate(file, chunk, requests.GetBuffer(slot).Span, out int header, out int bitset, out bool shortRead))
+        {
+            return null;
+        }
+
+        if (!shortRead)
+        {
+            return Kept(requests.GetBuffer(slot).Span.Slice(header, bitset));
+        }
+
+        using SegmentRequestSet rest = new();
+        int at = rest.Add(new SegmentSpec((ulong)chunk.BloomFilterOffset + (ulong)header, (uint)bitset, 0, 0, 0));
+        ScanCounters.Note(metrics, 1, bitset);
+        await file.Reader.ReadManyAsync(rest, cancellationToken).ConfigureAwait(false);
+        return Kept(rest.GetBuffer(at).Span);
+    }
+
+    /// <summary>The words of <paramref name="bitset"/>, in an array the caller keeps; null when it holds no block.</summary>
+    private static uint[]? Kept(ReadOnlySpan<byte> bitset)
+    {
+        ReadOnlySpan<uint> words = SplitBlockBloom.Words(bitset);
+        return words.IsEmpty ? null : words.ToArray();
     }
 
     /// <summary>
@@ -165,10 +202,10 @@ internal static class BloomPruning
     }
 
     /// <summary>
-    /// The words of an encrypted chunk's filter, its header and its bitset each a module, which the
+    /// The bitset of an encrypted chunk's filter, its header and its bitset each a module, which the
     /// chunk's <c>bloom_filter_length</c> spans; null where they are not a filter this build reads.
     /// </summary>
-    private static uint[]? Decrypted(ParquetFile file, in ColumnChunkMetadata chunk, int group, int column, ReadOnlySpan<byte> modules, MemoryAccount account)
+    private static byte[]? Decrypted(ParquetFile file, in ColumnChunkMetadata chunk, int group, int column, ReadOnlySpan<byte> modules)
     {
         int headerModule = Encryption.ModuleCipher.ModuleBytes(modules, Encryption.ModuleCipher.GcmOverhead);
         byte[]? header = file.Decrypt(chunk, group, column, modules[..headerModule], Encryption.ModuleType.BloomFilterHeader);
@@ -179,7 +216,7 @@ internal static class BloomPruning
 
         ReadOnlySpan<byte> rest = modules[headerModule..];
         byte[]? words = file.Decrypt(chunk, group, column, rest[..Encryption.ModuleCipher.ModuleBytes(rest, Encryption.ModuleCipher.GcmOverhead)], Encryption.ModuleType.BloomFilterBitset);
-        return words is null || words.Length != bitset ? null : Copy(words, account);
+        return words is null || words.Length != bitset ? null : words;
     }
 
     /// <summary>The bytes a filter's first read takes: its length, or, where a writer left it out, its header's worth short of the footer.</summary>
@@ -187,35 +224,40 @@ internal static class BloomPruning
         chunk.BloomFilterLength > 0 ? chunk.BloomFilterLength : Math.Min(64, file.Length - 8 - chunk.BloomFilterOffset);
 
     /// <summary>
-    /// The words of the filter whose first bytes <paramref name="read"/> holds, read at the chunk's
-    /// offset: the bitset read again whole where the first read stopped short of it, as it does where
-    /// a writer left the filter's length out; null when the bytes are no filter this build reads, or
-    /// its bitset would lie past the file's pages.
+    /// Where the bitset of the filter whose first bytes <paramref name="read"/> holds lies: after
+    /// <paramref name="header"/> bytes, <paramref name="bitset"/> long, and whether the read stopped
+    /// short of it, as it does where a writer left the filter's length out, so that it is read again at
+    /// the chunk's offset past the header; false when the bytes are no filter this build reads, or its
+    /// bitset would lie past the file's pages.
     /// </summary>
-    private static async ValueTask<uint[]?> WordsAsync(ParquetFile file, ColumnChunkMetadata chunk, VortexBuffer read, ScanCounters? metrics, MemoryAccount account, CancellationToken cancellationToken)
+    private static bool TryLocate(ParquetFile file, ColumnChunkMetadata chunk, ReadOnlySpan<byte> read, out int header, out int bitset, out bool shortRead)
     {
-        if (!BloomFilterHeader.TryRead(read.Span, out int header, out int bitset))
+        shortRead = false;
+        if (!BloomFilterHeader.TryRead(read, out header, out bitset))
         {
-            return null;
+            return false;
         }
 
         if (read.Length >= header + bitset)
         {
-            return Copy(read.Span.Slice(header, bitset), account);
+            return true;
         }
 
-        if (!file.Holds(chunk.BloomFilterOffset + header, bitset))
-        {
-            return null;
-        }
+        shortRead = true;
+        return file.Holds(chunk.BloomFilterOffset + header, bitset);
+    }
 
-        using SegmentRequestSet again = new();
-        int slot = again.Add(new SegmentSpec((ulong)chunk.BloomFilterOffset + (ulong)header, (uint)bitset, 0, 0, 0));
-        ScanCounters.Note(metrics, 1, bitset);
-        await file.Reader.ReadManyAsync(again, cancellationToken).ConfigureAwait(false);
-        uint[] words = Copy(again.GetBuffer(slot).Span, account);
-        again.Release();
-        return words;
+    /// <summary>
+    /// A column's filter as a probe reads it: a view of the bytes read, the bytes a decryption gave,
+    /// or the slot of a second read still to come.
+    /// </summary>
+    private readonly struct Bitset(VortexBuffer read, byte[]? decrypted, int again)
+    {
+        /// <summary>The slot of the second read that holds the bitset, or -1.</summary>
+        internal int Again => again;
+
+        /// <summary>The filter's words: none where the column has no filter this build reads.</summary>
+        internal ReadOnlySpan<uint> Words => SplitBlockBloom.Words(decrypted is null ? read.Span : decrypted);
     }
 
     /// <summary>Whether <paramref name="path"/> is a column an equality of <paramref name="filter"/> asks about.</summary>
@@ -228,7 +270,7 @@ internal static class BloomPruning
     };
 
     /// <summary>Whether the filters prove <paramref name="expr"/> selects no row.</summary>
-    private static bool Absent(VortexExpr expr, FilterColumns filter, uint[]?[] words)
+    private static bool Absent(VortexExpr expr, FilterColumns filter, Bitset[] words)
     {
         switch (expr.Kind)
         {
@@ -261,11 +303,17 @@ internal static class BloomPruning
     }
 
     /// <summary>Whether the column at <paramref name="path"/> has a filter that proves <paramref name="value"/> absent.</summary>
-    private static bool AbsentValue(string path, FilterLiteral value, FilterColumns filter, uint[]?[] words)
+    private static bool AbsentValue(string path, FilterLiteral value, FilterColumns filter, Bitset[] words)
     {
         for (int i = 0; i < filter.Fields.Length; i++)
         {
-            if (filter.Fields[i].Path != path || words[i] is not { } bits)
+            if (filter.Fields[i].Path != path)
+            {
+                continue;
+            }
+
+            ReadOnlySpan<uint> bits = words[i].Words;
+            if (bits.IsEmpty)
             {
                 continue;
             }

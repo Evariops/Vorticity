@@ -131,13 +131,37 @@ internal static class DeltaBinaryPacked
         return last;
     }
 
-    /// <summary><see cref="RunningSums(ReadOnlySpan{uint}, uint, uint, Span{int})"/> of 64-bit values, four a vector.</summary>
+    /// <summary>
+    /// <see cref="RunningSums(ReadOnlySpan{uint}, uint, uint, Span{int})"/> of 64-bit values, eight a vector where 512-bit
+    /// vectors are the machine's, else four: the sum carried from one vector to the next is the only chain.
+    /// </summary>
     internal static ulong RunningSums(ReadOnlySpan<ulong> deltas, ulong minimum, ulong last, Span<long> destination)
     {
         int i = 0;
         ref ulong delta = ref MemoryMarshal.GetReference(deltas);
         ref long into = ref MemoryMarshal.GetReference(destination);
-        if (Vector256.IsHardwareAccelerated && deltas.Length >= Vector256<ulong>.Count)
+        if (Vector512.IsHardwareAccelerated && deltas.Length >= Vector512<ulong>.Count)
+        {
+            Vector512<ulong> carry = Vector512.Create(last);
+            Vector512<ulong> step = Vector512.Create(minimum);
+            Vector512<ulong> one = Vector512.Create(0UL, ~0UL, ~0UL, ~0UL, ~0UL, ~0UL, ~0UL, ~0UL);
+            Vector512<ulong> two = Vector512.Create(0UL, 0UL, ~0UL, ~0UL, ~0UL, ~0UL, ~0UL, ~0UL);
+            Vector512<ulong> four = Vector512.Create(0UL, 0UL, 0UL, 0UL, ~0UL, ~0UL, ~0UL, ~0UL);
+            for (; i <= deltas.Length - Vector512<ulong>.Count; i += Vector512<ulong>.Count)
+            {
+                Vector512<ulong> x = Vector512.LoadUnsafe(ref delta, (nuint)i) + step;
+                x += Vector512.Shuffle(x, Vector512.Create(0UL, 0, 1, 2, 3, 4, 5, 6)) & one;
+                x += Vector512.Shuffle(x, Vector512.Create(0UL, 0, 0, 1, 2, 3, 4, 5)) & two;
+                x += Vector512.Shuffle(x, Vector512.Create(0UL, 0, 0, 0, 0, 1, 2, 3)) & four;
+                x += carry;
+                x.AsInt64().StoreUnsafe(ref into, (nuint)i);
+                carry = Vector512.Shuffle(x, Vector512.Create(7UL));
+            }
+
+            last = carry.ToScalar();
+        }
+
+        if (Vector256.IsHardwareAccelerated && deltas.Length - i >= Vector256<ulong>.Count)
         {
             Vector256<ulong> carry = Vector256.Create(last);
             Vector256<ulong> step = Vector256.Create(minimum);
@@ -452,68 +476,61 @@ internal static class DeltaBinaryPacked
     /// <paramref name="deltas"/>, one fewer than the values; the least of them. A vector of values
     /// less the same vector loaded a value earlier, the minimum by lanes.
     /// </summary>
-    private static int Deltas(ReadOnlySpan<int> values, Span<uint> deltas)
-    {
-        int count = values.Length - 1;
-        int minimum = int.MaxValue;
-        int i = 0;
-        if (Vector256.IsHardwareAccelerated && count >= Vector256<int>.Count)
-        {
-            ref int value = ref MemoryMarshal.GetReference(values);
-            ref uint delta = ref MemoryMarshal.GetReference(deltas);
-            Vector256<int> least = Vector256.Create(int.MaxValue);
-            for (; i <= count - Vector256<int>.Count; i += Vector256<int>.Count)
-            {
-                Vector256<int> step = Vector256.LoadUnsafe(ref value, (nuint)(i + 1)) - Vector256.LoadUnsafe(ref value, (nuint)i);
-                step.AsUInt32().StoreUnsafe(ref delta, (nuint)i);
-                least = Vector256.Min(least, step);
-            }
-
-            for (int lane = 0; lane < Vector256<int>.Count; lane++)
-            {
-                minimum = Math.Min(minimum, least.GetElement(lane));
-            }
-        }
-
-        for (; i < count; i++)
-        {
-            int step = values[i + 1] - values[i];
-            deltas[i] = (uint)step;
-            minimum = Math.Min(minimum, step);
-        }
-
-        return minimum;
-    }
+    private static int Deltas(ReadOnlySpan<int> values, Span<uint> deltas) =>
+        DeltasOf(values, MemoryMarshal.Cast<uint, int>(deltas));
 
     /// <inheritdoc cref="Deltas(ReadOnlySpan{int}, Span{uint})"/>
-    private static long Deltas(ReadOnlySpan<long> values, Span<ulong> deltas)
+    private static long Deltas(ReadOnlySpan<long> values, Span<ulong> deltas) =>
+        DeltasOf(values, MemoryMarshal.Cast<ulong, long>(deltas));
+
+    /// <summary>
+    /// <see cref="Deltas(ReadOnlySpan{int}, Span{uint})"/> of either width, in 256-bit vectors, or 128-bit ones where
+    /// those are the machine's widest: a 256-bit vector alone left ARM64, whose widest are 128 bits, a value at a time.
+    /// </summary>
+    private static T DeltasOf<T>(ReadOnlySpan<T> values, Span<T> deltas)
+        where T : unmanaged, IBinaryInteger<T>, IMinMaxValue<T>
     {
         int count = values.Length - 1;
-        long minimum = long.MaxValue;
+        T minimum = T.MaxValue;
         int i = 0;
-        if (Vector256.IsHardwareAccelerated && count >= Vector256<long>.Count)
+        ref T value = ref MemoryMarshal.GetReference(values);
+        ref T delta = ref MemoryMarshal.GetReference(deltas);
+        if (Vector256.IsHardwareAccelerated && count >= Vector256<T>.Count)
         {
-            ref long value = ref MemoryMarshal.GetReference(values);
-            ref ulong delta = ref MemoryMarshal.GetReference(deltas);
-            Vector256<long> least = Vector256.Create(long.MaxValue);
-            for (; i <= count - Vector256<long>.Count; i += Vector256<long>.Count)
+            Vector256<T> least = Vector256.Create(T.MaxValue);
+            for (; i <= count - Vector256<T>.Count; i += Vector256<T>.Count)
             {
-                Vector256<long> step = Vector256.LoadUnsafe(ref value, (nuint)(i + 1)) - Vector256.LoadUnsafe(ref value, (nuint)i);
-                step.AsUInt64().StoreUnsafe(ref delta, (nuint)i);
+                Vector256<T> step = Vector256.LoadUnsafe(ref value, (nuint)(i + 1)) - Vector256.LoadUnsafe(ref value, (nuint)i);
+                step.StoreUnsafe(ref delta, (nuint)i);
                 least = Vector256.Min(least, step);
             }
 
-            for (int lane = 0; lane < Vector256<long>.Count; lane++)
+            for (int lane = 0; lane < Vector256<T>.Count; lane++)
             {
-                minimum = Math.Min(minimum, least.GetElement(lane));
+                minimum = T.Min(minimum, least.GetElement(lane));
+            }
+        }
+        else if (Vector128.IsHardwareAccelerated && count >= Vector128<T>.Count)
+        {
+            Vector128<T> least = Vector128.Create(T.MaxValue);
+            for (; i <= count - Vector128<T>.Count; i += Vector128<T>.Count)
+            {
+                Vector128<T> step = Vector128.LoadUnsafe(ref value, (nuint)(i + 1)) - Vector128.LoadUnsafe(ref value, (nuint)i);
+                step.StoreUnsafe(ref delta, (nuint)i);
+                least = Vector128.Min(least, step);
+            }
+
+            for (int lane = 0; lane < Vector128<T>.Count; lane++)
+            {
+                minimum = T.Min(minimum, least.GetElement(lane));
             }
         }
 
         for (; i < count; i++)
         {
-            long step = values[i + 1] - values[i];
-            deltas[i] = (ulong)step;
-            minimum = Math.Min(minimum, step);
+            T step = unchecked(values[i + 1] - values[i]);
+            deltas[i] = step;
+            minimum = T.Min(minimum, step);
         }
 
         return minimum;
@@ -524,62 +541,52 @@ internal static class DeltaBinaryPacked
     /// the bits each miniblock's widest then needs into <paramref name="widths"/>: an OR of its lanes,
     /// then a leading-zero count.
     /// </summary>
-    private static void Widths(Span<uint> deltas, int count, uint minimum, Span<byte> widths)
-    {
-        Vector256<uint> least = Vector256.Create(minimum);
-        ref uint delta = ref MemoryMarshal.GetReference(deltas);
-        for (int m = 0; m < MiniblocksPerBlock; m++)
-        {
-            int i = m * MiniblockValues;
-            int end = Math.Min(count, i + MiniblockValues);
-            uint bits = 0;
-            if (Vector256.IsHardwareAccelerated)
-            {
-                Vector256<uint> any = Vector256<uint>.Zero;
-                for (; i <= end - Vector256<uint>.Count; i += Vector256<uint>.Count)
-                {
-                    Vector256<uint> less = Vector256.LoadUnsafe(ref delta, (nuint)i) - least;
-                    less.StoreUnsafe(ref delta, (nuint)i);
-                    any |= less;
-                }
-
-                for (int lane = 0; lane < Vector256<uint>.Count; lane++)
-                {
-                    bits |= any.GetElement(lane);
-                }
-            }
-
-            for (; i < end; i++)
-            {
-                deltas[i] -= minimum;
-                bits |= deltas[i];
-            }
-
-            widths[m] = (byte)(32 - BitOperations.LeadingZeroCount(bits));
-        }
-    }
+    private static void Widths(Span<uint> deltas, int count, uint minimum, Span<byte> widths) =>
+        WidthsOf(deltas, count, minimum, widths);
 
     /// <inheritdoc cref="Widths(Span{uint}, int, uint, Span{byte})"/>
-    private static void Widths(Span<ulong> deltas, int count, ulong minimum, Span<byte> widths)
+    private static void Widths(Span<ulong> deltas, int count, ulong minimum, Span<byte> widths) =>
+        WidthsOf(deltas, count, minimum, widths);
+
+    /// <summary><see cref="Widths(Span{uint}, int, uint, Span{byte})"/> of either width, in 256-bit vectors, or 128-bit ones where those are the widest.</summary>
+    private static void WidthsOf<T>(Span<T> deltas, int count, T minimum, Span<byte> widths)
+        where T : unmanaged, IBinaryInteger<T>, IUnsignedNumber<T>
     {
-        Vector256<ulong> least = Vector256.Create(minimum);
-        ref ulong delta = ref MemoryMarshal.GetReference(deltas);
+        ref T delta = ref MemoryMarshal.GetReference(deltas);
+        int bitsOfT = Unsafe.SizeOf<T>() * 8;
         for (int m = 0; m < MiniblocksPerBlock; m++)
         {
             int i = m * MiniblockValues;
             int end = Math.Min(count, i + MiniblockValues);
-            ulong bits = 0;
-            if (Vector256.IsHardwareAccelerated)
+            T bits = T.Zero;
+            if (Vector256.IsHardwareAccelerated && end - i >= Vector256<T>.Count)
             {
-                Vector256<ulong> any = Vector256<ulong>.Zero;
-                for (; i <= end - Vector256<ulong>.Count; i += Vector256<ulong>.Count)
+                Vector256<T> least = Vector256.Create(minimum);
+                Vector256<T> any = Vector256<T>.Zero;
+                for (; i <= end - Vector256<T>.Count; i += Vector256<T>.Count)
                 {
-                    Vector256<ulong> less = Vector256.LoadUnsafe(ref delta, (nuint)i) - least;
+                    Vector256<T> less = Vector256.LoadUnsafe(ref delta, (nuint)i) - least;
                     less.StoreUnsafe(ref delta, (nuint)i);
                     any |= less;
                 }
 
-                for (int lane = 0; lane < Vector256<ulong>.Count; lane++)
+                for (int lane = 0; lane < Vector256<T>.Count; lane++)
+                {
+                    bits |= any.GetElement(lane);
+                }
+            }
+            else if (Vector128.IsHardwareAccelerated && end - i >= Vector128<T>.Count)
+            {
+                Vector128<T> least = Vector128.Create(minimum);
+                Vector128<T> any = Vector128<T>.Zero;
+                for (; i <= end - Vector128<T>.Count; i += Vector128<T>.Count)
+                {
+                    Vector128<T> less = Vector128.LoadUnsafe(ref delta, (nuint)i) - least;
+                    less.StoreUnsafe(ref delta, (nuint)i);
+                    any |= less;
+                }
+
+                for (int lane = 0; lane < Vector128<T>.Count; lane++)
                 {
                     bits |= any.GetElement(lane);
                 }
@@ -587,11 +594,11 @@ internal static class DeltaBinaryPacked
 
             for (; i < end; i++)
             {
-                deltas[i] -= minimum;
+                deltas[i] = unchecked(deltas[i] - minimum);
                 bits |= deltas[i];
             }
 
-            widths[m] = (byte)(64 - BitOperations.LeadingZeroCount(bits));
+            widths[m] = (byte)(bitsOfT - int.CreateTruncating(T.LeadingZeroCount(bits)));
         }
     }
 
@@ -645,7 +652,7 @@ internal static class DeltaBinaryPacked
             int bytes = values.Length / 8 * width;
             if (!_measure)
             {
-                BitPacking.Pack32(values, width, _destination.Slice(Position, bytes));
+                BitPacking.Pack32(values, width, _destination[Position..]);
             }
 
             Position += bytes;
@@ -656,7 +663,7 @@ internal static class DeltaBinaryPacked
             int bytes = values.Length / 8 * width;
             if (!_measure)
             {
-                BitPacking.Pack64(values, width, _destination.Slice(Position, bytes));
+                BitPacking.Pack64(values, width, _destination[Position..]);
             }
 
             Position += bytes;

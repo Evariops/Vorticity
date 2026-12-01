@@ -21,7 +21,7 @@ public static class ColumnExtensions
         public ReadOnlySpan<T> Values => ColumnData.Values<T>(column.Arena, column.Node);
 
         /// <summary>The value of row <paramref name="index"/>.</summary>
-        public T this[int index] => ColumnData.Values<T>(column.Arena, column.Node)[index];
+        public T this[int index] => ColumnData.At<T, T>(in column, index);
 
         /// <summary>The values, copied into a new array.</summary>
         /// <returns>The array.</returns>
@@ -39,8 +39,8 @@ public static class ColumnExtensions
         public ReadOnlySpan<T> Values => ColumnData.Values<T>(column.Arena, column.Node);
 
         /// <summary>The value of row <paramref name="index"/>, or null.</summary>
-        public T? this[int index] => ArenaWords.IsValid(column.Arena, column.Node, index)
-            ? ColumnData.Values<T>(column.Arena, column.Node)[index]
+        public T? this[int index] => ColumnData.IsValidAt(in column, index)
+            ? ColumnData.At<T, T?>(in column, index)
             : null;
 
         /// <summary>Copies the values into <paramref name="destination"/>, a null for a null row.</summary>

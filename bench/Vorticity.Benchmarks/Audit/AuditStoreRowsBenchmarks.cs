@@ -3,7 +3,8 @@
 //
 // Each column is built once in an arena: 64-bit integers with no null and with a null every tenth row, booleans with a
 // null every tenth row, short texts (8 bytes, inline in their views) and long ones (40 bytes) with a null every tenth
-// row. Each invocation appends the column to a fresh store and builds it back into an arena.
+// row; and lists of 0 to 7 64-bit integers. Each invocation appends the column to a fresh store and builds it back into an
+// arena.
 using System;
 
 using BenchmarkDotNet.Attributes;
@@ -23,7 +24,7 @@ public class AuditStoreRowsBenchmarks
     private const int Rows = 65_536;
 
     /// <summary>The column appended.</summary>
-    [Params("i64", "i64 nulls", "bool nulls", "short text nulls", "long text nulls")]
+    [Params("i64", "i64 nulls", "bool nulls", "short text nulls", "long text nulls", "i64 lists")]
     public string Column { get; set; } = "i64";
 
     private CanonicalArena _source = null!;
@@ -47,6 +48,7 @@ public class AuditStoreRowsBenchmarks
         {
             "i64" or "i64 nulls" => types.Primitive(PType.I64, nullable),
             "bool nulls" => types.Bool(nullable),
+            "i64 lists" => types.List(types.Primitive(PType.I64, Nullability.NonNullable), Nullability.NonNullable),
             _ => types.Utf8(nullable),
         };
 
@@ -68,6 +70,15 @@ public class AuditStoreRowsBenchmarks
                     break;
                 case BoolStore bools:
                     bools.Append((row * 37 & 4) != 0);
+                    break;
+                case ListStore list:
+                    list.BeginList();
+                    for (int k = 0; k < row % 8; k++)
+                    {
+                        ((FixedStore)list.Elements).Append((row * 7L) + k);
+                    }
+
+                    list.EndList();
                     break;
                 case VarBinStore texts:
                     texts.Append(System.Text.Encoding.UTF8.GetBytes(row.ToString("D" + width, System.Globalization.CultureInfo.InvariantCulture)));

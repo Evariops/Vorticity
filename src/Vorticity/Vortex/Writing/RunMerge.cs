@@ -1118,7 +1118,6 @@ internal static class KeyPayloads
         VortexBuffer data = arena.AllocateUninitialized(Math.Max(heap.Length, 1), 1, out Span<byte> dataBytes);
         heap.CopyTo(dataBytes);
         VortexBuffer views = arena.Allocate(count * 16, 16, out Span<byte> viewBytes);
-        viewBytes.Clear();
         for (int i = 0; i < count; i++)
         {
             int length = offsets[i + 1] - offsets[i];

@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
@@ -12,8 +13,19 @@ using Vorticity.Writing;
 
 namespace Vorticity.Parquet.Writing;
 
-/// <summary>A page's statistics, as the page index holds them: its bounds empty when it holds no value.</summary>
-internal readonly record struct PageStatistics(bool NullPage, long Nulls, byte[] Min, byte[] Max);
+/// <summary>
+/// A page's statistics, as the page index holds them: its bounds empty when it holds no value, both in the chunk's one
+/// array of its pages' bounds, its least from <paramref name="MinAt"/> then its greatest, rather than two arrays a page
+/// kept until the page index is written.
+/// </summary>
+internal readonly record struct PageStatistics(bool NullPage, long Nulls, byte[] Bounds, int MinAt, int MinLength, int MaxLength)
+{
+    /// <summary>The page's least value, as the page index holds it.</summary>
+    internal ReadOnlySpan<byte> Min => Bounds.AsSpan(MinAt, MinLength);
+
+    /// <summary>The page's greatest value, as the page index holds it.</summary>
+    internal ReadOnlySpan<byte> Max => Bounds.AsSpan(MinAt + MinLength, MaxLength);
+}
 
 /// <summary>A closed chunk's statistics: its bounds as PLAIN bytes without a length, its counts, and its pages'.</summary>
 internal sealed record WrittenStatistics(
@@ -62,9 +74,16 @@ internal sealed class ChunkStatistics(WriteColumn column)
     private readonly LogicalTypeKind _geospatial = column.Geospatial;
     private readonly WkbBounds? _box = column.Geospatial == LogicalTypeKind.None ? null : new WkbBounds();
     private readonly int _width = column.ValueWidth;
-    private readonly List<PageStatistics> _pages = [];
-    private byte[] _min = [];
-    private byte[] _max = [];
+    private readonly List<(bool NullPage, long Nulls, int At, int MinLength, int MaxLength)> _pages = [];
+
+    /// <summary>The chunk's pages' bounds, each page's least then its greatest, made one array as the chunk closes.</summary>
+    private readonly ArrayBufferWriter<byte> _bounds = new();
+
+    // The chunk's least and greatest, where they lie in _bounds.
+    private int _minAt;
+    private int _minLength;
+    private int _maxAt;
+    private int _maxLength;
     private bool _minExact;
     private bool _maxExact;
     private bool _bounded;
@@ -91,7 +110,7 @@ internal sealed class ChunkStatistics(WriteColumn column)
 
         if (values == 0)
         {
-            _pages.Add(new PageStatistics(true, nulls, [], []));
+            _pages.Add((true, nulls, 0, 0, 0));
             return;
         }
 
@@ -99,20 +118,26 @@ internal sealed class ChunkStatistics(WriteColumn column)
         Span<byte> highScratch = stackalloc byte[8];
         Extremes(plain, values, lowScratch, highScratch, out ReadOnlySpan<byte> low, out ReadOnlySpan<byte> high, out long nans);
         _nans += nans;
-        byte[] min = Lower(low, out bool minExact);
-        byte[] max = Upper(high, out bool maxExact);
-        _pages.Add(new PageStatistics(false, nulls, min, max));
+        int at = _bounds.WrittenCount;
+        int minLength = Lower(low, out bool minExact);
+        int maxLength = Upper(high, out bool maxExact);
+        _pages.Add((false, nulls, at, minLength, maxLength));
+        ReadOnlySpan<byte> bounds = _bounds.WrittenSpan;
+        ReadOnlySpan<byte> min = bounds.Slice(at, minLength);
+        ReadOnlySpan<byte> max = bounds.Slice(at + minLength, maxLength);
 
         // Ties go to the exact bound: an inexact one equal to it bounds no value past it.
-        if (!_bounded || Compare(min, _min) < 0 || (Compare(min, _min) == 0 && minExact))
+        ReadOnlySpan<byte> least = bounds.Slice(_minAt, _minLength);
+        if (!_bounded || Compare(min, least) < 0 || (Compare(min, least) == 0 && minExact))
         {
-            _min = min;
+            (_minAt, _minLength) = (at, minLength);
             _minExact = minExact;
         }
 
-        if (!_bounded || Compare(max, _max) > 0 || (Compare(max, _max) == 0 && maxExact))
+        ReadOnlySpan<byte> most = bounds.Slice(_maxAt, _maxLength);
+        if (!_bounded || Compare(max, most) > 0 || (Compare(max, most) == 0 && maxExact))
         {
-            _max = max;
+            (_maxAt, _maxLength) = (at + minLength, maxLength);
             _maxExact = maxExact;
         }
 
@@ -122,13 +147,22 @@ internal sealed class ChunkStatistics(WriteColumn column)
     /// <summary>The chunk's statistics, closed; the gathering starts over for the next chunk.</summary>
     internal WrittenStatistics Close()
     {
-        PageStatistics[] pages = [.. _pages];
+        byte[] bounds = _bounds.WrittenCount == 0 ? [] : _bounds.WrittenSpan.ToArray();
+        PageStatistics[] pages = new PageStatistics[_pages.Count];
+        for (int i = 0; i < pages.Length; i++)
+        {
+            (bool nullPage, long nulls, int at, int minLength, int maxLength) = _pages[i];
+            pages[i] = new PageStatistics(nullPage, nulls, bounds, at, minLength, maxLength);
+        }
+
+        byte[] min = _bounded ? bounds.AsSpan(_minAt, _minLength).ToArray() : [];
+        byte[] max = _bounded ? bounds.AsSpan(_maxAt, _maxLength).ToArray() : [];
         WrittenStatistics written = new(
-            _bounded, _min, _max, _minExact, _maxExact, _nulls, CountsNans, _nans, pages, OrderOf(pages),
+            _bounded, min, max, _minExact, _maxExact, _nulls, CountsNans, _nans, pages, OrderOf(pages),
             _box?.Close(_geospatial == LogicalTypeKind.Geography));
         _pages.Clear();
-        _min = [];
-        _max = [];
+        _bounds.ResetWrittenCount();
+        (_minAt, _minLength, _maxAt, _maxLength) = (0, 0, 0, 0);
         _bounded = false;
         _minExact = false;
         _maxExact = false;
@@ -314,11 +348,40 @@ internal sealed class ChunkStatistics(WriteColumn column)
         return key;
     }
 
-    /// <summary>The least and greatest of values of the column's fixed width, in the domain's order.</summary>
+    /// <summary>
+    /// The least and greatest of values of the column's fixed width, in the domain's order: from eight bytes on, each
+    /// value's first eight as a big-endian key, a decimal's sign bit flipped so that its two's complement orders as the
+    /// key does unsigned, its bytes past them compared, unsigned in either domain, only where its key ties a bound's.
+    /// </summary>
     private void FixedExtremes(ReadOnlySpan<byte> plain, int count, out ReadOnlySpan<byte> low, out ReadOnlySpan<byte> high)
     {
         low = plain[.._width];
         high = low;
+        if (_width >= sizeof(ulong) && _domain is StatisticsDomain.Decimal or StatisticsDomain.Fixed)
+        {
+            ulong flip = _domain == StatisticsDomain.Decimal ? 1UL << 63 : 0;
+            ulong lowKey = BinaryPrimitives.ReadUInt64BigEndian(low) ^ flip;
+            ulong highKey = lowKey;
+            for (int i = 1; i < count; i++)
+            {
+                ReadOnlySpan<byte> value = plain.Slice(i * _width, _width);
+                ulong key = BinaryPrimitives.ReadUInt64BigEndian(value) ^ flip;
+                if (key < lowKey || (key == lowKey && value[sizeof(ulong)..].SequenceCompareTo(low[sizeof(ulong)..]) < 0))
+                {
+                    low = value;
+                    lowKey = key;
+                }
+
+                if (key > highKey || (key == highKey && value[sizeof(ulong)..].SequenceCompareTo(high[sizeof(ulong)..]) > 0))
+                {
+                    high = value;
+                    highKey = key;
+                }
+            }
+
+            return;
+        }
+
         for (int i = 1; i < count; i++)
         {
             ReadOnlySpan<byte> value = plain.Slice(i * _width, _width);
@@ -338,40 +401,12 @@ internal sealed class ChunkStatistics(WriteColumn column)
     /// The least and greatest non-NaN floats in IEEE 754's total order, by their bits; the NaNs.
     /// When every value is NaN, the least and greatest NaN, as the standard asks.
     /// </summary>
-    private static long FloatExtremes(ReadOnlySpan<int> bits, out int low, out int high)
+    internal static long FloatExtremes(ReadOnlySpan<int> bits, out int low, out int high)
     {
         long nans = 0;
         int lowKey = int.MaxValue;
         int highKey = int.MinValue;
-        int i = 0;
-        if (Vector256.IsHardwareAccelerated && bits.Length >= Vector256<int>.Count)
-        {
-            // The keys without a branch: a negative value's magnitude flipped, a NaN's replaced by
-            // the bound neither end keeps, and counted.
-            ref int input = ref MemoryMarshal.GetReference(bits);
-            Vector256<int> magnitude = Vector256.Create(0x7FFF_FFFF);
-            Vector256<int> infinity = Vector256.Create(0x7F80_0000);
-            Vector256<int> top = Vector256.Create(int.MaxValue);
-            Vector256<int> bottom = Vector256.Create(int.MinValue);
-            Vector256<int> lows = top;
-            Vector256<int> highs = bottom;
-            for (; i <= bits.Length - Vector256<int>.Count; i += Vector256<int>.Count)
-            {
-                Vector256<int> value = Vector256.LoadUnsafe(ref input, (nuint)i);
-                Vector256<int> nan = Vector256.GreaterThan(value & magnitude, infinity);
-                Vector256<int> key = value ^ (Vector256.LessThan(value, Vector256<int>.Zero) & magnitude);
-                nans += BitOperations.PopCount(nan.ExtractMostSignificantBits());
-                lows = Vector256.Min(lows, Vector256.ConditionalSelect(nan, top, key));
-                highs = Vector256.Max(highs, Vector256.ConditionalSelect(nan, bottom, key));
-            }
-
-            for (int lane = 0; lane < Vector256<int>.Count; lane++)
-            {
-                lowKey = Math.Min(lowKey, lows[lane]);
-                highKey = Math.Max(highKey, highs[lane]);
-            }
-        }
-
+        int i = VectorExtremes(bits, 0x7FFF_FFFF, 0x7F80_0000, ref nans, ref lowKey, ref highKey);
         foreach (int value in bits[i..])
         {
             if ((value & 0x7FFF_FFFF) > 0x7F80_0000)
@@ -400,38 +435,12 @@ internal sealed class ChunkStatistics(WriteColumn column)
     }
 
     /// <summary><see cref="FloatExtremes"/> of doubles.</summary>
-    private static long DoubleExtremes(ReadOnlySpan<long> bits, out long low, out long high)
+    internal static long DoubleExtremes(ReadOnlySpan<long> bits, out long low, out long high)
     {
         long nans = 0;
         long lowKey = long.MaxValue;
         long highKey = long.MinValue;
-        int i = 0;
-        if (Vector256.IsHardwareAccelerated && bits.Length >= Vector256<long>.Count)
-        {
-            ref long input = ref MemoryMarshal.GetReference(bits);
-            Vector256<long> magnitude = Vector256.Create(0x7FFF_FFFF_FFFF_FFFFL);
-            Vector256<long> infinity = Vector256.Create(0x7FF0_0000_0000_0000L);
-            Vector256<long> top = Vector256.Create(long.MaxValue);
-            Vector256<long> bottom = Vector256.Create(long.MinValue);
-            Vector256<long> lows = top;
-            Vector256<long> highs = bottom;
-            for (; i <= bits.Length - Vector256<long>.Count; i += Vector256<long>.Count)
-            {
-                Vector256<long> value = Vector256.LoadUnsafe(ref input, (nuint)i);
-                Vector256<long> nan = Vector256.GreaterThan(value & magnitude, infinity);
-                Vector256<long> key = value ^ (Vector256.LessThan(value, Vector256<long>.Zero) & magnitude);
-                nans += BitOperations.PopCount(nan.ExtractMostSignificantBits());
-                lows = Vector256.Min(lows, Vector256.ConditionalSelect(nan, top, key));
-                highs = Vector256.Max(highs, Vector256.ConditionalSelect(nan, bottom, key));
-            }
-
-            for (int lane = 0; lane < Vector256<long>.Count; lane++)
-            {
-                lowKey = Math.Min(lowKey, lows[lane]);
-                highKey = Math.Max(highKey, highs[lane]);
-            }
-        }
-
+        int i = VectorExtremes(bits, 0x7FFF_FFFF_FFFF_FFFFL, 0x7FF0_0000_0000_0000L, ref nans, ref lowKey, ref highKey);
         foreach (long value in bits[i..])
         {
             if ((value & 0x7FFF_FFFF_FFFF_FFFF) > 0x7FF0_0000_0000_0000)
@@ -457,6 +466,72 @@ internal sealed class ChunkStatistics(WriteColumn column)
         low = Key(lowKey);
         high = Key(highKey);
         return nans;
+    }
+
+    /// <summary>
+    /// The vectors' share of <see cref="FloatExtremes"/>, of floats' or doubles' bits: the keys of the total order without
+    /// a branch, a negative value's magnitude flipped, a NaN's replaced by the bound neither end keeps, and counted, in
+    /// 256-bit vectors, or 128-bit ones where those are the machine's widest, as on ARM64; the values done, which the
+    /// caller's scalar loop goes on from. A 512-bit tier measured slower on Zen 4 (0.140 -> 0.160 ns a double).
+    /// </summary>
+    private static int VectorExtremes<T>(ReadOnlySpan<T> bits, T magnitudeMask, T infinityBits, ref long nans, ref T lowKey, ref T highKey)
+        where T : unmanaged, IBinaryInteger<T>, IMinMaxValue<T>
+    {
+        ref T input = ref MemoryMarshal.GetReference(bits);
+        int i = 0;
+        if (Vector256.IsHardwareAccelerated && bits.Length >= Vector256<T>.Count)
+        {
+            Vector256<T> magnitude = Vector256.Create(magnitudeMask);
+            Vector256<T> infinity = Vector256.Create(infinityBits);
+            Vector256<T> top = Vector256.Create(T.MaxValue);
+            Vector256<T> bottom = Vector256.Create(T.MinValue);
+            Vector256<T> lows = top;
+            Vector256<T> highs = bottom;
+            for (; i <= bits.Length - Vector256<T>.Count; i += Vector256<T>.Count)
+            {
+                Vector256<T> value = Vector256.LoadUnsafe(ref input, (nuint)i);
+                Vector256<T> nan = Vector256.GreaterThan(value & magnitude, infinity);
+                Vector256<T> key = value ^ (Vector256.LessThan(value, Vector256<T>.Zero) & magnitude);
+                nans += BitOperations.PopCount(nan.ExtractMostSignificantBits());
+                lows = Vector256.Min(lows, Vector256.ConditionalSelect(nan, top, key));
+                highs = Vector256.Max(highs, Vector256.ConditionalSelect(nan, bottom, key));
+            }
+
+            for (int lane = 0; lane < Vector256<T>.Count; lane++)
+            {
+                lowKey = T.Min(lowKey, lows[lane]);
+                highKey = T.Max(highKey, highs[lane]);
+            }
+
+            return i;
+        }
+
+        if (Vector128.IsHardwareAccelerated && bits.Length >= Vector128<T>.Count)
+        {
+            Vector128<T> magnitude = Vector128.Create(magnitudeMask);
+            Vector128<T> infinity = Vector128.Create(infinityBits);
+            Vector128<T> top = Vector128.Create(T.MaxValue);
+            Vector128<T> bottom = Vector128.Create(T.MinValue);
+            Vector128<T> lows = top;
+            Vector128<T> highs = bottom;
+            for (; i <= bits.Length - Vector128<T>.Count; i += Vector128<T>.Count)
+            {
+                Vector128<T> value = Vector128.LoadUnsafe(ref input, (nuint)i);
+                Vector128<T> nan = Vector128.GreaterThan(value & magnitude, infinity);
+                Vector128<T> key = value ^ (Vector128.LessThan(value, Vector128<T>.Zero) & magnitude);
+                nans += BitOperations.PopCount(nan.ExtractMostSignificantBits());
+                lows = Vector128.Min(lows, Vector128.ConditionalSelect(nan, top, key));
+                highs = Vector128.Max(highs, Vector128.ConditionalSelect(nan, bottom, key));
+            }
+
+            for (int lane = 0; lane < Vector128<T>.Count; lane++)
+            {
+                lowKey = T.Min(lowKey, lows[lane]);
+                highKey = T.Max(highKey, highs[lane]);
+            }
+        }
+
+        return i;
     }
 
     /// <summary><see cref="FloatExtremes"/> of half floats.</summary>
@@ -521,38 +596,46 @@ internal sealed class ChunkStatistics(WriteColumn column)
         return sign != 0 ? sign : a[1..].SequenceCompareTo(b[1..]);
     }
 
-    /// <summary>A lower bound of at most <see cref="BoundBytes"/>, cut for a byte array, and whether it is the value itself.</summary>
-    private byte[] Lower(ReadOnlySpan<byte> value, out bool exact)
+    /// <summary>A lower bound of at most <see cref="BoundBytes"/>, cut for a byte array, appended to the chunk's bounds, and whether it is the value itself; its length.</summary>
+    private int Lower(ReadOnlySpan<byte> value, out bool exact)
     {
         exact = true;
         if (_domain is not (StatisticsDomain.Binary or StatisticsDomain.Utf8) || value.Length <= BoundBytes)
         {
-            return value.ToArray();
+            _bounds.Write(value);
+            return value.Length;
         }
 
         exact = false;
         int cut = _domain == StatisticsDomain.Utf8 ? CodePointBoundary(value, BoundBytes) : BoundBytes;
-        return value[..cut].ToArray();
+        _bounds.Write(value[..cut]);
+        return cut;
     }
 
-    /// <summary>An upper bound of about <see cref="BoundBytes"/>, raised for a byte array, and whether it is the value itself.</summary>
-    private byte[] Upper(ReadOnlySpan<byte> value, out bool exact)
+    /// <summary>
+    /// An upper bound of about <see cref="BoundBytes"/>, raised for a byte array, appended to the chunk's bounds, and
+    /// whether it is the value itself; its length.
+    /// </summary>
+    private int Upper(ReadOnlySpan<byte> value, out bool exact)
     {
         exact = true;
         if (_domain is not (StatisticsDomain.Binary or StatisticsDomain.Utf8) || value.Length <= BoundBytes)
         {
-            return value.ToArray();
+            _bounds.Write(value);
+            return value.Length;
         }
 
         byte[]? raised = _domain == StatisticsDomain.Utf8 ? RaiseText(value) : RaiseBytes(value);
         if (raised is null)
         {
             // Nothing in the prefix can be raised: the value itself is the bound.
-            return value.ToArray();
+            _bounds.Write(value);
+            return value.Length;
         }
 
         exact = false;
-        return raised;
+        _bounds.Write(raised);
+        return raised.Length;
     }
 
     /// <summary>The prefix of <see cref="BoundBytes"/> bytes with its last byte that is not 0xFF raised, those after it dropped; null when all are 0xFF.</summary>

@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Vorticity.Buffers;
 
 namespace Vorticity.Arrays.Decoders.Compressed;
@@ -82,26 +83,33 @@ internal sealed class FsstContains : IDisposable
             }
         }
 
-        // A symbol's step: its bytes' steps, the last state of the pattern holding once reached.
-        for (int state = 0; state < states; state++)
+        // A symbol's step: its bytes' steps, the last state of the pattern holding once reached. A code at a time, its
+        // symbol and width read once for every state rather than once a state; a code no symbol has, and the escape,
+        // leave the state as it is.
+        int symbols = Math.Min(table.Count, 255);
+        ref byte steps = ref MemoryMarshal.GetArrayDataReference(bytes);
+        ref byte into = ref MemoryMarshal.GetArrayDataReference(codes);
+        for (int code = 0; code < symbols; code++)
         {
-            Span<byte> row = codes.AsSpan(state * 256, 256);
-            for (int code = 0; code < 255; code++)
+            ulong symbol = table.SymbolBits(code);
+            int width = table.Width(code);
+            for (int state = 0; state < states; state++)
             {
                 int at = state;
-                if (code < table.Count)
+                ulong rest = symbol;
+                for (int b = 0; b < width; b++)
                 {
-                    ulong symbol = table.SymbolBits(code);
-                    for (int b = 0; b < table.Width(code); b++)
-                    {
-                        at = bytes[(at * 256) + (byte)(symbol >> (8 * b))];
-                    }
+                    at = Unsafe.Add(ref steps, (at << 8) | (byte)rest);
+                    rest >>= 8;
                 }
 
-                row[code] = (byte)at;
+                Unsafe.Add(ref into, (state << 8) | code) = (byte)at;
             }
+        }
 
-            row[FsstSymbolTable.EscapeCode] = (byte)state;
+        for (int state = 0; state < states; state++)
+        {
+            codes.AsSpan((state * 256) + symbols, 256 - symbols).Fill((byte)state);
         }
 
         return new FsstContains(bytes, codes, length);

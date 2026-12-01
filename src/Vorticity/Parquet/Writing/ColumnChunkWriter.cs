@@ -68,10 +68,12 @@ internal sealed class ColumnChunkWriter : IDisposable
     private readonly BlockBytes _compressed;
     private readonly ChunkBytes _chunk;
     private readonly byte[] _validity;
-    private BlockOwner? _levelBytes;
 
     /// <summary>The page's validity as the words the compressing kernel takes, a block's worth.</summary>
     private readonly ulong[] _mask;
+
+    /// <summary>A nullable boolean column's bits of the rows that hold one, packed, a block's worth; made at the first.</summary>
+    private ulong[]? _packed;
     private readonly List<PageLocation> _pages = [];
 
     /// <summary>Whether the column's values are of a kind a dictionary serves, under the profile or the hint.</summary>
@@ -458,12 +460,6 @@ internal sealed class ColumnChunkWriter : IDisposable
             return;
         }
 
-        if (!nested && _column.Nullable)
-        {
-            // Every row's level, of which each page encodes its own.
-            BitPacking.Unpack8(_validity, 1, Scratch<byte>(ref _levelBytes, rows));
-        }
-
         // The dictionary weighs the whole page first: a page it codes is never cut.
         Coding coding = Coding.Plain;
         if (_dictionary && _pageFirstCode >= 0)
@@ -583,7 +579,8 @@ internal sealed class ColumnChunkWriter : IDisposable
         }
         else if (_column.Nullable)
         {
-            _levels.Truncate(RleHybridEncoder.Encode(Held<byte>(_levelBytes).Slice(range.From, rows), 1, _levels.Reserve(RleHybridEncoder.MaxSize(rows, 1))));
+            // A row's level is its validity's bit, encoded from the bitmap.
+            _levels.Truncate(RleHybridEncoder.EncodeBits(_validity, range.From, rows, _levels.Reserve(RleHybridEncoder.MaxSize(rows, 1))));
         }
 
         ReadOnlySpan<byte> body = _column.Conversion == ValueConversion.Bool
@@ -915,9 +912,19 @@ internal sealed class ColumnChunkWriter : IDisposable
             }
             else if (!nested && column.Nullable)
             {
-                for (int row = 0; row < rows; row++)
+                // A word of the validity at a time, its rows' bits shifted out of a register.
+                ReadOnlySpan<byte> validity = writer._validity;
+                int valid = 0;
+                for (int row = 0; row < rows; row += 64)
                 {
-                    _values[row + 1] = _values[row] + (CanonicalSupport.BitAt(writer._validity, row) ? 1 : 0);
+                    ulong word = BitWords.Load(validity, row);
+                    int end = Math.Min(64, rows - row);
+                    for (int k = 0; k < end; k++)
+                    {
+                        valid += (int)(word & 1);
+                        word >>= 1;
+                        _values[row + k + 1] = valid;
+                    }
                 }
             }
             else
@@ -1212,7 +1219,6 @@ internal sealed class ColumnChunkWriter : IDisposable
         _shredder?.Dispose();
         _definitionLevels?.Dispose();
         _table?.Reset();
-        _levelBytes?.Dispose();
         _pageCodes?.Dispose();
         _firstOccurrences?.Dispose();
         _lengths?.Dispose();
@@ -1364,20 +1370,28 @@ internal sealed class ColumnChunkWriter : IDisposable
         }
         else
         {
-            // The null rows hold no index, and the null's code holds no entry.
+            // The null rows hold no index, and the null's code holds no entry: the valid rows' codes packed by the
+            // compressing kernel, a validity word at a time, then each past the null's taken down by one.
             Span<uint> kept = Scratch<uint>(ref _pageCodes, rows);
-            for (int row = 0; row < rows; row++)
+            ReadOnlySpan<uint> all = MemoryMarshal.Cast<int, uint>(codes);
+            if (_rowValidity)
             {
-                if (_rowValidity && !CanonicalSupport.BitAt(_validity, row))
+                Span<ulong> mask = ValidWords(0, rows);
+                foreach (ulong word in mask)
                 {
-                    continue;
+                    count += BitOperations.PopCount(word);
                 }
 
-                int code = codes[row];
-                kept[count++] = (uint)(code > nullCode ? code - 1 : code);
+                MaskFilter.Compress(all, mask, kept[..count]);
+            }
+            else
+            {
+                all.CopyTo(kept);
+                count = rows;
             }
 
             pageCodes = kept[..count];
+            PastTheNull(kept[..count], (uint)nullCode);
         }
 
         _codedEntries = 0;
@@ -1416,6 +1430,37 @@ internal sealed class ColumnChunkWriter : IDisposable
         _codeBytes += size;
         _plainBytes += plain;
         return Coding.Codes;
+    }
+
+    /// <summary>Each code past <paramref name="nullCode"/> taken down by one, a vector at a time: the entries' indices, the null's code holding none.</summary>
+    private static void PastTheNull(Span<uint> codes, uint nullCode)
+    {
+        int i = 0;
+        ref uint code = ref MemoryMarshal.GetReference(codes);
+        if (Vector256.IsHardwareAccelerated)
+        {
+            Vector256<uint> bound = Vector256.Create(nullCode);
+            for (; i <= codes.Length - Vector256<uint>.Count; i += Vector256<uint>.Count)
+            {
+                Vector256<uint> lanes = Vector256.LoadUnsafe(ref code, (nuint)i);
+                (lanes + Vector256.GreaterThan(lanes, bound)).StoreUnsafe(ref code, (nuint)i);
+            }
+        }
+        else if (Vector128.IsHardwareAccelerated)
+        {
+            Vector128<uint> bound = Vector128.Create(nullCode);
+            for (; i <= codes.Length - Vector128<uint>.Count; i += Vector128<uint>.Count)
+            {
+                Vector128<uint> lanes = Vector128.LoadUnsafe(ref code, (nuint)i);
+                (lanes + Vector128.GreaterThan(lanes, bound)).StoreUnsafe(ref code, (nuint)i);
+            }
+        }
+
+        for (; i < codes.Length; i++)
+        {
+            uint value = Unsafe.Add(ref code, i);
+            Unsafe.Add(ref code, i) = value > nullCode ? value - 1 : value;
+        }
     }
 
     /// <summary>The entries <paramref name="codes"/> take, a bit each, all below <see cref="BoundedEntries"/>.</summary>
@@ -1550,7 +1595,7 @@ internal sealed class ColumnChunkWriter : IDisposable
                     return ParquetEncoding.Plain;
                 }
 
-                body = Runs(count, size);
+                body = Runs(body, count, size);
                 return ParquetEncoding.Rle;
             }
 
@@ -1701,7 +1746,7 @@ internal sealed class ColumnChunkWriter : IDisposable
             }
 
             case ParquetEncoding.Rle:
-                return Runs(count, RunsSize(body, count));
+                return Runs(body, count, RunsSize(body, count));
 
             default:
                 return body;
@@ -1723,41 +1768,53 @@ internal sealed class ColumnChunkWriter : IDisposable
         _ => ParquetEncoding.Plain,
     };
 
-    /// <summary>
-    /// The bytes of a boolean page as RLE, behind its four-byte length: its bits unpacked into a byte
-    /// each first, which <see cref="Runs"/> then encodes.
-    /// </summary>
-    private int RunsSize(ReadOnlySpan<byte> body, int count)
-    {
-        Span<byte> values = Scratch<byte>(ref _levelBytes, count);
-        BitPacking.Unpack8(body, 1, values);
-        return sizeof(int) + RleHybridEncoder.Size(values, 1);
-    }
+    /// <summary>The bytes of a boolean page as RLE, behind its four-byte length: its PLAIN bitmap planned as it lies.</summary>
+    private static int RunsSize(ReadOnlySpan<byte> body, int count) => sizeof(int) + RleHybridEncoder.SizeBits(body, 0, count);
 
-    /// <summary>The booleans <see cref="RunsSize"/> unpacked, as RLE behind their length in <paramref name="size"/> bytes.</summary>
-    private ReadOnlySpan<byte> Runs(int count, int size)
+    /// <summary>The booleans of <paramref name="body"/>, a bitmap, as RLE behind their length in <paramref name="size"/> bytes.</summary>
+    private ReadOnlySpan<byte> Runs(ReadOnlySpan<byte> body, int count, int size)
     {
         _encoded.Clear();
         Span<byte> into = _encoded.Reserve(size);
         BinaryPrimitives.WriteInt32LittleEndian(into, size - sizeof(int));
-        RleHybridEncoder.Encode(Held<byte>(_levelBytes)[..count], 1, into[sizeof(int)..]);
+        RleHybridEncoder.EncodeBits(body, 0, count, into[sizeof(int)..]);
         return _encoded.WrittenSpan;
     }
 
-    /// <summary>A PLAIN byte array page's values without their lengths, which go to <see cref="_lengths"/>.</summary>
+    /// <summary>
+    /// A PLAIN byte array page's values without their lengths, which go to <see cref="_lengths"/>: into one reservation
+    /// of their whole size, a value of up to sixteen bytes copied as one vector whose bytes past it fall where the next
+    /// goes, or in the reservation's slack; a value the page's bytes do not hold a vector of past its start copied as it is.
+    /// </summary>
     private ReadOnlySpan<byte> Unprefix(ReadOnlySpan<byte> body, int count)
     {
         Span<int> lengths = Scratch<int>(ref _lengths, count);
         _data.Clear();
+        int total = body.Length - (count * sizeof(int));
+        Span<byte> into = _data.GetSpan(total + Vector128<byte>.Count);
+        ref byte from = ref MemoryMarshal.GetReference(body);
+        ref byte to = ref MemoryMarshal.GetReference(into);
         int at = 0;
+        int written = 0;
         for (int i = 0; i < count; i++)
         {
             int length = BinaryPrimitives.ReadInt32LittleEndian(body[at..]);
             lengths[i] = length;
-            _data.Write(body.Slice(at + sizeof(int), length));
-            at += sizeof(int) + length;
+            at += sizeof(int);
+            if (length <= Vector128<byte>.Count && at + Vector128<byte>.Count <= body.Length)
+            {
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref to, written), Unsafe.ReadUnaligned<Vector128<byte>>(ref Unsafe.Add(ref from, at)));
+            }
+            else
+            {
+                body.Slice(at, length).CopyTo(into[written..]);
+            }
+
+            at += length;
+            written += length;
         }
 
+        _data.Advance(written);
         return _data.WrittenSpan;
     }
 
@@ -2123,54 +2180,71 @@ internal sealed class ColumnChunkWriter : IDisposable
         }
     }
 
+    /// <summary>The page's validity from row <paramref name="first"/>, a word of 64 rows at a time, <paramref name="count"/> rows of it.</summary>
+    private Span<ulong> ValidWords(int first, int count)
+    {
+        Span<ulong> mask = _mask.AsSpan(0, (count + 63) >> 6);
+        for (int k = 0; k < mask.Length; k++)
+        {
+            mask[k] = BitWords.Load(_validity, first + (k << 6));
+        }
+
+        if ((count & 63) != 0)
+        {
+            mask[^1] &= BitWords.Mask(count & 63);
+        }
+
+        return mask;
+    }
+
     /// <summary>
     /// The values of <paramref name="source"/> whose rows the page's validity sets from
     /// <paramref name="first"/>, packed into <paramref name="destination"/>: by the core's
-    /// compressing kernel at the widths it takes, a row at a time at the others.
+    /// compressing kernels at the widths they take, one to eight bytes and sixteen; at the others,
+    /// each word's set bits walked, a value copied for each.
     /// </summary>
     private void Compact(ReadOnlySpan<byte> source, int width, int first, int count, Span<byte> destination)
     {
-        if (width is 1 or 2 or 4 or 8)
+        Span<ulong> mask = ValidWords(first, count);
+        switch (width)
         {
-            Span<ulong> mask = _mask.AsSpan(0, (count + 63) >> 6);
-            for (int k = 0; k < mask.Length; k++)
-            {
-                mask[k] = BitWords.Load(_validity, first + (k << 6));
-            }
-
-            if ((count & 63) != 0)
-            {
-                mask[^1] &= BitWords.Mask(count & 63);
-            }
-
-            switch (width)
-            {
-                case 1:
-                    MaskFilter.Compress(source, mask, destination);
-                    return;
-                case 2:
-                    MaskFilter.Compress(MemoryMarshal.Cast<byte, ushort>(source), mask, MemoryMarshal.Cast<byte, ushort>(destination));
-                    return;
-                case 4:
-                    MaskFilter.Compress(MemoryMarshal.Cast<byte, uint>(source), mask, MemoryMarshal.Cast<byte, uint>(destination));
-                    return;
-                default:
-                    MaskFilter.Compress(MemoryMarshal.Cast<byte, ulong>(source), mask, MemoryMarshal.Cast<byte, ulong>(destination));
-                    return;
-            }
+            case 1:
+                MaskFilter.Compress(source, mask, destination);
+                return;
+            case 2:
+                MaskFilter.Compress(MemoryMarshal.Cast<byte, ushort>(source), mask, MemoryMarshal.Cast<byte, ushort>(destination));
+                return;
+            case 4:
+                MaskFilter.Compress(MemoryMarshal.Cast<byte, uint>(source), mask, MemoryMarshal.Cast<byte, uint>(destination));
+                return;
+            case 8:
+                MaskFilter.Compress(MemoryMarshal.Cast<byte, ulong>(source), mask, MemoryMarshal.Cast<byte, ulong>(destination));
+                return;
+            case 16:
+                MaskFilter.CompressPairs(MemoryMarshal.Cast<byte, ulong>(source), mask, MemoryMarshal.Cast<byte, ulong>(destination));
+                return;
         }
 
-        int at = 0;
-        for (int row = 0; row < count; row++)
+        ref byte from = ref MemoryMarshal.GetReference(source);
+        ref byte into = ref MemoryMarshal.GetReference(destination);
+        nuint at = 0;
+        for (int w = 0; w < mask.Length; w++)
         {
-            if (CanonicalSupport.BitAt(_validity, first + row))
+            ulong word = mask[w];
+            while (word != 0)
             {
-                source.Slice(row * width, width).CopyTo(destination.Slice(at, width));
-                at += width;
+                nuint row = (nuint)((w << 6) + BitOperations.TrailingZeroCount(word));
+                Unsafe.CopyBlockUnaligned(ref Unsafe.Add(ref into, at), ref Unsafe.Add(ref from, row * (nuint)width), (uint)width);
+                at += (nuint)width;
+                word &= word - 1;
             }
         }
     }
 
+    /// <summary>
+    /// The bits of the rows that hold a boolean appended to the page's: those of the rows the validity sets packed a
+    /// word of rows at a time, then copied after the bits before them.
+    /// </summary>
     private void StageBits(CanonicalNode node, int start, int count, bool dense, int first)
     {
         ReadOnlySpan<byte> bits = node.Bits.Span;
@@ -2189,22 +2263,18 @@ internal sealed class ColumnChunkWriter : IDisposable
             return;
         }
 
-        for (int row = 0; row < count; row++)
+        Span<ulong> mask = ValidWords(first, count);
+        Span<byte> packed = MemoryMarshal.AsBytes((_packed ??= new ulong[_mask.Length]).AsSpan(0, mask.Length));
+        packed.Clear();
+        MaskFilter.Bits(bits, offset, count, mask, packed);
+        int kept = 0;
+        foreach (ulong word in mask)
         {
-            if (CanonicalSupport.BitAt(_validity, first + row))
-            {
-                if (CanonicalSupport.BitAt(bits, offset + row))
-                {
-                    destination[_boolBits >> 3] |= (byte)(1 << (_boolBits & 7));
-                }
-                else
-                {
-                    destination[_boolBits >> 3] &= (byte)~(1 << (_boolBits & 7));
-                }
-
-                _boolBits++;
-            }
+            kept += BitOperations.PopCount(word);
         }
+
+        BitmapKernels.CopyRange(packed, 0, destination, _boolBits, kept);
+        _boolBits += kept;
     }
 
     /// <summary>
@@ -2273,8 +2343,9 @@ internal sealed class ColumnChunkWriter : IDisposable
     private int Widen<T>(ReadOnlySpan<T> source, bool dense, int first, Span<int> into)
         where T : unmanaged, IBinaryInteger<T>
     {
-        if (!dense)
+        if (!dense && !Bmi1.X64.IsSupported)
         {
+            // Without BMI1 a set bit's index and its clearing take more than a row's test: a row at a time.
             int at = 0;
             for (int row = 0; row < source.Length; row++)
             {
@@ -2287,7 +2358,64 @@ internal sealed class ColumnChunkWriter : IDisposable
             return at;
         }
 
+        if (!dense)
+        {
+            // The rows that hold one, each validity word's set bits walked.
+            Span<ulong> mask = ValidWords(first, source.Length);
+            ref T value = ref MemoryMarshal.GetReference(source);
+            ref int target = ref MemoryMarshal.GetReference(into);
+            int at = 0;
+            for (int w = 0; w < mask.Length; w++)
+            {
+                for (ulong word = mask[w]; word != 0; word &= word - 1)
+                {
+                    Unsafe.Add(ref target, at++) = int.CreateTruncating(Unsafe.Add(ref value, (w << 6) + BitOperations.TrailingZeroCount(word)));
+                }
+            }
+
+            return at;
+        }
+
         int i = 0;
+        if (!Avx2.IsSupported && Vector128.IsHardwareAccelerated)
+        {
+            // Sixteen values a step, as 128-bit vectors are the machine's widest, as on ARM64: widened twice, or once.
+            ref T from = ref MemoryMarshal.GetReference(source);
+            ref int to = ref MemoryMarshal.GetReference(into);
+            for (; i <= source.Length - 16; i += 16)
+            {
+                ref byte at = ref Unsafe.As<T, byte>(ref Unsafe.Add(ref from, i));
+                if (Unsafe.SizeOf<T>() == 1)
+                {
+                    Vector128<byte> bytes = Vector128.LoadUnsafe(ref at);
+                    (Vector128<short> low, Vector128<short> high) = typeof(T) == typeof(sbyte)
+                        ? Vector128.Widen(bytes.AsSByte())
+                        : (Vector128.WidenLower(bytes).AsInt16(), Vector128.WidenUpper(bytes).AsInt16());
+                    Store(ref to, i, low, typeof(T) == typeof(sbyte));
+                    Store(ref to, i + 8, high, typeof(T) == typeof(sbyte));
+                }
+                else
+                {
+                    Store(ref to, i, Vector128.LoadUnsafe(ref at).AsInt16(), typeof(T) == typeof(short));
+                    Store(ref to, i + 8, Vector128.LoadUnsafe(ref at, 16).AsInt16(), typeof(T) == typeof(short));
+                }
+            }
+
+            static void Store(ref int to, int at, Vector128<short> values, bool signed)
+            {
+                if (signed)
+                {
+                    Vector128.WidenLower(values).StoreUnsafe(ref to, (nuint)at);
+                    Vector128.WidenUpper(values).StoreUnsafe(ref to, (nuint)(at + 4));
+                }
+                else
+                {
+                    Vector128.WidenLower(values.AsUInt16()).AsInt32().StoreUnsafe(ref to, (nuint)at);
+                    Vector128.WidenUpper(values.AsUInt16()).AsInt32().StoreUnsafe(ref to, (nuint)(at + 4));
+                }
+            }
+        }
+
         if (Avx2.IsSupported)
         {
             ref T from = ref MemoryMarshal.GetReference(source);
@@ -2314,8 +2442,6 @@ internal sealed class ColumnChunkWriter : IDisposable
     private void StageConverted(CanonicalNode node, int start, int count, bool dense, int first, int values, BlockBytes target)
     {
         int width = _column.ValueWidth;
-        Span<byte> destination = target.Reserve(values * width);
-        int at = 0;
         switch (_column.Conversion)
         {
             case ValueConversion.WidenInt8:
@@ -2324,6 +2450,7 @@ internal sealed class ColumnChunkWriter : IDisposable
             case ValueConversion.WidenUInt16:
             {
                 // The conversion chosen once, not a row at a time, and a dense run widened eight values a vector.
+                Span<byte> destination = target.Reserve(values * width);
                 ReadOnlySpan<byte> source = node.Values.Span;
                 Span<int> into = MemoryMarshal.Cast<byte, int>(destination[..(values * sizeof(int))]);
                 _ = _column.Conversion switch
@@ -2336,36 +2463,114 @@ internal sealed class ColumnChunkWriter : IDisposable
                 return;
             }
             default:
-                // Decimals: the stored width is the node's, at least the precision's, and the value
-                // is read sign-extended from it.
-                int stored = DecimalStorage.ByteWidth(node.Storage);
-                ReadOnlySpan<byte> decimals = node.Values.Span;
-                Span<byte> wide = stackalloc byte[32];
-                for (int row = 0; row < count; row++)
+                StageDecimals(node, start, count, dense, first, values, target, width);
+                return;
+        }
+    }
+
+    /// <summary>How a decimal's stored bytes become the column's.</summary>
+    private enum DecimalForm : byte
+    {
+        /// <summary>The low bytes of a storage of at least sixteen, reversed in a register, its bytes past the value written over by the next.</summary>
+        Shuffled,
+
+        /// <summary>The low four bytes, little-endian, of a storage of at least four.</summary>
+        Low4,
+
+        /// <summary>The low eight bytes, little-endian, of a storage of at least eight.</summary>
+        Low8,
+
+        /// <summary>Sign-extended a byte at a time, then reversed or not: a storage narrower than the column, or a value past sixteen bytes.</summary>
+        Bytes,
+    }
+
+    /// <summary>
+    /// Decimals of the rows that hold one, as the column's physical type wants them: an INT32's or an INT64's little-endian
+    /// bytes, or a FIXED_LEN_BYTE_ARRAY's big-endian ones, read from the node's storage, whose width is at least the
+    /// precision's. The form is chosen once for the rows, and the rows that hold one walked a validity word at a time.
+    /// </summary>
+    private void StageDecimals(CanonicalNode node, int start, int count, bool dense, int first, int values, BlockBytes target, int width)
+    {
+        int stored = DecimalStorage.ByteWidth(node.Storage);
+        bool bigEndian = _column.Conversion == ValueConversion.DecimalToBigEndian;
+        DecimalForm form = bigEndian
+            ? stored >= 16 && width <= 16 && (Ssse3.IsSupported || System.Runtime.Intrinsics.Arm.AdvSimd.Arm64.IsSupported) ? DecimalForm.Shuffled : DecimalForm.Bytes
+            : width == 4 && stored >= 4 ? DecimalForm.Low4 : width == 8 && stored >= 8 ? DecimalForm.Low8 : DecimalForm.Bytes;
+
+        // The value's bytes last first; a byte past them takes any, written over by the next value or in the slack.
+        Vector128<byte> order = default;
+        if (form == DecimalForm.Shuffled)
+        {
+            Span<byte> reversed = stackalloc byte[16];
+            for (int k = 0; k < 16; k++)
+            {
+                reversed[k] = (byte)(k < width ? width - 1 - k : 0);
+            }
+
+            order = Vector128.Create<byte>(reversed);
+        }
+
+        int bytes = values * width;
+        Span<byte> destination = target.GetSpan(bytes + Vector128<byte>.Count);
+        ref byte from = ref MemoryMarshal.GetReference(node.Values.Span[(start * stored)..]);
+        ref byte into = ref MemoryMarshal.GetReference(destination);
+        Span<byte> wide = stackalloc byte[32];
+        nuint at = 0;
+        if (dense)
+        {
+            for (int row = 0; row < count; row++)
+            {
+                PutDecimal(form, ref Unsafe.Add(ref from, (nuint)row * (nuint)stored), ref Unsafe.Add(ref into, at), stored, width, bigEndian, order, wide);
+                at += (nuint)width;
+            }
+        }
+        else
+        {
+            Span<ulong> mask = ValidWords(first, count);
+            for (int w = 0; w < mask.Length; w++)
+            {
+                for (ulong word = mask[w]; word != 0; word &= word - 1)
                 {
-                    if (!dense && !CanonicalSupport.BitAt(_validity, first + row))
-                    {
-                        continue;
-                    }
+                    nuint row = (nuint)((w << 6) + BitOperations.TrailingZeroCount(word));
+                    PutDecimal(form, ref Unsafe.Add(ref from, row * (nuint)stored), ref Unsafe.Add(ref into, at), stored, width, bigEndian, order, wide);
+                    at += (nuint)width;
+                }
+            }
+        }
 
-                    ReadOnlySpan<byte> value = decimals.Slice((start + row) * stored, stored);
-                    byte sign = (value[^1] & 0x80) != 0 ? (byte)0xFF : (byte)0;
-                    wide.Fill(sign);
-                    value.CopyTo(wide);
-                    Span<byte> into = destination.Slice(at, width);
-                    if (_column.Conversion == ValueConversion.DecimalToBigEndian)
-                    {
-                        for (int b = 0; b < width; b++)
-                        {
-                            into[b] = wide[width - 1 - b];
-                        }
-                    }
-                    else
-                    {
-                        wide[..width].CopyTo(into);
-                    }
+        target.Advance(bytes);
+    }
 
-                    at += width;
+    /// <summary>One decimal's stored bytes at <paramref name="value"/> as the column's at <paramref name="into"/>, in <paramref name="form"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void PutDecimal(DecimalForm form, ref byte value, ref byte into, int stored, int width, bool bigEndian, Vector128<byte> order, Span<byte> wide)
+    {
+        switch (form)
+        {
+            case DecimalForm.Shuffled:
+                Unsafe.WriteUnaligned(ref into, Vector128.ShuffleNative(Unsafe.ReadUnaligned<Vector128<byte>>(ref value), order));
+                return;
+            case DecimalForm.Low4:
+                Unsafe.WriteUnaligned(ref into, Unsafe.ReadUnaligned<uint>(ref value));
+                return;
+            case DecimalForm.Low8:
+                Unsafe.WriteUnaligned(ref into, Unsafe.ReadUnaligned<ulong>(ref value));
+                return;
+            default:
+                ReadOnlySpan<byte> bytes = MemoryMarshal.CreateReadOnlySpan(ref value, stored);
+                wide.Fill((bytes[^1] & 0x80) != 0 ? (byte)0xFF : (byte)0);
+                bytes.CopyTo(wide);
+                Span<byte> to = MemoryMarshal.CreateSpan(ref into, width);
+                if (bigEndian)
+                {
+                    for (int b = 0; b < width; b++)
+                    {
+                        to[b] = wide[width - 1 - b];
+                    }
+                }
+                else
+                {
+                    wide[..width].CopyTo(to);
                 }
 
                 return;

@@ -281,6 +281,67 @@ public sealed partial class ParquetWriterTests
         }
     }
 
+    /// <summary>
+    /// A nullable column of fixed-length values of a width no kernel compresses, an INTERVAL's twelve bytes: the values of
+    /// the rows that hold one are written back to back, a word of rows at a time, and read back in their rows.
+    /// </summary>
+    [Fact]
+    public async Task WritesTheValuesOfANullableTwelveByteColumnsRowsThatHoldOne()
+    {
+        using TempPath source = new();
+        using TempPath target = new();
+        const int rows = 1_000;
+        Random random = new(29);
+        byte[] definition = new byte[rows];
+        List<byte> values = [];
+        for (int row = 0; row < rows; row++)
+        {
+            definition[row] = (byte)(random.Next(3) == 0 ? 0 : 1);
+            for (int b = 0; definition[row] == 1 && b < 12; b++)
+            {
+                values.Add((byte)random.Next(256));
+            }
+        }
+
+        HandBuiltFile built = new HandBuiltFile(1) { Rows = rows }.Leaf("span", FieldRepetition.Optional, PhysicalType.FixedLenByteArray, ConvertedType.Interval, length: 12);
+        built.Chunk(PhysicalType.FixedLenByteArray, "span").V2(null, 0, definition, 1, rows, [.. values]);
+        await System.IO.File.WriteAllBytesAsync(source.Value, built.ToBytes(), Ct);
+        await using (ParquetFile file = await ParquetFile.OpenAsync(source.Value, Ct))
+        await using (ParquetFileWriter writer = VortexSession.Default.CreateParquetWriter(target.Value, file.Schema, Plain))
+        {
+            await foreach (RecordBatch batch in file.Scan().ToBatchesAsync(Ct))
+            {
+                using (batch)
+                {
+                    await writer.WriteAsync(batch, Ct);
+                }
+            }
+
+            await writer.CompleteAsync(Ct);
+        }
+
+        Assert.Equal(await RowsAsync(source.Value), await RowsAsync(target.Value));
+
+        static async Task<List<string>> RowsAsync(string path)
+        {
+            List<string> rendered = [];
+            await using ParquetFile file = await ParquetFile.OpenAsync(path, Ct);
+            await foreach (RecordBatch batch in file.Scan().ToBatchesAsync(Ct))
+            {
+                using (batch)
+                {
+                    for (int row = 0; row < batch.RowCount; row++)
+                    {
+                        rendered.Add(Render.Row(batch, 0, row));
+                    }
+                }
+            }
+
+            Assert.Equal(rows, rendered.Count);
+            return rendered;
+        }
+    }
+
     [Fact]
     public async Task WritesANonStructRootAsItsOneColumn()
     {

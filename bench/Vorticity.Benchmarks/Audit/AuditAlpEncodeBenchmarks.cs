@@ -24,6 +24,8 @@ public class AuditAlpEncodeBenchmarks
     private readonly double[] _patches = new double[Values];
     private int _e;
     private int _f;
+    private readonly Arrays.CanonicalArena _arena = new Arrays.CanonicalArena();
+    private int _node;
 
     /// <summary>One value in how many is not a price but random bits, a patch: none, or one in ten.</summary>
     [Params(0, 10)]
@@ -40,6 +42,10 @@ public class AuditAlpEncodeBenchmarks
         }
 
         (_e, _f) = AlpPlan.BestExponents(_values);
+        Buffers.VortexBuffer buffer = _arena.Allocate(Values * sizeof(double), sizeof(double), out Span<byte> bytes);
+        _values.CopyTo(System.Runtime.InteropServices.MemoryMarshal.Cast<byte, double>(bytes));
+        Types.DTypeArena types = new Types.DTypeArena();
+        _node = _arena.AddPrimitive(types.Primitive(Types.PType.F64, Types.Nullability.NonNullable), Values, Arrays.Validity.NonNullable, Types.PType.F64, buffer);
         Console.WriteLine($"// exponents {_e}, {_f}; {Encode()} patches");
     }
 
@@ -49,6 +55,15 @@ public class AuditAlpEncodeBenchmarks
     {
         (int e, int f) = AlpPlan.BestExponents(_values);
         return e + f;
+    }
+
+    /// <summary>A column of the values weighed for ALP: its exponents chosen, its values encoded, its size estimated.</summary>
+    [Benchmark(OperationsPerInvoke = Values)]
+    public long Build()
+    {
+        AlpPlan? plan = AlpPlan.TryBuild(_arena, _node, Values * sizeof(double));
+        plan?.Release();
+        return plan is null ? 0 : 1;
     }
 
     /// <summary>The values encoded at the chosen exponents.</summary>

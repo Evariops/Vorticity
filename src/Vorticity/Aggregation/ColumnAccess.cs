@@ -216,11 +216,7 @@ internal static class FixedReader
                 ReadOnlySpan<byte> bytes = ColumnData.Values(arena, arena.GetNode(canonical).ElementsIndex);
                 Scratch.Grow(ref scratch, length);
                 Span<UInt128> into = MemoryMarshal.Cast<TValue, UInt128>(scratch.AsSpan(0, length));
-                for (int i = 0; i < into.Length; i++)
-                {
-                    into[i] = BinaryPrimitives.ReadUInt128BigEndian(bytes.Slice(i * 16, 16));
-                }
-
+                Arrays.Kernels.NumberWidening.BigEndian(bytes, into);
                 return scratch.AsSpan(0, length);
             }
 
@@ -325,26 +321,12 @@ internal static class FixedReader
             }
 
             case DecimalStorageType.I32:
-            {
-                ReadOnlySpan<int> values = MemoryMarshal.Cast<byte, int>(bytes);
-                for (int i = 0; i < into.Length; i++)
-                {
-                    into[i] = values[i];
-                }
-
+                Arrays.Kernels.NumberWidening.SignExtend(MemoryMarshal.Cast<byte, int>(bytes), into);
                 return;
-            }
 
             case DecimalStorageType.I64:
-            {
-                ReadOnlySpan<long> values = MemoryMarshal.Cast<byte, long>(bytes);
-                for (int i = 0; i < into.Length; i++)
-                {
-                    into[i] = values[i];
-                }
-
+                Arrays.Kernels.NumberWidening.SignExtend(MemoryMarshal.Cast<byte, long>(bytes), into);
                 return;
-            }
 
             default:
                 throw new VortexFormatException($"A decimal of at most 38 digits is not stored as {storage}.");

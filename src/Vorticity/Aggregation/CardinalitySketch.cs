@@ -40,7 +40,7 @@ internal sealed class CardinalitySketch : IGroupSketch<CardinalitySketch>
     private const int MaxRank = 64 - Precision + 1;
     private const int FirstTable = 128;
 
-    // Exactly: the distinct hashes, sorted; null once registers hold the sketch.
+    // Exactly: the distinct hashes, in the order they came; null once registers hold the sketch.
     private ulong[]? _hashes = [];
     private int _exact;
 
@@ -69,8 +69,9 @@ internal sealed class CardinalitySketch : IGroupSketch<CardinalitySketch>
     {
         if (_hashes is { } hashes)
         {
-            int found = Array.BinarySearch(hashes, 0, _exact, hash);
-            if (found >= 0)
+            // Kept in the order they came, searched on vectors: sorted at each insert, a binary search and a shift of the
+            // hashes past it, for an order only what is written of the sketch reads (Write, Encode), which sorts them then.
+            if (hashes.AsSpan(0, _exact).Contains(hash))
             {
                 return;
             }
@@ -89,10 +90,7 @@ internal sealed class CardinalitySketch : IGroupSketch<CardinalitySketch>
                 hashes = _hashes;
             }
 
-            int insert = ~found;
-            Array.Copy(hashes, insert, hashes, insert + 1, _exact - insert);
-            hashes[insert] = hash;
-            _exact++;
+            hashes[_exact++] = hash;
             return;
         }
 
@@ -176,6 +174,7 @@ internal sealed class CardinalitySketch : IGroupSketch<CardinalitySketch>
     {
         if (_hashes is { } hashes)
         {
+            Array.Sort(hashes, 0, _exact);
             word(0);
             word(_exact);
             for (int i = 0; i < _exact; i++)
@@ -261,6 +260,7 @@ internal sealed class CardinalitySketch : IGroupSketch<CardinalitySketch>
     {
         if (_hashes is { } held)
         {
+            Array.Sort(held, 0, _exact);
             into.Advance(EncodeExact(held.AsSpan(0, _exact), into.GetSpan(ExactBytes(_exact))));
             return;
         }

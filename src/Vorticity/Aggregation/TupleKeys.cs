@@ -294,6 +294,10 @@ internal sealed class TupleKeys : GroupKeys
     private ScratchBlock<KeyTuple> _block;
     private ScratchBlock<TextWord> _words;
 
+    // A dictionary's entries' words, and which of them a batch made (DictionaryTexts).
+    private ScratchBlock<TextWord> _entryWords;
+    private ScratchBlock<ulong> _entriesMade;
+
     internal TupleKeys(TupleLayout layout, FixedKeys<KeyTuple> tuples)
     {
         _layout = layout;
@@ -381,6 +385,12 @@ internal sealed class TupleKeys : GroupKeys
     /// </summary>
     private void Texts(CanonicalArena arena, int node, int start, int end, ref byte first, int offset, int component)
     {
+        if (arena.RecordRef(node).Kind == CanonicalKind.Dictionary)
+        {
+            DictionaryTexts(arena, node, start, end, ref first, offset, component);
+            return;
+        }
+
         BytesBlock values = BytesBlock.Canonical(arena, node, out ReadOnlySpan<ulong> validity);
         int rows = end - start;
 
@@ -420,6 +430,45 @@ internal sealed class TupleKeys : GroupKeys
 
             TextWord word = values.TryWord(row, out TextWord shortWord) ? shortWord : _layout.LongWord(values[row]);
             Unsafe.WriteUnaligned(ref Unsafe.Add(ref tuple, offset), word);
+        }
+    }
+
+    /// <summary>
+    /// <see cref="Texts"/> of a column kept in a dictionary: each entry's word made once, the first time a row of the
+    /// rows names its code, a long text numbered then and not again for every row that names it; the rows take their
+    /// entry's word through their code, the dictionary never written out a row at a time.
+    /// </summary>
+    private void DictionaryTexts(CanonicalArena arena, int node, int start, int end, ref byte first, int offset, int component)
+    {
+        int entries = EncodedForms.Dictionary(arena, node, out ReadOnlySpan<uint> codes);
+        BytesBlock dictionary = BytesBlock.Canonical(arena, entries, out ReadOnlySpan<ulong> validEntries);
+        ReadOnlySpan<ulong> present = ArenaWords.Validity(arena, node);
+        int count = dictionary.Length;
+        int words = (count + 63) >> 6;
+        Scratch.Grow(ref _entryWords, count);
+        Scratch.Grow(ref _entriesMade, words);
+        Span<TextWord> made = _entryWords.AsSpan(0, count);
+        Span<ulong> known = _entriesMade.AsSpan(0, words);
+        known.Clear();
+        byte flag = (byte)(1 << component);
+        for (int i = 0; i < end - start; i++)
+        {
+            int row = start + i;
+            ref byte tuple = ref Unsafe.Add(ref first, (nint)i * TupleLayout.Bytes);
+            int code = (int)codes[row];
+            if (!StorageValues.IsValid(present, row) || !StorageValues.IsValid(validEntries, code))
+            {
+                Unsafe.Add(ref tuple, TupleLayout.FlagsAt) |= flag;
+                continue;
+            }
+
+            if ((known[code >> 6] & (1UL << code)) == 0)
+            {
+                made[code] = dictionary.TryWord(code, out TextWord shortWord) ? shortWord : _layout.LongWord(dictionary[code]);
+                known[code >> 6] |= 1UL << code;
+            }
+
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref tuple, offset), made[code]);
         }
     }
 
@@ -514,7 +563,9 @@ internal sealed class TupleKeys : GroupKeys
 
     internal override GroupKeys? Appending(TableArrays? account) => _tuples.Appending(account) is { } appending ? Wrap(appending) : null;
 
-    internal override long Footprint => _tuples.Footprint + ((long)_block.Length * TupleLayout.Bytes) + ((long)_words.Length * TupleLayout.WordBytes);
+    internal override long Footprint =>
+        _tuples.Footprint + ((long)_block.Length * TupleLayout.Bytes) + ((long)(_words.Length + _entryWords.Length) * TupleLayout.WordBytes)
+        + ((long)_entriesMade.Length * sizeof(ulong));
 
     internal override long GrowthFor(int more) => _tuples.GrowthFor(more);
 
@@ -530,6 +581,8 @@ internal sealed class TupleKeys : GroupKeys
         Count = 0;
         Scratch.Return(ref _block);
         Scratch.Return(ref _words);
+        Scratch.Return(ref _entryWords);
+        Scratch.Return(ref _entriesMade);
     }
 
     internal override void Reserve(int groups) => _tuples.Reserve(groups);

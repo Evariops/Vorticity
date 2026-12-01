@@ -76,6 +76,77 @@ public sealed class ViewComparisonTests
         }
     }
 
+    /// <summary>
+    /// Two text columns compared row by row, each row's two values held against their bytes: values that share long
+    /// prefixes, which send most rows to their values and the batch past its first rows to the loop that reads them all,
+    /// and short values, which their views decide.
+    /// </summary>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void TwoColumnsAreComparedAsTheirBytesCompare(bool nulls, bool shortValues)
+    {
+        Random random = new Random((nulls ? 13 : 17) + (shortValues ? 100 : 0));
+        List<byte[]> left = shortValues ? ShortValues(random) : Values(random);
+        List<byte[]> right = [.. left];
+        for (int i = right.Count - 1; i > 0; i--)
+        {
+            int j = random.Next(i + 1);
+            (right[i], right[j]) = (right[j], right[i]);
+        }
+
+        // A row in eight compared with its own value, so equal pairs are many.
+        for (int i = 0; i < right.Count; i += 8)
+        {
+            right[i] = left[i];
+        }
+
+        int rows = left.Count;
+        bool[] leftValid = new bool[rows];
+        bool[] rightValid = new bool[rows];
+        for (int i = 0; i < rows; i++)
+        {
+            leftValid[i] = !nulls || random.Next(7) != 0;
+            rightValid[i] = !nulls || random.Next(7) != 0;
+        }
+
+        CanonicalArena arena = new CanonicalArena();
+        int leftNode = Column(arena, left, leftValid, random);
+        int rightNode = Column(arena, right, rightValid, random);
+        byte[] states = new byte[rows];
+        foreach (ComparisonOp op in Ops)
+        {
+            ComparisonKernels.CompareColumns(arena, leftNode, op, rightNode, states);
+            for (int i = 0; i < rows; i++)
+            {
+                byte expected = !leftValid[i] || !rightValid[i] ? Trilean.Unknown
+                    : Holds(op, left[i].AsSpan().SequenceCompareTo(right[i])) ? Trilean.True : Trilean.False;
+                Assert.True(expected == states[i], $"{op} of row {i}: {Convert.ToHexString(left[i])} against {Convert.ToHexString(right[i])}");
+            }
+        }
+    }
+
+    /// <summary>Values of 0 to 16 bytes over a small alphabet, most inline.</summary>
+    private static List<byte[]> ShortValues(Random random)
+    {
+        byte[] alphabet = [0x00, (byte)'a', (byte)'b', 0x7F, 0x80, 0xFF];
+        List<byte[]> values = [];
+        for (int i = 0; i < 600; i++)
+        {
+            byte[] value = new byte[random.Next(17)];
+            for (int k = 0; k < value.Length; k++)
+            {
+                value[k] = alphabet[random.Next(alphabet.Length)];
+            }
+
+            values.Add(value);
+        }
+
+        return values;
+    }
+
     private static bool Holds(ComparisonOp op, int order) => op switch
     {
         ComparisonOp.Equal => order == 0,

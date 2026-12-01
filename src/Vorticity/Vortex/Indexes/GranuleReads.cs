@@ -207,7 +207,7 @@ internal sealed class GranulePlans(
     internal const double WholeShare = 0.75;
 
     /// <summary>The plans a chunk keeps at most, those of the splits registered last: the ones the lane reads next.</summary>
-    private const int PlansPerChunk = 4;
+    internal const int PlansPerChunk = 4;
 
     private readonly ArrayNodeArena _nodes = scratch?.Nodes ?? new ArrayNodeArena();
     private readonly GranuleBytes _planner = scratch?.Planner ?? new GranuleBytes();
@@ -218,9 +218,10 @@ internal sealed class GranulePlans(
 
     /// <summary>
     /// A part of a chunk read by its granules: its rows, the chunk's tree, the ranges of the chunk's region of buffers read,
-    /// that region's length and alignment.
+    /// that region's length and alignment. A value: the split that reads the part copies it out as it decodes, and a chunk's
+    /// plans lie in their list, where each was an object of its own.
     /// </summary>
-    internal sealed record Plan(int Start, int End, ReadOnlyMemory<byte> Tree, (long Start, long End)[] Ranges, long RegionLength, byte Alignment);
+    internal readonly record struct Plan(int Start, int End, ReadOnlyMemory<byte> Tree, ReadOnlyMemory<(long Start, long End)> Ranges, long RegionLength, byte Alignment);
 
     /// <summary>
     /// Registers in <paramref name="segments"/> the ranges of the chunk of segment <paramref name="spec"/>, of
@@ -244,7 +245,7 @@ internal sealed class GranulePlans(
             return false;
         }
 
-        (long Start, long Length)[] layout = ArrayBlobReader.BufferLayout(chunk.Tree.Span, out long regionLength);
+        (long Start, long Length)[] layout = _planner.LayoutOf(chunk.Tree.Span, out _, out long regionLength);
         // A region past what one buffer holds, of a segment of up to 4 GiB, is read whole as the chunk: planned, the read cast
         // its length to an int, checked, and threw the arithmetic's overflow.
         if (regionLength <= 0 || regionLength > spec.Length || regionLength > Array.MaxLength)
@@ -263,15 +264,27 @@ internal sealed class GranulePlans(
             return false;
         }
 
-        (long Start, long End)[] ranges = [.. _planner.Ranges];
-        foreach ((long rangeStart, long rangeEnd) in ranges)
+        Keep(spec.Offset, start, count, chunk.Tree, regionLength, spec.AlignmentExponent, segments);
+        return true;
+    }
+
+    /// <summary>
+    /// Registers in <paramref name="segments"/> the ranges the planner holds, of the region of the chunk at
+    /// <paramref name="offset"/>, and keeps the plan of its rows from <paramref name="start"/>, among the chunk's last.
+    /// </summary>
+    private void Keep(ulong offset, int start, int count, ReadOnlyMemory<byte> tree, long regionLength, byte alignment, SegmentRequestSet segments)
+    {
+        ReadOnlySpan<(long Start, long End)> planned = _planner.RangeSpan;
+        Memory<(long Start, long End)> ranges = scratch?.Ranges(planned.Length) ?? new (long Start, long End)[planned.Length];
+        planned.CopyTo(ranges.Span);
+        foreach ((long rangeStart, long rangeEnd) in planned)
         {
-            segments.Add(new SegmentSpec(spec.Offset + (ulong)rangeStart, checked((uint)(rangeEnd - rangeStart)), 0, 0, 0));
+            segments.Add(new SegmentSpec(offset + (ulong)rangeStart, checked((uint)(rangeEnd - rangeStart)), 0, 0, 0));
         }
 
-        if (!_plans.TryGetValue(spec.Offset, out List<Plan>? held))
+        if (!_plans.TryGetValue(offset, out List<Plan>? held))
         {
-            _plans[spec.Offset] = held = new List<Plan>(PlansPerChunk);
+            _plans[offset] = held = scratch?.List() ?? new List<Plan>(PlansPerChunk);
         }
 
         if (held.Count == PlansPerChunk)
@@ -279,8 +292,7 @@ internal sealed class GranulePlans(
             held.RemoveAt(0);
         }
 
-        held.Add(new Plan(start, start + count, chunk.Tree, ranges, regionLength, spec.AlignmentExponent));
-        return true;
+        held.Add(new Plan(start, start + count, tree, ranges, regionLength, alignment));
     }
 
     /// <summary>
@@ -301,7 +313,7 @@ internal sealed class GranulePlans(
             return false;
         }
 
-        (long Start, long Length)[] layout = ArrayBlobReader.BufferLayout(part.Tree.Span, out long regionLength);
+        (long Start, long Length)[] layout = _planner.LayoutOf(part.Tree.Span, out int buffers, out long regionLength);
         if (regionLength <= 0 || regionLength > part.Length || regionLength > Array.MaxLength)
         {
             return false;
@@ -311,29 +323,13 @@ internal sealed class GranulePlans(
         ArrayNode root = _nodes.Root;
         int start = checked((int)rows.Start);
         int count = checked((int)Math.Min(rows.Length, chunkRows - rows.Start));
-        if (!_planner.TryPlan(in root, WidthOf(dtype), chunkRows, start, count, layout, KeyGeometry(part, layout, chunk), checked((int)live.BlockRows))
+        if (!_planner.TryPlan(in root, WidthOf(dtype), chunkRows, start, count, layout, KeyGeometry(part, layout.AsSpan(0, buffers), chunk), checked((int)live.BlockRows))
             || _planner.Bytes > WholeShare * part.Length)
         {
             return false;
         }
 
-        (long Start, long End)[] ranges = [.. _planner.Ranges];
-        foreach ((long rangeStart, long rangeEnd) in ranges)
-        {
-            segments.Add(new SegmentSpec(part.Offset + (ulong)rangeStart, checked((uint)(rangeEnd - rangeStart)), 0, 0, 0));
-        }
-
-        if (!_plans.TryGetValue(part.Offset, out List<Plan>? held))
-        {
-            _plans[part.Offset] = held = new List<Plan>(PlansPerChunk);
-        }
-
-        if (held.Count == PlansPerChunk)
-        {
-            held.RemoveAt(0);
-        }
-
-        held.Add(new Plan(start, start + count, part.Tree, ranges, regionLength, part.AlignmentExponent));
+        Keep(part.Offset, start, count, part.Tree, regionLength, part.AlignmentExponent, segments);
         return true;
     }
 
@@ -438,7 +434,7 @@ internal sealed class GranulePlans(
     /// on its buffers, each found by where it lies in the file and numbered as the key's tree numbers it. No marks where the
     /// geometry of the chunk is not known.
     /// </summary>
-    private ChunkGeometry KeyGeometry(PathChunk part, (long Start, long Length)[] layout, ulong chunk)
+    private ChunkGeometry KeyGeometry(PathChunk part, ReadOnlySpan<(long Start, long Length)> layout, ulong chunk)
     {
         if (!geometry.TryGet(chunk, out ChunkGeometry whole, out _, out _) || whole.Marks.Length == 0)
         {
@@ -500,12 +496,22 @@ internal sealed class GranulePlans(
 /// What a lane's granule plans work in (<see cref="GranulePlans"/>), kept by its scan context from one scan to the next: the
 /// arena a chunk's tree is loaded into, the planner of its ranges, the plans by chunk. A lane's plans were made again for
 /// each scan of each object, an arena of nodes each, a megabyte an ask of a warm question over the logs of a short S1.
-/// One lane's plans use it at a time; each takes the dictionaries emptied.
+/// One lane's plans use it at a time; each takes the dictionaries emptied, and the ranges and lists of the plans before
+/// back: a scan's plans are read by its own splits alone.
 /// </summary>
 internal sealed class GranuleScratch
 {
+    // The lists of a chunk's plans kept at most: a scan's chunks past them take lists of their own.
+    private const int KeptLists = 256;
+
+    // The ranges of a scan's plans the lane's store holds, 16 KiB: a scan's plans past them take arrays of their own.
+    private const int KeptRanges = 1024;
+
     private readonly Dictionary<ulong, List<GranulePlans.Plan>> _plans = [];
     private readonly Dictionary<ulong, bool> _sparse = [];
+    private readonly Stack<List<GranulePlans.Plan>> _lists = new Stack<List<GranulePlans.Plan>>();
+    private (long Start, long End)[] _ranges = [];
+    private int _rangesUsed;
 
     /// <summary>The arena a chunk's tree is loaded into.</summary>
     internal ArrayNodeArena Nodes { get; } = new ArrayNodeArena();
@@ -513,11 +519,45 @@ internal sealed class GranuleScratch
     /// <summary>The planner of a part's ranges.</summary>
     internal GranuleBytes Planner { get; } = new GranuleBytes();
 
-    /// <summary>The plans by chunk, emptied.</summary>
+    /// <summary>The plans by chunk, emptied, the lists of the scan before kept for the chunks of this one.</summary>
     internal Dictionary<ulong, List<GranulePlans.Plan>> Plans()
     {
+        foreach (List<GranulePlans.Plan> list in _plans.Values)
+        {
+            if (_lists.Count < KeptLists)
+            {
+                list.Clear();
+                _lists.Push(list);
+            }
+        }
+
         _plans.Clear();
+        _rangesUsed = 0;
         return _plans;
+    }
+
+    /// <summary>An empty list for a chunk's plans: one the scan before let go, or a new one.</summary>
+    internal List<GranulePlans.Plan> List() => _lists.TryPop(out List<GranulePlans.Plan>? list) ? list : new List<GranulePlans.Plan>(GranulePlans.PlansPerChunk);
+
+    /// <summary>
+    /// Room for a plan's <paramref name="count"/> ranges, for as long as the scan lasts: in the lane's store while it has
+    /// room, which the next scan's plans take again; an array of their own past it. A plan's ranges took an array each.
+    /// </summary>
+    internal Memory<(long Start, long End)> Ranges(int count)
+    {
+        if (_rangesUsed + count > KeptRanges)
+        {
+            return new (long Start, long End)[count];
+        }
+
+        if (_ranges.Length == 0)
+        {
+            _ranges = new (long Start, long End)[KeptRanges];
+        }
+
+        Memory<(long Start, long End)> room = _ranges.AsMemory(_rangesUsed, count);
+        _rangesUsed += count;
+        return room;
     }
 
     /// <summary>Whether each chunk is read by its live granules, emptied.</summary>

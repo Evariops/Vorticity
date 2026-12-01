@@ -80,6 +80,7 @@ internal sealed class DictionaryPruning : IDisposable
     private readonly ScanContext? _shared;
     private ScanContext? _owned;
     private CanonicalArena? _arena;
+    private DTypeArena? _types;
     private readonly SegmentRequestSet _requests = new();
     private byte[] _states = [];
 
@@ -249,7 +250,9 @@ internal sealed class DictionaryPruning : IDisposable
 
         ParquetFile file = _filter.File;
         ParquetColumn column = file.Compiled.Columns[_filter.Columns[i]];
-        DTypeArena types = new();
+
+        // One arena holds the types of every column's reader: a leaf and the booleans, a few nodes each.
+        DTypeArena types = _types ??= new DTypeArena(4);
         return _readers[i] = new ColumnChunkReader(
             column, VortexTypes.ToDType(column.Type, types), types.Bool(Nullability.NonNullable), _account, file.Options.MaxDecompressedBytes)
         {

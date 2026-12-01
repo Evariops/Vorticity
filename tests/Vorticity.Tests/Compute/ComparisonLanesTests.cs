@@ -230,6 +230,15 @@ public sealed class ComparisonLanesTests
                 fromColumn, FilterLiteral.From(0.0), FilterLiteral.From(-0.0), FilterLiteral.From(1.5),
                 FilterLiteral.From(0.1), FilterLiteral.From(double.NaN), FilterLiteral.From(double.PositiveInfinity),
                 FilterLiteral.From(-3L), FilterLiteral.From(1e300),
+
+                // Between two values of a float or a half, which the kernels put on the column's grid: just past a value of
+                // the column on either side, below the least subnormal, past the type's greatest and least values.
+                FilterLiteral.From(-0.1), FilterLiteral.From(-1e300), FilterLiteral.From(double.NegativeInfinity),
+                FilterLiteral.From(double.Epsilon), FilterLiteral.From(-double.Epsilon), FilterLiteral.From(3.5e38),
+                FilterLiteral.From(-3.5e38), FilterLiteral.From(65_520.0), FilterLiteral.From(-65_520.0),
+                FilterLiteral.From(0.25 + 1e-9), FilterLiteral.From(-1.5 - 1e-12),
+                rows == 0 ? FilterLiteral.From(2.000001) : FilterLiteral.From(Math.BitIncrement(Float(ptype, values, rows / 2))),
+                rows == 0 ? FilterLiteral.From(-2.000001) : FilterLiteral.From(Math.BitDecrement(Float(ptype, values, rows / 2))),
             ],
             PType.I8 or PType.I16 or PType.I32 or PType.I64 =>
             [

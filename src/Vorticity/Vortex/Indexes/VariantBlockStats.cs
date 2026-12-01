@@ -425,9 +425,24 @@ internal sealed class ChunkBlockBounds
 /// <summary>
 /// One block's values of a shredded key in a file's block statistics: the block, its values counted, and their bounds as the
 /// key's class holds them, a number's least and greatest, a boolean's values seen, or a text's least and greatest cut to the
-/// bound, the greatest null when none is above every text.
+/// bound, the greatest absent when none is above every text. The texts lie in the key's body
+/// (<see cref="VariantBlockStats.BodyOf"/>), each its place and length there, a length of -1 for a text absent: a bound
+/// holds no reference, so a key's bounds lie in a rented block.
 /// </summary>
-internal readonly record struct BlockBound(int Block, long Values, long Low, long High, byte[]? MinText, byte[]? MaxText);
+internal readonly record struct BlockBound(int Block, long Values, long Low, long High, int MinAt, int MinLength, int MaxAt, int MaxLength)
+{
+    /// <summary>Whether a least text bounds the block's texts.</summary>
+    internal bool HasMin => MinLength >= 0;
+
+    /// <summary>Whether a text above every one of the block's bounds them.</summary>
+    internal bool HasMax => MaxLength >= 0;
+
+    /// <summary>The least text, in the key's body <paramref name="body"/>; empty when absent.</summary>
+    internal ReadOnlySpan<byte> MinIn(ReadOnlySpan<byte> body) => HasMin ? body.Slice(MinAt, MinLength) : default;
+
+    /// <summary>The text above every one, in the key's body <paramref name="body"/>; empty when absent.</summary>
+    internal ReadOnlySpan<byte> MaxIn(ReadOnlySpan<byte> body) => HasMax ? body.Slice(MaxAt, MaxLength) : default;
+}
 
 /// <summary>
 /// The block statistics of a variant column's shredded keys: per key and class, for each block of the
@@ -450,25 +465,31 @@ internal readonly record struct BlockBound(int Block, long Values, long Low, lon
 /// Under the index budget, those that narrow their blocks least go first.
 /// </para>
 /// </remarks>
-internal sealed class VariantBlockStats
+internal sealed class VariantBlockStats : IDisposable
 {
     private const byte Version = 1;
+
+    // Per key, its blocks, rented, and the decompressed body their texts lie in, rented, none for a body that holds no text
+    // (given back as it is read); both given back by Dispose, which leaves no blocks.
+    private Block<BlockBound>[]? _blocks;
+    private byte[]?[]? _bodies;
 
     // The regions of statistics built to be written, a key's each, encoded once.
     private readonly byte[][]? _regions;
 
-    internal VariantBlockStats(IReadOnlyList<(string Key, PathClass Class)> keys, ReadOnlyMemory<BlockBound>[] blocks)
+    /// <summary>Statistics read for <paramref name="keys"/>, their blocks and bodies filled as each key's region is read.</summary>
+    private VariantBlockStats(IReadOnlyList<(string Key, PathClass Class)> keys)
     {
         Keys = keys;
-        Blocks = blocks;
+        _blocks = new Block<BlockBound>[keys.Count];
+        _bodies = new byte[]?[keys.Count];
     }
 
     /// <summary>Statistics built to be written: the keys and classes, and each one's region (<see cref="KeyBytes"/>).</summary>
     private VariantBlockStats(IReadOnlyList<(string Key, PathClass Class)> keys, byte[][] regions)
     {
-        ReadOnlyMemory<BlockBound>[] none = new ReadOnlyMemory<BlockBound>[regions.Length];
         Keys = keys;
-        Blocks = none;
+        _blocks = new Block<BlockBound>[regions.Length];
         _regions = regions;
     }
 
@@ -476,10 +497,39 @@ internal sealed class VariantBlockStats
     internal IReadOnlyList<(string Key, PathClass Class)> Keys { get; }
 
     /// <summary>
-    /// Per key and class, its blocks that hold a value in the file's order, each its count and bounds; empty for a region
-    /// not read, and for statistics built to be written, which hold their regions instead.
+    /// The blocks of key <paramref name="key"/> that hold a value, in the file's order, each its count and bounds; none for
+    /// statistics built to be written, which hold their regions instead.
     /// </summary>
-    internal IReadOnlyList<ReadOnlyMemory<BlockBound>> Blocks { get; }
+    /// <exception cref="NullReferenceException">The statistics were disposed.</exception>
+    internal ReadOnlySpan<BlockBound> BlocksOf(int key) => _blocks![key];
+
+    /// <summary>The body the texts of key <paramref name="key"/>'s bounds lie in (<see cref="BlockBound.MinIn"/>); empty when they hold none.</summary>
+    internal ReadOnlySpan<byte> BodyOf(int key) => _bodies?[key];
+
+    /// <summary>
+    /// Gives back the blocks and the bodies their texts lie in: neither <see cref="BlocksOf"/> nor <see cref="BodyOf"/> may
+    /// be read after. The pruning that reads the statistics disposes them once done; statistics not disposed leave their
+    /// blocks to the collector.
+    /// </summary>
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _blocks, null) is not { } blocks)
+        {
+            return;
+        }
+
+        foreach (Block<BlockBound> held in blocks)
+        {
+            Buffers.Blocks.Return(held);
+        }
+
+        foreach (byte[]? body in _bodies ?? [])
+        {
+            Buffers.Blocks.ReturnBytes(body);
+        }
+
+        _bodies = null;
+    }
 
     /// <summary>Which of the keys and classes is <paramref name="key"/> of <paramref name="class"/>, or -1.</summary>
     internal int IndexOf(string key, PathClass @class)
@@ -581,51 +631,86 @@ internal sealed class VariantBlockStats
         }
     }
 
-    /// <summary>The blocks of a key its region <paramref name="bytes"/> holds, or null when they do not decode.</summary>
+    /// <summary>
+    /// The blocks of a key its region <paramref name="bytes"/> holds, <paramref name="blocks"/>, rented, and the decompressed
+    /// body their texts lie in, <paramref name="body"/>, rented, null when no bound holds a text; both the caller's to give
+    /// back. False when they do not decode, nothing held.
+    /// </summary>
     /// <remarks>
-    /// A block is a struct of its number, count and bounds in one array, where it was an entry of a path directory of its
-    /// own, a record of ten fields, read at every question: 15 % of what a question on a log attribute allocated (2026-11-08).
+    /// A block is a struct of its number, count and bounds, where it was an entry of a path directory of its own, a record
+    /// of ten fields, read at every question: 15 % of what a question on a log attribute allocated (2026-11-08). Its texts
+    /// were then arrays of their own, two a block of a key of texts, and its blocks an array, read at every question and
+    /// every file: the texts stay where the body holds them, and the blocks lie in a block of the pool.
     /// </remarks>
-    internal static ReadOnlyMemory<BlockBound>? KeyFrom(ReadOnlySpan<byte> bytes)
+    private static bool KeyFrom(ReadOnlySpan<byte> bytes, out Block<BlockBound> blocks, out byte[]? body)
     {
+        blocks = default;
+        body = null;
         if (ZstdRegion.Rent(bytes, Version) is not { } plain)
         {
-            return null;
+            return false;
         }
 
+        Block<BlockBound> read = default;
+        bool texts = false;
+        bool decoded = false;
         try
         {
-            ProtoReader reader = new ProtoReader(plain);
+            ReadOnlySpan<byte> span = plain;
+            ProtoReader reader = new ProtoReader(span);
             ulong count = reader.ReadVarint();
             if (count > (ulong)plain.Length)
             {
-                return null;
+                return false;
             }
 
-            // Their own, at their length: a bound holds its texts, which no block of bytes can.
-            BlockBound[] blocks = count == 0 ? [] : new BlockBound[(int)count];
+            read = Buffers.Blocks.Rent<BlockBound>((int)count);
+            Span<BlockBound> into = read;
             int block = 0;
-            for (int i = 0; i < (int)count; i++)
+            for (int i = 0; i < into.Length; i++)
             {
                 block = checked(block + (int)reader.ReadVarint());
                 long values = checked((long)reader.ReadVarint());
                 long low = Varint.ZigZagDecode64(reader.ReadVarint());
                 long high = Varint.ZigZagDecode64(reader.ReadVarint());
                 ulong flags = reader.ReadVarint();
-                byte[]? min = (flags & 1) != 0 ? reader.ReadLengthDelimited().ToArray() : null;
-                byte[]? max = (flags & 2) != 0 ? reader.ReadLengthDelimited().ToArray() : null;
-                blocks[i] = new BlockBound(block, values, low, high, min, max);
+                (int minAt, int minLength) = (flags & 1) != 0 ? Text(span, ref reader) : (0, -1);
+                (int maxAt, int maxLength) = (flags & 2) != 0 ? Text(span, ref reader) : (0, -1);
+                texts |= (flags & 3) != 0;
+                into[i] = new BlockBound(block, values, low, high, minAt, minLength, maxAt, maxLength);
             }
 
-            return reader.End ? blocks : null;
+            if (!reader.End)
+            {
+                return false;
+            }
+
+            decoded = true;
+            blocks = read;
+            body = texts ? plain.Bytes : null;
+            return true;
         }
         catch (Exception malformed) when (malformed is VortexFormatException or OverflowException)
         {
-            return null;
+            return false;
         }
         finally
         {
-            Buffers.Blocks.Return(plain);
+            if (!decoded)
+            {
+                Buffers.Blocks.Return(read);
+            }
+
+            if (!decoded || !texts)
+            {
+                Buffers.Blocks.Return(plain);
+            }
+        }
+
+        static (int At, int Length) Text(ReadOnlySpan<byte> span, ref ProtoReader reader)
+        {
+            int length = reader.ReadLengthDelimited().Length;
+            return (span.Length - reader.Remaining - length, length);
         }
     }
 
@@ -657,10 +742,9 @@ internal sealed class VariantBlockStats
             // The keys wanted the statistics hold, alone: the options name every key the column's statistics keep, and each
             // made a string at every question allocated more than the statistics read.
             (string, PathClass)[] keys = new (string, PathClass)[found.Count];
-            ReadOnlyMemory<BlockBound>[] blocks = new ReadOnlyMemory<BlockBound>[found.Count];
             if (found.Count == 0)
             {
-                return (new VariantBlockStats(keys, blocks), 0, 0);
+                return (new VariantBlockStats(keys), 0, 0);
             }
 
             using Vorticity.IO.SegmentRequestSet requests = new Vorticity.IO.SegmentRequestSet(found.Count);
@@ -674,18 +758,18 @@ internal sealed class VariantBlockStats
             }
 
             await file.Segments.ReadManyAsync(requests, cancellationToken).ConfigureAwait(false);
+            VariantBlockStats stats = new VariantBlockStats(keys);
             for (int k = 0; k < found.Count; k++)
             {
                 ReadOnlySpan<byte> region = requests.GetBuffer(k).Span;
-                if (!run.Payload[found[k].Place].Holds(region) || KeyFrom(region) is not { } read)
+                if (!run.Payload[found[k].Place].Holds(region) || !KeyFrom(region, out stats._blocks![k], out stats._bodies![k]))
                 {
+                    stats.Dispose();
                     return (null, requests.Count, bytes);
                 }
-
-                blocks[k] = read;
             }
 
-            return (new VariantBlockStats(keys, blocks), requests.Count, bytes);
+            return (stats, requests.Count, bytes);
         }
 
         return (null, 0, 0);

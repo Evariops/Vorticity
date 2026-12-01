@@ -210,6 +210,32 @@ internal static class ArrayBlobReader
         ArrayView view = ArrayView.Root(arrayTree, ref tableBudget);
         ReadOnlySpan<BufferSpec> specs = view.Buffers;
         (long Start, long Length)[] layout = new (long, long)[specs.Length];
+        regionLength = Place(specs, layout);
+        return layout;
+    }
+
+    /// <summary>
+    /// <see cref="BufferLayout(ReadOnlySpan{byte}, out long)"/> into <paramref name="layout"/>, a caller's array it grows when
+    /// short, kept from one chunk to the next: its first entries, as many as it returns.
+    /// </summary>
+    /// <exception cref="VortexFormatException">The tree is malformed, or declares a buffer compression.</exception>
+    internal static int BufferLayout(ReadOnlySpan<byte> arrayTree, ref (long Start, long Length)[] layout, out long regionLength)
+    {
+        int tableBudget = VortexLimits.MaxFlatBufferTables;
+        ArrayView view = ArrayView.Root(arrayTree, ref tableBudget);
+        ReadOnlySpan<BufferSpec> specs = view.Buffers;
+        if (layout.Length < specs.Length)
+        {
+            layout = new (long, long)[Math.Max(specs.Length, Math.Max(8, layout.Length * 2))];
+        }
+
+        regionLength = Place(specs, layout);
+        return specs.Length;
+    }
+
+    /// <summary>Each of <paramref name="specs"/>' start and length in their region, into <paramref name="layout"/>: the region's length.</summary>
+    private static long Place(ReadOnlySpan<BufferSpec> specs, Span<(long Start, long Length)> layout)
+    {
         long offset = 0;
         for (int i = 0; i < specs.Length; i++)
         {
@@ -225,8 +251,7 @@ internal static class ArrayBlobReader
             offset = start + spec.Length;
         }
 
-        regionLength = offset;
-        return layout;
+        return offset;
     }
 
     private static void ResolveBuffers(ArrayNodeArena arena, ArrayView view, VortexBuffer region)

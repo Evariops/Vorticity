@@ -221,6 +221,29 @@ internal static class Lanes
         }
     }
 
+    /// <summary>
+    /// Runs <paramref name="worker"/> on <paramref name="state"/> beside the caller on the lane of <paramref name="lanes"/> the
+    /// caller took as <paramref name="entered"/>, which the worker gives back as it ends, whatever becomes of it.
+    /// </summary>
+    /// <remarks>
+    /// For a caller that hands lanes over round after round, such as a key-ordered read once a window: the state goes in
+    /// rather than captured, so that a static worker costs no closure or delegate, and the frame is the pool's, so that a
+    /// round costs no task. Awaited once, as every value task is.
+    /// </remarks>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal static async ValueTask<T> RunOnAsync<TState, T>(LaneBudget lanes, long entered, TState state, Func<TState, ValueTask<T>> worker)
+    {
+        try
+        {
+            await Leave();
+            return await worker(state).ConfigureAwait(false);
+        }
+        finally
+        {
+            lanes.Exit(entered);
+        }
+    }
+
     /// <inheritdoc cref="RunOnAsync{T}(LaneBudget, long, Func{ValueTask{T}})"/>
     internal static async Task RunOnAsync(LaneBudget lanes, long entered, Func<ValueTask> worker)
     {

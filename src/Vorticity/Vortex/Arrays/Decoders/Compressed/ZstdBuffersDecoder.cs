@@ -50,10 +50,14 @@ internal sealed class ZstdBuffersDecoder : ArrayDecoder
         ReadOnlySpan<byte> innerId = default;
         ReadOnlySpan<byte> innerMetadata = default;
 
-        // Plain lists on a deliberately cold path: this runs once per node, and the counts are the
-        // buffer count of one array.
-        List<long> sizes = [];
-        List<int> alignments = [];
+        // The sizes and alignments on the stack for the few buffers of an array, counted as they are read: two lists each
+        // node were four objects on a path that allocates nothing else. Entries past the buffers are counted, not kept, so
+        // that the count says the metadata disagrees.
+        int buffers = node.BufferCount;
+        Span<long> sizes = buffers <= StackBuffers ? stackalloc long[StackBuffers] : new long[buffers];
+        Span<int> alignments = buffers <= StackBuffers ? stackalloc int[StackBuffers] : new int[buffers];
+        int sizeCount = 0;
+        int alignmentCount = 0;
 
         ProtoReader reader = new ProtoReader(metadata);
         while (reader.TryReadTag(out int field, out ProtoWireType wire))
@@ -67,10 +71,10 @@ internal sealed class ZstdBuffersDecoder : ArrayDecoder
                     innerMetadata = reader.ReadLengthDelimited();
                     break;
                 case 3:
-                    ReadRepeated(ref reader, wire, sizes);
+                    ReadRepeated(ref reader, wire, sizes, ref sizeCount);
                     break;
                 case 4:
-                    ReadRepeatedInt(ref reader, wire, alignments);
+                    ReadRepeatedInt(ref reader, wire, alignments, ref alignmentCount);
                     break;
                 default:
                     reader.SkipField(wire);
@@ -78,12 +82,11 @@ internal sealed class ZstdBuffersDecoder : ArrayDecoder
             }
         }
 
-        int buffers = node.BufferCount;
-        if (sizes.Count != buffers || alignments.Count != buffers)
+        if (sizeCount != buffers || alignmentCount != buffers)
         {
             CompressedThrow.Format(
-                $"{Id} has {buffers} compressed buffers but {sizes.Count} sizes and " +
-                $"{alignments.Count} alignments.");
+                $"{Id} has {buffers} compressed buffers but {sizeCount} sizes and " +
+                $"{alignmentCount} alignments.");
         }
 
         if (innerId.IsEmpty)
@@ -181,33 +184,47 @@ internal sealed class ZstdBuffersDecoder : ArrayDecoder
     /// reader mid-blob and the next tag reads as field 0, which is reserved and can only mean a
     /// misaligned reader.
     /// </remarks>
-    private static void ReadRepeated(ref ProtoReader reader, ProtoWireType wire, List<long> into)
+    private static void ReadRepeated(ref ProtoReader reader, ProtoWireType wire, scoped Span<long> into, ref int count)
     {
         if (wire != ProtoWireType.LengthDelimited)
         {
-            into.Add((long)reader.ReadVarint());
+            Keep(into, ref count, (long)reader.ReadVarint());
             return;
         }
 
         ProtoReader packed = reader.ReadMessage();
         while (packed.TryReadVarint(out ulong value))
         {
-            into.Add((long)value);
+            Keep(into, ref count, (long)value);
         }
     }
 
-    private static void ReadRepeatedInt(ref ProtoReader reader, ProtoWireType wire, List<int> into)
+    private static void ReadRepeatedInt(ref ProtoReader reader, ProtoWireType wire, scoped Span<int> into, ref int count)
     {
         if (wire != ProtoWireType.LengthDelimited)
         {
-            into.Add((int)reader.ReadVarint());
+            Keep(into, ref count, (int)reader.ReadVarint());
             return;
         }
 
         ProtoReader packed = reader.ReadMessage();
         while (packed.TryReadVarint(out ulong value))
         {
-            into.Add((int)value);
+            Keep(into, ref count, (int)value);
         }
     }
+
+    /// <summary>Keeps <paramref name="value"/> while <paramref name="into"/> has room, counting it either way.</summary>
+    private static void Keep<T>(Span<T> into, ref int count, T value)
+    {
+        if (count < into.Length)
+        {
+            into[count] = value;
+        }
+
+        count++;
+    }
+
+    /// <summary>The buffers whose sizes and alignments are read on the stack.</summary>
+    private const int StackBuffers = 16;
 }

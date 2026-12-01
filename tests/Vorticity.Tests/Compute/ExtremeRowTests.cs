@@ -26,6 +26,72 @@ public sealed class ExtremeRowTests
         Check<ulong>(PType.U64);
     }
 
+    /// <summary>
+    /// Floats find the first row the loop would: a NaN skipped, -0.0 below +0.0, the first of equal values, and none in a
+    /// column of NaN alone; columns shorter and longer than a vector.
+    /// </summary>
+    [Fact]
+    public void TheFirstRowOfAFloatExtremeIsTheLoopsRow()
+    {
+        CheckFloats<double>(PType.F64);
+        CheckFloats<float>(PType.F32);
+    }
+
+    private static void CheckFloats<T>(PType ptype)
+        where T : unmanaged, System.Numerics.IFloatingPointIeee754<T>
+    {
+        Random random = new Random(157 + (int)ptype);
+        int width = ptype.ByteWidth();
+        foreach (int rows in new[] { 1, 3, 31, 64, 100, 1_000 })
+        {
+            foreach (int shape in new[] { 0, 1, 2 })
+            {
+                CanonicalArena arena = new CanonicalArena(64);
+                VortexBuffer buffer = arena.Allocate(rows * width, 64, out Span<byte> bytes);
+                Span<T> values = MemoryMarshal.Cast<byte, T>(bytes);
+                for (int row = 0; row < rows; row++)
+                {
+                    // Shape 0: a few values, zeros of both signs and NaN among them; 1: NaN alone; 2: zeros and NaN only.
+                    values[row] = shape switch
+                    {
+                        1 => T.NaN,
+                        2 => random.Next(3) switch { 0 => T.Zero, 1 => -T.Zero, _ => T.NaN },
+                        _ => random.Next(8) switch { 0 => T.NaN, 1 => T.Zero, 2 => -T.Zero, _ => T.CreateTruncating(random.Next(-4, 5)) },
+                    };
+                }
+
+                int node = arena.AddPrimitive(new DTypeArena().Primitive(ptype, Nullability.NonNullable), rows, Validity.NonNullable, ptype, buffer);
+                foreach (bool wantMin in new[] { true, false })
+                {
+                    int expected = -1;
+                    for (int row = 0; row < rows; row++)
+                    {
+                        T value = values[row];
+                        if (T.IsNaN(value))
+                        {
+                            continue;
+                        }
+
+                        bool zeros = T.IsZero(value) && expected >= 0 && T.IsZero(values[expected]);
+                        if (expected < 0
+                            || (wantMin
+                                ? value < values[expected] || (zeros && T.IsNegative(value) && !T.IsNegative(values[expected]))
+                                : value > values[expected] || (zeros && !T.IsNegative(value) && T.IsNegative(values[expected]))))
+                        {
+                            expected = row;
+                        }
+                    }
+
+                    Assert.Equal(expected >= 0, Extremes.TryFind(arena, node, default, listed: false, wantMin, out int found));
+                    if (expected >= 0)
+                    {
+                        Assert.Equal(expected, found);
+                    }
+                }
+            }
+        }
+    }
+
     private static void Check<T>(PType ptype)
         where T : unmanaged, IComparable<T>
     {

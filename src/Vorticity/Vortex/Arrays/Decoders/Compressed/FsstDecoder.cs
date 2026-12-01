@@ -834,6 +834,7 @@ internal sealed class FsstDecoder : ArrayDecoder
         long origin = Origin(offsets[0], stream.Length);
         long previous = origin;
         int needleLength = wanted.Length;
+        bool allValid = rows.IsAllValid;
         for (int row = 0; row < length; row++)
         {
             long next = long.CreateSaturating(offsets[row + 1]);
@@ -846,7 +847,7 @@ internal sealed class FsstDecoder : ArrayDecoder
             int size = (int)(next - previous);
             previous = next;
 
-            if (!rows.IsValid(row))
+            if (!allValid && !rows.IsValid(row))
             {
                 destination[row] = Compute.Trilean.Unknown;
                 continue;

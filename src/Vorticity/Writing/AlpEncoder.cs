@@ -754,70 +754,15 @@ internal readonly struct AlpPlan
             return 0;
         }
 
+        // The statistics pass's bounds, on the machine's widest registers, where this pass had four 128-bit ones.
         if (intWidth == sizeof(long))
         {
-            (long min, long max) = Extent(MemoryMarshal.Cast<T, long>(encoded));
+            BlockStatsPass.Bounds(MemoryMarshal.Cast<T, long>(encoded), out long min, out long max);
             return unchecked((ulong)max) - unchecked((ulong)min);
         }
 
-        (int lo, int hi) = Extent(MemoryMarshal.Cast<T, int>(encoded));
+        BlockStatsPass.Bounds(MemoryMarshal.Cast<T, int>(encoded), out int lo, out int hi);
         return unchecked((ulong)(uint)hi) - unchecked((ulong)(uint)lo);
-    }
-
-    /// <summary>The least and the greatest of <paramref name="values"/>, four registers of each at a time.</summary>
-    private static (T Min, T Max) Extent<T>(ReadOnlySpan<T> values)
-        where T : unmanaged, IBinaryInteger<T>, IMinMaxValue<T>
-    {
-        T min = T.MaxValue;
-        T max = T.MinValue;
-        ref T value = ref MemoryMarshal.GetReference(values);
-        int lanes = Vector128<T>.Count;
-        int i = 0;
-        if (Vector128.IsHardwareAccelerated && values.Length >= 4 * lanes)
-        {
-            Vector128<T> low0 = Vector128.Create(T.MaxValue);
-            Vector128<T> low1 = low0;
-            Vector128<T> low2 = low0;
-            Vector128<T> low3 = low0;
-            Vector128<T> high0 = Vector128.Create(T.MinValue);
-            Vector128<T> high1 = high0;
-            Vector128<T> high2 = high0;
-            Vector128<T> high3 = high0;
-            for (; i <= values.Length - (4 * lanes); i += 4 * lanes)
-            {
-                Vector128<T> a = Vector128.LoadUnsafe(ref value, (nuint)i);
-                Vector128<T> b = Vector128.LoadUnsafe(ref value, (nuint)(i + lanes));
-                Vector128<T> c = Vector128.LoadUnsafe(ref value, (nuint)(i + (2 * lanes)));
-                Vector128<T> d = Vector128.LoadUnsafe(ref value, (nuint)(i + (3 * lanes)));
-                low0 = Vector128.Min(low0, a);
-                low1 = Vector128.Min(low1, b);
-                low2 = Vector128.Min(low2, c);
-                low3 = Vector128.Min(low3, d);
-                high0 = Vector128.Max(high0, a);
-                high1 = Vector128.Max(high1, b);
-                high2 = Vector128.Max(high2, c);
-                high3 = Vector128.Max(high3, d);
-            }
-
-            Vector128<T> low = Vector128.Min(Vector128.Min(low0, low1), Vector128.Min(low2, low3));
-            Vector128<T> high = Vector128.Max(Vector128.Max(high0, high1), Vector128.Max(high2, high3));
-            for (int lane = 0; lane < lanes; lane++)
-            {
-                T x = low.GetElement(lane);
-                T y = high.GetElement(lane);
-                min = x < min ? x : min;
-                max = y > max ? y : max;
-            }
-        }
-
-        for (; i < values.Length; i++)
-        {
-            T x = Unsafe.Add(ref value, i);
-            min = x < min ? x : min;
-            max = x > max ? x : max;
-        }
-
-        return (min, max);
     }
 
     // ------------------------------------------------------------------------- exponent search

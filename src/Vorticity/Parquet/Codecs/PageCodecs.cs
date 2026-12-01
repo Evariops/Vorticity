@@ -155,21 +155,16 @@ internal static class PageCodecs
         }
     }
 
-    private static unsafe int CompressGzip(int level, ReadOnlySpan<byte> source, Span<byte> destination)
+    private static int CompressGzip(int level, ReadOnlySpan<byte> source, Span<byte> destination)
     {
-        // zlib's own level, 1 to 9, which the options hold the caller to: the three named levels
-        // would give 1 to 8 the same output.
-        ZLibCompressionOptions compression = new() { CompressionLevel = Math.Clamp(level, 1, 9) };
-        fixed (byte* output = destination)
+        // zlib's own level, 1 to 9: the three named levels would give 1 to 8 the same output. The encoder's span form, where
+        // a stream over the destination and a gzip stream over it were made for each page.
+        if (!GZipEncoder.TryCompress(source, destination, out int written, Math.Clamp(level, 1, 9)))
         {
-            using UnmanagedMemoryStream stream = new(output, 0, destination.Length, FileAccess.Write);
-            using (GZipStream gzip = new(stream, compression, leaveOpen: true))
-            {
-                gzip.Write(source);
-            }
-
-            return (int)stream.Position;
+            throw new InvalidOperationException("A GZIP compression did not fit its bound.");
         }
+
+        return written;
     }
 
     private static void Refuse(CompressionCodec codec)

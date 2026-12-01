@@ -167,22 +167,22 @@ internal sealed class VariantDirectory
         GroupRows = groupRows;
         Partial = partial;
         ValueBytes = valueBytes;
-        Dictionary<string, List<PathEntry>> grouped = new Dictionary<string, List<PathEntry>>(StringComparer.Ordinal);
+        // Each path's classes placed as they come, a path joined once for the entries of it that follow one another: a
+        // dictionary of lists, then one of arrays, and a path joined through a builder for each entry, were most of what a
+        // question's read of a few paths allocated.
+        _byPath = new Dictionary<string, PathEntry[]>(entries.Count, StringComparer.Ordinal);
+        string[]? lastPath = null;
+        string lastKey = string.Empty;
         foreach (PathEntry entry in entries)
         {
-            string key = Joined(entry.Path);
-            if (!grouped.TryGetValue(key, out List<PathEntry>? list))
+            if (lastPath is null || !lastPath.AsSpan().SequenceEqual(entry.Path))
             {
-                grouped[key] = list = [];
+                lastPath = entry.Path;
+                lastKey = Joined(entry.Path);
             }
 
-            list.Add(entry);
-        }
-
-        _byPath = new Dictionary<string, PathEntry[]>(grouped.Count, StringComparer.Ordinal);
-        foreach (KeyValuePair<string, List<PathEntry>> group in grouped)
-        {
-            _byPath[group.Key] = [.. group.Value];
+            ref PathEntry[]? held = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(_byPath, lastKey, out _);
+            held = held is null ? [entry] : [.. held, entry];
         }
 
         _byJoined = _byPath.GetAlternateLookup<ReadOnlySpan<char>>();
@@ -602,7 +602,16 @@ internal sealed class VariantDirectory
     /// <paramref name="value"/> by <paramref name="op"/>.
     /// </summary>
     internal static bool Within(
-        PathClass @class, long lowest, long highest, bool nans, byte[]? minText, byte[]? maxText, ComparisonOp op, FilterLiteral value)
+        PathClass @class, long lowest, long highest, bool nans, byte[]? minText, byte[]? maxText, ComparisonOp op, FilterLiteral value) =>
+        Within(@class, lowest, highest, nans, minText, minText is not null, maxText, maxText is not null, op, value);
+
+    /// <summary>
+    /// As <see cref="Within(PathClass, long, long, bool, byte[], byte[], ComparisonOp, FilterLiteral)"/>, the text bounds
+    /// as views, each said to be there or not by <paramref name="hasMin"/> and <paramref name="hasMax"/>.
+    /// </summary>
+    internal static bool Within(
+        PathClass @class, long lowest, long highest, bool nans, ReadOnlySpan<byte> minText, bool hasMin, ReadOnlySpan<byte> maxText, bool hasMax,
+        ComparisonOp op, FilterLiteral value)
     {
         if (op == ComparisonOp.NotEqual)
         {
@@ -627,11 +636,11 @@ internal sealed class VariantDirectory
 
             case PathClass.Boolean when value.Kind == FilterLiteralKind.Bool && op == ComparisonOp.Equal:
                 return (lowest & (value.BoolValue ? 2 : 1)) != 0;
-            case PathClass.String when value.Kind == FilterLiteralKind.Bytes && minText is { } min:
+            case PathClass.String when value.Kind == FilterLiteralKind.Bytes && hasMin:
             {
                 // The least bound is at or below every text; the greatest, when there is one, above or at.
-                int low = min.AsSpan().SequenceCompareTo(value.BytesValue);
-                int high = maxText is { } max ? max.AsSpan().SequenceCompareTo(value.BytesValue) : 1;
+                int low = minText.SequenceCompareTo(value.BytesValue);
+                int high = hasMax ? maxText.SequenceCompareTo(value.BytesValue) : 1;
                 return op switch
                 {
                     ComparisonOp.Equal => low <= 0 && high >= 0,
@@ -1153,14 +1162,25 @@ internal sealed class VariantDirectory
 
     private static string Joined(IReadOnlyList<string> keys)
     {
-        StringBuilder joined = new StringBuilder();
-        foreach (string key in keys)
+        // A key's length before it, so that no two paths join alike; written at its length, with no builder.
+        int length = 0;
+        for (int k = 0; k < keys.Count; k++)
         {
-            // A key's length before it, so that no two paths join alike.
-            joined.Append(key.Length).Append(':').Append(key);
+            length += Digits(keys[k].Length) + 1 + keys[k].Length;
         }
 
-        return joined.ToString();
+        return string.Create(length, keys, static (joined, keys) =>
+        {
+            int at = 0;
+            for (int k = 0; k < keys.Count; k++)
+            {
+                keys[k].Length.TryFormat(joined[at..], out int written, provider: CultureInfo.InvariantCulture);
+                at += written;
+                joined[at++] = ':';
+                keys[k].CopyTo(joined[at..]);
+                at += keys[k].Length;
+            }
+        });
     }
 
     private static ulong Zigzag(long value) => (ulong)((value << 1) ^ (value >> 63));

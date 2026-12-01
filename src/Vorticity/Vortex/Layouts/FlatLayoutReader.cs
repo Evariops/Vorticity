@@ -295,7 +295,7 @@ internal sealed class FlatLayoutReader : LayoutReader
         VortexBuffer region = context.Canonical.AllocateUninitialized(checked((int)plan.RegionLength), 1 << plan.Alignment, out Span<byte> bytes);
         // The holes are not cleared: a part of a large chunk cleared every byte before its ranges, some 34 MB a question of a
         // percentile by service to copy 0.85, a memset of 14.5 % of eight clients' cycles (2026-11-02).
-        foreach ((long start, long end) in plan.Ranges)
+        foreach ((long start, long end) in plan.Ranges.Span)
         {
             int slot = segments.Add(new SegmentSpec(spec.Offset + (ulong)start, checked((uint)(end - start)), 0, 0, 0));
             segments.GetBuffer(slot).Span[..(int)(end - start)].CopyTo(bytes[(int)start..]);
