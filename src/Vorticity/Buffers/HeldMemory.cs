@@ -229,25 +229,21 @@ internal static class HeldMemory
             return;
         }
 
-        Execution.Waits.Upkeep<object?>(
+        // A failure is said, where no caller hears of it, and the next high load asks again.
+        _ = Execution.Waits.UpkeepAsync<object?>(
             static _ =>
             {
                 try
                 {
                     GiveBack(long.MaxValue);
                 }
-                catch (Exception e) when (e is not OutOfMemoryException)
-                {
-                    // On a thread of the pool, where no caller hears of a failure and the process ends on it: said, and
-                    // the next high load asks again.
-                    VortexEventSource.Log.UpkeepFailed("kept memory", e.ToString());
-                }
                 finally
                 {
                     Volatile.Write(ref s_relieving, 0);
                 }
             },
-            null);
+            null,
+            "kept memory");
     }
 
     /// <summary>What sweeps after collections of the oldest generation, and turns the slow timer.</summary>

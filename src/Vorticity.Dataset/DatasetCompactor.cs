@@ -2331,7 +2331,7 @@ internal static partial class DatasetCompactor
         // The job's own lane, and beside it the lanes of the session's that are free now (LaneBudget), as many as the room
         // admits: the job holds the session's degree with its writers' helpers and every other job's, where the census took
         // its own threads past it. Each lane given back as it finds no part left.
-        await Execution.LaneWorkers.ForAsync(
+        await Execution.Lanes.ForAsync(
             dataset.Session.Lanes,
             parts.Count,
             admitted,

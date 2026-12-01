@@ -511,9 +511,9 @@ public sealed class QueryMemoryBudget
         {
             if (TrySetCanceled(token) && Budget is { } budget)
             {
-                // Served on a thread of the pool rather than on the one that cancels, which runs this in its callback: a
-                // turn may let go of the memory kept and run a full collection.
-                Execution.Waits.Upkeep(static budget => budget.Serve(), budget);
+                // Served beside the one that cancels, which runs this in its callback: a turn may let go of the memory kept
+                // and run a full collection.
+                _ = Execution.Waits.UpkeepAsync(static budget => budget.Serve(), budget, "memory budget");
             }
         }
     }

@@ -58,7 +58,7 @@ internal sealed partial class DatasetScanBuilder
                 int place = answered.Place();
 
                 // The object's paths counted on a lane of the session's it holds, waited for holding none.
-                running.Add(Execution.LaneWorkers.RunHeldAsync(
+                running.Add(Execution.Lanes.RunHeldAsync(
                     _dataset.Session.Lanes,
                     async () =>
                     {

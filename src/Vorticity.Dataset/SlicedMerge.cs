@@ -370,7 +370,7 @@ internal sealed class SlicedMerge : IMergedRuns
     {
         _aheadStarted = true;
         _started = Math.Max(_started, _slice + 1);
-        while (_started < _count && _started - _slice <= MostAhead && Execution.LaneWorkers.TryTake(_lanes, out long entered))
+        while (_started < _count && _started - _slice <= MostAhead && Execution.Lanes.TryTake(_lanes, out long entered))
         {
             // A lane free, but not the room: the slice merges in its turn, and the lane goes back.
             long price = Math.Max(Price, Volatile.Read(ref _measured));
@@ -397,7 +397,7 @@ internal sealed class SlicedMerge : IMergedRuns
     {
         try
         {
-            await Execution.LaneWorkers.RunOnAsync(_lanes, entered, () => MergeAheadAsync(slice, ahead)).ConfigureAwait(false);
+            await Execution.Lanes.RunOnAsync(_lanes, entered, () => new ValueTask(MergeAheadAsync(slice, ahead))).ConfigureAwait(false);
         }
         catch (Exception)
         {

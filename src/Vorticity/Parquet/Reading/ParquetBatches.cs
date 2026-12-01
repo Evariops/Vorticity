@@ -728,7 +728,7 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
         {
             GroupRead spare = _spare;
             CancellationToken abandon = _abandon.Token;
-            _planned = Execution.Waits.StartAsync(() => ChooseAsync(spare, abandon));
+            _planned = Execution.Waits.StartAsync(() => new ValueTask<bool>(ChooseAsync(spare, abandon)));
         }
 
         _groupStart = read.Group.FirstRow;
@@ -917,7 +917,7 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
         ScanCounters.Note(_metrics, window.Runs.Count, bytes);
         CancellationToken abandon = _abandon.Token;
         ISegmentReader source = _file.Reader;
-        return Execution.Waits.StartAsync(() => source.ReadManyAsync(read, abandon).AsTask());
+        return Execution.Waits.StartAsync(() => source.ReadManyAsync(read, abandon));
     }
 
     /// <summary>The request that reads window <paramref name="window"/>, past the first, made the first time a group has so many.</summary>

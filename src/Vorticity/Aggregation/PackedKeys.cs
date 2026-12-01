@@ -983,7 +983,7 @@ internal sealed class PackedKeys<TKey> : GroupKeys
     /// each partition's words rewritten with their numbers there, an item per partition, on lanes of the
     /// session's: the indexes are merged once, not once per part of the merge.
     /// </summary>
-    internal override async Task RebaseAsync(GroupKeys[] partitions, Execution.FlowCore core, int lanes, CancellationToken cancellationToken)
+    internal override async Task RebaseAsync(GroupKeys[] partitions, Execution.LaneBudget lanes, int degree, CancellationToken cancellationToken)
     {
         _lentParts = true;
 
@@ -997,8 +997,8 @@ internal sealed class PackedKeys<TKey> : GroupKeys
 
         try
         {
-            await Execution.CoreFor.RunAsync(
-                core, lanes, _parts.Length,
+            await Execution.Lanes.ForAsync(
+                lanes, _parts.Length, degree,
                 part =>
                 {
                     for (int l = 1; l < partitions.Length; l++)
@@ -1011,8 +1011,8 @@ internal sealed class PackedKeys<TKey> : GroupKeys
                 },
                 cancellationToken).ConfigureAwait(false);
 
-            await Execution.CoreFor.RunAsync(
-                core, lanes, partitions.Length - 1,
+            await Execution.Lanes.ForAsync(
+                lanes, partitions.Length - 1, degree,
                 item => ((PackedKeys<TKey>)partitions[item + 1]).Rewrite(maps[item + 1], _parts),
                 cancellationToken).ConfigureAwait(false);
         }

@@ -233,12 +233,12 @@ internal static class GrowthReads
         {
             // Lane 0 on the caller's flow, each other on a lane of the session's it holds, as many as are free; a lane left
             // without one is read on the caller after its own.
-            long[] entered = lanes > 1 ? Execution.LaneWorkers.Take(source.Session.Lanes, lanes - 1) : [];
+            long[] entered = lanes > 1 ? Execution.Lanes.Take(source.Session.Lanes, lanes - 1) : [];
             Task[] tasks = new Task[1 + entered.Length];
             for (int l = 1; l <= entered.Length; l++)
             {
                 Lane lane = read[l];
-                tasks[l] = Execution.LaneWorkers.RunOnAsync(source.Session.Lanes, entered[l - 1], () => lane.ReadAsync(cancellationToken).AsTask());
+                tasks[l] = Execution.Lanes.RunOnAsync(source.Session.Lanes, entered[l - 1], () => lane.ReadAsync(cancellationToken));
             }
 
             tasks[0] = ReadLeftAsync(read, entered.Length, cancellationToken);

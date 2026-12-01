@@ -541,7 +541,7 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
 
         // The pass on a lane of the session's it holds, waited for holding none, its scan on the degree's other lanes: the
         // reader awaits what it emits.
-        _pass = Execution.LaneWorkers.RunHeldAsync(projection.Host.Source.Session.Lanes, () => PassAsync(projection, spec, plan, token), token);
+        _pass = Execution.Lanes.RunHeldAsync(projection.Host.Source.Session.Lanes, () => new ValueTask(PassAsync(projection, spec, plan, token)), token);
         return true;
     }
 

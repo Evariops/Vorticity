@@ -105,7 +105,11 @@ internal static class Lanes
     /// every other worker meet, wherever the faulted one lies among them. A cancellation is thrown only when nothing else
     /// failed.
     /// </remarks>
-    internal static async ValueTask RunAsync(LaneBudget lanes, int workers, Func<int, ValueTask> worker, CancellationTokenSource failed)
+    /// <param name="lanes">The lanes the helpers take, or null for helpers that wait on requests beside the degree (<see cref="Waits"/>).</param>
+    /// <param name="workers">The workers, the caller's included.</param>
+    /// <param name="worker">A worker's work, given its number.</param>
+    /// <param name="failed">What the first failure cancels, which the workers watch.</param>
+    internal static async ValueTask RunAsync(LaneBudget? lanes, int workers, Func<int, ValueTask> worker, CancellationTokenSource failed)
     {
         Task[] others = Start(lanes, workers - 1, w => GuardedAsync(worker, w, failed));
         Exception? chosen = null;
@@ -165,11 +169,12 @@ internal static class Lanes
     /// </summary>
     /// <remarks>
     /// The workers share their work: a helper that finds no lane free as it starts ends at once, its share left to the
-    /// caller and to the others.
+    /// caller and to the others. With no <paramref name="lanes"/>, for work that waits on requests beside the degree, every
+    /// helper wanted starts, and none takes a lane.
     /// </remarks>
-    internal static Task[] Start(LaneBudget lanes, int wanted, Func<int, ValueTask> worker)
+    internal static Task[] Start(LaneBudget? lanes, int wanted, Func<int, ValueTask> worker)
     {
-        int starting = Math.Min(wanted, lanes.Lanes - lanes.Held);
+        int starting = lanes is null ? wanted : Math.Min(wanted, lanes.Lanes - lanes.Held);
         if (starting <= 0)
         {
             return [];
@@ -315,7 +320,8 @@ internal static class Lanes
         }
     }
 
-    private static async ValueTask InTurnAsync(int count, Func<int, CancellationToken, ValueTask> body, CancellationToken cancellationToken)
+    /// <summary>Items <c>[0, count)</c> of <paramref name="body"/>, one after the other on the caller's flow.</summary>
+    internal static async ValueTask InTurnAsync(int count, Func<int, CancellationToken, ValueTask> body, CancellationToken cancellationToken)
     {
         for (int item = 0; item < count; item++)
         {
@@ -324,7 +330,12 @@ internal static class Lanes
         }
     }
 
-    private static async ValueTask SideBySideAsync(LaneBudget lanes, int count, int workers, Func<int, CancellationToken, ValueTask> body, CancellationToken cancellationToken)
+    /// <summary>
+    /// Items <c>[0, count)</c> of <paramref name="body"/> on the caller and <paramref name="workers"/> − 1 helpers beside it,
+    /// each on a lane of <paramref name="lanes"/> it takes as it starts, or on none without lanes; the first failure cancels
+    /// the others and is thrown.
+    /// </summary>
+    internal static async ValueTask SideBySideAsync(LaneBudget? lanes, int count, int workers, Func<int, CancellationToken, ValueTask> body, CancellationToken cancellationToken)
     {
         int[] next = [-1];
         using CancellationTokenSource failed = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -345,9 +356,15 @@ internal static class Lanes
     }
 
     /// <summary>A helper of <see cref="Start"/>: its worker, on a lane it takes as it starts, or nothing when none is free.</summary>
-    private static async Task StartedAsync(LaneBudget lanes, int number, Func<int, ValueTask> worker)
+    private static async Task StartedAsync(LaneBudget? lanes, int number, Func<int, ValueTask> worker)
     {
         await Leave();
+        if (lanes is null)
+        {
+            await worker(number).ConfigureAwait(false);
+            return;
+        }
+
         if (!lanes.TryEnter(out long entered))
         {
             return;

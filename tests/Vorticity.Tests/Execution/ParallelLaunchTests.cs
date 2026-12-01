@@ -2,10 +2,11 @@
 //
 // Every place the library starts work beside its caller is a place the session's degree may not see: a `Task.Run`, a
 // `Parallel.For*`, a work item queued on the pool, a thread, or a lane taken of the session's budget by hand. They all go
-// through `src/Vorticity/Execution`, which tells what computes from what waits: the core's pumps and pieces
-// (`FlowCore`, `CoreFor`), the workers that hold a lane of the session's each (`LaneWorkers`), and what waits on the store
-// or the disk beside the degree (`Waits`). This counts the others, in every file of `src` outside it, which the plan of the
-// parallel flows brought to zero (PLAN-FLUX-PARALLELES, steps B1 to D1).
+// through `src/Vorticity/Execution`, which tells what computes from what waits: the helpers that take a lane of the
+// session's each as they start, and the crews of an owner's loops (`Lanes`, `LaneCrew`), the core's pumps until the writer
+// moves to its crew (`FlowCore`), and what waits on the store or the disk beside the degree (`Waits`). This counts the
+// others, in every file of `src` outside it, which the plan of the parallel flows brought to zero (PLAN-FLUX-PARALLELES,
+// steps B1 to D1).
 //
 // It counts calls on lines of code, never in comments, the way `PerRowDispatchTests` does: a call added outside the core
 // turns its file red on the commit that adds it, which then goes through one of the core's entries instead.

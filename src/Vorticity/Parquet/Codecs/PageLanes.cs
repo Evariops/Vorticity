@@ -94,7 +94,7 @@ internal sealed class PageLanes
             int seen = Interlocked.CompareExchange(ref _free, free - 1, free);
             if (seen == free)
             {
-                if (Execution.LaneWorkers.TryTake(_session, out entered))
+                if (Execution.Lanes.TryTake(_session, out entered))
                 {
                     return true;
                 }

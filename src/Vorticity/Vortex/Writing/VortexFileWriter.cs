@@ -3261,7 +3261,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
 
         // The flight before landed: this one is the next.
         _flown++;
-        if (budget is null || !Execution.LaneWorkers.TryTake(budget, out long entered))
+        if (budget is null || !Execution.Lanes.TryTake(budget, out long entered))
         {
             // No lane free: the block goes through on the merge's thread, and its staging takes the next rows.
             if (offered)
@@ -3276,7 +3276,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         _staging = null;
         _flying = staging;
         BatchesFlown++;
-        _flight = Execution.LaneWorkers.RunOnAsync(
+        _flight = Execution.Lanes.RunOnAsync(
             budget,
             entered,
             async () =>

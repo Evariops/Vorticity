@@ -844,7 +844,7 @@ public sealed class SynopsisCache : IAsyncDisposable
         VortexTelemetry.SynopsisFetched(length);
         if (start)
         {
-            Execution.Waits.Upkeep(static cache => cache.Drain(), this);
+            _ = Execution.Waits.UpkeepAsync(static cache => cache.Drain(), this, "synopsis cache");
         }
 
         return true;

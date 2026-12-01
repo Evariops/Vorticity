@@ -1113,8 +1113,8 @@ internal static class GroupSelection
         // Each chunk ranked on a lane of the session's, the caller's among them: the chunks are as many as the degree at most.
         try
         {
-            await Execution.CoreFor.RunAsync(
-                query.Session.Core, chunks, chunks,
+            await Execution.Lanes.ForAsync(
+                query.Session.Lanes, chunks, chunks,
                 c =>
                 {
                     int first = c * size;

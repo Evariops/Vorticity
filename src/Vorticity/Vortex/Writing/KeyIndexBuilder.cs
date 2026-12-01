@@ -739,14 +739,14 @@ internal sealed class KeyIndexBuilder : IndexBuilder
     {
         LaneBudget? lanes = Lanes;
         long entered = 0;
-        if (!aside || lanes is null || !Execution.LaneWorkers.TryTake(lanes, out entered))
+        if (!aside || lanes is null || !Execution.Lanes.TryTake(lanes, out entered))
         {
             return buckets.SortedAsync(bucket, scratch, buffers, cancellationToken).AsTask();
         }
 
         // Started whatever the token says, so that the lane it took is given back by the work and never left behind.
         Func<int, Task>? held = BeforeSort;
-        return Execution.LaneWorkers.RunOnAsync(
+        return Execution.Lanes.RunOnAsync(
             lanes,
             entered,
             async () =>

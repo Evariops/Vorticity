@@ -620,7 +620,7 @@ internal sealed class FieldPipeline : IThreadPoolWorkItem, IValueTaskSource<int>
     private int Wake()
     {
         int wake = 0;
-        while (_runners < _lanes && _starting < _runnable.Count && Execution.LaneWorkers.TryTake(_session, out long entered))
+        while (_runners < _lanes && _starting < _runnable.Count && Execution.Lanes.TryTake(_session, out long entered))
         {
             _entered[_held++] = entered;
             _runners++;
