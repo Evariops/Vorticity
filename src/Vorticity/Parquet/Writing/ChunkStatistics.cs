@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
@@ -12,8 +13,19 @@ using Vorticity.Writing;
 
 namespace Vorticity.Parquet.Writing;
 
-/// <summary>A page's statistics, as the page index holds them: its bounds empty when it holds no value.</summary>
-internal readonly record struct PageStatistics(bool NullPage, long Nulls, byte[] Min, byte[] Max);
+/// <summary>
+/// A page's statistics, as the page index holds them: its bounds empty when it holds no value, both in the chunk's one
+/// array of its pages' bounds, its least from <paramref name="MinAt"/> then its greatest, rather than two arrays a page
+/// kept until the page index is written.
+/// </summary>
+internal readonly record struct PageStatistics(bool NullPage, long Nulls, byte[] Bounds, int MinAt, int MinLength, int MaxLength)
+{
+    /// <summary>The page's least value, as the page index holds it.</summary>
+    internal ReadOnlySpan<byte> Min => Bounds.AsSpan(MinAt, MinLength);
+
+    /// <summary>The page's greatest value, as the page index holds it.</summary>
+    internal ReadOnlySpan<byte> Max => Bounds.AsSpan(MinAt + MinLength, MaxLength);
+}
 
 /// <summary>A closed chunk's statistics: its bounds as PLAIN bytes without a length, its counts, and its pages'.</summary>
 internal sealed record WrittenStatistics(
@@ -62,9 +74,16 @@ internal sealed class ChunkStatistics(WriteColumn column)
     private readonly LogicalTypeKind _geospatial = column.Geospatial;
     private readonly WkbBounds? _box = column.Geospatial == LogicalTypeKind.None ? null : new WkbBounds();
     private readonly int _width = column.ValueWidth;
-    private readonly List<PageStatistics> _pages = [];
-    private byte[] _min = [];
-    private byte[] _max = [];
+    private readonly List<(bool NullPage, long Nulls, int At, int MinLength, int MaxLength)> _pages = [];
+
+    /// <summary>The chunk's pages' bounds, each page's least then its greatest, made one array as the chunk closes.</summary>
+    private readonly ArrayBufferWriter<byte> _bounds = new();
+
+    // The chunk's least and greatest, where they lie in _bounds.
+    private int _minAt;
+    private int _minLength;
+    private int _maxAt;
+    private int _maxLength;
     private bool _minExact;
     private bool _maxExact;
     private bool _bounded;
@@ -91,7 +110,7 @@ internal sealed class ChunkStatistics(WriteColumn column)
 
         if (values == 0)
         {
-            _pages.Add(new PageStatistics(true, nulls, [], []));
+            _pages.Add((true, nulls, 0, 0, 0));
             return;
         }
 
@@ -99,20 +118,26 @@ internal sealed class ChunkStatistics(WriteColumn column)
         Span<byte> highScratch = stackalloc byte[8];
         Extremes(plain, values, lowScratch, highScratch, out ReadOnlySpan<byte> low, out ReadOnlySpan<byte> high, out long nans);
         _nans += nans;
-        byte[] min = Lower(low, out bool minExact);
-        byte[] max = Upper(high, out bool maxExact);
-        _pages.Add(new PageStatistics(false, nulls, min, max));
+        int at = _bounds.WrittenCount;
+        int minLength = Lower(low, out bool minExact);
+        int maxLength = Upper(high, out bool maxExact);
+        _pages.Add((false, nulls, at, minLength, maxLength));
+        ReadOnlySpan<byte> bounds = _bounds.WrittenSpan;
+        ReadOnlySpan<byte> min = bounds.Slice(at, minLength);
+        ReadOnlySpan<byte> max = bounds.Slice(at + minLength, maxLength);
 
         // Ties go to the exact bound: an inexact one equal to it bounds no value past it.
-        if (!_bounded || Compare(min, _min) < 0 || (Compare(min, _min) == 0 && minExact))
+        ReadOnlySpan<byte> least = bounds.Slice(_minAt, _minLength);
+        if (!_bounded || Compare(min, least) < 0 || (Compare(min, least) == 0 && minExact))
         {
-            _min = min;
+            (_minAt, _minLength) = (at, minLength);
             _minExact = minExact;
         }
 
-        if (!_bounded || Compare(max, _max) > 0 || (Compare(max, _max) == 0 && maxExact))
+        ReadOnlySpan<byte> most = bounds.Slice(_maxAt, _maxLength);
+        if (!_bounded || Compare(max, most) > 0 || (Compare(max, most) == 0 && maxExact))
         {
-            _max = max;
+            (_maxAt, _maxLength) = (at + minLength, maxLength);
             _maxExact = maxExact;
         }
 
@@ -122,13 +147,22 @@ internal sealed class ChunkStatistics(WriteColumn column)
     /// <summary>The chunk's statistics, closed; the gathering starts over for the next chunk.</summary>
     internal WrittenStatistics Close()
     {
-        PageStatistics[] pages = [.. _pages];
+        byte[] bounds = _bounds.WrittenCount == 0 ? [] : _bounds.WrittenSpan.ToArray();
+        PageStatistics[] pages = new PageStatistics[_pages.Count];
+        for (int i = 0; i < pages.Length; i++)
+        {
+            (bool nullPage, long nulls, int at, int minLength, int maxLength) = _pages[i];
+            pages[i] = new PageStatistics(nullPage, nulls, bounds, at, minLength, maxLength);
+        }
+
+        byte[] min = _bounded ? bounds.AsSpan(_minAt, _minLength).ToArray() : [];
+        byte[] max = _bounded ? bounds.AsSpan(_maxAt, _maxLength).ToArray() : [];
         WrittenStatistics written = new(
-            _bounded, _min, _max, _minExact, _maxExact, _nulls, CountsNans, _nans, pages, OrderOf(pages),
+            _bounded, min, max, _minExact, _maxExact, _nulls, CountsNans, _nans, pages, OrderOf(pages),
             _box?.Close(_geospatial == LogicalTypeKind.Geography));
         _pages.Clear();
-        _min = [];
-        _max = [];
+        _bounds.ResetWrittenCount();
+        (_minAt, _minLength, _maxAt, _maxLength) = (0, 0, 0, 0);
         _bounded = false;
         _minExact = false;
         _maxExact = false;
@@ -562,38 +596,46 @@ internal sealed class ChunkStatistics(WriteColumn column)
         return sign != 0 ? sign : a[1..].SequenceCompareTo(b[1..]);
     }
 
-    /// <summary>A lower bound of at most <see cref="BoundBytes"/>, cut for a byte array, and whether it is the value itself.</summary>
-    private byte[] Lower(ReadOnlySpan<byte> value, out bool exact)
+    /// <summary>A lower bound of at most <see cref="BoundBytes"/>, cut for a byte array, appended to the chunk's bounds, and whether it is the value itself; its length.</summary>
+    private int Lower(ReadOnlySpan<byte> value, out bool exact)
     {
         exact = true;
         if (_domain is not (StatisticsDomain.Binary or StatisticsDomain.Utf8) || value.Length <= BoundBytes)
         {
-            return value.ToArray();
+            _bounds.Write(value);
+            return value.Length;
         }
 
         exact = false;
         int cut = _domain == StatisticsDomain.Utf8 ? CodePointBoundary(value, BoundBytes) : BoundBytes;
-        return value[..cut].ToArray();
+        _bounds.Write(value[..cut]);
+        return cut;
     }
 
-    /// <summary>An upper bound of about <see cref="BoundBytes"/>, raised for a byte array, and whether it is the value itself.</summary>
-    private byte[] Upper(ReadOnlySpan<byte> value, out bool exact)
+    /// <summary>
+    /// An upper bound of about <see cref="BoundBytes"/>, raised for a byte array, appended to the chunk's bounds, and
+    /// whether it is the value itself; its length.
+    /// </summary>
+    private int Upper(ReadOnlySpan<byte> value, out bool exact)
     {
         exact = true;
         if (_domain is not (StatisticsDomain.Binary or StatisticsDomain.Utf8) || value.Length <= BoundBytes)
         {
-            return value.ToArray();
+            _bounds.Write(value);
+            return value.Length;
         }
 
         byte[]? raised = _domain == StatisticsDomain.Utf8 ? RaiseText(value) : RaiseBytes(value);
         if (raised is null)
         {
             // Nothing in the prefix can be raised: the value itself is the bound.
-            return value.ToArray();
+            _bounds.Write(value);
+            return value.Length;
         }
 
         exact = false;
-        return raised;
+        _bounds.Write(raised);
+        return raised.Length;
     }
 
     /// <summary>The prefix of <see cref="BoundBytes"/> bytes with its last byte that is not 0xFF raised, those after it dropped; null when all are 0xFF.</summary>
