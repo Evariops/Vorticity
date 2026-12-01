@@ -84,6 +84,64 @@ public sealed class ZstdExpandTests
         }
     }
 
+    /// <summary>
+    /// The same, the values in the last slots of the rows themselves and spread in place: nulls scattered, gathered at the
+    /// start, where every value moves by them, and at the end, where the last words' values lie in their own rows.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(4)]
+    [InlineData(8)]
+    [InlineData(12)]
+    [InlineData(16)]
+    public void EachValidRowTakesItsValueFromTheRowsTail(int width)
+    {
+        Random random = new Random(width * 7907);
+        foreach (int rows in new[] { 1, 63, 64, 65, 200, 1_000, 4_100 })
+        {
+            foreach (int percent in new[] { 0, 3, 30, 50, 90, 99, 100 })
+            {
+                foreach (int shape in new[] { 0, 1, 2 })
+                {
+                    bool[] valid = new bool[rows];
+                    int nulls = rows - (int)((long)rows * percent / 100);
+                    int count = 0;
+                    for (int i = 0; i < rows; i++)
+                    {
+                        valid[i] = shape switch
+                        {
+                            0 => random.Next(100) < percent,
+                            1 => i >= nulls,
+                            _ => i < rows - nulls,
+                        };
+                        count += valid[i] ? 1 : 0;
+                    }
+
+                    byte[] values = new byte[count * width];
+                    random.NextBytes(values);
+                    byte[] destination = new byte[(rows * width) + 32];
+                    destination.AsSpan().Fill(0xCD);
+                    values.CopyTo(destination.AsSpan((rows - count) * width));
+                    CanonicalArena arena = new CanonicalArena();
+                    ValidityMask mask = ValidityMask.From(arena, Bitmap(arena, valid, shape == 0 ? 3 : 0));
+                    ValidRows.SpreadFromTail(destination, in mask, rows, count, width, ZstdDecoder.Id);
+                    int next = 0;
+                    for (int row = 0; row < rows; row++)
+                    {
+                        ReadOnlySpan<byte> expected = valid[row] ? values.AsSpan(next++ * width, width) : new byte[width];
+                        Assert.True(
+                            expected.SequenceEqual(destination.AsSpan(row * width, width)),
+                            $"rows {rows}, {percent}% valid, shape {shape}: row {row}");
+                    }
+
+                    Assert.All(destination[(rows * width)..], b => Assert.Equal(0xCD, b));
+                    GC.KeepAlive(arena);
+                }
+            }
+        }
+    }
+
     private static Validity Bitmap(CanonicalArena arena, bool[] valid, int bitOffset)
     {
         VortexBuffer buffer = arena.Allocate((valid.Length + bitOffset + 7) / 8, 1, out Span<byte> bits);

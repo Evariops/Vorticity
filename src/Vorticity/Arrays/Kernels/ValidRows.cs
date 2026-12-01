@@ -43,19 +43,53 @@ internal static class ValidRows
     {
         /// <summary>Whether the rows are zeroed, so that a null row is left as it is rather than written.</summary>
         static abstract bool Zeroed { get; }
+
+        /// <summary>Whether the dense values lie at the rows' own tail (<see cref="SpreadFromTail"/>).</summary>
+        static abstract bool AtTail { get; }
     }
 
     /// <summary>Rows their caller zeroed.</summary>
     internal readonly struct ZeroedRows : IRows
     {
         public static bool Zeroed => true;
+
+        public static bool AtTail => false;
     }
 
     /// <summary>Rows of any bytes: a null row's are written zero with the rest.</summary>
     internal readonly struct UnzeroedRows : IRows
     {
         public static bool Zeroed => false;
+
+        public static bool AtTail => false;
     }
+
+    /// <summary>Rows of any bytes whose last slots hold the dense values.</summary>
+    internal readonly struct TailRows : IRows
+    {
+        public static bool Zeroed => false;
+
+        public static bool AtTail => true;
+    }
+
+    /// <summary>
+    /// Spreads the <paramref name="valid"/> values of <paramref name="byteWidth"/> bytes that the last slots of
+    /// <paramref name="rows"/> hold over its valid rows, in place, a null row's bytes written zero: a decoder writes the
+    /// values at the tail of the rows they end in, and no block holds them between.
+    /// </summary>
+    /// <remarks>
+    /// Forward and in place: the value a row takes lies at or after the row, since the nulls before a row are never more
+    /// than the page's, so a row written, or a word of them, never covers a value still to read. A word of few values that
+    /// would be cleared before its values were walked is written row by row instead where its values lie in its rows.
+    /// </remarks>
+    /// <param name="rows">The rows, of at least <paramref name="length"/> slots, the dense values in their last <paramref name="valid"/>.</param>
+    /// <param name="mask">Which rows hold a value.</param>
+    /// <param name="length">Rows.</param>
+    /// <param name="valid">The rows that hold a value, as many as the mask sets.</param>
+    /// <param name="byteWidth">Bytes per value.</param>
+    /// <param name="encodingId">The encoding, for the error a short source raises.</param>
+    internal static void SpreadFromTail(Span<byte> rows, in ValidityMask mask, int length, int valid, int byteWidth, string encodingId) =>
+        Spread<TailRows>(rows.Slice((length - valid) * byteWidth, valid * byteWidth), rows, in mask, length, byteWidth, encodingId);
 
     /// <summary>
     /// Spreads <paramref name="source"/>'s values of <paramref name="byteWidth"/> bytes over the
@@ -190,6 +224,13 @@ internal static class ValidRows
 
             if (!TRows.Zeroed)
             {
+                if (TRows.AtTail && length - values.Length + next < row + span)
+                {
+                    // The word's values lie in its rows, which a clear would lose.
+                    next = Scatter(values, ref MemoryMarshal.GetReference(rows[row..]), span, word, next);
+                    continue;
+                }
+
                 rows.Slice(row, span).Clear();
             }
 
