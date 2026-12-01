@@ -351,8 +351,8 @@ internal sealed class FencePage
     }
 
     /// <summary>
-    /// Finds the keys of the fence at <paramref name="start"/> in <paramref name="bytes"/> and checks its regions, each
-    /// read and let go; its entries and the segments it says it covers.
+    /// Finds the keys of the fence at <paramref name="start"/> in <paramref name="bytes"/> and counts its regions; its
+    /// entries and the segments it says it covers.
     /// </summary>
     private static (ulong Entries, long Segments) ReadFence(byte[] bytes, int start, int length, int[] places, int fence, int width)
     {
@@ -384,8 +384,11 @@ internal sealed class FencePage
                     break;
                 }
 
+                // Counted, not parsed: a fence's regions are parsed when asked (RegionsOf, FirstRegionOf), which a lookup does
+                // for the one fence it descends through of the page's thousand, where parsing them all here took half of
+                // reading the page.
                 case FenceRegions when wire == ProtoWireType.LengthDelimited:
-                    IndexDirectory.ReadSegment(reader.ReadMessage());
+                    reader.ReadLengthDelimited();
                     regions++;
                     break;
                 case FenceSegments when wire == ProtoWireType.Varint:
