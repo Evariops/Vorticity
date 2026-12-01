@@ -242,6 +242,148 @@ internal static class NumberWidening
         return i;
     }
 
+    /// <summary>
+    /// Each 16 bytes of <paramref name="bytes"/> read as a big-endian 128-bit integer: the bytes of each turned end for end,
+    /// two at a time on vectors of 256 bits, one on 128, a value at a time otherwise (<see cref="BigEndianScalar"/>).
+    /// </summary>
+    internal static void BigEndian(ReadOnlySpan<byte> bytes, Span<UInt128> into)
+    {
+        int count = into.Length;
+        int i = 0;
+        if (BitConverter.IsLittleEndian)
+        {
+            ref byte source = ref MemoryMarshal.GetReference(bytes);
+            ref byte target = ref Unsafe.As<UInt128, byte>(ref MemoryMarshal.GetReference(into));
+            if (Vector256.IsHardwareAccelerated && count >= 2)
+            {
+                Vector256<byte> reverse = Vector256.Create(
+                    (byte)15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16);
+                for (; i + 2 <= count; i += 2)
+                {
+                    Vector256.Shuffle(Vector256.LoadUnsafe(ref source, (nuint)(i * 16)), reverse).StoreUnsafe(ref target, (nuint)(i * 16));
+                }
+            }
+
+            if (Vector128.IsHardwareAccelerated)
+            {
+                Vector128<byte> reverse = Vector128.Create((byte)15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+                for (; i < count; i++)
+                {
+                    Vector128.Shuffle(Vector128.LoadUnsafe(ref source, (nuint)(i * 16)), reverse).StoreUnsafe(ref target, (nuint)(i * 16));
+                }
+            }
+        }
+
+        BigEndianScalar(bytes[(i * 16)..], into[i..]);
+    }
+
+    /// <summary>The loop a value of <see cref="BigEndian"/>.</summary>
+    internal static void BigEndianScalar(ReadOnlySpan<byte> bytes, Span<UInt128> into)
+    {
+        for (int i = 0; i < into.Length; i++)
+        {
+            into[i] = System.Buffers.Binary.BinaryPrimitives.ReadUInt128BigEndian(bytes.Slice(i * 16, 16));
+        }
+    }
+
+    /// <summary>
+    /// Each long extended by its sign to 128 bits: the sign word made by a comparison with zero and laid after the value,
+    /// four at a time on vectors of 256 bits, two on 128, a value at a time otherwise (<see cref="SignExtendScalar{T}"/>).
+    /// </summary>
+    internal static void SignExtend(ReadOnlySpan<long> from, Span<Int128> into)
+    {
+        int count = into.Length;
+        int i = 0;
+        if (BitConverter.IsLittleEndian)
+        {
+            ref long source = ref MemoryMarshal.GetReference(from);
+            ref long target = ref Unsafe.As<Int128, long>(ref MemoryMarshal.GetReference(into));
+            if (System.Runtime.Intrinsics.X86.Avx2.IsSupported)
+            {
+                for (; i + 4 <= count; i += 4)
+                {
+                    Store(Vector256.LoadUnsafe(ref source, (nuint)i), ref target, 2 * i);
+                }
+            }
+
+            for (; Vector128.IsHardwareAccelerated && i + 2 <= count; i += 2)
+            {
+                Store(Vector128.LoadUnsafe(ref source, (nuint)i), ref target, 2 * i);
+            }
+        }
+
+        SignExtendScalar(from[i..count], into[i..]);
+    }
+
+    /// <summary>Each 32-bit integer extended by its sign to 128 bits, as <see cref="SignExtend(ReadOnlySpan{long}, Span{Int128})"/> does a long.</summary>
+    internal static void SignExtend(ReadOnlySpan<int> from, Span<Int128> into)
+    {
+        int count = into.Length;
+        int i = 0;
+        if (BitConverter.IsLittleEndian)
+        {
+            ref int source = ref MemoryMarshal.GetReference(from);
+            ref long target = ref Unsafe.As<Int128, long>(ref MemoryMarshal.GetReference(into));
+            if (System.Runtime.Intrinsics.X86.Avx2.IsSupported)
+            {
+                for (; i + 4 <= count; i += 4)
+                {
+                    Store(System.Runtime.Intrinsics.X86.Avx2.ConvertToVector256Int64(Vector128.LoadUnsafe(ref source, (nuint)i)), ref target, 2 * i);
+                }
+            }
+
+            for (; Vector128.IsHardwareAccelerated && i + 2 <= count; i += 2)
+            {
+                Store(Vector128.WidenLower(Vector128.CreateScalarUnsafe(Unsafe.ReadUnaligned<long>(ref Unsafe.As<int, byte>(ref Unsafe.Add(ref source, i)))).AsInt32()), ref target, 2 * i);
+            }
+        }
+
+        SignExtendScalar(from[i..count], into[i..]);
+    }
+
+    /// <summary>The loop a value of the sign extensions to 128 bits.</summary>
+    internal static void SignExtendScalar<T>(ReadOnlySpan<T> from, Span<Int128> into)
+        where T : unmanaged, IBinaryInteger<T>
+    {
+        for (int i = 0; i < into.Length; i++)
+        {
+            into[i] = Int128.CreateTruncating(from[i]);
+        }
+    }
+
+    /// <summary>Four longs laid at <paramref name="at"/> as four 128-bit integers, each its value then its sign word.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Store(Vector256<long> values, ref long target, int at)
+    {
+        Vector256<long> signs = System.Runtime.Intrinsics.X86.Avx2.CompareGreaterThan(Vector256<long>.Zero, values);
+        Vector256<long> low = System.Runtime.Intrinsics.X86.Avx2.UnpackLow(values, signs);
+        Vector256<long> high = System.Runtime.Intrinsics.X86.Avx2.UnpackHigh(values, signs);
+        System.Runtime.Intrinsics.X86.Avx2.Permute2x128(low, high, 0x20).StoreUnsafe(ref target, (nuint)at);
+        System.Runtime.Intrinsics.X86.Avx2.Permute2x128(low, high, 0x31).StoreUnsafe(ref target, (nuint)(at + 4));
+    }
+
+    /// <summary>Two longs laid at <paramref name="at"/> as two 128-bit integers, each its value then its sign word.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Store(Vector128<long> values, ref long target, int at)
+    {
+        Vector128<long> signs = Vector128.LessThan(values, Vector128<long>.Zero);
+        if (System.Runtime.Intrinsics.X86.Sse2.IsSupported)
+        {
+            System.Runtime.Intrinsics.X86.Sse2.UnpackLow(values, signs).StoreUnsafe(ref target, (nuint)at);
+            System.Runtime.Intrinsics.X86.Sse2.UnpackHigh(values, signs).StoreUnsafe(ref target, (nuint)(at + 2));
+        }
+        else if (System.Runtime.Intrinsics.Arm.AdvSimd.Arm64.IsSupported)
+        {
+            System.Runtime.Intrinsics.Arm.AdvSimd.Arm64.ZipLow(values, signs).StoreUnsafe(ref target, (nuint)at);
+            System.Runtime.Intrinsics.Arm.AdvSimd.Arm64.ZipHigh(values, signs).StoreUnsafe(ref target, (nuint)(at + 2));
+        }
+        else
+        {
+            Vector128.Create(values.GetElement(0), signs.GetElement(0)).StoreUnsafe(ref target, (nuint)at);
+            Vector128.Create(values.GetElement(1), signs.GetElement(1)).StoreUnsafe(ref target, (nuint)(at + 2));
+        }
+    }
+
     /// <summary>Eight signed 32-bit lanes extended into eight longs at <paramref name="at"/>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void Store(Vector256<int> lanes, ref long target, int at)

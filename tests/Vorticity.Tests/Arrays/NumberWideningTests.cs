@@ -30,6 +30,47 @@ public sealed class NumberWideningTests
         Check<Half, double>();
     }
 
+    [Fact]
+    public void UuidBytesReadBigEndianAsTheirLoopReadsThem()
+    {
+        Random random = new Random(16);
+        for (int length = 0; length <= 40; length++)
+        {
+            byte[] bytes = new byte[length * 16];
+            random.NextBytes(bytes);
+            UInt128[] expected = new UInt128[length];
+            NumberWidening.BigEndianScalar(bytes, expected);
+            UInt128[] read = new UInt128[length];
+            NumberWidening.BigEndian(bytes, read);
+            Assert.Equal(expected, read);
+        }
+    }
+
+    [Fact]
+    public void IntegersExtendTo128BitsByTheirSign()
+    {
+        Random random = new Random(128);
+        for (int length = 0; length <= 40; length++)
+        {
+            long[] longs = new long[length];
+            int[] ints = new int[length];
+            for (int i = 0; i < length; i++)
+            {
+                longs[i] = (i % 5) switch { 0 => long.MinValue, 1 => long.MaxValue, 2 => -1, _ => random.NextInt64(long.MinValue, long.MaxValue) };
+                ints[i] = (i % 5) switch { 0 => int.MinValue, 1 => int.MaxValue, 2 => -1, _ => random.Next(int.MinValue, int.MaxValue) };
+            }
+
+            Int128[] expected = new Int128[length];
+            Int128[] extended = new Int128[length];
+            NumberWidening.SignExtendScalar<long>(longs, expected);
+            NumberWidening.SignExtend(longs, extended);
+            Assert.Equal(expected, extended);
+            NumberWidening.SignExtendScalar<int>(ints, expected);
+            NumberWidening.SignExtend(ints, extended);
+            Assert.Equal(expected, extended);
+        }
+    }
+
     private static void Check<TFrom, TTo>()
         where TFrom : unmanaged, INumberBase<TFrom>, IMinMaxValue<TFrom>
         where TTo : unmanaged, INumberBase<TTo>
