@@ -1,4 +1,5 @@
 using System;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
@@ -164,11 +165,28 @@ internal static class DeltaByteArrays
         int previousStart = 0;
         int previousLength = 0;
         int rest = 0;
+        ref byte bytes = ref MemoryMarshal.GetReference(data);
         for (int i = 0; i < lengths.Length; i++)
         {
             int length = lengths[i];
-            ReadOnlySpan<byte> value = data.Slice(start, length);
-            int shared = value.CommonPrefixLength(data.Slice(previousStart, previousLength));
+            int shared;
+            if (start + Vector128<byte>.Count <= data.Length)
+            {
+                // Sixteen bytes of each compared at once, the value before starting before this one: where they differ
+                // within both values, or one ends, inside them, that is the shared prefix; else the rest compared on.
+                uint differ = ~Vector128.Equals(
+                    Vector128.LoadUnsafe(ref bytes, (nuint)start),
+                    Vector128.LoadUnsafe(ref bytes, (nuint)previousStart)).ExtractMostSignificantBits() | 0x1_0000u;
+                shared = Math.Min(BitOperations.TrailingZeroCount(differ), Math.Min(length, previousLength));
+                if (shared == Vector128<byte>.Count)
+                {
+                    shared += data.Slice(start + shared, length - shared).CommonPrefixLength(data.Slice(previousStart + shared, previousLength - shared));
+                }
+            }
+            else
+            {
+                shared = data.Slice(start, length).CommonPrefixLength(data.Slice(previousStart, previousLength));
+            }
             prefixes[i] = shared;
             suffixes[i] = length - shared;
             rest += length - shared;

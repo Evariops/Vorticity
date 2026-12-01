@@ -1742,20 +1742,40 @@ internal sealed class ColumnChunkWriter : IDisposable
         return _encoded.WrittenSpan;
     }
 
-    /// <summary>A PLAIN byte array page's values without their lengths, which go to <see cref="_lengths"/>.</summary>
+    /// <summary>
+    /// A PLAIN byte array page's values without their lengths, which go to <see cref="_lengths"/>: into one reservation
+    /// of their whole size, a value of up to sixteen bytes copied as one vector whose bytes past it fall where the next
+    /// goes, or in the reservation's slack; a value the page's bytes do not hold a vector of past its start copied as it is.
+    /// </summary>
     private ReadOnlySpan<byte> Unprefix(ReadOnlySpan<byte> body, int count)
     {
         Span<int> lengths = Scratch<int>(ref _lengths, count);
         _data.Clear();
+        int total = body.Length - (count * sizeof(int));
+        Span<byte> into = _data.GetSpan(total + Vector128<byte>.Count);
+        ref byte from = ref MemoryMarshal.GetReference(body);
+        ref byte to = ref MemoryMarshal.GetReference(into);
         int at = 0;
+        int written = 0;
         for (int i = 0; i < count; i++)
         {
             int length = BinaryPrimitives.ReadInt32LittleEndian(body[at..]);
             lengths[i] = length;
-            _data.Write(body.Slice(at + sizeof(int), length));
-            at += sizeof(int) + length;
+            at += sizeof(int);
+            if (length <= Vector128<byte>.Count && at + Vector128<byte>.Count <= body.Length)
+            {
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref to, written), Unsafe.ReadUnaligned<Vector128<byte>>(ref Unsafe.Add(ref from, at)));
+            }
+            else
+            {
+                body.Slice(at, length).CopyTo(into[written..]);
+            }
+
+            at += length;
+            written += length;
         }
 
+        _data.Advance(written);
         return _data.WrittenSpan;
     }
 

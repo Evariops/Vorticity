@@ -276,6 +276,12 @@ public sealed class DeltaEncodingTests
             byte[] encoded = new byte[DeltaByteArrays.SizePrefixes(prefixes, suffixes, rest)];
             DeltaByteArrays.EncodePrefixes(data, lengths, prefixes, suffixes, encoded);
 
+            // Each prefix the longest the value shares with the one before it, not only one that rebuilds it.
+            for (int i = 0; i < count; i++)
+            {
+                Assert.Equal(i == 0 ? 0 : values[i].AsSpan().CommonPrefixLength(values[i - 1]), prefixes[i]);
+            }
+
             foreach (int slack in (int[])[0, DeltaByteArrays.RebuildSlack])
             {
                 int[] readPrefixes = new int[count];
