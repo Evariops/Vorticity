@@ -1,4 +1,3 @@
-using System;
 using System.Threading;
 
 namespace Vorticity.Execution;
@@ -67,7 +66,7 @@ internal sealed class FlowCore
     /// The core of work that has no session, a writer made without one: as many lanes as the processor has, so that such
     /// work spread over its own degree never runs on more threads than there are cores.
     /// </summary>
-    internal static FlowCore Process { get; } = new FlowCore(new LaneBudget(Environment.ProcessorCount));
+    internal static FlowCore Process { get; } = new FlowCore(LaneBudget.Process);
 
     /// <summary>The lanes the pumps hold, shared with everything else the session computes on.</summary>
     internal LaneBudget Lanes { get; }

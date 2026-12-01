@@ -28,9 +28,16 @@ namespace Vorticity.Execution;
 internal sealed class LaneBudget
 {
     private readonly SemaphoreSlim _free;
+    private readonly Lock _wantGate = new Lock();
+    private LaneCrew? _firstWanting;
+    private LaneCrew? _lastWanting;
+    private int _wanting;
     private long _held;
     private int _peak;
     private int _waiting;
+    private long _woken;
+    private long _entriesRun;
+    private long _yields;
 
     /// <param name="lanes">The lanes, at least one.</param>
     internal LaneBudget(int lanes)
@@ -40,8 +47,23 @@ internal sealed class LaneBudget
         _free = new SemaphoreSlim(lanes, lanes);
     }
 
+    /// <summary>
+    /// The lanes of work that has no session, a writer made without one: as many as the processor has, so that such work
+    /// spread over its own degree never runs on more threads than there are cores.
+    /// </summary>
+    internal static LaneBudget Process { get; } = new LaneBudget(Environment.ProcessorCount);
+
     /// <summary>The lanes there are.</summary>
     internal int Lanes { get; }
+
+    /// <summary>The loops of the crews woken since the budget was made: each a trip through the pool.</summary>
+    internal long HelpersWoken => Interlocked.Read(ref _woken);
+
+    /// <summary>The claims the crews' loops ran, a claim of a piece counted as one.</summary>
+    internal long EntriesRun => Interlocked.Read(ref _entriesRun);
+
+    /// <summary>The loops that gave their lane to work waiting for one, at a claim's end.</summary>
+    internal long Yields => Interlocked.Read(ref _yields);
 
     /// <summary>The core whose pumps start on a lane given back while work waits for one; set by the core.</summary>
     internal FlowCore? Core { get; set; }
@@ -58,20 +80,23 @@ internal sealed class LaneBudget
     /// <summary>The works that hold no lane and wait for one (<see cref="EnterAsync"/>): the pumps give theirs at a unit's end.</summary>
     internal int Waiting => Volatile.Read(ref _waiting);
 
-    /// <summary>Waits for a lane, and returns when it was taken, for <see cref="Exit"/>. Only for what holds no lane.</summary>
-    internal async ValueTask<long> EnterAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// Waits for a lane, and returns when it was taken, for <see cref="Exit"/>: completed at once, with no async state, when
+    /// one is free. Only for what holds no lane.
+    /// </summary>
+    internal ValueTask<long> EnterAsync(CancellationToken cancellationToken) =>
+        TryEnter(out long entered) ? new ValueTask<long>(entered) : WaitAsync(cancellationToken);
+
+    private async ValueTask<long> WaitAsync(CancellationToken cancellationToken)
     {
-        if (!TakeFree())
+        Interlocked.Increment(ref _waiting);
+        try
         {
-            Interlocked.Increment(ref _waiting);
-            try
-            {
-                await _free.WaitAsync(cancellationToken).ConfigureAwait(false);
-            }
-            finally
-            {
-                Interlocked.Decrement(ref _waiting);
-            }
+            await _free.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _waiting);
         }
 
         NotePeak();
@@ -92,12 +117,122 @@ internal sealed class LaneBudget
         return false;
     }
 
-    /// <summary>Gives back the lane taken at <paramref name="entered"/>, and starts a pump on it when work waits for one.</summary>
+    /// <summary>
+    /// Gives back the lane taken at <paramref name="entered"/>: to the work that waits for one first, else to a pump or to a
+    /// crew whose work waits for one.
+    /// </summary>
     internal void Exit(long entered)
     {
         Interlocked.Add(ref _held, Stopwatch.GetTimestamp() - entered);
         _free.Release();
         Core?.LaneFreed();
+        if (Volatile.Read(ref _wanting) > 0)
+        {
+            CallWanting();
+        }
+    }
+
+    /// <summary>
+    /// Puts <paramref name="crew"/>, whose work waits while no lane is free, among those the next lanes given back call, once:
+    /// the oldest first.
+    /// </summary>
+    internal void Want(LaneCrew crew)
+    {
+        lock (_wantGate)
+        {
+            if (crew.Wanting)
+            {
+                return;
+            }
+
+            crew.Wanting = true;
+            crew.NextWanting = null;
+            if (_lastWanting is { } last)
+            {
+                last.NextWanting = crew;
+            }
+            else
+            {
+                _firstWanting = crew;
+            }
+
+            _lastWanting = crew;
+            _wanting++;
+        }
+    }
+
+    /// <summary>Takes <paramref name="crew"/>, which ended, off those that want a lane.</summary>
+    internal void Unwant(LaneCrew crew)
+    {
+        lock (_wantGate)
+        {
+            if (!crew.Wanting)
+            {
+                return;
+            }
+
+            LaneCrew? before = null;
+            for (LaneCrew? at = _firstWanting; at is not null; before = at, at = at.NextWanting)
+            {
+                if (ReferenceEquals(at, crew))
+                {
+                    if (before is null)
+                    {
+                        _firstWanting = at.NextWanting;
+                    }
+                    else
+                    {
+                        before.NextWanting = at.NextWanting;
+                    }
+
+                    if (ReferenceEquals(_lastWanting, at))
+                    {
+                        _lastWanting = before;
+                    }
+
+                    break;
+                }
+            }
+
+            crew.Wanting = false;
+            crew.NextWanting = null;
+            _wanting--;
+        }
+    }
+
+    /// <summary>A loop of a crew woken, for <see cref="HelpersWoken"/>.</summary>
+    internal void NoteWoken() => Interlocked.Increment(ref _woken);
+
+    /// <summary>A claim a crew's loop ran, for <see cref="EntriesRun"/>.</summary>
+    internal void NoteEntryRun() => Interlocked.Increment(ref _entriesRun);
+
+    /// <summary>A loop gave its lane to a waiter at a claim's end, for <see cref="Yields"/>.</summary>
+    internal void NoteYield() => Interlocked.Increment(ref _yields);
+
+    /// <summary>Calls the crew that wanted a lane first, which wakes a loop on the lane given back, or wants it again.</summary>
+    private void CallWanting()
+    {
+        LaneCrew? crew;
+        lock (_wantGate)
+        {
+            crew = _firstWanting;
+            if (crew is null)
+            {
+                return;
+            }
+
+            _firstWanting = crew.NextWanting;
+            if (_firstWanting is null)
+            {
+                _lastWanting = null;
+            }
+
+            crew.Wanting = false;
+            crew.NextWanting = null;
+            _wanting--;
+        }
+
+        crew.LaneFreed();
     }
 
     /// <summary>Takes a lane free now, without waiting: false when none is.</summary>
