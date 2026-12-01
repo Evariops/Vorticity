@@ -27,11 +27,34 @@ internal sealed class InSet : CandidateSet
     private const int Emptiness = 8;
 
     /// <summary>
-    /// Up to this many distinct keys, and where there are 512-bit vectors, a vector of rows is
-    /// compared with each key in turn rather than each row hashed: a compare answers eight to
-    /// sixty-four rows, where a probe is a multiply, a load and a branch for one.
+    /// Up to this many distinct keys, where there are vectors, a vector of rows is compared with each key in turn rather
+    /// than each row hashed: a compare answers eight to sixty-four rows, where a probe is a multiply, a load and a branch
+    /// for one, mispredicted as often as rows in the set are scattered.
     /// </summary>
     private const int FewKeys = 16;
+
+    /// <summary>The most keys a set keeps to compare with vectors, whatever the column's type: 512-bit vectors of bytes.</summary>
+    private const int FewKeysWide = 64;
+
+    /// <summary>The most keys a set keeps to compare with vectors on this machine, whatever the column's type.</summary>
+    private static int MostFew => Vector512.IsHardwareAccelerated ? FewKeysWide : FewKeys;
+
+    /// <summary>
+    /// The most keys compared with vectors on this machine over a column of <paramref name="ptype"/>. Comparing costs about
+    /// 0.42 ns a row for each key a vector's rows, and probing the table about 0.9 ns a row for integers and 1.25 for
+    /// floats, whose values are widened and folded first (least times over 65,536 rows, a fifth in the set, Zen 4): with
+    /// 512-bit vectors, 16 longs, 24 doubles, 32 ints or floats, 64 narrower values; with 256-bit ones, the 16 keys every
+    /// integer took before, and 8 doubles.
+    /// </summary>
+    private static int MostFewOf(PType ptype) => Vector512.IsHardwareAccelerated
+        ? ptype switch
+        {
+            PType.I64 or PType.U64 => 16,
+            PType.F64 => 24,
+            PType.I32 or PType.U32 or PType.F32 => 32,
+            _ => FewKeysWide,
+        }
+        : ptype == PType.F64 ? 8 : FewKeys;
 
     private readonly ulong[] _slots;
     private readonly int _mask;
@@ -39,8 +62,8 @@ internal sealed class InSet : CandidateSet
     private readonly byte _miss;
 
     /// <summary>
-    /// The distinct keys, zero included, when there are at most <see cref="FewKeys"/>; else null,
-    /// and null for a float set, whose keys are folded and no row's bits equal as they are.
+    /// The distinct keys, zero included, when there are at most <see cref="MostFew"/>; else null. A float set's are folded
+    /// (<see cref="FloatKey"/>), and unfolded to the column's type to be compared.
     /// </summary>
     private readonly ulong[]? _keys;
 
@@ -146,7 +169,7 @@ internal sealed class InSet : CandidateSet
             distinct += slot != 0 ? 1 : 0;
         }
 
-        if (distinct <= FewKeys && kind != CandidateKind.Float)
+        if (distinct <= MostFew)
         {
             keys = new ulong[distinct];
             int k = 0;
@@ -240,36 +263,9 @@ internal sealed class InSet : CandidateSet
     internal void Apply(
         PType ptype, ReadOnlySpan<byte> values, ValidityMask mask, Span<byte> destination)
     {
-        if (_keys is not null && (WordBytes.IsAccelerated || WordBytes.IsAccelerated128))
+        if (_keys is not null && _keys.Length <= MostFewOf(ptype) && (WordBytes.IsAccelerated || WordBytes.IsAccelerated128))
         {
-            switch (ptype)
-            {
-                case PType.I8:
-                    Few<sbyte>(values, mask, destination);
-                    break;
-                case PType.I16:
-                    Few<short>(values, mask, destination);
-                    break;
-                case PType.I32:
-                    Few<int>(values, mask, destination);
-                    break;
-                case PType.I64:
-                    Few<long>(values, mask, destination);
-                    break;
-                case PType.U8:
-                    Few<byte>(values, mask, destination);
-                    break;
-                case PType.U16:
-                    Few<ushort>(values, mask, destination);
-                    break;
-                case PType.U32:
-                    Few<uint>(values, mask, destination);
-                    break;
-                default:
-                    Few<ulong>(values, mask, destination);
-                    break;
-            }
-
+            ApplyFew(ptype, values, mask, destination);
             return;
         }
 
@@ -307,6 +303,53 @@ internal sealed class InSet : CandidateSet
                 break;
             default:
                 Core<ulong>(values, mask, destination);
+                break;
+        }
+    }
+
+    /// <summary>
+    /// <see cref="Apply"/> for a set of few keys, compared with vectors. Its own method: the calls of the vector paths
+    /// beside the probing loops changed how the jit compiled <see cref="Apply"/>, and a set of 64 doubles probed in its
+    /// table ran twice as slow for them (80 -> 170-216 us over 65,536 rows).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void ApplyFew(PType ptype, ReadOnlySpan<byte> values, ValidityMask mask, Span<byte> destination)
+    {
+        switch (ptype)
+        {
+            case PType.I8:
+                Few<sbyte>(values, mask, destination);
+                break;
+            case PType.I16:
+                Few<short>(values, mask, destination);
+                break;
+            case PType.I32:
+                Few<int>(values, mask, destination);
+                break;
+            case PType.I64:
+                Few<long>(values, mask, destination);
+                break;
+            case PType.U8:
+                Few<byte>(values, mask, destination);
+                break;
+            case PType.U16:
+                Few<ushort>(values, mask, destination);
+                break;
+            case PType.U32:
+                Few<uint>(values, mask, destination);
+                break;
+            case PType.F16:
+                // No vector holds halves: probed.
+                FloatCore<Half>(values, mask, destination);
+                break;
+            case PType.F32:
+                FewFloat<float>(values, mask, destination);
+                break;
+            case PType.F64:
+                FewFloat<double>(values, mask, destination);
+                break;
+            default:
+                Few<ulong>(values, mask, destination);
                 break;
         }
     }
@@ -365,6 +408,7 @@ internal sealed class InSet : CandidateSet
     }
 
     /// <summary>The membership loop, with the width and the validity resolved.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Core<TValue>(ReadOnlySpan<byte> bytes, ValidityMask mask, Span<byte> destination)
         where TValue : unmanaged, IBinaryInteger<TValue>
     {
@@ -394,6 +438,7 @@ internal sealed class InSet : CandidateSet
     /// The membership loop of a float set, each value widened to a double as the equality kernel
     /// widens it. A NaN's bits are no key of the set, which holds no NaN, so it misses.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void FloatCore<TValue>(ReadOnlySpan<byte> bytes, ValidityMask mask, Span<byte> destination)
         where TValue : unmanaged, IFloatingPoint<TValue>
     {
@@ -435,9 +480,63 @@ internal sealed class InSet : CandidateSet
             return;
         }
 
+        // The keys in the column's type: a key the type cannot hold is dropped, its truncation matching a row the key does
+        // not equal, and no row equaling the key itself.
+        Span<TValue> keys = stackalloc TValue[FewKeysWide];
+        int count = 0;
+        foreach (ulong key in _keys!)
+        {
+            TValue narrow = TValue.CreateTruncating(key);
+            if (ulong.CreateTruncating(narrow) == key)
+            {
+                keys[count++] = narrow;
+            }
+        }
+
         ReadOnlySpan<TValue> values = MemoryMarshal.Cast<byte, TValue>(bytes)[..destination.Length];
-        Rest(values, mask, destination, Lanes(values, mask, destination));
+        Rest(values, mask, destination, Lanes(values, keys[..count], mask, destination));
     }
+
+    /// <summary>
+    /// <see cref="Few"/> for a column of floats: the keys unfolded and compared in the column's type, as IEEE 754 compares
+    /// them, both zeros equal and a NaN equal to nothing, which is the table's answer too; a key the type cannot hold
+    /// exactly equals no row widened, and is dropped. A set of doubles was probed a row at a time whatever its size.
+    /// </summary>
+    private void FewFloat<TValue>(ReadOnlySpan<byte> bytes, ValidityMask mask, Span<byte> destination)
+        where TValue : unmanaged, IFloatingPoint<TValue>
+    {
+        if (mask.AllInvalid)
+        {
+            Trilean.Fill(destination, Trilean.Unknown);
+            return;
+        }
+
+        Span<TValue> keys = stackalloc TValue[FewKeysWide];
+        int count = 0;
+        foreach (ulong key in _keys!)
+        {
+            double value = FromFloatKey(key);
+            TValue narrow = TValue.CreateTruncating(value);
+            if (double.CreateTruncating(narrow) == value)
+            {
+                keys[count++] = narrow;
+            }
+        }
+
+        ReadOnlySpan<TValue> values = MemoryMarshal.Cast<byte, TValue>(bytes)[..destination.Length];
+        int from = Lanes(values, keys[..count], mask, destination);
+        ref ulong table = ref MemoryMarshal.GetArrayDataReference(_slots);
+        for (int i = from; i < destination.Length; i++)
+        {
+            destination[i] = !mask.IsValid(i) ? Trilean.Unknown
+                : Holds(ref table, FloatKey(double.CreateTruncating(values[i]))) ? Trilean.True
+                : _miss;
+        }
+    }
+
+    /// <summary>The double a key of <see cref="FloatKey"/> stands for: the fold undone, zero for zero.</summary>
+    private static double FromFloatKey(ulong key) =>
+        key == 0 ? 0 : BitConverter.UInt64BitsToDouble((key & 0xFFFF_FFFF_0000_0000UL) | ((key ^ (key >> 32)) & 0xFFFF_FFFFUL));
 
     /// <summary>The rows past the last whole block of <see cref="Lanes"/>, fewer than 64, probed one at a time.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -465,20 +564,10 @@ internal sealed class InSet : CandidateSet
     /// state may be too when a candidate was null.
     /// </remarks>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private int Lanes<TValue>(ReadOnlySpan<TValue> values, ValidityMask mask, Span<byte> destination)
-        where TValue : unmanaged, IBinaryInteger<TValue>
+    private int Lanes<TValue>(ReadOnlySpan<TValue> values, ReadOnlySpan<TValue> keys, ValidityMask mask, Span<byte> destination)
+        where TValue : unmanaged
     {
-        Span<TValue> keys = stackalloc TValue[FewKeys];
-        int count = 0;
-        foreach (ulong key in _keys!)
-        {
-            TValue narrow = TValue.CreateTruncating(key);
-            if (ulong.CreateTruncating(narrow) == key)
-            {
-                keys[count++] = narrow;
-            }
-        }
-
+        int count = keys.Length;
         int rows = destination.Length;
         bool wide = WordBytes.IsAccelerated && Vector512<TValue>.IsSupported;
         bool half = !wide && Vector256.IsHardwareAccelerated && Vector256<TValue>.IsSupported;
@@ -518,7 +607,7 @@ internal sealed class InSet : CandidateSet
     /// <summary>The rows of 64 from <paramref name="at"/> that equal one of the <paramref name="count"/> keys, over 512-bit vectors.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static ulong Hits512<TValue>(ref TValue at, ref TValue key0, int count)
-        where TValue : unmanaged, IBinaryInteger<TValue>
+        where TValue : unmanaged
     {
         ulong hits = 0;
         for (int row = 0; row < 64; row += Vector512<TValue>.Count)
@@ -539,7 +628,7 @@ internal sealed class InSet : CandidateSet
     /// <summary>As <see cref="Hits512"/>, over 256-bit vectors.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static ulong Hits256<TValue>(ref TValue at, ref TValue key0, int count)
-        where TValue : unmanaged, IBinaryInteger<TValue>
+        where TValue : unmanaged
     {
         ulong hits = 0;
         for (int row = 0; row < 64; row += Vector256<TValue>.Count)
@@ -560,7 +649,7 @@ internal sealed class InSet : CandidateSet
     /// <summary>As <see cref="Hits512"/>, over 128-bit vectors.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static ulong Hits128<TValue>(ref TValue at, ref TValue key0, int count)
-        where TValue : unmanaged, IBinaryInteger<TValue>
+        where TValue : unmanaged
     {
         ulong hits = 0;
         for (int row = 0; row < 64; row += Vector128<TValue>.Count)
