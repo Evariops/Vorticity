@@ -2345,8 +2345,6 @@ internal sealed class ColumnChunkWriter : IDisposable
     private void StageConverted(CanonicalNode node, int start, int count, bool dense, int first, int values, BlockBytes target)
     {
         int width = _column.ValueWidth;
-        Span<byte> destination = target.Reserve(values * width);
-        int at = 0;
         switch (_column.Conversion)
         {
             case ValueConversion.WidenInt8:
@@ -2355,6 +2353,7 @@ internal sealed class ColumnChunkWriter : IDisposable
             case ValueConversion.WidenUInt16:
             {
                 // The conversion chosen once, not a row at a time, and a dense run widened eight values a vector.
+                Span<byte> destination = target.Reserve(values * width);
                 ReadOnlySpan<byte> source = node.Values.Span;
                 Span<int> into = MemoryMarshal.Cast<byte, int>(destination[..(values * sizeof(int))]);
                 _ = _column.Conversion switch
@@ -2367,36 +2366,114 @@ internal sealed class ColumnChunkWriter : IDisposable
                 return;
             }
             default:
-                // Decimals: the stored width is the node's, at least the precision's, and the value
-                // is read sign-extended from it.
-                int stored = DecimalStorage.ByteWidth(node.Storage);
-                ReadOnlySpan<byte> decimals = node.Values.Span;
-                Span<byte> wide = stackalloc byte[32];
-                for (int row = 0; row < count; row++)
+                StageDecimals(node, start, count, dense, first, values, target, width);
+                return;
+        }
+    }
+
+    /// <summary>How a decimal's stored bytes become the column's.</summary>
+    private enum DecimalForm : byte
+    {
+        /// <summary>The low bytes of a storage of at least sixteen, reversed in a register, its bytes past the value written over by the next.</summary>
+        Shuffled,
+
+        /// <summary>The low four bytes, little-endian, of a storage of at least four.</summary>
+        Low4,
+
+        /// <summary>The low eight bytes, little-endian, of a storage of at least eight.</summary>
+        Low8,
+
+        /// <summary>Sign-extended a byte at a time, then reversed or not: a storage narrower than the column, or a value past sixteen bytes.</summary>
+        Bytes,
+    }
+
+    /// <summary>
+    /// Decimals of the rows that hold one, as the column's physical type wants them: an INT32's or an INT64's little-endian
+    /// bytes, or a FIXED_LEN_BYTE_ARRAY's big-endian ones, read from the node's storage, whose width is at least the
+    /// precision's. The form is chosen once for the rows, and the rows that hold one walked a validity word at a time.
+    /// </summary>
+    private void StageDecimals(CanonicalNode node, int start, int count, bool dense, int first, int values, BlockBytes target, int width)
+    {
+        int stored = DecimalStorage.ByteWidth(node.Storage);
+        bool bigEndian = _column.Conversion == ValueConversion.DecimalToBigEndian;
+        DecimalForm form = bigEndian
+            ? stored >= 16 && width <= 16 && (Ssse3.IsSupported || System.Runtime.Intrinsics.Arm.AdvSimd.Arm64.IsSupported) ? DecimalForm.Shuffled : DecimalForm.Bytes
+            : width == 4 && stored >= 4 ? DecimalForm.Low4 : width == 8 && stored >= 8 ? DecimalForm.Low8 : DecimalForm.Bytes;
+
+        // The value's bytes last first; a byte past them takes any, written over by the next value or in the slack.
+        Vector128<byte> order = default;
+        if (form == DecimalForm.Shuffled)
+        {
+            Span<byte> reversed = stackalloc byte[16];
+            for (int k = 0; k < 16; k++)
+            {
+                reversed[k] = (byte)(k < width ? width - 1 - k : 0);
+            }
+
+            order = Vector128.Create<byte>(reversed);
+        }
+
+        int bytes = values * width;
+        Span<byte> destination = target.GetSpan(bytes + Vector128<byte>.Count);
+        ref byte from = ref MemoryMarshal.GetReference(node.Values.Span[(start * stored)..]);
+        ref byte into = ref MemoryMarshal.GetReference(destination);
+        Span<byte> wide = stackalloc byte[32];
+        nuint at = 0;
+        if (dense)
+        {
+            for (int row = 0; row < count; row++)
+            {
+                PutDecimal(form, ref Unsafe.Add(ref from, (nuint)row * (nuint)stored), ref Unsafe.Add(ref into, at), stored, width, bigEndian, order, wide);
+                at += (nuint)width;
+            }
+        }
+        else
+        {
+            Span<ulong> mask = ValidWords(first, count);
+            for (int w = 0; w < mask.Length; w++)
+            {
+                for (ulong word = mask[w]; word != 0; word &= word - 1)
                 {
-                    if (!dense && !CanonicalSupport.BitAt(_validity, first + row))
-                    {
-                        continue;
-                    }
+                    nuint row = (nuint)((w << 6) + BitOperations.TrailingZeroCount(word));
+                    PutDecimal(form, ref Unsafe.Add(ref from, row * (nuint)stored), ref Unsafe.Add(ref into, at), stored, width, bigEndian, order, wide);
+                    at += (nuint)width;
+                }
+            }
+        }
 
-                    ReadOnlySpan<byte> value = decimals.Slice((start + row) * stored, stored);
-                    byte sign = (value[^1] & 0x80) != 0 ? (byte)0xFF : (byte)0;
-                    wide.Fill(sign);
-                    value.CopyTo(wide);
-                    Span<byte> into = destination.Slice(at, width);
-                    if (_column.Conversion == ValueConversion.DecimalToBigEndian)
-                    {
-                        for (int b = 0; b < width; b++)
-                        {
-                            into[b] = wide[width - 1 - b];
-                        }
-                    }
-                    else
-                    {
-                        wide[..width].CopyTo(into);
-                    }
+        target.Advance(bytes);
+    }
 
-                    at += width;
+    /// <summary>One decimal's stored bytes at <paramref name="value"/> as the column's at <paramref name="into"/>, in <paramref name="form"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void PutDecimal(DecimalForm form, ref byte value, ref byte into, int stored, int width, bool bigEndian, Vector128<byte> order, Span<byte> wide)
+    {
+        switch (form)
+        {
+            case DecimalForm.Shuffled:
+                Unsafe.WriteUnaligned(ref into, Vector128.ShuffleNative(Unsafe.ReadUnaligned<Vector128<byte>>(ref value), order));
+                return;
+            case DecimalForm.Low4:
+                Unsafe.WriteUnaligned(ref into, Unsafe.ReadUnaligned<uint>(ref value));
+                return;
+            case DecimalForm.Low8:
+                Unsafe.WriteUnaligned(ref into, Unsafe.ReadUnaligned<ulong>(ref value));
+                return;
+            default:
+                ReadOnlySpan<byte> bytes = MemoryMarshal.CreateReadOnlySpan(ref value, stored);
+                wide.Fill((bytes[^1] & 0x80) != 0 ? (byte)0xFF : (byte)0);
+                bytes.CopyTo(wide);
+                Span<byte> to = MemoryMarshal.CreateSpan(ref into, width);
+                if (bigEndian)
+                {
+                    for (int b = 0; b < width; b++)
+                    {
+                        to[b] = wide[width - 1 - b];
+                    }
+                }
+                else
+                {
+                    wide[..width].CopyTo(to);
                 }
 
                 return;
