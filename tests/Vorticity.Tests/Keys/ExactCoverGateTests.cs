@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Expressions;
@@ -66,6 +67,40 @@ public sealed partial class ExactCoverGateTests
             System.IO.File.Delete(indexed);
         }
     }
+
+    /// <summary>
+    /// A sorted column's cover yields its rows as ranges, rank r at the column's first row plus r: the rows of each range of
+    /// keys, clipped to the scan's bounds, in file order, as a filtered scan reads them.
+    /// </summary>
+    [Fact]
+    public async Task ASortedColumnsCoverYieldsTheRowsOfItsRanges()
+    {
+        string plain = await WriteAsync(IndexPolicy.None);
+        try
+        {
+            await using VortexFile file = await VortexFile.OpenAsync(plain, Ct);
+            VortexExpr ranges = Expr.Or(
+                Expr.And(Above(nameof(Row.Key), 99), Below(nameof(Row.Key), 250)),
+                Expr.And(Above(nameof(Row.Key), 7_000), Below(nameof(Row.Key), 7_010)));
+            await using ExactCover? cover = await ExactCover.TryCreateAsync(file, ranges, indexes: false, Ct);
+            Assert.NotNull(cover);
+            foreach ((long start, long end) in new[] { (0L, (long)Rows), (120L, 7_005L), (0L, 100L) })
+            {
+                long[]? rows = await cover.RowsAsync(new RowRange(start, end), cap: Rows, Ct);
+                Assert.NotNull(rows);
+                long[] expected = [.. Enumerable.Range(0, Rows).Select(r => (long)r)
+                    .Where(r => ((r > 99 && r < 250) || (r > 7_000 && r < 7_010)) && r >= start && r < end)];
+                Assert.Equal(expected, rows);
+            }
+        }
+        finally
+        {
+            System.IO.File.Delete(plain);
+        }
+    }
+
+    private static VortexExpr Below(string column, long value) =>
+        Expr.Lt(Expr.Field(column), Expr.Literal(FilterLiteral.From(value)));
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
