@@ -342,10 +342,18 @@ internal sealed class AlpRdPlan
         uint live = (1u << dictionaryLength) - 1;
         bool allValid = mask.AllValid;
         int exceptions = 0;
-        int done = Compute.WordBytes.IsAccelerated && (typeof(TBits) == typeof(ulong) || typeof(TBits) == typeof(uint))
-            ? SplitLanes(values, mask, rightBitWidth, in dictionary, dictionaryLength, codes, right,
-                ref exceptionRows, ref exceptionPatterns, ref exceptions)
-            : 0;
+        bool lanesOfThis = typeof(TBits) == typeof(ulong) || typeof(TBits) == typeof(uint);
+        int done = !lanesOfThis ? 0
+            : Compute.WordBytes.IsAccelerated
+                ? SplitLanes(values, mask, rightBitWidth, in dictionary, dictionaryLength, codes, right,
+                    ref exceptionRows, ref exceptionPatterns, ref exceptions)
+            : Vector256.IsHardwareAccelerated
+                ? SplitLanes256(values, mask, rightBitWidth, in dictionary, dictionaryLength, codes, right,
+                    ref exceptionRows, ref exceptionPatterns, ref exceptions)
+            : Vector128.IsHardwareAccelerated && !mask.AllValid
+                ? SplitLanes128(values, mask, rightBitWidth, in dictionary, dictionaryLength, codes, right,
+                    ref exceptionRows, ref exceptionPatterns, ref exceptions)
+                : 0;
         for (int row = done; row < values.Length; row++)
         {
             if (!allValid && !mask.IsValid(row))
@@ -444,6 +452,174 @@ internal sealed class AlpRdPlan
                 }
 
                 ulong missing = Vector512.AndNot(kept, matched).ExtractMostSignificantBits();
+                while (missing != 0)
+                {
+                    int lane = BitOperations.TrailingZeroCount(missing);
+                    missing &= missing - 1;
+                    if (exceptions == exceptionRows.Length || exceptions == exceptionPatterns.Length)
+                    {
+                        Grow(ref exceptionRows, exceptions);
+                        Grow(ref exceptionPatterns, exceptions);
+                    }
+
+                    exceptionRows[exceptions] = at + lane;
+                    exceptionPatterns[exceptions] = ushort.CreateTruncating(values[at + lane] >> rightBitWidth);
+                    exceptions++;
+                }
+            }
+        }
+
+        return row;
+    }
+
+    /// <summary>
+    /// <see cref="SplitLanes"/> in 256-bit vectors, where those are the machine's widest, as on AVX2: four doubles' bits or
+    /// eight singles' to a register. A lane is kept where its row's validity bit is set: the word's bits for the register
+    /// broadcast, each lane's own bit masked and compared. The codes are narrowed to sixteen bits by two narrowings.
+    /// </summary>
+    /// <returns>The rows split, a multiple of 64; the rest are the caller's.</returns>
+    private static int SplitLanes256<TBits>(
+        ReadOnlySpan<TBits> values, ValidityMask mask, int rightBitWidth,
+        in DictionaryPatterns dictionary, int dictionaryLength, Span<ushort> codes, Span<TBits> right,
+        ref Block<int> exceptionRows, ref Block<ushort> exceptionPatterns, ref int exceptions)
+        where TBits : unmanaged, IBinaryInteger<TBits>, IUnsignedNumber<TBits>
+    {
+        int lanes = Vector256<TBits>.Count;
+        Vector256<TBits> rightMask = Vector256.Create((TBits.One << rightBitWidth) - TBits.One);
+        Span<Vector256<TBits>> keys = stackalloc Vector256<TBits>[MaxDictionarySize];
+        for (int k = 0; k < dictionaryLength; k++)
+        {
+            keys[k] = Vector256.Create(TBits.CreateTruncating(dictionary[k]));
+        }
+
+        Span<TBits> ownBits = stackalloc TBits[Vector256<TBits>.Count];
+        for (int lane = 0; lane < lanes; lane++)
+        {
+            ownBits[lane] = TBits.One << lane;
+        }
+
+        Vector256<TBits> laneBits = Vector256.Create<TBits>(ownBits);
+        ulong groupBits = (1UL << lanes) - 1;
+        bool allValid = mask.AllValid;
+        ref TBits from = ref MemoryMarshal.GetReference(values);
+        ref TBits into = ref MemoryMarshal.GetReference(right);
+        ref ushort coded = ref MemoryMarshal.GetReference(codes);
+        int row = 0;
+        for (; row <= values.Length - 64; row += 64)
+        {
+            ulong valid = allValid ? ulong.MaxValue : BitWords.Load(mask.Bits, mask.BitOffset + row);
+            for (int group = 0; group < 64 / lanes; group++)
+            {
+                int at = row + (group * lanes);
+                Vector256<TBits> value = Vector256.LoadUnsafe(ref from, (nuint)at);
+                Vector256<TBits> kept = allValid
+                    ? Vector256<TBits>.AllBitsSet
+                    : Vector256.Equals(Vector256.Create(TBits.CreateTruncating((valid >> (group * lanes)) & groupBits)) & laneBits, laneBits);
+                Vector256<TBits> pattern = value >>> rightBitWidth;
+                Vector256<TBits> code = Vector256<TBits>.Zero;
+                Vector256<TBits> matched = Vector256<TBits>.Zero;
+                for (int k = 0; k < dictionaryLength; k++)
+                {
+                    Vector256<TBits> hit = Vector256.Equals(pattern, keys[k]);
+                    code |= hit & Vector256.Create(TBits.CreateTruncating(k));
+                    matched |= hit;
+                }
+
+                (value & rightMask & kept).StoreUnsafe(ref into, (nuint)at);
+                code &= kept;
+                if (typeof(TBits) == typeof(ulong))
+                {
+                    Vector128<uint> narrow = Vector128.Narrow(code.AsUInt64().GetLower(), code.AsUInt64().GetUpper());
+                    Unsafe.WriteUnaligned(ref Unsafe.As<ushort, byte>(ref Unsafe.Add(ref coded, at)), Vector128.Narrow(narrow, Vector128<uint>.Zero).AsUInt64().ToScalar());
+                }
+                else
+                {
+                    Vector128.Narrow(code.AsUInt32().GetLower(), code.AsUInt32().GetUpper()).StoreUnsafe(ref coded, (nuint)at);
+                }
+
+                uint missing = Vector256.AndNot(kept, matched).ExtractMostSignificantBits();
+                while (missing != 0)
+                {
+                    int lane = BitOperations.TrailingZeroCount(missing);
+                    missing &= missing - 1;
+                    if (exceptions == exceptionRows.Length || exceptions == exceptionPatterns.Length)
+                    {
+                        Grow(ref exceptionRows, exceptions);
+                        Grow(ref exceptionPatterns, exceptions);
+                    }
+
+                    exceptionRows[exceptions] = at + lane;
+                    exceptionPatterns[exceptions] = ushort.CreateTruncating(values[at + lane] >> rightBitWidth);
+                    exceptions++;
+                }
+            }
+        }
+
+        return row;
+    }
+
+    /// <summary>
+    /// <see cref="SplitLanes256"/> in 128-bit vectors, where those are the machine's widest, as on ARM64, for rows with
+    /// nulls: two doubles a register compare with each pattern in turn at more cost than a row's one compare with all
+    /// eight, which a column without nulls keeps (SSE: 159 -> 186 us for 65,536 doubles), while a validity bit tested a
+    /// row costs more than the lanes (257 -> 194 us).
+    /// </summary>
+    /// <returns>The rows split, a multiple of 64; the rest are the caller's.</returns>
+    private static int SplitLanes128<TBits>(
+        ReadOnlySpan<TBits> values, ValidityMask mask, int rightBitWidth,
+        in DictionaryPatterns dictionary, int dictionaryLength, Span<ushort> codes, Span<TBits> right,
+        ref Block<int> exceptionRows, ref Block<ushort> exceptionPatterns, ref int exceptions)
+        where TBits : unmanaged, IBinaryInteger<TBits>, IUnsignedNumber<TBits>
+    {
+        int lanes = Vector128<TBits>.Count;
+        Vector128<TBits> rightMask = Vector128.Create((TBits.One << rightBitWidth) - TBits.One);
+        Span<Vector128<TBits>> keys = stackalloc Vector128<TBits>[MaxDictionarySize];
+        for (int k = 0; k < dictionaryLength; k++)
+        {
+            keys[k] = Vector128.Create(TBits.CreateTruncating(dictionary[k]));
+        }
+
+        Span<TBits> ownBits = stackalloc TBits[Vector128<TBits>.Count];
+        for (int lane = 0; lane < lanes; lane++)
+        {
+            ownBits[lane] = TBits.One << lane;
+        }
+
+        Vector128<TBits> laneBits = Vector128.Create<TBits>(ownBits);
+        ulong groupBits = (1UL << lanes) - 1;
+        bool allValid = mask.AllValid;
+        ref TBits from = ref MemoryMarshal.GetReference(values);
+        ref TBits into = ref MemoryMarshal.GetReference(right);
+        ref ushort coded = ref MemoryMarshal.GetReference(codes);
+        int row = 0;
+        for (; row <= values.Length - 64; row += 64)
+        {
+            ulong valid = allValid ? ulong.MaxValue : BitWords.Load(mask.Bits, mask.BitOffset + row);
+            for (int group = 0; group < 64 / lanes; group++)
+            {
+                int at = row + (group * lanes);
+                Vector128<TBits> value = Vector128.LoadUnsafe(ref from, (nuint)at);
+                Vector128<TBits> kept = allValid
+                    ? Vector128<TBits>.AllBitsSet
+                    : Vector128.Equals(Vector128.Create(TBits.CreateTruncating((valid >> (group * lanes)) & groupBits)) & laneBits, laneBits);
+                Vector128<TBits> pattern = value >>> rightBitWidth;
+                Vector128<TBits> code = Vector128<TBits>.Zero;
+                Vector128<TBits> matched = Vector128<TBits>.Zero;
+                for (int k = 0; k < dictionaryLength; k++)
+                {
+                    Vector128<TBits> hit = Vector128.Equals(pattern, keys[k]);
+                    code |= hit & Vector128.Create(TBits.CreateTruncating(k));
+                    matched |= hit;
+                }
+
+                (value & rightMask & kept).StoreUnsafe(ref into, (nuint)at);
+                code &= kept;
+                for (int lane = 0; lane < lanes; lane++)
+                {
+                    Unsafe.Add(ref coded, at + lane) = ushort.CreateTruncating(code.GetElement(lane));
+                }
+
+                uint missing = Vector128.AndNot(kept, matched).ExtractMostSignificantBits();
                 while (missing != 0)
                 {
                     int lane = BitOperations.TrailingZeroCount(missing);
