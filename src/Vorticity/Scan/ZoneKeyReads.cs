@@ -584,21 +584,36 @@ internal sealed class ZoneKeyReads
     /// The runs of the ascending <paramref name="selected"/> rows, from <paramref name="origin"/>, by zone of
     /// <paramref name="zoneLength"/> rows: each run's end, the rows selected up to it, and its zone. Returns the runs.
     /// </summary>
+    /// <remarks>
+    /// A zone at a time: the zone of its first row divided out, then the first row past the zone's end found by halves,
+    /// where a division a selected row found each row's zone.
+    /// </remarks>
     internal static int SelectedEnds(ReadOnlySpan<int> selected, long origin, long zoneLength, Span<uint> ends, Span<int> zones)
     {
         int runs = 0;
-        for (int i = 0; i < selected.Length; i++)
+        int i = 0;
+        while (i < selected.Length)
         {
             int zone = (int)((origin + selected[i]) / zoneLength);
-            if (runs > 0 && zones[runs - 1] == zone)
+            long past = ((zone + 1L) * zoneLength) - origin;
+            int low = i + 1;
+            int high = selected.Length;
+            while (low < high)
             {
-                ends[runs - 1]++;
-                continue;
+                int middle = low + ((high - low) >> 1);
+                if (selected[middle] < past)
+                {
+                    low = middle + 1;
+                }
+                else
+                {
+                    high = middle;
+                }
             }
 
             zones[runs] = zone;
-            ends[runs] = runs == 0 ? 1u : ends[runs - 1] + 1;
-            runs++;
+            ends[runs++] = (uint)low;
+            i = low;
         }
 
         return runs;

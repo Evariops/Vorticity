@@ -119,6 +119,50 @@ public sealed partial class ZoneKeyReadsTests
     [VortexRecord]
     public partial record struct Reading(string Source, DateTime At, int Level);
 
+    /// <summary>
+    /// A selection's runs by zone, found a zone at a time, as a row at a time finds them: selections dense and sparse, rows
+    /// on the zones' first and last rows, from origins inside a zone.
+    /// </summary>
+    [Fact]
+    public void FindsASelectionsRunsByZoneAsARowAtATimeDoes()
+    {
+        Random random = new(331);
+        foreach (int every in (int[])[1, 2, 7, 64, 500])
+        {
+            foreach (long origin in (long[])[0, 3, 8_191, 1_048_576])
+            {
+                List<int> chosen = [];
+                for (int row = 0; row < 40_000; row++)
+                {
+                    if (random.Next(every) == 0 || (origin + row) % 8_192 is 0 or 8_191)
+                    {
+                        chosen.Add(row);
+                    }
+                }
+
+                int[] selected = [.. chosen];
+                List<(int Zone, uint End)> expected = [];
+                for (int i = 0; i < selected.Length; i++)
+                {
+                    int zone = (int)((origin + selected[i]) / 8_192);
+                    if (expected.Count > 0 && expected[^1].Zone == zone)
+                    {
+                        expected[^1] = (zone, expected[^1].End + 1);
+                    }
+                    else
+                    {
+                        expected.Add((zone, (uint)(i + 1)));
+                    }
+                }
+
+                uint[] ends = new uint[16];
+                int[] zones = new int[16];
+                int runs = Vorticity.Scanning.ZoneKeyReads.SelectedEnds(selected, origin, 8_192, ends, zones);
+                Assert.Equal(expected, Enumerable.Range(0, runs).Select(r => (zones[r], ends[r])));
+            }
+        }
+    }
+
     [VortexRecord]
     public partial record struct SourceHour(string Source, DateTime Hour, long Count);
 
