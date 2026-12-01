@@ -72,21 +72,40 @@ internal sealed class FilterColumns
         return fields.Count == 0 ? null : new FilterColumns(file, filter, [.. fields], [.. columns]);
     }
 
-    /// <summary>The pruner of row group <paramref name="group"/>, of <paramref name="rows"/> rows, one zone over its rows.</summary>
+    /// <summary>
+    /// The pruner of row group <paramref name="group"/>, of <paramref name="rows"/> rows, one zone over its rows: the same
+    /// pruner each call, its zones set to the group's, so that a plan over thousands of groups makes one, and what an
+    /// earlier call returned answers for this group from then on. One caller at a time.
+    /// </summary>
     internal ZonePruner Of(int group, long rows)
     {
         ParquetFooter footer = File.Footer;
-        ZoneColumn[] zones = new ZoneColumn[Fields.Length];
+        ZoneColumn[] zones = _zones ??= Singles();
         for (int i = 0; i < zones.Length; i++)
         {
             ParquetColumn column = File.Compiled.Columns[Columns[i]];
             ColumnChunkMetadata chunk = footer.Chunk(group, Columns[i]);
-            ZoneBounds bounds = ColumnBounds.Of(column, chunk.Statistics, chunk.Source.Span);
-            zones[i] = new ZoneColumn(Fields[i], rows, rows, [bounds], ColumnBounds.IsDecimal(column));
+            zones[i].SetSingle(ColumnBounds.Of(column, chunk.Statistics, chunk.Source.Span), rows);
         }
 
-        return new ZonePruner(Filter, zones);
+        ZonePruner pruner = _pruner ??= new ZonePruner(Filter, zones);
+        pruner.Forget();
+        return pruner;
     }
+
+    private ZoneColumn[] Singles()
+    {
+        ZoneColumn[] zones = new ZoneColumn[Fields.Length];
+        for (int i = 0; i < zones.Length; i++)
+        {
+            zones[i] = ZoneColumn.Single(Fields[i], ColumnBounds.IsDecimal(File.Compiled.Columns[Columns[i]]));
+        }
+
+        return zones;
+    }
+
+    private ZoneColumn[]? _zones;
+    private ZonePruner? _pruner;
 }
 
 /// <summary>
