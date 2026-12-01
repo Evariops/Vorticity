@@ -576,23 +576,31 @@ internal sealed class ZoneKeyReads
                 return runs;
             }
 
-            long origin = context.SelectionBase;
-            ReadOnlySpan<int> selected = context.Selection;
-            for (int i = 0; i < selected.Length; i++)
-            {
-                int zone = (int)((origin + selected[i]) / _zoneLength);
-                if (runs > 0 && zones[runs - 1] == zone)
-                {
-                    ends[runs - 1]++;
-                    continue;
-                }
+            return SelectedEnds(context.Selection, context.SelectionBase, _zoneLength, ends, zones);
+        }
+    }
 
-                zones[runs] = zone;
-                ends[runs] = runs == 0 ? 1u : ends[runs - 1] + 1;
-                runs++;
+    /// <summary>
+    /// The runs of the ascending <paramref name="selected"/> rows, from <paramref name="origin"/>, by zone of
+    /// <paramref name="zoneLength"/> rows: each run's end, the rows selected up to it, and its zone. Returns the runs.
+    /// </summary>
+    internal static int SelectedEnds(ReadOnlySpan<int> selected, long origin, long zoneLength, Span<uint> ends, Span<int> zones)
+    {
+        int runs = 0;
+        for (int i = 0; i < selected.Length; i++)
+        {
+            int zone = (int)((origin + selected[i]) / zoneLength);
+            if (runs > 0 && zones[runs - 1] == zone)
+            {
+                ends[runs - 1]++;
+                continue;
             }
 
-            return runs;
+            zones[runs] = zone;
+            ends[runs] = runs == 0 ? 1u : ends[runs - 1] + 1;
+            runs++;
         }
+
+        return runs;
     }
 }
