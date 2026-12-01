@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using Vorticity.Parquet.Thrift;
 
 namespace Vorticity.Parquet.Writing;
@@ -73,19 +76,72 @@ internal sealed class SizeCollector
         return sizes;
     }
 
+    /// <summary>
+    /// A count per level of <paramref name="levels"/>, appended to <paramref name="into"/>. A level's count incremented
+    /// right after the last waits on it, through memory, as a page's levels repeat: a few levels are each counted by a
+    /// vector compare over the page, and more by four counts that alternate.
+    /// </summary>
     internal static void Histogram(ReadOnlySpan<byte> levels, int count, List<long> into)
     {
-        Span<long> counts = stackalloc long[count];
-        counts.Clear();
-        foreach (byte level in levels)
+        if (count <= 8 && Vector128.IsHardwareAccelerated && levels.Length >= Vector128<byte>.Count)
         {
-            counts[level]++;
+            for (int level = 0; level < count; level++)
+            {
+                into.Add(CountOf(levels, (byte)level));
+            }
+
+            return;
         }
 
-        foreach (long found in counts)
+        Span<long> counts = stackalloc long[4 * count];
+        counts.Clear();
+        int i = 0;
+        for (; i <= levels.Length - 4; i += 4)
         {
-            into.Add(found);
+            counts[levels[i]]++;
+            counts[count + levels[i + 1]]++;
+            counts[(2 * count) + levels[i + 2]]++;
+            counts[(3 * count) + levels[i + 3]]++;
         }
+
+        for (; i < levels.Length; i++)
+        {
+            counts[levels[i]]++;
+        }
+
+        for (int level = 0; level < count; level++)
+        {
+            into.Add(counts[level] + counts[count + level] + counts[(2 * count) + level] + counts[(3 * count) + level]);
+        }
+    }
+
+    /// <summary>How many of <paramref name="levels"/> are <paramref name="level"/>: a vector's lanes compared at a time.</summary>
+    private static long CountOf(ReadOnlySpan<byte> levels, byte level)
+    {
+        ref byte at = ref MemoryMarshal.GetReference(levels);
+        long found = 0;
+        int i = 0;
+        if (Vector256.IsHardwareAccelerated)
+        {
+            Vector256<byte> wanted = Vector256.Create(level);
+            for (; i <= levels.Length - Vector256<byte>.Count; i += Vector256<byte>.Count)
+            {
+                found += BitOperations.PopCount(Vector256.Equals(Vector256.LoadUnsafe(ref at, (nuint)i), wanted).ExtractMostSignificantBits());
+            }
+        }
+
+        Vector128<byte> narrow = Vector128.Create(level);
+        for (; i <= levels.Length - Vector128<byte>.Count; i += Vector128<byte>.Count)
+        {
+            found += BitOperations.PopCount(Vector128.Equals(Vector128.LoadUnsafe(ref at, (nuint)i), narrow).ExtractMostSignificantBits());
+        }
+
+        for (; i < levels.Length; i++)
+        {
+            found += Unsafe.Add(ref at, i) == level ? 1 : 0;
+        }
+
+        return found;
     }
 }
 
