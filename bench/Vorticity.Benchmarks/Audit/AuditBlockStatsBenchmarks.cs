@@ -1,6 +1,6 @@
 // What a writer's statistics of a block cost a value, on the vector widths a machine has.
 //
-// A block of 8,192 values, 64-bit integers or doubles drawn at random: its least and greatest. Run as it is (AVX-512 here),
+// A block of 8,192 values, 64-bit integers, doubles or floats drawn at random: its least and greatest. Run as it is (AVX-512 here),
 // and under DOTNET_EnableAVX512=0 (AVX2: the 128-bit tier, the kernels having no 256-bit one) to see what AVX2 and NEON
 // machines pay.
 using System;
@@ -23,6 +23,8 @@ public class AuditBlockStatsBenchmarks
     private readonly int[] _widths = new int[2 * 65];
     private readonly Arrays.CanonicalArena _arena = new Arrays.CanonicalArena();
     private int _nullable;
+    private int _doubles;
+    private int _floats;
 
     /// <summary>Draws the values.</summary>
     [GlobalSetup]
@@ -52,6 +54,20 @@ public class AuditBlockStatsBenchmarks
         Types.DTypeArena types = new Types.DTypeArena();
         int mask = _arena.AddBool(types.Bool(Types.Nullability.NonNullable), Values, Arrays.Validity.NonNullable, bits, 0);
         _nullable = _arena.AddPrimitive(types.Primitive(Types.PType.I32, Types.Nullability.Nullable), Values, Arrays.Validity.Bitmap(mask), Types.PType.I32, buffer);
+
+        // Columns of 8,192 doubles and floats drawn at random, no NaN.
+        Buffers.VortexBuffer doubles = _arena.Allocate(Values * 8, 8, out Span<byte> doubleBytes);
+        Buffers.VortexBuffer floats = _arena.Allocate(Values * 4, 4, out Span<byte> floatBytes);
+        Span<double> d = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, double>(doubleBytes);
+        Span<float> s = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(floatBytes);
+        for (int i = 0; i < Values; i++)
+        {
+            d[i] = (random.NextDouble() - 0.5) * 1e6;
+            s[i] = (float)d[i];
+        }
+
+        _doubles = _arena.AddPrimitive(types.Primitive(Types.PType.F64, Types.Nullability.NonNullable), Values, Arrays.Validity.NonNullable, Types.PType.F64, doubles);
+        _floats = _arena.AddPrimitive(types.Primitive(Types.PType.F32, Types.Nullability.NonNullable), Values, Arrays.Validity.NonNullable, Types.PType.F32, floats);
     }
 
     /// <summary>The bit widths of a block of 8,192 nullable ints, its nulls counted.</summary>
@@ -61,6 +77,24 @@ public class AuditBlockStatsBenchmarks
         Array.Clear(_widths);
         BlockStatsPass.Widths(_arena, _nullable, 0, Values, _widths);
         return _widths[0];
+    }
+
+    /// <summary>The statistics of a block of 8,192 doubles: their order, least and greatest.</summary>
+    [Benchmark(OperationsPerInvoke = Values)]
+    public double Doubles()
+    {
+        BlockStats stats = default;
+        BlockStatsPass.Accumulate(_arena, _doubles, 0, Values, ref stats);
+        return stats.Rows;
+    }
+
+    /// <summary>The statistics of a block of 8,192 floats.</summary>
+    [Benchmark(OperationsPerInvoke = Values)]
+    public double Floats()
+    {
+        BlockStats stats = default;
+        BlockStatsPass.Accumulate(_arena, _floats, 0, Values, ref stats);
+        return stats.Rows;
     }
 
     /// <summary>The bounds of 8,192 longs.</summary>
