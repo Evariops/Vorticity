@@ -76,7 +76,7 @@ internal sealed class SynopsisCacheReader : ISegmentReader, IIndexRegionReader
                 new IndexSegment((ulong)offset, (uint)length, (byte)BitOperations.Log2((uint)alignment)), default, alignment, cancellationToken)
             : _inner.ReadRangeAsync(offset, length, alignment, cancellationToken);
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
     public async ValueTask<SegmentOwner> ReadAsync(SegmentSpec spec, CancellationToken cancellationToken)
     {
         if (!_regions.TryGetValue((spec.Offset, spec.Length), out IndexSegment region))
@@ -123,7 +123,7 @@ internal sealed class SynopsisCacheReader : ISegmentReader, IIndexRegionReader
     /// <paramref name="spec"/> names, or as a range of <paramref name="alignment"/> when that is positive, once for the
     /// readers that miss it at once, and handed to the cache.
     /// </summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
     private async ValueTask<SegmentOwner> ReadDataAsync(IndexSegment segment, SegmentSpec spec, int alignment, CancellationToken cancellationToken)
     {
         for (bool waited = false; ; waited = true)
@@ -218,7 +218,7 @@ internal sealed class SynopsisCacheReader : ISegmentReader, IIndexRegionReader
 
     /// <summary>Reads <paramref name="requests"/>, its slot <c>i</c> the index region <paramref name="named"/>[i] where there is one.</summary>
     /// <remarks>Its state is pooled: every read of an object a dataset opened goes through it, the data's too.</remarks>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder))]
     private async ValueTask ReadSetAsync(SegmentRequestSet requests, ReadOnlyMemory<IndexSegment> named, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(requests);

@@ -133,7 +133,7 @@ public sealed partial class VortexFile : ISegmentReader, global::Vorticity.Index
         ReadLeftAsync(requests, default, cancellationToken);
 
     /// <summary>Reads what the tail does not hold, its slot <c>i</c> the index region <paramref name="regions"/>[i] where there is one.</summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder))]
     private async ValueTask ReadLeftAsync(SegmentRequestSet requests, System.ReadOnlyMemory<global::Vorticity.Indexes.IndexSegment> regions, CancellationToken cancellationToken)
     {
         try
