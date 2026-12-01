@@ -1727,7 +1727,7 @@ internal static class ViewKernels
     }
 
     /// <summary>Writes the empty view over every null row's, sixty-four rows of validity at a time.</summary>
-    private static void EmptyNullViews(Span<byte> views, in ValidityMask mask, int count)
+    internal static void EmptyNullViews(Span<byte> views, in ValidityMask mask, int count)
     {
         ReadOnlySpan<byte> bits = mask.Bits;
         int bitOffset = mask.BitOffset;
