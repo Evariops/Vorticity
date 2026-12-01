@@ -304,14 +304,17 @@ internal sealed class KeySketch
         long bytes = (long)keys.Count * sizeof(ulong);
         memory?.Force(bytes);
         memory?.Measure(bytes);
+        // A block of the pool for the hashes, given back at once: an array the table's size was a large object a lane.
+        Block<ulong> hashes = Blocks.Rent<ulong>(keys.Count);
         try
         {
-            ulong[] hashes = new ulong[keys.Count];
-            keys.Hashes(hashes);
-            sketch.Add(hashes);
+            Span<ulong> held = hashes.AsSpan(0, keys.Count);
+            keys.Hashes(held);
+            sketch.Add(held);
         }
         finally
         {
+            Blocks.Return(hashes);
             memory?.LetGo(bytes);
         }
 
