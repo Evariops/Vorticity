@@ -1,8 +1,9 @@
 // What a top of rows by a column the layout does not order costs.
 //
-// A dataset of 64 objects of 65,536 rows (a sorted `Key`, a pseudo-random `Value`, a `Label`) in an in-memory store is
-// asked the 100 rows of the least value, and of the greatest: the places of the best rows first, from the column alone,
-// each candidate row weighed against the last kept once the top holds its rows, then those rows read. The rows are read.
+// A dataset of 64 objects of 65,536 rows (a sorted `Key`, a pseudo-random `Value` and `Score`, a `Label`) in an in-memory
+// store is asked the 100 rows of the least value, and of the greatest, by an integer and by a double: the places of the
+// best rows first, from the column alone, each candidate row weighed against the last kept once the top holds its rows,
+// then those rows read. The rows are read.
 using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
@@ -24,9 +25,9 @@ public partial class AuditRowTopBenchmarks
     private MemoryObjectStore _store = null!;
     private VortexDataset _dataset = null!;
 
-    /// <summary>A row: its key, rising; its value; its label.</summary>
+    /// <summary>A row: its key, rising; its value and score; its label.</summary>
     [VortexRecord]
-    public partial record struct Item(long Key, long Value, string Label);
+    public partial record struct Item(long Key, long Value, double Score, string Label);
 
     /// <summary>Writes the dataset.</summary>
     [GlobalSetup]
@@ -52,6 +53,14 @@ public partial class AuditRowTopBenchmarks
     /// <summary>The 100 rows of the greatest value.</summary>
     [Benchmark]
     public long Greatest() => ReadAsync(_dataset.Scan<Item>().OrderByDescending(r => r.Value).Select(r => r.Label).Take(100)).GetAwaiter().GetResult();
+
+    /// <summary>The 100 rows of the least score.</summary>
+    [Benchmark]
+    public long LeastScore() => ReadAsync(_dataset.Scan<Item>().OrderBy(r => r.Score).Select(r => r.Label).Take(100)).GetAwaiter().GetResult();
+
+    /// <summary>The 100 rows of the greatest score.</summary>
+    [Benchmark]
+    public long GreatestScore() => ReadAsync(_dataset.Scan<Item>().OrderByDescending(r => r.Score).Select(r => r.Label).Take(100)).GetAwaiter().GetResult();
 
     private static async Task<long> ReadAsync(Projection<string> labels)
     {
@@ -79,7 +88,7 @@ public partial class AuditRowTopBenchmarks
             for (int i = 0; i < rows.Length; i++)
             {
                 long key = ((long)part * RowsPerObject) + i;
-                rows[i] = new Item(key, random.NextInt64(), $"item-{key % 997}");
+                rows[i] = new Item(key, random.NextInt64(), random.NextDouble(), $"item-{key % 997}");
             }
 
             await using ObjectDraft draft = dataset.StartObject();
