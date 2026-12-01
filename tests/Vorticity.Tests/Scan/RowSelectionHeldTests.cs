@@ -104,4 +104,26 @@ public sealed class RowSelectionHeldTests
             }
         }
     }
+
+    /// <summary>A selection's rows inside a split, as the split's own indices, as one row at a time rebases them.</summary>
+    [Fact]
+    public void RebasesTheRowsInsideASplit()
+    {
+        Random random = new(353);
+        long[] take = new long[30_000];
+        for (int i = 0; i < take.Length; i++)
+        {
+            take[i] = random.NextInt64(1_000_000);
+        }
+
+        RowSelection selection = RowSelection.Create(take, 1_000_000);
+        System.Collections.Generic.SortedSet<long> held = [.. take];
+        foreach ((long start, long end) in ((long, long)[])[(0, 1_000_000), (1, 2), (17, 70_000), (499_999, 600_001), (999_990, 1_000_000)])
+        {
+            int[] expected = [.. System.Linq.Enumerable.Select(held.GetViewBetween(start, end - 1), row => (int)(row - start))];
+            int[] actual = new int[30_000];
+            int count = selection.LocalIndices(new RowRange(start, end), actual);
+            Assert.Equal(expected, actual[..count]);
+        }
+    }
 }

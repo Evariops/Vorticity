@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 
 namespace Vorticity.Scanning;
 
@@ -153,12 +154,29 @@ internal sealed class RowSelection
     /// <returns>How many rows of the split were asked for.</returns>
     internal int LocalIndices(RowRange split, Span<int> destination)
     {
+        // The split's rows bounded by two searches, then rebased and narrowed a vector at a time.
         ReadOnlySpan<long> rows = Rows;
         int first = LowerBound(rows, split.Start);
-        int count = 0;
-        for (int i = first; i < rows.Length && rows[i] < split.End; i++)
+        ReadOnlySpan<long> inside = rows[first..LowerBound(rows, split.End)];
+        int count = inside.Length;
+        Span<int> into = destination[..count];
+        int i = 0;
+        if (Vector256.IsHardwareAccelerated)
         {
-            destination[count++] = (int)(rows[i] - split.Start);
+            Vector256<long> start = Vector256.Create(split.Start);
+            ref long from = ref MemoryMarshal.GetReference(inside);
+            ref int to = ref MemoryMarshal.GetReference(into);
+            for (; i <= count - (2 * Vector256<long>.Count); i += 2 * Vector256<long>.Count)
+            {
+                Vector256<long> low = Vector256.LoadUnsafe(ref from, (nuint)i) - start;
+                Vector256<long> high = Vector256.LoadUnsafe(ref from, (nuint)(i + Vector256<long>.Count)) - start;
+                Vector256.Narrow(low, high).StoreUnsafe(ref to, (nuint)i);
+            }
+        }
+
+        for (; i < count; i++)
+        {
+            into[i] = (int)(inside[i] - split.Start);
         }
 
         return count;
