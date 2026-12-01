@@ -411,11 +411,11 @@ internal sealed class SealedSegmentReader : ISegmentReader
         Block<SegmentSpec> sorted = scratch.Sorted;
         Block<CoalescedRun> runs = scratch.Runs;
 
-        // A group's first run, then the slot its frames take among the store's ranges; with a cache, the stretches of frames
-        // a group's segments lie in, a start and an end each, at most one a segment.
+        // A group's first run, then the slot its frames take among the store's ranges; the stretches of frames a group's
+        // segments lie in, a start and an end each, at most one a segment: what a group decrypts, and with a cache keeps.
         Block<int> groups = Blocks.Rent<int>(registered + 1);
         Block<int> stored = Blocks.Rent<int>(registered);
-        Block<long> stretches = _cache is null ? default : Blocks.Rent<long>(2 * registered);
+        Block<long> stretches = Blocks.Rent<long>(2 * registered);
         SegmentRequestSet ciphertext = RentSet();
         ciphertext.Account = requests.Account;
         SegmentRequestSet? late = null;
@@ -659,6 +659,47 @@ internal sealed class SealedSegmentReader : ISegmentReader
                 (long cipherOffset, int length) = FrameOf(layout, at);
                 OpenFrame(layout, ciphers, ref current, ref aes, at, ciphertext.Slice(checked((int)(cipherOffset - cipherBase)), length), plain[(int)(at - frameStart)..]);
                 at += length - SealedFormat.TagBytes;
+            }
+
+            return block;
+        }
+        catch
+        {
+            CryptographicOperations.ZeroMemory(block.WritableSpan);
+            block.Release();
+            throw;
+        }
+        finally
+        {
+            if (aes is not null)
+            {
+                ciphers[current].Return(aes);
+            }
+        }
+    }
+
+    /// <summary>
+    /// <see cref="Decrypt"/> of the frames of <paramref name="stretches"/> alone, a start and an end each at frame bounds
+    /// within <c>[frameStart, frameEnd)</c>: the block spans the whole range, its other frames' bytes left unread.
+    /// </summary>
+    private static BlockOwner DecryptStretches(
+        SealedLayout layout, EpochCipher[] ciphers, ReadOnlySpan<byte> ciphertext, long cipherBase, long frameStart, long frameEnd,
+        ReadOnlySpan<long> stretches, MemoryAccount account)
+    {
+        BlockOwner block = RentPlain(frameStart, frameEnd, account);
+        Span<byte> plain = block.WritableSpan[(int)(frameStart & (VortexLimits.MaxAlignment - 1))..];
+        int current = -1;
+        AesGcm? aes = null;
+        try
+        {
+            for (int s = 0; s < stretches.Length; s += 2)
+            {
+                for (long at = stretches[s]; at < stretches[s + 1];)
+                {
+                    (long cipherOffset, int length) = FrameOf(layout, at);
+                    OpenFrame(layout, ciphers, ref current, ref aes, at, ciphertext.Slice(checked((int)(cipherOffset - cipherBase)), length), plain[(int)(at - frameStart)..]);
+                    at += length - SealedFormat.TagBytes;
+                }
             }
 
             return block;
@@ -960,7 +1001,19 @@ internal sealed class SealedSegmentReader : ISegmentReader
         long frameStart = FrameStart(runs[firstRun].Start);
         long frameEnd = FrameEnd(runs[endRun - 1].End - 1);
         long cipherStart = CipherOffset(_layout, frameStart);
-        BlockOwner block = Decrypt(_layout, _ciphers, cipher.Span, cipherStart, frameStart, frameEnd, requests.Account);
+
+        // The frames a segment lies in alone, where the group reads across a gap: the gap's frames hold no byte asked for,
+        // and no segment's view reaches them.
+        int lying = Stretches(runs, firstRun, endRun, sorted, stretches, skipDeclared: null);
+        long needed = 0;
+        for (int s = 0; s < lying; s += 2)
+        {
+            needed += stretches[s + 1] - stretches[s];
+        }
+
+        BlockOwner block = needed < frameEnd - frameStart
+            ? DecryptStretches(_layout, _ciphers, cipher.Span, cipherStart, frameStart, frameEnd, stretches[..lying], requests.Account)
+            : Decrypt(_layout, _ciphers, cipher.Span, cipherStart, frameStart, frameEnd, requests.Account);
         try
         {
             SetResults(requests, block, frameStart, runs, firstRun, endRun, sorted, order, kept: false);
