@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Threading.Tasks.Sources;
 using Vorticity.Arrays;
 using Vorticity.Arrays.Decoders.Canonical;
 using Vorticity.Execution;
@@ -138,7 +137,7 @@ public sealed partial class VortexFileWriter
     private const int MostLineFields = 65_536;
 
     /// <summary>The line, made with the writer's first flight.</summary>
-    private FlightLine Line => _line ??= new FlightLine(this, _core);
+    private FlightLine Line => _line ??= new FlightLine(this, Crew);
 
     // ------------------------------------------------------------------------------------------------- the line's steps
 
@@ -729,7 +728,7 @@ public sealed partial class VortexFileWriter
     /// the columns' gatherings, their accumulators, their builders, then the groups of keys.
     /// </summary>
     /// <remarks>
-    /// The core runs a flight's items in the order they are laid out, as lanes come free. Laid out behind the reads, the
+    /// The writer's crew runs a flight's items in the order they are laid out, as lanes come free. Laid out behind the reads, the
     /// census and the gatherings, the take of a consolidation of metric records' widest variant column, 0.79 ms of a block,
     /// started once ten items before it had started, on lanes the emissions of the chunks before also took, and the items of
     /// a block spanned 1.03 ms (2026-11-18).
@@ -1341,10 +1340,10 @@ public sealed partial class VortexFileWriter
     /// and a block that goes through alone, falls to its owner, the writer's caller, which runs the entries ready as it waits.
     /// </summary>
     /// <remarks>
-    /// A work of the core that offers itself for as many pumps as it has entries ready: an entry is a flight's prologue, one
-    /// of its items, or its epilogue. Under its own lock, which the core's lock may hold, never the other way.
+    /// A work of the writer's crew that offers itself for as many loops as it has entries ready: an entry is a flight's
+    /// prologue, one of its items, or its epilogue. Under its own lock, which the crew's lock may hold, never the other way.
     /// </remarks>
-    private sealed class FlightLine(VortexFileWriter writer, FlowCore core) : CoreWork, IValueTaskSource
+    private sealed class FlightLine(VortexFileWriter writer, LaneCrew crew) : CrewWork
     {
         private const int Prologues = 0xF_FFFF;
         private const int Epilogues = 0xF_FFFE;
@@ -1398,8 +1397,9 @@ public sealed partial class VortexFileWriter
         private bool _epiloguing;
         private Exception? _error;
 
-        // What the owner awaits: the flights landed it waits for, or an action of its own.
-        private ManualResetValueTaskSourceCore<bool> _wake;
+        // What the owner awaits: the flights landed it waits for, or an action of its own. Its flow goes on on the thread of
+        // the loop that wakes it, once that loop gave its lane back.
+        private readonly LaneSignal<bool> _wake = new LaneSignal<bool>(inline: true);
         private bool _ownerWaits;
         private long _ownerTarget;
 
@@ -1463,7 +1463,7 @@ public sealed partial class VortexFileWriter
 
             if (ready > 0)
             {
-                core.Offer(this, Flow.Write, ready);
+                crew.Offer(this, ready);
             }
         }
 
@@ -1500,7 +1500,7 @@ public sealed partial class VortexFileWriter
                     {
                         ticket = -1;
 
-                        // Nothing ready: the block the next prologue waits for, assembled here when no pump took it. What holds a
+                        // Nothing ready: the block the next prologue waits for, assembled here when no loop took it. What holds a
                         // lane never waits for work a free lane would have to run.
                         if (!_prologuing && _prologued < _admitted && _ring[_prologued % FlightRing] is { Staging: { Ready: false } waiting })
                         {
@@ -1542,7 +1542,7 @@ public sealed partial class VortexFileWriter
                 {
                     try
                     {
-                        await assemble.Assembly!.RunOrWaitAsync(core).ConfigureAwait(false);
+                        await assemble.Assembly!.RunOrWaitAsync(crew).ConfigureAwait(false);
                     }
                     catch (Exception error)
                     {
@@ -1560,7 +1560,7 @@ public sealed partial class VortexFileWriter
                     continue;
                 }
 
-                await new ValueTask(this, _wake.Version).ConfigureAwait(false);
+                await _wake.WaitAsync().ConfigureAwait(false);
             }
         }
 
@@ -1619,7 +1619,7 @@ public sealed partial class VortexFileWriter
 
             if (ready > 0)
             {
-                core.Offer(this, Flow.Write, ready);
+                crew.Offer(this, ready);
             }
         }
 
@@ -1666,7 +1666,7 @@ public sealed partial class VortexFileWriter
 
             if (ready > 0)
             {
-                core.Offer(this, Flow.Write, ready);
+                crew.Offer(this, ready);
             }
         }
 
@@ -1729,7 +1729,7 @@ public sealed partial class VortexFileWriter
 
             if (ready > 0)
             {
-                core.Offer(this, Flow.Write, ready);
+                crew.Offer(this, ready);
             }
         }
 
@@ -1781,7 +1781,7 @@ public sealed partial class VortexFileWriter
 
         internal override bool Run(long ticket) => Complete(ticket, Execute(ticket));
 
-        internal override void Signal() => _wake.SetResult(true);
+        internal override void Signal() => _wake.Set(true);
 
         /// <summary>Runs the entry <paramref name="ticket"/> names, catching what fails it: whether it failed.</summary>
         private bool Execute(long ticket)
@@ -1825,7 +1825,7 @@ public sealed partial class VortexFileWriter
 
         /// <summary>
         /// Counts the entry <paramref name="ticket"/> names done: the entries it made ready queued, and offered once the lock
-        /// is left. Whether the owner awaits what it brought, which the pump that ran it then signals.
+        /// is left. Whether the owner awaits what it brought, which the loop that ran it then signals.
         /// </summary>
         private bool Complete(long ticket, bool failed)
         {
@@ -1882,7 +1882,7 @@ public sealed partial class VortexFileWriter
 
             if (ready > 0)
             {
-                core.Offer(this, Flow.Write, ready);
+                crew.Offer(this, ready);
             }
 
             return signal;
@@ -2141,12 +2141,5 @@ public sealed partial class VortexFileWriter
                 _spare.Clear();
             }
         }
-
-        void IValueTaskSource.GetResult(short token) => _wake.GetResult(token);
-
-        ValueTaskSourceStatus IValueTaskSource.GetStatus(short token) => _wake.GetStatus(token);
-
-        void IValueTaskSource.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
-            _wake.OnCompleted(continuation, state, token, flags);
     }
 }

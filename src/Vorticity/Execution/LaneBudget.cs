@@ -12,17 +12,18 @@ namespace Vorticity.Execution;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Work holds a lane while it computes, so that the degree is cores at work rather than threads asked for: the pumps of
-/// the session's core (<see cref="FlowCore"/>), a scan's splits decoded ahead of its consumer, a job's own flow, each runs
-/// only on a lane <see cref="TryEnter"/> grants, and a piece of a thread that holds one runs on it. What holds a lane never
-/// waits for another, which a holder that waits for the waiter would never give back: it takes one that is free now, or
-/// does the work on its own. Only what holds none, a job about to start, waits for one (<see cref="EnterAsync"/>), and the
-/// pumps give theirs to it at their unit's end.
+/// Work holds a lane while it computes, so that the degree is cores at work rather than threads asked for: the loops of an
+/// owner's crew (<see cref="LaneCrew"/>), the helpers of a piece of work (<see cref="Execution.Lanes"/>), a scan's splits
+/// decoded ahead of its consumer, a job's own flow, each runs only on a lane <see cref="TryEnter"/> grants, and a piece of a
+/// thread that holds one runs on it. What holds a lane never waits for another, which a holder that waits for the waiter
+/// would never give back: it takes one that is free now, or does the work on its own. Only what holds none, a job about
+/// to start, waits for one (<see cref="EnterAsync"/>), and the loops give theirs to it at their claim's end.
 /// </para>
 /// <para>
 /// A lane is a count, not a thread: whichever thread holds it computes on it, a thread of the pool, or a caller's. A lane
-/// given back starts a pump of the core when work waits in its queue. The time the lanes were held says how much of the
-/// degree the session used, and the most held at once that the degree held.
+/// given back goes to the work that waits for one first, else calls the crew that wanted one first, whose work waits in
+/// its queue (<see cref="Want"/>). The time the lanes were held says how much of the degree the session used, and the most
+/// held at once that the degree held.
 /// </para>
 /// </remarks>
 internal sealed class LaneBudget
@@ -65,9 +66,6 @@ internal sealed class LaneBudget
     /// <summary>The loops that gave their lane to work waiting for one, at a claim's end.</summary>
     internal long Yields => Interlocked.Read(ref _yields);
 
-    /// <summary>The core whose pumps start on a lane given back while work waits for one; set by the core.</summary>
-    internal FlowCore? Core { get; set; }
-
     /// <summary>The time the lanes were held, every lane's added up, in <see cref="Stopwatch"/> ticks: the degree the session used.</summary>
     internal long HeldTicks => Interlocked.Read(ref _held);
 
@@ -77,7 +75,7 @@ internal sealed class LaneBudget
     /// <summary>The most lanes held at once since the budget was made, or since <see cref="ResetPeak"/>, which never passes <see cref="Lanes"/>.</summary>
     internal int PeakHeld => Volatile.Read(ref _peak);
 
-    /// <summary>The works that hold no lane and wait for one (<see cref="EnterAsync"/>): the pumps give theirs at a unit's end.</summary>
+    /// <summary>The works that hold no lane and wait for one (<see cref="EnterAsync"/>): the crews' loops give theirs at a claim's end.</summary>
     internal int Waiting => Volatile.Read(ref _waiting);
 
     /// <summary>
@@ -118,14 +116,13 @@ internal sealed class LaneBudget
     }
 
     /// <summary>
-    /// Gives back the lane taken at <paramref name="entered"/>: to the work that waits for one first, else to a pump or to a
-    /// crew whose work waits for one.
+    /// Gives back the lane taken at <paramref name="entered"/>: to the work that waits for one first, else to a crew whose work
+    /// waits for one.
     /// </summary>
     internal void Exit(long entered)
     {
         Interlocked.Add(ref _held, Stopwatch.GetTimestamp() - entered);
         _free.Release();
-        Core?.LaneFreed();
         if (Volatile.Read(ref _wanting) > 0)
         {
             CallWanting();

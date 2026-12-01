@@ -53,7 +53,7 @@ ROLES = [
     ("decode", r"BatchAsyncEnumerator|ShreddedVariant::|DecodeAhead|ScanSource|VortexFileReader"),
     ("memory", r"QueryMemoryBudget::|BlockPool::|BudgetAccount::|KeepPoolWithin|CountedAccount|JobMemory"),
     ("store", r"ObjectStream|ObjectStore|FileStream|RandomAccess|SafeFileHandle"),
-    ("pump", r"FlowCore|CoreBatch|CoreUnit|LaneWorkers|HeldLane"),
+    ("crew", r"LaneCrew|CrewPiece|AheadUnit|Execution\.Lanes|HeldLane"),
     ("runtime", r"libcoreclr|libSystem|libsystem_|System\.Threading\.|System\.Runtime\.CompilerServices\."),
 ]
 COMPILED = [(name, re.compile(rx)) for name, rx in ROLES]

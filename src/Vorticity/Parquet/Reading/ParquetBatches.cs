@@ -84,7 +84,10 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
 
     /// <summary>The lanes the columns decompress their next pages on, shared by every column of the scan; none on one lane.</summary>
     private readonly PageLanes? _lanes;
-    private CoreBatch? _fan;
+
+    /// <summary>The loops that decode a batch's fields beside the reading thread, made with the first piece, ended as the scan is disposed.</summary>
+    private LaneCrew? _crew;
+    private CrewPiece? _fan;
     private FieldDecoding? _decoding;
 
     /// <summary>The fields from which a batch's fields decode side by side whatever the batches before took.</summary>
@@ -389,7 +392,7 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
             ScanContext[] fieldContexts = _fieldContexts ??= FieldContexts();
             // The fields side by side, each into its own arena, whose nodes the batch's then
             // references: their bytes stay where they were decoded, until the batch is dead.
-            CoreBatch fan = _fan ??= CoreBatch.Rent(_file.Session.Core, Math.Min(_degree, FanLanes));
+            CrewPiece fan = _fan ??= CrewPiece.Rent(_crew ??= new LaneCrew(_file.Session.Lanes, _degree - 1), Math.Min(_degree, FanLanes));
             FieldDecoding decoding = _decoding ??= new FieldDecoding(this);
             await PagesReadyAsync(rows, running: true).ConfigureAwait(false);
             decoding.Order(fan.Items(_nodes.Length));
@@ -442,6 +445,13 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
             reader.Dispose();
         }
 
+        // The crew's loops, which have nothing left to decode, stop, each awaited.
+        if (_crew is { } crew)
+        {
+            _crew = null;
+            await crew.EndAsync().ConfigureAwait(false);
+        }
+
         await DropWindowsAsync().ConfigureAwait(false);
         foreach (SegmentRequestSet set in _windowReads)
         {
@@ -489,7 +499,7 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
         if (_fan is { } fan)
         {
             _fan = null;
-            CoreBatch.Return(fan);
+            CrewPiece.Return(fan);
         }
 
         _abandon.Dispose();
@@ -624,7 +634,7 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
     }
 
     /// <summary>
-    /// A batch's fields decoded by the core's pumps beside the reading thread, a field an item, each
+    /// A batch's fields decoded by the scan crew's loops beside the reading thread, a field an item, each
     /// into its own context, on whichever of the scan's lanes claims it.
     /// </summary>
     /// <remarks>
@@ -632,7 +642,7 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
     /// claims the first while the others wake, and the field that holds every batch is not the one
     /// that waits for a thread.
     /// </remarks>
-    private sealed class FieldDecoding(ParquetBatches batches) : IBatchWork
+    private sealed class FieldDecoding(ParquetBatches batches) : IPieceWork
     {
         /// <summary>Per field, the ticks its item took the last time it ran.</summary>
         private readonly long[] _took = new long[batches._nodes.Length];
@@ -642,7 +652,7 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
         /// <summary>Lays the fields out in <paramref name="order"/>, longest first.</summary>
         internal void Order(Span<int> order) => _order.Order(_took, order);
 
-        public void Run(CoreBatch fan, int item)
+        public void Run(CrewPiece fan, int item)
         {
             int field = fan.Item(item);
             long began = Stopwatch.GetTimestamp();
