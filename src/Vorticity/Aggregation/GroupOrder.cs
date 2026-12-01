@@ -744,7 +744,8 @@ internal static class GroupSort
 
         Block<int> from = positions;
         Block<int> into = spare;
-        Span<int> histogram = stackalloc int[256];
+        Span<int> histograms = stackalloc int[8 * 256];
+        Span<int> shifts = stackalloc int[8];
         try
         {
             for (int o = orders.Length - 1; o >= 0; o--)
@@ -778,23 +779,34 @@ internal static class GroupSort
                     differ |= key ^ first;
                 }
 
+                int digits = 0;
                 for (int shift = 0; shift < 64; shift += 8)
                 {
-                    if (((differ >> shift) & 0xFF) == 0)
+                    if (((differ >> shift) & 0xFF) != 0)
                     {
-                        continue;
+                        shifts[digits++] = shift;
                     }
+                }
 
-                    histogram.Clear();
-                    for (int i = 0; i < count; i++)
+                // Every byte's counts in one pass over the keys in their own order, which the counts do not depend on.
+                Span<int> counts = histograms[..(digits << 8)];
+                counts.Clear();
+                foreach (ulong key in keyed)
+                {
+                    for (int d = 0; d < digits; d++)
                     {
-                        histogram[(int)(keyed[from[i]] >> shift) & 0xFF]++;
+                        counts[(d << 8) + (int)((key >> shifts[d]) & 0xFF)]++;
                     }
+                }
 
+                for (int d = 0; d < digits; d++)
+                {
+                    Span<int> histogram = counts.Slice(d << 8, 256);
+                    int shift = shifts[d];
                     int start = 0;
-                    for (int d = 0; d < 256; d++)
+                    for (int b = 0; b < 256; b++)
                     {
-                        (histogram[d], start) = (start, start + histogram[d]);
+                        (histogram[b], start) = (start, start + histogram[b]);
                     }
 
                     for (int i = 0; i < count; i++)
