@@ -153,38 +153,11 @@ internal static class Alp
         return (count + WrittenVector - 1) / WrittenVector;
     }
 
-    /// <summary>The least and the greatest of <paramref name="values"/>, not empty: a vector at a time.</summary>
+    /// <summary>The least and the greatest of <paramref name="values"/>, not empty: the write's bounds kernel, in the widest vectors the machine has.</summary>
     private static (T Least, T Most) Extent<T>(ReadOnlySpan<T> values)
         where T : unmanaged, System.Numerics.IBinaryInteger<T>, System.Numerics.IMinMaxValue<T>
     {
-        T least = values[0];
-        T most = values[0];
-        int i = 0;
-        if (Vector256.IsHardwareAccelerated && values.Length >= Vector256<T>.Count)
-        {
-            ref T value = ref MemoryMarshal.GetReference(values);
-            Vector256<T> low = Vector256.Create(T.MaxValue);
-            Vector256<T> high = Vector256.Create(T.MinValue);
-            for (; i <= values.Length - Vector256<T>.Count; i += Vector256<T>.Count)
-            {
-                Vector256<T> lanes = Vector256.LoadUnsafe(ref value, (nuint)i);
-                low = Vector256.Min(low, lanes);
-                high = Vector256.Max(high, lanes);
-            }
-
-            for (int lane = 0; lane < Vector256<T>.Count; lane++)
-            {
-                least = T.Min(least, low.GetElement(lane));
-                most = T.Max(most, high.GetElement(lane));
-            }
-        }
-
-        for (; i < values.Length; i++)
-        {
-            least = T.Min(least, values[i]);
-            most = T.Max(most, values[i]);
-        }
-
+        global::Vorticity.Writing.BlockStatsPass.Bounds(values, out T least, out T most);
         return (least, most);
     }
 
@@ -391,13 +364,21 @@ internal static class Alp
         where T : unmanaged, System.Numerics.IBinaryInteger<T>
     {
         int i = 0;
+        ref T delta = ref MemoryMarshal.GetReference(deltas);
         if (Vector256.IsHardwareAccelerated)
         {
-            ref T delta = ref MemoryMarshal.GetReference(deltas);
             Vector256<T> add = Vector256.Create(reference);
             for (; i <= deltas.Length - Vector256<T>.Count; i += Vector256<T>.Count)
             {
                 (Vector256.LoadUnsafe(ref delta, (nuint)i) + add).StoreUnsafe(ref delta, (nuint)i);
+            }
+        }
+        else if (Vector128.IsHardwareAccelerated)
+        {
+            Vector128<T> add = Vector128.Create(reference);
+            for (; i <= deltas.Length - Vector128<T>.Count; i += Vector128<T>.Count)
+            {
+                (Vector128.LoadUnsafe(ref delta, (nuint)i) + add).StoreUnsafe(ref delta, (nuint)i);
             }
         }
 

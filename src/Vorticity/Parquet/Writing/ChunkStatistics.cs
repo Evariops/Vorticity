@@ -343,35 +343,7 @@ internal sealed class ChunkStatistics(WriteColumn column)
         long nans = 0;
         int lowKey = int.MaxValue;
         int highKey = int.MinValue;
-        int i = 0;
-        if (Vector256.IsHardwareAccelerated && bits.Length >= Vector256<int>.Count)
-        {
-            // The keys without a branch: a negative value's magnitude flipped, a NaN's replaced by
-            // the bound neither end keeps, and counted.
-            ref int input = ref MemoryMarshal.GetReference(bits);
-            Vector256<int> magnitude = Vector256.Create(0x7FFF_FFFF);
-            Vector256<int> infinity = Vector256.Create(0x7F80_0000);
-            Vector256<int> top = Vector256.Create(int.MaxValue);
-            Vector256<int> bottom = Vector256.Create(int.MinValue);
-            Vector256<int> lows = top;
-            Vector256<int> highs = bottom;
-            for (; i <= bits.Length - Vector256<int>.Count; i += Vector256<int>.Count)
-            {
-                Vector256<int> value = Vector256.LoadUnsafe(ref input, (nuint)i);
-                Vector256<int> nan = Vector256.GreaterThan(value & magnitude, infinity);
-                Vector256<int> key = value ^ (Vector256.LessThan(value, Vector256<int>.Zero) & magnitude);
-                nans += BitOperations.PopCount(nan.ExtractMostSignificantBits());
-                lows = Vector256.Min(lows, Vector256.ConditionalSelect(nan, top, key));
-                highs = Vector256.Max(highs, Vector256.ConditionalSelect(nan, bottom, key));
-            }
-
-            for (int lane = 0; lane < Vector256<int>.Count; lane++)
-            {
-                lowKey = Math.Min(lowKey, lows[lane]);
-                highKey = Math.Max(highKey, highs[lane]);
-            }
-        }
-
+        int i = VectorExtremes(bits, 0x7FFF_FFFF, 0x7F80_0000, ref nans, ref lowKey, ref highKey);
         foreach (int value in bits[i..])
         {
             if ((value & 0x7FFF_FFFF) > 0x7F80_0000)
@@ -405,33 +377,7 @@ internal sealed class ChunkStatistics(WriteColumn column)
         long nans = 0;
         long lowKey = long.MaxValue;
         long highKey = long.MinValue;
-        int i = 0;
-        if (Vector256.IsHardwareAccelerated && bits.Length >= Vector256<long>.Count)
-        {
-            ref long input = ref MemoryMarshal.GetReference(bits);
-            Vector256<long> magnitude = Vector256.Create(0x7FFF_FFFF_FFFF_FFFFL);
-            Vector256<long> infinity = Vector256.Create(0x7FF0_0000_0000_0000L);
-            Vector256<long> top = Vector256.Create(long.MaxValue);
-            Vector256<long> bottom = Vector256.Create(long.MinValue);
-            Vector256<long> lows = top;
-            Vector256<long> highs = bottom;
-            for (; i <= bits.Length - Vector256<long>.Count; i += Vector256<long>.Count)
-            {
-                Vector256<long> value = Vector256.LoadUnsafe(ref input, (nuint)i);
-                Vector256<long> nan = Vector256.GreaterThan(value & magnitude, infinity);
-                Vector256<long> key = value ^ (Vector256.LessThan(value, Vector256<long>.Zero) & magnitude);
-                nans += BitOperations.PopCount(nan.ExtractMostSignificantBits());
-                lows = Vector256.Min(lows, Vector256.ConditionalSelect(nan, top, key));
-                highs = Vector256.Max(highs, Vector256.ConditionalSelect(nan, bottom, key));
-            }
-
-            for (int lane = 0; lane < Vector256<long>.Count; lane++)
-            {
-                lowKey = Math.Min(lowKey, lows[lane]);
-                highKey = Math.Max(highKey, highs[lane]);
-            }
-        }
-
+        int i = VectorExtremes(bits, 0x7FFF_FFFF_FFFF_FFFFL, 0x7FF0_0000_0000_0000L, ref nans, ref lowKey, ref highKey);
         foreach (long value in bits[i..])
         {
             if ((value & 0x7FFF_FFFF_FFFF_FFFF) > 0x7FF0_0000_0000_0000)
@@ -457,6 +403,72 @@ internal sealed class ChunkStatistics(WriteColumn column)
         low = Key(lowKey);
         high = Key(highKey);
         return nans;
+    }
+
+    /// <summary>
+    /// The vectors' share of <see cref="FloatExtremes"/>, of floats' or doubles' bits: the keys of the total order without
+    /// a branch, a negative value's magnitude flipped, a NaN's replaced by the bound neither end keeps, and counted, in
+    /// 256-bit vectors, or 128-bit ones where those are the machine's widest, as on ARM64; the values done, which the
+    /// caller's scalar loop goes on from. A 512-bit tier measured slower on Zen 4 (0.140 -> 0.160 ns a double).
+    /// </summary>
+    private static int VectorExtremes<T>(ReadOnlySpan<T> bits, T magnitudeMask, T infinityBits, ref long nans, ref T lowKey, ref T highKey)
+        where T : unmanaged, IBinaryInteger<T>, IMinMaxValue<T>
+    {
+        ref T input = ref MemoryMarshal.GetReference(bits);
+        int i = 0;
+        if (Vector256.IsHardwareAccelerated && bits.Length >= Vector256<T>.Count)
+        {
+            Vector256<T> magnitude = Vector256.Create(magnitudeMask);
+            Vector256<T> infinity = Vector256.Create(infinityBits);
+            Vector256<T> top = Vector256.Create(T.MaxValue);
+            Vector256<T> bottom = Vector256.Create(T.MinValue);
+            Vector256<T> lows = top;
+            Vector256<T> highs = bottom;
+            for (; i <= bits.Length - Vector256<T>.Count; i += Vector256<T>.Count)
+            {
+                Vector256<T> value = Vector256.LoadUnsafe(ref input, (nuint)i);
+                Vector256<T> nan = Vector256.GreaterThan(value & magnitude, infinity);
+                Vector256<T> key = value ^ (Vector256.LessThan(value, Vector256<T>.Zero) & magnitude);
+                nans += BitOperations.PopCount(nan.ExtractMostSignificantBits());
+                lows = Vector256.Min(lows, Vector256.ConditionalSelect(nan, top, key));
+                highs = Vector256.Max(highs, Vector256.ConditionalSelect(nan, bottom, key));
+            }
+
+            for (int lane = 0; lane < Vector256<T>.Count; lane++)
+            {
+                lowKey = T.Min(lowKey, lows[lane]);
+                highKey = T.Max(highKey, highs[lane]);
+            }
+
+            return i;
+        }
+
+        if (Vector128.IsHardwareAccelerated && bits.Length >= Vector128<T>.Count)
+        {
+            Vector128<T> magnitude = Vector128.Create(magnitudeMask);
+            Vector128<T> infinity = Vector128.Create(infinityBits);
+            Vector128<T> top = Vector128.Create(T.MaxValue);
+            Vector128<T> bottom = Vector128.Create(T.MinValue);
+            Vector128<T> lows = top;
+            Vector128<T> highs = bottom;
+            for (; i <= bits.Length - Vector128<T>.Count; i += Vector128<T>.Count)
+            {
+                Vector128<T> value = Vector128.LoadUnsafe(ref input, (nuint)i);
+                Vector128<T> nan = Vector128.GreaterThan(value & magnitude, infinity);
+                Vector128<T> key = value ^ (Vector128.LessThan(value, Vector128<T>.Zero) & magnitude);
+                nans += BitOperations.PopCount(nan.ExtractMostSignificantBits());
+                lows = Vector128.Min(lows, Vector128.ConditionalSelect(nan, top, key));
+                highs = Vector128.Max(highs, Vector128.ConditionalSelect(nan, bottom, key));
+            }
+
+            for (int lane = 0; lane < Vector128<T>.Count; lane++)
+            {
+                lowKey = T.Min(lowKey, lows[lane]);
+                highKey = T.Max(highKey, highs[lane]);
+            }
+        }
+
+        return i;
     }
 
     /// <summary><see cref="FloatExtremes"/> of half floats.</summary>
