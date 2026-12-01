@@ -214,6 +214,30 @@ internal sealed class ByteKeyTable
     }
 
     /// <summary>
+    /// <see cref="FindAtHome(ReadOnlySpan{ulong}, BytesBlock, int, ReadOnlySpan{ulong}, Span{int})"/> of the rows
+    /// <paramref name="rows"/> of <paramref name="keys"/>, each a valid row, in place of rows that follow each other: what
+    /// a filter leaves of a batch, gathered.
+    /// </summary>
+    internal void FindAtHome(ReadOnlySpan<ulong> hashes, BytesBlock keys, ReadOnlySpan<int> rows, Span<int> numbers)
+    {
+        Span<Slot> slots = _slots.AsSpan();
+        int mask = slots.Length - 1;
+        numbers = numbers[..hashes.Length];
+        for (int i = 0; i < hashes.Length; i++)
+        {
+            ulong hash = hashes[i];
+            Slot slot = slots[(int)hash & mask];
+            numbers[i] = slot.Half == (uint)(hash >> 32) ? unchecked((int)slot.Place) : 0;
+        }
+
+        for (int i = 0; i < numbers.Length; i++)
+        {
+            uint place = unchecked((uint)numbers[i]);
+            numbers[i] = place != 0 && Stored(place).SequenceEqual(keys[rows[i]]) ? NumberAt(place) : -1;
+        }
+    }
+
+    /// <summary>
     /// A number no key finds: an entry without bytes that no lookup reaches, for a group with no key,
     /// the null of a text key, whose groups are then the table's entries. Its bytes are never read.
     /// </summary>
