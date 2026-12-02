@@ -52,7 +52,7 @@ internal sealed class SessionReader : ISegmentReader, Indexes.IIndexRegionReader
 
     public ValueTask<long> GetLengthAsync(CancellationToken cancellationToken) => _inner.GetLengthAsync(cancellationToken);
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
     public async ValueTask<SegmentOwner> ReadAsync(SegmentSpec spec, CancellationToken cancellationToken)
     {
         if (_cache is not null && _cache.TryGet(_key, (long)spec.Offset, (int)spec.Length, out SegmentOwner cached, out VortexBuffer view))
@@ -86,7 +86,7 @@ internal sealed class SessionReader : ISegmentReader, Indexes.IIndexRegionReader
         ReadSetAsync(requests, regions, cancellationToken);
 
     /// <summary>Reads <paramref name="requests"/>, its slot <c>i</c> the index region <paramref name="regions"/>[i] where there is one.</summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder))]
     private async ValueTask ReadSetAsync(SegmentRequestSet requests, ReadOnlyMemory<Indexes.IndexSegment> regions, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(requests);
@@ -161,7 +161,7 @@ internal sealed class SessionReader : ISegmentReader, Indexes.IIndexRegionReader
         }
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
     public async ValueTask<SegmentOwner> ReadRangeAsync(long offset, int length, int alignment, CancellationToken cancellationToken)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);

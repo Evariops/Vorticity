@@ -220,6 +220,7 @@ public sealed partial class VortexFile : IAsyncDisposable
     /// fragments, which is what binds a file that carries no identity and has to be taken now; then
     /// the index directory when the options preload it.
     /// </summary>
+    [AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
     private static async ValueTask<VortexFile> FinishOpenAsync(
         ValueTask<VortexFile> open, string? tokenPath, bool preload, CancellationToken cancellationToken)
     {
@@ -266,6 +267,11 @@ public sealed partial class VortexFile : IAsyncDisposable
     /// Opens the file, or, when its tail does not parse and the policy allows it, the last whole
     /// version before the tear. The source is disposed on failure when the file would own it.
     /// </summary>
+    /// <remarks>
+    /// The tail of a local file is read asynchronously, so the open suspends there and ends on a thread of
+    /// the pool: its frames are ones the process keeps, which any thread finds again.
+    /// </remarks>
+    [AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
     private static async ValueTask<VortexFile> OpenCoreAsync(
         ISegmentReader source, VortexOpenOptions options, bool ownsSource, CancellationToken cancellationToken)
     {
@@ -350,6 +356,7 @@ public sealed partial class VortexFile : IAsyncDisposable
     }
 
     /// <summary>Parses the tail of the file as it stands; leaves the source to the caller on failure.</summary>
+    [AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
     private static async ValueTask<VortexFile> OpenTailAsync(
         ISegmentReader source, VortexOpenOptions options, bool ownsSource, long fileLength, CancellationToken cancellationToken)
     {
