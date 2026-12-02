@@ -156,6 +156,8 @@ best exact plan writes, pco among them for numbers of 16 bits and more, on the c
 array a scheme makes of it, the way the reference's compact compressor cascades. `Fastest` writes the
 cheapest encodings and no index, and `None` writes every column plain.
 
+Under `Smallest`, a dictionary is priced at what its codes will cost before the trials have to beat it. The codes go through a cascade of their own when they are written, and that cascade offers them to a zstd frame once they reach 16 KiB at their byte width, so from that size the codes are framed once while pricing, and the dictionary is priced with the smaller of the frame and the bit-packing. A list's elements in stacks whose prefixes come back and whose leaves vary are the case it decides: a frame of the strings pays a match for every leaf, where a frame of the codes takes a leaf as a byte. A file of 32 768 rows of sixteen-name stacks took 403 308 bytes with a frame of the strings, and takes 189 764 with the dictionary and its framed codes, against 530 956 by default. Pricing writes the codes once more, `rows × width` bytes in the batch's arena, and only for the chunks that reach the frame's 16 KiB.
+
 Under `Smallest`, a numeric chunk is compressed the way pco does it at its default level. The latents
 are split into chunks of up to 2^18 and pages of 8 192, as Vortex's compact compressor pages them, an
 integer's common divisor is found by pco's own test on pco's own sample (`IntMult`), the consecutive

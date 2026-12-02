@@ -40,6 +40,9 @@ internal static class ListShapes
     /// <summary>The shape whose rows trade their elements two by two.</summary>
     internal const string Swapped = "swapped_i64";
 
+    /// <summary>The shape whose rows are stacks of sixteen names out of two hundred and fifty-six: one of eight prefixes twelve deep, then four leaves drawn at random.</summary>
+    internal const string Stacks = "stacks_utf8";
+
     /// <summary>Builds <paramref name="name"/> over <paramref name="rows"/> rows.</summary>
     /// <param name="name">One of <see cref="Contiguous"/>, or <see cref="Scattered"/>.</param>
     /// <param name="rows">How many rows.</param>
@@ -59,6 +62,7 @@ internal static class ListShapes
             "list_struct" => ListStruct(arena, types, rows),
             Scattered => Paired(arena, types, rows, row => 2L * (rows - 1 - row)),
             Swapped => Paired(arena, types, rows, row => row % 2 == 0 ? (2L * row) + 2 : (2L * row) - 2),
+            Stacks => StacksUtf8(arena, types, rows),
             _ => throw new ArgumentOutOfRangeException(nameof(name), name, "no such shape"),
         };
 
@@ -193,6 +197,26 @@ internal static class ListShapes
             arena, types, element, sizes.Total,
             e => e % 3 == 0 ? "a-much-longer-value-" + (e % 37).ToString(CultureInfo.InvariantCulture) : "v" + (e % 37).ToString(CultureInfo.InvariantCulture),
             valid: e => e % 17 != 0);
+        return (list, List(arena, types, list, rows, elements, sizes, valid: null));
+    }
+
+    /// <summary>Stacks: sixteen names a row out of two hundred and fifty-six, twelve from one of eight prefixes, then four leaves at random.</summary>
+    private static (DType, int) StacksUtf8(CanonicalArena arena, DTypeArena types, int rows)
+    {
+        DType element = types.Utf8(Nullability.NonNullable);
+        DType list = types.List(element, Nullability.NonNullable);
+        Sizes sizes = Lay(rows, row => 16, emptyAtZero: row => false);
+        int elements = Strings(
+            arena, types, element, sizes.Total,
+            e =>
+            {
+                uint prefix = (uint)(e / 16) * 2_654_435_761u % 8;
+                uint name = e % 16 < 12
+                    ? ((prefix * 16) + (uint)(e % 16)) * 2_246_822_519u % 256
+                    : (uint)e * 3_266_489_917u >> 24;
+                return "service/handler.(*Server).Handle" + name.ToString("D3", CultureInfo.InvariantCulture);
+            },
+            valid: null);
         return (list, List(arena, types, list, rows, elements, sizes, valid: null));
     }
 
