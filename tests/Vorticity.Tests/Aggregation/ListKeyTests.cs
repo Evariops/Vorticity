@@ -22,21 +22,29 @@ public sealed partial class ListKeyTests
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
-    /// <summary>Each distinct stack is a group, its rows and its sum the oracle's, on one lane and on several.</summary>
+    /// <summary>
+    /// Each distinct stack is a group, its rows and its sum the oracle's, on one lane and on up to fourteen; with the core
+    /// asked for, which a list key does not travel to (it is not carried in batches), the lanes' tables hold the groups.
+    /// </summary>
     [Theory]
-    [InlineData(1)]
-    [InlineData(4)]
-    public async Task ListsGroupByTheirElements(int degree)
+    [InlineData(1, false)]
+    [InlineData(4, false)]
+    [InlineData(8, false)]
+    [InlineData(14, false)]
+    [InlineData(8, true)]
+    [InlineData(14, true)]
+    public async Task ListsGroupByTheirElements(int degree, bool core)
     {
         Sample[] rows = Samples(7);
         await WithFileAsync(rows, degree, async file =>
         {
             Dictionary<string, (long Rows, long Total)> expected = rows.GroupBy(r => Name(r.Stack))
                 .ToDictionary(g => g.Key, g => ((long)g.Count(), g.Sum(r => r.Value)), StringComparer.Ordinal);
-            List<StackTotal> totals = await file.Scan<Sample>().GroupBy(r => r.Stack)
-                .Select(g => (g.Key, g.Count(), g.Sum(r => r.Value)))
-                .As<StackTotal>().ToRecordsAsync(Ct).ToListAsync(Ct);
+            Vorticity.Aggregation grouped = file.Scan<Sample>().GroupBy(r => r.Stack).Select(g => (g.Key, g.Count(), g.Sum(r => r.Value)));
+            grouped.Plan.Core = core;
+            List<StackTotal> totals = await grouped.As<StackTotal>().ToRecordsAsync(Ct).ToListAsync(Ct);
 
+            Assert.Null(grouped.Plan.LastRun!.Core);
             Assert.True(expected.Count > 500, $"{expected.Count} stacks");
             Assert.Equal(expected.Count, totals.Count);
             foreach (StackTotal total in totals)
@@ -77,6 +85,7 @@ public sealed partial class ListKeyTests
     [Theory]
     [InlineData(1)]
     [InlineData(4)]
+    [InlineData(14)]
     public async Task NumbersOrderAsTheirValues(int degree)
     {
         Walk[] rows = Walks(13);
@@ -114,21 +123,29 @@ public sealed partial class ListKeyTests
         });
     }
 
-    /// <summary>Two lists and a text in one key, which their numbers in indexes of their own make: the oracle's groups.</summary>
+    /// <summary>
+    /// Two lists and a text in one key, which their numbers in indexes of their own make: the oracle's groups, on up to
+    /// fourteen lanes, the core asked for and refused as a list alone refuses it.
+    /// </summary>
     [Theory]
-    [InlineData(1)]
-    [InlineData(4)]
-    public async Task TwoListsAndATextGroupTogether(int degree)
+    [InlineData(1, false)]
+    [InlineData(4, false)]
+    [InlineData(8, true)]
+    [InlineData(14, false)]
+    [InlineData(14, true)]
+    public async Task TwoListsAndATextGroupTogether(int degree, bool core)
     {
         Sample[] rows = Samples(17);
         await WithFileAsync(rows, degree, async file =>
         {
             Dictionary<string, long> expected = rows.GroupBy(r => $"{Name(r.Stack)}|{Name(r.Files)}|{r.Service}")
                 .ToDictionary(g => g.Key, g => g.Sum(r => r.Value), StringComparer.Ordinal);
-            List<TripleTotal> totals = await file.Scan<Sample>().GroupBy(r => (r.Stack, r.Files, r.Service))
-                .Select(g => (g.Key.Stack, g.Key.Files, g.Key.Service, g.Sum(r => r.Value)))
-                .As<TripleTotal>().ToRecordsAsync(Ct).ToListAsync(Ct);
+            Vorticity.Aggregation grouped = file.Scan<Sample>().GroupBy(r => (r.Stack, r.Files, r.Service))
+                .Select(g => (g.Key.Stack, g.Key.Files, g.Key.Service, g.Sum(r => r.Value)));
+            grouped.Plan.Core = core;
+            List<TripleTotal> totals = await grouped.As<TripleTotal>().ToRecordsAsync(Ct).ToListAsync(Ct);
 
+            Assert.Null(grouped.Plan.LastRun!.Core);
             Assert.Equal(expected.Count, totals.Count);
             foreach (TripleTotal total in totals)
             {
@@ -218,9 +235,14 @@ public sealed partial class ListKeyTests
         }
     }
 
-    /// <summary>A key of lists whose tables pass the question's budget goes to the scratch and comes back exact, everything given back.</summary>
-    [Fact]
-    public async Task AListKeySpillsAndEndsExact()
+    /// <summary>
+    /// A key of lists whose tables pass the question's budget goes to the scratch and comes back exact, everything given back:
+    /// the lanes' tables spill, since the governor cannot turn to a core the key does not travel to.
+    /// </summary>
+    [Theory]
+    [InlineData(4)]
+    [InlineData(14)]
+    public async Task AListKeySpillsAndEndsExact(int degree)
     {
         Sample[] rows = Samples(23, distinct: true);
         await WithPathAsync(rows, async path =>
@@ -242,7 +264,7 @@ public sealed partial class ListKeyTests
                 QueryMemoryBudget budget = new QueryMemoryBudget(large.PeakBytes / 10);
                 await using VortexSession session = VortexSession.Create(o =>
                 {
-                    o.MaxDegreeOfParallelism = 4;
+                    o.MaxDegreeOfParallelism = degree;
                     o.MemoryBudget = budget;
                     o.ScratchDirectory = scratch;
                 });
@@ -261,7 +283,8 @@ public sealed partial class ListKeyTests
                 }
 
                 AggregationRun run = grouped.Plan.LastRun!;
-                Assert.True(run.SpilledRuns + (run.Core?.SpilledParts ?? 0) > 0, $"no run written under {budget.CeilingBytes:N0} bytes of {large.PeakBytes:N0}");
+                Assert.Null(run.Core);
+                Assert.True(run.SpilledRuns > 0, $"no run written under {budget.CeilingBytes:N0} bytes of {large.PeakBytes:N0}");
                 Assert.Equal(0, budget.ReservedBytes);
                 Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
             }

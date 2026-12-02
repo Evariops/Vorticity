@@ -86,9 +86,22 @@ internal sealed class ListKeys : GroupKeys
         int node = nodes[0];
         Saw(EncodedForms.EncodingOf(arena, node));
         PrefixList list = new PrefixList(arena, node);
-        Forget();
-        RowCursor selected = new RowCursor(selection, 0, rows);
+        Meet();
+        try
+        {
+            Assign(in list, new RowCursor(selection, 0, rows), rowGroups);
+        }
+        finally
+        {
+            Leave();
+        }
 
+        return false;
+    }
+
+    /// <summary>The group of each row <paramref name="selected"/> names, its elements numbered first.</summary>
+    private void Assign(in PrefixList list, RowCursor selected, Block<int> rowGroups)
+    {
         // The row before's elements in this batch, whose views this row's are compared with: the views of another batch
         // name other buffers.
         int lastCount = 0;
@@ -136,8 +149,6 @@ internal sealed class ListKeys : GroupKeys
             lastCount = count;
             rowGroups[row] = lastGroup;
         }
-
-        return false;
     }
 
     internal override GroupKeys Fresh() => new ListKeys(_shape);
@@ -486,20 +497,24 @@ internal sealed class ListKeys : GroupKeys
         return number;
     }
 
-    /// <summary>Forgets the views of the batch before, whose buffers this batch's are not: the table rented once, cleared.</summary>
-    private void Forget()
+    /// <summary>
+    /// A table of the views the batch meets, empty: the views of the batch before name other buffers. It lives as long as
+    /// the batch, so that keys kept past their lane's pass, the parts a key of several columns lends its merge, hold none.
+    /// </summary>
+    private void Meet()
     {
-        if (_seenNumbers.Length == 0)
-        {
-            _seenViews = _account.Rent<UInt128>(MostSeen, zeroed: false);
-            _seenNumbers = _account.Rent<int>(MostSeen, zeroed: true);
-        }
-        else if (_seen > 0)
-        {
-            _seenNumbers.AsSpan().Clear();
-        }
-
+        _seenViews = _account.Rent<UInt128>(MostSeen, zeroed: false);
+        _seenNumbers = _account.Rent<int>(MostSeen, zeroed: true);
         _seen = 0;
+    }
+
+    /// <summary>The batch's table of views back to the account, the batch done.</summary>
+    private void Leave()
+    {
+        _account.Return(_seenViews);
+        _account.Return(_seenNumbers);
+        _seenViews = default;
+        _seenNumbers = default;
     }
 
     /// <summary>Two groups by their lists, element by element, each by its bytes, a value before a null and a list before the lists it starts, the null list last.</summary>
