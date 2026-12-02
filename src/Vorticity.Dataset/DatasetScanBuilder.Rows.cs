@@ -569,7 +569,7 @@ internal sealed partial class DatasetScanBuilder
         {
             ReadKind.Blocks => _dataset.ReadBlocksAsync(held.Entry, read.Blocks!, read.BlockRows, lookup, columns, cancellationToken).AsTask(),
             ReadKind.Lookup => _dataset.LookupAsync(held.Entry, lookup, columns, cancellationToken).AsTask(),
-            ReadKind.Ahead => ReadAheadAsync(held, reading!, cancellationToken),
+            ReadKind.Ahead => ReadAheadAsync(held, reading!, null, cancellationToken),
             _ => throw new InvalidOperationException($"An object read {read.Kind} is read at its turn."),
         };
 
@@ -630,12 +630,22 @@ internal sealed partial class DatasetScanBuilder
     /// <summary>The places of a take whose objects are read ahead together, at most: the rows they copy.</summary>
     private const int TakeAheadPlaces = 1 << 16;
 
+    /// <summary>An object's rows once given, which the scan has let go of: none left for its end to dispose.</summary>
+    private static readonly Task<List<RecordBatch>?> Given = Task.FromResult<List<RecordBatch>?>(null);
+
     /// <summary>
     /// The rows of a take of a few places, compacted (<see cref="TakeAheadPlaces"/> at most), its objects read ahead together,
     /// <see cref="LookupReads"/> at once, each one's rows copied, and given in the tree's order: a top's rows lie in many
     /// objects, a few each, and one object after another waited on its open, then its granules, two round trips an object,
     /// 100 for the 100 slowest of a month of requests. An object alone is read as a scan reads it.
     /// </summary>
+    /// <remarks>
+    /// The copies are the question's: counted in its account, each let go once the consumer asks for the batch after it, as
+    /// any scan's batch is valid until then. The window reads ahead the object after the one given whatever it holds, and
+    /// the others while the question's memory could grant again what the copies ahead hold: a read ahead is optional, and
+    /// one the memory has no room for waits for the consumer, the object read at its turn. Held until the take's end and
+    /// counted nowhere, the copies of a top of 5 000 rows held 4.9 GB that no budget saw.
+    /// </remarks>
     private async IAsyncEnumerable<RecordBatch> TakenAsync([EnumeratorCancellation] CancellationToken cancellationToken)
     {
         List<PositionedObject> objects = [];
@@ -660,36 +670,55 @@ internal sealed partial class DatasetScanBuilder
         using CancellationTokenSource stopped = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         using SemaphoreSlim reading = new SemaphoreSlim(LookupReads);
         List<Task<List<RecordBatch>?>> found = new List<Task<List<RecordBatch>?>>(Math.Min(objects.Count, LookupReads));
+        CopiedAhead ahead = new CopiedAhead();
+        List<RecordBatch>? giving = null;
+        int given = 0;
         try
         {
             // A window of reads ahead of the object the scan yields, the next begun as each is yielded: begun all at once,
             // a task an object waited on the semaphore, and every object's rows read ahead stayed held until their turn.
             int begun = 0;
-            for (; begun < Math.Min(LookupReads, objects.Count); begun++)
+            for (; begun < Math.Min(LookupReads, objects.Count) && MayReadAhead(begun, 0, ahead); begun++)
             {
-                found.Add(ReadAheadAsync(objects[begun], reading, stopped.Token));
+                found.Add(ReadAheadAsync(objects[begun], reading, ahead, stopped.Token));
             }
 
             for (int o = 0; o < objects.Count; o++)
             {
-                // The read this walk began, above.
-#pragma warning disable VSTHRD003
-                List<RecordBatch>? rows = await found[o].ConfigureAwait(false);
-#pragma warning restore VSTHRD003
-                foreach (RecordBatch batch in rows ?? [])
+                if (begun == o)
                 {
-                    yield return batch;
+                    // The window held back for want of memory: the object is read at its turn.
+                    found.Add(ReadAheadAsync(objects[begun++], reading, ahead, stopped.Token));
                 }
 
-                if (begun < objects.Count)
+                // The read this walk began, above.
+#pragma warning disable VSTHRD003
+                giving = await found[o].ConfigureAwait(false);
+#pragma warning restore VSTHRD003
+                found[o] = Given;
+                for (given = 0; giving is not null && given < giving.Count; given++)
                 {
-                    found.Add(ReadAheadAsync(objects[begun++], reading, stopped.Token));
+                    RecordBatch batch = giving[given];
+                    yield return batch;
+                    ahead.Release(batch);
+                }
+
+                giving = null;
+                for (; begun < objects.Count && begun <= o + LookupReads && MayReadAhead(begun, o + 1, ahead); begun++)
+                {
+                    found.Add(ReadAheadAsync(objects[begun], reading, ahead, stopped.Token));
                 }
             }
         }
         finally
         {
-            // A scan stopped or failed: the reads still on their way are called off and end, and what they found is let go.
+            // A scan stopped or failed: the batch being given and those after it, the reads still on their way called off and
+            // ended, and what they found, are let go.
+            for (int b = given; giving is not null && b < giving.Count; b++)
+            {
+                ahead.Release(giving[b]);
+            }
+
             await stopped.CancelAsync().ConfigureAwait(false);
             foreach (Task<List<RecordBatch>?> rows in found)
             {
@@ -697,7 +726,7 @@ internal sealed partial class DatasetScanBuilder
                 {
                     foreach (RecordBatch batch in await rows.ConfigureAwait(false) ?? [])
                     {
-                        batch.Dispose();
+                        ahead.Release(batch);
                     }
                 }
                 catch (Exception) when (rows.IsFaulted || rows.IsCanceled)
@@ -708,20 +737,33 @@ internal sealed partial class DatasetScanBuilder
     }
 
     /// <summary>
-    /// The rows of <paramref name="held"/> the scan keeps, read as the scan reads any object once <paramref name="reading"/>
-    /// lets one more be read, each batch that keeps a row copied, the scan's own batches being let go as it moves on.
+    /// Whether a take's read of the object <paramref name="object"/> starts now, the consumer coming to
+    /// <paramref name="next"/>: the next one always, so that its reads overlap the consumer's work; the others while the
+    /// question's memory could grant again the bytes the copies ahead hold, or always under no question's memory.
     /// </summary>
-    private async Task<List<RecordBatch>?> ReadAheadAsync(PositionedObject held, SemaphoreSlim reading, CancellationToken cancellationToken)
+    private bool MayReadAhead(int @object, int next, CopiedAhead ahead) =>
+        @object <= next || _memory is not { } memory || memory.CanGrow(ahead.Bytes);
+
+    /// <summary>
+    /// The rows of <paramref name="held"/> the scan keeps, read as the scan reads any object once <paramref name="reading"/>
+    /// lets one more be read, each batch that keeps a row copied under the question's account and counted in
+    /// <paramref name="ahead"/> when given one, the scan's own batches being let go as it moves on.
+    /// </summary>
+    private async Task<List<RecordBatch>?> ReadAheadAsync(PositionedObject held, SemaphoreSlim reading, CopiedAhead? ahead, CancellationToken cancellationToken)
     {
         await reading.WaitAsync(cancellationToken).ConfigureAwait(false);
         List<RecordBatch> kept = [];
         try
         {
+            MemoryAccount account = _account ?? MemoryAccount.Caller;
             await foreach (RecordBatch batch in RowsAsync(held, 1, cancellationToken).ConfigureAwait(false))
             {
                 if (batch.SelectedRows > 0)
                 {
-                    kept.Add(batch.View.ToOwned());
+                    RecordBatch copy = RecordBatch.Own(
+                        batch.Arena, batch.RootIndex, batch.StartRow, batch.Schema, batch.Session, batch.SelectionWords, batch.SelectedRows, account);
+                    kept.Add(copy);
+                    ahead?.Hold(copy);
                 }
             }
 
@@ -731,7 +773,7 @@ internal sealed partial class DatasetScanBuilder
         {
             foreach (RecordBatch batch in kept)
             {
-                batch.Dispose();
+                CopiedAhead.Release(ahead, batch);
             }
 
             throw;
@@ -739,6 +781,37 @@ internal sealed partial class DatasetScanBuilder
         finally
         {
             reading.Release();
+        }
+    }
+
+    /// <summary>The bytes the copies of a take's reads ahead hold, those not given yet: what its window weighs.</summary>
+    private sealed class CopiedAhead
+    {
+        private long _bytes;
+
+        /// <summary>The bytes held now.</summary>
+        internal long Bytes => Interlocked.Read(ref _bytes);
+
+        /// <summary>Counts <paramref name="copy"/>, just made, by the blocks its arena holds.</summary>
+        internal void Hold(RecordBatch copy) => Interlocked.Add(ref _bytes, copy.Arena.HeldBytes(out _));
+
+        /// <summary>Lets <paramref name="copy"/> go, and its bytes; nothing for one already let go.</summary>
+        internal void Release(RecordBatch copy) => Release(this, copy);
+
+        /// <summary>Lets <paramref name="copy"/> go, and its bytes from <paramref name="ahead"/> when it counts them.</summary>
+        internal static void Release(CopiedAhead? ahead, RecordBatch copy)
+        {
+            if (copy.IsDisposed)
+            {
+                return;
+            }
+
+            if (ahead is not null)
+            {
+                Interlocked.Add(ref ahead._bytes, -copy.Arena.HeldBytes(out _));
+            }
+
+            copy.Dispose();
         }
     }
 

@@ -27,7 +27,7 @@ public sealed class OwnedBatchBlocksTests
         BlockPool.Watch = watch;
         try
         {
-            RecordBatch owned = RecordBatch.Own(f.Arena, node, 0, null, VortexSession.Default, default, 0);
+            RecordBatch owned = RecordBatch.Own(f.Arena, node, 0, null, VortexSession.Default, default, 0, MemoryAccount.Caller);
             owned.Dispose();
         }
         finally
@@ -46,7 +46,7 @@ public sealed class OwnedBatchBlocksTests
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static WeakReference DropAnOwnedBatch(CanonicalArena source, int node) =>
-        new WeakReference(RecordBatch.Own(source, node, 0, null, VortexSession.Default, default, 0));
+        new WeakReference(RecordBatch.Own(source, node, 0, null, VortexSession.Default, default, 0, MemoryAccount.Caller));
 
     /// <summary>The bytes of the blocks given back while it watches.</summary>
     private sealed class Counting : BlockPool.IBlockWatch

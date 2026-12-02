@@ -8,6 +8,7 @@ using Vorticity.Layouts;
 using Vorticity.Scanning;
 using Vorticity.Types;
 using Vorticity.Columns;
+using Vorticity.Writing;
 
 namespace Vorticity;
 
@@ -249,18 +250,25 @@ public sealed class RecordBatch : IDisposable
 
     /// <summary>
     /// A batch that owns a copy of the rows of <paramref name="node"/>, in an arena of its own, with
-    /// the rows a filter kept when the batch came whole with a selection.
+    /// the rows a filter kept when the batch came whole with a selection, its blocks counted in <paramref name="account"/>:
+    /// <see cref="MemoryAccount.Caller"/>, counted nowhere, for a copy handed to a caller, as a delivered result is; the
+    /// question's for a copy the library holds itself and gives back, a read ahead's.
     /// </summary>
     internal static RecordBatch Own(
-        CanonicalArena source, int node, long startRow, VortexSchema? schema, VortexSession? session, ReadOnlySpan<ulong> selection, int selected)
+        CanonicalArena source, int node, long startRow, VortexSchema? schema, VortexSession? session, ReadOnlySpan<ulong> selection, int selected,
+        MemoryAccount account)
     {
         // As many records as the source holds, which a batch's copy takes about, up to the 64 a wide
-        // batch would grow to anyway: a narrow batch of many, a scan's, then costs a few hundred bytes. The copy is the
-        // caller's, counted nowhere, as a delivered result is.
-        CanonicalArena owned = OwnedArenas.Rent(Math.Clamp(source.NodeCount, 8, 64), MemoryAccount.Caller);
+        // batch would grow to anyway: a narrow batch of many, a scan's, then costs a few hundred bytes.
+        CanonicalArena owned = OwnedArenas.Rent(Math.Clamp(source.NodeCount, 8, 64), account);
         try
         {
-            int root = owned.CopyFrom(source, node);
+            // A list's rows name a window of its elements, which a batch cut from a chunk shares whole: narrowed first, on
+            // views, the copy holds the elements its rows name, as the writer's transit copy does. Copied as it came, three
+            // rows taken from a chunk of stacks copied the 24 MB of the chunk's elements, every column of every row decoded.
+            int root = ChunkCompactor.MayShareChildren(source.GetNode(node).DType)
+                ? owned.CopyFrom(owned, ChunkCompactor.Compact(owned, owned.ReferenceFrom(source, node)))
+                : owned.CopyFrom(source, node);
             RecordBatch batch = new RecordBatch(owned, root, startRow, null, owns: true) { _publicSchema = schema, Session = session };
             if (!selection.IsEmpty)
             {
@@ -751,6 +759,10 @@ public sealed class RecordBatch : IDisposable
             return _arena;
         }
     }
+
+    /// <summary>Whether the batch was disposed: what a holder that may let a batch go twice asks first.</summary>
+    internal bool IsDisposed => _disposed;
+
     /// <summary>The root node's index in <see cref="Arena"/>.</summary>
     internal int RootIndex
     {
