@@ -569,7 +569,7 @@ internal ref struct PrefixValues
     internal readonly bool Same(int left, int right)
     {
         bool valid = Value(left, out ReadOnlySpan<byte> a);
-        return valid == Value(right, out ReadOnlySpan<byte> b) && a.SequenceEqual(b);
+        return valid == Value(right, out ReadOnlySpan<byte> b) && ((_width == 0 && valid && _texts.SameView(left, right)) || a.SequenceEqual(b));
     }
 
     /// <summary>Row <paramref name="row"/>: whether it is valid, and its bytes.</summary>
