@@ -1,0 +1,757 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+using Vorticity.Arrays;
+using Vorticity.Buffers;
+using Vorticity.Compute;
+using Vorticity.Expressions;
+using Vorticity.Layouts;
+using Vorticity.Scanning;
+using Vorticity.Types;
+using Vorticity.Writing;
+
+namespace Vorticity.Aggregating;
+
+/// <summary>What a prefix group's aggregate counts: the rows or a measure's sum, over the rows through the prefix or those that end at it.</summary>
+/// <param name="Measure">The measure summed, -1 for a count of rows.</param>
+/// <param name="Ending">Whether it reads the rows whose lists end at the prefix.</param>
+internal readonly record struct PrefixAggregate(int Measure, bool Ending);
+
+/// <summary>The order of a prefix scan's groups: by an aggregate, ties broken by the prefixes from the root, the shorter first.</summary>
+/// <param name="Aggregate">The aggregate the groups are in the order of.</param>
+/// <param name="Descending">Whether the largest come first.</param>
+internal sealed record PrefixOrder(IResultNode Aggregate, bool Descending);
+
+/// <summary>
+/// The groups of <c>GroupByPrefixes</c>: every prefix of the rows' lists a group, read from the rows. The scan is cut into
+/// parts at its chunks or objects, the parts folded side by side on the session's lanes into tables of prefixes, a table a
+/// lane, the tables merged, the groups kept by the filter on groups, then delivered a batch of 64 Ki groups at a time: the
+/// key's lists, then each aggregate.
+/// </summary>
+/// <remarks>
+/// Every aggregate is exact: counts of rows, and sums of integer columns in 128 bits, delivered in 64 and checked. A key of
+/// one to three lists of text, binary or numbers, walked together: a row's lists of one length.
+/// </remarks>
+internal sealed class PrefixQuery : ResultQuery
+{
+    /// <summary>The most parts the rows are folded in, as a batch aggregator's: fixed, whatever the degree.</summary>
+    private const int FoldParts = 64;
+
+    /// <summary>The groups a result's batch holds at most.</summary>
+    private const int BatchGroups = 1 << 16;
+
+    /// <summary>The lists a key holds at most.</summary>
+    internal const int MostLists = 3;
+
+    private readonly AggregationHost _host;
+    private readonly ColumnShape[] _lists;
+    private readonly ListEnd _end;
+    private readonly ColumnShape[] _measures;
+    private readonly IResultNode[] _nodes;
+    private readonly PrefixAggregate[] _elements;
+    private readonly VortexExpr? _filter;
+    private readonly ResultFieldExpr[] _filterFields;
+    private readonly PrefixAggregate[] _filterAggregates;
+    private readonly PrefixOrder? _order;
+    private readonly PrefixAggregate _orderAggregate;
+    private readonly VortexSchema _schema;
+    private readonly long _skip;
+    private readonly long _take;
+
+    internal PrefixQuery(
+        AggregationHost host, ColumnShape[] lists, ListEnd end, IResultNode[] nodes, VortexExpr? filter, ResultFieldExpr[] filterFields, PrefixOrder? order,
+        long skip, long take)
+        : this(host, lists, end, nodes, filter, filterFields, order, null, skip, take)
+    {
+    }
+
+    private PrefixQuery(
+        AggregationHost host, ColumnShape[] lists, ListEnd end, IResultNode[] nodes, VortexExpr? filter, ResultFieldExpr[] filterFields, PrefixOrder? order,
+        VortexSchema? schema, long skip, long take)
+    {
+        _host = host;
+        _lists = lists;
+        _end = end;
+        _nodes = nodes;
+        _filter = filter;
+        _filterFields = filterFields;
+        _order = order;
+        _skip = skip;
+        _take = take;
+
+        // The measures every sum reads, once each, in the order they are met.
+        List<ColumnShape> measures = [];
+        _elements = new PrefixAggregate[nodes.Length];
+        for (int i = 0; i < nodes.Length; i++)
+        {
+            _elements[i] = nodes[i] is IKeyNode ? default : AggregateOf(nodes[i], measures);
+        }
+
+        _filterAggregates = new PrefixAggregate[filterFields.Length];
+        for (int i = 0; i < filterFields.Length; i++)
+        {
+            _filterAggregates[i] = AggregateOf(filterFields[i].Result ?? throw NotAggregate(filterFields[i].Path), measures);
+        }
+
+        _orderAggregate = order is null ? default : AggregateOf(order.Aggregate, measures);
+        _measures = [.. measures];
+        _schema = schema ?? Natural();
+    }
+
+    internal override VortexSchema Schema => _schema;
+
+    internal override VortexSession Session => _host.Source.Session;
+
+    internal override ScanCounters Counters => _host.Counters;
+
+    internal override ValueTask<ScanPlan> ExplainAsync(bool analyze, CancellationToken cancellationToken) =>
+        _host.Source.PlanAsync(Spec(), analyze, cancellationToken);
+
+    internal override ResultQuery As(VortexSchema record, Type type)
+    {
+        if (record.Count != _nodes.Length)
+        {
+            throw new VortexSchemaException(
+                $"{type.Name} has {record.Count} members and the selection {_nodes.Length} elements: a record takes the elements in order, one member each.");
+        }
+
+        for (int i = 0; i < _nodes.Length; i++)
+        {
+            VortexType natural = _schema[i].Type.NonNullable;
+            VortexType member = record[i].Type.NonNullable;
+            bool takes = natural.Kind == VortexTypeKind.List
+                ? member.Kind == VortexTypeKind.List && member.ElementType!.NonNullable.Equals(natural.ElementType!.NonNullable)
+                : member.Equals(natural);
+            if (!takes)
+            {
+                throw new VortexSchemaException(
+                    $"Element {i + 1} of the selection, {_nodes[i]}, is a column of {natural}, which member '{record[i].Name}' of {type.Name}, a column of {record[i].Type}, does not take.");
+            }
+        }
+
+        return new PrefixQuery(_host, _lists, _end, _nodes, _filter, _filterFields, _order, record, _skip, _take);
+    }
+
+    internal override ResultQuery Limit(long skip, long take)
+    {
+        (long from, long count) = Within(_skip, _take, skip, take);
+        return new PrefixQuery(_host, _lists, _end, _nodes, _filter, _filterFields, _order, _schema, from, count);
+    }
+
+    internal override IAsyncEnumerator<RecordBatch> Batches(CancellationToken cancellationToken) => RunAsync(cancellationToken).GetAsyncEnumerator(cancellationToken);
+
+    /// <summary>The scan's spec, reading the key's lists and the measures, nothing else.</summary>
+    private ScanSpec Spec()
+    {
+        FieldMaskBuilder mask = new FieldMaskBuilder();
+        foreach (ColumnShape list in _lists)
+        {
+            mask.Include(list.Column.FieldPath);
+        }
+
+        foreach (ColumnShape measure in _measures)
+        {
+            mask.Include(measure.Column.FieldPath);
+        }
+
+        ScanSpec spec = _host.Spec();
+        return spec with
+        {
+            Projection = mask.Build(),
+            KeepEncodings = false,
+            PositionsUnread = true,
+            OrderPath = null,
+            Descending = false,
+            Options = spec.Options with { Compact = false },
+        };
+    }
+
+    /// <summary>The aggregate <paramref name="node"/> stands for, its measure added to <paramref name="measures"/> when new.</summary>
+    private static PrefixAggregate AggregateOf(IResultNode node, List<ColumnShape> measures)
+    {
+        if (node is not IAggregateNode aggregate)
+        {
+            throw NotAggregate(node.ToString() ?? "a result");
+        }
+
+        bool ending = ReferenceEquals(aggregate.Filter, RowFilter.Ending);
+        if (aggregate.Filter is not null && !ending)
+        {
+            throw new NotSupportedException(
+                $"'{node}' reads a filtered group: a prefix group's aggregates read every row through the prefix, or those that end at it (g.Ending).");
+        }
+
+        if (aggregate.Kind == AggregateKind.Count && aggregate.Input is null)
+        {
+            return new PrefixAggregate(-1, ending);
+        }
+
+        if (aggregate.Kind == AggregateKind.Sum && node is AggregateNode<long> && aggregate.Input is { Kind: StorageKind.Primitive } input && input.PType.IsInteger())
+        {
+            int at = measures.FindIndex(m => m.Is(input));
+            if (at < 0)
+            {
+                at = measures.Count;
+                measures.Add(input);
+            }
+
+            return new PrefixAggregate(at, ending);
+        }
+
+        throw new NotSupportedException(
+            $"'{node}' is not an aggregate a prefix group answers: it counts its rows and sums integer columns as a long, over the rows through the prefix or those that end at it.");
+    }
+
+    private static InvalidOperationException NotAggregate(string what) =>
+        new InvalidOperationException($"'{what}' is neither the group's key nor an aggregate of it.");
+
+    /// <summary>The result's columns as a tuple's elements are named: each list of the key of its column's type, each aggregate a long.</summary>
+    private VortexSchema Natural()
+    {
+        VortexField[] fields = new VortexField[_nodes.Length];
+        for (int i = 0; i < _nodes.Length; i++)
+        {
+            fields[i] = _nodes[i] is IKeyNode key
+                ? new VortexField(TupleNames.Item(i), _lists[key.Component].Type.NonNullable)
+                : new VortexField(TupleNames.Item(i), VortexType.Int64);
+        }
+
+        return VortexSchema.Create(fields);
+    }
+
+    /// <summary>The value of <paramref name="aggregate"/> for <paramref name="node"/> of <paramref name="table"/>.</summary>
+    private static long Value(PrefixTable table, int node, PrefixAggregate aggregate)
+    {
+        if (aggregate.Measure < 0)
+        {
+            return aggregate.Ending ? table.EndingRows(node) : table.Rows(node);
+        }
+
+        Int128 sum = aggregate.Ending ? table.EndingSums(node)[aggregate.Measure] : table.Sums(node)[aggregate.Measure];
+        return sum >= long.MinValue && sum <= long.MaxValue
+            ? (long)sum
+            : throw new OverflowException($"A prefix group's sum of {sum} passes a 64-bit integer.");
+    }
+
+    private async IAsyncEnumerable<RecordBatch> RunAsync([EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        using QueryMemory memory = QueryMemory.Start(_host.Source.Session);
+        PrefixTable table;
+        _host.Begin();
+        try
+        {
+            table = await FoldAsync(memory, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _host.End();
+        }
+
+        MemoryAccount account = QueryMemory.AccountOf(memory);
+        CanonicalArena arena = new CanonicalArena(GroupBatches.ResultNodes(_nodes.Length) + 8, account);
+        StructStore? store = null;
+        Block<int> kept = default;
+        RecordBatch? current = null;
+        try
+        {
+            int count = Keep(table, memory, account, ref kept, cancellationToken);
+            if (_order is not null)
+            {
+                Order(table, kept.AsSpan(0, count), memory, cancellationToken);
+            }
+
+            long from = Math.Min(_skip, count);
+            long until = _take == long.MaxValue ? count : Math.Min(count, from + _take);
+            store = (StructStore)ColumnStores.Create(VortexTypes.ToDType(_schema, new DTypeArena()), account, _host.Source.Session.Options.Extensions);
+            for (long first = from; first < until; first += BatchGroups)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                int n = (int)Math.Min(BatchGroups, until - first);
+                store.Truncate(0);
+                Build(table, store, kept.AsSpan((int)first, n));
+                current?.Dispose();
+                arena.ResetKeepingBlocks();
+                current = RecordBatch.Over(arena, store.Build(arena, n), first - from, current);
+                yield return current;
+            }
+        }
+        finally
+        {
+            current?.Dispose();
+            Blocks.Return(memory, kept);
+            store?.Release();
+            arena.Reset();
+            table.Release();
+        }
+    }
+
+    /// <summary>The table of every part's rows: the parts folded side by side on the session's lanes, a table a lane, the tables merged.</summary>
+    private async ValueTask<PrefixTable> FoldAsync(QueryMemory memory, CancellationToken cancellationToken)
+    {
+        ScanSpec spec = Spec().Under(memory);
+        VortexSession session = _host.Source.Session;
+        int degree = spec.Options.DegreeOfParallelism > 0 ? spec.Options.DegreeOfParallelism : session.Options.MaxDegreeOfParallelism;
+        RowRange[] ranges = degree > 1 && spec.Take is null
+            ? await AggregationPartials.RowPartsAsync(_host.Source, spec, FoldParts, cancellationToken).ConfigureAwait(false)
+            : [];
+        Stack<PrefixTable> free = new Stack<PrefixTable>();
+        List<PrefixTable> made = [];
+        try
+        {
+            if (ranges.Length <= 1)
+            {
+                PrefixTable alone = new PrefixTable(_measures.Length, memory);
+                made.Add(alone);
+                await FoldPartAsync(alone, spec, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                ScanSpec lane = spec with { Options = spec.Options with { DegreeOfParallelism = 1 } };
+                await Execution.Lanes.ForAsync(
+                    session.Lanes,
+                    ranges.Length,
+                    Math.Min(degree, ranges.Length),
+                    async (i, token) =>
+                    {
+                        PrefixTable? table;
+                        lock (free)
+                        {
+                            if (!free.TryPop(out table))
+                            {
+                                table = new PrefixTable(_measures.Length, memory);
+                                made.Add(table);
+                            }
+                        }
+
+                        try
+                        {
+                            await FoldPartAsync(table, lane with { Rows = ranges[i] }, token).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            lock (free)
+                            {
+                                free.Push(table);
+                            }
+                        }
+                    },
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            // Each table folded into the first and given back as it is: the others' prefixes found in it by their paths.
+            PrefixTable merged = made[0];
+            while (made.Count > 1)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                PrefixTable next = made[^1];
+                merged.Merge(next);
+                made.RemoveAt(made.Count - 1);
+                next.Release();
+            }
+
+            made.Clear();
+            return merged;
+        }
+        catch
+        {
+            foreach (PrefixTable table in made)
+            {
+                table.Release();
+            }
+
+            throw;
+        }
+    }
+
+    private async ValueTask FoldPartAsync(PrefixTable table, ScanSpec spec, CancellationToken cancellationToken)
+    {
+        Folder folder = new Folder(this);
+        try
+        {
+            await foreach (RecordBatch batch in _host.Source.Rows.BatchesAsync(spec, _host.Counters).WithCancellation(cancellationToken).ConfigureAwait(false))
+            {
+                folder.Fold(table, batch);
+            }
+        }
+        finally
+        {
+            folder.Release();
+        }
+    }
+
+    /// <summary>What a lane folds its batches with: the measures of a batch widened to 64 bits, and the bytes of an element of the path.</summary>
+    private sealed class Folder(PrefixQuery query)
+    {
+        private ScratchBlock<long> _values;
+        private ScratchBlock<byte> _composed;
+
+        internal void Release()
+        {
+            Scratch.Return(ref _values);
+            Scratch.Return(ref _composed);
+        }
+
+        /// <summary>Folds each row the batch selects into every prefix of its lists.</summary>
+        internal void Fold(PrefixTable table, RecordBatch batch)
+        {
+            CanonicalArena arena = batch.Arena;
+            int rows = batch.RowCount;
+            ColumnShape[] lists = query._lists;
+            PrefixList first = new PrefixList(arena, FilterEvaluator.Resolve(arena, batch.RootIndex, lists[0].Field, rows));
+            PrefixList second = lists.Length > 1 ? new PrefixList(arena, FilterEvaluator.Resolve(arena, batch.RootIndex, lists[1].Field, rows)) : default;
+            PrefixList third = lists.Length > 2 ? new PrefixList(arena, FilterEvaluator.Resolve(arena, batch.RootIndex, lists[2].Field, rows)) : default;
+
+            // The measures, each widened to 64 bits once a batch, row by row, a null as nothing added.
+            ColumnShape[] measures = query._measures;
+            int width = measures.Length;
+            Scratch.Grow(ref _values, Math.Max(1, rows * width));
+            Span<long> values = _values.AsSpan(0, Math.Max(1, rows * width));
+            for (int m = 0; m < width; m++)
+            {
+                Measure(arena, FilterEvaluator.Resolve(arena, batch.RootIndex, measures[m].Field, rows), measures[m].PType, values, m, width, rows);
+            }
+
+            ReadOnlySpan<ulong> selection = batch.SelectionWords;
+            for (int r = 0; r < rows; r++)
+            {
+                if (!selection.IsEmpty && ((selection[r >> 6] >> (r & 63)) & 1) == 0)
+                {
+                    continue;
+                }
+
+                FoldRow(table, values.Slice(r * width, width), first.Range(r), lists.Length > 1 ? second.Range(r) : default, lists.Length > 2 ? third.Range(r) : default, in first, in second, in third, lists.Length);
+            }
+        }
+
+        private void FoldRow(
+            PrefixTable table, ReadOnlySpan<long> values, (int Start, int Count) range0, (int Start, int Count) range1, (int Start, int Count) range2,
+            in PrefixList first, in PrefixList second, in PrefixList third, int lists)
+        {
+            int count = range0.Count;
+            if ((lists > 1 && range1.Count != count) || (lists > 2 && range2.Count != count))
+            {
+                throw new VortexSchemaException(
+                    $"A prefix group's lists are walked together, element by element: a row holds lists of {count}, {range1.Count} and {range2.Count} elements.");
+            }
+
+            table.Fold(0, values, ends: count == 0);
+            bool last = query._end == ListEnd.Last;
+            int node = 0;
+            for (int d = 0; d < count; d++)
+            {
+                int at = last ? count - 1 - d : d;
+                bool valid0 = first.Element(range0.Start + at, out ReadOnlySpan<byte> bytes0);
+                ReadOnlySpan<byte> bytes1 = default;
+                ReadOnlySpan<byte> bytes2 = default;
+                bool valid1 = lists > 1 && second.Element(range1.Start + at, out bytes1);
+                bool valid2 = lists > 2 && third.Element(range2.Start + at, out bytes2);
+                int size = PrefixTable.Composer.Size(bytes0.Length)
+                    + (lists > 1 ? PrefixTable.Composer.Size(bytes1.Length) : 0)
+                    + (lists > 2 ? PrefixTable.Composer.Size(bytes2.Length) : 0);
+                Scratch.Grow(ref _composed, size);
+                PrefixTable.Composer composer = new PrefixTable.Composer(_composed.AsSpan(0, size));
+                composer.Add(valid0, bytes0);
+                if (lists > 1)
+                {
+                    composer.Add(valid1, bytes1);
+                }
+
+                if (lists > 2)
+                {
+                    composer.Add(valid2, bytes2);
+                }
+
+                node = table.Child(node, composer.Written);
+                table.Fold(node, values, ends: d == count - 1);
+            }
+        }
+    }
+
+    /// <summary>Widens measure <paramref name="m"/> of every row to 64 bits into its place of <paramref name="into"/>, a null as 0.</summary>
+    private static void Measure(CanonicalArena arena, int node, PType ptype, Span<long> into, int m, int width, int rows)
+    {
+        int canonical = EncodedForms.Canonical(arena, node);
+        ReadOnlySpan<ulong> validity = ArenaWords.Validity(arena, canonical);
+        ReadOnlySpan<byte> bytes = arena.GetNode(canonical).Values.Span;
+        switch (ptype)
+        {
+            case PType.I8: Widen<sbyte>(bytes, validity, into, m, width, rows); break;
+            case PType.I16: Widen<short>(bytes, validity, into, m, width, rows); break;
+            case PType.I32: Widen<int>(bytes, validity, into, m, width, rows); break;
+            case PType.U8: Widen<byte>(bytes, validity, into, m, width, rows); break;
+            case PType.U16: Widen<ushort>(bytes, validity, into, m, width, rows); break;
+            case PType.U32: Widen<uint>(bytes, validity, into, m, width, rows); break;
+            case PType.U64: Widen<ulong>(bytes, validity, into, m, width, rows); break;
+            default: Widen<long>(bytes, validity, into, m, width, rows); break;
+        }
+    }
+
+    private static void Widen<T>(ReadOnlySpan<byte> bytes, ReadOnlySpan<ulong> validity, Span<long> into, int m, int width, int rows)
+        where T : unmanaged, IBinaryInteger<T>
+    {
+        ReadOnlySpan<T> values = MemoryMarshal.Cast<byte, T>(bytes)[..rows];
+        for (int r = 0; r < rows; r++)
+        {
+            bool valid = validity.IsEmpty || ((validity[r >> 6] >> (r & 63)) & 1) != 0;
+            into[(r * width) + m] = valid ? long.CreateChecked(values[r]) : 0;
+        }
+    }
+
+    /// <summary>
+    /// The nodes the filter on groups keeps, the root, the empty prefix, first, in the order the table made them, into
+    /// <paramref name="kept"/>: their number. The filter is judged a window of nodes at a time, over a batch of the
+    /// aggregates it reads.
+    /// </summary>
+    private int Keep(PrefixTable table, QueryMemory memory, MemoryAccount account, ref Block<int> kept, CancellationToken cancellationToken)
+    {
+        int groups = table.Count;
+        kept = Blocks.Rent<int>(memory, groups, "prefix groups");
+        if (_filter is null)
+        {
+            for (int g = 0; g < groups; g++)
+            {
+                kept[g] = g;
+            }
+
+            return groups;
+        }
+
+        VortexField[] fields = new VortexField[_filterFields.Length];
+        for (int i = 0; i < fields.Length; i++)
+        {
+            fields[i] = new VortexField(_filterFields[i].Path, _filterFields[i].Result!.Column(_filterFields[i].Path, []).Type);
+        }
+
+        StructStore store = (StructStore)ColumnStores.Create(VortexTypes.ToDType(VortexSchema.Create(fields), new DTypeArena()), account, _host.Source.Session.Options.Extensions);
+        CanonicalArena arena = new CanonicalArena(GroupBatches.ResultNodes(fields.Length), account);
+        FilterEvaluator evaluator = new FilterEvaluator(_filter);
+        ScratchBlock<byte> states = default;
+        try
+        {
+            Scratch.Grow(ref states, Math.Min(BatchGroups, groups));
+            int count = 0;
+            for (int first = 0; first < groups; first += BatchGroups)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                int n = Math.Min(BatchGroups, groups - first);
+                store.Truncate(0);
+                for (int f = 0; f < fields.Length; f++)
+                {
+                    FixedStore column = (FixedStore)store.Children[f];
+                    for (int g = first; g < first + n; g++)
+                    {
+                        column.Append(Value(table, g, _filterAggregates[f]));
+                    }
+                }
+
+                arena.ResetKeepingBlocks();
+                int root = store.Build(arena, n);
+                evaluator.Evaluate(arena, root, n, states.AsSpan(0, n));
+                for (int i = 0; i < n; i++)
+                {
+                    if (states[i] == Trilean.True)
+                    {
+                        kept[count++] = first + i;
+                    }
+                }
+            }
+
+            return count;
+        }
+        finally
+        {
+            Scratch.Return(ref states);
+            store.Release();
+            arena.Reset();
+        }
+    }
+
+    /// <summary>
+    /// Puts <paramref name="nodes"/> in the order's: by the aggregate, ties broken by the prefixes themselves, element by
+    /// element from the root, a prefix before those it starts, so that the order is the same however the lanes met them.
+    /// </summary>
+    private void Order(PrefixTable table, Span<int> nodes, QueryMemory memory, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        Block<long> values = Blocks.Rent<long>(memory, table.Count, "order of prefix groups");
+        try
+        {
+            foreach (int node in nodes)
+            {
+                values[node] = Value(table, node, _orderAggregate);
+            }
+
+            PathOrder order = new PathOrder(table, values, _order!.Descending, _lists.Length);
+            try
+            {
+                nodes.Sort(order);
+            }
+            finally
+            {
+                order.Release();
+            }
+        }
+        finally
+        {
+            Blocks.Return(memory, values);
+        }
+    }
+
+    /// <summary>
+    /// The order of nodes by a value a node, then by their paths from the root, element by element: each list's element in
+    /// turn, a null first, then by its bytes.
+    /// </summary>
+    private sealed class PathOrder(PrefixTable table, Block<long> values, bool descending, int lists) : IComparer<int>
+    {
+        private ScratchBlock<int> _left;
+        private ScratchBlock<int> _right;
+
+        public int Compare(int x, int y)
+        {
+            if (x == y)
+            {
+                return 0;
+            }
+
+            int byValue = values[x].CompareTo(values[y]);
+            if (byValue != 0)
+            {
+                return descending ? -byValue : byValue;
+            }
+
+            ReadOnlySpan<int> left = Path(x, ref _left);
+            ReadOnlySpan<int> right = Path(y, ref _right);
+            int common = Math.Min(left.Length, right.Length);
+            for (int i = 0; i < common; i++)
+            {
+                ReadOnlySpan<byte> a = table.Element(left[i]);
+                ReadOnlySpan<byte> b = table.Element(right[i]);
+                for (int c = 0; c < lists; c++)
+                {
+                    bool validA = PrefixTable.Component(a, c, out ReadOnlySpan<byte> bytesA);
+                    bool validB = PrefixTable.Component(b, c, out ReadOnlySpan<byte> bytesB);
+                    int byElement = validA != validB ? (validA ? 1 : -1) : bytesA.SequenceCompareTo(bytesB);
+                    if (byElement != 0)
+                    {
+                        return byElement;
+                    }
+                }
+            }
+
+            return left.Length.CompareTo(right.Length);
+        }
+
+        /// <summary>The nodes from the root's child down to <paramref name="node"/>.</summary>
+        private ReadOnlySpan<int> Path(int node, ref ScratchBlock<int> scratch)
+        {
+            int depth = 0;
+            for (int at = node; at > 0; at = table.Parent(at))
+            {
+                depth++;
+            }
+
+            Scratch.Grow(ref scratch, Math.Max(1, depth));
+            Span<int> path = scratch.AsSpan(0, depth);
+            int i = depth;
+            for (int at = node; at > 0; at = table.Parent(at))
+            {
+                path[--i] = at;
+            }
+
+            return path;
+        }
+
+        internal void Release()
+        {
+            Scratch.Return(ref _left);
+            Scratch.Return(ref _right);
+        }
+    }
+
+    /// <summary>Appends a row a node of <paramref name="nodes"/> to the result's columns: the key's lists, then each aggregate.</summary>
+    private void Build(PrefixTable table, StructStore store, ReadOnlySpan<int> nodes)
+    {
+        ScratchBlock<int> path = default;
+        try
+        {
+            for (int c = 0; c < _nodes.Length; c++)
+            {
+                ColumnStore column = store.Children[c];
+                if (_nodes[c] is IKeyNode key)
+                {
+                    ListStore list = (ListStore)column;
+                    foreach (int node in nodes)
+                    {
+                        // The path from the node up to the root, the node first: a prefix from the list's last end is in the
+                        // list's own order that way, one from its first end the other way round.
+                        int depth = 0;
+                        for (int at = node; at > 0; at = table.Parent(at))
+                        {
+                            depth++;
+                        }
+
+                        Scratch.Grow(ref path, Math.Max(1, depth));
+                        Span<int> walk = path.AsSpan(0, depth);
+                        int i = 0;
+                        for (int at = node; at > 0; at = table.Parent(at))
+                        {
+                            walk[i++] = at;
+                        }
+
+                        if (_end == ListEnd.First)
+                        {
+                            walk.Reverse();
+                        }
+
+                        list.BeginList();
+                        foreach (int at in walk)
+                        {
+                            AppendElement(list.Elements, table.Element(at), key.Component);
+                        }
+
+                        list.EndList();
+                    }
+                }
+                else
+                {
+                    FixedStore values = (FixedStore)column;
+                    PrefixAggregate aggregate = _elements[c];
+                    foreach (int node in nodes)
+                    {
+                        values.Append(Value(table, node, aggregate));
+                    }
+                }
+            }
+        }
+        finally
+        {
+            Scratch.Return(ref path);
+        }
+    }
+
+    /// <summary>Appends component <paramref name="component"/> of a node's element to a list's elements.</summary>
+    private static void AppendElement(ColumnStore elements, ReadOnlySpan<byte> element, int component)
+    {
+        if (!PrefixTable.Component(element, component, out ReadOnlySpan<byte> bytes))
+        {
+            elements.AppendNull();
+            return;
+        }
+
+        switch (elements)
+        {
+            case VarBinStore text:
+                text.Append(bytes);
+                break;
+            case FixedStore numbers:
+                numbers.AppendBytes(bytes);
+                break;
+            default:
+                throw new NotSupportedException($"A prefix group's list of {elements.DType} is not delivered: a key's lists hold text, binary or numbers.");
+        }
+    }
+}

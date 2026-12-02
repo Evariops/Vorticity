@@ -26,11 +26,17 @@ internal sealed class RowFilter
     /// <summary>A filter no row passes: a predicate that keeps none, or one asked to be true and not true.</summary>
     internal static readonly RowFilter Nothing = new RowFilter([], nothing: true);
 
-    private RowFilter(RowCondition[] conditions, bool nothing)
+    /// <summary>
+    /// The rows of a prefix group whose lists end at its prefix (<c>g.Ending</c>): no condition on their columns, but on
+    /// where their lists end, which only a group by prefixes reads; any other aggregation refuses it.
+    /// </summary>
+    internal static readonly RowFilter Ending = new RowFilter([], nothing: false, key: "ending at the prefix");
+
+    private RowFilter(RowCondition[] conditions, bool nothing, string? key = null)
     {
         Conditions = conditions;
         IsNothing = nothing;
-        Key = nothing ? "nothing" : string.Join(" and ", Array.ConvertAll(conditions, c => c.Key));
+        Key = key ?? (nothing ? "nothing" : string.Join(" and ", Array.ConvertAll(conditions, c => c.Key)));
     }
 
     /// <summary>The conditions, each once, in the order of their keys.</summary>
@@ -49,6 +55,11 @@ internal sealed class RowFilter
     /// <exception cref="InvalidOperationException">The predicate compares a result: a filtered group filters rows.</exception>
     internal static RowFilter? And(RowFilter? filter, Predicate predicate, bool holds)
     {
+        if (ReferenceEquals(filter, Ending))
+        {
+            throw new NotSupportedException("A prefix group's ending rows are not filtered further: g.Ending reads every row whose lists end at the prefix.");
+        }
+
         if (predicate.IsAll)
         {
             // Every row is true: no condition, or, not true, no row.

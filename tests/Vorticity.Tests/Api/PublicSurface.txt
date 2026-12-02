@@ -1014,6 +1014,7 @@ Vorticity:     method Sym<ulong> Sum(Func<Probe<TRecord>, Sym<Nullable<ushort>>>
 Vorticity:     method Sym<ulong> Sum(Func<Probe<TRecord>, Sym<byte>>)
 Vorticity:     method Sym<ulong> Sum(Func<Probe<TRecord>, Sym<uint>>)
 Vorticity:     method Sym<ulong> Sum(Func<Probe<TRecord>, Sym<ushort>>)
+Vorticity:     property Group<TRecord, TKey> Ending { get; }
 Vorticity:     property TKey Key { get; }
 Vorticity: enum Vorticity.GroupCoreReason
 Vorticity:     const GroupCoreReason Asked = 1
@@ -1466,6 +1467,10 @@ Vorticity:     method void BeginList()
 Vorticity:     method void EndList()
 Vorticity:     property ColumnsBuilder<TRecord> Elements { get; }
 Vorticity:     property int Count { get; }
+Vorticity: enum Vorticity.ListEnd
+Vorticity:     const ListEnd First = 0
+Vorticity:     const ListEnd Last = 1
+Vorticity:     field int value__
 Vorticity: ref struct Vorticity.MapColumns<TKey, TValue>
 Vorticity:     method bool IsValid(int)
 Vorticity:     property Column<TKey> Keys { get; }
@@ -1928,6 +1933,14 @@ Vorticity:     method bool op_True(Predicate)
 Vorticity:     method string ToString()
 Vorticity:     property Predicate All { get; }
 Vorticity:     property Predicate None { get; }
+Vorticity: sealed class Vorticity.PrefixedScan<TRecord, TKey>
+Vorticity:     method Aggregation Select(Func<Group<TRecord, TKey>, ITuple>)
+Vorticity:     method Aggregation<T> Select<T>(Func<Group<TRecord, TKey>, Sym<T>>)
+Vorticity:     method PrefixedScan<TRecord, TKey> OrderBy(Func<Group<TRecord, TKey>, Sym<long>>)
+Vorticity:     method PrefixedScan<TRecord, TKey> OrderByDescending(Func<Group<TRecord, TKey>, Sym<long>>)
+Vorticity:     method PrefixedScan<TRecord, TKey> Skip(int)
+Vorticity:     method PrefixedScan<TRecord, TKey> Take(int)
+Vorticity:     method PrefixedScan<TRecord, TKey> Where(Func<Group<TRecord, TKey>, Predicate>)
 Vorticity: struct Vorticity.Probe<TRecord>
 Vorticity:     method Probe<TNested> Struct<TNested>(int)
 Vorticity:     method Sym<T> Column<T>(int)
@@ -2030,6 +2043,8 @@ Vorticity:     method GroupedScan<TRecord, TKey> GroupBy<TKey>(Func<Probe<TRecor
 Vorticity:     method IAsyncEnumerable<RecordBatch> ToBatchesAsync(CancellationToken = default)
 Vorticity:     method IAsyncEnumerable<TRecord> ToRecordsAsync(CancellationToken = default)
 Vorticity:     method KeyCursorBuilder<TKey> Keys<TKey>(Func<Probe<TRecord>, Sym<TKey>>)
+Vorticity:     method PrefixedScan<TRecord, Sym<ReadOnlyMemory<T>>> GroupByPrefixes<T>(Func<Probe<TRecord>, Sym<ReadOnlyMemory<T>>>, ListEnd = default)
+Vorticity:     method PrefixedScan<TRecord, TKey> GroupByPrefixes<TKey>(Func<Probe<TRecord>, TKey>, ListEnd = default)
 Vorticity:     method Projection Select(Func<Probe<TRecord>, ITuple>)
 Vorticity:     method Projection<T> Select<T>(Func<Probe<TRecord>, Sym<T>>)
 Vorticity:     method Scan<TRecord> OrderBy<TKey>(Func<Probe<TRecord>, Sym<TKey>>)
