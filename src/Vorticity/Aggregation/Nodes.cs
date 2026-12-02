@@ -313,6 +313,8 @@ internal sealed class ChosenColumnNode<T> : ResultNode<T>, IChosenColumn
 /// <summary>A component of a group's key, delivered as a result.</summary>
 internal interface IKeyNode
 {
+    /// <summary>The component of the key it delivers, from 0.</summary>
+    int Component { get; }
 }
 
 internal sealed class KeyNode<T> : ResultNode<T>, IKeyNode

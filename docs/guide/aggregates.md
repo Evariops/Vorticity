@@ -201,6 +201,48 @@ until the record reads it. It is read through a record, `As<TRecord>()` or `Aggr
 is a column of the result rather than one value. A `Where` after the group by can test it, `IsNull` say; an
 `OrderBy` cannot, a list and a variant having no order.
 
+## Prefixes of a list
+
+`GroupByPrefixes(r => list, end)` puts each row in every prefix of its list: the empty one, every row's, then one
+element more at a time up to the whole list. `end` says which end the prefixes start from. A profile's stack is
+written from its leaf to its root, so `ListEnd.Last` groups it by its paths from the root, and the result is a flame
+graph:
+
+```csharp
+List<FlameNode> nodes = await file.Scan<Sample>()
+    .Where(r => r.Service == "checkout")
+    .GroupByPrefixes(r => r.Stack, ListEnd.Last)
+    .Where(g => g.Sum(r => r.Value) >= floor)
+    .Select(g => (g.Key, g.Count(), g.Sum(r => r.Value), g.Ending.Sum(r => r.Value)))
+    .As<FlameNode>().ToRecordsAsync().ToListAsync();
+
+[VortexRecord]
+public partial record struct Sample(string Service, string[] Stack, long Value);
+
+[VortexRecord]
+public partial record struct FlameNode(ReadOnlyMemory<string> Path, long Rows, long Total, long Self);
+```
+
+`g.Key` is the prefix, delivered in the list's own order: a stack `[leaf, mid, root]` lies in `[root]`,
+`[mid, root]` and `[leaf, mid, root]`. A group's aggregates read the rows through its prefix, its total. `g.Ending`
+reads the rows whose list ends there, its self value. A row with an empty list ends at the empty prefix.
+
+A key can be several lists walked together, `r => (r.Stack, r.StackFiles)`: an element of the path is then the
+pair of elements of one rank, so a function in two files is two frames. Each list is delivered under its own name,
+`g.Key.Stack` and `g.Key.StackFiles`. The lists of a row must have the same length, or the query throws
+`VortexSchemaException` when it runs.
+
+The aggregates are counts of rows and sums of integer columns, delivered as a `long`, exact whatever the degree.
+Any other aggregate, and a filtered group, throw `NotSupportedException` when the query is built. `Where` keeps the
+groups whose aggregates pass it, each judged on its own: a path that reaches a floor keeps its parents, whose
+totals are larger. `OrderByDescending(g => g.Sum(r => r.Value)).Take(100)` gives the hundred heaviest paths, ties
+broken by the paths themselves, so the answer is the same bits on one lane or many. Without an order, the groups
+come in no promised order.
+
+The memory is one node per distinct prefix met: its element's bytes, a parent, and its states, all under the
+question's memory. It follows the distinct paths, not the rows: stacks that repeat share their nodes, and a million
+rows of a few thousand stacks make a tree of a few thousand nodes.
+
 ## Points in order
 
 ```csharp

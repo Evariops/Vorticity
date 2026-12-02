@@ -737,6 +737,40 @@ state of a variable size, numbers its rows, and takes no parts and no estimate. 
 come side by side, a range of them is folded a stretch at a time: the points that each come at or after
 the one before them, order and value, found four a vector, move the run's last point and nothing else.
 
+### 5.11 Prefixes of a list
+
+`GroupByPrefixes(r => l, end)` is the first grouping set: a `ROLLUP` along a list. A row lies in every prefix of
+its list, the empty one and the whole list included, counted from `ListEnd.First` or `ListEnd.Last`; a tuple of
+lists, two or three, is walked together, an element of the path the tuple of their elements of one rank, and a row
+whose lists differ in length throws `VortexSchemaException`. `g.Key` is the prefix, each list delivered in its own
+order. The group's aggregates read the rows through the prefix, and `g.Ending`'s the rows whose lists end at it.
+`RowFilter.Ending` marks those: no condition on a column but on where a list ends, which only this query reads, so
+`AggregationPlan` refuses it anywhere else, and a filtered group takes no `Ending`.
+
+The prefixes are a tree, a node each. A node is found by its parent and its element's bytes, in an open-addressing
+table over a hash chained from the parent's, `XxHash3` of the element seeded with the parent's hash: the hash of a
+node depends on its path alone, so two tables of the same paths hash their nodes alike and a merge finds a node
+without rehashing its path. Every probe compares the parent and the bytes: no collision merges two prefixes. An
+element's bytes, for each list of the key, are its validity, its length and its bytes, end to end in one block of
+the pool. A node holds the rows through it and those that end at it, and the exact sums of each measure over both
+in 128 bits; a measure is widened to 64 bits once a batch.
+
+The scan is cut into parts at its chunks or objects, as an aggregation's ranges are; the parts are folded on the
+session's lanes, a table a lane that takes the next part as it finishes one, and the tables merge into the first,
+each one's nodes in the order it made them, a parent before its children, each found by its parent's node in the
+merged table and its element. Every array is a block under the question's memory. The answer is the same at every
+degree: the sums are exact, and an order breaks its ties by the prefixes from the root, element by element, a
+prefix before those it starts.
+
+What follows the group by is the query's own: `Where` over its aggregates, one `OrderBy` or `OrderByDescending`
+of an aggregate, then `Skip` and `Take`, in that order. The aggregates are counts and integer sums as a `long`; an
+`OverflowException` reports a sum past it. The result is delivered a batch of 65 536 groups at a time, a node's
+lists rebuilt by walking up its parents.
+
+Not in it yet, and said so: parts and estimates of it (`PartsAsync`, `PartialAsync`, `EstimateAsync` throw
+`NotSupportedException`), a spill of its nodes to disk, and an order by the key. The tree's memory follows the
+distinct prefixes, not the rows.
+
 ## 6. After the group by
 
 ### 6.1 Results: `Select`
@@ -1383,7 +1417,7 @@ early](#24-stopping-early) describes.
 | an implicit order of groups | it used to change with the writer's encodings, so an order is asked for ([order](#63-order-orderby-thenby)). Without one, the order is not defined. At one lane the groups come in the order they were first met, and at more, in the merge's order: the largest lane's, then the others' as they merged in, or part by part of the key space, the parts cut by a hash seeded once per process, so two runs of a query in one process cut them alike. The repository's tests run with an internal switch that shuffles it, the same way for a process, so no test relies on it |
 | the same bits for a custom aggregator whose merge is not associative | every native aggregate gives the same bits whatever the caches' capacity, α and the order its states merge in ([how it is tested](#13-how-it-is-tested)), its consolidation made of merges alone. A merge that is not associative depends on that order, as it already depends on the order of the merges at more than one lane |
 | a switch to plain float sums | the reproducible sum costs nothing measurable on a pass over runs or a sorted key, a fifth more on a group by keyed row by row, and a third more at a million groups, whose 32 bytes per group leave the cache. It is more accurate, and a second semantics would be a second test matrix |
-| grouping sets | later, as operators of the same pipeline |
+| grouping sets | later, as operators of the same pipeline; the first is a `ROLLUP` along a list ([5.11](#511-prefixes-of-a-list)) |
 | parts of an exact distinct count | its states are the values themselves, as many as the rows at worst; an approximate distinct count takes parts ([5.8](#58-parts-of-a-question-merged)) |
 
 ## 13. How it is tested

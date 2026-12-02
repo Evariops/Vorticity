@@ -38,6 +38,17 @@ public readonly struct Group<TRecord, TKey>
     internal RowFilter? Filter => _filter;
 
     /// <summary>
+    /// For a group of <c>GroupByPrefixes</c>, the rows whose lists end at its prefix, with the group's aggregates: where the
+    /// group's own rows are those whose lists pass through it. A stack's leaf frame is the group of its whole path, and
+    /// <c>g.Ending.Sum(r =&gt; r.Value)</c> the self value a flame graph gives a frame, <c>g.Sum(r =&gt; r.Value)</c> its total.
+    /// </summary>
+    /// <exception cref="NotSupportedException">The group is filtered already.</exception>
+    /// <remarks>An aggregate of it in any other aggregation than a group by prefixes throws <see cref="InvalidOperationException"/>.</remarks>
+    public Group<TRecord, TKey> Ending => _filter is null
+        ? new Group<TRecord, TKey>(_binding, Key, RowFilter.Ending)
+        : throw new NotSupportedException("A filtered group has no ending rows: g.Ending reads every row whose lists end at the prefix.");
+
+    /// <summary>
     /// The group's rows where <paramref name="predicate"/> is true, with every aggregate, and its key:
     /// SQL's <c>FILTER (WHERE …)</c>. Two of them keep the rows both keep.
     /// </summary>

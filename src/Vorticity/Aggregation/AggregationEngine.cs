@@ -26,6 +26,9 @@ internal sealed class AggregationPlan
         {
             switch (node)
             {
+                case IAggregateNode { Filter: { } filter } when ReferenceEquals(filter, RowFilter.Ending):
+                    throw new InvalidOperationException(
+                        $"'{node}' reads the rows whose lists end at a prefix, which only a group by prefixes has: GroupByPrefixes(…).Select(g => g.Ending.Count()).");
                 case IAggregateNode aggregate:
                     Add(aggregates, aggregate);
                     break;
