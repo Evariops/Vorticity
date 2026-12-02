@@ -388,7 +388,7 @@ internal sealed class ListKeys : GroupKeys
         ulong hash = 0;
         foreach (int number in numbers)
         {
-            hash = MergeHash.Of(hash, number < 0 ? NullHash : _elementHashes[number], MergeHash.Seed);
+            hash = Fold(hash, number < 0 ? NullHash : _elementHashes[number]);
         }
 
         return MergeHash.Of(hash, (ulong)numbers.Length, MergeHash.Seed);
@@ -401,11 +401,17 @@ internal sealed class ListKeys : GroupKeys
         ulong hash = 0;
         foreach (int number in numbers)
         {
-            hash = MergeHash.Of(hash, number < 0 ? NullHash : MergeHash.Of(_elements.KeyOf(number), seed), seed);
+            hash = Fold(hash, number < 0 ? NullHash : MergeHash.Of(_elements.KeyOf(number), seed));
         }
 
         return MergeHash.Of(hash, (ulong)numbers.Length, seed);
     }
+
+    /// <summary>
+    /// One element's hash folded into its list's: a rotation, so that the order counts, and a product. The elements' hashes are
+    /// mixed already, and the list's is mixed once at its end, where two mixes an element took a fifth of a stack key's time.
+    /// </summary>
+    private static ulong Fold(ulong hash, ulong element) => (System.Numerics.BitOperations.RotateLeft(hash, 23) ^ element) * 0x9E3779B97F4A7C15;
 
     /// <summary>Group <paramref name="group"/>'s numbers as <paramref name="into"/> numbers its elements, into <paramref name="scratch"/>.</summary>
     private ReadOnlySpan<int> Translated(int group, ListKeys into, ref ScratchBlock<int> scratch)
