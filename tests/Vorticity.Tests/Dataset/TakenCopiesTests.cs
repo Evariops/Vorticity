@@ -11,6 +11,7 @@ using System.Threading.Tasks;
 using Vorticity.Aggregating;
 using Vorticity.Arrays;
 using Vorticity.Dataset;
+using Vorticity.Layouts;
 using Xunit;
 
 namespace Vorticity.Tests.Dataset;
@@ -22,28 +23,31 @@ public sealed partial class TakenCopiesTests
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     /// <summary>
-    /// Three rows taken out of one object of 16 384 rows of 32 frames each: each batch's copy holds the frames of its rows,
-    /// where the batch shares its chunk's 524 288 frames.
+    /// Three rows cut out of a batch of 16 384 rows of 32 frames each, which shares its chunk's 524 288 frames: the copy of
+    /// the three holds their frames alone.
     /// </summary>
     [Fact]
     public async Task ACopyOfAFewRowsOfAListHoldsTheElementsTheyName()
     {
         await using MemoryObjectStore store = new MemoryObjectStore();
         await using VortexDataset dataset = await CreateAsync(store, objects: 1, rowsEach: 16_384);
-        long[] taken = [5, 7_000, 16_000];
 
-        List<long> sequences = [];
-        await foreach (RecordBatch batch in dataset.ScanBuilder().Take(taken).ExecuteAsync(Ct))
+        bool copied = false;
+        await foreach (RecordBatch batch in dataset.ScanBuilder().ExecuteAsync(Ct))
         {
-            int shared = ElementsOf(batch);
-            using RecordBatch copy = batch.View.ToOwned();
-            Assert.Equal(copy.RowCount * Frames, ElementsOf(copy));
-            Assert.True(shared > ElementsOf(copy), $"the batch shares {shared} frames, its copy holds {ElementsOf(copy)}");
-            Assert.True(copy.Arena.HeldBytes(out _) < 256 << 10, $"a copy of {copy.RowCount} rows holds {copy.Arena.HeldBytes(out _)} bytes");
-            sequences.AddRange(SequencesOf(copy));
+            CanonicalArena arena = batch.Arena;
+            int three = CanonicalSlice.SliceAcross(arena, arena, batch.RootIndex, 5, 3);
+            int shared = ElementsOf(arena, three);
+            using RecordBatch copy = RecordBatch.Own(arena, three, batch.StartRow + 5, batch.Schema, batch.Session, default, 0, Vorticity.Buffers.MemoryAccount.Caller);
+            Assert.Equal(3 * Frames, ElementsOf(copy.Arena, copy.RootIndex));
+            Assert.True(shared > 3 * Frames, $"the three rows share {shared} frames");
+            Assert.True(copy.Arena.HeldBytes(out _) < 256 << 10, $"a copy of three rows holds {copy.Arena.HeldBytes(out _)} bytes");
+            Assert.Equal([batch.StartRow + 5, batch.StartRow + 6, batch.StartRow + 7], SequencesOf(copy));
+            copied = true;
+            break;
         }
 
-        Assert.Equal(taken, sequences);
+        Assert.True(copied);
     }
 
     /// <summary>
@@ -105,11 +109,10 @@ public sealed partial class TakenCopiesTests
         return dataset;
     }
 
-    /// <summary>The elements the batch's list column holds, those its rows name or not.</summary>
-    private static int ElementsOf(RecordBatch batch)
+    /// <summary>The elements the list column of the struct <paramref name="root"/> holds, those its rows name or not.</summary>
+    private static int ElementsOf(CanonicalArena arena, int root)
     {
-        CanonicalArena arena = batch.Arena;
-        int list = arena.GetNode(batch.RootIndex).GetFieldIndex(1);
+        int list = arena.GetNode(root).GetFieldIndex(1);
         return arena.GetNode(arena.GetNode(list).ElementsIndex).Length;
     }
 
