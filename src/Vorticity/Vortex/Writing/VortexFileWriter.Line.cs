@@ -348,6 +348,7 @@ public sealed partial class VortexFileWriter
         // Once the takes are planned, which say what of the block reads no row, and before anything reads one.
         PutBackRead(flight);
         _indexes?.PrepareCounts(counted, arena, flight.FieldNodes, rows);
+        FeedPaths(arena, flight.FieldNodes, rows);
 
         // The wide columns' distinct values of the flight before, which this flight's counts attach first: none when a chunk's
         // emission or a block alone attached them since. A flight cut column by column has its own attached by its owner as

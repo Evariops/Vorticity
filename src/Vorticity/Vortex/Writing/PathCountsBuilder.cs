@@ -1,0 +1,506 @@
+using System;
+using System.Collections.Generic;
+using Vorticity.Aggregating;
+using Vorticity.Arrays;
+using Vorticity.Buffers;
+using Vorticity.Indexes;
+using Vorticity.Types;
+
+namespace Vorticity.Writing;
+
+/// <summary>
+/// The paths a writer keeps of a list column (<see cref="PathCounts"/>), declared by the columns' names.
+/// </summary>
+/// <param name="By">The columns whose values name an emitter: text, binary or integers.</param>
+/// <param name="Lists">The list columns walked together, one to three, of text, binary or numbers.</param>
+/// <param name="End">The end of the lists the paths start from.</param>
+/// <param name="Measures">The integer columns each node sums.</param>
+/// <param name="MostNodes">The most nodes an emitter's tree holds in an object: past them, the emitter keeps no tree there.</param>
+internal sealed record PathCountsPlan(string[] By, string[] Lists, ListEnd End, string[] Measures, int MostNodes);
+
+/// <summary>
+/// Builds an object's <see cref="PathCounts"/> as its rows are written, in the order they are: each row folded into the tree of
+/// its emitter, a node of the prefix table the emitter's own, at depth one, and each prefix of the row's lists below it. An
+/// emitter whose tree would pass <see cref="PathCountsPlan.MostNodes"/> nodes gives it up for the object: its rows are no
+/// longer folded, and the region names it as an emitter of no tree, which a question reads as rows. Every other tree is kept
+/// whole, and answers exactly.
+/// </summary>
+/// <remarks>
+/// <para>
+/// A row takes up the previous one's path as far as their elements agree (<see cref="PathStack"/>): rows in the key's order,
+/// an emitter's in time, share their stacks' roots, and a stack met again shares all of it, each shared node then neither
+/// hashed, probed nor written.
+/// </para>
+/// <para>
+/// The table is counted in the writer's account. An account that refuses it, or a column the plan names that the file lacks
+/// or holds of another type, gives the region up: the file is written without it, as a builder given up leaves nothing.
+/// </para>
+/// </remarks>
+internal sealed class PathCountsBuilder
+{
+    private readonly PathCountsPlan _plan;
+    private readonly int[] _by;
+    private readonly int[] _lists;
+    private readonly int[] _measures;
+    private readonly MemoryAccount _account;
+    private PrefixTable? _table;
+
+    // Per emitter node, the nodes its tree holds, and the emitters that gave theirs up.
+    private Dictionary<int, int> _made = [];
+    private HashSet<int> _givenUp = [];
+    private ScratchBlock<long> _values;
+    private ScratchBlock<byte> _composed;
+    private ScratchBlock<int> _emitterOf;
+    private PathStack? _stack;
+
+    private PathCountsBuilder(PathCountsPlan plan, int[] by, int[] lists, int[] measures, MemoryAccount account)
+    {
+        _plan = plan;
+        _by = by;
+        _lists = lists;
+        _measures = measures;
+        _account = account;
+    }
+
+    /// <summary>Why the region was given up; null while it lives.</summary>
+    internal string? Abandoned { get; private set; }
+
+    /// <summary>The list column the region is written on: its first list.</summary>
+    internal int Field => _lists[0];
+
+    /// <summary>The builder of <paramref name="plan"/> over a file of <paramref name="schema"/>; null when its columns are not the file's, or not of a type it reads.</summary>
+    internal static PathCountsBuilder? For(PathCountsPlan plan, DType schema, MemoryAccount account)
+    {
+        if (plan.Lists.Length is < 1 or > PrefixQuery.MostLists || plan.By.Length is < 1 or > 3)
+        {
+            return null;
+        }
+
+        int[]? by = Resolve(schema, plan.By, static type => type.Kind is DTypeKind.Utf8 or DTypeKind.Binary || (type.Kind == DTypeKind.Primitive && type.PType.IsInteger()));
+        int[]? lists = Resolve(schema, plan.Lists, static type =>
+            type.Kind == DTypeKind.List && type.ElementType is { } element
+            && (element.Kind is DTypeKind.Utf8 or DTypeKind.Binary || element.Kind == DTypeKind.Primitive));
+        int[]? measures = Resolve(schema, plan.Measures, static type => type.Kind == DTypeKind.Primitive && type.PType.IsInteger());
+        return by is null || lists is null || measures is null ? null : new PathCountsBuilder(plan, by, lists, measures, account);
+    }
+
+    private static int[]? Resolve(DType schema, string[] names, Func<DType, bool> reads)
+    {
+        int[] fields = new int[names.Length];
+        for (int i = 0; i < names.Length; i++)
+        {
+            int field = schema.IndexOfField(names[i]);
+            if (field < 0 || !reads(schema.GetField(field)))
+            {
+                return null;
+            }
+
+            fields[i] = field;
+        }
+
+        return fields;
+    }
+
+    /// <summary>Folds <paramref name="rows"/> rows of a batch, its top-level columns at <paramref name="fieldNodes"/>, into their emitters' trees.</summary>
+    internal void Feed(CanonicalArena arena, ReadOnlySpan<int> fieldNodes, int rows)
+    {
+        if (Abandoned is not null || rows == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            PrefixTable table = _table ??= new PrefixTable(_measures.Length, _account);
+            Fold(table, arena, fieldNodes, rows);
+        }
+        catch (VortexMemoryException)
+        {
+            GiveUp("the writer's account refused its tree");
+        }
+    }
+
+    private void Fold(PrefixTable table, CanonicalArena arena, ReadOnlySpan<int> fieldNodes, int rows)
+    {
+        int lists = _lists.Length;
+        PrefixList first = new PrefixList(arena, fieldNodes[_lists[0]]);
+        PrefixList second = lists > 1 ? new PrefixList(arena, fieldNodes[_lists[1]]) : default;
+        PrefixList third = lists > 2 ? new PrefixList(arena, fieldNodes[_lists[2]]) : default;
+        PrefixValues by0 = new PrefixValues(arena, fieldNodes[_by[0]]);
+        PrefixValues by1 = _by.Length > 1 ? new PrefixValues(arena, fieldNodes[_by[1]]) : default;
+        PrefixValues by2 = _by.Length > 2 ? new PrefixValues(arena, fieldNodes[_by[2]]) : default;
+
+        int width = _measures.Length;
+        Scratch.Grow(ref _values, Math.Max(1, rows * width));
+        Span<long> values = _values.AsSpan(0, Math.Max(1, rows * width));
+        for (int m = 0; m < width; m++)
+        {
+            PrefixQuery.Measure(arena, fieldNodes[_measures[m]], arena.GetNode(EncodedForms.Canonical(arena, fieldNodes[_measures[m]])).PType, values, m, width, rows);
+        }
+
+        bool fromLast = _plan.End == ListEnd.Last;
+
+        // The row folded last in the batch, its emitter, its lists and its path's levels, the emitter's node the first, which the
+        // next row takes up as far as their elements agree.
+        PathStack stack = _stack ??= new PathStack(width);
+        int previous = -1;
+        int emitter = 0;
+        bool givenUp = false;
+        int previousStart0 = 0;
+        int previousStart1 = 0;
+        int previousStart2 = 0;
+        int previousCount = 0;
+        for (int r = 0; r < rows; r++)
+        {
+            ReadOnlySpan<long> row = values.Slice(r * width, width);
+
+            // The emitter: its columns' values composed as a path's element is, a node at depth one; the last row's when its
+            // values are the same, its tree's levels left open.
+            bool sameEmitter = previous >= 0 && by0.Same(r, previous)
+                && (_by.Length < 2 || by1.Same(r, previous)) && (_by.Length < 3 || by2.Same(r, previous));
+            previous = r;
+            if (!sameEmitter)
+            {
+                stack.CloseTo(table, 0);
+                emitter = table.Child(0, Key(r, in by0, in by1, in by2));
+                givenUp = _givenUp.Contains(emitter);
+                if (!givenUp)
+                {
+                    stack.Push(emitter);
+                }
+            }
+
+            // An emitter that gave its tree up is not folded: its rows are read as rows.
+            if (givenUp)
+            {
+                continue;
+            }
+
+            (int start0, int count) = first.Range(r);
+            (int start1, int count1) = lists > 1 ? second.Range(r) : (0, count);
+            (int start2, int count2) = lists > 2 ? third.Range(r) : (0, count);
+            if (count1 != count || count2 != count)
+            {
+                throw new VortexSchemaException(
+                    $"A path's lists are walked together, element by element: a row holds lists of {count}, {count1} and {count2} elements.");
+            }
+
+            // The elements this row shares with the last one of its emitter: their levels stay open.
+            int d = 0;
+            if (sameEmitter)
+            {
+                int shared = Math.Min(count, stack.Levels - 1);
+                while (d < shared)
+                {
+                    int at = fromLast ? count - 1 - d : d;
+                    int was = fromLast ? previousCount - 1 - d : d;
+                    if (!first.Same(start0 + at, previousStart0 + was) || (lists > 1 && !second.Same(start1 + at, previousStart1 + was))
+                        || (lists > 2 && !third.Same(start2 + at, previousStart2 + was)))
+                    {
+                        break;
+                    }
+
+                    d++;
+                }
+
+                stack.CloseTo(table, 1 + d);
+            }
+
+            previousStart0 = start0;
+            previousStart1 = start1;
+            previousStart2 = start2;
+            previousCount = count;
+            ref int made = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(_made, emitter, out _);
+            stack.Reserve(count - d);
+            for (; d < count; d++)
+            {
+                int at = fromLast ? count - 1 - d : d;
+                bool v0 = first.Element(start0 + at, out ReadOnlySpan<byte> e0);
+                ReadOnlySpan<byte> e1 = default;
+                ReadOnlySpan<byte> e2 = default;
+                bool v1 = lists > 1 && second.Element(start1 + at, out e1);
+                bool v2 = lists > 2 && third.Element(start2 + at, out e2);
+                int size = PrefixTable.Composer.Size(e0.Length)
+                    + (lists > 1 ? PrefixTable.Composer.Size(e1.Length) : 0)
+                    + (lists > 2 ? PrefixTable.Composer.Size(e2.Length) : 0);
+                Scratch.Grow(ref _composed, size);
+                PrefixTable.Composer element = new PrefixTable.Composer(_composed.AsSpan(0, size));
+                element.Add(v0, e0);
+                if (lists > 1)
+                {
+                    element.Add(v1, e1);
+                }
+
+                if (lists > 2)
+                {
+                    element.Add(v2, e2);
+                }
+
+                // A tree past its most nodes is given up for the object: what it folded stays, unwritten.
+                int before = table.Count;
+                int child = made < _plan.MostNodes ? table.Child(stack.Top, element.Written) : table.Find(stack.Top, element.Written);
+                if (child < 0)
+                {
+                    _givenUp.Add(emitter);
+                    givenUp = true;
+                    stack.CloseTo(table, 0);
+                    break;
+                }
+
+                made += table.Count - before;
+                stack.Push(child);
+            }
+
+            // Through every level, written as each closes, and ending at the deepest.
+            if (!givenUp)
+            {
+                stack.Add(row);
+                table.FoldEnding(stack.Top, row);
+            }
+        }
+
+        stack.CloseTo(table, 0);
+    }
+
+    /// <summary>Row <paramref name="row"/>'s emitter: its columns' values composed as a path's element is.</summary>
+    private ReadOnlySpan<byte> Key(int row, in PrefixValues by0, in PrefixValues by1, in PrefixValues by2)
+    {
+        int size = Size(by0, row) + (_by.Length > 1 ? Size(by1, row) : 0) + (_by.Length > 2 ? Size(by2, row) : 0);
+        Scratch.Grow(ref _composed, size);
+        PrefixTable.Composer key = new PrefixTable.Composer(_composed.AsSpan(0, size));
+        bool valid0 = by0.Value(row, out ReadOnlySpan<byte> b0);
+        key.Add(valid0, b0);
+        if (_by.Length > 1)
+        {
+            bool valid1 = by1.Value(row, out ReadOnlySpan<byte> b1);
+            key.Add(valid1, b1);
+        }
+
+        if (_by.Length > 2)
+        {
+            bool valid2 = by2.Value(row, out ReadOnlySpan<byte> b2);
+            key.Add(valid2, b2);
+        }
+
+        return key.Written;
+    }
+
+    private static int Size(in PrefixValues column, int row) =>
+        PrefixTable.Composer.Size(column.Value(row, out ReadOnlySpan<byte> bytes) ? bytes.Length : 0);
+
+    private void GiveUp(string why)
+    {
+        Abandoned = why;
+        Release();
+    }
+
+    /// <summary>The region's bytes: each emitter's tree whole, or its key alone for one that gave its tree up; null when the builder was given up or saw no row.</summary>
+    internal byte[]? Finish()
+    {
+        if (Abandoned is not null || _table is not { } table)
+        {
+            return null;
+        }
+
+        try
+        {
+            return Write(table);
+        }
+        finally
+        {
+            Release();
+        }
+    }
+
+    private byte[] Write(PrefixTable table)
+    {
+        int count = table.Count;
+        int measures = _measures.Length;
+        Scratch.Grow(ref _emitterOf, count);
+        Span<int> emitterOf = _emitterOf.AsSpan(0, count);
+        emitterOf[0] = -1;
+
+        // Each node's emitter, a parent made before its children; the nodes of an emitter that gave its tree up are not written.
+        List<int> emitters = [];
+        bool[] kept = new bool[count];
+        for (int node = 1; node < count; node++)
+        {
+            int parent = table.Parent(node);
+            emitterOf[node] = parent == 0 ? node : emitterOf[parent];
+            if (parent == 0)
+            {
+                emitters.Add(node);
+            }
+
+            kept[node] = !_givenUp.Contains(emitterOf[node]);
+        }
+
+        // The rows and sums of each node's children, which its others leave out.
+        long[] childRows = new long[count];
+        Int128[] childSums = new Int128[Math.Max(1, count * measures)];
+        for (int node = count - 1; node >= 1; node--)
+        {
+            int parent = table.Parent(node);
+            if (!kept[node] || parent == 0)
+            {
+                continue;
+            }
+
+            childRows[parent] += table.Rows(node);
+            ReadOnlySpan<Int128> sums = table.Sums(node);
+            for (int m = 0; m < measures; m++)
+            {
+                childSums[(parent * measures) + m] += sums[m];
+            }
+        }
+
+        // The elements, each once, numbered as first met; the emitters by their keys.
+        Dictionary<byte[], int> numbers = new Dictionary<byte[], int>(BytesEquality.Instance);
+        Dictionary<byte[], int>.AlternateLookup<ReadOnlySpan<byte>> lookup = numbers.GetAlternateLookup<ReadOnlySpan<byte>>();
+        List<byte[]> elements = [];
+        int[] numberOf = new int[count];
+        for (int node = 1; node < count; node++)
+        {
+            if (!kept[node] || table.Parent(node) == 0)
+            {
+                continue;
+            }
+
+            ReadOnlySpan<byte> element = table.Element(node);
+            if (!lookup.TryGetValue(element, out int number))
+            {
+                number = elements.Count;
+                byte[] owned = element.ToArray();
+                numbers.Add(owned, number);
+                elements.Add(owned);
+            }
+
+            numberOf[node] = number;
+        }
+
+        emitters.Sort((a, b) => table.Element(a).SequenceCompareTo(table.Element(b)));
+
+        // Each kept emitter's block: its own node, then its nodes in the order they were made, a parent before its children.
+        List<byte>[] blocks = new List<byte>[emitters.Count];
+        int[] nodeCounts = new int[emitters.Count];
+        int[] rank = new int[count];
+        Dictionary<int, int> blockOf = [];
+        for (int e = 0; e < emitters.Count; e++)
+        {
+            blocks[e] = [];
+            if (!kept[emitters[e]])
+            {
+                continue;
+            }
+
+            blockOf.Add(emitters[e], e);
+            nodeCounts[e] = 1;
+            Node(blocks[e], table, emitters[e], -1, -1, childRows, childSums);
+        }
+
+        for (int node = 1; node < count; node++)
+        {
+            if (!kept[node] || table.Parent(node) == 0)
+            {
+                continue;
+            }
+
+            int e = blockOf[emitterOf[node]];
+            rank[node] = nodeCounts[e]++;
+            Node(blocks[e], table, node, rank[table.Parent(node)], numberOf[node], childRows, childSums);
+        }
+
+        List<byte> region = [PathCounts.Version];
+        Fields(region, _by);
+        Fields(region, _lists);
+        Fields(region, _measures);
+        region.Add(_plan.End == ListEnd.Last ? (byte)1 : (byte)0);
+        Span<byte> share = stackalloc byte[sizeof(double)];
+        System.Buffers.Binary.BinaryPrimitives.WriteDoubleLittleEndian(share, 0);
+        region.AddRange(share);
+        PathCounts.WriteCount(region, (ulong)elements.Count);
+        foreach (byte[] element in elements)
+        {
+            PathCounts.WriteCount(region, (ulong)element.Length);
+            region.AddRange(element);
+        }
+
+        PathCounts.WriteCount(region, (ulong)emitters.Count);
+        for (int e = 0; e < emitters.Count; e++)
+        {
+            ReadOnlySpan<byte> key = table.Element(emitters[e]);
+            PathCounts.WriteCount(region, (ulong)key.Length);
+            region.AddRange(key);
+            region.Add(kept[emitters[e]] ? (byte)1 : (byte)0);
+            PathCounts.WriteCount(region, (ulong)nodeCounts[e]);
+            PathCounts.WriteCount(region, (ulong)blocks[e].Count);
+        }
+
+        foreach (List<byte> block in blocks)
+        {
+            region.AddRange(block);
+        }
+
+        return [.. region];
+    }
+
+    /// <summary>A node: its parent's rank and its element's number, each plus one, its ending rows and sums, its others'.</summary>
+    private void Node(List<byte> block, PrefixTable table, int node, int parentRank, int element, long[] childRows, Int128[] childSums)
+    {
+        int measures = _measures.Length;
+        PathCounts.WriteCount(block, (ulong)(parentRank + 1));
+        PathCounts.WriteCount(block, (ulong)(element + 1));
+        PathCounts.WriteCount(block, (ulong)table.EndingRows(node));
+        ReadOnlySpan<Int128> ending = table.EndingSums(node);
+        for (int m = 0; m < measures; m++)
+        {
+            PathCounts.WriteSum(block, ending[m]);
+        }
+
+        PathCounts.WriteCount(block, (ulong)(table.Rows(node) - table.EndingRows(node) - childRows[node]));
+        ReadOnlySpan<Int128> through = table.Sums(node);
+        for (int m = 0; m < measures; m++)
+        {
+            PathCounts.WriteSum(block, through[m] - ending[m] - childSums[(node * measures) + m]);
+        }
+    }
+
+    private static void Fields(List<byte> into, int[] fields)
+    {
+        PathCounts.WriteCount(into, (ulong)fields.Length);
+        foreach (int field in fields)
+        {
+            PathCounts.WriteCount(into, (ulong)field);
+        }
+    }
+
+    /// <summary>Elements equal by their bytes, found by a span of them.</summary>
+    private sealed class BytesEquality : IEqualityComparer<byte[]>, IAlternateEqualityComparer<ReadOnlySpan<byte>, byte[]>
+    {
+        internal static readonly BytesEquality Instance = new BytesEquality();
+
+        public bool Equals(byte[]? x, byte[]? y) => x.AsSpan().SequenceEqual(y);
+
+        public int GetHashCode(byte[] obj) => GetHashCode((ReadOnlySpan<byte>)obj);
+
+        public bool Equals(ReadOnlySpan<byte> alternate, byte[] other) => alternate.SequenceEqual(other);
+
+        public int GetHashCode(ReadOnlySpan<byte> alternate) => unchecked((int)System.IO.Hashing.XxHash3.HashToUInt64(alternate));
+
+        public byte[] Create(ReadOnlySpan<byte> alternate) => alternate.ToArray();
+    }
+
+    /// <summary>Gives the tree's blocks back.</summary>
+    internal void Release()
+    {
+        _table?.Release();
+        _table = null;
+        _made = [];
+        _givenUp = [];
+        Scratch.Return(ref _values);
+        Scratch.Return(ref _composed);
+        Scratch.Return(ref _emitterOf);
+        _stack?.Release();
+        _stack = null;
+    }
+}

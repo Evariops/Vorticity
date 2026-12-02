@@ -530,6 +530,24 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     private PathCensus?[]? _census;
 
     /// <summary>
+    /// The paths of the list columns the options declare, by emitter (<see cref="VortexWriteOptions.PathCounts"/>), each fed
+    /// every row in the order the file holds them; null when it keeps none.
+    /// </summary>
+    private PathCountsBuilder[]? _paths;
+
+    /// <summary>Folds <paramref name="rows"/> rows, their top-level columns at <paramref name="fieldNodes"/>, into the paths the file keeps.</summary>
+    private void FeedPaths(CanonicalArena arena, ReadOnlySpan<int> fieldNodes, int rows)
+    {
+        if (_paths is { } paths)
+        {
+            foreach (PathCountsBuilder builder in paths)
+            {
+                builder.Feed(arena, fieldNodes, rows);
+            }
+        }
+    }
+
+    /// <summary>
     /// By column, the censuses of the lanes that count slices of a call's rows beside the column's own, merged into it in
     /// order (<see cref="CountedPathsAsync"/>); null until a call is cut in slices.
     /// </summary>
@@ -1238,6 +1256,21 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
                     (writer._census ??= new PathCensus?[writer._fieldCount])[field] = new PathCensus(options.StringBoundBytes, writer.CensusGroupRows) { Account = writer.Account };
                 }
             }
+        }
+
+        // The paths of the list columns the options declare, by emitter, each built as the rows are taken.
+        if (options.PathCounts is { Count: > 0 } declared && writer._isTabular)
+        {
+            List<PathCountsBuilder> builders = [];
+            foreach (PathCountsPlan plan in declared)
+            {
+                if (PathCountsBuilder.For(plan, schema, writer.Account) is { } builder)
+                {
+                    builders.Add(builder);
+                }
+            }
+
+            writer._paths = builders.Count > 0 ? [.. builders] : null;
         }
 
         foreach (KeyValuePair<string, VariantShredding> column in options.ShreddedVariants ?? ImmutableDictionary<string, VariantShredding>.Empty)
@@ -3556,6 +3589,11 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
 
         int rows = root.Length;
         _indexes?.PrepareCounts(Counted, arena, _fieldNodes, rows);
+        if (_isTabular)
+        {
+            FeedPaths(arena, _fieldNodes, rows);
+        }
+
         await IngestRowsAsync(arena, rows).ConfigureAwait(false);
 
         // Once every column's builders took the batch: the distinct values the columns of few values keep of the wide ones.
@@ -5031,6 +5069,16 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
                         sketches.Add((field, await closed.AddColumnRegionAsync(
                             _sink, IndexKinds.ColumnSketches, field, sketched, _rowCount, _blockRows, cancellationToken).ConfigureAwait(false)));
                     }
+                }
+            }
+
+            // The paths of the declared list columns, by emitter, a region each on its first list, which a group by prefixes of
+            // one emitter reads in place of the rows.
+            foreach (PathCountsBuilder pathBuilder in _paths ?? [])
+            {
+                if (pathBuilder.Finish() is { } paths)
+                {
+                    await closed.AddColumnRegionAsync(_sink, IndexKinds.PathCounts, pathBuilder.Field, paths, _rowCount, _blockRows, cancellationToken).ConfigureAwait(false);
                 }
             }
 

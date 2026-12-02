@@ -9,6 +9,7 @@ using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.Compute;
 using Vorticity.Expressions;
+using Vorticity.Indexes;
 using Vorticity.Layouts;
 using Vorticity.Scanning;
 using Vorticity.Types;
@@ -289,15 +290,150 @@ internal sealed class PrefixQuery : ResultQuery
         }
     }
 
-    /// <summary>The table of every part's rows: the parts folded side by side on the session's lanes, a table a lane, the tables merged.</summary>
+    /// <summary>The objects the last run answered by their trees of paths, with no row read.</summary>
+    internal int LastTrees { get; private set; }
+
+    /// <summary>
+    /// The source's trees of paths that answer the question, when the key's lists and the measures are top-level columns and
+    /// the scan reads its rows whole; null when none answers.
+    /// </summary>
+    private async ValueTask<PathAnswer?> TreesAsync(ScanSpec spec, CancellationToken cancellationToken)
+    {
+        if (_host.Source.Paths is not { } paths || spec.Rows is not null || spec.Take is not null || !spec.Options.UseSynopses)
+        {
+            return null;
+        }
+
+        int[] lists = new int[_lists.Length];
+        for (int i = 0; i < lists.Length; i++)
+        {
+            if (_lists[i].Column.FieldPath is not [int field])
+            {
+                return null;
+            }
+
+            lists[i] = field;
+        }
+
+        int[] measures = new int[_measures.Length];
+        for (int i = 0; i < measures.Length; i++)
+        {
+            if (_measures[i].Column.FieldPath is not [int field])
+            {
+                return null;
+            }
+
+            measures[i] = field;
+        }
+
+        return await paths.AnswerPathsAsync(spec, new PathQuestion(lists, _end, measures), _host.Counters, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Folds an object's tree of an emitter into <paramref name="table"/>: each node found by its parent's node and its
+    /// element, its ending rows and sums added where it ends, and its total, its own, its others' and its descendants',
+    /// where the rows pass through it, the emitter's own node the table's root.
+    /// </summary>
+    private void FoldTree(PrefixTable table, PathAnswered answered)
+    {
+        PathTree tree = answered.Tree;
+        int nodes = tree.Count;
+        int measures = _measures.Length;
+        int kept = tree.Measures;
+        long[] rows = new long[nodes];
+        Int128[] sums = new Int128[Math.Max(1, nodes * measures)];
+        Int128[] ending = new Int128[Math.Max(1, measures)];
+
+        // The totals, from the leaves: a child after its parent, so each node's children add to it before it adds to its own.
+        for (int node = nodes - 1; node >= 0; node--)
+        {
+            rows[node] += tree.EndingRows[node] + tree.OtherRows[node];
+            for (int m = 0; m < measures; m++)
+            {
+                int at = (node * kept) + answered.MeasureOf[m];
+                sums[(node * measures) + m] += tree.EndingSums[at] + tree.OtherSums[at];
+            }
+
+            if (tree.Parent[node] is int parent and >= 0)
+            {
+                rows[parent] += rows[node];
+                for (int m = 0; m < measures; m++)
+                {
+                    sums[(parent * measures) + m] += sums[(node * measures) + m];
+                }
+            }
+        }
+
+        int[] map = new int[nodes];
+        for (int node = 0; node < nodes; node++)
+        {
+            map[node] = node == 0 ? 0 : table.Child(map[tree.Parent[node]], answered.Counts.Element(tree.Element[node]));
+            table.Add(map[node], rows[node], sums.AsSpan(node * measures, measures), ending: false);
+            for (int m = 0; m < measures; m++)
+            {
+                ending[m] = tree.EndingSums[(node * kept) + answered.MeasureOf[m]];
+            }
+
+            table.Add(map[node], tree.EndingRows[node], ending.AsSpan(0, measures), ending: true);
+        }
+    }
+
+    /// <summary>The rows of <paramref name="parts"/> the trees did not answer, in order, a part cut around each object they answered.</summary>
+    private static RowRange[] Unanswered(RowRange[] parts, IReadOnlyList<RowRange> answered)
+    {
+        RowRange[] sorted = [.. answered];
+        Array.Sort(sorted, static (a, b) => a.Start.CompareTo(b.Start));
+        List<RowRange> left = [];
+        foreach (RowRange part in parts)
+        {
+            long at = part.Start;
+            foreach (RowRange taken in sorted)
+            {
+                if (taken.End <= at || taken.Start >= part.End)
+                {
+                    continue;
+                }
+
+                if (taken.Start > at)
+                {
+                    left.Add(new RowRange(at, taken.Start));
+                }
+
+                at = Math.Max(at, taken.End);
+            }
+
+            if (at < part.End)
+            {
+                left.Add(new RowRange(at, part.End));
+            }
+        }
+
+        return [.. left];
+    }
+
+    /// <summary>
+    /// The table of every part's rows: the parts folded side by side on the session's lanes, a table a lane, the tables
+    /// merged, and the trees of paths of the objects they answer folded in, those objects' rows left unread.
+    /// </summary>
     private async ValueTask<PrefixTable> FoldAsync(QueryMemory memory, CancellationToken cancellationToken)
     {
         ScanSpec spec = Spec().Under(memory);
         VortexSession session = _host.Source.Session;
         int degree = spec.Options.DegreeOfParallelism > 0 ? spec.Options.DegreeOfParallelism : session.Options.MaxDegreeOfParallelism;
+        PathAnswer? trees = await TreesAsync(spec, cancellationToken).ConfigureAwait(false);
+        LastTrees = trees?.Rows.Count ?? 0;
         RowRange[] ranges = degree > 1 && spec.Take is null
             ? await AggregationPartials.RowPartsAsync(_host.Source, spec, FoldParts, cancellationToken).ConfigureAwait(false)
             : [];
+        bool cut = false;
+        if (trees is { Rows.Count: > 0 })
+        {
+            // The rows left to read, a range each, every one read alone; none when the trees answer every object.
+            RowRange whole = new RowRange(0, _host.Source.Statistics?.RowBound is long bound and >= 0 ? bound : long.MaxValue);
+            ranges = Unanswered(ranges.Length > 0 ? ranges : [whole], trees.Rows);
+            cut = true;
+        }
+
         Stack<PrefixTable> free = new Stack<PrefixTable>();
         List<PrefixTable> made = [];
         try
@@ -306,7 +442,10 @@ internal sealed class PrefixQuery : ResultQuery
             {
                 PrefixTable alone = new PrefixTable(_measures.Length, memory);
                 made.Add(alone);
-                await FoldPartAsync(alone, spec, cancellationToken).ConfigureAwait(false);
+                if (!cut || ranges.Length == 1)
+                {
+                    await FoldPartAsync(alone, cut ? spec with { Rows = ranges[0] } : spec, cancellationToken).ConfigureAwait(false);
+                }
             }
             else
             {
@@ -353,6 +492,11 @@ internal sealed class PrefixQuery : ResultQuery
                 next.Release();
             }
 
+            foreach (PathAnswered answered in trees?.Trees ?? [])
+            {
+                FoldTree(merged, answered);
+            }
+
             made.Clear();
             return merged;
         }
@@ -389,10 +533,19 @@ internal sealed class PrefixQuery : ResultQuery
         private ScratchBlock<long> _values;
         private ScratchBlock<byte> _composed;
 
+        // The row of the batch folded last, its lists, and its path's levels, which the next row takes up as far as their
+        // elements agree: a stack met again, or one of the same roots, then neither hashed, probed nor written.
+        private PathStack? _stack;
+        private int _previous;
+        private (int Start, int Count) _previous0;
+        private (int Start, int Count) _previous1;
+        private (int Start, int Count) _previous2;
+
         internal void Release()
         {
             Scratch.Return(ref _values);
             Scratch.Return(ref _composed);
+            _stack?.Release();
         }
 
         /// <summary>Folds each row the batch selects into every prefix of its lists.</summary>
@@ -415,7 +568,11 @@ internal sealed class PrefixQuery : ResultQuery
                 Measure(arena, FilterEvaluator.Resolve(arena, batch.RootIndex, measures[m].Field, rows), measures[m].PType, values, m, width, rows);
             }
 
+            // The root's level open for the batch, every row's; each level written once its rows are gone by.
+            PathStack stack = _stack ??= new PathStack(width);
+            stack.Push(0);
             ReadOnlySpan<ulong> selection = batch.SelectionWords;
+            _previous = -1;
             for (int r = 0; r < rows; r++)
             {
                 if (!selection.IsEmpty && ((selection[r >> 6] >> (r & 63)) & 1) == 0)
@@ -423,13 +580,16 @@ internal sealed class PrefixQuery : ResultQuery
                     continue;
                 }
 
-                FoldRow(table, values.Slice(r * width, width), first.Range(r), lists.Length > 1 ? second.Range(r) : default, lists.Length > 2 ? third.Range(r) : default, in first, in second, in third, lists.Length);
+                FoldRow(table, stack, values.Slice(r * width, width), first.Range(r), lists.Length > 1 ? second.Range(r) : default, lists.Length > 2 ? third.Range(r) : default, in first, in second, in third, lists.Length);
+                _previous = r;
             }
+
+            stack.CloseTo(table, 0);
         }
 
         private void FoldRow(
-            PrefixTable table, ReadOnlySpan<long> values, (int Start, int Count) range0, (int Start, int Count) range1, (int Start, int Count) range2,
-            in PrefixList first, in PrefixList second, in PrefixList third, int lists)
+            PrefixTable table, PathStack stack, ReadOnlySpan<long> values, (int Start, int Count) range0, (int Start, int Count) range1,
+            (int Start, int Count) range2, in PrefixList first, in PrefixList second, in PrefixList third, int lists)
         {
             int count = range0.Count;
             if ((lists > 1 && range1.Count != count) || (lists > 2 && range2.Count != count))
@@ -438,10 +598,32 @@ internal sealed class PrefixQuery : ResultQuery
                     $"A prefix group's lists are walked together, element by element: a row holds lists of {count}, {range1.Count} and {range2.Count} elements.");
             }
 
-            table.Fold(0, values, ends: count == 0);
+            // The elements this row shares with the last one, from the root's end: their levels stay open.
             bool last = query._end == ListEnd.Last;
-            int node = 0;
-            for (int d = 0; d < count; d++)
+            int d = 0;
+            if (_previous >= 0)
+            {
+                int shared = Math.Min(count, stack.Levels - 1);
+                int previousCount = _previous0.Count;
+                while (d < shared)
+                {
+                    int at = last ? count - 1 - d : d;
+                    int was = last ? previousCount - 1 - d : d;
+                    if (!first.Same(range0.Start + at, _previous0.Start + was) || (lists > 1 && !second.Same(range1.Start + at, _previous1.Start + was))
+                        || (lists > 2 && !third.Same(range2.Start + at, _previous2.Start + was)))
+                    {
+                        break;
+                    }
+
+                    d++;
+                }
+            }
+
+            stack.CloseTo(table, 1 + d);
+            _previous0 = range0;
+            _previous1 = range1;
+            _previous2 = range2;
+            for (; d < count; d++)
             {
                 int at = last ? count - 1 - d : d;
                 bool valid0 = first.Element(range0.Start + at, out ReadOnlySpan<byte> bytes0);
@@ -465,14 +647,17 @@ internal sealed class PrefixQuery : ResultQuery
                     composer.Add(valid2, bytes2);
                 }
 
-                node = table.Child(node, composer.Written);
-                table.Fold(node, values, ends: d == count - 1);
+                stack.Push(table.Child(stack.Top, composer.Written));
             }
+
+            // Through every level, written as each closes, and ending at the deepest.
+            stack.Add(values);
+            table.FoldEnding(stack.Top, values);
         }
     }
 
     /// <summary>Widens measure <paramref name="m"/> of every row to 64 bits into its place of <paramref name="into"/>, a null as 0.</summary>
-    private static void Measure(CanonicalArena arena, int node, PType ptype, Span<long> into, int m, int width, int rows)
+    internal static void Measure(CanonicalArena arena, int node, PType ptype, Span<long> into, int m, int width, int rows)
     {
         int canonical = EncodedForms.Canonical(arena, node);
         ReadOnlySpan<ulong> validity = ArenaWords.Validity(arena, canonical);
@@ -578,38 +763,39 @@ internal sealed class PrefixQuery : ResultQuery
     {
         cancellationToken.ThrowIfCancellationRequested();
         Block<long> values = Blocks.Rent<long>(memory, table.Count, "order of prefix groups");
+        Block<int> depths = Blocks.Rent<int>(memory, table.Count, "order of prefix groups");
+        PathOrder order = new PathOrder(table, _lists.Length);
         try
         {
+            // Each node's depth, a parent made before its children in every table, merged ones too.
+            depths[0] = 0;
+            for (int node = 1; node < table.Count; node++)
+            {
+                depths[node] = depths[table.Parent(node)] + 1;
+            }
+
             foreach (int node in nodes)
             {
                 values[node] = Value(table, node, _orderAggregate);
             }
 
-            PathOrder order = new PathOrder(table, values, _order!.Descending, _lists.Length);
-            try
-            {
-                nodes.Sort(order);
-            }
-            finally
-            {
-                order.Release();
-            }
+            nodes.Sort(new NodeOrder(table, values, depths, _order!.Descending, order));
         }
         finally
         {
+            order.Release();
+            Blocks.Return(memory, depths);
             Blocks.Return(memory, values);
         }
     }
 
     /// <summary>
-    /// The order of nodes by a value a node, then by their paths from the root, element by element: each list's element in
-    /// turn, a null first, then by its bytes.
+    /// The order of nodes by a value a node; ties by depth, a prefix before what it starts, so that a window of the first
+    /// holds the parents of what it holds; then by the hash of their paths, which depends on the paths alone; then, for two
+    /// paths of one hash, by the paths themselves. The same order at every degree, a tie settled in constant time.
     /// </summary>
-    private sealed class PathOrder(PrefixTable table, Block<long> values, bool descending, int lists) : IComparer<int>
+    private readonly struct NodeOrder(PrefixTable table, Block<long> values, Block<int> depths, bool descending, PathOrder paths) : IComparer<int>
     {
-        private ScratchBlock<int> _left;
-        private ScratchBlock<int> _right;
-
         public int Compare(int x, int y)
         {
             if (x == y)
@@ -623,6 +809,28 @@ internal sealed class PrefixQuery : ResultQuery
                 return descending ? -byValue : byValue;
             }
 
+            int byDepth = depths[x].CompareTo(depths[y]);
+            if (byDepth != 0)
+            {
+                return byDepth;
+            }
+
+            int byHash = table.PathHash(x).CompareTo(table.PathHash(y));
+            return byHash != 0 ? byHash : paths.Compare(x, y);
+        }
+    }
+
+    /// <summary>
+    /// The order of nodes by their paths from the root, element by element: each list's element in turn, a null first, then
+    /// by its bytes; a prefix before what it starts. What breaks a tie of two paths of one hash.
+    /// </summary>
+    private sealed class PathOrder(PrefixTable table, int lists)
+    {
+        private ScratchBlock<int> _left;
+        private ScratchBlock<int> _right;
+
+        public int Compare(int x, int y)
+        {
             ReadOnlySpan<int> left = Path(x, ref _left);
             ReadOnlySpan<int> right = Path(y, ref _right);
             int common = Math.Min(left.Length, right.Length);
