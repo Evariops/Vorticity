@@ -43,7 +43,17 @@ internal sealed class ColumnShape
         Column = column;
         Type = column.Type;
         (Kind, PType) = Classify(column.Type);
+        VortexType type = column.Type.NonNullable;
+        ListElement = type.Kind == VortexTypeKind.List && type.ElementType!.NonNullable.Kind is VortexTypeKind.Utf8 or VortexTypeKind.Binary or VortexTypeKind.Primitive
+            ? type.ElementType
+            : null;
     }
+
+    /// <summary>
+    /// The elements' type of a list of text, binary or numbers, which a key groups by whole (<see cref="ListKeys"/>); null for
+    /// any other column. Such a column's <see cref="Kind"/> is <see cref="StorageKind.Unsupported"/>: no aggregate reads it.
+    /// </summary>
+    internal VortexType? ListElement { get; }
 
     internal ColumnSym Column { get; }
 
@@ -363,6 +373,13 @@ internal readonly ref struct BytesBlock
 
     // Whether the views are this library's, zero past each inline value (CanonicalRecord.PaddedViews).
     private readonly bool _padded;
+
+    /// <summary>
+    /// Row <paramref name="row"/>'s view, its sixteen bytes as one word: two rows of one block whose views are equal hold equal
+    /// bytes, the same inline bytes or the same bytes of the same buffer, though equal bytes may lie under two views.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal UInt128 ViewAt(int row) => MemoryMarshal.Read<UInt128>(_views.Slice(row * ViewSize, ViewSize));
 
     /// <summary>The length row <paramref name="row"/>'s view states, read alone; undefined for a null row.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

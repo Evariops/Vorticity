@@ -56,6 +56,12 @@ internal sealed class KeyResultColumn : ResultColumn
 
     internal override void Append(AggregationOutcome outcome, ColumnStore store, ReadOnlySpan<int> groups) =>
         (outcome.Keys ?? throw new InvalidOperationException("A group key is a result of a grouped scan only.")).Append(_component, store, groups);
+
+    /// <summary>A list's order, which its column has none of, from the index: its keys' bytes order the lists element by element.</summary>
+    internal override ColumnOrder? OrderOf(AggregationOutcome outcome, ReadOnlySpan<int> groups, bool descending) =>
+        Type.NonNullable.Kind == VortexTypeKind.List && outcome.Keys is { } keys && keys.Orders(_component)
+            ? ColumnOrder.ForKeys(keys, groups, _component, descending, outcome.Memory)
+            : null;
 }
 
 /// <summary>

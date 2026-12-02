@@ -439,6 +439,9 @@ internal abstract class GroupKeys
     /// <summary>The group of the null key, or -1 when there is none: of a key of one column.</summary>
     internal virtual int NullNumber => -1;
 
+    /// <summary>Whether component <paramref name="component"/> of group <paramref name="group"/>'s key is null.</summary>
+    internal virtual bool IsNullKey(int group, int component) => group == NullNumber;
+
     /// <summary>
     /// Whether <see cref="CompareKeys(int, int, int)"/> orders the groups by component
     /// <paramref name="component"/> of their keys as the column of those keys would, so that an order

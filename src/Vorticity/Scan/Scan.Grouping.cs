@@ -129,6 +129,6 @@ public sealed partial class Scan<TRecord>
         }
 
         ColumnShape shape = new ColumnShape(column);
-        return shape.Kind != StorageKind.Unsupported ? column : throw shape.Unsupported("a group key");
+        return shape.Kind != StorageKind.Unsupported || shape.ListElement is not null ? column : throw shape.Unsupported("a group key");
     }
 }
