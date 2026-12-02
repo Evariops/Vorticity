@@ -50,6 +50,12 @@ internal sealed class ListDecoder : ArrayDecoder
         int elementsLength = ArrayDecodeContext.CheckedLength(metadata.ElementsLength, Id + " elements_len");
         int offsetCount = ArrayDecodeContext.CheckedLength((ulong)length + 1, Id + " offset count");
 
+        // A list its consumer reads encoded gets its elements as the chunk holds them, a dictionary's codes and values.
+        if (context.KeepsEncoding)
+        {
+            context.KeepEncodingInNext();
+        }
+
         int elementsIndex = context.DecodeChild(in node, 0, dtype.ElementType, elementsLength);
         int offsetsIndex = context.DecodeChild(
             in node, 1, context.Types.Primitive(offsetPType, Nullability.NonNullable), offsetCount);

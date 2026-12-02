@@ -85,7 +85,7 @@ internal sealed class ListKeys : GroupKeys
     {
         int node = nodes[0];
         Saw(EncodedForms.EncodingOf(arena, node));
-        PrefixList list = new PrefixList(arena, node);
+        PrefixList list = new PrefixList(arena, node, codes: true);
         Forget();
         RowCursor selected = new RowCursor(selection, 0, rows);
 

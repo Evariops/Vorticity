@@ -334,7 +334,18 @@ internal ref struct PrefixList
     private readonly ReadOnlySpan<byte> _numbers;
     private readonly int _width;
 
-    internal PrefixList(CanonicalArena arena, int node)
+    // The elements' codes into the values above, for elements kept as their chunk's dictionary, and the codes' validity.
+    private readonly ReadOnlySpan<uint> _codes;
+    private readonly ReadOnlySpan<ulong> _codeValidity;
+    private readonly bool _coded;
+
+    /// <param name="arena">The batch's arena.</param>
+    /// <param name="node">The list column's node.</param>
+    /// <param name="codes">
+    /// Whether to read elements a decoder kept as their chunk's dictionary by their codes, the values as the dictionary's
+    /// entries, rather than gather them: for a reader that finds an element by its <see cref="Identity"/>.
+    /// </param>
+    internal PrefixList(CanonicalArena arena, int node, bool codes = false)
     {
         int list = EncodedForms.Canonical(arena, node);
         CanonicalNode canonical = arena.GetNode(list);
@@ -348,7 +359,15 @@ internal ref struct PrefixList
         _sizes = canonical.Sizes.Span;
         _offsetPType = canonical.OffsetPType;
         _sizePType = canonical.SizePType;
-        int elements = EncodedForms.Canonical(arena, canonical.ElementsIndex);
+        int elements = canonical.ElementsIndex;
+        if (codes && EncodedForms.EncodingOf(arena, elements) == ColumnEncoding.Dictionary)
+        {
+            _coded = true;
+            _codeValidity = ArenaWords.Validity(arena, elements);
+            elements = EncodedForms.Dictionary(arena, elements, out _codes);
+        }
+
+        elements = EncodedForms.Canonical(arena, elements);
         CanonicalNode values = arena.GetNode(elements);
         if (values.Kind == CanonicalKind.VarBinView)
         {
@@ -384,14 +403,27 @@ internal ref struct PrefixList
     }
 
     /// <summary>Whether element <paramref name="element"/> is not null.</summary>
-    internal readonly bool IsElementValid(int element) =>
-        _elementValidity.IsEmpty || ((_elementValidity[element >> 6] >> (element & 63)) & 1) != 0;
+    internal readonly bool IsElementValid(int element)
+    {
+        if (_coded)
+        {
+            if (!_codeValidity.IsEmpty && ((_codeValidity[element >> 6] >> (element & 63)) & 1) == 0)
+            {
+                return false;
+            }
+
+            element = (int)_codes[element];
+        }
+
+        return _elementValidity.IsEmpty || ((_elementValidity[element >> 6] >> (element & 63)) & 1) != 0;
+    }
 
     /// <summary>
-    /// A word two equal elements of this batch share at best and two different ones never: a text's or a binary's view, a
-    /// number's bits. Equal elements may still have two, a text decoded twice into one buffer, a float's two zeros.
+    /// A word two equal elements of this batch share at best and two different ones never: a dictionary's code, a text's or
+    /// a binary's view, a number's bits. Equal elements may still have two, a text decoded twice into one buffer, a float's
+    /// two zeros.
     /// </summary>
-    internal readonly UInt128 Identity(int element) => _width switch
+    internal readonly UInt128 Identity(int element) => _coded ? _codes[element] : _width switch
     {
         0 => _texts.ViewAt(element),
         1 => _numbers[element],
@@ -403,9 +435,15 @@ internal ref struct PrefixList
     /// <summary>Element <paramref name="element"/>: whether it is valid, and its bytes.</summary>
     internal readonly bool Element(int element, out ReadOnlySpan<byte> bytes)
     {
-        bool valid = _elementValidity.IsEmpty || ((_elementValidity[element >> 6] >> (element & 63)) & 1) != 0;
-        bytes = !valid ? default : _width == 0 ? _texts[element] : _numbers.Slice(element * _width, _width);
-        return valid;
+        if (!IsElementValid(element))
+        {
+            bytes = default;
+            return false;
+        }
+
+        int value = _coded ? (int)_codes[element] : element;
+        bytes = _width == 0 ? _texts[value] : _numbers.Slice(value * _width, _width);
+        return true;
     }
 
     /// <summary>An offset or a size: the physical types are a list's, few, and a node's offsets one type throughout.</summary>
