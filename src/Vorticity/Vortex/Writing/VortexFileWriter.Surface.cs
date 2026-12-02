@@ -555,6 +555,12 @@ public sealed partial class VortexFileWriter
         ReleaseLine();
         ReleaseChains();
 
+        // The trees of the declared paths a file not completed still holds.
+        foreach (PathCountsBuilder builder in _paths ?? [])
+        {
+            builder.Release();
+        }
+
         if (_gathering is { } gathering)
         {
             foreach (Gathering? column in gathering)

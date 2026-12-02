@@ -140,6 +140,30 @@ internal interface IStatesCapability
         ValueTask.FromResult<(VortexExpr, VortexExpr)?>(null);
 }
 
+/// <summary>
+/// What a source answers of a group by prefixes with no row read: the trees its objects keep of a list's paths by emitter
+/// (<see cref="Indexes.PathCounts"/>), for the objects whose every row the question keeps, and the rows they answer.
+/// </summary>
+internal interface IPathsCapability
+{
+    /// <summary>
+    /// The trees that answer exactly the paths of <paramref name="question"/> over the rows <paramref name="spec"/> keeps, an
+    /// object at a time: one whose summaries prove the filter true over its every row but for equalities that name an
+    /// emitter, which no delete marked, and whose tree of that emitter left out no node. An object whose trees name no such
+    /// emitter answers with no tree. Null when no object answers. The reads of the trees count in <paramref name="counters"/>.
+    /// </summary>
+    ValueTask<PathAnswer?> AnswerPathsAsync(ScanSpec spec, PathQuestion question, ScanCounters counters, CancellationToken cancellationToken);
+}
+
+/// <summary>A group by prefixes as a source's trees answer it: the top-level list columns walked together, the end, the top-level measures summed.</summary>
+internal sealed record PathQuestion(int[] Lists, ListEnd End, int[] Measures);
+
+/// <summary>The trees that answer a group by prefixes, and the rows of the objects they answer, which the rows' pass leaves out.</summary>
+internal sealed record PathAnswer(IReadOnlyList<PathAnswered> Trees, IReadOnlyList<RowRange> Rows);
+
+/// <summary>One object's tree of an emitter, the region it was read from, and per measure of the question its place among the region's.</summary>
+internal sealed record PathAnswered(Indexes.PathCounts Counts, Indexes.PathTree Tree, int[] MeasureOf);
+
 /// <summary>What a source gives as tasks (spec B, 8): its units as ranges of rows read side by side, and the ranges an estimate draws from.</summary>
 internal interface ITasksCapability
 {

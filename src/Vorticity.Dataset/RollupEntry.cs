@@ -17,6 +17,11 @@ namespace Vorticity.Dataset;
 /// <param name="Rows">Its objects' rows.</param>
 internal readonly record struct RollupBucket(FilterLiteral Image, FilterLiteral Low, FilterLiteral High, long Rows);
 
+/// <summary>The paths of a list a rollup keeps (<see cref="PathCounts"/>): the list's first column, and the region of its object that holds them.</summary>
+/// <param name="Field">The list's first column, by its place in the schema.</param>
+/// <param name="Region">The region, checksummed.</param>
+internal readonly record struct RollupPaths(int Field, IndexSegment Region);
+
 /// <summary>
 /// Where a rollup keeps one column's counts: the totals over its objects, and the counts by bucket when it keeps buckets,
 /// each beside its sketches, regions of the rollup's object.
@@ -128,6 +133,23 @@ internal sealed record RollupEntry
     /// <summary>The columns whose counts it keeps, by their place in the schema.</summary>
     public IReadOnlyList<RollupColumn> Columns { get; init; } = [];
 
+    /// <summary>The paths of lists it keeps by emitter (<see cref="PathCounts"/>), summed over its children, each by its first list's place.</summary>
+    public IReadOnlyList<RollupPaths> Paths { get; init; } = [];
+
+    /// <summary>Where it keeps the paths of the list whose first column is <paramref name="field"/>, or null when it keeps none.</summary>
+    internal IndexSegment? PathsOf(int field)
+    {
+        foreach (RollupPaths paths in Paths)
+        {
+            if (paths.Field == field)
+            {
+                return paths.Region;
+            }
+        }
+
+        return null;
+    }
+
     /// <summary>Its key in the tree of rollups.</summary>
     internal byte[] TreeKey => TreeKeyOf(Level, Rank, FirstKey.Span);
 
@@ -215,6 +237,21 @@ internal sealed record RollupEntry
                 }
             }
 
+            foreach (RollupPaths paths in Paths)
+            {
+                ProtoWriter inner = new ProtoWriter();
+                try
+                {
+                    inner.WriteUInt64Always(PathsField.Field, (ulong)paths.Field);
+                    WriteRegion(ref inner, PathsField.Region, paths.Region);
+                    writer.WriteBytes(Field.Paths, inner.WrittenSpan);
+                }
+                finally
+                {
+                    inner.Dispose();
+                }
+            }
+
             return writer.WrittenSpan.ToArray();
         }
         finally
@@ -243,6 +280,7 @@ internal sealed record RollupEntry
         UInt128 fingerprint = UInt128.Zero;
         List<RollupBucket> buckets = [];
         List<RollupColumn> columns = [];
+        List<RollupPaths> paths = [];
         try
         {
             ProtoReader reader = new ProtoReader(value);
@@ -283,6 +321,9 @@ internal sealed record RollupEntry
                     case (Field.Column, ProtoWireType.LengthDelimited):
                         columns.Add(ReadColumn(reader.ReadLengthDelimited()));
                         break;
+                    case (Field.Paths, ProtoWireType.LengthDelimited):
+                        paths.Add(ReadPaths(reader.ReadLengthDelimited()));
+                        break;
                     default:
                         reader.SkipField(wire);
                         break;
@@ -310,6 +351,7 @@ internal sealed record RollupEntry
             Fingerprint = fingerprint,
             Buckets = buckets,
             Columns = columns,
+            Paths = paths,
         };
     }
 
@@ -426,6 +468,32 @@ internal sealed record RollupEntry
             : throw new CommitFormatException("A rollup's column names no field or no counts.");
     }
 
+    private static RollupPaths ReadPaths(ReadOnlySpan<byte> bytes)
+    {
+        int field = -1;
+        IndexSegment? region = null;
+        ProtoReader reader = new ProtoReader(bytes);
+        while (reader.TryReadTag(out int tag, out ProtoWireType wire))
+        {
+            switch (tag, wire)
+            {
+                case (PathsField.Field, ProtoWireType.Varint):
+                    field = checked((int)reader.ReadVarint());
+                    break;
+                case (PathsField.Region, ProtoWireType.LengthDelimited):
+                    region = ReadRegion(reader.ReadLengthDelimited());
+                    break;
+                default:
+                    reader.SkipField(wire);
+                    break;
+            }
+        }
+
+        return field >= 0 && region is { } held
+            ? new RollupPaths(field, held)
+            : throw new CommitFormatException("A rollup's paths name no field or no region.");
+    }
+
     private static IndexSegment ReadRegion(ReadOnlySpan<byte> bytes)
     {
         ulong offset = 0;
@@ -471,6 +539,13 @@ internal sealed record RollupEntry
         internal const int Fingerprint = 9;
         internal const int Bucket = 10;
         internal const int Column = 11;
+        internal const int Paths = 12;
+    }
+
+    private static class PathsField
+    {
+        internal const int Field = 1;
+        internal const int Region = 2;
     }
 
     private static class ColumnField

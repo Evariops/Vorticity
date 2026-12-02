@@ -122,7 +122,10 @@ public sealed class PrefixedScan<TRecord, TKey>
         return new PrefixedScan<TRecord, TKey>(_scan, _key, _components, _lists, _end, filter, [.. read], _order, _skip, _take, _none);
     }
 
-    /// <summary>The groups in the ascending order of an aggregate, ties broken by their prefixes from the root, a prefix before those it starts.</summary>
+    /// <summary>
+    /// The groups in the ascending order of an aggregate, ties broken by depth, a prefix before what it starts, then by a hash
+    /// of the path: the same order at every degree.
+    /// </summary>
     /// <param name="key">A lambda over the group, returning an aggregate it answers.</param>
     /// <returns>The groups in order.</returns>
     /// <exception cref="InvalidOperationException">The scan is in an order already, or windowed, or the lambda returns no aggregate.</exception>
@@ -187,7 +190,7 @@ public sealed class PrefixedScan<TRecord, TKey>
         Unwindowed("OrderBy");
         if (_order is not null)
         {
-            throw new InvalidOperationException("A prefix scan takes one order: the ties of its aggregate are broken by the prefixes themselves.");
+            throw new InvalidOperationException("A prefix scan takes one order: the ties of its aggregate are broken by depth, then by the paths.");
         }
 
         Sym<long> symbol = key(Group());

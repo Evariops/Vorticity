@@ -420,6 +420,15 @@ internal readonly ref struct BytesBlock
         return record.BufferA.Span[..(int)record.FixedSize];
     }
 
+    /// <summary>
+    /// Whether rows <paramref name="left"/> and <paramref name="right"/> have the same view, which makes their values equal: the
+    /// same bytes inline, or the same length at the same place of the same buffer. Two views that differ may still hold equal
+    /// values, which only their bytes tell.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool SameView(int left, int right) =>
+        _views.Slice(left * ViewSize, ViewSize).SequenceEqual(_views.Slice(right * ViewSize, ViewSize));
+
     /// <summary>The bytes of row <paramref name="row"/>; undefined for a null row.</summary>
     /// <remarks>
     /// Inlined, its throws apart: a group by of texts reads it two or three times a row, and as a call
