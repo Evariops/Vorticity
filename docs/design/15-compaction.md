@@ -479,6 +479,11 @@ thirty days of 2 000 routes, an object a day, a count of every route reads two r
 of the three objects no rollup covers yet, 7 requests and 324 254 bytes, where the objects' counts take
 a request each (`RollupBudgetTests`).
 
+A rollup also sums the trees of the paths of each list the handle declares (`DatasetOptions.ListPaths`), when every
+child keeps them: each emitter's trees folded into one, an emitter one child gave its tree up for, or whose sum passes
+16 384 nodes, kept with no tree. A group by prefixes of one emitter takes the rollups whose summaries prove its other
+conjuncts before the objects, as a count takes them ([indexes](10-indexes.md#4101-vorticitypathcountsv1-the-paths-of-a-list-by-emitter)).
+
 ### Resuming a long job
 
 A job that consolidated a day of the design's rate into one object would read and write some 170 GB;

@@ -74,6 +74,36 @@ public sealed partial class ListPathsTests
         }
     }
 
+    /// <summary>
+    /// Rollups sum their objects' trees: a window over every slice answers from them, the oracle's answer, in fewer requests
+    /// than the same dataset without rollups, which reads each object's directory and region.
+    /// </summary>
+    [Fact]
+    public async Task RollupsAnswerForTheObjectsTheyCover()
+    {
+        await using MemoryObjectStore rolled = new MemoryObjectStore();
+        await using MemoryObjectStore plain = new MemoryObjectStore();
+        (VortexDataset dataset, Sample[] rows) = await CreateAsync(rolled, slices: 12, rollupFanout: 2);
+        (VortexDataset twin, _) = await CreateAsync(plain, slices: 12, rollupFanout: 0);
+        await using (dataset)
+        await using (twin)
+        {
+            Assert.True(await dataset.RollUpAsync(Ct) > 0, "No rollup was written.");
+            bool kept = false;
+            foreach (RollupEntry rollup in await dataset.Snapshot.RollupsAsync(Ct))
+            {
+                kept |= rollup.Paths.Count > 0;
+            }
+
+            Assert.True(kept, "No rollup keeps the paths.");
+            (List<Frame> frames, long requests) = await FlameAsync(dataset, "checkout", "cpu", 0, 12_000, synopses: true);
+            (List<Frame> plainFrames, long plainRequests) = await FlameAsync(twin, "checkout", "cpu", 0, 12_000, synopses: true);
+            AssertOracle(rows, "checkout", "cpu", 0, 12_000, frames);
+            AssertOracle(rows, "checkout", "cpu", 0, 12_000, plainFrames);
+            Assert.True(requests < plainRequests, $"The rollups took {requests} requests, the objects {plainRequests}.");
+        }
+    }
+
     /// <summary>A window that cuts an object reads that one as rows and the others by their trees: the answer is the oracle's.</summary>
     [Fact]
     public async Task AnObjectTheWindowCutsIsReadAsRows()
@@ -124,14 +154,14 @@ public sealed partial class ListPathsTests
         }
     }
 
-    private static async Task<(List<Frame> Frames, long Bytes)> FlameAsync(VortexDataset dataset, string service, string type, long from, long to, bool synopses)
+    private static async Task<(List<Frame> Frames, long Requests)> FlameAsync(VortexDataset dataset, string service, string type, long from, long to, bool synopses)
     {
         Vorticity.Aggregation flame = dataset.Scan<Sample>().With(new ScanOptions { UseSynopses = synopses })
             .Where(r => r.Service == service && r.Type == type && r.At >= from && r.At < to)
             .GroupByPrefixes(r => r.Stack, ListEnd.Last)
             .Select(g => (g.Key, g.Count(), g.Sum(r => r.Value), g.Ending.Sum(r => r.Value)));
         List<Frame> frames = await flame.As<Frame>().ToRecordsAsync(Ct).ToListAsync(Ct);
-        return (frames, flame.Metrics.BytesRequested);
+        return (frames, flame.Metrics.Requests);
     }
 
     private static void AssertOracle(Sample[] rows, string service, string type, long from, long to, List<Frame> frames)
@@ -171,7 +201,8 @@ public sealed partial class ListPathsTests
     /// that branches less as it goes deeper; each slice appended, then compacted and consolidated into objects a job writes,
     /// which keep the paths of the stacks by service and type.
     /// </summary>
-    private static async Task<(VortexDataset Dataset, Sample[] Rows)> CreateAsync(IObjectStore store, int mostNodes = 1 << 14, int seed = 47)
+    private static async Task<(VortexDataset Dataset, Sample[] Rows)> CreateAsync(
+        IObjectStore store, int mostNodes = 1 << 14, int seed = 47, int slices = 4, int rollupFanout = 64)
     {
         VortexDataset dataset = await VortexDataset.CreateAsync(store, Sample.Schema, new DatasetOptions
         {
@@ -191,6 +222,8 @@ public sealed partial class ListPathsTests
             // Objects this small keep their table of contents and their synopses, as those of a mebibyte do, the table in
             // their entries rather than in the file that an open reads whole.
             ContentsObjectBytes = 0,
+            SheetObjectBytes = 0,
+            RollupFanout = rollupFanout,
             TableInFileBytes = 0,
         }, Ct);
         string[] services = ["checkout", "search", "billing"];
@@ -214,7 +247,7 @@ public sealed partial class ListPathsTests
         }
 
         List<Sample> rows = [];
-        for (int slice = 0; slice < 4; slice++)
+        for (int slice = 0; slice < slices; slice++)
         {
             Sample[] append = new Sample[RowsPerSlice];
             for (int i = 0; i < append.Length; i++)

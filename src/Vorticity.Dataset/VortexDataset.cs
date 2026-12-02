@@ -3999,6 +3999,30 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
     private static readonly object NoPaths = new object();
 
     /// <summary>
+    /// The paths of the list whose first column is <paramref name="field"/> a rollup keeps (<see cref="RollupEntry.Paths"/>),
+    /// read with no open, none once this handle read them, the read counted in <paramref name="counters"/>; null for a rollup
+    /// that keeps none, or whose region fails its checksum.
+    /// </summary>
+    internal async ValueTask<Indexes.PathCounts?> ReadRollupPathsAsync(RollupEntry rollup, int field, ScanCounters? counters, CancellationToken cancellationToken)
+    {
+        if (rollup.PathsOf(field) is not { } region)
+        {
+            return null;
+        }
+
+        object?[] read = new object?[1];
+        Indexes.IndexSegment?[] regions = [region];
+        if (Recalled(rollup.Uid, regions, read, 0) > 0)
+        {
+            counters?.AddRequests(1, region.Length);
+            await ReadRollupRegionsAsync(rollup, regions, read, static (_, bytes) => (Indexes.PathCounts.From(bytes), bytes.Length), 0, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        return read[0] as Indexes.PathCounts;
+    }
+
+    /// <summary>
     /// The paths the object <paramref name="entry"/> names keeps of the list column <paramref name="field"/>, by emitter
     /// (<see cref="Indexes.PathCounts"/>), read with no open of the object: its index directory's entries on the column, then
     /// the region, two round trips cold, none once this handle read them, each counted in <paramref name="counters"/>. Null

@@ -329,54 +329,6 @@ internal sealed class PrefixQuery : ResultQuery
         return await paths.AnswerPathsAsync(spec, new PathQuestion(lists, _end, measures), _host.Counters, cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>
-    /// Folds an object's tree of an emitter into <paramref name="table"/>: each node found by its parent's node and its
-    /// element, its ending rows and sums added where it ends, and its total, its own, its others' and its descendants',
-    /// where the rows pass through it, the emitter's own node the table's root.
-    /// </summary>
-    private void FoldTree(PrefixTable table, PathAnswered answered)
-    {
-        PathTree tree = answered.Tree;
-        int nodes = tree.Count;
-        int measures = _measures.Length;
-        int kept = tree.Measures;
-        long[] rows = new long[nodes];
-        Int128[] sums = new Int128[Math.Max(1, nodes * measures)];
-        Int128[] ending = new Int128[Math.Max(1, measures)];
-
-        // The totals, from the leaves: a child after its parent, so each node's children add to it before it adds to its own.
-        for (int node = nodes - 1; node >= 0; node--)
-        {
-            rows[node] += tree.EndingRows[node] + tree.OtherRows[node];
-            for (int m = 0; m < measures; m++)
-            {
-                int at = (node * kept) + answered.MeasureOf[m];
-                sums[(node * measures) + m] += tree.EndingSums[at] + tree.OtherSums[at];
-            }
-
-            if (tree.Parent[node] is int parent and >= 0)
-            {
-                rows[parent] += rows[node];
-                for (int m = 0; m < measures; m++)
-                {
-                    sums[(parent * measures) + m] += sums[(node * measures) + m];
-                }
-            }
-        }
-
-        int[] map = new int[nodes];
-        for (int node = 0; node < nodes; node++)
-        {
-            map[node] = node == 0 ? 0 : table.Child(map[tree.Parent[node]], answered.Counts.Element(tree.Element[node]));
-            table.Add(map[node], rows[node], sums.AsSpan(node * measures, measures), ending: false);
-            for (int m = 0; m < measures; m++)
-            {
-                ending[m] = tree.EndingSums[(node * kept) + answered.MeasureOf[m]];
-            }
-
-            table.Add(map[node], tree.EndingRows[node], ending.AsSpan(0, measures), ending: true);
-        }
-    }
 
     /// <summary>The rows of <paramref name="parts"/> the trees did not answer, in order, a part cut around each object they answered.</summary>
     private static RowRange[] Unanswered(RowRange[] parts, IReadOnlyList<RowRange> answered)
@@ -494,7 +446,8 @@ internal sealed class PrefixQuery : ResultQuery
 
             foreach (PathAnswered answered in trees?.Trees ?? [])
             {
-                FoldTree(merged, answered);
+                // The emitter's own node is the question's root: its prefixes are the emitter's paths.
+                PathTrees.Fold(merged, 0, answered.Counts, answered.Tree, answered.MeasureOf);
             }
 
             made.Clear();

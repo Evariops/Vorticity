@@ -107,7 +107,6 @@ internal sealed class PathCountsBuilder
     // whether a flight folded its own or not.
     private readonly Stack<PathsBatch> _spare = new Stack<PathsBatch>();
     private readonly List<PathsBatch> _batches = [];
-    private ScratchBlock<int> _emitterOf;
     private PathStack? _stack;
 
     private PathCountsBuilder(PathCountsPlan plan, int[] by, int[] lists, int[] measures, MemoryAccount account)
@@ -436,7 +435,7 @@ internal sealed class PathCountsBuilder
 
         try
         {
-            return Write(table);
+            return PathTrees.Write(table, _by, _lists, _measures, _plan.End, _givenUp);
         }
         finally
         {
@@ -444,12 +443,94 @@ internal sealed class PathCountsBuilder
         }
     }
 
-    private byte[] Write(PrefixTable table)
+    /// <summary>Gives the tree's blocks back, and those of every batch made ready.</summary>
+    internal void Release()
+    {
+        _table?.Release();
+        _table = null;
+        _made = [];
+        _givenUp = [];
+        lock (_spare)
+        {
+            foreach (PathsBatch batch in _batches)
+            {
+                batch.Release();
+            }
+
+            _batches.Clear();
+            _spare.Clear();
+        }
+
+        Scratch.Return(ref _composed);
+        _stack?.Release();
+        _stack = null;
+    }
+}
+
+/// <summary>
+/// What the writer and the rollups share of a list's paths (<see cref="PathCounts"/>): a tree folded into a prefix table, and a
+/// table whose nodes at depth one are emitters written as a region.
+/// </summary>
+internal static class PathTrees
+{
+    /// <summary>
+    /// Folds <paramref name="tree"/>, an emitter's tree of <paramref name="counts"/>, into <paramref name="table"/> below
+    /// <paramref name="root"/>, its own node: each node found by its parent's and its element, its ending rows and sums added
+    /// where it ends, and its total, its own, its others' and its descendants', where the rows pass through it. Measure
+    /// <c>m</c> of the table is measure <c>measureOf[m]</c> of the tree.
+    /// </summary>
+    internal static void Fold(PrefixTable table, int root, PathCounts counts, PathTree tree, ReadOnlySpan<int> measureOf)
+    {
+        int nodes = tree.Count;
+        int measures = measureOf.Length;
+        int kept = tree.Measures;
+        long[] rows = new long[nodes];
+        Int128[] sums = new Int128[Math.Max(1, nodes * measures)];
+        Int128[] ending = new Int128[Math.Max(1, measures)];
+
+        // The totals, from the leaves: a child after its parent, so each node's children add to it before it adds to its own.
+        for (int node = nodes - 1; node >= 0; node--)
+        {
+            rows[node] += tree.EndingRows[node] + tree.OtherRows[node];
+            for (int m = 0; m < measures; m++)
+            {
+                int at = (node * kept) + measureOf[m];
+                sums[(node * measures) + m] += tree.EndingSums[at] + tree.OtherSums[at];
+            }
+
+            if (tree.Parent[node] is int parent and >= 0)
+            {
+                rows[parent] += rows[node];
+                for (int m = 0; m < measures; m++)
+                {
+                    sums[(parent * measures) + m] += sums[(node * measures) + m];
+                }
+            }
+        }
+
+        int[] map = new int[nodes];
+        for (int node = 0; node < nodes; node++)
+        {
+            map[node] = node == 0 ? root : table.Child(map[tree.Parent[node]], counts.Element(tree.Element[node]));
+            table.Add(map[node], rows[node], sums.AsSpan(node * measures, measures), ending: false);
+            for (int m = 0; m < measures; m++)
+            {
+                ending[m] = tree.EndingSums[(node * kept) + measureOf[m]];
+            }
+
+            table.Add(map[node], tree.EndingRows[node], ending.AsSpan(0, measures), ending: true);
+        }
+    }
+
+    /// <summary>
+    /// The region of <paramref name="table"/>, whose nodes at depth one are emitters: each emitter's tree whole, or its key alone
+    /// for one of <paramref name="givenUp"/>, which keeps no tree.
+    /// </summary>
+    internal static byte[] Write(PrefixTable table, int[] by, int[] lists, int[] measureFields, ListEnd end, ISet<int> givenUp)
     {
         int count = table.Count;
-        int measures = _measures.Length;
-        Scratch.Grow(ref _emitterOf, count);
-        Span<int> emitterOf = _emitterOf.AsSpan(0, count);
+        int measures = measureFields.Length;
+        int[] emitterOf = new int[count];
         emitterOf[0] = -1;
 
         // Each node's emitter, a parent made before its children; the nodes of an emitter that gave its tree up are not written.
@@ -464,7 +545,7 @@ internal sealed class PathCountsBuilder
                 emitters.Add(node);
             }
 
-            kept[node] = !_givenUp.Contains(emitterOf[node]);
+            kept[node] = !givenUp.Contains(emitterOf[node]);
         }
 
         // The rows and sums of each node's children, which its others leave out.
@@ -527,7 +608,7 @@ internal sealed class PathCountsBuilder
 
             blockOf.Add(emitters[e], e);
             nodeCounts[e] = 1;
-            Node(blocks[e], table, emitters[e], -1, -1, childRows, childSums);
+            Node(blocks[e], table, emitters[e], -1, -1, childRows, childSums, measures);
         }
 
         for (int node = 1; node < count; node++)
@@ -539,14 +620,14 @@ internal sealed class PathCountsBuilder
 
             int e = blockOf[emitterOf[node]];
             rank[node] = nodeCounts[e]++;
-            Node(blocks[e], table, node, rank[table.Parent(node)], numberOf[node], childRows, childSums);
+            Node(blocks[e], table, node, rank[table.Parent(node)], numberOf[node], childRows, childSums, measures);
         }
 
         List<byte> region = [PathCounts.Version];
-        Fields(region, _by);
-        Fields(region, _lists);
-        Fields(region, _measures);
-        region.Add(_plan.End == ListEnd.Last ? (byte)1 : (byte)0);
+        Fields(region, by);
+        Fields(region, lists);
+        Fields(region, measureFields);
+        region.Add(end == ListEnd.Last ? (byte)1 : (byte)0);
         Span<byte> share = stackalloc byte[sizeof(double)];
         System.Buffers.Binary.BinaryPrimitives.WriteDoubleLittleEndian(share, 0);
         region.AddRange(share);
@@ -577,9 +658,8 @@ internal sealed class PathCountsBuilder
     }
 
     /// <summary>A node: its parent's rank and its element's number, each plus one, its ending rows and sums, its others'.</summary>
-    private void Node(List<byte> block, PrefixTable table, int node, int parentRank, int element, long[] childRows, Int128[] childSums)
+    private static void Node(List<byte> block, PrefixTable table, int node, int parentRank, int element, long[] childRows, Int128[] childSums, int measures)
     {
-        int measures = _measures.Length;
         PathCounts.WriteCount(block, (ulong)(parentRank + 1));
         PathCounts.WriteCount(block, (ulong)(element + 1));
         PathCounts.WriteCount(block, (ulong)table.EndingRows(node));
@@ -621,28 +701,101 @@ internal sealed class PathCountsBuilder
 
         public byte[] Create(ReadOnlySpan<byte> alternate) => alternate.ToArray();
     }
+}
 
-    /// <summary>Gives the tree's blocks back, and those of every batch made ready.</summary>
+/// <summary>
+/// The paths of a list summed over the objects or rollups a rollup covers, with no row read: each child's tree of an emitter
+/// folded into the rollup's, the emitter's own node at depth one. An emitter whose tree a child gave up, or whose tree passes
+/// the most nodes, keeps none; children whose paths are of other columns break the merge.
+/// </summary>
+internal sealed class PathMerge(int mostNodes)
+{
+    private PrefixTable? _table;
+    private PathCounts? _shape;
+    private readonly HashSet<int> _givenUp = [];
+    private bool _broken;
+
+    /// <summary>Adds a child's paths.</summary>
+    internal void Add(PathCounts counts)
+    {
+        if (_broken)
+        {
+            return;
+        }
+
+        if (_shape is not { } shape)
+        {
+            _shape = counts;
+            _table = new PrefixTable(counts.MeasureFields.Length, (QueryMemory?)null);
+        }
+        else if (shape.End != counts.End || !shape.ByFields.AsSpan().SequenceEqual(counts.ByFields)
+            || !shape.ListFields.AsSpan().SequenceEqual(counts.ListFields) || !shape.MeasureFields.AsSpan().SequenceEqual(counts.MeasureFields))
+        {
+            _broken = true;
+            return;
+        }
+
+        PrefixTable table = _table!;
+        int[] identity = new int[counts.MeasureFields.Length];
+        for (int m = 0; m < identity.Length; m++)
+        {
+            identity[m] = m;
+        }
+
+        for (int e = 0; e < counts.Emitters; e++)
+        {
+            int emitter = table.Child(0, counts.KeyOf(e));
+            if (!counts.IsComplete(e))
+            {
+                _givenUp.Add(emitter);
+            }
+            else if (!_givenUp.Contains(emitter))
+            {
+                PathTrees.Fold(table, emitter, counts, counts.TreeOf(e), identity);
+            }
+        }
+    }
+
+    /// <summary>The rollup's region of these paths; null when the merge broke or saw none. Its table given back.</summary>
+    internal byte[]? Finish()
+    {
+        if (_broken || _table is not { } table || _shape is not { } shape)
+        {
+            Release();
+            return null;
+        }
+
+        try
+        {
+            // An emitter whose summed tree passes the most nodes keeps none: a question on it descends to the children.
+            Dictionary<int, int> sizes = [];
+            int[] emitterOf = new int[table.Count];
+            for (int node = 1; node < table.Count; node++)
+            {
+                int parent = table.Parent(node);
+                emitterOf[node] = parent == 0 ? node : emitterOf[parent];
+                System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(sizes, emitterOf[node], out _)++;
+            }
+
+            foreach ((int emitter, int size) in sizes)
+            {
+                if (size > mostNodes + 1)
+                {
+                    _givenUp.Add(emitter);
+                }
+            }
+
+            return PathTrees.Write(table, shape.ByFields, shape.ListFields, shape.MeasureFields, shape.End, _givenUp);
+        }
+        finally
+        {
+            Release();
+        }
+    }
+
     internal void Release()
     {
         _table?.Release();
         _table = null;
-        _made = [];
-        _givenUp = [];
-        lock (_spare)
-        {
-            foreach (PathsBatch batch in _batches)
-            {
-                batch.Release();
-            }
-
-            _batches.Clear();
-            _spare.Clear();
-        }
-
-        Scratch.Return(ref _composed);
-        Scratch.Return(ref _emitterOf);
-        _stack?.Release();
-        _stack = null;
     }
 }

@@ -490,7 +490,16 @@ A group by prefixes reads it in place of an object's rows when the filter fixes 
 of its columns, the object's summaries prove the rest of the filter true over its every row, no delete marked it,
 and its tree of the emitter is complete; an object whose region does not name the emitter holds none of its rows,
 and answers with nothing. Every other object is read as rows, so the answer is exact. The reader reads the object's
-index directory, its entries on the list alone, then the region, two requests, kept by the handle's memo. The trees'
+index directory, its entries on the list alone, then the region, two requests, kept by the handle's memo.
+
+A rollup sums its children's trees as it sums their counts, with no row read ([rollups](15-compaction.md#rollups)): the
+paths of each list the handle that rolls up declares, kept when every child keeps them, each emitter's trees folded into
+one by their paths, an emitter whose tree a child gave up, or whose summed tree passes 16 384 nodes, named with no
+tree. Its entry names the region by the list's first column (`RollupEntry.Paths`, a field an earlier reader skips). A
+question takes the rollups first, the highest rank first, none covering another's objects, under the rules an object
+answers by, the rollup's summaries in place of the object's; the walk of the objects then passes over those a rollup
+covers. A commit that changes an object takes away the rollups that cover it, so a rollup's trees are always its
+objects'. The trees'
 bytes follow the distinct paths of an object, not its rows: stacks that repeat, an allocation profile's, make a tree
 a small fraction of the rows it answers for.
 

@@ -7,6 +7,7 @@ using Vorticity.Expressions;
 using Vorticity.Indexes;
 using Vorticity.Keys;
 using Vorticity.Scanning;
+using Vorticity.Writing;
 
 namespace Vorticity.Dataset;
 
@@ -58,12 +59,16 @@ internal sealed class RollupBuilder
     /// Adds the object <paramref name="held"/>, the next of the run, with <paramref name="counts"/> the counts of each column
     /// it keeps and their sketches.
     /// </summary>
-    internal void AddObject(in PositionedObject held, IReadOnlyList<(int Field, ColumnCounts Counts, ColumnSketches? Sketches)> counts)
+    internal void AddObject(
+        in PositionedObject held, IReadOnlyList<(int Field, ColumnCounts Counts, ColumnSketches? Sketches)> counts,
+        IReadOnlyList<(int Field, PathCounts Paths)>? paths = null)
     {
         if (_rank != 1)
         {
             throw new InvalidOperationException($"A rollup of rank {_rank} sums rollups, not objects.");
         }
+
+        AddPaths(paths);
 
         ObjectSummaries summaries = held.Summaries(_key);
         Child(held.TreeKey, held.TreeKey, held.Entry.ToBytes(), summaries, held.Entry.Rows, 1);
@@ -83,12 +88,15 @@ internal sealed class RollupBuilder
     /// </summary>
     internal void AddRollup(
         RollupEntry child,
-        IReadOnlyList<(int Field, ColumnCounts Counts, ColumnSketches? Sketches, ColumnCounts? BucketCounts, ColumnSketches? BucketSketches)> counts)
+        IReadOnlyList<(int Field, ColumnCounts Counts, ColumnSketches? Sketches, ColumnCounts? BucketCounts, ColumnSketches? BucketSketches)> counts,
+        IReadOnlyList<(int Field, PathCounts Paths)>? paths = null)
     {
         if (child.Rank != _rank - 1 || child.Level != _level)
         {
             throw new InvalidOperationException($"A rollup of rank {_rank} sums rollups of rank {_rank - 1} of level {_level}, not of rank {child.Rank} of level {child.Level}.");
         }
+
+        AddPaths(paths);
 
         Span<byte> fingerprint = stackalloc byte[16];
         BinaryPrimitives.WriteUInt128BigEndian(fingerprint, child.Fingerprint);
@@ -133,6 +141,49 @@ internal sealed class RollupBuilder
                 Unbucketed();
             }
         }
+    }
+
+    /// <summary>Each list's paths a child keeps, merged into the rollup's by the list's first column, counted to tell those every child keeps.</summary>
+    private void AddPaths(IReadOnlyList<(int Field, PathCounts Paths)>? paths)
+    {
+        foreach ((int field, PathCounts counts) in paths ?? [])
+        {
+            if (!_paths.TryGetValue(field, out (PathMerge Merge, int Children) held))
+            {
+                held = (new PathMerge(_mostNodes), 0);
+            }
+
+            held.Merge.Add(counts);
+            _paths[field] = (held.Merge, held.Children + 1);
+        }
+    }
+
+    // The paths of each list, by its first column, merged over the children that keep them, and how many keep them.
+    private readonly SortedDictionary<int, (PathMerge Merge, int Children)> _paths = [];
+
+    /// <summary>The most nodes an emitter's summed tree keeps, past which it keeps none and a question descends to the children.</summary>
+    private readonly int _mostNodes = 1 << 14;
+
+    /// <summary>The rollup's paths of each list every child keeps, each a region written after the counts.</summary>
+    private List<RollupPaths> PathsOf(ArrayBufferWriter<byte> written)
+    {
+        List<RollupPaths> kept = [];
+        foreach ((int field, (PathMerge merge, int children)) in _paths)
+        {
+            if (children != _children)
+            {
+                merge.Release();
+                continue;
+            }
+
+            if (merge.Finish() is { } bytes)
+            {
+                kept.Add(new RollupPaths(field, Region(written, bytes)));
+            }
+        }
+
+        _paths.Clear();
+        return kept;
     }
 
     /// <summary>
@@ -201,6 +252,7 @@ internal sealed class RollupBuilder
             });
         }
 
+        List<RollupPaths> paths = PathsOf(written);
         RollupEntry entry = new RollupEntry
         {
             Level = _level,
@@ -217,6 +269,7 @@ internal sealed class RollupBuilder
             Fingerprint = _fingerprint.GetCurrentHashAsUInt128(),
             Buckets = buckets,
             Columns = columns,
+            Paths = paths,
         };
         return (written.WrittenSpan.ToArray(), entry);
     }
