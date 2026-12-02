@@ -542,6 +542,28 @@ internal ref struct PrefixValues
     private readonly ReadOnlySpan<byte> _numbers;
     private readonly int _width;
 
+    /// <summary>
+    /// The values of <paramref name="canonical"/>, a node in canonical form, under <paramref name="validity"/> read already:
+    /// what reads the arena alone, and may run beside other readers of it while the batch is written.
+    /// </summary>
+    internal PrefixValues(CanonicalArena arena, int canonical, ReadOnlySpan<ulong> validity)
+    {
+        _validity = validity;
+        ref readonly CanonicalRecord record = ref arena.RecordRef(canonical);
+        if (record.Kind == CanonicalKind.VarBinView)
+        {
+            _texts = BytesBlock.Over(arena, record.BufferA.Span, record.DataBufferStart, record.DataBufferCount, record.Length);
+            _width = 0;
+            _numbers = default;
+        }
+        else
+        {
+            _texts = default;
+            _width = record.PType.ByteWidth();
+            _numbers = record.BufferA.Span;
+        }
+    }
+
     internal PrefixValues(CanonicalArena arena, int node)
     {
         int canonical = EncodedForms.Canonical(arena, node);
@@ -596,6 +618,51 @@ internal ref struct PrefixList
     private readonly ReadOnlySpan<ulong> _elementValidity;
     private readonly ReadOnlySpan<byte> _numbers;
     private readonly int _width;
+
+    /// <summary>
+    /// The list <paramref name="list"/> and its elements <paramref name="elements"/>, both in canonical form, under their
+    /// validities read already: what reads the arena alone, and may run beside other readers of it while the batch is written.
+    /// </summary>
+    internal PrefixList(CanonicalArena arena, int list, int elements, ReadOnlySpan<ulong> validity, ReadOnlySpan<ulong> elementValidity)
+    {
+        CanonicalNode canonical = arena.GetNode(list);
+        _validity = validity;
+        _offsets = canonical.Offsets.Span;
+        _sizes = canonical.Sizes.Span;
+        _offsetPType = canonical.OffsetPType;
+        _sizePType = canonical.SizePType;
+        _elementValidity = elementValidity;
+        ref readonly CanonicalRecord values = ref arena.RecordRef(elements);
+        if (values.Kind == CanonicalKind.VarBinView)
+        {
+            _texts = BytesBlock.Over(arena, values.BufferA.Span, values.DataBufferStart, values.DataBufferCount, values.Length);
+            _width = 0;
+            _numbers = default;
+        }
+        else
+        {
+            _texts = default;
+            _width = values.PType.ByteWidth();
+            _numbers = values.BufferA.Span;
+        }
+    }
+
+    /// <summary>The canonical forms of list <paramref name="node"/> and of its elements, which may add nodes to the arena; checked to be a list of text, binary or numbers.</summary>
+    internal static (int List, int Elements) Canonical(CanonicalArena arena, int node)
+    {
+        int list = EncodedForms.Canonical(arena, node);
+        CanonicalNode canonical = arena.GetNode(list);
+        if (canonical.Kind != CanonicalKind.ListView)
+        {
+            throw new VortexSchemaException($"A prefix group's key is a list; this column decodes to {canonical.Kind}.");
+        }
+
+        int elements = EncodedForms.Canonical(arena, canonical.ElementsIndex);
+        CanonicalKind kind = arena.RecordRef(elements).Kind;
+        return kind is CanonicalKind.VarBinView or CanonicalKind.Primitive
+            ? (list, elements)
+            : throw new VortexSchemaException($"A prefix group's lists hold text, binary or numbers; this one holds {kind}.");
+    }
 
     internal PrefixList(CanonicalArena arena, int node)
     {

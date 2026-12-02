@@ -19,6 +19,59 @@ namespace Vorticity.Writing;
 internal sealed record PathCountsPlan(string[] By, string[] Lists, ListEnd End, string[] Measures, int MostNodes);
 
 /// <summary>
+/// A batch's rows made ready for <see cref="PathCountsBuilder"/> to fold (<see cref="PathCountsBuilder.Prepare"/>): the canonical
+/// nodes of its lists, their elements and the emitter's columns, their validities copied, its measures widened. Folding it
+/// reads the arena alone.
+/// </summary>
+internal sealed class PathsBatch
+{
+    internal CanonicalArena Arena = null!;
+    internal int Rows;
+    internal readonly int[] Lists = new int[3];
+    internal readonly int[] Elements = new int[3];
+    internal readonly int[] By = new int[3];
+    internal readonly ScratchBlock<ulong>[] ListValidity = new ScratchBlock<ulong>[3];
+    internal readonly ScratchBlock<ulong>[] ElementValidity = new ScratchBlock<ulong>[3];
+    internal readonly ScratchBlock<ulong>[] ByValidity = new ScratchBlock<ulong>[3];
+    internal readonly int[] ListWords = new int[3];
+    internal readonly int[] ElementWords = new int[3];
+    internal readonly int[] ByWords = new int[3];
+    internal ScratchBlock<long> Values;
+
+    internal ReadOnlySpan<ulong> ListWordsOf(int list) => ListValidity[list].AsSpan(0, ListWords[list]);
+
+    internal ReadOnlySpan<ulong> ElementWordsOf(int list) => ElementValidity[list].AsSpan(0, ElementWords[list]);
+
+    internal ReadOnlySpan<ulong> ByWordsOf(int column) => ByValidity[column].AsSpan(0, ByWords[column]);
+
+    /// <summary>Copies <paramref name="words"/> into <paramref name="into"/>: their number, 0 for a column with no null.</summary>
+    internal static int Copy(ReadOnlySpan<ulong> words, ref ScratchBlock<ulong> into)
+    {
+        if (words.IsEmpty)
+        {
+            return 0;
+        }
+
+        Scratch.Grow(ref into, words.Length);
+        words.CopyTo(into.AsSpan());
+        return words.Length;
+    }
+
+    internal void Release()
+    {
+        for (int i = 0; i < 3; i++)
+        {
+            Scratch.Return(ref ListValidity[i]);
+            Scratch.Return(ref ElementValidity[i]);
+            Scratch.Return(ref ByValidity[i]);
+        }
+
+        Scratch.Return(ref Values);
+        Arena = null!;
+    }
+}
+
+/// <summary>
 /// Builds an object's <see cref="PathCounts"/> as its rows are written, in the order they are: each row folded into the tree of
 /// its emitter, a node of the prefix table the emitter's own, at depth one, and each prefix of the row's lists below it. An
 /// emitter whose tree would pass <see cref="PathCountsPlan.MostNodes"/> nodes gives it up for the object: its rows are no
@@ -48,8 +101,12 @@ internal sealed class PathCountsBuilder
     // Per emitter node, the nodes its tree holds, and the emitters that gave theirs up.
     private Dictionary<int, int> _made = [];
     private HashSet<int> _givenUp = [];
-    private ScratchBlock<long> _values;
     private ScratchBlock<byte> _composed;
+
+    // The batches made ready and folded, taken back for the next, and every one made, which the builder's release gives back
+    // whether a flight folded its own or not.
+    private readonly Stack<PathsBatch> _spare = new Stack<PathsBatch>();
+    private readonly List<PathsBatch> _batches = [];
     private ScratchBlock<int> _emitterOf;
     private PathStack? _stack;
 
@@ -101,43 +158,118 @@ internal sealed class PathCountsBuilder
         return fields;
     }
 
-    /// <summary>Folds <paramref name="rows"/> rows of a batch, its top-level columns at <paramref name="fieldNodes"/>, into their emitters' trees.</summary>
+    /// <summary>Folds <paramref name="rows"/> rows of a batch, its top-level columns at <paramref name="fieldNodes"/>, into their emitters' trees, here and now.</summary>
     internal void Feed(CanonicalArena arena, ReadOnlySpan<int> fieldNodes, int rows)
+    {
+        if (Prepare(arena, fieldNodes, rows) is { } batch)
+        {
+            Feed(batch);
+        }
+    }
+
+    /// <summary>
+    /// <paramref name="rows"/> rows of a batch, its top-level columns at <paramref name="fieldNodes"/>, made ready to fold: the
+    /// lists, the emitter's columns and the measures in canonical form, which may add nodes to the batch's arena, their
+    /// validities copied and the measures widened. Folding them after only reads the arena, and may run on another lane while
+    /// the batch is written (<see cref="Feed(PathsBatch)"/>). Null for a builder given up.
+    /// </summary>
+    internal PathsBatch? Prepare(CanonicalArena arena, ReadOnlySpan<int> fieldNodes, int rows)
     {
         if (Abandoned is not null || rows == 0)
         {
-            return;
+            return null;
         }
 
+        PathsBatch batch = Spare();
+        batch.Arena = arena;
+        batch.Rows = rows;
+        for (int i = 0; i < _lists.Length; i++)
+        {
+            (batch.Lists[i], batch.Elements[i]) = PrefixList.Canonical(arena, fieldNodes[_lists[i]]);
+            batch.ListWords[i] = PathsBatch.Copy(ArenaWords.Validity(arena, batch.Lists[i]), ref batch.ListValidity[i]);
+            batch.ElementWords[i] = PathsBatch.Copy(ArenaWords.Validity(arena, batch.Elements[i]), ref batch.ElementValidity[i]);
+        }
+
+        for (int i = 0; i < _by.Length; i++)
+        {
+            int canonical = EncodedForms.Canonical(arena, fieldNodes[_by[i]]);
+            CanonicalKind kind = arena.RecordRef(canonical).Kind;
+            if (kind is not (CanonicalKind.VarBinView or CanonicalKind.Primitive))
+            {
+                throw new VortexSchemaException($"A path's emitter is named by text, binary or numbers; this column decodes to {kind}.");
+            }
+
+            batch.By[i] = canonical;
+            batch.ByWords[i] = PathsBatch.Copy(ArenaWords.Validity(arena, canonical), ref batch.ByValidity[i]);
+        }
+
+        // The measures, each widened to 64 bits once a batch, row by row, a null as nothing added.
+        int width = _measures.Length;
+        Scratch.Grow(ref batch.Values, Math.Max(1, rows * width));
+        Span<long> values = batch.Values.AsSpan(0, Math.Max(1, rows * width));
+        for (int m = 0; m < width; m++)
+        {
+            int node = fieldNodes[_measures[m]];
+            PrefixQuery.Measure(arena, node, arena.GetNode(EncodedForms.Canonical(arena, node)).PType, values, m, width, rows);
+        }
+
+        return batch;
+    }
+
+    /// <summary>Folds a batch <see cref="Prepare"/> made ready into its emitters' trees, then takes it back; one batch at a time, in the order the file holds them.</summary>
+    internal void Feed(PathsBatch batch)
+    {
         try
         {
-            PrefixTable table = _table ??= new PrefixTable(_measures.Length, _account);
-            Fold(table, arena, fieldNodes, rows);
+            if (Abandoned is null)
+            {
+                PrefixTable table = _table ??= new PrefixTable(_measures.Length, _account);
+                Fold(table, batch);
+            }
         }
         catch (VortexMemoryException)
         {
             GiveUp("the writer's account refused its tree");
         }
+        finally
+        {
+            lock (_spare)
+            {
+                _spare.Push(batch);
+            }
+        }
     }
 
-    private void Fold(PrefixTable table, CanonicalArena arena, ReadOnlySpan<int> fieldNodes, int rows)
+    /// <summary>A batch of the builder's own, made or taken back.</summary>
+    private PathsBatch Spare()
     {
+        lock (_spare)
+        {
+            if (_spare.TryPop(out PathsBatch? spare))
+            {
+                return spare;
+            }
+
+            PathsBatch made = new PathsBatch();
+            _batches.Add(made);
+            return made;
+        }
+    }
+
+    private void Fold(PrefixTable table, PathsBatch batch)
+    {
+        CanonicalArena arena = batch.Arena;
+        int rows = batch.Rows;
         int lists = _lists.Length;
-        PrefixList first = new PrefixList(arena, fieldNodes[_lists[0]]);
-        PrefixList second = lists > 1 ? new PrefixList(arena, fieldNodes[_lists[1]]) : default;
-        PrefixList third = lists > 2 ? new PrefixList(arena, fieldNodes[_lists[2]]) : default;
-        PrefixValues by0 = new PrefixValues(arena, fieldNodes[_by[0]]);
-        PrefixValues by1 = _by.Length > 1 ? new PrefixValues(arena, fieldNodes[_by[1]]) : default;
-        PrefixValues by2 = _by.Length > 2 ? new PrefixValues(arena, fieldNodes[_by[2]]) : default;
+        PrefixList first = new PrefixList(arena, batch.Lists[0], batch.Elements[0], batch.ListWordsOf(0), batch.ElementWordsOf(0));
+        PrefixList second = lists > 1 ? new PrefixList(arena, batch.Lists[1], batch.Elements[1], batch.ListWordsOf(1), batch.ElementWordsOf(1)) : default;
+        PrefixList third = lists > 2 ? new PrefixList(arena, batch.Lists[2], batch.Elements[2], batch.ListWordsOf(2), batch.ElementWordsOf(2)) : default;
+        PrefixValues by0 = new PrefixValues(arena, batch.By[0], batch.ByWordsOf(0));
+        PrefixValues by1 = _by.Length > 1 ? new PrefixValues(arena, batch.By[1], batch.ByWordsOf(1)) : default;
+        PrefixValues by2 = _by.Length > 2 ? new PrefixValues(arena, batch.By[2], batch.ByWordsOf(2)) : default;
 
         int width = _measures.Length;
-        Scratch.Grow(ref _values, Math.Max(1, rows * width));
-        Span<long> values = _values.AsSpan(0, Math.Max(1, rows * width));
-        for (int m = 0; m < width; m++)
-        {
-            PrefixQuery.Measure(arena, fieldNodes[_measures[m]], arena.GetNode(EncodedForms.Canonical(arena, fieldNodes[_measures[m]])).PType, values, m, width, rows);
-        }
-
+        ReadOnlySpan<long> values = batch.Values.AsSpan(0, Math.Max(1, rows * width));
         bool fromLast = _plan.End == ListEnd.Last;
 
         // The row folded last in the batch, its emitter, its lists and its path's levels, the emitter's node the first, which the
@@ -490,14 +622,24 @@ internal sealed class PathCountsBuilder
         public byte[] Create(ReadOnlySpan<byte> alternate) => alternate.ToArray();
     }
 
-    /// <summary>Gives the tree's blocks back.</summary>
+    /// <summary>Gives the tree's blocks back, and those of every batch made ready.</summary>
     internal void Release()
     {
         _table?.Release();
         _table = null;
         _made = [];
         _givenUp = [];
-        Scratch.Return(ref _values);
+        lock (_spare)
+        {
+            foreach (PathsBatch batch in _batches)
+            {
+                batch.Release();
+            }
+
+            _batches.Clear();
+            _spare.Clear();
+        }
+
         Scratch.Return(ref _composed);
         Scratch.Return(ref _emitterOf);
         _stack?.Release();
