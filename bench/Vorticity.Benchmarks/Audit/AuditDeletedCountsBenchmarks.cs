@@ -68,7 +68,7 @@ public partial class AuditDeletedCountsBenchmarks
         {
             using (batch)
             {
-                _batches.Add(RecordBatch.Own(batch.Arena, batch.RootIndex, batch.StartRow, null, null, default, 0));
+                _batches.Add(RecordBatch.Own(batch.Arena, batch.RootIndex, batch.StartRow, null, null, default, 0, Vorticity.Buffers.MemoryAccount.Caller));
             }
         }
 

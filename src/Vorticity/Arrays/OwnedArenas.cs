@@ -34,6 +34,13 @@ internal static class OwnedArenas
         return new CanonicalArena(capacity, account);
     }
 
-    /// <summary>Keeps <paramref name="arena"/>, reset, for the next batch a caller owns, or leaves it past the bound.</summary>
-    internal static void Return(CanonicalArena arena) => Kept.Give(arena);
+    /// <summary>
+    /// Keeps <paramref name="arena"/>, reset, for the next batch a caller owns, or leaves it past the bound: under the
+    /// caller's account, so that a kept arena does not hold the question its last copy was counted in.
+    /// </summary>
+    internal static void Return(CanonicalArena arena)
+    {
+        arena.Account = MemoryAccount.Caller;
+        Kept.Give(arena);
+    }
 }

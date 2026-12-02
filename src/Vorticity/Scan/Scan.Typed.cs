@@ -510,7 +510,7 @@ public sealed partial class Scan<TRecord>
     private VortexSchema Schema => _schema ??= ToolPaths.Project(_source.Schema, Binding.Mask);
 
     private RecordBatch Own(RecordBatch borrowed) =>
-        RecordBatch.Own(borrowed.Arena, borrowed.RootIndex, borrowed.StartRow, Schema, _source.Session, borrowed.SelectionWords, borrowed.SelectedRows);
+        RecordBatch.Own(borrowed.Arena, borrowed.RootIndex, borrowed.StartRow, Schema, _source.Session, borrowed.SelectionWords, borrowed.SelectedRows, Buffers.MemoryAccount.Caller);
 
     /// <remarks>
     /// The rows lie in an array the enumeration owns, made at its first batch and made again only for a longer one: a

@@ -348,7 +348,7 @@ public sealed class RecordBatchTests
         Assert.Equal([30L, 40L, 50L], second.Column(0).AsPrimitive<long>().Values.ToArray());
 
         // A batch that owns its storage is never bound again.
-        RecordBatch owned = RecordBatch.Own(batch.Arena, batch.RootIndex, 0, null, null, default, 0);
+        RecordBatch owned = RecordBatch.Own(batch.Arena, batch.RootIndex, 0, null, null, default, 0, MemoryAccount.Caller);
         owned.Dispose();
         Assert.Throws<InvalidOperationException>(() => batch.Window(0, 1, windows, owned));
         windows.Reset();

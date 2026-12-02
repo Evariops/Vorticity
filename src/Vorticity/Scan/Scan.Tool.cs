@@ -160,7 +160,7 @@ public sealed partial class Scan
         {
             await foreach (RecordBatch batch in TracedAsync(_source.Rows.BatchesAsync(Spec(), _counters)).WithCancellation(cancellationToken).ConfigureAwait(false))
             {
-                yield return RecordBatch.Own(batch.Arena, batch.RootIndex, batch.StartRow, Schema, _source.Session, batch.SelectionWords, batch.SelectedRows);
+                yield return RecordBatch.Own(batch.Arena, batch.RootIndex, batch.StartRow, Schema, _source.Session, batch.SelectionWords, batch.SelectedRows, Buffers.MemoryAccount.Caller);
             }
         }
         finally

@@ -89,7 +89,7 @@ public partial class AuditApartCensusBenchmarks
         {
             using (batch)
             {
-                _batches.Add(RecordBatch.Own(batch.Arena, batch.RootIndex, batch.StartRow, null, null, default, 0));
+                _batches.Add(RecordBatch.Own(batch.Arena, batch.RootIndex, batch.StartRow, null, null, default, 0, Vorticity.Buffers.MemoryAccount.Caller));
             }
 
             int words = (_batches[^1].RowCount + 63) >> 6;

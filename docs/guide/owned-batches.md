@@ -110,7 +110,7 @@ scan and deliver them in their plain form. So the difference between the tool sc
 move from run to run.
 
 `ToOwned()` copies what it is given as it is, encoded form included, which is why it adds little to
-the typed scan's own cost. An owned batch allocates a few KiB of managed memory on top of the scan's
+the typed scan's own cost. A list column is the one exception to "as it is": a batch cut from a chunk of lists shares the chunk's elements, and the copy keeps only the elements its own rows name, so three rows taken from a chunk of 8 192 stacks copy the frames of three stacks, not of the chunk. An owned batch allocates a few KiB of managed memory on top of the scan's
 own, for the `RecordBatch` and its bookkeeping, and its buffers come from the pool. Its `Schema` is
 the scan's, one instance for every batch, so `As<T>()` binds the record once for the whole scan
 rather than once per batch. A borrowed batch allocates nothing.
