@@ -109,6 +109,7 @@ files differ by about 1 % in size.
   uuid in network byte order. A `Guid` column needs an edition that carries `vortex.uuid`, which the
   default does ([editions.md](editions.md)).
 * A file holds the elements its rows name, whatever order the lists came in. Rows laid out in another order than their lists, as a dataset sorts an append's rows by its key, cost a copy of their elements as each chunk is written.
+* A read of a few rows, a take or a chosen row, decodes the elements those rows name, not the chunk's, when the elements are compressed in a way that takes rows: zstd frames, a dictionary, bit-packing. Three rows of a chunk of 32 768 stacks in zstd inflate the frames that hold their frames, where they inflated the chunk's million.
 * Reading nested records and lists back is covered in [nested-records.md](nested-records.md).
 
 ## Run it

@@ -95,9 +95,9 @@ internal sealed class ListDecoder : ArrayDecoder
     public override bool SelectsWithoutFullDecode => true;
 
     /// <summary>
-    /// Where the offsets and the validity select and the elements decode to views of their own
-    /// buffers: the elements are kept whole, every batch borrowing the same views, so a selection
-    /// costs its rows and not the column's.
+    /// Where the validity selects, and the elements either decode to views of their own buffers, kept whole and borrowed
+    /// by every batch, or select themselves, the elements the wanted rows name decoded alone: a selection costs its rows and
+    /// not the column's. The offsets select, or are decoded whole once for every batch of the chunk, a few bytes a row.
     /// </summary>
     /// <inheritdoc/>
     public override bool SelectsWithoutFullDecodeOf(ArrayDecodeContext context, in ArrayNode node, DType dtype)
@@ -108,17 +108,20 @@ internal sealed class ListDecoder : ArrayDecoder
             return false;
         }
 
-        DType offsets = context.Types.Primitive(ListMetadata.Read(node.Metadata).OffsetPType, Nullability.NonNullable);
-        return context.ChildMaterializesNothing(in node, 0, dtype.ElementType)
-            && context.ChildSelectsWithoutFullDecode(in node, 1, offsets)
+        return (context.ChildMaterializesNothing(in node, 0, dtype.ElementType) || context.ChildSelectsWithoutFullDecode(in node, 0, dtype.ElementType))
             && (node.ChildCount == 2 || context.ChildSelectsWithoutFullDecode(in node, 2, context.Types.Bool(Nullability.NonNullable)));
     }
 
     /// <summary>
-    /// The wanted rows' offsets and each one's next, in one selection of the offsets, the wanted
-    /// rows' validity, and the elements whole, which the views' offsets point into: no size of a
-    /// row not wanted, and no offset of one read.
+    /// The wanted rows' offsets and each one's next, in one selection of the offsets or out of the offsets decoded whole
+    /// once for every batch of the chunk, and the wanted rows' validity. The elements whole when they decode to views of
+    /// their own buffers, which the views' offsets point into; otherwise the elements the wanted rows name alone, in one
+    /// selection of the elements, and offsets counted afresh over them: no element of a row not wanted decoded.
     /// </summary>
+    /// <remarks>
+    /// Three rows taken from a chunk of 8 192 stacks of 30 frames decoded the chunk's 245 760 frames, every frame of zstd
+    /// inflated, to read 90 of them.
+    /// </remarks>
     /// <inheritdoc/>
     public override int DecodeSelected(
         ArrayDecodeContext context, in ArrayNode node, DType dtype, int length, ReadOnlySpan<int> wanted)
@@ -134,7 +137,11 @@ internal sealed class ListDecoder : ArrayDecoder
         int elementsLength = ArrayDecodeContext.CheckedLength(metadata.ElementsLength, Id + " elements_len");
         int offsetCount = ArrayDecodeContext.CheckedLength((ulong)length + 1, Id + " offset count");
 
-        int elementsIndex = context.DecodeChild(in node, 0, dtype.ElementType, elementsLength);
+        // Elements that decode to views are kept whole, which costs a record; any other is narrowed to the rows' below.
+        bool narrows = elementsLength > 0
+            && !context.ChildMaterializesNothing(in node, 0, dtype.ElementType)
+            && context.ChildSelectsWithoutFullDecode(in node, 0, dtype.ElementType);
+        int elementsIndex = narrows ? -1 : context.DecodeChild(in node, 0, dtype.ElementType, elementsLength);
         Validity validity = context.DecodeValiditySelected(in node, 2, dtype.Nullability, length, wanted);
         int count = wanted.Length;
         int width = offsetPType.ByteWidth();
@@ -167,11 +174,22 @@ internal sealed class ListDecoder : ArrayDecoder
                 pairs[paired++] = row + 1;
             }
 
-            int offsetsIndex = context.DecodeChildSelected(
-                in node, 1, context.Types.Primitive(offsetPType, Nullability.NonNullable), offsetCount, pairs[..paired]);
-            CanonicalNode offsets = CanonicalSupport.RequirePrimitiveChild(
-                context, offsetsIndex, offsetPType, paired, Id + " offsets");
-            ReadOnlySpan<byte> values = offsets.Values.Span;
+            // Offsets that take no selection of a few rows, in pco four pages apart, decoded whole and read in place: a row's
+            // pair is its own offset and the next.
+            DType offsetsType = context.Types.Primitive(offsetPType, Nullability.NonNullable);
+            ReadOnlySpan<byte> values;
+            if (context.ChildSelectsWithoutFullDecode(in node, 1, offsetsType))
+            {
+                int offsetsIndex = context.DecodeChildSelected(in node, 1, offsetsType, offsetCount, pairs[..paired]);
+                values = CanonicalSupport.RequirePrimitiveChild(context, offsetsIndex, offsetPType, paired, Id + " offsets").Values.Span;
+            }
+            else
+            {
+                int offsetsIndex = context.DecodeWholeChild(in node, 1, offsetsType, offsetCount);
+                values = CanonicalSupport.RequirePrimitiveChild(context, offsetsIndex, offsetPType, offsetCount, Id + " offsets").Values.Span;
+                wanted.CopyTo(starts);
+            }
+
             switch (offsetPType)
             {
                 case PType.U8:
@@ -206,8 +224,131 @@ internal sealed class ListDecoder : ArrayDecoder
             pairScratch.Dispose();
         }
 
+        if (narrows && Narrowed(context, in node, dtype, count, validity, elementsLength, writableOffsets[..bytes], sizes.Slice(0, bytes), offsetPType) is int narrowed)
+        {
+            return narrowed;
+        }
+
+        if (elementsIndex < 0)
+        {
+            elementsIndex = context.DecodeChild(in node, 0, dtype.ElementType, elementsLength);
+        }
+
         return context.Canonical.AddListView(
             dtype, count, validity, elementsIndex, viewOffsets.Slice(0, bytes), offsetPType, sizes.Slice(0, bytes), offsetPType);
+    }
+
+    /// <summary>Elements a narrowed list lists on the stack before it rents.</summary>
+    private const int StackElements = 256;
+
+    /// <summary>
+    /// The wanted rows as a list over the elements they name alone, decoded in one selection of the elements child, the
+    /// rows' offsets counted afresh from 0 as <c>u32</c>; null when the rows' elements do not come in ascending order, one
+    /// row's starting before the one before it ends, which a selection takes no other way: the elements are then decoded
+    /// whole.
+    /// </summary>
+    private static int? Narrowed(
+        ArrayDecodeContext context, in ArrayNode node, DType dtype, int count, Validity validity, int elementsLength,
+        ReadOnlySpan<byte> offsets, VortexBuffer sizes, PType ptype)
+    {
+        long named = ptype switch
+        {
+            PType.U8 => Total<byte>(sizes.Span, count),
+            PType.U16 => Total<ushort>(sizes.Span, count),
+            PType.U32 => Total<uint>(sizes.Span, count),
+            PType.U64 => Total<ulong>(sizes.Span, count),
+            PType.I8 => Total<sbyte>(sizes.Span, count),
+            PType.I16 => Total<short>(sizes.Span, count),
+            PType.I32 => Total<int>(sizes.Span, count),
+            _ => Total<long>(sizes.Span, count),
+        };
+
+        // Rows that name more elements than the child holds share some, which a selection in order cannot give.
+        if (named > elementsLength)
+        {
+            return null;
+        }
+
+        // Rows that name no element still take a child: the first element, which no row reads.
+        Span<int> stack = stackalloc int[StackElements];
+        using Scratch<int> places = new Scratch<int>((int)Math.Max(named, 1), stack);
+        VortexBuffer rebased = CanonicalSupport.AllocateUninitialized(
+            context, Math.Max(count, 1) * sizeof(uint), CanonicalSupport.MaxRequiredAlignment, out Span<byte> writable);
+        Span<uint> starts = MemoryMarshal.Cast<byte, uint>(writable)[..count];
+        bool ascends = ptype switch
+        {
+            PType.U8 => Place<byte>(offsets, sizes.Span, count, places.Span, starts),
+            PType.U16 => Place<ushort>(offsets, sizes.Span, count, places.Span, starts),
+            PType.U32 => Place<uint>(offsets, sizes.Span, count, places.Span, starts),
+            PType.U64 => Place<ulong>(offsets, sizes.Span, count, places.Span, starts),
+            PType.I8 => Place<sbyte>(offsets, sizes.Span, count, places.Span, starts),
+            PType.I16 => Place<short>(offsets, sizes.Span, count, places.Span, starts),
+            PType.I32 => Place<int>(offsets, sizes.Span, count, places.Span, starts),
+            _ => Place<long>(offsets, sizes.Span, count, places.Span, starts),
+        };
+        if (!ascends)
+        {
+            return null;
+        }
+
+        if (named == 0)
+        {
+            places.Span[0] = 0;
+        }
+
+        int elements = context.DecodeChildSelected(in node, 0, dtype.ElementType, elementsLength, places.Span);
+        return context.Canonical.AddListView(dtype, count, validity, elements, rebased.Slice(0, count * sizeof(uint)), PType.U32, sizes, ptype);
+    }
+
+    /// <summary>The elements <paramref name="count"/> sizes add up to, each checked against its offsets already.</summary>
+    private static long Total<T>(ReadOnlySpan<byte> sizes, int count)
+        where T : unmanaged, INumber<T>
+    {
+        long total = 0;
+        foreach (T size in MemoryMarshal.Cast<byte, T>(sizes)[..count])
+        {
+            total += long.CreateTruncating(size);
+        }
+
+        return total;
+    }
+
+    /// <summary>
+    /// Lists each row's elements into <paramref name="places"/>, in order, and where each row starts among them into
+    /// <paramref name="starts"/>; false when a row starts before the one before it ends.
+    /// </summary>
+    private static bool Place<T>(ReadOnlySpan<byte> offsets, ReadOnlySpan<byte> sizes, int count, Span<int> places, Span<uint> starts)
+        where T : unmanaged, INumber<T>
+    {
+        ReadOnlySpan<T> from = MemoryMarshal.Cast<byte, T>(offsets)[..count];
+        ReadOnlySpan<T> lengths = MemoryMarshal.Cast<byte, T>(sizes)[..count];
+        int at = 0;
+        long end = 0;
+        for (int i = 0; i < count; i++)
+        {
+            long start = long.CreateTruncating(from[i]);
+            int size = int.CreateTruncating(lengths[i]);
+            starts[i] = (uint)at;
+            if (size == 0)
+            {
+                continue;
+            }
+
+            if (start < end)
+            {
+                return false;
+            }
+
+            for (int k = 0; k < size; k++)
+            {
+                places[at + k] = (int)start + k;
+            }
+
+            at += size;
+            end = start + size;
+        }
+
+        return true;
     }
 
     /// <summary>

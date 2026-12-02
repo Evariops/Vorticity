@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using Vorticity.Arrays.Metadata;
+using Vorticity.Buffers;
 using Vorticity.Types;
 
 namespace Vorticity.Arrays.Decoders.Canonical;
@@ -66,6 +67,227 @@ internal sealed class ListViewDecoder : ArrayDecoder
             dtype, length, validity, elementsIndex,
             offsets.Values, offsetPType, sizes.Values, sizePType);
     }
+
+    /// <inheritdoc/>
+    public override bool SelectsWithoutFullDecode => true;
+
+    /// <summary>
+    /// Where the validity selects and the elements either decode to views of their own buffers, kept whole, or select
+    /// themselves, the elements the wanted rows name decoded alone. The offsets and the sizes select, or are decoded whole
+    /// once for every batch of the chunk: a few bytes a row, where the elements weigh what the rows name.
+    /// </summary>
+    /// <remarks>
+    /// The offsets and the sizes answered for the list: in pco, which takes a few rows of a page alone only when they lie
+    /// four pages apart, a take of five rows of a chunk decoded the chunk's 983 040 frames whole.
+    /// </remarks>
+    /// <inheritdoc/>
+    public override bool SelectsWithoutFullDecodeOf(ArrayDecodeContext context, in ArrayNode node, DType dtype)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        if (dtype.IsDefault || dtype.Kind != DTypeKind.List || node.ChildCount is < 3 or > 4)
+        {
+            return false;
+        }
+
+        return (context.ChildMaterializesNothing(in node, 0, dtype.ElementType) || context.ChildSelectsWithoutFullDecode(in node, 0, dtype.ElementType))
+            && (node.ChildCount == 3 || context.ChildSelectsWithoutFullDecode(in node, 3, context.Types.Bool(Nullability.NonNullable)));
+    }
+
+    /// <summary>
+    /// The wanted rows' values of child <paramref name="child"/>, offsets or sizes: in one selection of the child when it
+    /// takes one, else out of the child decoded whole once for every batch of the chunk (<see cref="ArrayDecodeContext.DecodeWholeChild"/>).
+    /// </summary>
+    private static VortexBuffer Picked(
+        ArrayDecodeContext context, in ArrayNode node, int child, PType ptype, int length, ReadOnlySpan<int> wanted, string what)
+    {
+        DType type = context.Types.Primitive(ptype, Nullability.NonNullable);
+        if (context.ChildSelectsWithoutFullDecode(in node, child, type))
+        {
+            int selected = context.DecodeChildSelected(in node, child, type, length, wanted);
+            return CanonicalSupport.RequirePrimitiveChild(context, selected, ptype, wanted.Length, what).Values;
+        }
+
+        int whole = context.DecodeWholeChild(in node, child, type, length);
+        ReadOnlySpan<byte> values = CanonicalSupport.RequirePrimitiveChild(context, whole, ptype, length, what).Values.Span;
+        int width = ptype.ByteWidth();
+        VortexBuffer picked = CanonicalSupport.AllocateUninitialized(
+            context, Math.Max(wanted.Length, 1) * width, CanonicalSupport.MaxRequiredAlignment, out Span<byte> into);
+        for (int i = 0; i < wanted.Length; i++)
+        {
+            values.Slice(wanted[i] * width, width).CopyTo(into.Slice(i * width, width));
+        }
+
+        return picked.Slice(0, wanted.Length * width);
+    }
+
+    /// <summary>
+    /// The wanted rows' offsets, sizes and validity, each in one selection of its child. The elements whole when they
+    /// decode to views of their own buffers; otherwise the elements the wanted rows name alone, the rows' ranges sorted and
+    /// joined, in one selection of the elements, and offsets counted afresh over them.
+    /// </summary>
+    /// <remarks>
+    /// A list view's rows name their elements in any order: a consolidation lays its rows in the key's order over elements
+    /// in the order its inputs gave them. Three rows taken from a chunk of 32 768 stacks of 30 frames decoded the chunk's
+    /// 983 040 frames to read 90 of them.
+    /// </remarks>
+    /// <inheritdoc/>
+    public override int DecodeSelected(
+        ArrayDecodeContext context, in ArrayNode node, DType dtype, int length, ReadOnlySpan<int> wanted)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+
+        ListViewMetadata metadata = ListViewMetadata.Read(node.Metadata);
+        ArrayDecodeContext.RequireBufferCount(node.BufferCount, 0, Id);
+        CanonicalSupport.RequireKind(dtype, DTypeKind.List, Id);
+        ArrayDecodeContext.RequireChildCount(node.ChildCount, 3, 4, Id);
+        PType offsetPType = metadata.OffsetPType;
+        PType sizePType = metadata.SizePType;
+        CanonicalSupport.RequireIntegerPType(offsetPType, Id + " offset_ptype");
+        CanonicalSupport.RequireIntegerPType(sizePType, Id + " size_ptype");
+        int elementsLength = ArrayDecodeContext.CheckedLength(metadata.ElementsLength, Id + " elements_len");
+        int count = wanted.Length;
+
+        VortexBuffer offsetValues = Picked(context, in node, 1, offsetPType, length, wanted, Id + " offsets");
+        VortexBuffer sizeValues = Picked(context, in node, 2, sizePType, length, wanted, Id + " sizes");
+        Validity validity = context.DecodeValiditySelected(in node, 3, dtype.Nullability, length, wanted);
+        ValidateRanges(offsetValues.Span, offsetPType, sizeValues.Span, sizePType, count, elementsLength);
+
+        if (elementsLength == 0 || context.ChildMaterializesNothing(in node, 0, dtype.ElementType)
+            || !context.ChildSelectsWithoutFullDecode(in node, 0, dtype.ElementType))
+        {
+            int whole = context.DecodeChild(in node, 0, dtype.ElementType, elementsLength);
+            return context.Canonical.AddListView(dtype, count, validity, whole, offsetValues, offsetPType, sizeValues, sizePType);
+        }
+
+        // The elements the rows name, each once, in order, and where each row starts among them: what a selection of the
+        // elements reads, and the offsets over it. Both physical types resolved once, before the rows.
+        Span<long> stack = stackalloc long[StackRows];
+        using Scratch<long> ranges = new Scratch<long>(count, stack);
+        Span<int> placeStack = stackalloc int[StackElements];
+        using Scratch<int> places = new Scratch<int>(Math.Max(Named(sizeValues.Span, sizePType, count, elementsLength), 1), placeStack);
+        VortexBuffer rebased = CanonicalSupport.AllocateUninitialized(
+            context, Math.Max(count, 1) * sizeof(uint), CanonicalSupport.MaxRequiredAlignment, out Span<byte> writable);
+        Span<uint> starts = MemoryMarshal.Cast<byte, uint>(writable)[..count];
+        int at = offsetPType switch
+        {
+            PType.U8 => ArrangeSizes<byte>(offsetValues.Span, sizeValues.Span, sizePType, count, ranges.Span, places.Span, starts),
+            PType.U16 => ArrangeSizes<ushort>(offsetValues.Span, sizeValues.Span, sizePType, count, ranges.Span, places.Span, starts),
+            PType.U32 => ArrangeSizes<uint>(offsetValues.Span, sizeValues.Span, sizePType, count, ranges.Span, places.Span, starts),
+            PType.U64 => ArrangeSizes<ulong>(offsetValues.Span, sizeValues.Span, sizePType, count, ranges.Span, places.Span, starts),
+            PType.I8 => ArrangeSizes<sbyte>(offsetValues.Span, sizeValues.Span, sizePType, count, ranges.Span, places.Span, starts),
+            PType.I16 => ArrangeSizes<short>(offsetValues.Span, sizeValues.Span, sizePType, count, ranges.Span, places.Span, starts),
+            PType.I32 => ArrangeSizes<int>(offsetValues.Span, sizeValues.Span, sizePType, count, ranges.Span, places.Span, starts),
+            _ => ArrangeSizes<long>(offsetValues.Span, sizeValues.Span, sizePType, count, ranges.Span, places.Span, starts),
+        };
+
+        // Rows that name no element still take a child: the first element, which no row reads.
+        if (at == 0)
+        {
+            places.Span[at++] = 0;
+        }
+
+        int elements = context.DecodeChildSelected(in node, 0, dtype.ElementType, elementsLength, places.Span[..at]);
+        return context.Canonical.AddListView(dtype, count, validity, elements, rebased.Slice(0, count * sizeof(uint)), PType.U32, sizeValues, sizePType);
+    }
+
+    /// <summary>The elements <paramref name="count"/> sizes name, at most <paramref name="elementsLength"/>: those a selection lists.</summary>
+    private static int Named(ReadOnlySpan<byte> sizes, PType sizePType, int count, int elementsLength) =>
+        (int)Math.Min(elementsLength, sizePType switch
+        {
+            PType.U8 => Total<byte>(sizes, count),
+            PType.U16 => Total<ushort>(sizes, count),
+            PType.U32 => Total<uint>(sizes, count),
+            PType.U64 => Total<ulong>(sizes, count),
+            PType.I8 => Total<sbyte>(sizes, count),
+            PType.I16 => Total<short>(sizes, count),
+            PType.I32 => Total<int>(sizes, count),
+            _ => Total<long>(sizes, count),
+        });
+
+    private static long Total<T>(ReadOnlySpan<byte> sizes, int count)
+        where T : unmanaged
+    {
+        long total = 0;
+        foreach (T size in MemoryMarshal.Cast<byte, T>(sizes)[..count])
+        {
+            total += Math.Max(0, Widen(size));
+        }
+
+        return total;
+    }
+
+    /// <summary>The second half of the dispatch: the sizes' physical type.</summary>
+    private static int ArrangeSizes<TOffset>(
+        ReadOnlySpan<byte> offsets, ReadOnlySpan<byte> sizes, PType sizePType, int count, Span<long> sorted, Span<int> places, Span<uint> starts)
+        where TOffset : unmanaged =>
+        sizePType switch
+        {
+            PType.U8 => Arrange<TOffset, byte>(offsets, sizes, count, sorted, places, starts),
+            PType.U16 => Arrange<TOffset, ushort>(offsets, sizes, count, sorted, places, starts),
+            PType.U32 => Arrange<TOffset, uint>(offsets, sizes, count, sorted, places, starts),
+            PType.U64 => Arrange<TOffset, ulong>(offsets, sizes, count, sorted, places, starts),
+            PType.I8 => Arrange<TOffset, sbyte>(offsets, sizes, count, sorted, places, starts),
+            PType.I16 => Arrange<TOffset, short>(offsets, sizes, count, sorted, places, starts),
+            PType.I32 => Arrange<TOffset, int>(offsets, sizes, count, sorted, places, starts),
+            _ => Arrange<TOffset, long>(offsets, sizes, count, sorted, places, starts),
+        };
+
+    /// <summary>
+    /// Lists the elements the rows name into <paramref name="places"/>, each once, in order, and where each row starts
+    /// among them into <paramref name="starts"/>: the rows' ranges, each packed as its start then its row, sorted, a range
+    /// that starts inside the one before it, sharing elements, placed back where that one's run was. The elements listed.
+    /// </summary>
+    private static int Arrange<TOffset, TSize>(
+        ReadOnlySpan<byte> offsets, ReadOnlySpan<byte> sizes, int count, Span<long> sorted, Span<int> places, Span<uint> starts)
+        where TOffset : unmanaged
+        where TSize : unmanaged
+    {
+        ReadOnlySpan<TOffset> from = MemoryMarshal.Cast<byte, TOffset>(offsets)[..count];
+        ReadOnlySpan<TSize> lengths = MemoryMarshal.Cast<byte, TSize>(sizes)[..count];
+        int kept = 0;
+        for (int i = 0; i < count; i++)
+        {
+            starts[i] = 0;
+            if (Widen(lengths[i]) > 0)
+            {
+                sorted[kept++] = (Widen(from[i]) << 32) | (uint)i;
+            }
+        }
+
+        Span<long> ranges = sorted[..kept];
+        ranges.Sort();
+        int at = 0;
+        long end = 0;
+        long runStart = 0;
+        int runAt = 0;
+        foreach (long packed in ranges)
+        {
+            long start = packed >>> 32;
+            int row = (int)(uint)packed;
+            long stop = start + Widen(lengths[row]);
+            if (start >= end)
+            {
+                runStart = start;
+                runAt = at;
+            }
+
+            for (long e = Math.Max(start, end); e < stop; e++)
+            {
+                places[at++] = (int)e;
+            }
+
+            end = Math.Max(end, stop);
+            starts[row] = (uint)(runAt + (start - runStart));
+        }
+
+        return at;
+    }
+
+    /// <summary>Rows a selection sorts on the stack before it rents.</summary>
+    private const int StackRows = 128;
+
+    /// <summary>Elements a selection lists on the stack before it rents.</summary>
+    private const int StackElements = 256;
 
     /// <summary>
     /// Checks <c>offset >= 0</c>, <c>size >= 0</c> and <c>offset + size &lt;= elementsLength</c>

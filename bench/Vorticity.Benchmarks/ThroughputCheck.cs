@@ -1068,7 +1068,7 @@ internal static class ThroughputCheck
         new("fixed_size_list", 0.74, 0.088),   // 3 passes, spread 0.69-0.76; carried from 0.68, +8.5% under the new binary (0.70 -> 0.76)
         new("fsst", 1.08, 0.059),   // 3 passes, spread 0.97-1.03; carried from 1.05, +2.7% under the new binary (1.00 -> 1.03)
         new("list", 0.82, 0.098),   // 3 passes, spread 0.78-0.86; carried from 0.81, +1.5% under the new binary (0.85 -> 0.86)
-        new("listview", 0.74, 0.053),   // 3 passes, spread 0.76-0.80; carried from 0.69, +7.8% under the new binary (0.74 -> 0.80)
+        new("listview", 0.15, 0.013),   // 3 passes, spread 0.15-0.15; was 0.74, -79.3%: a list view's take decodes the elements its rows name (2026-12-02)
         new("map", 0.54, 0.051),   // held: the old binary read 0.65 in the carry, 20% over this reference, so the -0.1% carried from it measures the load
         new("masked", 0.88, 0.039),   // 3 passes, spread 0.62-0.91; carried from 0.95, -7.1% under the new binary (0.98 -> 0.91); spread 0.323 under load, the 0.039 measured idle kept
         new("masked_all_invalid", 0.92, 0.063),   // 3 passes, spread 0.87-0.93; carried from 0.94, -2.5% under the new binary (0.96 -> 0.93)
