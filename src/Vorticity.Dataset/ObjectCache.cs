@@ -301,16 +301,19 @@ internal sealed class ObjectCache : IAsyncDisposable
         // store for its fence page and segments at every question. A sealed object's reader keeps its trailer and its frames
         // in that cache when it keeps data, as the store holds them, and decrypts them at each read: its open then reads
         // nothing from the store once the cache holds the object's tail.
+        // A sealed object's first read holds what the open reads, the object whole or its footer, as its entry says: it held
+        // two frames, and the open asked again for the rest, two requests one after the other for an object read whole.
         SynopsisCache? synopses = _session.Options.SynopsisCache;
+        VortexOpenOptions options = OpenOptionsOf(entry, fragments, rows ? _wholeBytes : 0);
         ISegmentReader source = await SealedObjectStore.OpenDataAsync(
             _store, entry.Key, entry.Uid, entry.Bytes, cancellationToken,
-            _store is SealedObjectStore { Seals: true } && synopses is { KeepsData: true } ? SealedSynopsisCache.Over(synopses, entry.Uid, entry.Contents) : null).ConfigureAwait(false);
+            _store is SealedObjectStore { Seals: true } && synopses is { KeepsData: true } ? SealedSynopsisCache.Over(synopses, entry.Uid, entry.Contents) : null,
+            tailBytes: options.InitialReadBytes).ConfigureAwait(false);
         try
         {
             ISegmentReader read = source is ObjectStoreSource
                 ? SynopsisCacheReader.Over(source, _session.Options.SynopsisCache, entry.Uid, entry.Contents)
                 : source;
-            VortexOpenOptions options = OpenOptionsOf(entry, fragments, rows ? _wholeBytes : 0);
             VortexFile file = await VortexFile.OpenAsync(SessionReader.Wrap(read, _session), options, cancellationToken).ConfigureAwait(false);
             file.Session = _session;
 

@@ -70,8 +70,31 @@ internal static class SealedFormat
     /// <summary>The longest trailer: the longest descriptor and every epoch a trailer may list, a bound on what a hostile length makes a reader fetch.</summary>
     internal const int MaxTrailerBytes = MaxDescriptorBytes + 4 + EpochEntryBytes + ((MaxEpochs - 1) * AppendedEpochEntryBytes) + TrailerSuffixBytes;
 
+    /// <summary>The bytes of a trailer of usual length, which the first read of an open counts on: a descriptor and a few epochs.</summary>
+    internal const int OpenTrailerBytes = 4096;
+
     /// <summary>The bytes an open reads first from the end of a sealed file: a trailer of usual length and two frames of the default size.</summary>
-    internal const int OpenReadBytes = 4096 + (2 * ((1 << DefaultFrameLog2) + TagBytes));
+    internal const int OpenReadBytes = OpenTrailerBytes + (2 * ((1 << DefaultFrameLog2) + TagBytes));
+
+    /// <summary>
+    /// The bytes an open reads first from the end of a sealed file whose plaintext's last <paramref name="tailBytes"/> the
+    /// open that follows reads, as its caller knows before any read (an object's entry records its length and its footer's):
+    /// those bytes, from a boundary of the largest alignment, widened down to the start of their frame, with their tags and a
+    /// trailer of usual length; <see cref="OpenReadBytes"/> at least. Over frames of the default size or smaller the tail is
+    /// then decrypted from this one read, where it took a second; over larger frames a second read may still follow, as before.
+    /// </summary>
+    internal static long OpenReadBytesFor(long tailBytes)
+    {
+        if (tailBytes <= 0)
+        {
+            return OpenReadBytes;
+        }
+
+        long frame = 1L << DefaultFrameLog2;
+        long plain = tailBytes + VortexLimits.MaxAlignment + frame;
+        long frames = (plain + frame - 1) / frame;
+        return Math.Max(OpenReadBytes, OpenTrailerBytes + plain + (frames * TagBytes));
+    }
 
     /// <summary>The prefix of every derivation's info.</summary>
     private static ReadOnlySpan<byte> InfoPrefix => "vorticity/sealed/v1"u8;

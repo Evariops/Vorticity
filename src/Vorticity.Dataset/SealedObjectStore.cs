@@ -36,7 +36,7 @@ namespace Vorticity.Dataset;
 /// <para>
 /// What it opens: the commit objects only, by their head, in the one request a plain one costs when the
 /// store gives the object's length with its answer. A data object, and a rollup's object, is opened through
-/// a sealed reader over the store's own bytes (<see cref="OpenDataAsync(string, UInt128, long, CancellationToken, ISealedFrameCache?, bool)"/>),
+/// a sealed reader over the store's own bytes (<see cref="OpenDataAsync(string, UInt128, long, CancellationToken, ISealedFrameCache?, bool, long)"/>),
 /// which serves the Vortex open from the read that brought the trailer. A read with no open keeps the
 /// trailer and the frames of the declared regions in the session's synopsis cache, the sealed bytes as
 /// the store holds them. A head says what the store holds: the sealed length.
@@ -1085,9 +1085,13 @@ internal sealed class SealedObjectStore : IObjectStore
     /// keeps its sealed bytes in <paramref name="cache"/> when one is given; the object as it lies
     /// otherwise.
     /// </summary>
+    /// <remarks>
+    /// <paramref name="tailBytes"/>, the plaintext's last bytes the open that follows reads, sizes the reader's first read
+    /// (<see cref="SealedSegmentReader.OpenAsync"/>): the object whole when it is read whole, its footer otherwise.
+    /// </remarks>
     /// <exception cref="VortexEncryptionException">The object is plain in an encrypted dataset, or not the one its entry names.</exception>
     internal async ValueTask<ISegmentReader> OpenDataAsync(
-        string key, UInt128 uid, long length, CancellationToken cancellationToken, ISealedFrameCache? cache = null, bool footerless = false)
+        string key, UInt128 uid, long length, CancellationToken cancellationToken, ISealedFrameCache? cache = null, bool footerless = false, long tailBytes = 0)
     {
         ObjectStoreSource source = new ObjectStoreSource(_inner, key, length);
         if (!Seals)
@@ -1108,7 +1112,8 @@ internal sealed class SealedObjectStore : IObjectStore
                 cancellationToken,
                 cache: cache,
                 trailer: trailer,
-                keepTrailer: footerless && cache is null && trailer is null).ConfigureAwait(false);
+                keepTrailer: footerless && cache is null && trailer is null,
+                tailBytes: footerless ? 0 : tailBytes).ConfigureAwait(false);
             if (reader.Trailer is { } read)
             {
                 _trailers.Keep(key, read, read.Length + TrailerOverhead, out _);
@@ -1149,14 +1154,14 @@ internal sealed class SealedObjectStore : IObjectStore
     /// </summary>
     internal static ValueTask<ISegmentReader> OpenDataAsync(
         IObjectStore store, string key, UInt128 uid, long length, CancellationToken cancellationToken, ISealedFrameCache? cache = null,
-        bool footerless = false) =>
+        bool footerless = false, long tailBytes = 0) =>
         store is SealedObjectStore sealedStore
-            ? sealedStore.OpenDataAsync(key, uid, length, cancellationToken, cache, footerless)
+            ? sealedStore.OpenDataAsync(key, uid, length, cancellationToken, cache, footerless, tailBytes)
             : new ValueTask<ISegmentReader>(new ObjectStoreSource(store, key, length));
 
     /// <summary>
     /// The reader over a data object of the dataset behind <paramref name="store"/> whose bytes were read whole into
-    /// <paramref name="bytes"/>, sealed or plain as the dataset is: the reader <see cref="OpenDataAsync(IObjectStore, string, UInt128, long, CancellationToken, ISealedFrameCache?, bool)"/>
+    /// <paramref name="bytes"/>, sealed or plain as the dataset is: the reader <see cref="OpenDataAsync(IObjectStore, string, UInt128, long, CancellationToken, ISealedFrameCache?, bool, long)"/>
     /// opens over the store, its envelope bound to the same object id, with no read of the store.
     /// </summary>
     internal static ValueTask<ISegmentReader> OpenDataAsync(IObjectStore store, ReadOnlyMemory<byte> bytes, string key, UInt128 uid, CancellationToken cancellationToken) =>
