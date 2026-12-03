@@ -5435,6 +5435,7 @@ internal static class AggregationEngine
         // reads nothing, and ends empty for the merge.
         long[] entered = partitions.Length > 1 ? Execution.Lanes.Take(source.Session.Lanes, partitions.Length - 1) : [];
         int running = 1 + entered.Length;
+        metrics.NoteLanes(running);
 
         // The ranges the fan's first ranges took, each its lane's before any lane starts, which the queue
         // passes over: a lane that started first would take another's from the queue. Null without a fan.

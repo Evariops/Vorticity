@@ -1061,7 +1061,7 @@ nobody listens ([observability](09-contracts.md#5-observability)):
 | `vortex.store.requests`, tagged by operation, provider and status class | what was asked, of whom, and how much of it failed |
 | `vortex.store.bytes_read`, `vortex.store.bytes_written` | traffic, against what the plans said |
 | `vortex.store.retries`, `vortex.store.throttles` | how much latency and money the retries cost, and how often a service asked to slow down |
-| `vortex.store.first_byte`, a histogram in milliseconds | the latency of a service, the figure any sizing of the reads in flight would start from |
+| `vortex.store.first_byte`, a histogram in milliseconds, tagged by operation and provider | the latency of a service by operation, the figure any sizing of the reads in flight, or any hedging, would start from: a put's first byte follows its body, and a refresh's heads are not a question's reads |
 
 Tags never carry a key, a bucket name or a token, so their cardinality stays bounded. Below them, the
 platform's HTTP client reports its own requests, connections and durations through `System.Net.Http`,

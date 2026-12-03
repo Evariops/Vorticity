@@ -17,7 +17,8 @@ internal static class StoreTelemetry
     private static readonly Counter<long> BytesWritten = Meter.CreateCounter<long>("vortex.store.bytes_written", "By", "Bytes sent to object stores.");
     private static readonly Counter<long> Retries = Meter.CreateCounter<long>("vortex.store.retries", "{request}", "Requests sent again after a failure.");
     private static readonly Counter<long> Throttles = Meter.CreateCounter<long>("vortex.store.throttles", "{request}", "Answers by which a service asked to slow down.");
-    private static readonly Histogram<double> FirstByte = Meter.CreateHistogram<double>("vortex.store.first_byte", "ms", "Time to the first byte of an answer.");
+    private static readonly Histogram<double> FirstByte = Meter.CreateHistogram<double>(
+        "vortex.store.first_byte", "ms", "Time to the first byte of an answer, by operation and provider, from the request's send, a new connection's setup included.");
 
     internal static void Request(string operation, string provider, int status)
     {
@@ -39,7 +40,21 @@ internal static class StoreTelemetry
 
     internal static void Throttled() => Throttles.Add(1);
 
-    internal static void FirstByteAfter(double milliseconds) => FirstByte.Record(milliseconds);
+    /// <summary>
+    /// The time to the first byte of an answer to <paramref name="operation"/>: a read's, a head's, a listing's and a put's
+    /// apart, a put's first byte coming once its body is sent. Mixed, the reads of a question were lost among the heads of
+    /// the refreshes and the puts of the writers.
+    /// </summary>
+    internal static void FirstByteAfter(double milliseconds, string operation, string provider)
+    {
+        if (FirstByte.Enabled)
+        {
+            FirstByte.Record(
+                milliseconds,
+                new KeyValuePair<string, object?>("operation", operation),
+                new KeyValuePair<string, object?>("provider", provider));
+        }
+    }
 
     private static string StatusClass(int status) => status switch
     {

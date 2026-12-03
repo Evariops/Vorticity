@@ -92,6 +92,39 @@ internal sealed class ScanCounters
     /// </summary>
     internal VortexExpr? Window { get; set; }
 
+    private int _lanes;
+
+    /// <summary>
+    /// The most lanes a pass of the scan ran on at once: those its admission granted and the session had free as it started,
+    /// which a question beside it may have taken; 0 when no pass of several lanes ran.
+    /// </summary>
+    public int Lanes => Volatile.Read(ref _lanes);
+
+    /// <summary>Notes a pass that ran on <paramref name="lanes"/> lanes, keeping the most.</summary>
+    internal void NoteLanes(int lanes) => KeepMost(ref _lanes, lanes);
+
+    private int _opensInFlight;
+
+    /// <summary>
+    /// The most opens of the scan's objects in flight at once, started ahead of their readers: what a question over a store
+    /// with a latency waits for side by side, where an object it opens at its turn is one request after another.
+    /// </summary>
+    public int OpensInFlight => Volatile.Read(ref _opensInFlight);
+
+    /// <summary>Notes <paramref name="opens"/> opens in flight at once, keeping the most.</summary>
+    internal void NoteOpensInFlight(int opens) => KeepMost(ref _opensInFlight, opens);
+
+    private static void KeepMost(ref int most, int value)
+    {
+        for (int seen = Volatile.Read(ref most); value > seen; seen = Volatile.Read(ref most))
+        {
+            if (Interlocked.CompareExchange(ref most, value, seen) == seen)
+            {
+                return;
+            }
+        }
+    }
+
     internal void AddSplitProven() => Interlocked.Increment(ref _splitsProven);
 
     internal void AddWindow(int splits)

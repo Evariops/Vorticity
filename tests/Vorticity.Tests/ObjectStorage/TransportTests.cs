@@ -51,6 +51,49 @@ public sealed class TransportTests
     }
 
     [Fact]
+    public async Task TheFirstByteIsTimedByOperation()
+    {
+        // A put's first byte follows its body and a head's comes with no body at all: a histogram that mixed them said nothing
+        // of what a question's reads wait for. Every time recorded carries its operation and its provider.
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using S3Emulator emulator = new S3Emulator();
+        System.Collections.Concurrent.ConcurrentBag<(string? Operation, string? Provider)> timed = [];
+        using System.Diagnostics.Metrics.MeterListener listener = new System.Diagnostics.Metrics.MeterListener
+        {
+            InstrumentPublished = static (instrument, listening) =>
+            {
+                if (instrument.Name == "vortex.store.first_byte")
+                {
+                    listening.EnableMeasurementEvents(instrument);
+                }
+            },
+        };
+        listener.SetMeasurementEventCallback<double>((_, _, tags, _) =>
+        {
+            string? operation = null;
+            string? provider = null;
+            foreach (System.Collections.Generic.KeyValuePair<string, object?> tag in tags)
+            {
+                operation = tag.Key == "operation" ? tag.Value as string : operation;
+                provider = tag.Key == "provider" ? tag.Value as string : provider;
+            }
+
+            timed.Add((operation, provider));
+        });
+        listener.Start();
+        await using S3ObjectStore store = Store(emulator);
+
+        Assert.Equal(PutOutcome.Created, await store.PutIfAbsentAsync("data/1", new byte[1 << 10], ct));
+        Assert.NotNull(await store.HeadAsync("data/1", ct));
+        listener.Dispose();
+
+        // Other tests' stores time their requests on the same meter: every time is tagged, and this test's two are there.
+        Assert.All(timed, t => Assert.False(string.IsNullOrEmpty(t.Operation) || string.IsNullOrEmpty(t.Provider), "a first byte timed with no operation or provider"));
+        Assert.Contains(timed, t => t.Operation == "PutObject");
+        Assert.Contains(timed, t => t.Operation == "HeadObject");
+    }
+
+    [Fact]
     public async Task ASlowBodyThatProgressesIsWaitedForPastTheFirstByteDeadline()
     {
         // Each slice takes a while, the whole body far longer than the first-byte deadline: it goes.

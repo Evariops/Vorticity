@@ -82,11 +82,9 @@ a bucket or a token.
 | `vortex.store.requests` | the requests sent, by operation as the service's API names it (`GetObject`, `PutObject`, `ListObjectsV2` on S3), provider and status class |
 | `vortex.store.bytes_read`, `vortex.store.bytes_written` | the bytes that crossed the network |
 | `vortex.store.retries`, `vortex.store.throttles` | how much the retries and the services' throttling cost |
-| `vortex.store.first_byte`, a histogram in milliseconds | the latency of the services' first byte, by which the deadlines are set |
+| `vortex.store.first_byte`, a histogram in milliseconds, by operation and provider | the latency of the services' first byte, by which the deadlines are set: a read's apart from a head's or a put's, whose first byte comes once its body is sent |
 
-The connections themselves are the platform's: `System.Net.Http` reports the connections open and
-their durations, and the requests and their durations, which OpenTelemetry collects as it does for
-any other client.
+The time to the first byte runs from the moment the request is handed to the HTTP client, so a request that waits for a new connection counts its TLS handshake. The connections themselves are the platform's: `System.Net.Http` reports the connections open (`http.client.open_connections`), how long a request waited for one (`http.client.request.time_in_queue`), and the requests and their durations, which OpenTelemetry collects as it does for any other client. A first byte that is slow only when the connections open grow is a handshake, not the service.
 
 The package Vorticity.Dataset adds seven instruments to the same meter, the first time a dataset
 commits, compacts, vacuums or reads:
@@ -168,6 +166,8 @@ activity vortex.scan.tool [Unset]: vortex.rows=0, vortex.batches=0, vortex.reque
 activity vortex.write [Unset]: vortex.rows=2, vortex.bytes=3148, vortex.completed=True
 activity vortex.write [Error]: vortex.rows=1, vortex.bytes=0, vortex.completed=False
 ```
+
+A scan over a dataset adds two tags when they apply. `vortex.lanes` is the most lanes a pass of the scan ran on at once: the lanes its admission granted and the session had free as it started, which questions beside it may have taken. `vortex.opens_in_flight` is the most of its objects being opened at once ahead of their readers. Over an object store, an object a scan opens at its turn costs it one request after another, so a scan slow over many new objects with few opens in flight waited for its objects one by one.
 
 A write that is abandoned, or disposed without `CompleteAsync`, ends its activity with `vortex.completed=False` and the status `Error`, described as `abandoned`. Activities are children of whatever activity is current when the scan or the writer starts, so a request's trace shows the scans it ran. A scan's own work runs under its activity: the reads it asks of its source, on your loop's flow or on its lanes beside it, are made with the scan's activity current, so that an object store's requests, or the spans your own source opens, are its children. Your loop's body keeps the activity it had, between the batches as after the scan. A write's helpers run under the write's activity the same way. What the scan's work sees is the execution context of the scan's first step, the scan's activity made current in it: an `AsyncLocal` your code sets after the scan began, a logging scope or a tenant your store client reads, is not seen by the reads the scan makes from then on. This holds for the scan's batches and records, its counts, its minimums and maximums and its variant paths. An aggregation, a group by or a sum makes its reads with your activity current, beside its scan's. `ExplainAsync(analyze: true)` reads statistics and zone maps without starting one, and `ExplainAsync()` reads nothing.
 
