@@ -238,6 +238,7 @@ in no promised order without one.
 | `SplitAsync(n)` | at most `n` scans of disjoint rows, in the rows' order: a file's cut where every column it reads starts a chunk, a dataset's at its objects. On `Scan<TRecord>` and on the untyped `Scan` | nothing until a part is enumerated | the first split of each part |
 | `writer.WriteAsync(scan)` | the batches of any scan, written as they come | the writer's own work, and a rollup builds no record | |
 | `ExplainAsync()` | the `ScanPlan` | statistics and zone maps, never data | |
+| `WarmAsync()` | the bytes it read from the store into the session's synopsis cache, about | nothing decoded: of a dataset, each object's declared regions, and under a quota for data its open and the segments of the columns read, those the cache holds left alone; nothing of a file. On `Scan<TRecord>` and on the untyped `Scan` | at the end of the walk |
 
 The plan ends at the sink. A query has LINQ's names and syntax up to its last operator, and
 everything up to there is pushed down. Past it are values: `ToRecordsAsync()` and `ToValuesAsync()`

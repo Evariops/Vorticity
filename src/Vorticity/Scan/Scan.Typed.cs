@@ -396,6 +396,40 @@ public sealed partial class Scan<TRecord>
         }
     }
 
+    /// <summary>
+    /// Reads into the session's synopsis cache, ahead of a question, what this scan would read from an object store, decoding
+    /// nothing: of a dataset, each object its filter keeps, the directories its table of contents declares, its open, and,
+    /// when the cache keeps data, the segments of the record's columns and the filter's. Nothing of a file, or without a cache.
+    /// </summary>
+    /// <param name="cancellationToken">Cancels the reads.</param>
+    /// <returns>The bytes read from the store into the cache, about; 0 when the cache held them all.</returns>
+    /// <remarks>
+    /// <para>
+    /// The cache is keyed by object, and a dataset that appends every few seconds and merges what it appended rewrites its
+    /// recent rows into new objects without end: a question over the recent hours finds them new, and opens each at the
+    /// store's latency. A warm-up asked after each refresh, with the filter and the record a page's questions read, reads
+    /// what the merges wrote since the last one, and the question finds it on the disk.
+    /// </para>
+    /// <para>
+    /// The objects go side by side, as many as the session reads at once, their segments a request's worth at a time within
+    /// the 16 MiB a pass reads ahead. A segment the cache holds is not read again: a second warm-up over the same version reads
+    /// nothing from the store. It replaces the dataset's <c>WarmAsync(filter)</c>, which read the directories alone.
+    /// </para>
+    /// </remarks>
+    public async ValueTask<long> WarmAsync(CancellationToken cancellationToken = default)
+    {
+        Begin();
+        VortexTelemetry.MakeCurrent(_activity);
+        try
+        {
+            return _filter.IsNone ? 0 : await _source.Rows.WarmAsync(Spec(), _counters, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            End();
+        }
+    }
+
     /// <summary>The smallest non-null value of <paramref name="column"/> among the rows the scan keeps; the default when there is none.</summary>
     /// <typeparam name="T">The column's type.</typeparam>
     /// <param name="column">The column.</param>

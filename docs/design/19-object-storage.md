@@ -284,7 +284,7 @@ large object reads the object's directories with no open of it, through the tabl
 carries; a question that reads rows opens each object it reads, its last 64 KiB read from the store.
 With a `SynopsisCache` on the session, the regions a table of contents declares are read from the
 local disk the second time, and the store is asked nothing for them.
-`WarmAsync` reads a window's directories into the cache ahead of the first question. The requests a
+A scan's `WarmAsync` reads into the cache, ahead of the first question, what the scan would read from the store, decoding nothing: each object's directories, and, when the cache keeps data, its open and the segments of the columns the scan reads. The requests a
 store refuses past its limits (thousands a second per prefix on S3, fewer on smaller services) are what
 this saves at a page's scale; what each question of the design sends the store is in
 [22-on-the-fly-and-synopses.md](22-on-the-fly-and-synopses.md#9-what-the-store-sees).
@@ -729,8 +729,7 @@ the most bytes at every capacity up to half of what the regions weigh, and as ma
 What it saves the store is what keeps a deployment under the services' limits, 5 500 reads a second
 per prefix on S3 and 900 per bucket on OVHcloud. On the same questions, a question sends 9.7 reads to
 the store without the cache and 5.7 with every region held, the rest being data, which the cache never
-holds. `WarmAsync` reads a window's regions into the cache before the first question, a sealed object's
-frames and trailer as well. The cache reports
+holds unless it has a quota for data. A scan's `WarmAsync` reads into the cache before the first question what the scan would read, the regions of each object its filter keeps and, under a quota for data, its open and its columns' segments, a sealed object's frames and trailer as they lie; what the cache holds is not read again, so a warm-up asked after each refresh of a dataset whose merges rewrite its recent rows reads only the objects they wrote. The cache reports
 on the library's meter, under `vortex.synopsis_cache.*`: hits, misses, bytes from the disk and from the
 store, evictions, refused admissions, corrupt regions and bytes held.
 

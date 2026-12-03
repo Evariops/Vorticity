@@ -480,6 +480,25 @@ internal sealed class UnionScanSource : ScanSource, IRowsCapability, IStatistics
         }
     }
 
+    /// <summary>Each member warms what a read of its share of <paramref name="spec"/> would read, side by side: the bytes they read, summed.</summary>
+    public async ValueTask<long> WarmAsync(ScanSpec spec, ScanCounters metrics, CancellationToken cancellationToken)
+    {
+        if (spec.MatchesNothing)
+        {
+            return 0;
+        }
+
+        long[] warmed = await EachAsync<long>(
+            spec, async (member, asked) => await member.Rows.WarmAsync(asked, metrics, cancellationToken).ConfigureAwait(false), 0).ConfigureAwait(false);
+        long bytes = 0;
+        foreach (long one in warmed)
+        {
+            bytes += one;
+        }
+
+        return bytes;
+    }
+
     /// <summary>
     /// The plans of the members, summed: their rows, their blocks, what their structures pruned, their units one member
     /// after the other, and the cost of them all at the union's profile.

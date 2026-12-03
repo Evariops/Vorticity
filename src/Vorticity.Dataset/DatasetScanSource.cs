@@ -435,6 +435,15 @@ internal sealed partial class DatasetScanSource
             : await builder.MaxAsync(column.Path, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Reads into the session's synopsis cache what a read of <paramref name="spec"/> would read of each object its walk keeps,
+    /// decoding nothing (<see cref="DatasetScanBuilder.WarmAsync"/>); 0 without a cache.
+    /// </summary>
+    public async ValueTask<long> WarmAsync(ScanSpec spec, ScanCounters metrics, CancellationToken cancellationToken) =>
+        spec.MatchesNothing || Session.Options.SynopsisCache is not { } cache
+            ? 0
+            : await Builder(spec, metrics).WarmAsync(cache, cancellationToken).ConfigureAwait(false);
+
     public async ValueTask<ScanPlan> ExplainAsync(ScanSpec spec, bool analyze, CancellationToken cancellationToken)
     {
         ScanPlan plan = await Builder(spec, null).PlanAsync(analyze, cancellationToken).ConfigureAwait(false);

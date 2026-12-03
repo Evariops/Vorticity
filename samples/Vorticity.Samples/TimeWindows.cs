@@ -107,7 +107,7 @@ internal static class TimeWindows
             options.SynopsisCache = new SynopsisCache(Demo.Path("synopsis-cache"), capacityBytes: 64L << 20)))
         await using (VortexDataset cached = await VortexDataset.OpenAsync(store, new DatasetOptions { Session = session }))
         {
-            long warmed = await cached.WarmAsync<Request>(r => r.At >= Start);
+            long warmed = await cached.Scan<Request>().Where(r => r.At >= Start).WarmAsync();
             List<ServiceTotals> again = await TwoDaysAsync(cached);
             Console.WriteLine($"warmed {warmed} bytes of directories; two days by service again: {again.Count} services");
         }

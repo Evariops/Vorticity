@@ -56,6 +56,12 @@ internal interface IRowsCapability
     ValueTask<ScanPlan> ExplainAsync(ScanSpec spec, bool analyze, CancellationToken cancellationToken);
 
     /// <summary>
+    /// Reads into the session's synopsis cache what a read of <paramref name="spec"/> would read from a store, decoding
+    /// nothing: the bytes it read from the store into the cache, about. 0 for a source that keeps nothing on a disk, a file.
+    /// </summary>
+    ValueTask<long> WarmAsync(ScanSpec spec, ScanCounters metrics, CancellationToken cancellationToken) => ValueTask.FromResult(0L);
+
+    /// <summary>
     /// Whether a scan that asks for the order of <paramref name="column"/> (<see cref="ScanSpec.OrderPath"/>) brings its rows
     /// in it at a cost a stream can bear: a Parquet file on a column it lies in; a dataset on the first column of its
     /// sort key when <paramref name="stopsEarly"/>, a take or a window stopping the read, whose objects a key-ordered

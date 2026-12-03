@@ -50,7 +50,7 @@ namespace Vorticity.Sealing;
 /// ends its reads before it waits for another's, so two batches whose groups cross never wait for each other.
 /// </para>
 /// </remarks>
-internal sealed class SealedSegmentReader : ISegmentReader
+internal sealed class SealedSegmentReader : ISegmentReader, IKeptRanges
 {
     /// <summary>A run at or below this size is always published by slicing, as a plain source does.</summary>
     private const int AlwaysSliceRunBytes = 64 * 1024;
@@ -609,6 +609,44 @@ internal sealed class SealedSegmentReader : ISegmentReader
         long skipped = endStart <= last.FramesStart ? 0 : ((endStart - last.FramesStart) + stride - 1) / stride;
         long start = last.PlainStart + (skipped * frameSize);
         return Math.Min(start, last.PlainEnd);
+    }
+
+    /// <summary>
+    /// Whether the cache holds every frame of plaintext <c>[offset, offset + length)</c>, without reading them: a read of the
+    /// range asks the store nothing. The tail the open decrypted counts as held while the reader keeps it.
+    /// </summary>
+    public bool Keeps(long offset, int length, int alignment)
+    {
+        if (length <= 0)
+        {
+            return length == 0;
+        }
+
+        if (offset < 0 || offset + length > _plainLength)
+        {
+            return false;
+        }
+
+        if (offset >= _tailStart && Volatile.Read(ref _tail) is not null)
+        {
+            return true;
+        }
+
+        if (_cache is not { KeepsData: true } cache)
+        {
+            return false;
+        }
+
+        for (long at = FrameStart(offset); at < offset + length; at = FrameEnd(at))
+        {
+            (long cipher, int bytes) = FrameAt(at);
+            if (!cache.HoldsFrame(cipher, bytes))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     // ---- frames -----------------------------------------------------------------------------

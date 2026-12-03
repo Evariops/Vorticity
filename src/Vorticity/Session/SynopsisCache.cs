@@ -2286,6 +2286,17 @@ public sealed class SynopsisCache : IAsyncDisposable
         }
     }
 
+    /// <summary>Whether the cache holds the data segment <paramref name="segment"/> of object <paramref name="uid"/>, without reading it, as <see cref="Holds"/> does a region.</summary>
+    internal bool HoldsData(UInt128 uid, IndexSegment segment)
+    {
+        ReadOnlySpan<char> name = DataNameOf(uid, segment, stackalloc char[MaxDataNameLength]);
+        lock (_gate)
+        {
+            return _entries.GetAlternateLookup<ReadOnlySpan<char>>().ContainsKey(name)
+                || (_pending.Count > 0 && _pending.GetAlternateLookup<ReadOnlySpan<char>>().ContainsKey(name));
+        }
+    }
+
     /// <summary>
     /// Drops entries past the capacity, S3-FIFO's way. While the small queue holds its tenth of the capacity or
     /// more, its oldest entry leaves it: to the main queue if it was read since it came in, dropped otherwise, its

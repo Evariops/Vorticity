@@ -314,6 +314,17 @@ internal sealed class ObjectCache : IAsyncDisposable
             ISegmentReader read = source is ObjectStoreSource
                 ? SynopsisCacheReader.Over(source, _session.Options.SynopsisCache, entry.Uid, entry.Contents)
                 : source;
+
+            // An open that reads no rows reads the object whole when its reader holds it whole, as a read of its rows left it in
+            // the cache: the disk answers it, where its footer alone, a range of its own, went to the store. A warm-up opens
+            // the objects as a read of rows does (Scan.WarmAsync), and a count after it asked the store for each footer.
+            if (!rows && _wholeBytes > 0 && entry.Bytes <= _wholeBytes && read is IKeptRanges kept
+                && await read.GetLengthAsync(cancellationToken).ConfigureAwait(false) is > 0 and <= int.MaxValue and var length
+                && kept.Keeps(0, (int)length, VortexLimits.MaxAlignment))
+            {
+                options = OpenOptionsOf(entry, fragments, _wholeBytes);
+            }
+
             VortexFile file = await VortexFile.OpenAsync(SessionReader.Wrap(read, _session), options, cancellationToken).ConfigureAwait(false);
             file.Session = _session;
 
