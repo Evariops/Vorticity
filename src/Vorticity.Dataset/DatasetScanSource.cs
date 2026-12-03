@@ -87,6 +87,70 @@ internal sealed partial class DatasetScanSource
 
     private Indexes.QuestionReads? _reads;
 
+    // The object each piece of the question's last cut opens, by the piece's first row (PiecesAsync); null for none.
+    private Dictionary<long, ObjectEntry>? _pieceOpens;
+
+    // The opener of the pieces' objects while a pass's lanes read them (OpenAhead); null otherwise.
+    private ObjectOpener? _opener;
+
+    /// <summary>
+    /// The opener of the objects the question's pieces read, while a pass's lanes read them: a lane's scan of a piece takes
+    /// over the lease of its object from it (<see cref="DatasetScanBuilder"/>). Null while none runs.
+    /// </summary>
+    internal ObjectOpener? Opener => Volatile.Read(ref _opener);
+
+    /// <summary>
+    /// Opens ahead the objects of the pieces <paramref name="order"/> names, in that order, under <paramref name="pass"/>'s
+    /// memory and as many at once as the session reads at once (<see cref="ObjectOpener"/>): those the pieces of the last cut
+    /// open (<see cref="PiecesAsync"/>), each object once. Null when they are fewer than two, the store costs no round trip,
+    /// the memory grants nothing, or another pass's opener runs.
+    /// </summary>
+    public IAsyncDisposable? OpenAhead(ScanSpec pass, IReadOnlyList<RowRange> order, ScanCounters metrics, CancellationToken cancellationToken)
+    {
+        if (Volatile.Read(ref _pieceOpens) is not { } opens || Volatile.Read(ref _opener) is not null)
+        {
+            return null;
+        }
+
+        List<(ObjectEntry Entry, bool Rows)> planned = [];
+        HashSet<string> seen = new HashSet<string>(System.StringComparer.Ordinal);
+        foreach (RowRange piece in order)
+        {
+            if (opens.TryGetValue(piece.Start, out ObjectEntry? entry) && seen.Add(entry.Key))
+            {
+                planned.Add((entry, true));
+            }
+        }
+
+        if (planned.Count < 2 || ObjectOpener.Start(_dataset, _version, pass.Memory, metrics, cancellationToken) is not { } opener)
+        {
+            return null;
+        }
+
+        if (Interlocked.CompareExchange(ref _opener, opener, null) is not null)
+        {
+            // Another pass of the question opens its own pieces' objects: this one's lanes open theirs at their turn.
+            return new OpenedAhead(null, opener);
+        }
+
+        opener.Plan(planned);
+        return new OpenedAhead(this, opener);
+    }
+
+    /// <summary>The opens ahead of a pass's pieces, which end with the pass: what no lane took is given back.</summary>
+    private sealed class OpenedAhead(DatasetScanSource? source, ObjectOpener opener) : IAsyncDisposable
+    {
+        public async ValueTask DisposeAsync()
+        {
+            if (source is not null)
+            {
+                Interlocked.CompareExchange(ref source._opener, null, opener);
+            }
+
+            await opener.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
     internal override VortexSchema Schema => _version.Schema.Columns;
 
     internal override VortexSession Session => _dataset.Session;
@@ -608,8 +672,16 @@ internal sealed partial class DatasetScanSource
 
         await Task.WhenAll(cutting).ConfigureAwait(false);
         List<RowRange> pieces = [];
+
+        // The object each piece opens, by the piece's first row, for the opens ahead of the lanes (OpenAhead): none for an
+        // object its counts answer whole, one a lookup reads by its identifier's index, or one read through the memo of level
+        // 0; none at all over a store whose profile prices a request at no latency.
+        Dictionary<long, ObjectEntry>? opens = _dataset.Profile.Store.Latency > System.TimeSpan.Zero && spec.VariantKeys is not { Count: > 0 } && objects.Count > 1
+            ? new Dictionary<long, ObjectEntry>(objects.Count)
+            : null;
         for (int o = 0; o < objects.Count; o++)
         {
+            int first = pieces.Count;
             if (cuts[o] is { } cut)
             {
                 pieces.AddRange(await cut.ConfigureAwait(false));
@@ -618,6 +690,20 @@ internal sealed partial class DatasetScanSource
             {
                 pieces.Add(objects[o].Rows);
             }
+
+            PositionedObject held = objects[o].Held;
+            if (opens is not null && answered?.Contains(held.FirstRow) != true && !(lookingUp && planner.LooksUp(held)))
+            {
+                for (int p = first; p < pieces.Count; p++)
+                {
+                    opens[pieces[p].Start] = held.Entry;
+                }
+            }
+        }
+
+        if (pieces.Count > 1)
+        {
+            Volatile.Write(ref _pieceOpens, opens);
         }
 
         return pieces.Count > 1 ? [.. pieces] : null;

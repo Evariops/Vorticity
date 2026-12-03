@@ -70,6 +70,16 @@ public sealed class ResidueTests
         (Compactor, @"\bRestarted\b", 0),
         (Compactor, @"\b_measured\b", 0),
 
+        // The ways a question opened its objects before their turn, each with its own bound: the walk of one lane's dictionary
+        // of leases, the states' eight opens left in the handle's cache. Given up on 2026-12-03 for one opener per question
+        // (ObjectOpener), which a count's lanes and an aggregation's pieces use too.
+        (Dataset, @"\bTakeOpenedAheadAsync\b", 0),
+        (Dataset, @"\b_openedAhead\b", 0),
+        (Dataset, @"\b_openedAheadGate\b", 0),
+        (Dataset, @"\bOpenAheadAsync\b", 0),
+        (Dataset, @"\bopensAhead\b", 0),
+        (Dataset, @"dataset\.open_ahead", 0),
+
         // The ranges of a job's merge, each written by a writer of its own into objects of its own, side by side, and the rule
         // that cut a merge in as many as divided its objects evenly: given up on 2026-11-21, a job writing one stream.
         (Dataset, @"\bRangesOf\b", 0),

@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
@@ -149,6 +150,18 @@ internal interface ITasksCapability
     /// source has none of its own; a file's are cut by the engine, at its chunks.
     /// </summary>
     ValueTask<RowRange[]?> PiecesAsync(ScanSpec spec, int degree, CancellationToken cancellationToken) => default;
+
+    /// <summary>
+    /// Opens ahead, under <paramref name="pass"/>'s memory and as many at once as the session reads at once, what the pieces
+    /// <paramref name="order"/> read, in the order a pass's lanes take them, noting the most opens in flight in
+    /// <paramref name="metrics"/>: a lane that takes a piece finds its object open. Disposing gives back what no lane took.
+    /// Null when the source opens nothing ahead: a file, open already, or a store that costs no round trip.
+    /// </summary>
+    /// <remarks>
+    /// A lane opened the object of its piece as it took it, and a question had as many opens in flight as lanes: over 20 new
+    /// objects behind a store at 200 ms, ten round trips at two lanes where one would do.
+    /// </remarks>
+    IAsyncDisposable? OpenAhead(ScanSpec pass, IReadOnlyList<RowRange> order, ScanCounters metrics, CancellationToken cancellationToken) => null;
 
     /// <summary>
     /// The rows of <paramref name="pass"/> as the ranges an estimate draws from, a list for each file or object, in the order

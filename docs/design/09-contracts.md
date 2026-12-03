@@ -57,7 +57,7 @@ fanning out. So:
   [memory](16-queries.md#95-memory)) folds each lane's rows into a cache of bounded capacity and holds
   every group once, in sub-tables of 256 parts. Its answers are the same bits at every degree, float
   sums included, and stay so at every cache capacity and every merge order.
-- A dataset opens its objects ahead of the one being read, and reads them side by side.
+- A dataset opens its objects ahead of the one being read, as many at once as the session reads at once whatever the degree, and reads them side by side. An open is a wait on the store, and takes no lane: the degree bounds what computes.
 - A writer summarizes its columns, chooses and compresses a chunk's columns and compresses a
   column's zstd frames on its threads, and writes the blobs in column order on the calling one. The
   file is the same bytes at any degree.

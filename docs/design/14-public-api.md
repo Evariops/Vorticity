@@ -377,8 +377,9 @@ VX1011 accompanies the compiler's own error, to name the fix.
 - `Vorticity.Dataset`: `VortexDataset.Scan<TRecord>()` returns the same `Scan<TRecord>` as a file,
   over every object of the version the handle read, which a later commit does not move. A batch's
   `StartRow` and a cursor's `Row` are positions in the dataset, and a cursor walks both ways like a
-  file's. Its objects are opened ahead of the one being read, and read side by side at a degree above
-  one, so the first batch only waits for the first object and no object boundary stalls the stream.
+  file's. Its objects are opened ahead of the one being read, as many at once as the session reads at
+  once whatever the degree, and read side by side at a degree above one, so the first batch only waits
+  for the first object and no object boundary stalls the stream.
   Every query of [16-queries.md](16-queries.md) runs over it, with an object as a range of a parallel
   aggregation. `DeleteAsync` and `UpdateAsync` take the same lambda as `Where`, and
   `EvolveSchemaAsync` takes a `VortexSchema` and the renamed columns, `AddIdentifiersAsync` and

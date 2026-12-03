@@ -303,9 +303,14 @@ internal sealed partial class DatasetScanBuilder
         // Under the question's account; the process's for states asked of no question, which the arena's reset gives back.
         CanonicalArena arena = new CanonicalArena(answer.Nodes, _account ?? QueryMemoryBudget.Process.Account);
 
-        // The objects that read their rows next, opened ahead, a few at a time, so that each one's open is not a round trip
-        // after the reads of the one before; left open in the handle's cache for the read that comes to them.
-        int opensAhead = Math.Clamp(_dataset.Options.MaxOpenObjects / 4, 1, 8);
+        // The objects that read their rows next, opened ahead by the scan's opener, so that each one's open is not a round trip
+        // after the reads of the one before; the parts that read their rows take over their leases. A scan of one unit, a
+        // lane's piece, opens nothing ahead: its question's opener did. Eight at most were opened ahead and left in the
+        // handle's cache, one round trip of eight opens for every eight objects.
+        ObjectOpener? opener = units.Count > 1 && _opener is null && _variantKeys is not { Count: > 0 }
+            ? ObjectOpener.Start(_dataset, _version, _memory, _counters, stopped.Token)
+            : null;
+        _opener ??= opener;
         int openSeen = 0;
         int begunUpTo = 0;
 
@@ -315,8 +320,19 @@ internal sealed partial class DatasetScanBuilder
         RecordBatch? spare = null;
         try
         {
+            int givenUpTo = 0;
             for (int o = 0; o < units.Count; o++)
             {
+                // The objects of the units before this one opened ahead and read by no part, which its states answered after
+                // all, given back: they held room the next opens wait for.
+                for (; opener is not null && givenUpTo < o; givenUpTo++)
+                {
+                    if (units[givenUpTo].Run is null)
+                    {
+                        await opener.GiveBackAsync(units[givenUpTo].Held.Entry).ConfigureAwait(false);
+                    }
+                }
+
                 // The counts and statistics of the next units read ahead, as many ahead as the session reads at once: from the
                 // last begun on, where each unit asked again every unit of its window whether it had begun.
                 for (; begunUpTo < units.Count && begunUpTo < o + width; begunUpTo++)
@@ -324,13 +340,14 @@ internal sealed partial class DatasetScanBuilder
                     Begin(units[begunUpTo], answer, stopped.Token);
                 }
 
-                // Each object that reads rows looked at once, as the window of those ahead reaches it.
-                for (; openSeen < units.Count && openSeen < o + opensAhead; openSeen++)
+                // Each object that reads rows looked at once, as the window of those ahead reaches it: the session's reads in
+                // flight, while the opens held leave room.
+                for (; opener is not null && openSeen < units.Count && openSeen < o + opener.Most && (openSeen <= o || opener.HasRoom); openSeen++)
                 {
                     Planned next = units[openSeen];
-                    if (next.Chosen.Path is AnswerPath.Rows or AnswerPath.Zones && next.Opened is null && !_version.HoldsOpen(next.Held.Entry))
+                    if (next.Run is null && next.Chosen.Path is AnswerPath.Rows or AnswerPath.Zones && !_version.HoldsOpen(next.Held.Entry))
                     {
-                        next.Opened = OpenAheadAsync(next.Held, rows: next.Chosen.Path is AnswerPath.Rows, stopped.Token);
+                        opener.Open(next.Held.Entry, rows: next.Chosen.Path is AnswerPath.Rows);
                     }
                 }
 
@@ -493,15 +510,18 @@ internal sealed partial class DatasetScanBuilder
         {
             // The counts, statistics and opens begun ahead of a consumer that stopped, or of a failure, are nobody's.
             await stopped.CancelAsync().ConfigureAwait(false);
+            if (opener is not null)
+            {
+                _opener = null;
+                await opener.DisposeAsync().ConfigureAwait(false);
+            }
+
             List<Task> begun = [];
             foreach (Planned left in units)
             {
-                foreach (Task? task in (ReadOnlySpan<Task?>)[left.Opened, left.Statistics])
+                if (left.Statistics is { } statistics)
                 {
-                    if (task is not null)
-                    {
-                        begun.Add(task);
-                    }
+                    begun.Add(statistics);
                 }
 
                 if (left.Counts is { } counting)
@@ -629,24 +649,6 @@ internal sealed partial class DatasetScanBuilder
         }
 
         return 0;
-    }
-
-    /// <summary>
-    /// Opens the object <paramref name="held"/> ahead of its read and gives the lease back, the object left open and idle in
-    /// the handle's cache, its copy shredded in memory, if any, left to the read; what the open meets is the read's to
-    /// meet again. An object whose rows the read takes (<paramref name="rows"/>) is opened as a read of rows opens it.
-    /// </summary>
-    private async Task OpenAheadAsync(PositionedObject held, bool rows, CancellationToken cancellationToken)
-    {
-        try
-        {
-            ObjectLease lease = await _version.RentAsync(held.Entry, cancellationToken, rows).ConfigureAwait(false);
-            await lease.DisposeAsync().ConfigureAwait(false);
-        }
-        catch (Exception failure) when (VortexTelemetry.LetsGo(failure, "dataset.open_ahead"))
-        {
-            // The read that comes to the object opens it again, and reports what fails then.
-        }
     }
 
     /// <summary>

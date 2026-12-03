@@ -25,8 +25,9 @@ internal sealed partial class DatasetScanBuilder
     /// by its own file's count, from statistics, zone maps and indexes before any decode.
     /// </summary>
     /// <remarks>
-    /// Under a degree of parallelism above one, as many objects as the degree are counted at once (<see cref="FanOutAsync"/>):
-    /// a sum does not depend on the order its parts come in. Objects counted one after the other left every lane but one idle.
+    /// The objects it opens are opened ahead, as many at once as the session reads at once, whatever the degree. Under a
+    /// degree of parallelism above one, as many objects as the degree are counted at once (<see cref="FanOutAsync"/>): a sum
+    /// does not depend on the order its parts come in. Objects counted one after the other left every lane but one idle.
     /// </remarks>
     public async ValueTask<long> CountAsync(CancellationToken cancellationToken = default)
     {
@@ -52,9 +53,9 @@ internal sealed partial class DatasetScanBuilder
                     RecordCounted();
                     return Visit.Pass;
                 },
-                async (held, stop) =>
+                async (held, opened, stop) =>
                 {
-                    ObjectLease lease = await RentAsync(held, stop).ConfigureAwait(false);
+                    ObjectLease lease = await RentAsync(held, stop, opened: opened).ConfigureAwait(false);
                     await using (lease.ConfigureAwait(false))
                     {
                         RecordOpen(lease);
@@ -66,11 +67,13 @@ internal sealed partial class DatasetScanBuilder
                     return false;
                 },
                 null,
-                cancellationToken).ConfigureAwait(false);
+                range,
+                cancellationToken,
+                whole: true).ConfigureAwait(false);
             return rows;
         }
 
-        await foreach (PositionedObject held in OpenedAheadAsync(WalkAsync(cancellationToken, granules: true), counts: true, range, cancellationToken)
+        await foreach (PositionedObject held in OpenedAheadAsync(WalkAsync(cancellationToken, granules: true), counts: true, range, cancellationToken, whole: true)
             .ConfigureAwait(false))
         {
             long covered = Covered(held);
@@ -127,9 +130,9 @@ internal sealed partial class DatasetScanBuilder
                     RecordCounted();
                     return Visit.Stop;
                 },
-                async (held, stop) =>
+                async (held, opened, stop) =>
                 {
-                    ObjectLease lease = await RentAsync(held, stop).ConfigureAwait(false);
+                    ObjectLease lease = await RentAsync(held, stop, opened: opened).ConfigureAwait(false);
                     await using (lease.ConfigureAwait(false))
                     {
                         RecordOpen(lease);
@@ -138,6 +141,7 @@ internal sealed partial class DatasetScanBuilder
                     }
                 },
                 null,
+                range,
                 cancellationToken).ConfigureAwait(false);
         }
 
@@ -238,7 +242,9 @@ internal sealed partial class DatasetScanBuilder
             }
         }
 
-        async ValueTask<bool> OpenAsync(PositionedObject held, CancellationToken stop)
+        // An extreme opens its objects at their turn, best summary first: one opened ahead could have been refuted by the
+        // bound the ones before it set.
+        async ValueTask<bool> OpenAsync(PositionedObject held, Task<ObjectLease>? opened, CancellationToken stop)
         {
             // Asked again as its turn comes: an object opened beside it may have set a bound it loses to.
             if (Settles(held))
@@ -288,15 +294,15 @@ internal sealed partial class DatasetScanBuilder
                 {
                     // The best summary's object first, alone: the bound it sets refutes most of the others before a lane
                     // opens them, where the first lanes all opened theirs before any bound was known.
-                    await OpenAsync(objects[0], cancellationToken).ConfigureAwait(false);
-                    await FanOutAsync(held => Settles(held) ? Visit.Pass : Visit.Open, OpenAsync, objects.GetRange(1, objects.Count - 1), cancellationToken)
+                    await OpenAsync(objects[0], null, cancellationToken).ConfigureAwait(false);
+                    await FanOutAsync(held => Settles(held) ? Visit.Pass : Visit.Open, OpenAsync, objects.GetRange(1, objects.Count - 1), null, cancellationToken, ahead: false)
                         .ConfigureAwait(false);
                 }
                 else
                 {
                     foreach (PositionedObject held in objects)
                     {
-                        await OpenAsync(held, cancellationToken).ConfigureAwait(false);
+                        await OpenAsync(held, null, cancellationToken).ConfigureAwait(false);
                     }
                 }
             }
@@ -378,11 +384,22 @@ internal sealed partial class DatasetScanBuilder
     /// returns true, the walk stops and the objects in flight are cancelled. Whether one did. The first failure of an
     /// object is thrown once every lane has stopped, unless an answer stopped the question first.
     /// </summary>
+    /// <remarks>
+    /// With <paramref name="ahead"/>, a count's, the objects a lane answers are opened ahead by the scan's opener, as many
+    /// at once as the session reads at once (<see cref="OpenedAheadAsync"/>), those the entries settle over
+    /// <paramref name="range"/> left alone, and each open is waited for before a lane is taken: a lane computes, and waiting on
+    /// the store is not computing. Each lane opened its object holding its lane, as many opens at
+    /// once as the degree: a count at eight lanes over 1 712 objects at 20 ms took 4.7 s, and 0.4 s at one lane, which
+    /// opened them ahead.
+    /// </remarks>
     private async ValueTask<bool> FanOutAsync(
         Func<PositionedObject, Visit> visit,
-        Func<PositionedObject, CancellationToken, ValueTask<bool>> answer,
+        Func<PositionedObject, Task<ObjectLease>?, CancellationToken, ValueTask<bool>> answer,
         IReadOnlyList<PositionedObject>? objects,
-        CancellationToken cancellationToken)
+        KeyRange? range,
+        CancellationToken cancellationToken,
+        bool ahead = true,
+        bool whole = false)
     {
         using SemaphoreSlim slots = new SemaphoreSlim(ScanDegree);
         using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -393,6 +410,11 @@ internal sealed partial class DatasetScanBuilder
         try
         {
             IAsyncEnumerable<PositionedObject> walk = objects is null ? WalkAsync(stop.Token, granules: true) : ListedAsync(objects);
+            if (ahead)
+            {
+                walk = OpenedAheadAsync(walk, counts: true, range, stop.Token, whole);
+            }
+
             await foreach (PositionedObject held in walk.ConfigureAwait(false))
             {
                 Visit next = visit(held);
@@ -404,9 +426,29 @@ internal sealed partial class DatasetScanBuilder
 
                 if (next == Visit.Open && !state.Ended)
                 {
-                    await slots.WaitAsync(stop.Token).ConfigureAwait(false);
-                    // The object answered on a lane of the session's it holds, waited for holding none.
-                    running.Add(Execution.Lanes.RunHeldAsync(_dataset.Session.Lanes, () => new ValueTask(LaneAsync(held)), CancellationToken.None));
+                    // Its open, begun ahead, waited for holding no lane; then the object answered on a lane of the session's
+                    // it holds, its open handed over.
+                    Task<ObjectLease>? opened = _opener?.TakeAsync(held.Entry);
+                    try
+                    {
+                        if (opened is not null)
+                        {
+                            await ((Task)opened).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                        }
+
+                        await slots.WaitAsync(stop.Token).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        if (opened is not null)
+                        {
+                            await ObjectOpener.GiveBackAsync(opened).ConfigureAwait(false);
+                        }
+
+                        throw;
+                    }
+
+                    running.Add(Execution.Lanes.RunHeldAsync(_dataset.Session.Lanes, () => new ValueTask(LaneAsync(held, opened)), CancellationToken.None));
                 }
 
                 if (state.Ended)
@@ -445,11 +487,11 @@ internal sealed partial class DatasetScanBuilder
 
         return false;
 
-        async Task LaneAsync(PositionedObject held)
+        async Task LaneAsync(PositionedObject held, Task<ObjectLease>? opened)
         {
             try
             {
-                if (await answer(held, stop.Token).ConfigureAwait(false))
+                if (await answer(held, opened, stop.Token).ConfigureAwait(false))
                 {
                     state.Stop();
                     await stop.CancelAsync().ConfigureAwait(false);

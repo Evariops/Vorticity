@@ -61,9 +61,11 @@ internal sealed partial class DatasetScanBuilder
     /// through the node's memo of it shredded in memory, which parses its keys once; the object itself otherwise. The
     /// question keeps what its scans read of the object until the last of its leases is given back (<see cref="Reads"/>).
     /// A caller that reads the object's rows says so (<paramref name="rows"/>): an object that goes little past its tail is
-    /// then opened whole (<see cref="ObjectCache.WholeBytesUnder"/>).
+    /// then opened whole (<see cref="ObjectCache.WholeBytesUnder"/>). An object opened ahead is taken over: its open handed
+    /// over by the caller (<paramref name="opened"/>), the one the scan's opener started, or the one its question's started
+    /// for the pieces its lanes read (<see cref="DatasetScanSource.Opener"/>).
     /// </summary>
-    private async ValueTask<ObjectLease> RentAsync(PositionedObject held, CancellationToken cancellationToken, bool rows = false)
+    private async ValueTask<ObjectLease> RentAsync(PositionedObject held, CancellationToken cancellationToken, bool rows = false, Task<ObjectLease>? opened = null)
     {
         // Once a scan, the memo lets go of the objects that have left level 0 since it last looked.
         if (!_memoChecked)
@@ -74,9 +76,9 @@ internal sealed partial class DatasetScanBuilder
 
         ObjectLease lease = held.Level == 0 && _variantKeys is { Count: > 0 } keys
             ? await _dataset.LevelZero.RentAsync(_dataset, _version, held.Entry, keys, cancellationToken).ConfigureAwait(false)
-            : TakeOpenedAheadAsync(held.Entry) is { } opened
-#pragma warning disable VSTHRD003 // The open was started by this scan's walk, a few objects before (OpenedAheadAsync).
-            ? await opened.ConfigureAwait(false)
+            : (opened ?? _opener?.TakeAsync(held.Entry) ?? _question?.Opener?.TakeAsync(held.Entry)) is { } ahead
+#pragma warning disable VSTHRD003 // The open was started by an opener of this scan or its question, before the scan came to it (ObjectOpener).
+            ? await ahead.ConfigureAwait(false)
 #pragma warning restore VSTHRD003
             : await _version.RentAsync(held.Entry, cancellationToken, rows).ConfigureAwait(false);
         if (lease.IsCopy)

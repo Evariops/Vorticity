@@ -643,10 +643,11 @@ internal sealed partial class DatasetScanBuilder
             yield break;
         }
 
-        // A scan of one lane opens the objects ahead of its turn; one of several lanes, or a part of a question, which lanes
-        // run side by side, reads as the walk gives them.
+        // A scan opens the objects ahead of its turn, at any degree: its lanes decode an object's splits, and an object's open
+        // is a wait on the store, which they took one after the other at a degree above one. A part of a question, which its
+        // lanes take a piece at a time, finds its object opened by the question's opener instead (DatasetScanSource.OpenAhead).
         IAsyncEnumerable<PositionedObject> objects = WalkAsync(cancellationToken, granules: true);
-        IAsyncEnumerator<PositionedObject> walk = (ScanDegree > 1 || _rowsSet ? objects : OpenedAheadAsync(objects, counts: false, null, cancellationToken))
+        IAsyncEnumerator<PositionedObject> walk = (_rowsSet ? objects : OpenedAheadAsync(objects, counts: false, null, cancellationToken))
             .GetAsyncEnumerator(cancellationToken);
         await using (walk.ConfigureAwait(false))
         {
@@ -753,16 +754,18 @@ internal sealed partial class DatasetScanBuilder
 
     /// <summary>
     /// The objects of <paramref name="walk"/>, in its order, each the consumer opens (<see cref="OpensAhead"/>, a count's
-    /// over <paramref name="range"/> when <paramref name="counts"/>) opened ahead of its turn, the others passed on as they are: as many at once as the session reads at once, while
-    /// what they hold open stays within what a pass reads ahead (<see cref="AggregationEngine.ReadAheadTarget"/>), reserved
-    /// in the session's budget. The consumer takes over the lease of the object it opens (<see cref="TakeOpenedAheadAsync"/>);
+    /// over <paramref name="range"/> when <paramref name="counts"/>) opened ahead of its turn by the scan's opener, the
+    /// others passed on as they are: one ahead for the second object, then twice as many each time the consumer comes back,
+    /// so that a question that stops at its first objects opens few more; as many as the session reads at once from the
+    /// second for a consumer that reads every object (<paramref name="whole"/>), a count. What they hold stays within what
+    /// the opener reserved (<see cref="ObjectOpener"/>). The consumer takes over the lease of the object it opens (<see cref="RentAsync"/>);
     /// one it leaves is given back once it asks for the next, and an open that failed is the consumer's failure only once
     /// it reaches that object. A question over 1 712 small objects of level 0 waited for each, 37 seconds at 20 ms a
     /// request; side by side, it waits for few. Over a store whose profile prices a request at no latency, or a scan that
     /// reads keys of variant columns through the memo of level 0, the walk as it is.
     /// </summary>
     private async IAsyncEnumerable<PositionedObject> OpenedAheadAsync(
-        IAsyncEnumerable<PositionedObject> walk, bool counts, KeyRange? range, [EnumeratorCancellation] CancellationToken cancellationToken)
+        IAsyncEnumerable<PositionedObject> walk, bool counts, KeyRange? range, [EnumeratorCancellation] CancellationToken cancellationToken, bool whole = false)
     {
         IAsyncEnumerator<PositionedObject> objects = walk.GetAsyncEnumerator(cancellationToken);
         await using (objects.ConfigureAwait(false))
@@ -777,28 +780,16 @@ internal sealed partial class DatasetScanBuilder
             yield return objects.Current;
 
             // The objects opened ahead reserve in the question's memory, in one of their own for a scan of no question.
-            QueryMemory memory = _memory ?? QueryMemory.Start(_dataset.Session);
-            bool ahead = _dataset.Profile.Store.Latency > TimeSpan.Zero && _variantKeys is not { Count: > 0 }
-                && memory.TryGrow(AggregationEngine.ReadAheadTarget);
-            using QueryMemory.Reservation reserved = ahead || _memory is null
-                ? new QueryMemory.Reservation(memory, ahead ? AggregationEngine.ReadAheadTarget : 0, owned: _memory is null)
-                : default;
-            int most = Math.Max(1, _dataset.Session.Options.MaxConcurrentReads);
-            Queue<(PositionedObject Held, long Bytes)> opened = new Queue<(PositionedObject, long)>();
-            long holding = 0;
+            ObjectOpener? opener = _variantKeys is { Count: > 0 } ? null : ObjectOpener.Start(_dataset, _version, _memory, _counters, cancellationToken);
+            _opener = opener;
+            Queue<PositionedObject> waiting = new Queue<PositionedObject>();
             bool more = true;
-
-            // The objects opened ahead past the one handed over: one for the second, then twice as many each time the
-            // consumer comes back for another, so that a question that stops at its first objects opens few more.
-            int window = 1;
-
-            // A scan of rows opens whole an object that goes little past its tail. A count reads the tail alone.
-            long whole = counts ? 0 : ObjectCache.WholeBytesUnder(_dataset.Profile);
+            int window = whole && opener is not null ? opener.Most : 1;
             try
             {
                 while (true)
                 {
-                    while (more && (opened.Count == 0 || (ahead && opened.Count <= window && holding < AggregationEngine.ReadAheadTarget)))
+                    while (more && (waiting.Count == 0 || (opener is not null && waiting.Count <= window && opener.HasRoom)))
                     {
                         if (!(more = await objects.MoveNextAsync().ConfigureAwait(false)))
                         {
@@ -806,47 +797,36 @@ internal sealed partial class DatasetScanBuilder
                         }
 
                         PositionedObject next = objects.Current;
-                        long bytes = ahead && OpensAhead(next, counts, range) && OpenAhead(next.Entry, !counts, cancellationToken)
-                            ? OpenedBytes(next.Entry, whole)
-                            : 0;
-                        opened.Enqueue((next, bytes));
-                        holding += bytes;
+                        if (opener is not null && OpensAhead(next, counts, range))
+                        {
+                            // A count reads the tail alone; a scan of rows opens whole an object that goes little past it.
+                            opener.Open(next.Entry, rows: !counts);
+                        }
+
+                        waiting.Enqueue(next);
                     }
 
-                    if (opened.Count == 0)
+                    if (waiting.Count == 0)
                     {
                         yield break;
                     }
 
-                    (PositionedObject held, long weight) = opened.Dequeue();
+                    PositionedObject held = waiting.Dequeue();
                     yield return held;
-                    window = Math.Min(most, window == 0 ? 1 : window * 2);
-                    holding -= weight;
-                    if (weight > 0 && TakeOpenedAheadAsync(held.Entry) is { } left)
+                    if (opener is not null)
                     {
-                        await GiveBackAsync(left).ConfigureAwait(false);
+                        window = Math.Min(opener.Most, window * 2);
+                        await opener.GiveBackAsync(held.Entry).ConfigureAwait(false);
                     }
                 }
             }
             finally
             {
                 // A walk stopped early gives back what it opened ahead and the consumer did not take.
-                if (_openedAheadGate is { } gate)
+                if (opener is not null)
                 {
-                    List<Task<ObjectLease>> left = [];
-                    lock (gate)
-                    {
-                        if (_openedAhead is { } held)
-                        {
-                            left.AddRange(held.Values);
-                            held.Clear();
-                        }
-                    }
-
-                    foreach (Task<ObjectLease> lease in left)
-                    {
-                        await GiveBackAsync(lease).ConfigureAwait(false);
-                    }
+                    _opener = null;
+                    await opener.DisposeAsync().ConfigureAwait(false);
                 }
             }
         }
@@ -859,62 +839,12 @@ internal sealed partial class DatasetScanBuilder
     private bool OpensAhead(in PositionedObject held, bool counts, KeyRange? range) =>
         Covered(held) > 0 && (!counts || !Settled(held, range));
 
-    /// <summary>The objects this scan's walk opened ahead and its consumer has not taken yet, by key.</summary>
-    private Dictionary<string, Task<ObjectLease>>? _openedAhead;
-
-    // Made with the first object opened ahead: a scan that opens none, most of a question's parts, allocates nothing for it.
-    private Lock? _openedAheadGate;
-
     /// <summary>
-    /// Starts the open of <paramref name="entry"/> ahead of its turn, for a read of its rows or not
-    /// (<paramref name="rows"/>); false when one is under way already.
+    /// The opener of this scan's objects ahead of their turn, while its walk runs (<see cref="OpenedAheadAsync"/>) or its states
+    /// read rows (<see cref="StatesAsync"/>), and shared with the parts it reads them through (<see cref="Part"/>); null
+    /// otherwise. The scan that made it gives it back.
     /// </summary>
-    private bool OpenAhead(ObjectEntry entry, bool rows, CancellationToken cancellationToken)
-    {
-        lock (LazyInitializer.EnsureInitialized(ref _openedAheadGate, static () => new Lock()))
-        {
-            _openedAhead ??= new Dictionary<string, Task<ObjectLease>>(StringComparer.Ordinal);
-            return _openedAhead.TryAdd(entry.Key, _version.RentAsync(entry, cancellationToken, rows).AsTask());
-        }
-    }
-
-    /// <summary>The open of <paramref name="entry"/> the walk started ahead, which the caller now owns; null for none.</summary>
-    private Task<ObjectLease>? TakeOpenedAheadAsync(ObjectEntry entry)
-    {
-        if (Volatile.Read(ref _openedAheadGate) is not { } gate)
-        {
-            return null;
-        }
-
-        lock (gate)
-        {
-            return _openedAhead is { } held && held.Remove(entry.Key, out Task<ObjectLease>? opening) ? opening : null;
-        }
-    }
-
-    /// <summary>Gives back the lease <paramref name="opening"/> rents, once rented; an open that failed, nobody reached, holds nothing.</summary>
-    private static async ValueTask GiveBackAsync(Task<ObjectLease> opening)
-    {
-        try
-        {
-            // Each open was started by the walk that opened ahead, a few objects before.
-#pragma warning disable VSTHRD003
-            await (await opening.ConfigureAwait(false)).DisposeAsync().ConfigureAwait(false);
-#pragma warning restore VSTHRD003
-        }
-        catch (Exception failure) when (VortexTelemetry.LetsGo(failure, "dataset.give_back"))
-        {
-            // An object never reached: its failure, if it is one, is met by whoever reaches it.
-        }
-    }
-
-    /// <summary>
-    /// What an object opened ahead holds, about: the tail its open reads, the object itself when small or when its open
-    /// reads it whole (<paramref name="wholeBytes"/>), and its footer parsed (<see cref="ObjectCache.ParsedPerFooterByte"/>).
-    /// </summary>
-    private static long OpenedBytes(ObjectEntry entry, long wholeBytes) =>
-        (entry.Bytes <= wholeBytes ? entry.Bytes : Math.Min(entry.Bytes, 1L << 16))
-        + (ObjectCache.ParsedPerFooterByte * Math.Min(entry.Bytes, entry.FooterBytes > 0 ? entry.FooterBytes : 16L << 10));
+    private ObjectOpener? _opener;
 
     /// <summary>One object's batches as the dataset's rows, its lease held until the last is read.</summary>
     private IAsyncEnumerable<RecordBatch> ObjectAsync(PositionedObject held, int open, CancellationToken cancellationToken) =>
@@ -950,6 +880,9 @@ internal sealed partial class DatasetScanBuilder
             _settles = _settles,
             _question = _question,
             _reads = _question is null ? LazyInitializer.EnsureInitialized(ref _reads) : null,
+
+            // The objects this scan opened ahead for the rows its parts read: a part takes over their leases.
+            _opener = _opener,
         };
 
         // A part of the scan's own filter takes what the scan worked out of it, of the filter, the projection and the

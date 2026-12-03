@@ -5445,6 +5445,11 @@ internal static class AggregationEngine
             taken[(int)((long)p * ranges.Length / running)] = 1;
         }
 
+        // What the ranges read, opened ahead by the source in the order the lanes take them, the fan's first ranges first: the
+        // lanes' opens were as many at once as the lanes, each an object's round trips one after the other.
+        IAsyncDisposable? opened = source.Tasks?.OpenAhead(spec, taken is null ? ranges : FanOrder(ranges, taken), metrics, token);
+        await using System.Runtime.CompilerServices.ConfiguredAsyncDisposable openedEnds = (opened ?? NoneOpened.Instance).ConfigureAwait(false);
+
         async Task ReadAsync(int p)
         {
             AggregationPartition partition = partitions[p];
@@ -5509,5 +5514,37 @@ internal static class AggregationEngine
 
         lanes[0] = ReadAsync(0);
         await Task.WhenAll(lanes).ConfigureAwait(false);
+    }
+
+    /// <summary>The opens ahead of a source that opens none.</summary>
+    private sealed class NoneOpened : IAsyncDisposable
+    {
+        internal static readonly NoneOpened Instance = new NoneOpened();
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    /// <summary>The order a fan's lanes take <paramref name="ranges"/> in: the first ranges <paramref name="taken"/> marks, then the queue's others.</summary>
+    private static RowRange[] FanOrder(RowRange[] ranges, int[] taken)
+    {
+        RowRange[] order = new RowRange[ranges.Length];
+        int at = 0;
+        for (int r = 0; r < ranges.Length; r++)
+        {
+            if (taken[r] != 0)
+            {
+                order[at++] = ranges[r];
+            }
+        }
+
+        for (int r = 0; r < ranges.Length; r++)
+        {
+            if (taken[r] == 0)
+            {
+                order[at++] = ranges[r];
+            }
+        }
+
+        return order;
     }
 }

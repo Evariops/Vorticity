@@ -85,11 +85,84 @@ public sealed partial class DatasetQuestionReadAheadTests
         }
     }
 
-    private static async Task<(InFlightStore Store, VortexDataset Dataset, List<Row> Rows)> CreateAsync()
+    /// <summary>
+    /// A count at eight lanes opens its objects ahead as one at one lane does, more at once than its lanes: each lane opened
+    /// its object holding its lane, eight opens at once at most, and 4.7 s where one lane took 0.4 s over 1 712 objects.
+    /// </summary>
+    [Fact]
+    public async Task ACountOfEightLanesOpensMoreObjectsAtOnceThanItsLanes()
+    {
+        await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = 8);
+        (InFlightStore store, VortexDataset dataset, List<Row> rows) = await CreateAsync(session);
+        await using (dataset)
+        {
+            long count = await dataset.Scan<Row>().Where(r => r.Measure > 0.5).CountAsync(Ct);
+
+            Assert.Equal(rows.LongCount(r => r.Measure > 0.5), count);
+            Assert.True(store.MostInFlight > 8, $"{store.MostInFlight} reads of data objects in flight at most, at eight lanes");
+            Assert.Equal(0, dataset.LeasedObjects);
+        }
+    }
+
+    /// <summary>
+    /// A read of every row at eight lanes opens its objects ahead too: it opened them one after the other, its lanes decoding
+    /// an object's splits, two in flight at most with the next object's prefetch.
+    /// </summary>
+    [Fact]
+    public async Task AScanOfEightLanesOpensItsObjectsAhead()
+    {
+        await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = 8);
+        (InFlightStore store, VortexDataset dataset, List<Row> rows) = await CreateAsync(session);
+        await using (dataset)
+        {
+            List<Row> read = await dataset.Scan<Row>().ToRecordsAsync(Ct).ToListAsync(Ct);
+
+            Assert.Equal(rows.OrderBy(r => r.Sequence), read.OrderBy(r => r.Sequence));
+            Assert.True(store.MostInFlight > 2, $"{store.MostInFlight} reads of data objects in flight at most, at eight lanes");
+            Assert.Equal(0, dataset.LeasedObjects);
+        }
+    }
+
+    /// <summary>
+    /// An aggregation whose lanes take a piece an object opens the objects of the pieces ahead of its lanes, as many at once
+    /// as the session reads: at two lanes it had two opens in flight, each lane opening its object as it took its piece.
+    /// Sealed or not, the answer is LINQ's and no object stays leased.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnAggregationOfTwoLanesOpensThePiecesObjectsAhead(bool encrypted)
+    {
+        using VortexKeyring keyring = Sealing.SealedObjects.Keyring();
+        await using VortexSession session = VortexSession.Create(options =>
+        {
+            options.MaxDegreeOfParallelism = 2;
+            if (encrypted)
+            {
+                options.Keyring = keyring;
+            }
+        });
+        (InFlightStore store, VortexDataset dataset, List<Row> rows) = await CreateAsync(session, encrypted);
+        await using (dataset)
+        {
+            Dictionary<string, long> counts = (await dataset.Scan<Row>().Where(r => r.Measure > 0.5)
+                .GroupBy(r => r.Service).Select(g => (g.Key, g.Count())).As<ServiceCount>().ToRecordsAsync(Ct).ToListAsync(Ct))
+                .ToDictionary(c => c.Service, c => c.Count);
+
+            Assert.Equal(rows.Where(r => r.Measure > 0.5).GroupBy(r => r.Service).ToDictionary(g => g.Key, g => g.LongCount()), counts);
+            Assert.True(store.MostInFlight >= 8, $"{store.MostInFlight} reads of data objects in flight at most, at two lanes");
+            Assert.Equal(0, dataset.LeasedObjects);
+        }
+    }
+
+    private static async Task<(InFlightStore Store, VortexDataset Dataset, List<Row> Rows)> CreateAsync(VortexSession? session = null, bool encrypted = false)
     {
         InFlightStore store = new InFlightStore(new MemoryObjectStore());
+        session ??= VortexSession.Default;
         VortexDataset dataset = await VortexDataset.CreateAsync(store, Row.Schema, new DatasetOptions
         {
+            Session = session,
+            Encrypted = encrypted,
             Layout = new DatasetLayout
             {
                 Partition = LayoutValue.Column(nameof(Row.Day)),
@@ -116,7 +189,7 @@ public sealed partial class DatasetQuestionReadAheadTests
         {
         }
 
-        return (store, await VortexDataset.OpenAsync(store, new DatasetOptions(), Ct), rows);
+        return (store, await VortexDataset.OpenAsync(store, new DatasetOptions { Session = session }, Ct), rows);
     }
 
     /// <summary>A store whose reads of data objects each take a few milliseconds, and which counts how many are in flight at once.</summary>
@@ -176,4 +249,7 @@ public sealed partial class DatasetQuestionReadAheadTests
 
     [VortexRecord]
     public partial record struct Row(int Day, string Service, long Sequence, double Measure);
+
+    [VortexRecord]
+    public partial record struct ServiceCount(string Service, long Count);
 }
