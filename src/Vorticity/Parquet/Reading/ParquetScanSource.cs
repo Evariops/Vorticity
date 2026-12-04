@@ -597,7 +597,7 @@ internal sealed class ParquetScanSource(ParquetFile file) : StreamScanSource, IR
             rows, plan.Blocks, live, segments + indexSegments, bytes + indexBytes, !spec.MatchesNothing && (live > 0 || plan.Blocks == 0), pruning, count, order);
     }
 
-    private protected override IAsyncEnumerator<RecordBatch> Stream(ScanSpec spec, int[]? columns, ScanCounters metrics, CancellationToken cancellationToken)
+    private protected override IAsyncEnumerator<RecordBatch> StreamAsync(ScanSpec spec, int[]? columns, ScanCounters metrics, CancellationToken cancellationToken)
     {
         RowGroupPlan plan = RowGroupPlan.For(file, spec);
         metrics.AddBlocksPruned(plan.PrunedBlocks);
@@ -605,7 +605,7 @@ internal sealed class ParquetScanSource(ParquetFile file) : StreamScanSource, IR
     }
 
     /// <summary>The batches of the row groups <paramref name="part"/> marks: a count's, of those its statistics did not decide.</summary>
-    private protected override IAsyncEnumerator<RecordBatch> Stream(ScanSpec spec, int[]? columns, ScanCounters metrics, object part, CancellationToken cancellationToken) =>
+    private protected override IAsyncEnumerator<RecordBatch> StreamAsync(ScanSpec spec, int[]? columns, ScanCounters metrics, object part, CancellationToken cancellationToken) =>
         new ParquetBatches(file, spec, columns, (bool[])part, metrics, cancellationToken);
 
     /// <summary>The leaves of the columns a spec reads.</summary>

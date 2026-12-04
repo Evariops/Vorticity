@@ -266,7 +266,7 @@ internal static class QuestionBench
         TimeSpan cpu = Environment.CpuUsage.TotalTime;
         long begin = Stopwatch.GetTimestamp();
         long groups = 0;
-        IAsyncEnumerator<RecordBatch> batches = aggregation.Query.Batches(default);
+        IAsyncEnumerator<RecordBatch> batches = aggregation.Query.BatchesAsync(default);
         await using (batches)
         {
             while (await batches.MoveNextAsync())

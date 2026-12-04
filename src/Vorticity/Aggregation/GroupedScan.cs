@@ -565,14 +565,11 @@ public sealed class Aggregation<TResult>
     public ValueTask<ScanPlan> ExplainAsync(bool analyze, CancellationToken cancellationToken = default) =>
         _query.ExplainAsync(analyze, cancellationToken);
 
-    // The name await foreach looks for. An enumerator is never awaited, so the Async suffix VSTHRD200 asks of it does not apply.
-#pragma warning disable VSTHRD200
     /// <summary>Runs the aggregation, then enumerates the groups' results.</summary>
     /// <param name="cancellationToken">Cancels the scan at a batch boundary, with the token <see cref="WithCancellation"/> gave.</param>
     /// <returns>The enumerator.</returns>
-    public IAsyncEnumerator<TResult> GetAsyncEnumerator(CancellationToken cancellationToken = default) =>
+    public ValueEnumerator<TResult> GetAsyncEnumerator(CancellationToken cancellationToken = default) =>
         ValueEnumerator<TResult>.Of(_query, _cancellationToken, cancellationToken);
-#pragma warning restore VSTHRD200
 
     /// <summary>The results as a stream, for the operators of <c>System.Linq.AsyncEnumerable</c>, which then run on the values delivered.</summary>
     /// <param name="cancellationToken">Cancels the scan at a batch boundary.</param>
@@ -742,7 +739,7 @@ public sealed class Aggregation
 internal sealed class ValueStream<T>(ResultQuery query, CancellationToken own, CancellationToken given) : IAsyncEnumerable<T>
 {
     public IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default) =>
-        ValueEnumerator<T>.Of(query, own, cancellationToken.CanBeCanceled ? cancellationToken : given);
+        new Values(ValueEnumerator<T>.Of(query, own, cancellationToken.CanBeCanceled ? cancellationToken : given));
 
     /// <summary>Collects every value, a batch at a time: an await per batch, none per value.</summary>
     internal static async ValueTask<List<T>> ListAsync(ValueEnumerator<T> values)
@@ -757,5 +754,15 @@ internal sealed class ValueStream<T>(ResultQuery query, CancellationToken own, C
         }
 
         return list;
+    }
+
+    /// <summary>The values as the interface the operators of <c>System.Linq.AsyncEnumerable</c> take, which the public enumerator does not implement.</summary>
+    private sealed class Values(ValueEnumerator<T> values) : IAsyncEnumerator<T>
+    {
+        public T Current => values.Current;
+
+        public ValueTask<bool> MoveNextAsync() => values.MoveNextAsync();
+
+        public ValueTask DisposeAsync() => values.DisposeAsync();
     }
 }

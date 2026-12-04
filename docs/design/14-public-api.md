@@ -240,14 +240,7 @@ in no promised order without one.
 | `ExplainAsync()` | the `ScanPlan` | statistics and zone maps, never data | |
 | `WarmAsync()` | the bytes it read from the store into the session's synopsis cache, about | nothing decoded: of a dataset, each object's declared regions, and under a quota for data its open and the segments of the columns read, those the cache holds left alone; nothing of a file. On `Scan<TRecord>` and on the untyped `Scan` | at the end of the walk |
 
-The plan ends at the sink. A query has LINQ's names and syntax up to its last operator, and
-everything up to there is pushed down. Past it are values: `ToRecordsAsync()` and `ToValuesAsync()`
-hand them out as an `IAsyncEnumerable<T>`, to which `System.Linq.AsyncEnumerable` applies, on
-materialized values. A query is enumerated, like a scan, through the `await foreach` pattern rather
-than as an `IAsyncEnumerable<T>`, since whatever returns a stream to await carries `Async`. Its own
-`Skip`, `Take`, `ToListAsync`, `ToArrayAsync`, `As<TRecord>` and `Distinct` stay in the plan. A query
-of several values is not enumerable: `As<TRecord>` hands it, like any result, to a scan, where the plan
-continues (see [the shape](16-queries.md#1-the-shape) and [read-rows.md](../guide/read-rows.md)).
+The plan ends at the sink. A query has LINQ's names and syntax up to its last operator, and everything up to there is pushed down. Past it are values: `ToRecordsAsync()` and `ToValuesAsync()` hand them out as an `IAsyncEnumerable<T>`, to which `System.Linq.AsyncEnumerable` applies, on materialized values. A query is enumerated, like a scan, through the `await foreach` pattern rather than as an `IAsyncEnumerable<T>`, since whatever returns a stream to await carries `Async`: its enumerator, a `ValueEnumerator<T>`, implements `IAsyncDisposable` and not `IAsyncEnumerator<T>`, as a scan's `AsyncEnumerator` does. Its own `Skip`, `Take`, `ToListAsync`, `ToArrayAsync`, `As<TRecord>` and `Distinct` stay in the plan. A query of several values is not enumerable: `As<TRecord>` hands it, like any result, to a scan, where the plan continues (see [the shape](16-queries.md#1-the-shape) and [read-rows.md](../guide/read-rows.md)).
 
 ### 5.7 The key cursor
 

@@ -453,7 +453,7 @@ internal static class Upload
         try
         {
             // The start the put left behind, which this outlives it for.
-#pragma warning disable VSTHRD003
+#pragma warning disable VSTHRD003 // The put hands over the start it gave up on, which only its answer names.
             UploadState upload = await starting.ConfigureAwait(false);
 #pragma warning restore VSTHRD003
             await service.AbortAsync(upload).ConfigureAwait(false);

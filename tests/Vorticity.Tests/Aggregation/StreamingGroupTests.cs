@@ -149,7 +149,7 @@ public sealed partial class StreamingGroupTests
 
             // The first group closes with the first batch: the answer does not wait for the file.
             Aggregation<long> first = file.Scan<Tick>().GroupBy(r => r.Hour).Select(g => g.Count());
-            await using (IAsyncEnumerator<long> counts = first.GetAsyncEnumerator(Ct))
+            await using (ValueEnumerator<long> counts = first.GetAsyncEnumerator(Ct))
             {
                 Assert.True(await counts.MoveNextAsync());
                 Assert.True(batches >= 4 && first.Metrics.Batches <= 2, $"{first.Metrics.Batches} batches read for the first group of {batches}");

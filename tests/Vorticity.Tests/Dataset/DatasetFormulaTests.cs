@@ -144,7 +144,7 @@ public sealed partial class DatasetFormulaTests : IClassFixture<DatasetFormulaTe
         await using VortexDataset dataset = await VortexDataset.OpenAsync(store, new DatasetOptions { Session = session }, Ct);
         store.Reset();
         List<string> rows = [];
-        await using (IAsyncEnumerator<RecordBatch> batches = Ask(dataset, question, synopses).Query.Batches(Ct))
+        await using (IAsyncEnumerator<RecordBatch> batches = Ask(dataset, question, synopses).Query.BatchesAsync(Ct))
         {
             while (await batches.MoveNextAsync())
             {

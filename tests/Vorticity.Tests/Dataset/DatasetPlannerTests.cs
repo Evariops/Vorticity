@@ -316,7 +316,7 @@ public sealed partial class DatasetPlannerTests : IClassFixture<DatasetPlannerTe
     internal static async Task<List<string>> AskAsync(VortexDataset dataset, string question, bool synopses, bool describe = true)
     {
         List<string> rows = [];
-        await using (IAsyncEnumerator<RecordBatch> batches = Ask(dataset, question, synopses).Query.Batches(Ct))
+        await using (IAsyncEnumerator<RecordBatch> batches = Ask(dataset, question, synopses).Query.BatchesAsync(Ct))
         {
             while (await batches.MoveNextAsync())
             {

@@ -68,7 +68,7 @@ internal sealed class ObjectSegmentSink : ISegmentSink, IAsyncDisposable
     // The chunks the sink holds and the segments its pipe streams through, counted under its account until it is released.
     // Closed by Release, at the commit or the discard, not by DisposeAsync: disposed, the sink only stops taking writes, and
     // its chunks wait for the commit that hands them to the store.
-#pragma warning disable CA2213
+#pragma warning disable CA2213 // Closed by Release, which the analysis does not follow from DisposeAsync.
     private readonly WorkAccount _account;
     private readonly MemoryPool<byte> _pool;
 #pragma warning restore CA2213
@@ -385,7 +385,7 @@ internal sealed class ObjectSegmentSink : ISegmentSink, IAsyncDisposable
         if (flushed.IsCompleted)
         {
             // The put stopped reading, which only its failure does: its failure is the write's.
-#pragma warning disable VSTHRD003
+#pragma warning disable VSTHRD003 // The sink's own put, started by a write before this one, awaited for its failure.
             await _put!.ConfigureAwait(false);
 #pragma warning restore VSTHRD003
             throw new ObjectStoreException($"The put of '{_key}' stopped reading its content before its end.");

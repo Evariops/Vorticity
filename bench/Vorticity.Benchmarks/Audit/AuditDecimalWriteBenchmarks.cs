@@ -3,7 +3,6 @@
 // 128-bit storage), an INT64's for 18.
 //
 // 262,144 rows, all set or one in ten null, PLAIN, uncompressed, into a sink that keeps nothing.
-#pragma warning disable VX0003 // The encoding hints are experimental.
 using System;
 using System.Collections.Generic;
 using System.IO;

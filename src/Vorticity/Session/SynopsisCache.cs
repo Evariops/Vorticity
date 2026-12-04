@@ -2556,10 +2556,8 @@ public sealed class SynopsisCache : IAsyncDisposable
             set => Volatile.Write(ref MapField, value);
         }
 
-        /// <summary>What <see cref="Map"/> keeps, read without the gate (<see cref="LeaseMap"/>).</summary>
-#pragma warning disable SA1401 // A field, for Volatile.Read without the gate.
+        /// <summary>What <see cref="Map"/> keeps, read without the gate (<see cref="LeaseMap"/>): a field, for <see cref="Volatile.Read{T}(ref readonly T)"/>.</summary>
         internal IO.MappedFileOwner? MapField;
-#pragma warning restore SA1401
 
         /// <summary>The mapping whose bytes a read found to hold their region's checksum; null before one did.</summary>
         internal IO.MappedFileOwner? Verified { get; set; }

@@ -151,8 +151,7 @@ lives, so a clone thirty characters deeper is red by a couple of hundred bytes o
 in lockstep. Several axes moving together by the same amount is the signature, so compare the two
 clone paths before believing the code moved.
 
-The same applies to analyzer warnings. There is no `#pragma` in this repository and no rule turned
-off in `.editorconfig`, because an analyzer worth silencing is usually right about the code.
+The same applies to analyzer warnings. No rule is turned off in `.editorconfig`, and a `#pragma` stands only where the rule cannot read what the code does and no rewrite makes what it checks true. Four lines are such today, all `VSTHRD003`: a handover, where one flow starts a task for another to await, which is what the rule forbids and there the mechanism meant (`ObjectOpener`, twice, `PipeSegmentSink`, `Upload`). Two more, in `ObjectSegmentSink`, go when its content becomes a type of its own. Each carries its reason on its line, and `ShapeTests` names the file of every pragma, so that a new one is a deliberate edit there. Copying a task into a local to quiet the rule is a suppression without its name: the analyzer does not follow a local, and nothing changed about what is awaited.
 
 ## References in comments
 

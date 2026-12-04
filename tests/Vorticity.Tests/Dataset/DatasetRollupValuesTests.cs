@@ -116,7 +116,7 @@ public sealed partial class DatasetRollupValuesTests : IClassFixture<DatasetRoll
     private static async Task<List<string>> AskAsync(VortexDataset dataset, string question, bool synopses)
     {
         List<string> rows = [];
-        await using (IAsyncEnumerator<RecordBatch> batches = Ask(dataset, question, synopses).Query.Batches(Ct))
+        await using (IAsyncEnumerator<RecordBatch> batches = Ask(dataset, question, synopses).Query.BatchesAsync(Ct))
         {
             while (await batches.MoveNextAsync())
             {

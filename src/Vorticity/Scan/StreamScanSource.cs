@@ -30,8 +30,6 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
 
     internal override IKeysCapability Keys => this;
 
-    // An enumerator is never awaited, so the Async suffix VSTHRD200 asks of what returns one does not apply.
-#pragma warning disable VSTHRD200
     /// <summary>
     /// The source's batches, every row in its order, each borrowed until the next is asked for: the
     /// root a struct of the schema's columns that <paramref name="columns"/> names, in the schema's
@@ -44,18 +42,17 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
     /// <param name="columns">The columns the scan reads, ascending: those it delivers and those its filter reads; null for every column.</param>
     /// <param name="metrics">The scan's counts, for what the source reads.</param>
     /// <param name="cancellationToken">Cancels the reads.</param>
-    private protected abstract IAsyncEnumerator<RecordBatch> Stream(ScanSpec spec, int[]? columns, ScanCounters metrics, CancellationToken cancellationToken);
+    private protected abstract IAsyncEnumerator<RecordBatch> StreamAsync(ScanSpec spec, int[]? columns, ScanCounters metrics, CancellationToken cancellationToken);
 
     /// <summary>
     /// The source's batches of <paramref name="part"/> alone, a part of its rows the source described
     /// itself: what a count reads of the rows its statistics did not decide. The whole stream unless
     /// the source knows parts.
     /// </summary>
-    private protected virtual IAsyncEnumerator<RecordBatch> Stream(ScanSpec spec, int[]? columns, ScanCounters metrics, object part, CancellationToken cancellationToken) =>
-        Stream(spec, columns, metrics, cancellationToken);
-#pragma warning restore VSTHRD200
+    private protected virtual IAsyncEnumerator<RecordBatch> StreamAsync(ScanSpec spec, int[]? columns, ScanCounters metrics, object part, CancellationToken cancellationToken) =>
+        StreamAsync(spec, columns, metrics, cancellationToken);
 
-    /// <summary>Whether <see cref="Stream(ScanSpec, int[], ScanCounters, CancellationToken)"/> delivers the columns it is asked for alone, rather than every column whatever it is asked.</summary>
+    /// <summary>Whether <see cref="StreamAsync(ScanSpec, int[], ScanCounters, CancellationToken)"/> delivers the columns it is asked for alone, rather than every column whatever it is asked.</summary>
     private protected virtual bool ReadsColumns => false;
 
     /// <summary>
@@ -168,7 +165,7 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
         QueryMemory memory = QueryMemory.Start(Session);
         try
         {
-            IAsyncEnumerator<RecordBatch> batches = Stream(new ScanSpec(), ReadsColumns ? [column] : null, new ScanCounters(), cancellationToken);
+            IAsyncEnumerator<RecordBatch> batches = StreamAsync(new ScanSpec(), ReadsColumns ? [column] : null, new ScanCounters(), cancellationToken);
             MemoryKeySource source = await MemoryKeySource.ReadAsync(batches, new ColumnFieldExpr(path), kind, cancellationToken, memory).ConfigureAwait(false);
             return new KeyCursor(source, distinct);
         }
@@ -284,8 +281,8 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
             ScanSpec read = memory is null ? spec : spec.Under(memory);
             int[]? columns = source.ColumnsOf(read);
             IAsyncEnumerator<RecordBatch> stream = part is null
-                ? source.Stream(read, columns, metrics, cancellationToken)
-                : source.Stream(read, columns, metrics, part, cancellationToken);
+                ? source.StreamAsync(read, columns, metrics, cancellationToken)
+                : source.StreamAsync(read, columns, metrics, part, cancellationToken);
 
             return spec.OrderPath is null ? new Enumerator(source, spec, stream, columns)
                 : !sorts ? new Enumerator(source, spec with { OrderPath = null, Descending = false }, stream, columns)

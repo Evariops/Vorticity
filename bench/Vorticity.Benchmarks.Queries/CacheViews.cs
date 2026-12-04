@@ -225,7 +225,7 @@ internal static class CacheViews
             foreach (Panel panel in dashboards[view.Dashboard])
             {
                 Aggregation aggregation = panel(dataset.Scan<GeneratedRequest>().Where(r => r.At >= view.From && r.At < view.To));
-                IAsyncEnumerator<RecordBatch> batches = aggregation.Query.Batches(default);
+                IAsyncEnumerator<RecordBatch> batches = aggregation.Query.BatchesAsync(default);
                 await using (batches)
                 {
                     while (await batches.MoveNextAsync())

@@ -43,8 +43,8 @@ internal sealed class ConcurrencyLimit(int maximum, TimeProvider time)
         }
     }
 
-    /// <summary>Takes a place, at once when one is free.</summary>
-    internal ValueTask EnterAsync(CancellationToken cancellationToken)
+    /// <summary>Takes a place, at once when one is free; otherwise waits for the exit that frees one, which completes its waiter.</summary>
+    internal async ValueTask EnterAsync(CancellationToken cancellationToken)
     {
         TaskCompletionSource waiter;
         lock (_gate)
@@ -52,14 +52,17 @@ internal sealed class ConcurrencyLimit(int maximum, TimeProvider time)
             if (_inFlight < _limit)
             {
                 _inFlight++;
-                return ValueTask.CompletedTask;
+                return;
             }
 
             waiter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             _waiting.Enqueue(waiter);
         }
 
-        return WaitAsync(waiter, cancellationToken);
+        using (cancellationToken.Register(static state => ((TaskCompletionSource)state!).TrySetCanceled(), waiter))
+        {
+            await waiter.Task.ConfigureAwait(false);
+        }
     }
 
     /// <summary>Gives a place back, to the first request waiting for one.</summary>
@@ -113,17 +116,6 @@ internal sealed class ConcurrencyLimit(int maximum, TimeProvider time)
             {
                 _inFlight++;
             }
-        }
-    }
-
-    private async ValueTask WaitAsync(TaskCompletionSource waiter, CancellationToken cancellationToken)
-    {
-        using (cancellationToken.Register(static state => ((TaskCompletionSource)state!).TrySetCanceled(), waiter))
-        {
-            // The waiter's task is completed by the exit that frees a place, which is the point.
-#pragma warning disable VSTHRD003
-            await waiter.Task.ConfigureAwait(false);
-#pragma warning restore VSTHRD003
         }
     }
 }

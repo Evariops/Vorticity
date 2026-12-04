@@ -186,8 +186,8 @@ internal sealed class FilteredBatches : IAsyncEnumerable<RecordBatch>
                 // An exact index gathers the rows it proved, which a scan delivering whole blocks
                 // does not want.
                 _inner = _source.Compact && await ProvenAsync(pruning).ConfigureAwait(false) is { } proven
-                    ? _source.GetAsyncEnumerator(live: null, proven, _token)
-                    : _source.GetAsyncEnumerator(pruning.Live, _token, pruning.Zones);
+                    ? _source.ScanAsync(live: null, proven, _token)
+                    : _source.ScanAsync(pruning.Live, _token, pruning.Zones);
             }
 
             while (await _inner.MoveNextAsync().ConfigureAwait(false))

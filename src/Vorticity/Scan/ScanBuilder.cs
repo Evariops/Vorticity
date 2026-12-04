@@ -882,7 +882,7 @@ internal sealed class ScanBuilder
     private sealed class LiveBatches(BatchAsyncEnumerable batches, BlockMask live) : IAsyncEnumerable<RecordBatch>
     {
         public IAsyncEnumerator<RecordBatch> GetAsyncEnumerator(CancellationToken cancellationToken = default) =>
-            batches.GetAsyncEnumerator(live, cancellationToken);
+            batches.ScanAsync(live, cancellationToken);
     }
 
     /// <summary>Hands the scan a sink it adds its counters to as it runs.</summary>

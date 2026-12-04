@@ -597,9 +597,7 @@ internal sealed partial class DatasetScanSource
             }
 
             // The read was asked by this walk, above.
-#pragma warning disable VSTHRD003
             List<RowRange> read = done ?? await reading!.ConfigureAwait(false) ?? AllKept;
-#pragma warning restore VSTHRD003
             bool whole = ReferenceEquals(read, AllKept);
 
             // An object its granules may answer, judged once its index said the share of its rows the question would read

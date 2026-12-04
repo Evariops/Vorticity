@@ -187,15 +187,15 @@ public sealed partial class QueryPathBudgetTests : IClassFixture<QueryPathBudget
         DateTimeOffset cutTo = Noon.AddMinutes(155.25);
         IAsyncEnumerator<RecordBatch> batches = path switch
         {
-            "count by service" => scan.GroupBy(r => r.Service).Select(g => (g.Key, g.Count())).Query.Batches(Ct),
-            "count by service and hour" => scan.GroupBy(r => (r.Service, r.At.Truncate(CalendarUnit.Hour))).Select(g => (g.Key.Service, g.Key.Item2, g.Count())).Query.Batches(Ct),
+            "count by service" => scan.GroupBy(r => r.Service).Select(g => (g.Key, g.Count())).Query.BatchesAsync(Ct),
+            "count by service and hour" => scan.GroupBy(r => (r.Service, r.At.Truncate(CalendarUnit.Hour))).Select(g => (g.Key.Service, g.Key.Item2, g.Count())).Query.BatchesAsync(Ct),
             "by minute, the last hour, under a predicate" => scan.Where(r => r.At >= lastHour && r.Method == "GET" && r.Status == 200)
-                .GroupBy(r => r.At.Truncate(CalendarUnit.Minute)).Select(g => (g.Key, g.Count())).Query.Batches(Ct),
-            "an unaligned window" => scan.Where(r => r.At >= cutFrom && r.At < cutTo).GroupBy(r => r.Method).Select(g => (g.Key, g.Count(), g.Sum(r => r.Weight))).Query.Batches(Ct),
-            "every row but one id" => scan.Where(r => r.RequestId != "r-3000").GroupBy(r => r.Service).Select(g => (g.Key, g.Count())).Query.Batches(Ct),
+                .GroupBy(r => r.At.Truncate(CalendarUnit.Minute)).Select(g => (g.Key, g.Count())).Query.BatchesAsync(Ct),
+            "an unaligned window" => scan.Where(r => r.At >= cutFrom && r.At < cutTo).GroupBy(r => r.Method).Select(g => (g.Key, g.Count(), g.Sum(r => r.Weight))).Query.BatchesAsync(Ct),
+            "every row but one id" => scan.Where(r => r.RequestId != "r-3000").GroupBy(r => r.Service).Select(g => (g.Key, g.Count())).Query.BatchesAsync(Ct),
             "measures by region and hour" => scan.GroupBy(r => (r.Region, r.At.Truncate(CalendarUnit.Hour)))
-                .Select(g => (g.Key.Region, g.Key.Item2, g.Count(), g.Sum(r => r.Weight), g.Max(r => r.DurationNs), g.Average(r => r.DurationNs))).Query.Batches(Ct),
-            "count by route, a shredded path" => scan.GroupBy(r => r.Attributes["route"].AsString()).Select(g => (g.Key, g.Count())).Query.Batches(Ct),
+                .Select(g => (g.Key.Region, g.Key.Item2, g.Count(), g.Sum(r => r.Weight), g.Max(r => r.DurationNs), g.Average(r => r.DurationNs))).Query.BatchesAsync(Ct),
+            "count by route, a shredded path" => scan.GroupBy(r => r.Attributes["route"].AsString()).Select(g => (g.Key, g.Count())).Query.BatchesAsync(Ct),
             "the rows of one id" => scan.Where(r => r.RequestId == "r-3000").ToBatchesAsync(Ct).GetAsyncEnumerator(Ct),
             _ => throw new ArgumentException($"No path named '{path}'.", nameof(path)),
         };

@@ -337,9 +337,8 @@ internal static class DatasetVacuum
                 {
                     (ulong version, long bytes, long length) = judged[from + i];
                     pages.TryGetStart(version, out long start);
-#pragma warning disable VSTHRD003 // The read was started just above, for this version.
+                    // The read was started just above, for this version.
                     start = reading[i] is { } read ? await read.ConfigureAwait(false) : start;
-#pragma warning restore VSTHRD003
                     reading[i] = null;
                     long body = length - start;
                     if (body > 0 && (double)bytes / body < options.RepackBelow)
@@ -379,8 +378,8 @@ internal static class DatasetVacuum
             Sparse = sparse,
         };
 
-        // A page's read, started by the walk of its parent, side by side with its siblings', or started here.
-        async ValueTask MarkAsync(PageReference reference, int depth, Leaves leaves = Leaves.Objects, Task<ReadOnlyMemory<byte>>? read = null)
+        // A page, read by the walk of its parent side by side with its siblings, or read here.
+        async ValueTask MarkAsync(PageReference reference, int depth, Leaves leaves = Leaves.Objects, ReadOnlyMemory<byte>? read = null)
         {
             if (!reference.Exists || !seen.Add(reference))
             {
@@ -389,11 +388,7 @@ internal static class DatasetVacuum
 
             markedCommits.Add(reference.Version);
             live[reference.Version] = live.GetValueOrDefault(reference.Version) + reference.Length;
-#pragma warning disable VSTHRD003 // The read was started by this walk, at the page's parent.
-            ReadOnlyMemory<byte> page = read is not null
-                ? await read.ConfigureAwait(false)
-                : await pages.ReadPageAsync(reference, cancellationToken).ConfigureAwait(false);
-#pragma warning restore VSTHRD003
+            ReadOnlyMemory<byte> page = read ?? await pages.ReadPageAsync(reference, cancellationToken).ConfigureAwait(false);
             if (depth == 1 && leaves == Leaves.Rollups)
             {
                 foreach (TreeEntry leaf in TreePage.ReadLeaf(page))
@@ -475,9 +470,18 @@ internal static class DatasetVacuum
                 {
                     for (int i = 0; i < count; i++)
                     {
+                        // The read this walk started above, awaited here whether or not the page turns out seen since.
                         Task<ReadOnlyMemory<byte>>? childRead = window[i];
                         window[i] = null;
-                        await MarkAsync(children[from + i].Child, depth - 1, leaves, childRead).ConfigureAwait(false);
+
+                        // Not a conditional: its null would convert to an empty page, through byte[], rather than to no page.
+                        ReadOnlyMemory<byte>? childPage = null;
+                        if (childRead is not null)
+                        {
+                            childPage = await childRead.ConfigureAwait(false);
+                        }
+
+                        await MarkAsync(children[from + i].Child, depth - 1, leaves, childPage).ConfigureAwait(false);
                     }
                 }
                 catch (Exception)

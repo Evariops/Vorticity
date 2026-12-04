@@ -21,8 +21,8 @@ internal sealed class SegmentReadArrays
     /// </summary>
     internal Scanning.ScanSegments.EntryTable? KeptScanTable;
 
-    /// <summary>The object store's reads, one a run, in flight together.</summary>
-    internal ValueTask<ObjectRead>[] Reads = [];
+    /// <summary>The object store's reads, one a run, in flight together, each kept to be awaited once.</summary>
+    internal Execution.Begun<ObjectRead>[] Reads = [];
 
     /// <summary>The block each run of the object store lands in.</summary>
     internal BlockOwner?[] Owners = [];

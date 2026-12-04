@@ -358,9 +358,7 @@ internal sealed partial class DatasetScanBuilder
                 {
                     StateRows? rows = null;
                     List<StateRows>? byBucket = null;
-                    ValueTask<(Indexes.ColumnCounts?, Indexes.ColumnSketches?)> read = unit.Counts!.Value;
-                    unit.Counts = null;
-                    if (await read.ConfigureAwait(false) is ({ } counts, var sketched))
+                    if (await unit.Counts.TakeAsync().ConfigureAwait(false) is ({ } counts, var sketched))
                     {
                         if (unit.Buckets is null)
                         {
@@ -524,10 +522,9 @@ internal sealed partial class DatasetScanBuilder
                     begun.Add(statistics);
                 }
 
-                if (left.Counts is { } counting)
+                if (left.Counts.IsHeld)
                 {
-                    left.Counts = null;
-                    begun.Add(counting.AsTask());
+                    begun.Add(left.Counts.TakeAsync().AsTask());
                 }
             }
 
@@ -558,18 +555,27 @@ internal sealed partial class DatasetScanBuilder
         unit.Begun = true;
 
         // A unit's counts are kept to be awaited once, by the loop that comes to it or by the cleanup that follows a stop.
-#pragma warning disable CA2012
         switch (unit.Chosen.Path)
         {
             case AnswerPath.Rollup:
-                unit.Counts = _dataset.ReadRollupCountsAsync(unit.Run!, unit.Field!.Value, answer.AsksSketches, answer.Values, unit.Buckets is not null, cancellationToken);
+                unit.Counts.Keep(_dataset.ReadRollupCountsAsync(unit.Run!, unit.Field!.Value, answer.AsksSketches, answer.Values, unit.Buckets is not null, cancellationToken));
                 break;
             case AnswerPath.Counts:
                 ObjectEntry entry = unit.Held.Entry;
                 int field = unit.Field!.Value;
-                unit.Counts = entry.HasDeletions ? new(LiveCountsAsync(entry, field, cancellationToken))
-                    : answer.Exclusion is { } exclusion ? new(KeptCountsAsync(answer, unit.Held, field, exclusion.Field, exclusion.Found, cancellationToken))
-                    : _dataset.ReadCountsAsync(entry, field, answer.AsksSketches, cancellationToken);
+                if (entry.HasDeletions)
+                {
+                    unit.Counts.Keep(new(LiveCountsAsync(entry, field, cancellationToken)));
+                }
+                else if (answer.Exclusion is { } exclusion)
+                {
+                    unit.Counts.Keep(new(KeptCountsAsync(answer, unit.Held, field, exclusion.Field, exclusion.Found, cancellationToken)));
+                }
+                else
+                {
+                    unit.Counts.Keep(_dataset.ReadCountsAsync(entry, field, answer.AsksSketches, cancellationToken));
+                }
+
                 break;
             case AnswerPath.Granules:
                 unit.Statistics = GranuleAnswer()!.Exclusion is { } excluded && excluded.Placed(unit.Held.Entry.Uid)
@@ -579,7 +585,6 @@ internal sealed partial class DatasetScanBuilder
                         GranuleAnswer()!.Unread(unit.Held)).AsTask();
                 break;
         }
-#pragma warning restore CA2012
     }
 
     /// <summary>

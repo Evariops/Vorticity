@@ -48,9 +48,8 @@ internal static class WindowParts
                 }
 
                 // The question was asked by this walk, a few parts before.
-#pragma warning disable VSTHRD003
-                yield return part(turn.From, turn.To, turn.Covered, await turn.Answer.ConfigureAwait(false));
-#pragma warning restore VSTHRD003
+                (TBound start, TBound end, double share, Task<TAnswer> asked) = turn;
+                yield return part(start, end, share, await asked.ConfigureAwait(false));
             }
         }
         finally

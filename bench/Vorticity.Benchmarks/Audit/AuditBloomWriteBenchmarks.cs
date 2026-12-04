@@ -3,7 +3,6 @@
 //
 // 262,144 rows of unique longs, or of distinct strings of 8 to 40 characters, PLAIN, uncompressed, a filter at 1 %, into a
 // sink that keeps nothing.
-#pragma warning disable VX0003 // The encoding hints are experimental.
 using System;
 using System.Collections.Generic;
 using System.IO;

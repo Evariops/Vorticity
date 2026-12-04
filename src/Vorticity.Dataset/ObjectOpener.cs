@@ -143,7 +143,7 @@ internal sealed class ObjectOpener : IAsyncDisposable
             {
                 _holding -= opened.Bytes;
                 PumpLocked();
-#pragma warning disable VSTHRD003 // Started by this opener for the reader that now takes it.
+#pragma warning disable VSTHRD003 // The opener hands over an open it started for the reader that now takes it.
                 return opened.Lease;
 #pragma warning restore VSTHRD003
             }

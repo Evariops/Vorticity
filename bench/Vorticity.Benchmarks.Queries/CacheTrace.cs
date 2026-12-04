@@ -159,7 +159,7 @@ internal static class CacheTrace
             }
 
             Aggregation aggregation = kinds[kind](dataset.Scan<GeneratedRequest>().Where(r => r.At >= from && r.At < now));
-            IAsyncEnumerator<RecordBatch> batches = aggregation.Query.Batches(default);
+            IAsyncEnumerator<RecordBatch> batches = aggregation.Query.BatchesAsync(default);
             await using (batches)
             {
                 while (await batches.MoveNextAsync())

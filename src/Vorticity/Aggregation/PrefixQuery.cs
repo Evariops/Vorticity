@@ -142,7 +142,7 @@ internal sealed class PrefixQuery : ResultQuery
         return new PrefixQuery(_host, _lists, _end, _nodes, _filter, _filterFields, _order, _schema, from, count);
     }
 
-    internal override IAsyncEnumerator<RecordBatch> Batches(CancellationToken cancellationToken) => RunAsync(cancellationToken).GetAsyncEnumerator(cancellationToken);
+    internal override IAsyncEnumerator<RecordBatch> BatchesAsync(CancellationToken cancellationToken) => RunAsync(cancellationToken).GetAsyncEnumerator(cancellationToken);
 
     /// <summary>The scan's spec, reading the key's lists and the measures, nothing else.</summary>
     private ScanSpec Spec()

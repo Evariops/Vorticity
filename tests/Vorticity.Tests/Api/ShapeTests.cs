@@ -33,20 +33,16 @@ public sealed class ShapeTests
         (EmptyCatch, "tools", 0),
         (EmptyCatch, "samples", 0),
 
-        // A warning turned off in the code rather than fixed.
-        (Pragma, "src", 32),
-        (Pragma, "tests", 0),
-        (Pragma, "bench", 4),
-        (Pragma, "tools", 0),
-        (Pragma, "samples", 0),
+        // A warning turned off in the code rather than fixed: the pragmas still standing are named below, file by file.
         (SuppressMessage, "src", 0),
         (SuppressMessage, "tests", 0),
         (SuppressMessage, "bench", 0),
         (SuppressMessage, "tools", 0),
         (SuppressMessage, "samples", 0),
 
-        // A project that keeps warnings from failing its build, or turns one off past the library's experimental API.
-        (WarningsNotErrors, "projects", 2),
+        // A project that keeps warnings from failing its build, or turns one off past the library's experimental API. The
+        // one left is the scenarios' project, which also builds in a worktree of an old commit, whose warnings are not ours.
+        (WarningsNotErrors, "projects", 1),
         (NoWarnPastExperimental, "projects", 0),
 
         // The filter that counted a failure let go before the body ran, which the body does now (VortexTelemetry.LetGo).
@@ -76,6 +72,18 @@ public sealed class ShapeTests
 
         // The put of an object given up, its failure seen by a continuation.
         (DroppedTask, "src/Vorticity.Dataset/ObjectSegmentSink.cs", 1),
+
+        // A handover VSTHRD003 cannot read: a task one flow starts for another to await, which is what the rule forbids and
+        // here the mechanism meant. The opener hands the open it started to the reader that takes it, and gives back an open
+        // nobody took once its lease came; the writer hands its sink the upload it started; a put hands over the start it
+        // gave up on, which only its answer names.
+        (Pragma, "src/Vorticity.Dataset/ObjectOpener.cs", 2),
+        (Pragma, "src/Vorticity/Writing/PipeSegmentSink.cs", 1),
+        (Pragma, "src/Vorticity.ObjectStorage/Http/Upload.cs", 1),
+
+        // The sink awaits its own put to see it fail (VSTHRD003), and closes what its content holds through Release rather
+        // than DisposeAsync (CA2213): both go when the content becomes a type of its own.
+        (Pragma, "src/Vorticity.Dataset/ObjectSegmentSink.cs", 2),
     ];
 
     private const string EmptyCatch = "a catch with an empty body";
@@ -107,7 +115,7 @@ public sealed class ShapeTests
                 string text = System.IO.File.ReadAllText(file);
                 string relative = Path.GetRelativePath(root, file).Replace('\\', '/');
                 Add(found, EmptyCatch, area, EmptyCatches(text));
-                Add(found, Pragma, area, PragmaLine.Count(text));
+                Add(sites, Pragma, relative, PragmaLine.Count(text));
                 Add(found, SuppressMessage, area, SuppressAttribute.Count(text));
                 if (area == "src")
                 {

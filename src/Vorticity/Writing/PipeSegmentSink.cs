@@ -90,7 +90,7 @@ internal sealed class PipeSegmentSink : ISegmentSink
         if (upload is not null)
         {
             // The put completed its reader on its way out: its failure follows at once.
-#pragma warning disable VSTHRD003
+#pragma warning disable VSTHRD003 // The writer hands its sink the upload it started, whose failure is the write's.
             await upload.ConfigureAwait(false);
 #pragma warning restore VSTHRD003
         }

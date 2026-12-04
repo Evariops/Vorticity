@@ -143,12 +143,12 @@ public sealed partial class PatternBudgetTests : IClassFixture<PatternBudgetTest
         IAsyncEnumerator<RecordBatch> batches = pattern[..pattern.IndexOf(' ', StringComparison.Ordinal)] switch
         {
             "QP-1" => scan.Where(s => s.Service == "svc-1" && s.Status >= 500).GroupBy(s => (s.Route, s.At.Truncate(CalendarUnit.Hour)))
-                .Select(g => (g.Key.Route, g.Key.Item2, g.Count())).Query.Batches(Ct),
-            "QP-2" => scan.Where(s => s.Route == "/s2/r3").GroupBy(s => s.Pod).Select(g => (g.Key, g.Count())).Query.Batches(Ct),
-            "QP-3" => scan.Where(s => s.Attributes["http.status_code"].AsInt64() >= 500).GroupBy(s => s.Service).Select(g => (g.Key, g.Count())).Query.Batches(Ct),
+                .Select(g => (g.Key.Route, g.Key.Item2, g.Count())).Query.BatchesAsync(Ct),
+            "QP-2" => scan.Where(s => s.Route == "/s2/r3").GroupBy(s => s.Pod).Select(g => (g.Key, g.Count())).Query.BatchesAsync(Ct),
+            "QP-3" => scan.Where(s => s.Attributes["http.status_code"].AsInt64() >= 500).GroupBy(s => s.Service).Select(g => (g.Key, g.Count())).Query.BatchesAsync(Ct),
             "QP-4" => scan.Where(s => s.TraceId == "t-01234").ToBatchesAsync(Ct).GetAsyncEnumerator(Ct),
-            "QP-6" => scan.Where(s => s.At >= quarter).GroupBy(s => s.Service).Select(g => (g.Key, g.Count(), g.Quantile(s => s.DurationNs, 0.99))).Query.Batches(Ct),
-            "QP-10" => scan.Where(s => s.Attributes["canary"].AsString() == "on").GroupBy(s => s.Service).Select(g => (g.Key, g.Count())).Query.Batches(Ct),
+            "QP-6" => scan.Where(s => s.At >= quarter).GroupBy(s => s.Service).Select(g => (g.Key, g.Count(), g.Quantile(s => s.DurationNs, 0.99))).Query.BatchesAsync(Ct),
+            "QP-10" => scan.Where(s => s.Attributes["canary"].AsString() == "on").GroupBy(s => s.Service).Select(g => (g.Key, g.Count())).Query.BatchesAsync(Ct),
             _ => throw new ArgumentException($"No pattern named '{pattern}'.", nameof(pattern)),
         };
 

@@ -1081,9 +1081,7 @@ internal sealed partial class DatasetScanBuilder
             Ahead next = ahead.Dequeue();
 
             // Each read was asked by this walk, a few objects before.
-#pragma warning disable VSTHRD003
             (List<(int First, int End)> Ranges, Indexes.GranuleGrid Grid)? read = next.Reading is { } reading ? await reading.ConfigureAwait(false) : next.Kept;
-#pragma warning restore VSTHRD003
             if (Whole(read) || Narrows(next.Held, read))
             {
                 yield return next.Held;
@@ -1098,9 +1096,8 @@ internal sealed partial class DatasetScanBuilder
 
         while (ahead is not null && ahead.TryDequeue(out Ahead last))
         {
-#pragma warning disable VSTHRD003
+            // Each read was asked by this walk, a few objects before.
             (List<(int First, int End)> Ranges, Indexes.GranuleGrid Grid)? read = last.Reading is { } reading ? await reading.ConfigureAwait(false) : last.Kept;
-#pragma warning restore VSTHRD003
             if (Whole(read) || Narrows(last.Held, read))
             {
                 yield return last.Held;

@@ -34,12 +34,9 @@ internal sealed unsafe class SpoolFile : IDisposable, IBodyHolder
 
     private readonly FileStream _file;
 
-    // Disposed by Unmap at the last hold, Dispose's or a send's, not by Dispose itself: a send the handler did not wait for
-    // may still read them.
-#pragma warning disable CA2213
+    // Disposed by Unmap at the last hold, Dispose's or a send's: a send the handler did not wait for may still read them.
     private MemoryMappedFile? _map;
     private MemoryMappedViewAccessor? _view;
-#pragma warning restore CA2213
     private bool _acquired;
 
     // The spool's hold, then one a send; none once the mapping is gone.
@@ -119,7 +116,7 @@ internal sealed unsafe class SpoolFile : IDisposable, IBodyHolder
         }
 
         Bytes = ReadOnlySequence<byte>.Empty;
-        ((IBodyHolder)this).LetGo();
+        LetGo();
     }
 
     bool IBodyHolder.TryHold()
@@ -139,7 +136,10 @@ internal sealed unsafe class SpoolFile : IDisposable, IBodyHolder
         return false;
     }
 
-    void IBodyHolder.LetGo()
+    void IBodyHolder.LetGo() => LetGo();
+
+    /// <summary>Lets go of one hold: the last one unmaps the file and deletes it.</summary>
+    private void LetGo()
     {
         if (Interlocked.Decrement(ref _holds) == 0)
         {

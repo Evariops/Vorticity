@@ -91,6 +91,13 @@ dotnet_diagnostic.CA2213.severity = error
 # VSTHRD200: Task-returning members end in Async, so a missing await is visible at the call site.
 dotnet_diagnostic.VSTHRD200.severity = error
 
+# VSTHRD003: an await of a task the method did not start. It flags a task held by a field, a
+# property or a parameter, never one held by a local: a local copy quiets it without changing what
+# is awaited, so that is not a fix. A handover, where one flow starts a task for another to await, is
+# what the rule forbids and is sometimes the mechanism meant; those lines keep a pragma with their
+# reason, and ShapeTests names every file a pragma stands in.
+dotnet_diagnostic.VSTHRD003.severity = error
+
 # CA1835: the Memory-based ReadAsync/WriteAsync overloads rather than the byte[] ones.
 dotnet_diagnostic.CA1835.severity = error
 
@@ -103,10 +110,6 @@ dotnet_diagnostic.CA1835.severity = error
 # CA1063 (implement IDisposable correctly) wants the protected virtual Dispose(bool) pattern on
 # SegmentOwner, which is a reference-counted Retain/Release model on purpose. The rule is right
 # about the pattern it knows and wrong about the one this type implements.
-#
-# VSTHRD003 (avoid awaiting foreign Tasks) is a deadlock rule for code with a main thread; this
-# library has no synchronization context of its own and the rule fires on every legitimate await
-# of a caller's task.
 
 # ---------------------------------------------------------------------------------------------
 # SCOPED TO FIVE FILES ON PURPOSE, and this is the rule that pays for the scoping note.

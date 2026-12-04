@@ -4,7 +4,6 @@
 // and shorts widened to INT32 (the bytes every row set).
 //
 // 262,144 rows, one in ten null, uncompressed, into a sink that keeps nothing.
-#pragma warning disable VX0003 // The encoding hints are experimental.
 using System;
 using System.Collections.Generic;
 using System.IO;
