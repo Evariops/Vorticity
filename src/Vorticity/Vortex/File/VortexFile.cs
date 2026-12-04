@@ -295,9 +295,10 @@ public sealed partial class VortexFile : IAsyncDisposable
                 {
                     await source.DisposeAsync().ConfigureAwait(false);
                 }
-                catch (Exception failure) when (VortexTelemetry.LetsGo(failure, "file.close_failed_open"))
+                catch (Exception failure) when (failure is not OutOfMemoryException)
                 {
-                    // Ignored: the open is already failing, and its diagnosis is worth more.
+                    // The open is already failing, and its diagnosis is worth more: the source's is counted.
+                    VortexTelemetry.LetGo(failure, "file.close_failed_open");
                 }
             }
 
@@ -487,17 +488,8 @@ public sealed partial class VortexFile : IAsyncDisposable
         }
         catch
         {
-            // Clean-up failures must not replace the diagnosis. A VortexFormatException naming the
-            // byte that is wrong is worth more than whatever a doomed unmap says on the way out.
-            try
-            {
-                tail?.Release();
-            }
-            catch (Exception failure) when (VortexTelemetry.LetsGo(failure, "file.close_failed_open"))
-            {
-                // Ignored: the open is already failing.
-            }
-
+            // The tail's bytes go back to their owner, which does nothing that fails but a bug.
+            tail?.Release();
             throw;
         }
     }

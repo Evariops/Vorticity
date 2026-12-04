@@ -172,9 +172,10 @@ internal sealed class CoreParts : ResultParts
                 }
             }
         }
-        catch (Exception failure) when (VortexTelemetry.LetsGo(failure, "aggregation.release"))
+        catch (Exception failure) when (failure is not OutOfMemoryException)
         {
             // The parts' build failed or was called off: the release gives back what it built, and has no one to report to.
+            VortexTelemetry.LetGo(failure, "aggregation.release");
         }
 
         _built = null;

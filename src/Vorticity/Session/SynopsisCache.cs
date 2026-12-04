@@ -1835,11 +1835,10 @@ public sealed class SynopsisCache : IAsyncDisposable
 
             Volatile.Write(ref _peers, [.. peers]);
         }
-        catch (IOException)
+        catch (Exception refused) when (refused is IOException or UnauthorizedAccessException)
         {
-        }
-        catch (UnauthorizedAccessException)
-        {
+            // The last listing stands: the caches beside this one are read as they were, and the refusal counted.
+            VortexTelemetry.LetGo(refused, "synopsis.peers");
         }
 
         Volatile.Write(ref _peersListed, Environment.TickCount64);

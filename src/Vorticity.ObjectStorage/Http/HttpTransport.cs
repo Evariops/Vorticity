@@ -283,8 +283,8 @@ internal sealed class HttpTransport : IDisposable
     /// <summary>
     /// Sends a request that gives an upload up, under a deadline of its own rather than the caller's
     /// token, which may be what gave it up. The upload is aborted when the service answers in time,
-    /// and left to the bucket's lifecycle rule otherwise: its failure is swallowed in favour of the one
-    /// on its way out.
+    /// and left to the bucket's lifecycle rule otherwise: its failure gives way to the one on its way
+    /// out, and the upload left is counted (<c>vortex.store.uploads_left</c>).
     /// </summary>
     internal async ValueTask GiveUpAsync<TState>(string operation, TState state, Func<TState, CancellationToken, ValueTask<HttpRequestMessage>> build)
     {
@@ -301,6 +301,7 @@ internal sealed class HttpTransport : IDisposable
         }
         catch (Exception abandoned) when (abandoned is ObjectStoreException or StoreAnswerLostException or OperationCanceledException)
         {
+            StoreTelemetry.UploadLeft();
         }
     }
 

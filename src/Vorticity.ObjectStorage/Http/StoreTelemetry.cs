@@ -16,6 +16,9 @@ internal static class StoreTelemetry
     private static readonly Counter<long> BytesRead = Meter.CreateCounter<long>("vortex.store.bytes_read", "By", "Bytes read from object stores.");
     private static readonly Counter<long> BytesWritten = Meter.CreateCounter<long>("vortex.store.bytes_written", "By", "Bytes sent to object stores.");
     private static readonly Counter<long> Retries = Meter.CreateCounter<long>("vortex.store.retries", "{request}", "Requests sent again after a failure.");
+    private static readonly Counter<long> UploadsLeft = Meter.CreateCounter<long>(
+        "vortex.store.uploads_left", "{upload}",
+        "Uploads in parts a put gave up and could not abort, or may have started without learning it: their parts are billed until the bucket's lifecycle rule takes them.");
     private static readonly Counter<long> Throttles = Meter.CreateCounter<long>("vortex.store.throttles", "{request}", "Answers by which a service asked to slow down.");
     private static readonly Histogram<double> FirstByte = Meter.CreateHistogram<double>(
         "vortex.store.first_byte", "ms", "Time to the first byte of an answer, by operation and provider, from the request's send, a new connection's setup included.");
@@ -37,6 +40,9 @@ internal static class StoreTelemetry
     internal static void Written(long bytes) => BytesWritten.Add(bytes);
 
     internal static void Retried() => Retries.Add(1);
+
+    /// <summary>An upload in parts a put gave up is left to the bucket's lifecycle rule.</summary>
+    internal static void UploadLeft() => UploadsLeft.Add(1);
 
     internal static void Throttled() => Throttles.Add(1);
 

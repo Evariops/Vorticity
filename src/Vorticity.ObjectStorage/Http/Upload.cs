@@ -461,7 +461,12 @@ internal static class Upload
         }
         catch (Exception lost) when (lost is ObjectStoreException or StoreAnswerLostException or OperationCanceledException)
         {
-            // No upload made, or one left to the bucket's lifecycle rule.
+            // Refused, the start made no upload. Its answer lost, or out of time, it may have made one, which nothing names
+            // and the bucket's lifecycle rule takes: counted.
+            if (lost is not ObjectStoreException)
+            {
+                StoreTelemetry.UploadLeft();
+            }
         }
         finally
         {

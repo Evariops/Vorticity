@@ -5,6 +5,7 @@ using System.Diagnostics.Metrics;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using Vorticity.Dataset;
 using Vorticity.IO;
 using Xunit;
 
@@ -13,21 +14,9 @@ namespace Vorticity.Tests.Diagnostics;
 public sealed class SwallowedFailuresTests
 {
     /// <summary>
-    /// A failure a path of comfort lets go is counted under its site; an out-of-memory is not let go, and goes on to what
-    /// the process does with it, uncounted.
+    /// A failure the body of a catch lets go is counted under its site and its type, and a cancellation, the end the work
+    /// asked for, counts nothing.
     /// </summary>
-    [Fact]
-    public void AFailureLetGoIsCountedByItsSiteAndAnOutOfMemoryIsNever()
-    {
-        const string Site = "tests.swallowed";
-        using Counted counted = new Counted("vortex.failures.swallowed", Site);
-
-        Assert.True(VortexTelemetry.LetsGo(new IOException("A read ahead that failed."), Site));
-        Assert.False(VortexTelemetry.LetsGo(new OutOfMemoryException(), Site));
-        Assert.Equal(1, counted.Count);
-    }
-
-    /// <summary>A failure the body of a catch lets go is counted under its site and its type.</summary>
     [Fact]
     public void AFailureLetGoInTheBodyIsCountedByItsSiteAndItsType()
     {
@@ -35,6 +24,7 @@ public sealed class SwallowedFailuresTests
         using Counted counted = new Counted("vortex.failures.swallowed", Site);
 
         VortexTelemetry.LetGo(new IOException("A read ahead that failed."), Site);
+        VortexTelemetry.LetGo(new OperationCanceledException(), Site);
 
         Assert.Equal(1, counted.Count);
         Assert.Equal([typeof(IOException).FullName!], counted.Types);
@@ -66,6 +56,20 @@ public sealed class SwallowedFailuresTests
         VortexTelemetry.Ended(failed);
 
         Assert.Equal(1, counted.Count);
+    }
+
+    /// <summary>A store that refuses to delete what a job wrote and nothing names leaves it to the vacuum, and is counted.</summary>
+    [Fact]
+    public async Task ADeleteTheStoreRefusesIsCountedAndLeftToTheVacuum()
+    {
+        using Counted counted = new Counted("vortex.failures.swallowed", "dataset.delete_unnamed");
+        await using MemoryObjectStore store = new MemoryObjectStore();
+        await using VortexDataset dataset = await VortexDataset.CreateAsync(store, MemoryReportTests.Call.Schema, cancellationToken: TestContext.Current.CancellationToken);
+        store.Fails = (operation, _) => operation == ObjectOperation.Delete;
+
+        await dataset.DeleteUnnamedAsync(["data/unnamed.vortex"], TestContext.Current.CancellationToken);
+
+        Assert.True(counted.Count >= 1, "the refused delete is counted");
     }
 
     /// <summary>A file the system will not delete is counted under its site, and the caller goes on.</summary>

@@ -1258,9 +1258,10 @@ public sealed partial class VortexFileWriter
                 {
                     await EmittedAsync(chunk).ConfigureAwait(false);
                 }
-                catch (Exception failure) when (VortexTelemetry.LetsGo(failure, "writer.given_up_piece"))
+                catch (Exception failure) when (failure is not OutOfMemoryException)
                 {
                     // Given up with the writer: its failure has no one to report to.
+                    VortexTelemetry.LetGo(failure, "writer.given_up_piece");
                 }
 
                 DropPiece(chunk);

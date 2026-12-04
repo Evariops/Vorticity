@@ -296,9 +296,11 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
         {
             await _store.DeleteAsync(keys, cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception failure) when (failure is not OperationCanceledException)
+        catch (Exception failure) when (failure is not (OperationCanceledException or OutOfMemoryException))
         {
-            // The vacuum takes them, as it took every output of a job lost before.
+            // The vacuum takes them, as it took every output of a job lost before. Counted, so that a store that refuses every
+            // delete shows before its bucket's growth does.
+            VortexTelemetry.LetGo(failure, "dataset.delete_unnamed");
         }
     }
 

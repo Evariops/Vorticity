@@ -959,15 +959,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
             // the set registered and ready to retry, per ISegmentSource), so the next batch
             // registers on top of them and issues one coalesced read covering a superset of the
             // split it is actually reading.
-            try
-            {
-                lane.Context.ResetBatch();
-            }
-            catch
-            {
-                // The I/O failure is what the caller needs to see, not a release failure behind it.
-            }
-
+            lane.Context.ResetBatch();
             throw;
         }
 
@@ -1101,20 +1093,12 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         catch
         {
             _segments.Abandon(lane.Sequence);
-            try
-            {
-                lane.Context.ResetBatch();
-            }
-            catch
-            {
-                // The read's failure is what the caller needs to see, not a release failure behind it.
-            }
-
+            lane.Context.ResetBatch();
             throw;
         }
     }
 
-    /// <summary>The reads still in flight awaited, their failures dropped, and every lane released.</summary>
+    /// <summary>The reads still in flight awaited, their failures counted, and every lane released.</summary>
     private async Task DisposeAheadAsync(AheadReads ahead)
     {
         ReleaseCurrent();
@@ -1124,12 +1108,15 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
             try
             {
                 await read.ConfigureAwait(false);
-                lane.Context.ResetBatch();
             }
-            catch (Exception failure) when (VortexTelemetry.LetsGo(failure, "scan.read_ahead"))
+            catch (Exception failure) when (failure is not OutOfMemoryException)
             {
-                // Disposal must not throw, and a read nobody waits for has no one to report to.
+                // A read nobody waits for has no one to report to, and its own failure reset its lane.
+                VortexTelemetry.LetGo(failure, "scan.read_ahead");
+                continue;
             }
+
+            lane.Context.ResetBatch();
         }
 
         DisposeLanes();

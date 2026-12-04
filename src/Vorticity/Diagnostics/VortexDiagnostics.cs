@@ -87,10 +87,16 @@ internal static class VortexTelemetry
     /// <remarks>
     /// Called from the body of the catch, whose filter lets an out-of-memory go on:
     /// <c>catch (Exception failure) when (failure is not OutOfMemoryException) { VortexTelemetry.LetGo(failure, "…"); }</c>.
+    /// A cancellation, the end the work asked for when it gave up, is no failure and counts nothing.
     /// </remarks>
     internal static void LetGo(Exception failure, string site)
     {
         Debug.Assert(failure is not OutOfMemoryException, "An out-of-memory goes on to what the process does with it.");
+        if (failure is OperationCanceledException)
+        {
+            return;
+        }
+
         if (Swallowed.Enabled)
         {
             Swallowed.Add(
@@ -115,10 +121,7 @@ internal static class VortexTelemetry
         ThrowOutOfMemory(failed);
         for (int i = 0; i < failed.InnerExceptions.Count; i++)
         {
-            if (failed.InnerExceptions[i] is not OperationCanceledException and var failure)
-            {
-                LetGo(failure, site);
-            }
+            LetGo(failed.InnerExceptions[i], site);
         }
     }
 
@@ -133,7 +136,7 @@ internal static class VortexTelemetry
             ExceptionDispatchInfo.Throw(failure);
         }
 
-        if (failure is not (null or OperationCanceledException))
+        if (failure is not null)
         {
             LetGo(failure, site);
         }
@@ -175,27 +178,6 @@ internal static class VortexTelemetry
                 ExceptionDispatchInfo.Throw(outOfMemory);
             }
         }
-    }
-
-    /// <summary>
-    /// Whether a path of comfort lets <paramref name="failure"/> go, where nobody waits for it and the work goes on without:
-    /// any failure but an out-of-memory, which goes on to what the process does with it, kept quiet nowhere. One let go is
-    /// counted by <paramref name="site"/> where something listens, so that a failure that repeats is seen.
-    /// </summary>
-    /// <remarks>An exception filter: <c>catch (Exception e) when (VortexTelemetry.LetsGo(e, "…"))</c>, which leaves the rest uncaught.</remarks>
-    internal static bool LetsGo(Exception failure, string site)
-    {
-        if (failure is OutOfMemoryException)
-        {
-            return false;
-        }
-
-        if (Swallowed.Enabled)
-        {
-            Swallowed.Add(1, new KeyValuePair<string, object?>("vortex.site", site));
-        }
-
-        return true;
     }
 
     // The memory the library holds, by sort, read when a listener collects: the same numbers as MemoryReport.

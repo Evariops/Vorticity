@@ -27,7 +27,7 @@ public sealed class ShapeTests
         // A catch whose body has no statement, a comment or a filter notwithstanding: the failure goes nowhere. A task nobody
         // waits for is awaited without throwing and its end read (ConfigureAwaitOptions.SuppressThrowing), a failure from
         // outside is counted (VortexTelemetry.LetGo), a refusal of the system to delete is counted (Leftovers).
-        (EmptyCatch, "src", 39),
+        (EmptyCatch, "src", 22),
         (EmptyCatch, "tests", 60),
         (EmptyCatch, "bench", 12),
         (EmptyCatch, "tools", 0),
@@ -53,8 +53,9 @@ public sealed class ShapeTests
         (DroppedTask, "src", 8),
 
         // The filter that counted a failure let go before the body ran, which the body does now (VortexTelemetry.LetGo).
-        (LetsGo, "src", 12),
-        (LetsGo, "tests", 2),
+        (LetsGo, "src", 0),
+        (LetsGo, "tests", 0),
+        (LetsGo, "bench", 0),
     ];
 
     private const string EmptyCatch = "a catch with an empty body";

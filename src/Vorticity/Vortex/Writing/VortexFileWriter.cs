@@ -3250,9 +3250,10 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
                 {
                     await staging.Assembly!.RunOrWaitAsync(Crew).ConfigureAwait(false);
                 }
-                catch (Exception failure) when (VortexTelemetry.LetsGo(failure, "writer.block_after_failure"))
+                catch (Exception failure) when (failure is not OutOfMemoryException)
                 {
                     // The writer fails with the block before's failure, which the caller meets.
+                    VortexTelemetry.LetGo(failure, "writer.block_after_failure");
                 }
             }
 
