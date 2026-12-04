@@ -52,7 +52,7 @@ public sealed class DatasetTelemetryTests
             CompactionOptions compaction = new CompactionOptions { LevelZeroCeiling = 2 };
             CompactionJob late = Assert.IsType<CompactionJob>((await second.PlanCompactionAsync(compaction, ct)).Job);
             CompactionResult applied = Assert.IsType<CompactionResult>(await first.CompactAsync(compaction, ct));
-            CompactionResult abandoned = await DatasetCompactor.RunAsync(second, late, ct);
+            CompactionResult abandoned = Assert.IsType<CompactionResult>((await DatasetCompactor.RunAsync(second, late, ct)).Compacted);
             Assert.Equal((OperationOutcome.Applied, OperationOutcome.Abandoned), (applied.Outcome, abandoned.Outcome));
 
             Activity[] compactions = [.. recorder.Stopped("vortex.dataset.compaction")];

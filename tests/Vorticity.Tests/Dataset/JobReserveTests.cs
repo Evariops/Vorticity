@@ -282,16 +282,9 @@ public sealed partial class JobReserveTests
             await using VortexDataset wide = await VortexDataset.OpenAsync(store, Grouped(large, sharedKey: true), Ct);
             CompactionJob whole = Assert.Single((await CompactionPolicy.PlanConsolidationsAsync(wide, Ct)).Jobs);
 
-            JobStoppedException? given = null;
-            CompactionResult? stopped = null;
-            try
-            {
-                stopped = await DatasetCompactor.RunAsync(dataset, whole, Ct);
-            }
-            catch (JobStoppedException up)
-            {
-                given = up;
-            }
+            JobRun run = await DatasetCompactor.RunAsync(dataset, whole, Ct);
+            JobStopped? given = run.Stopped;
+            CompactionResult? stopped = run.Compacted;
 
             TestContext.Current.TestOutputHelper?.WriteLine($"GIVEN UP: {given?.Reason}; stopped {stopped?.StoppedHow}");
             Assert.True(stopped is null, $"the merge committed {stopped?.Rows} rows, its end judged: {stopped?.StoppedHow}");
@@ -326,8 +319,9 @@ public sealed partial class JobReserveTests
             await using VortexDataset wide = await VortexDataset.OpenAsync(store, Grouped(large, sharedKey: true), Ct);
             CompactionJob whole = Assert.Single((await CompactionPolicy.PlanConsolidationsAsync(wide, Ct)).Jobs);
 
-            CompactionResult? stopped = null;
-            JobStoppedException given = await Assert.ThrowsAsync<JobStoppedException>(async () => stopped = await DatasetCompactor.RunAsync(dataset, whole, Ct));
+            JobRun run = await DatasetCompactor.RunAsync(dataset, whole, Ct);
+            CompactionResult? stopped = run.Compacted;
+            JobStopped given = Assert.IsType<JobStopped>(run.Stopped);
 
             TestContext.Current.TestOutputHelper?.WriteLine($"GIVEN UP: {given.Reason}");
             Assert.Null(stopped);

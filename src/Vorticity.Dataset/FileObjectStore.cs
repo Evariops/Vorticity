@@ -121,13 +121,6 @@ public sealed class FileObjectStore : IObjectStore
         init => _showing = value ? (int)Showing.Link : 0;
     }
 
-    /// <summary>The <c>HResult</c> of an open refused by a lock another handle holds: Windows' sharing violation, and <c>EWOULDBLOCK</c> elsewhere.</summary>
-    private const int SharingViolation = unchecked((int)0x80070020);
-
-    private const int LinuxWouldBlock = 11;
-
-    private const int BsdWouldBlock = 35;
-
     /// <summary>The bytes a write of an object's content takes when its pieces come smaller: a megabyte.</summary>
     private const int GatheredBytes = 1 << 20;
 
@@ -1206,9 +1199,7 @@ public sealed class FileObjectStore : IObjectStore
     }
 
     /// <summary>Whether an open failed because another handle holds the file exclusively, as a put does.</summary>
-    private static bool HeldByAPut(IOException failure) =>
-        failure.HResult == (OperatingSystem.IsWindows() ? SharingViolation
-            : OperatingSystem.IsLinux() || OperatingSystem.IsAndroid() ? LinuxWouldBlock : BsdWouldBlock);
+    private static bool HeldByAPut(IOException failure) => FileLocks.HeldByAnother(failure);
 
     /// <summary>The object's path, under the root and never outside it.</summary>
     private string PathOf(string key)

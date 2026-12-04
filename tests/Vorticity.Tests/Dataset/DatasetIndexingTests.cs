@@ -462,7 +462,7 @@ public sealed class DatasetIndexingTests
         await using VortexDataset compactor = await VortexDataset.OpenAsync(store, Clustered(), ct);
         CompactionPlan plan = await compactor.PlanCompactionAsync(new CompactionOptions { LevelZeroCeiling = 1, TargetBytesAtLevelOne = 1L << 30, MaxObjectBytes = 1L << 30 }, ct);
         Assert.Equal(2L, (await indexer.IndexAsync(PublicPolicy, cancellationToken: ct)).ObjectsIndexed);
-        CompactionResult compacted = await DatasetCompactor.RunAsync(compactor, Assert.IsType<CompactionJob>(plan.Job), ct);
+        CompactionResult compacted = Assert.IsType<CompactionResult>((await DatasetCompactor.RunAsync(compactor, Assert.IsType<CompactionJob>(plan.Job), ct)).Compacted);
         Assert.Equal(OperationOutcome.Applied, compacted.Outcome);
         await indexer.RefreshAsync(ct);
         Assert.False(await EveryObjectHoldsAsync(indexer));

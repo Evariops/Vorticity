@@ -65,7 +65,7 @@ public sealed partial class ConsolidationPiecesTests
                 break;
             }
 
-            CompactionResult result = await DatasetCompactor.RunAsync(handle, job, Ct);
+            CompactionResult result = Assert.IsType<CompactionResult>((await DatasetCompactor.RunAsync(handle, job, Ct)).Compacted);
             pieces += result.Piece ? 1 : 0;
             Assert.Equal(all.Count, await handle.ScanBuilder().CountAsync(Ct));
             Assert.Equal(all.OrderBy(r => r.Sequence), (await handle.Scan<Row>().ToRecordsAsync(Ct).ToListAsync(Ct)).OrderBy(r => r.Sequence));

@@ -2298,24 +2298,23 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
     internal async ValueTask<CompactionResult?> RunWithinBudgetAsync(
         CompactionJob job, Func<CancellationToken, ValueTask<CompactionJob?>> replan, CancellationToken cancellationToken)
     {
-        JobStoppedException? stopped = null;
+        JobStopped? stopped = null;
         while (true)
         {
-            try
+            JobRun run = await DatasetCompactor.RunAsync(this, job, cancellationToken).ConfigureAwait(false);
+            if (run.Stopped is not { } now)
             {
-                return await DatasetCompactor.RunAsync(this, job, cancellationToken).ConfigureAwait(false);
+                return run.Compacted;
             }
-            catch (JobStoppedException now)
-            {
-                StoppedShort(stopped, now);
-                stopped = now;
-                if (await replan(cancellationToken).ConfigureAwait(false) is not { } next)
-                {
-                    return null;
-                }
 
-                job = next;
+            StoppedShort(stopped, now);
+            stopped = now;
+            if (await replan(cancellationToken).ConfigureAwait(false) is not { } next)
+            {
+                return null;
             }
+
+            job = next;
         }
     }
 
@@ -2328,7 +2327,7 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
     /// writer gathering a mebibyte, holds no less the next time.
     /// </summary>
     /// <exception cref="VortexMemoryException">The job is the one that ended so before it, nothing learned of its inputs since and its writer gathering a mebibyte already.</exception>
-    internal void StoppedShort(JobStoppedException? before, JobStoppedException now)
+    internal void StoppedShort(JobStopped? before, JobStopped now)
     {
         if (before is null || before.Job.Trigger != now.Job.Trigger || now.Learned || now.Job.Inputs.Count < before.Job.Inputs.Count
             || NarrowWriter(now.Job.Inputs.Count))
@@ -2340,7 +2339,7 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
             string.Create(
                 CultureInfo.InvariantCulture,
                 $"A compaction of {now.Job.Inputs.Count} objects, at its fewest inputs, its shortest batches and its writer's least, needs more than the jobs' budget of {now.Budget:N0} bytes: its blocks held {now.Held:N0} at most when it ended short of room{(now.Reason is { } reason ? $", {reason}" : "")}. Give the process more memory, or the session a larger JobMemoryBudget."),
-            now);
+            now.Refusal);
     }
 
     /// <summary>
@@ -2356,7 +2355,7 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
     public async ValueTask<IReadOnlyList<CompactionResult>> ConsolidateAsync(CancellationToken cancellationToken = default)
     {
         List<CompactionResult> results = [];
-        JobStoppedException? stopped = null;
+        JobStopped? stopped = null;
         while (true)
         {
             // A partition whose level 0 the jobs' budget does not hold at once is merged by size class first, a pass at a
@@ -2397,36 +2396,50 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
 
             // A job the jobs' budget refuses sends the loop back to its plan, which takes fewer inputs since: a consolidation
             // then no longer fits, and its partition is merged by size class first.
-            try
+            JobStopped? now = null;
+            if (merges.Count == 0)
             {
-                if (merges.Count == 0)
+                // A consolidation too large for one commit ran its first piece: the loop plans the next, until none is left.
+                bool pieces = false;
+                foreach (CompactionJob job in plan.Jobs)
                 {
-                    // A consolidation too large for one commit ran its first piece: the loop plans the next, until none is left.
-                    bool pieces = false;
-                    foreach (CompactionJob job in plan.Jobs)
+                    if (job.Trigger != CompactionTrigger.Consolidation)
                     {
-                        if (job.Trigger == CompactionTrigger.Consolidation)
-                        {
-                            CompactionResult result = await DatasetCompactor.RunAsync(this, job, cancellationToken).ConfigureAwait(false);
-                            results.Add(result);
-                            pieces |= result.Piece && result.Outcome == OperationOutcome.Applied;
-                        }
+                        continue;
                     }
 
-                    if (!pieces)
+                    JobRun run = await DatasetCompactor.RunAsync(this, job, cancellationToken).ConfigureAwait(false);
+                    if (run.Stopped is { } ended)
                     {
-                        return results;
+                        now = ended;
+                        break;
                     }
 
-                    continue;
+                    results.Add(run.Compacted!);
+                    pieces |= run.Compacted!.Piece && run.Compacted.Outcome == OperationOutcome.Applied;
                 }
 
-                foreach (CompactionJob merge in merges)
+                if (now is null && !pieces)
                 {
-                    results.Add(await DatasetCompactor.RunAsync(this, merge, cancellationToken).ConfigureAwait(false));
+                    return results;
                 }
             }
-            catch (JobStoppedException now)
+            else
+            {
+                foreach (CompactionJob merge in merges)
+                {
+                    JobRun run = await DatasetCompactor.RunAsync(this, merge, cancellationToken).ConfigureAwait(false);
+                    if (run.Stopped is { } ended)
+                    {
+                        now = ended;
+                        break;
+                    }
+
+                    results.Add(run.Compacted!);
+                }
+            }
+
+            if (now is not null)
             {
                 // Ended short of room with nothing it may commit: planned again by what its inputs' files said; ended so
                 // again with nothing learned, the budget does not hold the least this job takes.
@@ -2756,27 +2769,25 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
             CompactionPlan plan = await CompactionPolicy.PlanAsync(this, null, tiered ? int.MaxValue : 1, cancellationToken, inputBytes: budget).ConfigureAwait(false);
             foreach (CompactionJob job in plan.Jobs)
             {
-                if (job.Trigger is CompactionTrigger.LevelZeroCeiling or CompactionTrigger.Tier && job.Bytes <= budget)
+                if (job.Trigger is CompactionTrigger.LevelZeroCeiling or CompactionTrigger.Tier && job.Bytes <= budget
+                    && (await DatasetCompactor.RunAsync(this, job, cancellationToken).ConfigureAwait(false)).Stopped is not null)
                 {
-                    await DatasetCompactor.RunAsync(this, job, cancellationToken).ConfigureAwait(false);
+                    // Ended short of room with nothing to commit: not a failure, the next commit plans a merge by what this
+                    // one read of its inputs.
+                    break;
                 }
             }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            // Cancelled by the caller, whose commit stands.
-        }
-        catch (JobStoppedException)
-        {
-            // Ended short of room with nothing to commit: not a failure, the next commit plans a merge by what this one
-            // read of its inputs.
         }
         catch (Exception failed) when (failed is not OutOfMemoryException)
         {
             // The commit stands whatever befalls the compaction after it, and its outcome is what the
             // caller is told: level 0 stays as it is, for the next commit or another driver, which
-            // meets the same failure again if it is not a passing one. The handle says what it was.
-            Volatile.Write(ref _inlineFailure, failed);
+            // meets the same failure again if it is not a passing one. The handle says what it was;
+            // a cancellation its caller asked for is none.
+            if (!(failed is OperationCanceledException && cancellationToken.IsCancellationRequested))
+            {
+                Volatile.Write(ref _inlineFailure, failed);
+            }
         }
         finally
         {
@@ -4702,6 +4713,9 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
                     }
                     catch (Exception missed) when (Missed(missed))
                     {
+                        // The description read before the tail the sink kept: it is read from the store once the object is
+                        // put, a request more, which a tail kept too short for its objects makes at each.
+                        VortexTelemetry.LetGo(missed, "dataset.tail_missed");
                     }
                 }
             }

@@ -111,20 +111,18 @@ internal sealed class TakenVariants
         ReadOnlySpan<SegmentSpec> specs = file.SegmentSpecs;
         foreach ((int field, VariantTake take) in columns)
         {
-            try
+            // A column laid out otherwise than in chunks of one segment each: its rows are read, as any column's.
+            if (!VortexFileWriter.AppendPlan.TryColumnChunks(file.LayoutTree, field, out List<(LayoutNode Flat, long Start)>? laid))
             {
-                (List<(LayoutNode Flat, long Start)> laid, _) = VortexFileWriter.AppendPlan.ColumnChunks(file.LayoutTree, field);
-                foreach ((LayoutNode flat, _) in laid)
-                {
-                    if (flat.Segments is [uint segment] && segment < (uint)specs.Length)
-                    {
-                        found.Add((specs[(int)segment].Offset, take));
-                    }
-                }
+                continue;
             }
-            catch (VortexUnsupportedException)
+
+            foreach ((LayoutNode flat, _) in laid)
             {
-                // A column laid out otherwise: its rows are read, as any column's.
+                if (flat.Segments is [uint segment] && segment < (uint)specs.Length)
+                {
+                    found.Add((specs[(int)segment].Offset, take));
+                }
             }
         }
 

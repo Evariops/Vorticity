@@ -742,7 +742,7 @@ public sealed class DatasetFuzzTests
                     if (held[at] is { } job)
                     {
                         held[at] = null;
-                        CompactionResult result = await DatasetCompactor.RunAsync(handle, job, ct);
+                        CompactionResult result = Assert.IsType<CompactionResult>((await DatasetCompactor.RunAsync(handle, job, ct)).Compacted);
                         outcomes[result.Outcome] = outcomes.GetValueOrDefault(result.Outcome) + 1;
                     }
 

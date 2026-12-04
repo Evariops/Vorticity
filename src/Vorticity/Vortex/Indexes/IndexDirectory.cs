@@ -724,6 +724,9 @@ internal sealed record IndexDirectory(
         }
         catch (VortexFormatException)
         {
+            // A message the protobuf reader refuses deep in its fields: the entry, never the file.
+            entry = null;
+            return false;
         }
 
         entry = null;

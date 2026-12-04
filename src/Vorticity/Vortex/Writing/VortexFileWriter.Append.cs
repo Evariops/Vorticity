@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -927,13 +928,24 @@ public sealed partial class VortexFileWriter
             LayoutTree tree, int field, Func<string, VortexUnsupportedException>? refuse = null)
         {
             (LayoutNode node, long zoneLength) = ColumnNode(tree, field, refuse);
-            List<(LayoutNode, long)> chunks = new List<(LayoutNode, long)>(ChunkCount(node));
-            for (int i = 0; i < ChunkCount(node); i++)
+            return (ChunksOf(node), zoneLength);
+        }
+
+        /// <summary>
+        /// A column's flat chunks with their first rows, as <see cref="ColumnChunks"/> gives them; false, and no exception, when
+        /// the column is laid out otherwise than in chunks of one flat segment each: what a reader that reads such chunks when
+        /// there are some asks of every column, at every scan.
+        /// </summary>
+        internal static bool TryColumnChunks(LayoutTree tree, int field, [NotNullWhen(true)] out List<(LayoutNode Flat, long Start)>? chunks)
+        {
+            if (Shape(tree, field, codes: false, out LayoutNode node, out _, out _) != ColumnShape.Chunks)
             {
-                chunks.Add((Chunk(node, i), ChunkStart(node, i)));
+                chunks = null;
+                return false;
             }
 
-            return (chunks, zoneLength);
+            chunks = ChunksOf(node);
+            return true;
         }
 
         /// <summary>
@@ -951,14 +963,41 @@ public sealed partial class VortexFileWriter
             LayoutTree tree, int field, Func<string, VortexUnsupportedException>? refuse = null, bool codes = false)
         {
             refuse ??= Refused;
+            return Shape(tree, field, codes, out LayoutNode node, out long zoneLength, out LayoutNode other) switch
+            {
+                ColumnShape.Chunks => (node, zoneLength),
+                ColumnShape.NotAStruct => throw refuse("its root layout is not a struct of columns"),
+                ColumnShape.OtherLayout => throw refuse($"column {field} is a {node.EncodingIdText} layout, not chunks of flat segments"),
+                _ => throw refuse($"a chunk of column {field} is a {other.EncodingIdText} layout, not one flat segment"),
+            };
+        }
+
+        /// <summary>What a column is laid out as, apart from the chunks of one flat segment each a reader of chunks takes.</summary>
+        private enum ColumnShape
+        {
+            Chunks,
+            NotAStruct,
+            OtherLayout,
+            OtherChunk,
+        }
+
+        /// <summary>
+        /// The shape of column <paramref name="field"/>: <paramref name="node"/> the layout that holds its chunks and its zone
+        /// length when it is chunks of one flat segment each, the layout that is not otherwise, and the chunk that is not
+        /// one flat segment in <paramref name="other"/>.
+        /// </summary>
+        private static ColumnShape Shape(LayoutTree tree, int field, bool codes, out LayoutNode node, out long zoneLength, out LayoutNode other)
+        {
+            other = default;
+            zoneLength = 0;
             LayoutNode root = tree.Root;
+            node = root;
             if (root.Encoding != LayoutEncodingId.Struct || field + (root.DType.IsNullable ? 1 : 0) >= root.ChildCount)
             {
-                throw refuse("its root layout is not a struct of columns");
+                return ColumnShape.NotAStruct;
             }
 
-            LayoutNode node = root.GetChild(field + (root.DType.IsNullable ? 1 : 0));
-            long zoneLength = 0;
+            node = root.GetChild(field + (root.DType.IsNullable ? 1 : 0));
             if (node.Encoding == LayoutEncodingId.Zoned && node.ChildCount == 2)
             {
                 if (node.TryGetZoneMap(out ZoneMap map))
@@ -976,12 +1015,12 @@ public sealed partial class VortexFileWriter
 
             if (node.Encoding == LayoutEncodingId.Flat && node.Segments.Length == 1)
             {
-                return (node, zoneLength);
+                return ColumnShape.Chunks;
             }
 
             if (node.Encoding != LayoutEncodingId.Chunked)
             {
-                throw refuse($"column {field} is a {node.EncodingIdText} layout, not chunks of flat segments");
+                return ColumnShape.OtherLayout;
             }
 
             for (int i = 0; i < node.ChildCount; i++)
@@ -989,11 +1028,24 @@ public sealed partial class VortexFileWriter
                 LayoutNode chunk = node.GetChild(i);
                 if (chunk.Encoding != LayoutEncodingId.Flat || chunk.Segments.Length != 1)
                 {
-                    throw refuse($"a chunk of column {field} is a {chunk.EncodingIdText} layout, not one flat segment");
+                    other = chunk;
+                    return ColumnShape.OtherChunk;
                 }
             }
 
-            return (node, zoneLength);
+            return ColumnShape.Chunks;
+        }
+
+        /// <summary>The flat chunks of a column's layout as <see cref="ColumnNode"/> gave it, each with its first row.</summary>
+        private static List<(LayoutNode Flat, long Start)> ChunksOf(LayoutNode node)
+        {
+            List<(LayoutNode, long)> chunks = new List<(LayoutNode, long)>(ChunkCount(node));
+            for (int i = 0; i < ChunkCount(node); i++)
+            {
+                chunks.Add((Chunk(node, i), ChunkStart(node, i)));
+            }
+
+            return chunks;
         }
 
         /// <summary>The chunks of a column's layout as <see cref="ColumnNode"/> gave it.</summary>

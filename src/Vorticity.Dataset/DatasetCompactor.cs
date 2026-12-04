@@ -256,7 +256,8 @@ internal static partial class DatasetCompactor
     /// no such tuple, so no permuted read keeps every row.
     /// </exception>
     /// <exception cref="DatasetIntegrityException">The outputs do not hold the inputs' rows.</exception>
-    public static async ValueTask<CompactionResult> RunAsync(
+    /// <returns>The job's result, or, for a job that ended short of room with nothing it may commit, how it stopped.</returns>
+    public static async ValueTask<JobRun> RunAsync(
         VortexDataset dataset, CompactionJob job, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(dataset);
@@ -272,11 +273,11 @@ internal static partial class DatasetCompactor
 
         // One activity over the job, its commit's as a child; a job counted however it ends.
         Activity? activity = DatasetTelemetry.StartCompaction(job, dataset.Location);
-        CompactionResult result;
+        JobRun run;
         try
         {
-            result = job.Trigger == CompactionTrigger.Fragments
-                ? await BundleAsync(dataset, job, cancellationToken).ConfigureAwait(false)
+            run = job.Trigger == CompactionTrigger.Fragments
+                ? new JobRun(await BundleAsync(dataset, job, cancellationToken).ConfigureAwait(false), null)
                 : await RewriteAsync(dataset, job, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception failure)
@@ -285,19 +286,27 @@ internal static partial class DatasetCompactor
             throw;
         }
 
-        DatasetTelemetry.CompactionEnded(activity, result);
-        return result;
+        if (run.Stopped is { } stopped)
+        {
+            DatasetTelemetry.CompactionStopped(activity, job.Trigger, stopped);
+        }
+        else
+        {
+            DatasetTelemetry.CompactionEnded(activity, run.Compacted!);
+        }
+
+        return run;
     }
 
     /// <summary>
     /// The job's rows read, merged or concatenated, written, and its replacement committed, every block it rents under its
     /// own memory (<see cref="JobMemory"/>). A merge short of room it cannot go on without ends at the key it reached and
     /// the job commits what it merged, a piece of itself. One that may commit nothing of what it took, an object of a
-    /// level past 0 taken in part, or nothing taken yet, throws <see cref="JobStoppedException"/> once its objects are
-    /// gone and its blocks given back: the handle keeps what each of its inputs held open as its file said it
-    /// (<see cref="KeepOpen"/>), and its next plan counts them at that.
+    /// level past 0 taken in part, or nothing taken yet, ends as <see cref="JobStopped"/> once its objects are gone and its
+    /// blocks given back: the handle keeps what each of its inputs held open as its file said it (<see cref="KeepOpen"/>),
+    /// and its next plan counts them at that.
     /// </summary>
-    private static async ValueTask<CompactionResult> RewriteAsync(
+    private static async ValueTask<JobRun> RewriteAsync(
         VortexDataset dataset, CompactionJob job, CancellationToken cancellationToken)
     {
         // What the job holds at least, reserved before it reads anything, while it holds nothing: when another job, a table's
@@ -336,13 +345,13 @@ internal static partial class DatasetCompactor
         memory.Lane = lane;
         try
         {
-            return await RewriteUnderAsync(dataset, job, memory, cancellationToken).ConfigureAwait(false);
+            return new JobRun(await RewriteUnderAsync(dataset, job, memory, cancellationToken).ConfigureAwait(false), null);
         }
         catch (Exception failure) when (failure is ReserveExhaustedException or VortexMemoryException && !cancellationToken.IsCancellationRequested)
         {
             // Ended short of room with nothing it may commit, a reservation not granted or a block no reserve covers
             // refused, in its merge or in a pass before it: what its inputs held open, read in their files as it went, is
-            // what the next plan counts them at.
+            // what the next plan counts them at. The refusal crossed the merge as an exception; the job ends as an outcome.
             ReserveExhaustedException? stop = failure as ReserveExhaustedException;
             bool learned = KeepOpen(dataset, memory, stop);
             (long heldBack, long madeRoom, _) = memory.Reserves;
@@ -350,13 +359,13 @@ internal static partial class DatasetCompactor
             // A refusal says itself what its budget, the process and the process's pool held then.
             string refusal = (stop?.InnerException ?? failure).Message;
             (long pastRoom, long pastMargin) = memory.PoolBlocksPastRoom;
-            throw new JobStoppedException(job, memory.Peak, memory.Jobs.CeilingBytes, failure)
+            return new JobRun(null, new JobStopped(job, memory.Peak, memory.Jobs.CeilingBytes, failure)
             {
                 Learned = learned,
                 Reason = string.Create(
                     System.Globalization.CultureInfo.InvariantCulture,
                     $"{(stop is { InnerException: null } ? $"a reservation of {stop.Bytes >> 10} KiB not granted" : $"a block no reservation covers refused [{refusal}]")}, inputs {memory.InputsPeak >> 20} MiB, writer {memory.WriterPeak >> 20} MiB, {heldBack} reservations held back, room made {madeRoom} times, {pastRoom} blocks of the pool taken past the process's room and {pastMargin} past its margin{(memory.Slices?.Invoke() is { } slices ? ", " + slices : "")}"),
-            };
+            });
         }
         finally
         {

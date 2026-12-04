@@ -273,7 +273,29 @@ internal static class DatasetTelemetry
         if (activity is not null)
         {
             activity.SetTag("vortex.outcome", outcome);
-            activity.SetStatus(ActivityStatusCode.Error, failure is JobStoppedException { Reason: { } reason } ? reason : failure.GetType().Name);
+            activity.SetStatus(ActivityStatusCode.Error, failure.GetType().Name);
+            activity.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Counts a compaction that ended short of room with nothing it may commit as one that failed, and ends its activity as an
+    /// error that says what was refused and what its inputs and its writer held then.
+    /// </summary>
+    internal static void CompactionStopped(Activity? activity, CompactionTrigger trigger, JobStopped stopped)
+    {
+        if (Compactions.Enabled)
+        {
+            Compactions.Add(
+                1,
+                new KeyValuePair<string, object?>("vortex.trigger", NameOf(trigger)),
+                new KeyValuePair<string, object?>("vortex.outcome", "failed"));
+        }
+
+        if (activity is not null)
+        {
+            activity.SetTag("vortex.outcome", "failed");
+            activity.SetStatus(ActivityStatusCode.Error, stopped.Reason ?? stopped.Summary);
             activity.Dispose();
         }
     }

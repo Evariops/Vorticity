@@ -417,6 +417,37 @@ public sealed class SynopsisCacheTests
     }
 
     /// <summary>
+    /// A directory of a shared root whose lock the system will not open for another reason than a cache that holds it stops
+    /// the open with the system's own failure, rather than pass to the next directory and blame the sharing at the end.
+    /// </summary>
+    [Fact]
+    public void ALockTheSystemWillNotOpenStopsTheSharedOpenWithItsCause()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Skip("A symbolic link asks Windows for a privilege a test does not hold.");
+            return;
+        }
+
+        string root = CacheDirectory();
+        try
+        {
+            // The first directory's lock is a link to a directory that does not exist: opening it fails, and nothing holds it.
+            string first = Path.Combine(root, "p0");
+            Directory.CreateDirectory(first);
+            System.IO.File.CreateSymbolicLink(Path.Combine(first, ".lock"), Path.Combine(root, "missing", "lock"));
+
+            IOException failure = Assert.ThrowsAny<IOException>(() => SynopsisCache.OpenShared(root, 1 << 20));
+            Assert.Contains("p0", failure.Message, StringComparison.Ordinal);
+            Assert.False(Directory.Exists(Path.Combine(root, "p1")), "the open stopped at the first directory");
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>
     /// The directory a shared cache took outlives it: the others read what it kept once it closed, and the next cache of
     /// the root takes it again, with what it holds.
     /// </summary>
