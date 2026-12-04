@@ -142,6 +142,66 @@ public sealed partial class ExternalSortTests
         }
     }
 
+    /// <summary>
+    /// A run the system will not delete as the sort ends stays reserved in the scratch budget, since its bytes are still on
+    /// the disk, and is counted; the next sort that writes runs there deletes it once a day old.
+    /// </summary>
+    [Fact]
+    public async Task ARunTheSystemKeepsStaysReservedAndTheNextSortSweepsItADayOld()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Skip("Windows keeps a file by its open handles, which the sort closes before it deletes.");
+            return;
+        }
+
+        Row[] rows = Rows_();
+        string path = await WriteAsync(rows);
+        string scratch = TestScratch.Create("vorticity-sort-");
+        using Diagnostics.SwallowedFailuresTests.Counted kept = new Diagnostics.SwallowedFailuresTests.Counted("vortex.files.left_behind", "sort.run");
+        try
+        {
+            long whole = await PeakAsync(path, descending: false, new QueryMemoryBudget(1L << 30), scratch);
+            ScratchBudget disk = new ScratchBudget(1L << 40);
+            await using (VortexSession session = VortexSession.Create(options =>
+            {
+                options.MaxDegreeOfParallelism = 1;
+                options.MemoryBudget = new QueryMemoryBudget(whole / 10);
+                options.ScratchDirectory = scratch;
+                options.ScratchBudget = disk;
+            }))
+            {
+                await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+                await foreach (NameValue _ in Sorted(file, descending: false).ToRecordsAsync(Ct))
+                {
+                    // The runs are written: the scratch turns read-only, and the sort's end may delete none.
+                    System.IO.File.SetUnixFileMode(scratch, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+                    break;
+                }
+            }
+
+            System.IO.File.SetUnixFileMode(scratch, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            string[] left = Directory.GetFiles(scratch);
+            Assert.NotEmpty(left);
+            Assert.True(kept.Count >= left.Length, $"{kept.Count} runs counted kept of the {left.Length} left");
+            Assert.True(disk.ReservedBytes > 0, "the runs left stay reserved");
+
+            foreach (string run in left)
+            {
+                System.IO.File.SetLastWriteTimeUtc(run, DateTime.UtcNow.AddDays(-2));
+            }
+
+            await PeakAsync(path, descending: false, new QueryMemoryBudget(whole / 10), scratch);
+            Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
+        }
+        finally
+        {
+            System.IO.File.SetUnixFileMode(scratch, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            Directory.Delete(scratch, recursive: true);
+            System.IO.File.Delete(path);
+        }
+    }
+
     /// <summary>The rows sorted by their value, ties in the order they came, a null last and NaN after +∞ whichever the direction of the others.</summary>
     private static List<NameValue> Expected(Row[] rows, bool descending)
     {

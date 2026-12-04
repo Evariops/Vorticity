@@ -115,7 +115,7 @@ public sealed class SwallowedFailuresTests
     }
 
     /// <summary>What one instrument of the library's counts under one site, and the types it was tagged with.</summary>
-    private sealed class Counted : IDisposable
+    internal sealed class Counted : IDisposable
     {
         private readonly MeterListener _listener;
         private readonly object _gate = new object();

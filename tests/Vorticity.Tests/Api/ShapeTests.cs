@@ -27,7 +27,7 @@ public sealed class ShapeTests
         // A catch whose body has no statement, a comment or a filter notwithstanding: the failure goes nowhere. A task nobody
         // waits for is awaited without throwing and its end read (ConfigureAwaitOptions.SuppressThrowing), a failure from
         // outside is counted (VortexTelemetry.LetGo), a refusal of the system to delete is counted (Leftovers).
-        (EmptyCatch, "src", 22),
+        (EmptyCatch, "src", 10),
         (EmptyCatch, "tests", 60),
         (EmptyCatch, "bench", 12),
         (EmptyCatch, "tools", 0),

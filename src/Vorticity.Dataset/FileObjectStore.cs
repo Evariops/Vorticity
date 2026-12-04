@@ -1253,21 +1253,9 @@ public sealed class FileObjectStore : IObjectStore
         }
     }
 
-    private static void TryDelete(string path)
-    {
-        try
-        {
-            System.IO.File.Delete(path);
-        }
-        catch (IOException)
-        {
-            // The caller's own exception is on its way up and carries the reason; throwing over it
-            // would hide that.
-        }
-        catch (UnauthorizedAccessException)
-        {
-            // Same reasoning: nothing here is recoverable, and none of it is the failure the caller
-            // is about to see.
-        }
-    }
+    /// <summary>
+    /// Deletes a file a put or a rename of the store made, on a path that is failing or giving up: the caller's own failure is
+    /// on its way up and says why, and one the system keeps is counted rather than thrown over it.
+    /// </summary>
+    private static void TryDelete(string path) => Leftovers.TryDelete(path, "store.file");
 }

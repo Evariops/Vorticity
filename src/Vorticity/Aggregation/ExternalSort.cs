@@ -8,6 +8,7 @@ using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.Compute;
 using Vorticity.Expressions;
+using Vorticity.IO;
 using Vorticity.Layouts;
 using Vorticity.Scanning;
 using Vorticity.Types;
@@ -72,6 +73,15 @@ internal sealed class ExternalSort : IAsyncDisposable
 
     // The bytes of the runs the sort holds of its session's scratch budget, when it has one.
     private long _scratch;
+
+    // Of those, the bytes of the runs the sort merged and the system would not delete: they stay reserved, on the disk.
+    private long _kept;
+
+    /// <summary>What a run's file is named with, before the process and a guid: what a sort's sweep looks for.</summary>
+    private const string RunPrefix = "vorticity-sort-";
+
+    /// <summary>The age past which a run left in the scratch directory is a sort's that ended without deleting it.</summary>
+    private static readonly TimeSpan LeftFor = TimeSpan.FromDays(1);
 
     /// <param name="session">The session whose pool, scratch directory and writer the sort uses.</param>
     /// <param name="schema">The rows' columns.</param>
@@ -170,22 +180,23 @@ internal sealed class ExternalSort : IAsyncDisposable
 
         _disposed = true;
         LetStoreGo();
-        _session.Options.ScratchBudget?.Release(_scratch);
-        _scratch = 0;
-        foreach (string run in _runs)
+
+        // A run the system keeps stays reserved: its bytes are on the disk until a sort's sweep takes them.
+        long kept = _kept;
+        for (int r = 0; r < _runs.Count; r++)
         {
-            try
+            if (!Leftovers.TryDelete(_runs[r], "sort.run") && r < _runFileBytes.Count)
             {
-                System.IO.File.Delete(run);
-            }
-            catch (IOException)
-            {
-            }
-            catch (UnauthorizedAccessException)
-            {
+                kept += _runFileBytes[r];
             }
         }
 
+        if (_session.Options.ScratchBudget is { } budget)
+        {
+            budget.Release(Math.Max(0, _scratch - kept));
+        }
+
+        _scratch = 0;
         _runs.Clear();
         _runBlockRows.Clear();
         _runRows.Clear();
@@ -368,7 +379,13 @@ internal sealed class ExternalSort : IAsyncDisposable
                     continue;
                 }
 
-                Delete(_runs[r]);
+                // A run the system keeps stays reserved, its bytes on the disk, until the sort is disposed and after.
+                if (!Leftovers.TryDelete(_runs[r], "sort.run"))
+                {
+                    _kept += budget is null ? 0 : _runFileBytes[r];
+                    continue;
+                }
+
                 budget?.Release(_runFileBytes[r]);
                 _scratch -= budget is null ? 0 : _runFileBytes[r];
             }
@@ -468,22 +485,10 @@ internal sealed class ExternalSort : IAsyncDisposable
         _runFileBytes[^1] = written;
     }
 
-    /// <summary>Deletes a run's file, whatever is left of it; one already gone, or held by another, is left.</summary>
-    private static void Delete(string run)
-    {
-        try
-        {
-            System.IO.File.Delete(run);
-        }
-        catch (IOException)
-        {
-        }
-        catch (UnauthorizedAccessException)
-        {
-        }
-    }
-
-    /// <summary>A run's file of about <paramref name="bytes"/> in the session's scratch directory, never one in memory, keeping a tenth of its free space.</summary>
+    /// <summary>
+    /// A run's file of about <paramref name="bytes"/> in the session's scratch directory, never one in memory, keeping a tenth
+    /// of its free space. The first run looks there for the runs a sort left a day ago or more, and deletes them.
+    /// </summary>
     private string RunPath(long bytes)
     {
         if (_directory is null)
@@ -496,6 +501,7 @@ internal sealed class ExternalSort : IAsyncDisposable
             }
 
             _directory = directory;
+            SweepLeftovers(directory);
         }
 
         if (GroupCore.Free(_directory) is long free && free - bytes < free / 10)
@@ -503,7 +509,29 @@ internal sealed class ExternalSort : IAsyncDisposable
             throw new VortexMemoryException($"The sort needs to write a run of {bytes:N0} bytes, and its scratch directory {_directory} keeps too little free space.");
         }
 
-        return Path.Combine(_directory, $"vorticity-sort-{Environment.ProcessId}-{Guid.NewGuid():N}.vortex");
+        return Path.Combine(_directory, $"{RunPrefix}{Environment.ProcessId}-{Guid.NewGuid():N}.vortex");
+    }
+
+    /// <summary>
+    /// Deletes the runs left in <paramref name="directory"/> a day ago or more: a process that died with its sorts, or a run the
+    /// system kept, open on a system that will not delete an open file. A sort runs for minutes, never a day.
+    /// </summary>
+    private static void SweepLeftovers(string directory)
+    {
+        try
+        {
+            foreach (string left in System.IO.Directory.EnumerateFiles(directory, RunPrefix + "*.vortex"))
+            {
+                if (DateTime.UtcNow - System.IO.File.GetLastWriteTimeUtc(left) > LeftFor)
+                {
+                    Leftovers.TryDelete(left, "sort.sweep");
+                }
+            }
+        }
+        catch (Exception refused) when (refused is IOException or UnauthorizedAccessException)
+        {
+            VortexTelemetry.LeftBehind(refused, "sort.sweep");
+        }
     }
 
     private void LetStoreGo()
