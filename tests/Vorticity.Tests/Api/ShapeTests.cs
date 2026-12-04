@@ -46,6 +46,10 @@ public sealed class ShapeTests
         (WarningsNotErrors, "projects", 1),
         (NoWarnPastExperimental, "projects", 0),
 
+        // A collection of tasks a flow keeps to await later, each with its own loop and its own drain: a window of reads ahead
+        // goes through Ahead, a fan-out through Execution.Waits.ForAsync, which keep and drain them in one place.
+        (KeptTasks, "src", 62),
+
         // The filter that counted a failure let go before the body ran, which the body does now (VortexTelemetry.LetGo).
         (LetsGo, "src", 0),
         (LetsGo, "tests", 0),
@@ -135,6 +139,7 @@ public sealed class ShapeTests
     private const string DroppedTask = "a task dropped with _ =";
     private const string LetsGo = "VortexTelemetry.LetsGo";
     private const string TestDelay = "a delay in a test";
+    private const string KeptTasks = "a collection of kept tasks";
 
     private static readonly Regex CatchLine = new Regex(@"^[ \t]*(?:\}[ \t]*)?catch\b", RegexOptions.Multiline | RegexOptions.CultureInvariant);
     private static readonly Regex PragmaLine = new Regex(@"^[ \t]*#pragma[ \t]+warning[ \t]+disable\b", RegexOptions.Multiline | RegexOptions.CultureInvariant);
@@ -142,6 +147,7 @@ public sealed class ShapeTests
     private static readonly Regex Dropped = new Regex(@"^[ \t]*_ = (?!await\b)[^;\n]*(?:Async\(|\.ContinueWith\()", RegexOptions.Multiline | RegexOptions.CultureInvariant);
     private static readonly Regex LetsGoCall = new Regex(@"\bLetsGo\b", RegexOptions.CultureInvariant);
     private static readonly Regex Delay = new Regex(@"\bTask\.Delay\(|\bThread\.Sleep\(|\bSpinWait\b", RegexOptions.CultureInvariant);
+    private static readonly Regex TaskCollection = new Regex(@"\b(?:List|Queue|Stack)<\(?[^>;\n]*\bTask\b|\bTask(?:<[^;\n]*>)?\??\[\]", RegexOptions.CultureInvariant);
     private static readonly Regex TreatWarningsFalse = new Regex(@"<TreatWarningsAsErrors>\s*false\s*<", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex NoWarn = new Regex(@"<NoWarn>([^<]*)</NoWarn>", RegexOptions.CultureInvariant);
 
@@ -163,6 +169,7 @@ public sealed class ShapeTests
                 if (area == "src")
                 {
                     Add(sites, DroppedTask, relative, Dropped.Count(text));
+                    Add(found, KeptTasks, area, TaskCollection.Count(text));
                 }
 
                 if (area == "tests")

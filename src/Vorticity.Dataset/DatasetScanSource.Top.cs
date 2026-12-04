@@ -78,14 +78,17 @@ internal sealed partial class DatasetScanSource
         long to = spec.Rows?.End ?? long.MaxValue;
         TopFloor floor = new TopFloor(descending, top.Keep);
         List<(PositionedObject Held, RowRange Rows, Granules? Granules)> reached = [];
-        Queue<(PositionedObject Held, RowRange Rows, Task<Granules?>? Granules)> asked = [];
-        try
+
+        // A failure calls off the statistics still on their way, and awaits them.
+        Ahead<(PositionedObject Held, RowRange Rows), Granules?> asked = new(reads, "dataset.read_ahead", cancellationToken);
+        await using (asked.ConfigureAwait(false))
         {
             int next = 0;
             while (true)
             {
-                // The statistics of the next objects asked while those before come, as many as the reads in flight.
-                while (next < objects.Count && asked.Count < reads)
+                // The statistics of the next objects asked while those before come, as many as the reads in flight. An object
+                // read partly asks none: its turn holds no statistics, a value task done.
+                while (next < objects.Count && asked.HasRoom)
                 {
                     (PositionedObject held, FilterLiteral? bound) = objects[next++];
                     if (floor.Literal is { } set && bound is { } best && !Reaches(best, set, descending))
@@ -98,33 +101,22 @@ internal sealed partial class DatasetScanSource
                     if (!rows.IsEmpty)
                     {
                         bool whole = !held.Entry.HasDeletions && rows.Length == held.Entry.Rows;
-                        asked.Enqueue((held, rows, whole ? GranulesAsync(held, field, descending, cancellationToken).AsTask() : null));
+                        asked.Begin((held, rows), whole ? GranulesAsync(held, field, descending, asked.Token) : default);
                     }
                 }
 
-                if (!asked.TryDequeue(out (PositionedObject Held, RowRange Rows, Task<Granules?>? Granules) first))
+                if (asked.Count == 0)
                 {
                     break;
                 }
 
-                Granules? granules = first.Granules is { } reading ? await reading.ConfigureAwait(false) : null;
+                ((PositionedObject held, RowRange rows) first, Granules? granules) = await asked.NextAsync().ConfigureAwait(false);
                 if (granules is not null)
                 {
                     floor.Fold(granules.Stats);
                 }
 
-                reached.Add((first.Held, first.Rows, granules));
-            }
-        }
-        finally
-        {
-            // A failure lets the statistics still on their way go.
-            foreach ((_, _, Task<Granules?>? late) in asked)
-            {
-                if (late is not null)
-                {
-                    await ((Task)late).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-                }
+                reached.Add((first.held, first.rows, granules));
             }
         }
 

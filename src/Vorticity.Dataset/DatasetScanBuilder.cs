@@ -1033,10 +1033,9 @@ internal sealed partial class DatasetScanBuilder
     {
         // The indexes of the next objects are asked while the walk goes on, their reads in one wave rather than a round trip
         // each; an index in hand, with nothing asked before it still waiting, answers at once and makes no task. Those still
-        // on their way when the walk fails or its caller stops are called off and awaited (ReadsAhead), none reading past it.
-        Queue<Ahead>? ahead = null;
-        ReadsAhead reads = new ReadsAhead(KeysAhead + 1, cancellationToken);
-        await using System.Runtime.CompilerServices.ConfiguredAsyncDisposable readsEnd = reads.ConfigureAwait(false);
+        // on their way when the walk fails or its caller stops are called off and awaited (Ahead), none reading past it.
+        Ahead<PositionedObject, (List<(int First, int End)> Ranges, Indexes.GranuleGrid Grid)?> ahead = new(KeysAhead, "dataset.read_ahead", cancellationToken);
+        await using System.Runtime.CompilerServices.ConfiguredAsyncDisposable aheadEnds = ahead.ConfigureAwait(false);
         await foreach (PositionedObject held in walk.WithCancellation(cancellationToken).ConfigureAwait(false))
         {
             if (KeyRefutes(pruning, held, out ReadOnlyMemory<byte> first))
@@ -1052,73 +1051,59 @@ internal sealed partial class DatasetScanBuilder
                 continue;
             }
 
-            ValueTask<(List<(int First, int End)> Ranges, Indexes.GranuleGrid Grid)?> asked =
-                reads.BeginAsync(token => KeptGranulesAsync(held, pruning, first, read: true, token));
-            if (asked.IsCompletedSuccessfully && (ahead is null || ahead.Count == 0))
+            // The object whose index is in hand: this one, when nothing asked before it waits, or the oldest asked once the
+            // window is full, this one then kept behind the others.
+            (PositionedObject Held, (List<(int First, int End)> Ranges, Indexes.GranuleGrid Grid)? Kept)? ready = null;
+            ValueTask<(List<(int First, int End)> Ranges, Indexes.GranuleGrid Grid)?> asked = KeptGranulesAsync(held, pruning, first, read: true, ahead.Token);
+            if (asked.IsCompletedSuccessfully && ahead.Count == 0)
             {
-                (List<(int First, int End)> Ranges, Indexes.GranuleGrid Grid)? kept = await asked.ConfigureAwait(false);
-                if (Whole(kept) || Narrows(held, kept))
+                ready = (held, await asked.ConfigureAwait(false));
+            }
+            else
+            {
+                if (!ahead.HasRoom)
                 {
-                    yield return held;
-                    continue;
+                    ready = await ahead.NextAsync().ConfigureAwait(false);
                 }
 
-                foreach ((int from, int end) in kept!.Value.Ranges)
-                {
-                    yield return ByGranules(held, kept.Value.Grid, from, end);
-                }
-
-                continue;
+                ahead.Begin(held, asked);
             }
 
-            ahead ??= new Queue<Ahead>(KeysAhead);
-            ahead.Enqueue(asked.IsCompletedSuccessfully ? new Ahead(held, await asked.ConfigureAwait(false), null) : new Ahead(held, null, asked.AsTask()));
-            if (ahead.Count < KeysAhead)
+            if (ready is not ({ } readyHeld, var readyKept))
             {
                 continue;
             }
 
-            Ahead next = ahead.Dequeue();
-
-            // Each read was asked by this walk, a few objects before.
-            (List<(int First, int End)> Ranges, Indexes.GranuleGrid Grid)? read = next.Reading is { } reading ? await reading.ConfigureAwait(false) : next.Kept;
-            if (Whole(read) || Narrows(next.Held, read))
+            if (Whole(readyKept) || Narrows(readyHeld, readyKept))
             {
-                yield return next.Held;
+                yield return readyHeld;
                 continue;
             }
 
-            foreach ((int from, int end) in read!.Value.Ranges)
+            foreach ((int from, int end) in readyKept!.Value.Ranges)
             {
-                yield return ByGranules(next.Held, read.Value.Grid, from, end);
+                yield return ByGranules(readyHeld, readyKept.Value.Grid, from, end);
             }
         }
 
-        while (ahead is not null && ahead.TryDequeue(out Ahead last))
+        while (ahead.Count > 0)
         {
-            // Each read was asked by this walk, a few objects before.
-            (List<(int First, int End)> Ranges, Indexes.GranuleGrid Grid)? read = last.Reading is { } reading ? await reading.ConfigureAwait(false) : last.Kept;
-            if (Whole(read) || Narrows(last.Held, read))
+            (PositionedObject last, (List<(int First, int End)> Ranges, Indexes.GranuleGrid Grid)? read) = await ahead.NextAsync().ConfigureAwait(false);
+            if (Whole(read) || Narrows(last, read))
             {
-                yield return last.Held;
+                yield return last;
                 continue;
             }
 
             foreach ((int from, int end) in read!.Value.Ranges)
             {
-                yield return ByGranules(last.Held, read.Value.Grid, from, end);
+                yield return ByGranules(last, read.Value.Grid, from, end);
             }
         }
     }
 
     /// <summary>The objects whose sparse indexes <see cref="KeyPrunedAsync"/> asks for ahead of the one it hands out.</summary>
     internal const int KeysAhead = 16;
-
-    /// <summary>An object whose index <see cref="KeyPrunedAsync"/> asked for ahead: what it kept, when in hand, or its read.</summary>
-    private readonly record struct Ahead(
-        PositionedObject Held,
-        (List<(int First, int End)> Ranges, Indexes.GranuleGrid Grid)? Kept,
-        Task<(List<(int First, int End)> Ranges, Indexes.GranuleGrid Grid)?>? Reading);
 
     /// <summary>
     /// Whether an object is read whole, <paramref name="kept"/> the ranges of granules its index keeps: none read, or all kept;
