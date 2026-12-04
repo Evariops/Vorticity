@@ -1077,6 +1077,8 @@ internal sealed partial class GroupCore
         CancellationToken token = stopping.Token;
 
         // Each worker on a lane of the session's it holds, as many as are free: the reader builds the parts none took.
+        // The flow that completes the channel once they ended: its end and its failure are the channel's, which the reader
+        // drains to its completion, and it never throws.
         Task[] applying = Execution.Lanes.Start(SessionLanes, workers, _ => PublishPartsAsync(queue, built.Writer, builder, token));
         _ = CompleteAsync(applying, built.Writer, stopping);
         return new CoreParts(this, built.Reader, queue, stopping, plan, builder, nulls);

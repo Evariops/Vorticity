@@ -27,7 +27,7 @@ public sealed class ShapeTests
         // A catch whose body has no statement, a comment or a filter notwithstanding: the failure goes nowhere. A task nobody
         // waits for is awaited without throwing and its end read (ConfigureAwaitOptions.SuppressThrowing), a failure from
         // outside is counted (VortexTelemetry.LetGo), a refusal of the system to delete is counted (Leftovers).
-        (EmptyCatch, "src", 1),
+        (EmptyCatch, "src", 0),
         (EmptyCatch, "tests", 60),
         (EmptyCatch, "bench", 12),
         (EmptyCatch, "tools", 0),
@@ -49,13 +49,33 @@ public sealed class ShapeTests
         (WarningsNotErrors, "projects", 2),
         (NoWarnPastExperimental, "projects", 0),
 
-        // A task started and dropped: nobody awaits its end, and its failure goes nowhere.
-        (DroppedTask, "src", 8),
-
         // The filter that counted a failure let go before the body ran, which the body does now (VortexTelemetry.LetGo).
         (LetsGo, "src", 0),
         (LetsGo, "tests", 0),
         (LetsGo, "bench", 0),
+    ];
+
+    /// <summary>
+    /// The files a shape may still stand in, each with how often and why: anywhere else, and past these counts, it fails. A
+    /// task started and dropped is one nobody awaits, whose failure goes nowhere unless something else carries it.
+    /// </summary>
+    private static readonly (string Shape, string File, int Count)[] Named =
+    [
+        // The upkeep a process holds for its life, started once through Execution.Waits.UpkeepAsync, which is made for it.
+        (DroppedTask, "src/Vorticity/Session/QueryMemoryBudget.cs", 1),
+        (DroppedTask, "src/Vorticity/Session/SynopsisCache.cs", 1),
+
+        // The flow that completes a channel of parts once its workers ended: it never throws, and its end and its failure
+        // are the channel's, which the reader drains to its completion.
+        (DroppedTask, "src/Vorticity/Aggregation/MergedParts.cs", 1),
+        (DroppedTask, "src/Vorticity/Aggregation/GroupCore.cs", 1),
+
+        // The merge of a slice ahead: it never throws, its runs carry its failure, and its end is the semaphore the taking
+        // flow awaits.
+        (DroppedTask, "src/Vorticity.Dataset/SlicedMerge.cs", 1),
+
+        // The put of an object given up, its failure seen by a continuation.
+        (DroppedTask, "src/Vorticity.Dataset/ObjectSegmentSink.cs", 1),
     ];
 
     private const string EmptyCatch = "a catch with an empty body";
@@ -69,7 +89,7 @@ public sealed class ShapeTests
     private static readonly Regex CatchLine = new Regex(@"^[ \t]*(?:\}[ \t]*)?catch\b", RegexOptions.Multiline | RegexOptions.CultureInvariant);
     private static readonly Regex PragmaLine = new Regex(@"^[ \t]*#pragma[ \t]+warning[ \t]+disable\b", RegexOptions.Multiline | RegexOptions.CultureInvariant);
     private static readonly Regex SuppressAttribute = new Regex(@"\[(?:[\w.]*\.)?(?:Unconditional)?SuppressMessage(?:Attribute)?\b", RegexOptions.CultureInvariant);
-    private static readonly Regex Dropped = new Regex(@"^[ \t]*_ = [^;\n]*(?:Async\(|\.ContinueWith\()", RegexOptions.Multiline | RegexOptions.CultureInvariant);
+    private static readonly Regex Dropped = new Regex(@"^[ \t]*_ = (?!await\b)[^;\n]*(?:Async\(|\.ContinueWith\()", RegexOptions.Multiline | RegexOptions.CultureInvariant);
     private static readonly Regex LetsGoCall = new Regex(@"\bLetsGo\b", RegexOptions.CultureInvariant);
     private static readonly Regex TreatWarningsFalse = new Regex(@"<TreatWarningsAsErrors>\s*false\s*<", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex NoWarn = new Regex(@"<NoWarn>([^<]*)</NoWarn>", RegexOptions.CultureInvariant);
@@ -79,15 +99,20 @@ public sealed class ShapeTests
     {
         string root = RepositoryRoot();
         Dictionary<(string Shape, string Area), int> found = [];
+        Dictionary<(string Shape, string File), int> sites = [];
         foreach (string area in Areas)
         {
             foreach (string file in Files(root, area, "*.cs"))
             {
                 string text = System.IO.File.ReadAllText(file);
+                string relative = Path.GetRelativePath(root, file).Replace('\\', '/');
                 Add(found, EmptyCatch, area, EmptyCatches(text));
                 Add(found, Pragma, area, PragmaLine.Count(text));
                 Add(found, SuppressMessage, area, SuppressAttribute.Count(text));
-                Add(found, DroppedTask, area, Dropped.Count(text));
+                if (area == "src")
+                {
+                    Add(sites, DroppedTask, relative, Dropped.Count(text));
+                }
                 Add(found, LetsGo, area, LetsGoCall.Count(text));
             }
         }
@@ -109,6 +134,23 @@ public sealed class ShapeTests
             if (now != count)
             {
                 moved.Add($"{shape} in {area}: {now} where {count} are counted");
+            }
+        }
+
+        foreach (((string shape, string file), int now) in sites)
+        {
+            int named = Named.Where(site => site.Shape == shape && site.File == file).Sum(site => site.Count);
+            if (now != named)
+            {
+                moved.Add($"{shape} in {file}: {now} where {named} are named");
+            }
+        }
+
+        foreach ((string shape, string file, int count) in Named)
+        {
+            if (!sites.ContainsKey((shape, file)))
+            {
+                moved.Add($"{shape} in {file}: the file is gone where {count} are named");
             }
         }
 

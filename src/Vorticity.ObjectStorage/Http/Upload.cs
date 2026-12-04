@@ -434,8 +434,7 @@ internal static class Upload
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            transport.Outlive(outliving);
-            _ = AbortOnceStartedAsync(service, starting, outliving);
+            transport.Outlive(outliving, AbortOnceStartedAsync(service, starting, outliving));
             throw;
         }
         catch

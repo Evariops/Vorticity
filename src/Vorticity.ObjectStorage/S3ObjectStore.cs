@@ -272,17 +272,13 @@ public sealed partial class S3ObjectStore : IObjectStore, IUploadService
         while (continuation is not null);
     }
 
-    /// <summary>Closes the connections. The credentials are left to the caller, and to the other stores that share them.</summary>
-    /// <returns>A completed task.</returns>
-    public ValueTask DisposeAsync()
-    {
-        if (Interlocked.Exchange(ref _disposed, 1) == 0)
-        {
-            _transport.Dispose();
-        }
-
-        return ValueTask.CompletedTask;
-    }
+    /// <summary>
+    /// Closes the connections, once the abort of an upload a put gave up while its start was on its way has ended, within
+    /// the abort's deadline. The credentials are left to the caller, and to the other stores that share them.
+    /// </summary>
+    /// <returns>A task that ends with the connections closed.</returns>
+    public ValueTask DisposeAsync() =>
+        Interlocked.Exchange(ref _disposed, 1) == 0 ? _transport.DisposeAsync() : ValueTask.CompletedTask;
 
     /// <inheritdoc/>
     /// <remarks>
