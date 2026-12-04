@@ -38,6 +38,17 @@ bench/gen-throughput.sh                              # once, or point VORTICITY_
                                                      # at a directory that already holds them
 ```
 
+The Parquet tests also read the standard's own test files, from a clone of apache/parquet-testing that `VORTICITY_PARQUET_DATA` names. Without it they skip, locally. CI fetches the commit `PARQUET_TESTING_COMMIT` pins in `.github/workflows/build.yml`, and the same commit runs them on a machine:
+
+```
+git init parquet-testing && cd parquet-testing
+git fetch --depth 1 https://github.com/apache/parquet-testing.git <the commit build.yml pins>
+git checkout FETCH_HEAD
+export VORTICITY_PARQUET_DATA=$PWD
+```
+
+In CI a test class that skips a case fails the run unless `tests/skips-allowed.txt` names it, with the reason it may skip there: a platform, a child process, data or a tool the repository does not hold. A skip added without its line there is a check nobody makes.
+
 ## Hooks
 
 betterleaks, which looks for secrets in what is about to be committed, and zizmor, which reads the

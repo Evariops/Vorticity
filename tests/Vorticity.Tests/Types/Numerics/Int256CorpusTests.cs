@@ -71,7 +71,7 @@ public sealed class Int256CorpusTests
     public void CorpusBufferDecodesValueForValue()
     {
         string? path = FindCorpusFile();
-        Assert.SkipWhen(path is null, $"Corpus file not found: {CorpusRelativePath}");
+        Assert.True(path is not null, $"{CorpusRelativePath} is in git: not finding it means the tree or the build output moved.");
 
         byte[] file = global::System.IO.File.ReadAllBytes(path!);
 
