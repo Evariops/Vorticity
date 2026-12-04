@@ -126,6 +126,28 @@ says which column the questions keep paying for. A dataset's compaction lag has 
 a tag per dataset would make a series per dataset, so export `VortexDataset.Lag` for the datasets you
 care about.
 
+### The failures let go
+
+Some work goes on without what a failure would have brought: a read ahead that failed is read again at its turn, a periodic vacuum that failed runs at the next turn, a file that could not be deleted is swept later. Two counters show such failures, so that one that repeats is seen where it slows the work and stops nothing. Both are tagged with `vortex.site`, where the failure was let go, and `exception.type`, the full name of what was thrown.
+
+| instrument | what it counts |
+|---|---|
+| `vortex.failures.swallowed` | a failure from outside the library, the store, the disk, a file another wrote, on a path that answers without it |
+| `vortex.files.left_behind` | a file or a directory the library made for itself and the system kept, held open or under a directory turned read-only: disk outside every budget until a sweep or the system takes it |
+
+An out-of-memory is never let go, and a cancellation the work asked for is never counted.
+
+| `vortex.site` | where |
+|---|---|
+| `scan.read_ahead`, `scan.split` | a scan's read ahead, or one of its splits, given up as the scan ends |
+| `aggregation.release` | the parts an aggregation built, given back as its consumer leaves |
+| `file.close_failed_open` | the source of a file whose open failed, closed |
+| `writer.given_up_piece`, `writer.block_after_failure` | what a writer had in flight when it failed |
+| `keys.wipe_late` | a data key that arrived after its session was disposed |
+| `dataset.vacuum` | the periodic vacuum of a compaction loop |
+| `dataset.level_zero_copy` | the copy of a level 0 object a handle keeps to read it faster |
+| `dataset.give_back` | an object a question opened ahead and no reader took |
+
 ### The memory
 
 The memory the library holds is on the same meter as gauges, read when a listener collects, one per sort of memory:

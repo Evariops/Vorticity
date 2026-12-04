@@ -1,0 +1,255 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text.RegularExpressions;
+using Xunit;
+
+namespace Vorticity.Tests.Api;
+
+/// <summary>
+/// The shapes of code that hide a problem rather than solve it, counted over the whole tree: a catch whose body does nothing,
+/// a warning turned off, a task nobody waits for. Each count only ever goes down, lowered here in the commit that takes
+/// some out; a count at zero stays, so that nothing brings the shape back.
+/// </summary>
+/// <remarks>
+/// The tree is the C# sources and the project files under <c>src</c>, <c>tests</c>, <c>bench</c>, <c>tools</c> and
+/// <c>samples</c>, without build outputs, hidden directories and <c>tests/MustNotCompile</c>, whose files exist not to
+/// compile. This file is left out of its own counts, since it names the shapes it counts.
+/// </remarks>
+public sealed class ShapeTests
+{
+    private static readonly string[] Areas = ["src", "tests", "bench", "tools", "samples"];
+
+    /// <summary>What the tree holds of each shape, by area.</summary>
+    private static readonly (string Shape, string Area, int Count)[] Counts =
+    [
+        // A catch whose body has no statement, a comment or a filter notwithstanding: the failure goes nowhere. A task nobody
+        // waits for is awaited without throwing and its end read (ConfigureAwaitOptions.SuppressThrowing), a failure from
+        // outside is counted (VortexTelemetry.LetGo), a refusal of the system to delete is counted (Leftovers).
+        (EmptyCatch, "src", 63),
+        (EmptyCatch, "tests", 60),
+        (EmptyCatch, "bench", 12),
+        (EmptyCatch, "tools", 0),
+        (EmptyCatch, "samples", 0),
+
+        // A warning turned off in the code rather than fixed.
+        (Pragma, "src", 34),
+        (Pragma, "tests", 0),
+        (Pragma, "bench", 4),
+        (Pragma, "tools", 0),
+        (Pragma, "samples", 0),
+        (SuppressMessage, "src", 0),
+        (SuppressMessage, "tests", 0),
+        (SuppressMessage, "bench", 0),
+        (SuppressMessage, "tools", 0),
+        (SuppressMessage, "samples", 0),
+
+        // A project that keeps warnings from failing its build, or turns one off past the library's experimental API.
+        (WarningsNotErrors, "projects", 2),
+        (NoWarnPastExperimental, "projects", 0),
+
+        // A task started and dropped: nobody awaits its end, and its failure goes nowhere.
+        (DroppedTask, "src", 9),
+
+        // The filter that counted a failure let go before the body ran, which the body does now (VortexTelemetry.LetGo).
+        (LetsGo, "src", 15),
+        (LetsGo, "tests", 2),
+    ];
+
+    private const string EmptyCatch = "a catch with an empty body";
+    private const string Pragma = "#pragma warning disable";
+    private const string SuppressMessage = "[SuppressMessage]";
+    private const string WarningsNotErrors = "TreatWarningsAsErrors false";
+    private const string NoWarnPastExperimental = "NoWarn past VX0003";
+    private const string DroppedTask = "a task dropped with _ =";
+    private const string LetsGo = "VortexTelemetry.LetsGo";
+
+    private static readonly Regex CatchLine = new Regex(@"^[ \t]*(?:\}[ \t]*)?catch\b", RegexOptions.Multiline | RegexOptions.CultureInvariant);
+    private static readonly Regex PragmaLine = new Regex(@"^[ \t]*#pragma[ \t]+warning[ \t]+disable\b", RegexOptions.Multiline | RegexOptions.CultureInvariant);
+    private static readonly Regex SuppressAttribute = new Regex(@"\[(?:[\w.]*\.)?(?:Unconditional)?SuppressMessage(?:Attribute)?\b", RegexOptions.CultureInvariant);
+    private static readonly Regex Dropped = new Regex(@"^[ \t]*_ = [^;\n]*(?:Async\(|\.ContinueWith\()", RegexOptions.Multiline | RegexOptions.CultureInvariant);
+    private static readonly Regex LetsGoCall = new Regex(@"\bLetsGo\b", RegexOptions.CultureInvariant);
+    private static readonly Regex TreatWarningsFalse = new Regex(@"<TreatWarningsAsErrors>\s*false\s*<", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex NoWarn = new Regex(@"<NoWarn>([^<]*)</NoWarn>", RegexOptions.CultureInvariant);
+
+    [Fact]
+    public void EveryShapeIsCountedAtWhatTheTreeStillHolds()
+    {
+        string root = RepositoryRoot();
+        Dictionary<(string Shape, string Area), int> found = [];
+        foreach (string area in Areas)
+        {
+            foreach (string file in Files(root, area, "*.cs"))
+            {
+                string text = System.IO.File.ReadAllText(file);
+                Add(found, EmptyCatch, area, EmptyCatches(text));
+                Add(found, Pragma, area, PragmaLine.Count(text));
+                Add(found, SuppressMessage, area, SuppressAttribute.Count(text));
+                Add(found, DroppedTask, area, Dropped.Count(text));
+                Add(found, LetsGo, area, LetsGoCall.Count(text));
+            }
+        }
+
+        IEnumerable<string> projects = Areas
+            .SelectMany(area => Files(root, area, "*.*proj").Concat(Files(root, area, "*.props")).Concat(Files(root, area, "*.targets")))
+            .Concat(Directory.EnumerateFiles(root, "Directory.Build.*"));
+        foreach (string project in projects)
+        {
+            string text = System.IO.File.ReadAllText(project);
+            Add(found, WarningsNotErrors, "projects", TreatWarningsFalse.Count(text));
+            Add(found, NoWarnPastExperimental, "projects", NoWarn.Matches(text).Count(match => PastExperimental(match.Groups[1].Value)));
+        }
+
+        List<string> moved = [];
+        foreach ((string shape, string area, int count) in Counts)
+        {
+            int now = found.GetValueOrDefault((shape, area));
+            if (now != count)
+            {
+                moved.Add($"{shape} in {area}: {now} where {count} are counted");
+            }
+        }
+
+        Assert.True(moved.Count == 0, "Shapes moved; a count only goes down, lowered here as the code goes:\n" + string.Join('\n', moved));
+    }
+
+    /// <summary>The catches of <paramref name="text"/> whose body holds nothing but blanks and comments.</summary>
+    internal static int EmptyCatches(string text)
+    {
+        int empty = 0;
+        foreach (Match match in CatchLine.Matches(text))
+        {
+            int at = text.IndexOf("catch", match.Index, StringComparison.Ordinal) + "catch".Length;
+            at = PastBlanks(text, at);
+            if (at < text.Length && text[at] == '(')
+            {
+                at = PastBalanced(text, at, '(', ')');
+                at = PastBlanks(text, at);
+            }
+
+            if (string.CompareOrdinal(text, at, "when", 0, 4) == 0)
+            {
+                at = PastBalanced(text, PastBlanks(text, at + 4), '(', ')');
+                at = PastBlanks(text, at);
+            }
+
+            if (at < text.Length && text[at] == '{')
+            {
+                int inside = PastBlanks(text, at + 1);
+                if (inside < text.Length && text[inside] == '}')
+                {
+                    empty++;
+                }
+            }
+        }
+
+        return empty;
+    }
+
+    /// <summary>Whether a NoWarn list names a diagnostic past the project's experimental API.</summary>
+    private static bool PastExperimental(string list) =>
+        list.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Any(id => id is not "$(NoWarn)" and not "VX0003");
+
+    /// <summary>Past white space and comments.</summary>
+    private static int PastBlanks(string text, int at)
+    {
+        while (at < text.Length)
+        {
+            if (char.IsWhiteSpace(text[at]))
+            {
+                at++;
+            }
+            else if (string.CompareOrdinal(text, at, "//", 0, 2) == 0)
+            {
+                int end = text.IndexOf('\n', at);
+                at = end < 0 ? text.Length : end + 1;
+            }
+            else if (string.CompareOrdinal(text, at, "/*", 0, 2) == 0)
+            {
+                int end = text.IndexOf("*/", at + 2, StringComparison.Ordinal);
+                at = end < 0 ? text.Length : end + 2;
+            }
+            else
+            {
+                break;
+            }
+        }
+
+        return at;
+    }
+
+    /// <summary>Past the bracketed run that opens at <paramref name="at"/>, the strings in it skipped.</summary>
+    private static int PastBalanced(string text, int at, char open, char close)
+    {
+        if (at >= text.Length || text[at] != open)
+        {
+            return at;
+        }
+
+        int depth = 0;
+        while (at < text.Length)
+        {
+            char c = text[at];
+            if (c == '"' || c == '\'')
+            {
+                at++;
+                while (at < text.Length && text[at] != c)
+                {
+                    at += text[at] == '\\' ? 2 : 1;
+                }
+            }
+            else if (c == open)
+            {
+                depth++;
+            }
+            else if (c == close && --depth == 0)
+            {
+                return at + 1;
+            }
+
+            at++;
+        }
+
+        return at;
+    }
+
+    private static void Add(Dictionary<(string, string), int> found, string shape, string area, int count) =>
+        found[(shape, area)] = found.GetValueOrDefault((shape, area)) + count;
+
+    private static IEnumerable<string> Files(string root, string area, string pattern)
+    {
+        string top = Path.Combine(root, area);
+        if (!Directory.Exists(top))
+        {
+            yield break;
+        }
+
+        foreach (string file in Directory.EnumerateFiles(top, pattern, SearchOption.AllDirectories))
+        {
+            string relative = Path.GetRelativePath(root, file).Replace('\\', '/');
+            if (relative.Contains("/obj/", StringComparison.Ordinal) || relative.Contains("/bin/", StringComparison.Ordinal)
+                || relative.Contains("/.", StringComparison.Ordinal) || relative.StartsWith("tests/MustNotCompile/", StringComparison.Ordinal)
+                || relative.EndsWith("/" + nameof(ShapeTests) + ".cs", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            yield return file;
+        }
+    }
+
+    private static string RepositoryRoot()
+    {
+        for (DirectoryInfo? directory = new DirectoryInfo(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
+        {
+            if (System.IO.File.Exists(Path.Combine(directory.FullName, "Vorticity.slnx")))
+            {
+                return directory.FullName;
+            }
+        }
+
+        throw new InvalidOperationException($"No Vorticity.slnx above {AppContext.BaseDirectory}.");
+    }
+}
