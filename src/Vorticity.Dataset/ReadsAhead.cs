@@ -63,14 +63,9 @@ internal sealed class ReadsAhead : IAsyncDisposable
         await _stop.CancelAsync().ConfigureAwait(false);
         foreach (Task read in _begun)
         {
-            try
-            {
-                await read.ConfigureAwait(false);
-            }
-            catch (Exception) when (read.IsFaulted || read.IsCanceled)
-            {
-                // A read the walk no longer waits for: its failure was the walk's when it awaited it, or follows the stop.
-            }
+            // A read the walk no longer waits for: its failure was the walk's when it awaited it, or follows the stop.
+            await read.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            VortexTelemetry.Ended(read, "dataset.read_ahead");
         }
 
         _gate.Dispose();

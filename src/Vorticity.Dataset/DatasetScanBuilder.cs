@@ -705,16 +705,13 @@ internal sealed partial class DatasetScanBuilder
                     // The consumer stopped, or a failure is on its way out: the object opened ahead
                     // holds rows nobody asked for, and whatever its open met is not this scan's answer.
                     await stopped.CancelAsync().ConfigureAwait(false);
-                    try
+                    await ((Task)late).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                    if (late.IsCompletedSuccessfully && await late.ConfigureAwait(false) is { } unread)
                     {
-                        if (await late.ConfigureAwait(false) is { } unread)
-                        {
-                            await unread.Batches.DisposeAsync().ConfigureAwait(false);
-                        }
+                        await unread.Batches.DisposeAsync().ConfigureAwait(false);
                     }
-                    catch (Exception) when (late.IsFaulted || late.IsCanceled)
-                    {
-                    }
+
+                    VortexTelemetry.Ended(late, "dataset.read_ahead");
                 }
             }
         }

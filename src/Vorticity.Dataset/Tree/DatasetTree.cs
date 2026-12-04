@@ -492,13 +492,8 @@ internal sealed record DatasetTree(PageReference Root, int Depth, long Entries, 
             {
                 if (stack[i].Read is { } read)
                 {
-                    try
-                    {
-                        await read.ConfigureAwait(false);
-                    }
-                    catch (Exception) when (read.IsFaulted || read.IsCanceled)
-                    {
-                    }
+                    await ((Task)read).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                    VortexTelemetry.Ended(read, "dataset.read_ahead");
                 }
             }
 

@@ -447,14 +447,13 @@ internal sealed class DatasetSnapshot
             {
                 // The lease the rent hands back goes back at once; a rent that failed as well has
                 // nothing to return, and the failure already raised says more.
-                try
+                await ((Task)renting).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                if (renting.IsCompletedSuccessfully)
                 {
                     await (await renting.ConfigureAwait(false)).DisposeAsync().ConfigureAwait(false);
                 }
-                catch (Exception) when (renting.IsFaulted || renting.IsCanceled)
-                {
-                }
 
+                VortexTelemetry.Ended(renting, "dataset.rent");
                 throw;
             }
 

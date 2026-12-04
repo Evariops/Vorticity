@@ -59,15 +59,8 @@ internal static class WindowParts
             await stopped.CancelAsync().ConfigureAwait(false);
             foreach ((_, _, _, Task<TAnswer> answer) in ahead)
             {
-                try
-                {
-#pragma warning disable VSTHRD003
-                    await answer.ConfigureAwait(false);
-#pragma warning restore VSTHRD003
-                }
-                catch (Exception) when (answer.IsFaulted || answer.IsCanceled)
-                {
-                }
+                await ((Task)answer).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                VortexTelemetry.Ended(answer, "dataset.read_ahead");
             }
         }
     }

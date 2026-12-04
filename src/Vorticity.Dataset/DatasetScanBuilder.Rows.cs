@@ -509,16 +509,16 @@ internal sealed partial class DatasetScanBuilder
                     continue;
                 }
 
-                try
+                await ((Task)found).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                if (found.IsCompletedSuccessfully)
                 {
                     foreach (RecordBatch batch in await found.ConfigureAwait(false) ?? [])
                     {
                         batch.Dispose();
                     }
                 }
-                catch (Exception) when (found.IsFaulted || found.IsCanceled)
-                {
-                }
+
+                VortexTelemetry.Ended(found, "dataset.read_ahead");
             }
 
             reading?.Dispose();
@@ -724,16 +724,16 @@ internal sealed partial class DatasetScanBuilder
             await stopped.CancelAsync().ConfigureAwait(false);
             foreach (Task<List<RecordBatch>?> rows in found)
             {
-                try
+                await ((Task)rows).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                if (rows.IsCompletedSuccessfully)
                 {
                     foreach (RecordBatch batch in await rows.ConfigureAwait(false) ?? [])
                     {
                         ahead.Release(batch);
                     }
                 }
-                catch (Exception) when (rows.IsFaulted || rows.IsCanceled)
-                {
-                }
+
+                VortexTelemetry.Ended(rows, "dataset.read_ahead");
             }
         }
     }

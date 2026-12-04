@@ -3640,15 +3640,9 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
                 continue;
             }
 
-            try
-            {
-                await lane.Completion.ConfigureAwait(false);
-            }
-            catch (Exception failure) when (VortexTelemetry.LetsGo(failure, "scan.split"))
-            {
-                // Disposal must not throw, and an abandoned split's failure has no one to report to.
-            }
-
+            // An abandoned split's failure has no one to report to: it is counted.
+            await lane.Ended.ConfigureAwait(false);
+            VortexTelemetry.Ended(lane.Failure, "scan.split");
             lane.Running = false;
             Unbind(lane);
             lane.Context.ResetBatch();
@@ -4119,6 +4113,12 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
 
         /// <summary>The split in flight, to be awaited once.</summary>
         internal ValueTask<int> Completion => _done!.ResultAsync();
+
+        /// <summary>The end of the split in flight, which the scan gave up, to be awaited once: it never throws.</summary>
+        internal ValueTask Ended => _done!.EndedAsync();
+
+        /// <summary>The failure the split in flight ended with, read once <see cref="Ended"/> completed; null for none.</summary>
+        internal Exception? Failure => _done!.Failure;
 
         /// <summary>Gives the lane the split in <see cref="Rows"/>, starting its loop with the first one.</summary>
         internal void Assign(BatchAsyncEnumerator owner)

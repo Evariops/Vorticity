@@ -466,14 +466,10 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
         if (_planned is { } planned)
         {
             _planned = null;
-            try
-            {
-                await planned.ConfigureAwait(false);
-            }
-            catch (Exception failed) when (failed is not OutOfMemoryException)
-            {
-                // A read nobody waits for has no one to report to; the process running out of memory does.
-            }
+
+            // A read nobody waits for has no one to report to: its failure is counted.
+            await ((Task)planned).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            VortexTelemetry.Ended(planned, "parquet.read_ahead");
         }
 
         await _group.SettleAsync().ConfigureAwait(false);
@@ -954,14 +950,10 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
         if (_ahead is { } ahead)
         {
             _ahead = null;
-            try
-            {
-                await ahead.ConfigureAwait(false);
-            }
-            catch (Exception failed) when (failed is not OutOfMemoryException)
-            {
-                // A read nobody waits for has no one to report to; the process running out of memory does.
-            }
+
+            // A read nobody waits for has no one to report to: its failure is counted.
+            await ahead.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            VortexTelemetry.Ended(ahead, "parquet.read_ahead");
         }
 
         foreach (SegmentRequestSet read in _windowReads)
@@ -1039,14 +1031,10 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
             if (Reading is { } reading)
             {
                 Reading = null;
-                try
-                {
-                    await reading.ConfigureAwait(false);
-                }
-                catch (Exception failed) when (failed is not OutOfMemoryException)
-                {
-                    // A read nobody waits for has no one to report to; the process running out of memory does.
-                }
+
+                // A read nobody waits for has no one to report to: its failure is counted.
+                await reading.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                VortexTelemetry.Ended(reading, "parquet.read_ahead");
             }
         }
 

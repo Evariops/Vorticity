@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Threading.Tasks.Sources;
 
@@ -25,6 +26,8 @@ namespace Vorticity.Execution;
 internal sealed class LaneSignal<T> : IValueTaskSource<T>, IValueTaskSource
 {
     private ManualResetValueTaskSourceCore<T> _core;
+    private Exception? _failure;
+    private Ending? _ending;
 
     internal LaneSignal() => _core.RunContinuationsAsynchronously = true;
 
@@ -34,20 +37,37 @@ internal sealed class LaneSignal<T> : IValueTaskSource<T>, IValueTaskSource
     /// <summary>Whether the cycle open now was set, not failed.</summary>
     internal bool IsSet => _core.GetStatus(_core.Version) == ValueTaskSourceStatus.Succeeded;
 
+    /// <summary>The failure the cycle open now was closed with; null while it is open, or once it was set.</summary>
+    internal Exception? Failure => Volatile.Read(ref _failure);
+
     /// <summary>Opens a new cycle: what the cycle before carried is gone.</summary>
-    internal void Reset() => _core.Reset();
+    internal void Reset()
+    {
+        Volatile.Write(ref _failure, null);
+        _core.Reset();
+    }
 
     /// <summary>Closes the cycle with <paramref name="value"/>.</summary>
     internal void Set(T value) => _core.SetResult(value);
 
     /// <summary>Closes the cycle with <paramref name="error"/>, which its waiter throws.</summary>
-    internal void Fail(Exception error) => _core.SetException(error);
+    internal void Fail(Exception error)
+    {
+        Volatile.Write(ref _failure, error);
+        _core.SetException(error);
+    }
 
     /// <summary>The close of the cycle open now, to be awaited once.</summary>
     internal ValueTask WaitAsync() => new ValueTask(this, _core.Version);
 
     /// <summary>What the close of the cycle open now carries, to be awaited once.</summary>
     internal ValueTask<T> ResultAsync() => new ValueTask<T>(this, _core.Version);
+
+    /// <summary>
+    /// The close of the cycle open now, to be awaited once by a waiter that gave up what it carries: it never throws, and a
+    /// failure is read from <see cref="Failure"/> after it.
+    /// </summary>
+    internal ValueTask EndedAsync() => new ValueTask(_ending ??= new Ending(this), _core.Version);
 
     T IValueTaskSource<T>.GetResult(short token) => _core.GetResult(token);
 
@@ -62,4 +82,16 @@ internal sealed class LaneSignal<T> : IValueTaskSource<T>, IValueTaskSource
 
     void IValueTaskSource.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
         _core.OnCompleted(continuation, state, token, flags);
+
+    /// <summary>The close of a cycle as a waiter that gave up its value sees it: closed, whatever it carries.</summary>
+    private sealed class Ending(LaneSignal<T> signal) : IValueTaskSource
+    {
+        public void GetResult(short token) => _ = signal._core.GetStatus(token);
+
+        public ValueTaskSourceStatus GetStatus(short token) =>
+            signal._core.GetStatus(token) == ValueTaskSourceStatus.Pending ? ValueTaskSourceStatus.Pending : ValueTaskSourceStatus.Succeeded;
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
+            signal._core.OnCompleted(continuation, state, token, flags);
+    }
 }

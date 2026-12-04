@@ -670,12 +670,12 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
         {
             _pass = null;
             await _stopping!.CancelAsync().ConfigureAwait(false);
-            try
+
+            // Called off just above: its cancellation is the end asked for, and any other end of it the reader's to meet.
+            await pass.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            if (pass.Exception is { InnerException: not OperationCanceledException })
             {
                 await pass.ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
             }
         }
 

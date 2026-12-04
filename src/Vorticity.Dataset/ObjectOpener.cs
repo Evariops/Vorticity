@@ -180,21 +180,19 @@ internal sealed class ObjectOpener : IAsyncDisposable
     /// <summary>Gives back the lease <paramref name="opening"/> rents, once rented; an open that failed, nobody reached, holds nothing.</summary>
     internal static async ValueTask GiveBackAsync(Task<ObjectLease> opening)
     {
-        try
+        // An open called off with the question that started it is no failure. One that failed opened an object nobody
+        // reached: its failure, if it is one, is met by whoever reaches it, and counted here.
+        await ((Task)opening).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        if (!opening.IsCompletedSuccessfully)
         {
-            // Each open was started by an opener, before its reader came.
-#pragma warning disable VSTHRD003
-            await (await opening.ConfigureAwait(false)).DisposeAsync().ConfigureAwait(false);
+            VortexTelemetry.Ended(opening, "dataset.give_back");
+            return;
+        }
+
+#pragma warning disable VSTHRD003 // An open an opener started before its reader came, which hands it over: ended, awaited for its lease.
+        ObjectLease lease = await opening.ConfigureAwait(false);
 #pragma warning restore VSTHRD003
-        }
-        catch (OperationCanceledException) when (opening.IsCanceled)
-        {
-            // An open called off with the question that started it: no failure of anything.
-        }
-        catch (Exception failure) when (VortexTelemetry.LetsGo(failure, "dataset.give_back"))
-        {
-            // An object never reached: its failure, if it is one, is met by whoever reaches it.
-        }
+        await lease.DisposeAsync().ConfigureAwait(false);
     }
 
     /// <summary>Ends the opener: what no reader took is given back, its reservation goes, and its most opens in flight are noted.</summary>

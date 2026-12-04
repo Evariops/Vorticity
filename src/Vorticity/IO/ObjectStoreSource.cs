@@ -327,14 +327,10 @@ internal sealed class ObjectStoreSource : ISegmentReader
             // it is awaited before the block goes back.
             for (int r = 0; r < started; r++)
             {
-                try
-                {
-                    await reads[r].ConfigureAwait(false);
-                }
-                catch
-                {
-                    // The failure that is on its way out says more.
-                }
+                // The failure that is on its way out says more: this read's is counted.
+                Task read = reads[r].AsTask();
+                await read.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                VortexTelemetry.Ended(read, "source.read");
             }
 
             for (int r = 0; r < blocks.Length && blocks[r] is not null; r++)

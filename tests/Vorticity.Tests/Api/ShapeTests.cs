@@ -27,14 +27,14 @@ public sealed class ShapeTests
         // A catch whose body has no statement, a comment or a filter notwithstanding: the failure goes nowhere. A task nobody
         // waits for is awaited without throwing and its end read (ConfigureAwaitOptions.SuppressThrowing), a failure from
         // outside is counted (VortexTelemetry.LetGo), a refusal of the system to delete is counted (Leftovers).
-        (EmptyCatch, "src", 63),
+        (EmptyCatch, "src", 39),
         (EmptyCatch, "tests", 60),
         (EmptyCatch, "bench", 12),
         (EmptyCatch, "tools", 0),
         (EmptyCatch, "samples", 0),
 
         // A warning turned off in the code rather than fixed.
-        (Pragma, "src", 34),
+        (Pragma, "src", 32),
         (Pragma, "tests", 0),
         (Pragma, "bench", 4),
         (Pragma, "tools", 0),
@@ -50,10 +50,10 @@ public sealed class ShapeTests
         (NoWarnPastExperimental, "projects", 0),
 
         // A task started and dropped: nobody awaits its end, and its failure goes nowhere.
-        (DroppedTask, "src", 9),
+        (DroppedTask, "src", 8),
 
         // The filter that counted a failure let go before the body ran, which the body does now (VortexTelemetry.LetGo).
-        (LetsGo, "src", 15),
+        (LetsGo, "src", 12),
         (LetsGo, "tests", 2),
     ];
 

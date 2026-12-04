@@ -123,6 +123,23 @@ internal static class VortexTelemetry
     }
 
     /// <summary>
+    /// The same for <paramref name="failure"/>, what a flow nobody waits for any more ended with, read once its end was awaited
+    /// without throwing; null for none.
+    /// </summary>
+    internal static void Ended(Exception? failure, string site)
+    {
+        if (failure is OutOfMemoryException)
+        {
+            ExceptionDispatchInfo.Throw(failure);
+        }
+
+        if (failure is not (null or OperationCanceledException))
+        {
+            LetGo(failure, site);
+        }
+    }
+
+    /// <summary>
     /// What a flow makes of <paramref name="task"/>, one it gave up and whose failure the giving up caused, once it has
     /// awaited it without throwing: an out-of-memory goes on, and nothing else is counted.
     /// </summary>

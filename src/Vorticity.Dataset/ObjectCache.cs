@@ -179,13 +179,13 @@ internal sealed class ObjectCache : IAsyncDisposable
             }
 
             // Another rent is opening this object, and shares it once open. An open cancelled by its
-            // own caller is not this rent's failure: it tries again.
-            try
+            // own caller is not this rent's failure: it tries again, as it does once the object is open.
+            Task<Held> shared = theirs!.WaitAsync(cancellationToken);
+            await ((Task)shared).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (shared.IsFaulted)
             {
-                await theirs!.WaitAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-            {
+                await shared.ConfigureAwait(false);
             }
         }
     }
@@ -206,7 +206,16 @@ internal sealed class ObjectCache : IAsyncDisposable
                 _opening.Remove(handle);
             }
 
-            opening.TrySetException(failure);
+            // Called off by its caller, the open is cancelled for the rents that share it, which try again; failed, it fails them.
+            if (failure is OperationCanceledException cancelled)
+            {
+                opening.TrySetCanceled(cancelled.CancellationToken);
+            }
+            else
+            {
+                opening.TrySetException(failure);
+            }
+
             throw;
         }
 

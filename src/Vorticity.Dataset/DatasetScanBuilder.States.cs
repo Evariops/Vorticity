@@ -533,13 +533,8 @@ internal sealed partial class DatasetScanBuilder
 
             foreach (Task task in begun)
             {
-                try
-                {
-                    await task.ConfigureAwait(false);
-                }
-                catch (Exception) when (task.IsFaulted || task.IsCanceled)
-                {
-                }
+                await task.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                VortexTelemetry.Ended(task, "dataset.read_ahead");
             }
 
             spare?.Dispose();
