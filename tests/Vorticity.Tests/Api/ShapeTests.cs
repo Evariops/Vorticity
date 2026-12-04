@@ -71,8 +71,6 @@ public sealed class ShapeTests
         // flow awaits.
         (DroppedTask, "src/Vorticity.Dataset/SlicedMerge.cs", 1),
 
-        // The put of an object given up, its failure seen by a continuation.
-        (DroppedTask, "src/Vorticity.Dataset/ObjectSegmentSink.cs", 1),
 
         // A handover VSTHRD003 cannot read: a task one flow starts for another to await, which is what the rule forbids and
         // here the mechanism meant. The opener hands the open it started to the reader that takes it, and gives back an open
@@ -81,10 +79,6 @@ public sealed class ShapeTests
         (Pragma, "src/Vorticity.Dataset/ObjectOpener.cs", 2),
         (Pragma, "src/Vorticity/Writing/PipeSegmentSink.cs", 1),
         (Pragma, "src/Vorticity.ObjectStorage/Http/Upload.cs", 1),
-
-        // The sink awaits its own put to see it fail (VSTHRD003), and closes what its content holds through Release rather
-        // than DisposeAsync (CA2213): both go when the content becomes a type of its own.
-        (Pragma, "src/Vorticity.Dataset/ObjectSegmentSink.cs", 2),
 
         // A delay in a test. A test waits on the thing that changes: a task, a progress, a counter it listens to, or rounds
         // of requests held (Rounds). What reads a condition again, for a state nothing signals, goes through the one helper.

@@ -3508,7 +3508,7 @@ internal static partial class DatasetCompactor
 
         /// <summary>
         /// The lane of the flow that writes the objects, the job's own, which each object's sink gives back while it waits for
-        /// the store (<see cref="ObjectSegmentSink.Lane"/>); null for a flow that keeps its lane, a range's worker.
+        /// the store (<see cref="PendingObject.Lane"/>); null for a flow that keeps its lane, a range's worker.
         /// </summary>
         internal Execution.HeldLane? Lane { get; init; }
 
@@ -3843,7 +3843,7 @@ internal static partial class DatasetCompactor
             catch
             {
                 _sorted?.Clear();
-                output.Sink.Discard();
+                await output.Pending.DiscardAsync().ConfigureAwait(false);
                 Postings?.Drop(VortexDataset.Uid(output.Identity));
                 throw;
             }

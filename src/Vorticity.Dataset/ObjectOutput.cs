@@ -12,12 +12,12 @@ namespace Vorticity.Dataset;
 internal sealed class ObjectOutput : IAsyncDisposable
 {
     internal ObjectOutput(
-        VortexDataset owner, Guid identity, string key, ObjectSegmentSink sink, VortexFileWriter writer, DateTimeOffset startedAt, long keyGeneration)
+        VortexDataset owner, Guid identity, string key, PendingObject pending, VortexFileWriter writer, DateTimeOffset startedAt, long keyGeneration)
     {
         Owner = owner;
         Identity = identity;
         Key = key;
-        Sink = sink;
+        Pending = pending;
         Writer = writer;
         StartedAt = startedAt;
         KeyGeneration = keyGeneration;
@@ -48,8 +48,8 @@ internal sealed class ObjectOutput : IAsyncDisposable
     /// <summary>The identity minted for the object before a byte of it was written.</summary>
     internal Guid Identity { get; }
 
-    /// <summary>Where the bytes wait until the object is put.</summary>
-    internal ObjectSegmentSink Sink { get; }
+    /// <summary>Where the bytes wait until the object is put or given up.</summary>
+    internal PendingObject Pending { get; }
 
     /// <summary>
     /// The tree's keys of the object's first and last rows (<see cref="DatasetSchema.Tree"/>), which its writer took them
@@ -64,12 +64,12 @@ internal sealed class ObjectOutput : IAsyncDisposable
     /// <summary>When the object's rows arrived, in seconds since the Unix epoch; 0 for when it is sealed.</summary>
     internal long Arrival { get; set; }
 
-    /// <summary>Abandons the object: its writer's buffers released, nothing put.</summary>
+    /// <summary>Abandons the object unless it was sealed: its writer's buffers released, and its bytes given up, an upload stopped and awaited.</summary>
     public async ValueTask DisposeAsync()
     {
         await Writer.SettleAsync().ConfigureAwait(false);
         Writer.Abandon();
         await Writer.DisposeAsync().ConfigureAwait(false);
-        Sink.Discard();
+        await Pending.DisposeAsync().ConfigureAwait(false);
     }
 }

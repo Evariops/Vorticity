@@ -1189,11 +1189,11 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
 
         // A job's object holds its blocks under the job's writer's budget, which never passes the jobs' (JobMemory).
         // A job's object gives the job's lane back while it waits for the store.
-        ObjectSegmentSink sink = new ObjectSegmentSink(
-            _store, key, budget ?? QueryMemoryBudget.JobsOf(_options.Session), _options.MaxObjectBytes, _options.StreamedObjectBytes, byteBound)
+        PendingObject pending = new PendingObject(_store, key, budget ?? QueryMemoryBudget.JobsOf(_options.Session), _options.StreamedObjectBytes, byteBound)
         {
             Lane = lane,
         };
+        ObjectSegmentSink sink = new ObjectSegmentSink(pending, _options.MaxObjectBytes);
 
         VortexWriteOptions write = _options.Write.WithIdentity(identity) with
         {
@@ -1305,7 +1305,7 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
         Buffers.WorkAccount? account = budget is null ? null
             : reserve is null ? new Buffers.WorkAccount(budget, "writer")
             : new Buffers.ReservingAccount(budget, "writer", reserve);
-        return new ObjectOutput(this, identity, key, sink, VortexFileWriter.Create(sink, schema.DType, write, _options.Session, account), started, generation);
+        return new ObjectOutput(this, identity, key, sink.Pending, VortexFileWriter.Create(sink, schema.DType, write, _options.Session, account), started, generation);
     }
 
     /// <summary>
@@ -4675,11 +4675,11 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
     {
         if (rows == 0)
         {
-            draft.Sink.Discard();
+            await draft.Pending.DiscardAsync().ConfigureAwait(false);
             return null;
         }
 
-        UInt128 hash = draft.Sink.ContentHash;
+        UInt128 hash = draft.Pending.ContentHash;
 
         // Read out of the chunks the sink still holds, before the put: the entry's bounds and the
         // smallest key its leaf is ordered by then cost no request at all. An object that went to the
@@ -4689,13 +4689,13 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
         ObjectSummaries summaries;
         byte[] prefix;
         byte[] last;
-        bool streamed = draft.Sink.IsStreamed;
+        bool streamed = draft.Pending.IsStreamed;
         bool described = !streamed;
         try
         {
             if (!streamed)
             {
-                SourceReader held = new SourceReader(draft.Sink.Content(), ownsSource: true);
+                SourceReader held = new SourceReader(draft.Pending.Content(), ownsSource: true);
                 (summaries, prefix, last) = await DescribeAsync(held, firstRow, draft, cancellationToken).ConfigureAwait(false);
             }
             else
@@ -4704,7 +4704,7 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
 
                 // A streamed object's tail, which the sink kept: its statistics are read out of it, with no request, unless
                 // its description reads before it, a key's bounds read from its rows.
-                if (draft.Sink.Tail() is { } kept)
+                if (draft.Pending.Tail() is { } kept)
                 {
                     try
                     {
@@ -4720,20 +4720,20 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
                 }
             }
 
-            if (await draft.Sink.CommitAsync(cancellationToken).ConfigureAwait(false) != PutOutcome.Created)
+            if (await draft.Pending.CommitAsync(cancellationToken).ConfigureAwait(false) != PutOutcome.Created)
             {
                 throw new ObjectStoreException($"'{draft.Key}' was taken, which a fresh uid cannot be.");
             }
         }
         catch
         {
-            // Not put: the chunks the sink holds go back to their pool, and an upload it streams is given up.
-            draft.Sink.Discard();
+            // Not put: the chunks held go back to their pool, and an upload streamed is stopped and awaited.
+            await draft.Pending.DiscardAsync().ConfigureAwait(false);
             throw;
         }
 
         // What the store holds, sealed bytes included: what a head reports, and verification checks.
-        long bytes = draft.Sink.StoredLength;
+        long bytes = draft.Pending.StoredLength;
         if (!described)
         {
             ISegmentReader stored = await SealedObjectStore.OpenDataAsync(_store, draft.Key, Uid(draft.Identity), bytes, cancellationToken).ConfigureAwait(false);
@@ -4780,7 +4780,7 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
     {
         for (Exception? at = failure; at is not null; at = at.InnerException)
         {
-            if (at is ObjectSegmentSink.TailMissedException)
+            if (at is PendingObject.TailMissedException)
             {
                 return true;
             }
@@ -4983,7 +4983,7 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
         }
         catch
         {
-            output.Sink.Discard();
+            await output.Pending.DiscardAsync().ConfigureAwait(false);
             throw;
         }
     }

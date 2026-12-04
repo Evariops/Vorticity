@@ -1,5 +1,5 @@
-// The tail a streamed object's sink keeps (ObjectSegmentSink.Tail) lives in a block of the library's pool, which the sink
-// gives back once it commits or discards: a segment read from that tail is the bytes copied out of it, and stays whole
+// The tail a streamed object keeps (PendingObject.Tail) lives in a block of the library's pool, which the object gives
+// back once it is committed or given up: a segment read from that tail is the bytes copied out of it, and stays whole
 // after the array serves another renter.
 using System;
 using System.Threading;
@@ -32,16 +32,16 @@ public sealed class ObjectSegmentSinkTailTests
         }
 
         await sink.WriteAsync(body, ct);
-        Assert.True(sink.IsStreamed);
+        Assert.True(sink.Pending.IsStreamed);
         sink.KeepTail();
         await sink.WriteAsync(tail, ct);
 
-        ISegmentReader? reader = sink.Tail();
+        ISegmentReader? reader = sink.Pending.Tail();
         Assert.NotNull(reader);
         SegmentOwner segment = await reader!.ReadRangeAsync(body.Length + 256, 512, 1, ct);
         try
         {
-            sink.Discard();
+            await sink.Pending.DiscardAsync();
 
             // The blocks the pool hands out next, the tail's among them, written over.
             Block<byte>[] rented = new Block<byte>[8];
