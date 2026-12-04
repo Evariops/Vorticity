@@ -48,7 +48,7 @@ public sealed class ShapeTests
 
         // A collection of tasks a flow keeps to await later, each with its own loop and its own drain: a window of reads ahead
         // goes through Ahead, a fan-out through Execution.Waits.ForAsync, which keep and drain them in one place.
-        (KeptTasks, "src", 62),
+        (KeptTasks, "src", 60),
 
         // The filter that counted a failure let go before the body ran, which the body does now (VortexTelemetry.LetGo).
         (LetsGo, "src", 0),

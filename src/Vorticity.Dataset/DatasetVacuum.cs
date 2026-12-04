@@ -302,51 +302,40 @@ internal static class DatasetVacuum
             }
         }
 
+        // Where each judged version's pages start, read 32 at a time; those still in flight when one fails are called off,
+        // awaited and counted. A start in hand reads nothing: its turn holds none, a value task done.
         const int StartsAtOnce = 32;
         List<ulong> sparse = [];
-        Task<long>?[] reading = new Task<long>?[Math.Min(judged.Count, StartsAtOnce)];
-        for (int from = 0; from < judged.Count; from += reading.Length)
+        int width = Math.Clamp(judged.Count, 1, StartsAtOnce);
+        Ahead<int, long?> reading = new(width, "dataset.vacuum_read_ahead", cancellationToken);
+        await using (reading.ConfigureAwait(false))
         {
-            int count = Math.Min(reading.Length, judged.Count - from);
-            for (int i = 0; i < count; i++)
+            for (int from = 0; from < judged.Count; from += width)
             {
-                ulong version = judged[from + i].Version;
-                reading[i] = pages.TryGetStart(version, out _)
-                    ? null
-                    : CommitObject.PagesStartAsync(store, CommitKey.For(version), cancellationToken).AsTask();
-            }
-
-            try
-            {
+                int count = Math.Min(width, judged.Count - from);
                 for (int i = 0; i < count; i++)
                 {
-                    (ulong version, long bytes, long length) = judged[from + i];
+                    ulong version = judged[from + i].Version;
+                    reading.Begin(from + i, pages.TryGetStart(version, out _) ? default : StartAsync(version, reading.Token));
+                }
+
+                for (int i = 0; i < count; i++)
+                {
+                    (int at, long? read) = await reading.NextAsync().ConfigureAwait(false);
+                    (ulong version, long bytes, long length) = judged[at];
                     pages.TryGetStart(version, out long start);
-                    // The read was started just above, for this version.
-                    start = reading[i] is { } read ? await read.ConfigureAwait(false) : start;
-                    reading[i] = null;
-                    long body = length - start;
+                    long body = length - (read ?? start);
                     if (body > 0 && (double)bytes / body < options.RepackBelow)
                     {
                         sparse.Add(version);
                     }
                 }
             }
-            catch (Exception)
-            {
-                List<Task> pending = [];
-                foreach (Task<long>? read in reading)
-                {
-                    if (read is not null)
-                    {
-                        pending.Add(read);
-                    }
-                }
-
-                await Task.WhenAll(pending).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-                throw;
-            }
         }
+
+        // Where a version's pages start, read from its commit object's head.
+        async ValueTask<long?> StartAsync(ulong version, CancellationToken token) =>
+            await CommitObject.PagesStartAsync(store, CommitKey.For(version), token).ConfigureAwait(false);
 
         sparse.Sort();
         return new VacuumResult
