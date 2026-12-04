@@ -122,15 +122,9 @@ public sealed class DTypeFlatBuffersTests
 
         DTypeArena arena = new DTypeArena();
         DType expected = arena.Primitive(PType.I64, Nullability.NonNullable);
-        try
-        {
-            Assert.NotEqual(expected, DTypeFlatBuffers.Read(buffer, new DTypeArena()));
-        }
-        catch (VortexFormatException)
-        {
-            // Rejecting it outright is the other acceptable outcome, and the usual one: reading a
-            // uoffset's low byte as a tag and a tag byte as a uoffset lands out of bounds.
-        }
+        // Rejecting it outright is the other acceptable outcome, and the usual one: reading a
+        // uoffset's low byte as a tag and a tag byte as a uoffset lands out of bounds.
+        Refusals.ReadOrRefused<VortexFormatException>(() => Assert.NotEqual(expected, DTypeFlatBuffers.Read(buffer, new DTypeArena())));
     }
 
     /// <summary>
@@ -432,14 +426,19 @@ public sealed class DTypeFlatBuffersTests
         FlatBufferTable absent = default;
         Assert.True(absent.IsNull);
         DTypeArena arena = new DTypeArena();
+
+        // The table reads a span, which a lambda cannot hold: the refusal is caught here.
+        bool refused = false;
         try
         {
             DTypeFlatBuffers.ReadTable(in absent, arena);
-            Assert.Fail("An absent DType table must be rejected.");
         }
         catch (VortexFormatException)
         {
+            refused = true;
         }
+
+        Assert.True(refused, "An absent DType table must be rejected.");
     }
 
     // ------------------------------------------------------------------ malformed payloads
@@ -784,26 +783,34 @@ public sealed class DTypeFlatBuffersTests
         int tiny = 1;
         FlatBufferTable root = FlatBufferTable.Root(buffer, ref tiny);
         Assert.Equal(0, tiny);
+
+        // The tables read a span, which a lambda cannot hold: the refusals are caught here.
+        bool refused = false;
         try
         {
             _ = root.GetTable(1).IsNull;
-            Assert.Fail("A traversal past its table budget must be rejected.");
         }
         catch (VortexFormatException)
         {
+            refused = true;
         }
+
+        Assert.True(refused, "A traversal past its table budget must be rejected.");
 
         // And it bounds a whole dtype read, not merely one accessor.
         int small = 4;
         FlatBufferTable bounded = FlatBufferTable.Root(buffer, ref small);
+        refused = false;
         try
         {
             DTypeFlatBuffers.ReadTable(in bounded, new DTypeArena());
-            Assert.Fail("A dtype read past its table budget must be rejected.");
         }
         catch (VortexFormatException)
         {
+            refused = true;
         }
+
+        Assert.True(refused, "A dtype read past its table budget must be rejected.");
 
         // A real budget is never in the way: the same buffer reads with plenty to spare.
         int full = VortexLimits.MaxFlatBufferTables;
@@ -1110,14 +1117,19 @@ public sealed class DTypeFlatBuffersTests
 
         // A caller that has already descended to the cap must not be able to add one more level.
         Assert.Equal(d, DTypeFlatBuffers.ReadTable(in root, new DTypeArena(), VortexLimits.MaxDTypeDepth - 1));
+
+        // The table reads a span, which a lambda cannot hold: the refusal is caught here.
+        bool refused = false;
         try
         {
             DTypeFlatBuffers.ReadTable(in root, new DTypeArena(), VortexLimits.MaxDTypeDepth);
-            Assert.Fail("Reading at the depth cap must be rejected.");
         }
         catch (VortexFormatException)
         {
+            refused = true;
         }
+
+        Assert.True(refused, "Reading at the depth cap must be rejected.");
     }
 
     // ------------------------------------------------------------------ argument contracts
@@ -1171,19 +1183,10 @@ public sealed class DTypeFlatBuffersTests
 
     private static void AssertOnlyFormatFailures(byte[] buffer, string what)
     {
+        // The one exception type a hostile buffer is allowed to produce.
         DTypeArena arena = new DTypeArena();
-        try
-        {
-            DTypeFlatBuffers.Read(buffer, arena);
-        }
-        catch (VortexFormatException)
-        {
-            // The one exception type a hostile buffer is allowed to produce.
-        }
-        catch (Exception ex)
-        {
-            Assert.Fail($"{what} threw {ex.GetType().FullName} instead of VortexFormatException: {ex.Message}");
-        }
+        Exception? thrown = Record.Exception(() => DTypeFlatBuffers.Read(buffer, arena));
+        Assert.True(thrown is null or VortexFormatException, $"{what} threw {thrown?.GetType().FullName} instead of VortexFormatException: {thrown?.Message}");
     }
 
     /// <summary>Builds a root <c>DType</c> table with an arbitrary tag and no value table.</summary>

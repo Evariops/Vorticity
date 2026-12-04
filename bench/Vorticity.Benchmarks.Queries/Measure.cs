@@ -146,6 +146,8 @@ internal static class Measure
         }
         catch (Exception failure) when (failure.GetType().Name == "VortexMemoryException")
         {
+            // The warm-up alone refused its memory: the rounds say how often the copies are.
+            Console.Error.WriteLine($"The warm-up was refused its memory: {failure.Message}");
         }
 
         double best = double.MaxValue;

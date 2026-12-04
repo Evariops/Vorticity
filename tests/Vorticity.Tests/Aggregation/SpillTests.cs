@@ -199,15 +199,14 @@ public sealed partial class SpillTests
             {
                 using CancellationTokenSource cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct);
                 cancel.CancelAfter(TimeSpan.FromMilliseconds(after));
-                try
+
+                // Done before the deadline, or called off by it: either ends with nothing reserved.
+                await Refusals.ReadOrRefusedAsync<OperationCanceledException>(async () =>
                 {
                     await foreach (KeySum _ in Sums(file).As<KeySum>().ToRecordsAsync(cancel.Token))
                     {
                     }
-                }
-                catch (OperationCanceledException)
-                {
-                }
+                });
 
                 Assert.Equal(0, budget.ReservedBytes);
                 Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));

@@ -28,8 +28,8 @@ public sealed class ShapeTests
         // waits for is awaited without throwing and its end read (ConfigureAwaitOptions.SuppressThrowing), a failure from
         // outside is counted (VortexTelemetry.LetGo), a refusal of the system to delete is counted (Leftovers).
         (EmptyCatch, "src", 0),
-        (EmptyCatch, "tests", 60),
-        (EmptyCatch, "bench", 12),
+        (EmptyCatch, "tests", 0),
+        (EmptyCatch, "bench", 0),
         (EmptyCatch, "tools", 0),
         (EmptyCatch, "samples", 0),
 

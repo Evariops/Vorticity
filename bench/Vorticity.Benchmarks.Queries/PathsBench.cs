@@ -544,13 +544,7 @@ internal static partial class PathsBench
             }
             finally
             {
-                try
-                {
-                    Directory.Delete(cache, recursive: true);
-                }
-                catch (IOException)
-                {
-                }
+                Leftover.DeleteDirectory(cache);
             }
         }
 
@@ -704,13 +698,7 @@ internal static partial class PathsBench
         }
         finally
         {
-            try
-            {
-                Directory.Delete(cache, recursive: true);
-            }
-            catch (IOException)
-            {
-            }
+            Leftover.DeleteDirectory(cache);
         }
     }
 
@@ -856,13 +844,7 @@ internal static partial class PathsBench
         }
         finally
         {
-            try
-            {
-                Directory.Delete(cache, recursive: true);
-            }
-            catch (IOException)
-            {
-            }
+            Leftover.DeleteDirectory(cache);
         }
     }
 

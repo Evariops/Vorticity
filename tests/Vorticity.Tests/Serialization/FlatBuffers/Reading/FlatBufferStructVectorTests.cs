@@ -94,14 +94,18 @@ public sealed class FlatBufferStructVectorTests
         Assert.False(table.TryGetStructVector(0, out ReadOnlySpan<SegmentSpecLike> segments));
         Assert.True(segments.IsEmpty);
 
+        // The table reads a span, which a lambda cannot hold: the refusal is caught here.
+        bool refused = false;
         try
         {
             _ = table.GetStructVector<SegmentSpecLike>(0).Length;
-            Assert.Fail("A misaligned struct vector must not be reinterpreted in place.");
         }
         catch (VortexFormatException)
         {
+            refused = true;
         }
+
+        Assert.True(refused, "A misaligned struct vector must not be reinterpreted in place.");
     }
 
     [Fact]

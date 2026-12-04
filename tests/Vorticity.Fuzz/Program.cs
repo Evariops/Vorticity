@@ -288,13 +288,11 @@ internal static class Program
 
             reach = Reach.Read;
         }
-        catch (ParquetFormatException)
+        catch (Exception refused) when (refused is ParquetFormatException or ParquetUnsupportedException)
         {
-            // The expected answer for a mutated file.
-        }
-        catch (ParquetUnsupportedException)
-        {
-            // Also expected: a mutation can name a codec or an encoding the reader does not take.
+            // The expected answers for a mutated file: a mutation can also name a codec or an encoding the reader does not
+            // take. Refused in its time, it is no finding.
+            return (TookTooLong(clock), reach);
         }
         catch (ArgumentException error)
         {
@@ -309,12 +307,12 @@ internal static class Program
             clock.Stop();
         }
 
-        return (
-            clock.Elapsed > Budget
-                ? new Finding("Timeout", $"took {clock.Elapsed.TotalSeconds:F1}s, budget {Budget.TotalSeconds}s")
-                : null,
-            reach);
+        return (TookTooLong(clock), reach);
     }
+
+    /// <summary>A finding when the run took past its budget, which a refusal in its time is not.</summary>
+    private static Finding? TookTooLong(Stopwatch clock) =>
+        clock.Elapsed > Budget ? new Finding("Timeout", $"took {clock.Elapsed.TotalSeconds:F1}s, budget {Budget.TotalSeconds}s") : null;
 
     /// <summary>
     /// The keys the standard's suite encrypted its files with, which its README publishes: a seed
@@ -377,13 +375,10 @@ internal static class Program
                 System.IO.File.Delete(path);
             }
         }
-        catch (IOException)
+        catch (Exception kept) when (kept is IOException or UnauthorizedAccessException)
         {
-            // A file a mapping still holds goes with the directory, or with the system's next clean-up.
-        }
-        catch (UnauthorizedAccessException)
-        {
-            // As above.
+            // A file a mapping still holds goes with the directory, or with the system's next clean-up: said, not thrown.
+            Console.Error.WriteLine($"Left {path} behind: {kept.Message}");
         }
     }
 
@@ -417,13 +412,11 @@ internal static class Program
 
             reach = bounded ? Reach.ReadToTheBound : Reach.Read;
         }
-        catch (VortexFormatException)
+        catch (Exception refused) when (refused is VortexFormatException or VortexUnsupportedException)
         {
-            // The expected answer for a mutated file.
-        }
-        catch (VortexUnsupportedException)
-        {
-            // Also expected: a mutation can rename an encoding id.
+            // The expected answers for a mutated file: a mutation can also rename an encoding id. Refused in its time, it is
+            // no finding.
+            return (TookTooLong(clock), reach);
         }
         catch (ArgumentException)
         {
@@ -441,11 +434,7 @@ internal static class Program
             clock.Stop();
         }
 
-        return (
-            clock.Elapsed > Budget
-                ? new Finding("Timeout", $"took {clock.Elapsed.TotalSeconds:F1}s, budget {Budget.TotalSeconds}s")
-                : null,
-            reach);
+        return (TookTooLong(clock), reach);
     }
 
     /// <summary>

@@ -766,13 +766,7 @@ public sealed class LayoutTreeStructureTests
         {
             byte[] truncated = new byte[keep];
             Array.Copy(bytes, truncated, keep);
-            try
-            {
-                LayoutTree.Parse(truncated, I64, specs, segmentCount: 2);
-            }
-            catch (VortexFormatException)
-            {
-            }
+            Refusals.ReadOrRefused<VortexFormatException>(() => LayoutTree.Parse(truncated, I64, specs, segmentCount: 2));
         }
     }
 
@@ -791,13 +785,7 @@ public sealed class LayoutTreeStructureTests
             {
                 byte[] corrupt = (byte[])bytes.Clone();
                 corrupt[i] ^= flip;
-                try
-                {
-                    LayoutTree.Parse(corrupt, schema, specs, segmentCount: 2);
-                }
-                catch (VortexFormatException)
-                {
-                }
+                Refusals.ReadOrRefused<VortexFormatException>(() => LayoutTree.Parse(corrupt, schema, specs, segmentCount: 2));
             }
         }
     }

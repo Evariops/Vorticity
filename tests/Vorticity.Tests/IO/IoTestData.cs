@@ -51,16 +51,7 @@ internal static class IoTestData
 
         internal byte[] Content { get; }
 
-        public void Dispose()
-        {
-            try
-            {
-                Directory.Delete(_directory, recursive: true);
-            }
-            catch (IOException)
-            {
-                // A test failure must not be masked by a cleanup failure.
-            }
-        }
+        // A test failure must not be masked by a cleanup failure.
+        public void Dispose() => Refusals.DeleteDirectory(_directory);
     }
 }

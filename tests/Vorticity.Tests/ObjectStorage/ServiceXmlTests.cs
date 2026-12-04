@@ -117,22 +117,8 @@ public sealed class ServiceXmlTests
         {
             byte[] seed = seeds[round % seeds.Length];
             byte[] input = Mutate(seed, random);
-            try
-            {
-                List<ObjectListing> page = [];
-                S3Answers.ParseListing(input, 0, false, page);
-            }
-            catch (ObjectStoreException)
-            {
-            }
-
-            try
-            {
-                ServiceXml.ParseError(input);
-            }
-            catch (ObjectStoreException)
-            {
-            }
+            Refusals.ReadOrRefused<ObjectStoreException>(() => S3Answers.ParseListing(input, 0, false, []));
+            Refusals.ReadOrRefused<ObjectStoreException>(() => ServiceXml.ParseError(input));
         }
     }
 

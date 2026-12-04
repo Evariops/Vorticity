@@ -61,13 +61,7 @@ public sealed class AdversarialMetadataTests
         // An empty proto3 message is legal and means "every field defaulted". A message with a
         // genuinely required field (SparseMetadata.patches, SequenceMetadata.base) rejects it, and
         // that rejection must be a VortexFormatException and nothing else.
-        try
-        {
-            c.Describe(Array.Empty<byte>());
-        }
-        catch (VortexFormatException)
-        {
-        }
+        Refusals.ReadOrRefused<VortexFormatException>(() => c.Describe(Array.Empty<byte>()));
     }
 
     [Theory]
@@ -110,13 +104,7 @@ public sealed class AdversarialMetadataTests
         for (int length = 0; length < c.Valid.Length; length++)
         {
             byte[] truncated = c.Valid.AsSpan(0, length).ToArray();
-            try
-            {
-                c.Describe(truncated);
-            }
-            catch (VortexFormatException)
-            {
-            }
+            Refusals.ReadOrRefused<VortexFormatException>(() => c.Describe(truncated));
         }
     }
 
@@ -135,13 +123,7 @@ public sealed class AdversarialMetadataTests
             {
                 c.Valid.CopyTo(mutated, 0);
                 mutated[i] = substitutions[s];
-                try
-                {
-                    c.Describe(mutated);
-                }
-                catch (VortexFormatException)
-                {
-                }
+                Refusals.ReadOrRefused<VortexFormatException>(() => c.Describe(mutated));
             }
         }
     }

@@ -787,15 +787,14 @@ public sealed partial class GroupSpillTests
             {
                 using CancellationTokenSource cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct);
                 cancel.CancelAfter(TimeSpan.FromMilliseconds(after));
-                try
+
+                // Done before the deadline, or called off by it: either ends with nothing reserved.
+                await Refusals.ReadOrRefusedAsync<OperationCanceledException>(async () =>
                 {
                     await foreach (NameTotal _ in Names(file).As<NameTotal>().ToRecordsAsync(cancel.Token))
                     {
                     }
-                }
-                catch (OperationCanceledException)
-                {
-                }
+                });
 
                 Assert.Equal(0, budget.ReservedBytes);
                 Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));

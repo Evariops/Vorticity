@@ -43,6 +43,7 @@ public sealed class FuzzSmokeTests
         Random random = new Random(20260912);
         int rejectedAtOpen = 0;
         int deep = 0;
+        int refused = 0;
 
         for (int i = 0; i < 400; i++)
         {
@@ -71,13 +72,10 @@ public sealed class FuzzSmokeTests
                     }
                 }
             }
-            catch (VortexFormatException)
+            catch (Exception expected) when (expected is VortexFormatException or VortexUnsupportedException)
             {
-                // The expected answer.
-            }
-            catch (VortexUnsupportedException)
-            {
-                // Also expected: a mutation can rename an encoding id.
+                // The expected answers: a mutation can also rename an encoding id.
+                refused++;
             }
             catch (Exception error)
             {
@@ -100,6 +98,7 @@ public sealed class FuzzSmokeTests
         Assert.True(
             deep > 100,
             $"only {deep} of 400 mutations got past the open path ({rejectedAtOpen} refused there)");
+        Assert.True(refused > 0, "no mutation of 400 was refused");
     }
 
     /// <summary>

@@ -175,13 +175,7 @@ public sealed class PageCodecTests
             int[] sizes = [0, 1, Math.Max(0, data.Length - 1), data.Length, data.Length + 1, random.Next(data.Length + 200)];
             foreach (int target in sizes)
             {
-                try
-                {
-                    PageCodecs.Decompress(codec, stream.AsSpan(0, length), new byte[target], null);
-                }
-                catch (ParquetFormatException)
-                {
-                }
+                Refusals.ReadOrRefused<ParquetFormatException>(() => PageCodecs.Decompress(codec, stream.AsSpan(0, length), new byte[target], null));
             }
         }
     }
@@ -216,13 +210,7 @@ public sealed class PageCodecTests
             {
                 byte[] broken = (byte[])stream.Clone();
                 broken[random.Next(broken.Length)] ^= (byte)random.Next(1, 256);
-                try
-                {
-                    Snappy.Decompress(broken, new byte[expected.Length]);
-                }
-                catch (ParquetFormatException)
-                {
-                }
+                Refusals.ReadOrRefused<ParquetFormatException>(() => Snappy.Decompress(broken, new byte[expected.Length]));
             }
         }
     }
@@ -314,13 +302,8 @@ public sealed class PageCodecTests
             random.NextBytes(buffer.AsSpan(0, length));
             byte[] input = buffer.AsSpan(0, length).ToArray();
             CompressionCodec codec = Written[1 + (round % (Written.Length - 1))];
-            try
-            {
-                PageCodecs.Decompress(codec, input, new byte[random.Next(0, 400)], zstd);
-            }
-            catch (ParquetFormatException)
-            {
-            }
+            byte[] target = new byte[random.Next(0, 400)];
+            Refusals.ReadOrRefused<ParquetFormatException>(() => PageCodecs.Decompress(codec, input, target, zstd));
         }
     }
 }

@@ -174,15 +174,12 @@ public sealed class LyingIndexTests
         byte[] bytes = await ForgeChecksumsAsync(swapped, (a, b.Checksum), (b, a.Checksum));
         foreach (bool verify in new[] { false, true })
         {
-            try
+            // A row past its run is Class I, and refusing is the answer.
+            await Refusals.ReadOrRefusedAsync<VortexFormatException>(async () =>
             {
                 List<long> rows = await WalkAsync(bytes, "v", verify);
                 Assert.All(rows, row => Assert.InRange(row, 0, Rows - 1));
-            }
-            catch (VortexFormatException)
-            {
-                // A row past its run is Class I, and refusing is the answer.
-            }
+            });
         }
     }
 

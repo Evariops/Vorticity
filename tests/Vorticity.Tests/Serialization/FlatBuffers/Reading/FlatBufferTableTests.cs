@@ -242,14 +242,19 @@ public sealed class FlatBufferTableTests
         int vectorBudget = 1;
         FlatBufferTable other = FlatBufferTable.Root(StringsAndVectors, ref vectorBudget);
         FlatBufferVector elements = other.GetVector(2);
+
+        // The vector reads a span, which a lambda cannot hold: the refusal is caught here.
+        bool refused = false;
         try
         {
             _ = elements.GetTable(0).GetInt32(0);
-            Assert.Fail("A vector element past the table budget must be rejected.");
         }
         catch (VortexFormatException)
         {
+            refused = true;
         }
+
+        Assert.True(refused, "A vector element past the table budget must be rejected.");
 
         // A budget-less root keeps working: the traversal's owner bounds its own work instead.
         Assert.Equal(111, FlatBufferTable.Root(SharedVtable).GetTable(0).GetInt32(0));

@@ -431,14 +431,5 @@ public sealed class AbandonTests
         Directory.CreateDirectory(
             System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"vorticity-abandon-{Guid.NewGuid():N}")).FullName;
 
-    private static void Delete(string path)
-    {
-        try
-        {
-            System.IO.File.Delete(path);
-        }
-        catch (System.IO.IOException)
-        {
-        }
-    }
+    private static void Delete(string path) => Refusals.DeleteFile(path);
 }

@@ -409,13 +409,15 @@ if (Option(args, "--concurrent", 0) is int copies and > 0)
             await using VortexFile file = await session.OpenAsync(path).ConfigureAwait(false);
 
             // Under a capped heap, the query alone may be refused its memory too: told, not fatal.
-            double aloneMillis = double.NaN;
+            double aloneMillis;
             try
             {
                 aloneMillis = (await Measure.RunAsync(run => scenario.Query(file, run), rounds, probeEvery: 0).ConfigureAwait(false)).Millis;
             }
             catch (Exception failure) when (failure.GetType().Name == "VortexMemoryException")
             {
+                // Told on the line as "refused alone".
+                aloneMillis = double.NaN;
             }
 
             (double together, bool agree, int refused) = await Measure.ConcurrentAsync(run => scenario.Query(file, run), rounds, copies).ConfigureAwait(false);

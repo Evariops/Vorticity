@@ -376,6 +376,7 @@ public sealed class CommitObjectTests
             .WithDeletions(DeletionVector.Of([4, 5, 6, 7, 8, 40]))
             .ToBytes();
         Random random = new Random(20261124);
+        int refused = 0;
         for (int i = 0; i < 3_000; i++)
         {
             bool isCommit = i % 2 == 0;
@@ -415,12 +416,16 @@ public sealed class CommitObjectTests
             }
             catch (Exception expected) when (expected is CommitFormatException or VortexFormatException)
             {
+                refused++;
             }
             catch (Exception error)
             {
                 Assert.Fail($"mutation {i} of the {(isCommit ? "commit" : "entry")} at byte {at} threw {error.GetType().Name}: {error.Message}\n{error.StackTrace}");
             }
         }
+
+        // Without it, mutations that every reader takes as sound prove nothing of the refusals.
+        Assert.True(refused > 0, "no mutation of 3 000 was refused");
     }
 
     // An entry that records its object's footer length: the same bytes as before up to its summaries, the

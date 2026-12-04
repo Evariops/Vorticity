@@ -25,17 +25,8 @@ public sealed partial class FuzzSmokeTests : IDisposable
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
-    public void Dispose()
-    {
-        try
-        {
-            Directory.Delete(_directory, recursive: true);
-        }
-        catch (IOException)
-        {
-            // A mapping a session still caches lets its file go with the session.
-        }
-    }
+    // A mapping a session still caches lets its file go with the session.
+    public void Dispose() => Refusals.DeleteDirectory(_directory);
 
     /// <summary>The invariant: only a format or unsupported exception may escape a mutated file, read mapped on four lanes or by positional reads, or verified.</summary>
     [Fact]
@@ -51,6 +42,7 @@ public sealed partial class FuzzSmokeTests : IDisposable
 
         Random random = new(20261010);
         int deep = 0;
+        int refused = 0;
         await using VortexSession positional = VortexSession.Create(options => options.MapFiles = false);
         for (int i = 0; i < 300; i++)
         {
@@ -77,11 +69,9 @@ public sealed partial class FuzzSmokeTests : IDisposable
 
                 _ = await read.VerifyAsync(Ct);
             }
-            catch (ParquetFormatException)
+            catch (Exception expected) when (expected is ParquetFormatException or ParquetUnsupportedException)
             {
-            }
-            catch (ParquetUnsupportedException)
-            {
+                refused++;
             }
             catch (Exception error)
             {
@@ -89,8 +79,10 @@ public sealed partial class FuzzSmokeTests : IDisposable
             }
         }
 
-        // A campaign whose every mutation died at the open proved nothing of the decoders.
+        // A campaign whose every mutation died at the open proved nothing of the decoders, and one that refused none, nothing
+        // of the refusals.
         Assert.True(deep * 3 > 300, $"{deep} of 300 mutations opened");
+        Assert.True(refused > 0, "no mutation of 300 was refused");
     }
 
     private async Task<byte[]> SeedAsync(DataPageVersion pages, ParquetCompression codec)

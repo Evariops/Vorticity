@@ -27,17 +27,8 @@ public sealed class SealedAppendTests : IDisposable
 
     public SealedAppendTests() => Directory.CreateDirectory(_directory);
 
-    public void Dispose()
-    {
-        try
-        {
-            Directory.Delete(_directory, recursive: true);
-        }
-        catch (IOException)
-        {
-            // A test failure must not be masked by a cleanup failure.
-        }
-    }
+    // A test failure must not be masked by a cleanup failure.
+    public void Dispose() => Refusals.DeleteDirectory(_directory);
 
     [Theory]
     [InlineData(12, 10_000, 4_096, 3)]

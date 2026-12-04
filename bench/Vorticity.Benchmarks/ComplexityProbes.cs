@@ -209,9 +209,10 @@ public class ComplexityProbes
             System.IO.File.Delete(_path);
             System.IO.File.Delete(_widePath);
         }
-        catch (System.IO.IOException)
+        catch (System.IO.IOException kept)
         {
-            // A probe that fails to tidy up is still a probe; the directory is the system's.
+            // A probe that fails to tidy up is still a probe; the directory is the system's. Said, not thrown.
+            Console.Error.WriteLine($"Left a probe's file behind: {kept.Message}");
         }
     }
 

@@ -100,13 +100,7 @@ public sealed class EncodingMetadataTests
         for (int length = 0; length < metadata.Length; length++)
         {
             byte[] truncated = metadata.AsSpan(0, length).ToArray();
-            try
-            {
-                EncodingMetadata.ReadReferenceScalar(truncated, new ScalarStore(), new DTypeArena());
-            }
-            catch (VortexFormatException)
-            {
-            }
+            Refusals.ReadOrRefused<VortexFormatException>(() => EncodingMetadata.ReadReferenceScalar(truncated, new ScalarStore(), new DTypeArena()));
         }
     }
 

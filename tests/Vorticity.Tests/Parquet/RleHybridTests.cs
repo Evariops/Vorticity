@@ -303,14 +303,7 @@ public sealed class RleHybridTests
     {
         RleHybridDecoder decoder = new(3);
         uint[] values = new uint[8];
-        try
-        {
-            decoder.Read(data, values);
-            Assert.Fail("A malformed run decoded.");
-        }
-        catch (ParquetFormatException)
-        {
-        }
+        Assert.ThrowsAny<ParquetFormatException>(() => decoder.Read(data, values));
     }
 
     [Fact]
@@ -320,14 +313,7 @@ public sealed class RleHybridTests
         byte[] data = [0x81, 0x80, 0x80, 0x80, 0x02];
         RleHybridDecoder decoder = new(0);
         uint[] values = new uint[8];
-        try
-        {
-            decoder.Read(data, values);
-            Assert.Fail("A run of 2^31 values decoded.");
-        }
-        catch (ParquetFormatException)
-        {
-        }
+        Assert.ThrowsAny<ParquetFormatException>(() => decoder.Read(data, values));
     }
 
     [Fact]
@@ -339,13 +325,6 @@ public sealed class RleHybridTests
         RleHybridEncoder.Encode(values, 2, data);
         RleHybridDecoder decoder = new(2);
         uint[] read = new uint[17];
-        try
-        {
-            decoder.Read(data, read);
-            Assert.Fail("Seventeen values decoded from sixteen.");
-        }
-        catch (ParquetFormatException)
-        {
-        }
+        Assert.ThrowsAny<ParquetFormatException>(() => decoder.Read(data, read));
     }
 }

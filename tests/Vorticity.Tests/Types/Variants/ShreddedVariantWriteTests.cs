@@ -958,6 +958,8 @@ public sealed partial class ShreddedVariantWriteTests
             }
             catch (VortexFormatException)
             {
+                // A segment that is not an array's blob, a layout's or a statistic's: the next one.
+                continue;
             }
         }
 

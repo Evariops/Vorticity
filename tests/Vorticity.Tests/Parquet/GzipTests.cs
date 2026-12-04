@@ -262,13 +262,7 @@ public sealed class GzipTests
 
             int length = random.Next(4) == 0 ? random.Next(member.Length) : member.Length;
             byte[] read = new byte[random.Next(3) == 0 ? random.Next(data.Length + 100) : data.Length];
-            try
-            {
-                Gzip.Decompress(member.AsSpan(0, length), read);
-            }
-            catch (ParquetFormatException)
-            {
-            }
+            Refusals.ReadOrRefused<ParquetFormatException>(() => Gzip.Decompress(member.AsSpan(0, length), read));
         }
     }
 

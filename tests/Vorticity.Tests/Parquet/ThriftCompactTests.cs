@@ -353,15 +353,19 @@ public sealed class ThriftCompactTests
         ThriftCompactReader reader = new(bytes);
         short outer = reader.EnterStruct();
         Assert.True(reader.ReadFieldHeader(out ThriftType type, out _));
+
+        // The reader reads a span, which a lambda cannot hold: the refusal is caught here.
+        bool refused = false;
         try
         {
             reader.Skip(type);
-            Assert.Fail("A structure 70 levels deep was skipped.");
         }
         catch (ParquetFormatException)
         {
+            refused = true;
         }
 
+        Assert.True(refused, "A structure 70 levels deep was skipped.");
         _ = outer;
     }
 
@@ -387,15 +391,12 @@ public sealed class ThriftCompactTests
         for (int length = 0; length < bytes.Length; length++)
         {
             byte[] prefix = bytes.AsSpan(0, length).ToArray();
-            try
+            Exception? thrown = Record.Exception(() =>
             {
                 ThriftCompactReader reader = new(prefix);
                 reader.Skip(ThriftType.Struct);
-                Assert.Fail($"A struct cut at {length} of {bytes.Length} bytes was skipped.");
-            }
-            catch (ParquetFormatException)
-            {
-            }
+            });
+            Assert.True(thrown is ParquetFormatException, $"A struct cut at {length} of {bytes.Length} bytes was skipped, or threw {thrown}.");
         }
     }
 
@@ -409,9 +410,10 @@ public sealed class ThriftCompactTests
             int length = random.Next(buffer.Length);
             random.NextBytes(buffer.AsSpan(0, length));
             byte[] input = buffer.AsSpan(0, length).ToArray();
-            try
+            bool header = (round & 1) == 0;
+            Refusals.ReadOrRefused<ParquetFormatException, ParquetUnsupportedException>(() =>
             {
-                if ((round & 1) == 0)
+                if (header)
                 {
                     PageHeader.Read(input);
                 }
@@ -419,13 +421,7 @@ public sealed class ThriftCompactTests
                 {
                     ParquetFooter.Read(input);
                 }
-            }
-            catch (ParquetFormatException)
-            {
-            }
-            catch (ParquetUnsupportedException)
-            {
-            }
+            });
         }
     }
 
