@@ -33,10 +33,13 @@ public sealed partial class MemoryReportTests
             .As<ServiceCount>().ToRecordsAsync(Ct).ToListAsync(Ct);
         Assert.Equal(4, counts.Count);
 
-        // Handles of earlier tests that nothing references leave the list once collected.
+        // Handles of earlier tests that nothing references leave the list once collected. Each collection also sweeps the
+        // pool on the finalizer thread, the second letting go of what stayed unused since the first: waited for, so that the
+        // pool does not shrink between the gauges read below and the figures they are compared with.
         GC.Collect();
         GC.WaitForPendingFinalizers();
         GC.Collect();
+        GC.WaitForPendingFinalizers();
 
         Dictionary<string, List<(long Value, string? Holder)>> gauges = Collect();
         MemoryReport report = VortexDiagnostics.GetMemoryReport();
