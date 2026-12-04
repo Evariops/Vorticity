@@ -41,7 +41,17 @@ M:System.Runtime.CompilerServices.ValueTaskAwaiter.GetResult; await the value ta
 M:System.Runtime.CompilerServices.ValueTaskAwaiter`1.GetResult; await the value task. Legitimate only to observe one whose IsCompletedSuccessfully has just been checked, which needs a suppression saying so.
 M:System.Threading.Tasks.Task.RunSynchronously; there is no synchronous path through this library.
 M:System.Threading.Tasks.Task.RunSynchronously(System.Threading.Tasks.TaskScheduler); there is no synchronous path through this library.
-M:System.Threading.Thread.Sleep(System.Int32); blocking a pool thread. Use Task.Delay in async code; in a test, wait on the thing that actually changes.
+M:System.Threading.Thread.Sleep(System.Int32); blocking a pool thread. Use Task.Delay with a clock in async code; in a test, wait on the thing that actually changes.
+M:System.Threading.Thread.Sleep(System.TimeSpan); blocking a pool thread. Use Task.Delay with a clock in async code; in a test, wait on the thing that actually changes.
+# ---------------------------------------------------------------- time passing
+# A pause waits on a clock a test can advance: the TimeProvider of the options, or TimeProvider.System named where the code
+# has no clock to take and says why. A spin waits for nothing that tells it to stop.
+M:System.Threading.Tasks.Task.Delay(System.Int32); wait on the clock of the options, Task.Delay(time, clock, token), so that a test can advance it.
+M:System.Threading.Tasks.Task.Delay(System.TimeSpan); wait on the clock of the options, Task.Delay(time, clock, token), so that a test can advance it.
+M:System.Threading.Tasks.Task.Delay(System.Int32,System.Threading.CancellationToken); wait on the clock of the options, Task.Delay(time, clock, token), so that a test can advance it.
+M:System.Threading.Tasks.Task.Delay(System.TimeSpan,System.Threading.CancellationToken); wait on the clock of the options, Task.Delay(time, clock, token), so that a test can advance it.
+M:System.Threading.Thread.SpinWait(System.Int32); wait on a signal, not a spin: a lock, a task, a semaphore.
+T:System.Threading.SpinWait; wait on a signal, not a spin: a lock, a task, a semaphore.
 # ---------------------------------------------------------------- work beside the caller
 # Work the library starts beside its caller is an async method its owner awaits, which leaves the caller's thread by
 # Execution.Lanes.Leave and takes its lane of the session's as it starts: its owner's context and activity go with it, its

@@ -21,7 +21,8 @@ public sealed partial class IdentifierPostingsTests
     public async Task ANeedleScanFindsItsRowsByTheIndexWithNoOpen()
     {
         await using MemoryObjectStore inner = new MemoryObjectStore();
-        await using CountingObjectStore store = new CountingObjectStore(inner);
+        await using SlowStore slow = inner.WithLatency(TimeSpan.Zero);
+        await using CountingObjectStore store = new CountingObjectStore(slow);
         (VortexDataset dataset, List<Request> appended) = await HoursAsync(store, seed: 29);
         await using (dataset)
         {
@@ -33,7 +34,7 @@ public sealed partial class IdentifierPostingsTests
 
             // A store that answers in 20 ms: the objects are looked up together, so the scan's dependent round trips are a
             // lookup's, four, however many objects it looks up.
-            inner.Latency = TimeSpan.FromMilliseconds(20);
+            slow.Latency = TimeSpan.FromMilliseconds(20);
             Request other = appended[5_678];
             foreach ((VortexExpr filter, Request[] rows) in new[]
             {

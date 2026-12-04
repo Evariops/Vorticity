@@ -1,5 +1,5 @@
-// The three injections of the in-memory store — latency, failures, crashes — and what each one
-// is for.
+// The injections of the in-memory store, failures and crashes, and what each one is for; and the
+// latency a test wraps around it (SlowStore), since the store itself answers at once.
 //
 // The dataset's lookup invariant is stated in dependent requests: a cold clustering-key lookup
 // completes within D round trips, D the requests it makes one after another, which no total of
@@ -126,12 +126,13 @@ public sealed class MemoryStoreFaultTests
     [Fact]
     public async Task CancellationIsHonouredWhileWaitingOutTheLatency()
     {
-        await using MemoryObjectStore store = new MemoryObjectStore { Latency = TimeSpan.FromSeconds(30) };
+        // The latency the tests that time round trips wrap around the store: a put cancelled while it waits never reaches it.
+        await using MemoryObjectStore store = new MemoryObjectStore();
+        await using SlowStore slow = store.WithLatency(TimeSpan.FromSeconds(30));
         using CancellationTokenSource cancellation = new CancellationTokenSource();
-        Task put = store.PutIfAbsentAsync("data/slow", Bytes("x"), cancellation.Token).AsTask();
+        Task put = slow.PutIfAbsentAsync("data/slow", Bytes("x"), cancellation.Token).AsTask();
         await cancellation.CancelAsync();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await put);
-        store.Latency = TimeSpan.Zero;
         Assert.Null(await store.HeadAsync("data/slow", TestContext.Current.CancellationToken));
     }
 }

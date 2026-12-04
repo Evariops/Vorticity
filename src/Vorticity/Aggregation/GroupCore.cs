@@ -447,8 +447,13 @@ internal sealed partial class GroupCore
         // pages it. A sparser one keeps sub-tables of hashes, which hold the groups met alone.
         (long Least, ulong Span)? values = plan.CorePages && plan.Emitter is null && facts?.Rows is long rows and > 0
             && plan.CreateKeys(sorted: false, facts).ValueSpan is { } span && span.Span <= (ulong)rows ? span : null;
-        return new GroupCore(plan, settled, columns, inputs, source, CacheFacts(facts), kind.ForPart(), records?.Layout, lanes, memory, lean, values);
+        GroupCore core = new GroupCore(plan, settled, columns, inputs, source, CacheFacts(facts), kind.ForPart(), records?.Layout, lanes, memory, lean, values);
+        plan.CoreMade?.Invoke(core);
+        return core;
     }
+
+    /// <summary>The core's parts, each with its lock and its stack: what a test holds them by.</summary>
+    internal CorePart[] Parts => _parts;
 
     /// <summary>
     /// Whether the core can hold the plan's groups: a key that travels in entries, of fixed width, and
@@ -741,11 +746,6 @@ internal sealed partial class GroupCore
         {
             try
             {
-                if (_plan.CoreBurstSpin is int spin)
-                {
-                    Thread.SpinWait(spin);
-                }
-
                 int applied = applier.Apply(part, Interlocked.Exchange(ref part.Head.Value, null), burst: true);
                 Interlocked.Add(ref part.Pending.Value, -applied);
                 Interlocked.Increment(ref _bursts);

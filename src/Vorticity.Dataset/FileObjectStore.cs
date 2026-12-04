@@ -1173,6 +1173,10 @@ public sealed class FileObjectStore : IObjectStore
     /// Opens an object to read it. A put holds its object exclusively until its last byte, so a read
     /// that meets one waits for the put to let go, and then reads the object whole.
     /// </summary>
+    /// <remarks>
+    /// The put may be another process's, which tells no one when it lets go: the read tries again after a pause that
+    /// doubles from 1 ms to 64, on the system's clock, the store having none of its own.
+    /// </remarks>
     private static async ValueTask<SafeFileHandle> OpenToReadAsync(string path, string key, bool kept, CancellationToken cancellationToken)
     {
         long started = Stopwatch.GetTimestamp();
@@ -1192,7 +1196,7 @@ public sealed class FileObjectStore : IObjectStore
                         $"'{key}' is still being written: its put has held it for {PutPatience.TotalSeconds:0} seconds.", held);
                 }
 
-                await Task.Delay(pause, cancellationToken).ConfigureAwait(false);
+                await Task.Delay(TimeSpan.FromMilliseconds(pause), TimeProvider.System, cancellationToken).ConfigureAwait(false);
                 pause = Math.Min(pause * 2, 64);
             }
         }

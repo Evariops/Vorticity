@@ -106,6 +106,7 @@ public sealed class ShapeTests
         (TestDelay, "tests/Vorticity.Tests/Dataset/DatasetCompactionLanesTests.cs", 1),
         (TestDelay, "tests/Vorticity.Tests/Dataset/DatasetQuestionReadAheadTests.cs", 1),
         (TestDelay, "tests/Vorticity.Tests/Dataset/DatasetVacuumTests.cs", 1),
+        (TestDelay, "tests/Vorticity.Tests/Dataset/StoreLatency.cs", 1),
         (TestDelay, "tests/Vorticity.Tests/IO/InMemoryRangeTransport.cs", 1),
         (TestDelay, "tests/Vorticity.Tests/ObjectStorage/S3Emulator.cs", 1),
         (TestDelay, "tests/Vorticity.Tests/ObjectStorage/RequestBudgetTests.cs", 1),
@@ -118,7 +119,9 @@ public sealed class ShapeTests
         (TestDelay, "tests/Vorticity.Tests/Dataset/DatasetKeyCursorReadTests.cs", 2),
         (TestDelay, "tests/Vorticity.Tests/Keys/SortedRunsCursorTests.cs", 2),
 
-        // A spin that widens the window of a race, which a test of the race needs.
+        // A spin that widens the window of a race, which a test of the race needs, or that holds a lock only its own thread
+        // may let go.
+        (TestDelay, "tests/Vorticity.Tests/Aggregation/GroupCoreTests.cs", 1),
         (TestDelay, "tests/Vorticity.Tests/Execution/LaneCrewTests.cs", 2),
         (TestDelay, "tests/Vorticity.Tests/Execution/LanesTests.cs", 3),
         (TestDelay, "tests/Vorticity.Tests/Scan/LaneGateAllocationTests.cs", 3),

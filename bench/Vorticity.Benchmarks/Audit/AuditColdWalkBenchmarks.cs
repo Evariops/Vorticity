@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using BenchmarkDotNet.Attributes;
 
 using Vorticity.Dataset;
+using Vorticity.Tests.Dataset;
 
 namespace Vorticity.Benchmarks.Audit;
 
@@ -22,6 +23,7 @@ public partial class AuditColdWalkBenchmarks
     private const int RowsPerAppend = 256;
 
     private MemoryObjectStore _store = null!;
+    private SlowStore _slow = null!;
 
     /// <summary>A row: its key and a value.</summary>
     [VortexRecord]
@@ -33,7 +35,7 @@ public partial class AuditColdWalkBenchmarks
     {
         _store = new MemoryObjectStore();
         BuildAsync().GetAwaiter().GetResult();
-        _store.Latency = TimeSpan.FromMilliseconds(5);
+        _slow = _store.WithLatency(TimeSpan.FromMilliseconds(5));
         Console.WriteLine($"// {Walk()} objects walked");
     }
 
@@ -47,7 +49,7 @@ public partial class AuditColdWalkBenchmarks
 
     private async Task<int> WalkAsync()
     {
-        await using VortexDataset dataset = await VortexDataset.OpenAsync(_store).ConfigureAwait(false);
+        await using VortexDataset dataset = await VortexDataset.OpenAsync(_slow).ConfigureAwait(false);
         int objects = 0;
         await foreach (PositionedObject held in dataset.ScanBuilder().ObjectsAsync().ConfigureAwait(false))
         {

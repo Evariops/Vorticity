@@ -30,6 +30,9 @@
     <ProjectReference Include="../../src/Vorticity.Dataset/Vorticity.Dataset.csproj" />
     <ProjectReference Include="../../src/Vorticity.ObjectStorage/Vorticity.ObjectStorage.csproj" />
     <Compile Include="../Vorticity.Benchmarks.Queries/PreciseDelay.cs" Link="Audit/PreciseDelay.cs" />
+    <!-- The store the tests put a latency around the in-memory one with, which answers at once. -->
+    <Compile Include="../../tests/Vorticity.Tests/Dataset/ForwardingStore.cs" Link="Audit/ForwardingStore.cs" />
+    <Compile Include="../../tests/Vorticity.Tests/Dataset/StoreLatency.cs" Link="Audit/StoreLatency.cs" />
     <ProjectReference Include="../../src/Vorticity.Generators/Vorticity.Generators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
   </ItemGroup>
 
