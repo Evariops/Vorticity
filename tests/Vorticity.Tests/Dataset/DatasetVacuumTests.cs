@@ -295,7 +295,8 @@ public sealed class DatasetVacuumTests
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         await using MemoryObjectStore inner = new MemoryObjectStore();
-        await using CountingObjectStore store = new CountingObjectStore(inner);
+        await using RoundStore rounds = new RoundStore(inner);
+        await using CountingObjectStore store = new CountingObjectStore(rounds);
         CommitOptions options = CommitBytesBudgetTests.Options();
         await DatasetCommitter.CommitAsync(store, [.. Enumerable.Range(0, 5_000).Select(i => CommitBytesBudgetTests.Add(i * 2))], options, ct);
         for (int i = 0; i < 64; i++)
@@ -312,15 +313,19 @@ public sealed class DatasetVacuumTests
 
         Assert.True(large > 0, "no commit outgrew the read that opens it");
 
-        inner.Latency = TimeSpan.FromMilliseconds(2);
+        // The reads held in rounds, which a busy machine cannot part: the latest's open, then the versions from the oldest,
+        // read whole side by side within the window of 32 opens' bytes. The oldest, which holds the first commit's 5 000
+        // objects, fills it alone; 46 fit next, then the 17 left.
         store.Reset();
-        VacuumResult result = await DatasetVacuum.RunAsync(store, new VacuumOptions { DryRun = true }, cancellationToken: ct);
+        VacuumResult result = await rounds.RoundsAsync(
+            async () => await DatasetVacuum.RunAsync(store, new VacuumOptions { DryRun = true }, cancellationToken: ct),
+            [1, 1, 46, 17],
+            ct);
         Assert.Equal(65, result.Retained.Length);
 
-        // The latest found by a listing and an open, four listings to sweep, and one read a version, the latest's again
-        // when it outgrew its open.
-        Assert.True(store.Requests <= result.Retained.Length + 7, $"{store.Requests} requests for {result.Retained.Length} versions");
-        Assert.True(store.DependentSteps <= 16, $"{store.DependentSteps} round trips for {result.Retained.Length} versions");
+        // The latest found by a listing, four listings to sweep, and one read a version.
+        Assert.Equal(5, store.CountOf(ObjectOperation.List));
+        Assert.Equal(result.Retained.Length + 5, store.Requests);
     }
 
     [Fact]

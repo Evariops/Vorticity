@@ -99,15 +99,8 @@ public sealed class RenewingTests
         Assert.Equal(1, source.Calls);
     }
 
-    private static async Task WaitUntilAsync(Func<Task<bool>> condition)
-    {
-        for (int i = 0; i < 3_000 && !await condition(); i++)
-        {
-            await Task.Delay(10, Ct);
-        }
-
-        Assert.True(await condition());
-    }
+    private static async Task WaitUntilAsync(Func<Task<bool>> condition) =>
+        Assert.True(await Eventually.HoldsAsync(async () => await condition(), Ct));
 
     private sealed record Credential(string Value, DateTimeOffset ExpiresOn);
 

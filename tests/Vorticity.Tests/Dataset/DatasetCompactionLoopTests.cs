@@ -6,6 +6,7 @@
 // take distinct jobs from one plan, and that the pace is the rate it was given.
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Diagnostics.Metrics;
 using System.Linq;
 using System.Threading;
@@ -33,16 +34,17 @@ public sealed class DatasetCompactionLoopTests
         Assert.True((await dataset.PlanCompactionAsync(Compaction, ct)).HasWork);
 
         ConcurrentQueue<CompactionResult> ran = new ConcurrentQueue<CompactionResult>();
+        Recorder recorder = new Recorder(ran);
         using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         // No vacuum: its first turn comes among the first idle ones, which this test counts the requests of. It has a test of its own.
         Task loop = dataset.RunCompactionAsync(
-            new CompactionSchedule { Compaction = Compaction, Idle = TimeSpan.FromMilliseconds(40), Progress = new Recorder(ran), VacuumEvery = Timeout.InfiniteTimeSpan },
+            new CompactionSchedule { Compaction = Compaction, Idle = TimeSpan.FromMilliseconds(40), Progress = recorder, VacuumEvery = Timeout.InfiniteTimeSpan },
             stop.Token);
         await UntilDrainedAsync(dataset, ct);
 
         // A loop reports a job once its commit is in, so the dataset can be found drained before the
         // job that drained it is reported: what it ran is counted once that report is in too.
-        await UntilReportedAsync(ran, dataset.Version, ct);
+        await recorder.ReportedAsync(dataset.Version, ct);
 
         // Drained, it sleeps and asks again: a while later it has run nothing more, and asked the
         // store a head request or so a turn rather than spinning.
@@ -184,12 +186,9 @@ public sealed class DatasetCompactionLoopTests
 
         // Two windows on, only the latest version is retained: what a vacuum would delete, the loop's deletes.
         clock.Advance(TimeSpan.FromHours(2));
-        using CancellationTokenSource patience = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        patience.CancelAfter(TimeSpan.FromSeconds(60));
-        while ((await dataset.VacuumAsync(new VacuumOptions { TimeProvider = clock, DryRun = true }, patience.Token)).Deleted.Length > 0)
-        {
-            await Task.Delay(20, patience.Token);
-        }
+        Assert.True(
+            await Eventually.HoldsAsync(async () => (await dataset.VacuumAsync(new VacuumOptions { TimeProvider = clock, DryRun = true }, ct)).Deleted.Length == 0, ct),
+            "the loop's vacuum left versions a vacuum would delete");
 
         // The data objects its jobs replaced went by the loop's own deletes; the commit objects, by its vacuum alone.
         int left = await CommitObjectsAsync(inner, ct);
@@ -197,11 +196,7 @@ public sealed class DatasetCompactionLoopTests
 
         // The loop's vacuum counts what it deleted as its pass ends, after its last delete: a dry run that finds nothing
         // left to delete can come before the count, and read none of it.
-        while (Interlocked.Read(ref deleted) < commits - left && !patience.IsCancellationRequested)
-        {
-            await Task.Delay(20, ct);
-        }
-
+        await Eventually.HoldsAsync(() => Interlocked.Read(ref deleted) >= commits - left, ct);
         Assert.True(Interlocked.Read(ref deleted) >= commits - left, $"{deleted} counted for {commits - left} commit objects deleted");
         Assert.True(inner.Count < objects - (commits - left), $"{inner.Count} objects left of {objects}");
 
@@ -275,27 +270,17 @@ public sealed class DatasetCompactionLoopTests
             1 << 20,
             0);
 
-    /// <summary>Waits until the handle's version has no compaction due.</summary>
+    /// <summary>Waits until the handle's version, refreshed, has no compaction due.</summary>
     private static async Task UntilDrainedAsync(VortexDataset dataset, CancellationToken ct)
     {
-        using CancellationTokenSource patience = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        patience.CancelAfter(TimeSpan.FromSeconds(60));
-        while ((await dataset.PlanCompactionAsync(Compaction, patience.Token)).HasWork)
-        {
-            await Task.Delay(5, patience.Token);
-            await dataset.RefreshAsync(patience.Token);
-        }
-    }
-
-    /// <summary>Waits until a loop has reported the job that created <paramref name="version"/>.</summary>
-    private static async Task UntilReportedAsync(ConcurrentQueue<CompactionResult> ran, ulong version, CancellationToken ct)
-    {
-        using CancellationTokenSource patience = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        patience.CancelAfter(TimeSpan.FromSeconds(60));
-        while (!ran.Any(result => result.Version == version))
-        {
-            await Task.Delay(5, patience.Token);
-        }
+        bool drained = await Eventually.HoldsAsync(
+            async () =>
+            {
+                await dataset.RefreshAsync(ct);
+                return !(await dataset.PlanCompactionAsync(Compaction, ct)).HasWork;
+            },
+            ct);
+        Assert.True(drained, "the loop left compaction due");
     }
 
     private static async Task<long> RowsAsync(VortexDataset dataset, CancellationToken ct) =>
@@ -342,8 +327,41 @@ public sealed class DatasetCompactionLoopTests
     }
 
     /// <summary>Keeps what a loop reports, on the thread that reports it.</summary>
+    /// <summary>What a loop reports, kept in <paramref name="into"/>, and a task for the report of a version.</summary>
     private sealed class Recorder(ConcurrentQueue<CompactionResult> into) : IProgress<CompactionResult>
     {
-        public void Report(CompactionResult value) => into.Enqueue(value);
+        private readonly Lock _gate = new Lock();
+        private readonly List<(ulong Version, TaskCompletionSource Reported)> _awaited = [];
+
+        public void Report(CompactionResult value)
+        {
+            lock (_gate)
+            {
+                into.Enqueue(value);
+                foreach ((ulong version, TaskCompletionSource reported) in _awaited)
+                {
+                    if (version == value.Version)
+                    {
+                        reported.TrySetResult();
+                    }
+                }
+            }
+        }
+
+        /// <summary>Completes once the job that created <paramref name="version"/> is reported, within <see cref="Eventually.Patience"/>.</summary>
+        internal Task ReportedAsync(ulong version, CancellationToken cancellationToken)
+        {
+            lock (_gate)
+            {
+                if (into.Any(result => result.Version == version))
+                {
+                    return Task.CompletedTask;
+                }
+
+                TaskCompletionSource reported = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _awaited.Add((version, reported));
+                return reported.Task.WaitAsync(Eventually.Patience, cancellationToken);
+            }
+        }
     }
 }

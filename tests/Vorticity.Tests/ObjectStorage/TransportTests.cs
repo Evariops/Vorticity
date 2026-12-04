@@ -280,11 +280,7 @@ public sealed class TransportTests
         Assert.Equal(1, emulator.OpenUploads);
 
         answer.TrySetResult();
-        while (emulator.OpenUploads > 0 && watch.Elapsed < TimeSpan.FromSeconds(10))
-        {
-            await Task.Delay(10, ct);
-        }
-
+        await Eventually.HoldsAsync(() => emulator.OpenUploads == 0, ct);
         Assert.Equal(0, emulator.OpenUploads);
         await pipe.Writer.CompleteAsync();
     }

@@ -67,11 +67,7 @@ public sealed partial class DatasetReadAheadTests
             {
                 // Inside the second object, the third opens ahead: two objects leased at once, and the fourth when the walk
                 // opens objects ahead of the scan's own read-ahead, its window two objects by the second it hands over.
-                for (int wait = 0; dataset.LeasedObjects < 2 && wait < 10_000; wait++)
-                {
-                    await Task.Delay(1, Ct);
-                }
-
+                await Eventually.HoldsAsync(() => dataset.LeasedObjects >= 2, Ct);
                 Assert.InRange(dataset.LeasedObjects, 2, 3);
                 after = 0;
             }

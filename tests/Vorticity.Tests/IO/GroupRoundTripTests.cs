@@ -9,6 +9,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Buffers;
@@ -80,10 +81,10 @@ public sealed partial class GroupRoundTripTests
     }
 
     // The first batch of a filtered scan over a store: the structures its filter consults are read
-    // before the rows they let through, each read a step the query waits on. A RATCHET set at the counts, as the ceilings above: measured on 2026-10-06, two requests
-    // in one step, neither waiting on the other.
-    private const int FirstFilteredRequests = 2;
-    private const int FirstFilteredSteps = 1;
+    // before the rows they let through, each read a step the query waits on. A RATCHET set at the rounds: measured on
+    // 2026-10-06, two requests in one step, neither waiting on the other. The requests are held in that round, which a busy
+    // machine cannot part, where a latency made the step count a race.
+    private static readonly int[] FirstFilteredRounds = [2];
 
     [Fact]
     public async Task AFilteredScansFirstBatchStaysWithinItsRoundTrips()
@@ -91,21 +92,28 @@ public sealed partial class GroupRoundTripTests
         string path = await WriteAsync();
         try
         {
-            CountingSource source = new CountingSource(MemoryMappedSegmentSource.Open(path));
+            using Rounds<string> rounds = new Rounds<string>();
+            CountingSource source = new CountingSource(MemoryMappedSegmentSource.Open(path), rounds);
             await using (VortexFile file = await VortexFile.OpenAsync(source, new VortexOpenOptions { LeaveSourceOpen = true }, Ct))
             {
                 source.Reset();
-                await foreach (Row row in file.Scan<Row>().Where(r => r.Key < 10).ToRecordsAsync(Ct))
-                {
-                    Assert.True(row.Key < 10);
-                    break;
-                }
+                Row first = await rounds.RoundsAsync(
+                    async () =>
+                    {
+                        await foreach (Row row in file.Scan<Row>().Where(r => r.Key < 10).ToRecordsAsync(Ct))
+                        {
+                            return row;
+                        }
+
+                        throw new InvalidOperationException("The filter let no row through.");
+                    },
+                    FirstFilteredRounds,
+                    Ct);
+                Assert.True(first.Key < 10);
             }
 
             await source.DisposeAsync();
-            string counts = $"the first filtered batch: {source.Requests} requests (ceiling {FirstFilteredRequests}), {source.Steps} steps (ceiling {FirstFilteredSteps})";
-            Console.Out.WriteLine(counts);
-            Assert.True(source.Requests <= FirstFilteredRequests && source.Steps <= FirstFilteredSteps, counts);
+            Assert.Equal((FirstFilteredRounds.Sum(), FirstFilteredRounds.Length), (source.Requests, source.Steps));
         }
         finally
         {
@@ -276,10 +284,12 @@ public sealed partial class GroupRoundTripTests
 
     /// <summary>
     /// Counts the requests a reader asks of the source below, a set of ranges as one, and the steps:
-    /// the requests that found none in flight. Each request waits 20 ms before it is served, so a
-    /// request asked while another is still out is one of its step, and one asked after is the next.
+    /// the requests that found none in flight. Given <paramref name="rounds"/>, each request is held
+    /// until its round goes, which makes the steps exact; without, each waits 20 ms before it is served,
+    /// so a request asked while another is still out is one of its step, and one asked after is the
+    /// next, as the timers fire.
     /// </summary>
-    private sealed class CountingSource(ISegmentReader inner) : ISegmentReader
+    private sealed class CountingSource(ISegmentReader inner, Rounds<string>? rounds = null) : ISegmentReader
     {
         private int _inFlight;
         private long _requests;
@@ -344,6 +354,12 @@ public sealed partial class GroupRoundTripTests
             if (Interlocked.Increment(ref _inFlight) == 1)
             {
                 Interlocked.Increment(ref _steps);
+            }
+
+            if (rounds is not null)
+            {
+                await rounds.HoldAsync("read", cancellationToken);
+                return;
             }
 
             await Task.Delay(20, cancellationToken);

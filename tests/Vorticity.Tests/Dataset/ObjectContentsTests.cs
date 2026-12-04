@@ -26,7 +26,8 @@ public sealed partial class ObjectContentsTests
     public async Task AGranuleReadsInTwoRoundTrips()
     {
         await using MemoryObjectStore inner = new MemoryObjectStore();
-        await using CountingObjectStore store = new CountingObjectStore(inner);
+        await using RoundStore rounds = new RoundStore(inner);
+        await using CountingObjectStore store = new CountingObjectStore(rounds);
 
         // A session of its own: the default one gates the reads every test in flight makes, which would
         // queue the objects' requests behind others' and count them as dependent.
@@ -63,12 +64,14 @@ public sealed partial class ObjectContentsTests
         Assert.Equal(3, periods.Count);
         Assert.True(periods[0].Rows > 4 * GranuleRows, $"an hour of {periods[0].Rows} rows");
 
-        // A granule: its columns' chunk directories, then its chunks. A latency longer than what readying a read takes,
-        // which the tests running beside this one stretch, keeps the two round trips apart.
-        inner.Latency = TimeSpan.FromMilliseconds(100);
+        // A granule: its columns' chunk directories, two reads side by side, then its chunks, one read. The requests are held
+        // in those rounds, which a busy machine cannot part or merge.
         store.Reset();
         const int Granule = 3;
-        List<RecordBatch> read = (await dataset.ReadBlocksAsync(periods[0], [Granule], GranuleRows, VortexExpr.Parse("Duration >= 0"), null, Ct))!;
+        List<RecordBatch> read = await rounds.RoundsAsync(
+            async () => (await dataset.ReadBlocksAsync(periods[0], [Granule], GranuleRows, VortexExpr.Parse("Duration >= 0"), null, Ct))!,
+            [2, 1],
+            Ct);
         try
         {
             Assert.Equal(2, store.DependentSteps);

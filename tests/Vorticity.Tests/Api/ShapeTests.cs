@@ -9,8 +9,9 @@ namespace Vorticity.Tests.Api;
 
 /// <summary>
 /// The shapes of code that hide a problem rather than solve it, counted over the whole tree: a catch whose body does nothing,
-/// a warning turned off, a task nobody waits for. Each count only ever goes down, lowered here in the commit that takes
-/// some out; a count at zero stays, so that nothing brings the shape back.
+/// a warning turned off, a task nobody waits for, a test that waits for time to pass rather than for what changes. Each count
+/// only ever goes down, lowered here in the commit that takes some out; a count at zero stays, so that nothing brings the
+/// shape back.
 /// </summary>
 /// <remarks>
 /// The tree is the C# sources and the project files under <c>src</c>, <c>tests</c>, <c>bench</c>, <c>tools</c> and
@@ -84,6 +85,49 @@ public sealed class ShapeTests
         // The sink awaits its own put to see it fail (VSTHRD003), and closes what its content holds through Release rather
         // than DisposeAsync (CA2213): both go when the content becomes a type of its own.
         (Pragma, "src/Vorticity.Dataset/ObjectSegmentSink.cs", 2),
+
+        // A delay in a test. A test waits on the thing that changes: a task, a progress, a counter it listens to, or rounds
+        // of requests held (Rounds). What reads a condition again, for a state nothing signals, goes through the one helper.
+        (TestDelay, "tests/Vorticity.Tests/Eventually.cs", 1),
+
+        // A wait that checks something does not happen: a slow machine makes it truer, not more fragile.
+        (TestDelay, "tests/Vorticity.Tests/Aggregation/DistinctCoreTests.cs", 1),
+        (TestDelay, "tests/Vorticity.Tests/Dataset/DatasetCompactionLoopTests.cs", 3),
+        (TestDelay, "tests/Vorticity.Tests/Dataset/DatasetJobBudgetTests.cs", 1),
+        (TestDelay, "tests/Vorticity.Tests/Dataset/ObjectSegmentSourceFailureTests.cs", 1),
+        (TestDelay, "tests/Vorticity.Tests/Execution/HeldLaneTests.cs", 1),
+        (TestDelay, "tests/Vorticity.Tests/Execution/LaneCrewTests.cs", 1),
+        (TestDelay, "tests/Vorticity.Tests/Scan/DegreeOfParallelismTests.cs", 1),
+        (TestDelay, "tests/Vorticity.Tests/Writing/HashedBucketsTests.cs", 1),
+
+        // A double whose latency or work is the subject: a slow consumer, a slow put, a slow connection, a service that
+        // answers late, a read held open so that lanes overlap.
+        (TestDelay, "tests/Vorticity.Tests/Aggregation/DistinctCoreTests.cs", 1),
+        (TestDelay, "tests/Vorticity.Tests/Dataset/DatasetCompactionLanesTests.cs", 1),
+        (TestDelay, "tests/Vorticity.Tests/Dataset/DatasetQuestionReadAheadTests.cs", 1),
+        (TestDelay, "tests/Vorticity.Tests/Dataset/DatasetVacuumTests.cs", 1),
+        (TestDelay, "tests/Vorticity.Tests/IO/InMemoryRangeTransport.cs", 1),
+        (TestDelay, "tests/Vorticity.Tests/ObjectStorage/S3Emulator.cs", 1),
+        (TestDelay, "tests/Vorticity.Tests/ObjectStorage/RequestBudgetTests.cs", 1),
+        (TestDelay, "tests/Vorticity.Tests/ObjectStorage/TransportTests.cs", 1),
+        (TestDelay, "tests/Vorticity.Tests/Scan/DegreeOfParallelismTests.cs", 1),
+
+        // A step counter that bounds its steps and times them: the bounds sit far over what a busy machine adds. An exact
+        // round structure holds its requests instead (Rounds).
+        (TestDelay, "tests/Vorticity.Tests/IO/GroupRoundTripTests.cs", 1),
+        (TestDelay, "tests/Vorticity.Tests/Dataset/DatasetKeyCursorReadTests.cs", 2),
+        (TestDelay, "tests/Vorticity.Tests/Keys/SortedRunsCursorTests.cs", 2),
+
+        // A spin that widens the window of a race, which a test of the race needs.
+        (TestDelay, "tests/Vorticity.Tests/Execution/LaneCrewTests.cs", 2),
+        (TestDelay, "tests/Vorticity.Tests/Execution/LanesTests.cs", 3),
+        (TestDelay, "tests/Vorticity.Tests/Scan/LaneGateAllocationTests.cs", 3),
+        (TestDelay, "tests/Vorticity.Tests/Sealing/EpochCipherTests.cs", 1),
+
+        // A request parked until it is cancelled, Task.Delay(Timeout.Infinite, token): no time passes in it.
+        (TestDelay, "tests/Vorticity.Tests/Execution/LanesTests.cs", 2),
+        (TestDelay, "tests/Vorticity.Tests/ObjectStorage/S3Emulator.cs", 1),
+        (TestDelay, "tests/Vorticity.Tests/ObjectStorage/TransportTests.cs", 4),
     ];
 
     private const string EmptyCatch = "a catch with an empty body";
@@ -93,12 +137,14 @@ public sealed class ShapeTests
     private const string NoWarnPastExperimental = "NoWarn past VX0003";
     private const string DroppedTask = "a task dropped with _ =";
     private const string LetsGo = "VortexTelemetry.LetsGo";
+    private const string TestDelay = "a delay in a test";
 
     private static readonly Regex CatchLine = new Regex(@"^[ \t]*(?:\}[ \t]*)?catch\b", RegexOptions.Multiline | RegexOptions.CultureInvariant);
     private static readonly Regex PragmaLine = new Regex(@"^[ \t]*#pragma[ \t]+warning[ \t]+disable\b", RegexOptions.Multiline | RegexOptions.CultureInvariant);
     private static readonly Regex SuppressAttribute = new Regex(@"\[(?:[\w.]*\.)?(?:Unconditional)?SuppressMessage(?:Attribute)?\b", RegexOptions.CultureInvariant);
     private static readonly Regex Dropped = new Regex(@"^[ \t]*_ = (?!await\b)[^;\n]*(?:Async\(|\.ContinueWith\()", RegexOptions.Multiline | RegexOptions.CultureInvariant);
     private static readonly Regex LetsGoCall = new Regex(@"\bLetsGo\b", RegexOptions.CultureInvariant);
+    private static readonly Regex Delay = new Regex(@"\bTask\.Delay\(|\bThread\.Sleep\(|\bSpinWait\b", RegexOptions.CultureInvariant);
     private static readonly Regex TreatWarningsFalse = new Regex(@"<TreatWarningsAsErrors>\s*false\s*<", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex NoWarn = new Regex(@"<NoWarn>([^<]*)</NoWarn>", RegexOptions.CultureInvariant);
 
@@ -120,6 +166,11 @@ public sealed class ShapeTests
                 if (area == "src")
                 {
                     Add(sites, DroppedTask, relative, Dropped.Count(text));
+                }
+
+                if (area == "tests")
+                {
+                    Add(sites, TestDelay, relative, Delay.Count(text));
                 }
                 Add(found, LetsGo, area, LetsGoCall.Count(text));
             }

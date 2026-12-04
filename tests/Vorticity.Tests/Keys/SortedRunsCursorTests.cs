@@ -515,7 +515,8 @@ public sealed class SortedRunsCursorTests
     /// </summary>
     private sealed class CounterListener : System.Diagnostics.Tracing.EventListener
     {
-        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> _seen = new();
+        // Each counter's name, completed once the listener received it.
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, TaskCompletionSource> _seen = new();
 
         protected override void OnEventSourceCreated(System.Diagnostics.Tracing.EventSource source)
         {
@@ -545,20 +546,21 @@ public sealed class SortedRunsCursorTests
             {
                 if (item is IDictionary<string, object> fields && fields.TryGetValue("Name", out object? name) && name is string text)
                 {
-                    _seen[text] = true;
+                    Seen(text).TrySetResult();
                 }
             }
         }
 
+        /// <summary>Whether the counter named <paramref name="name"/> came within five turns of the counters' second.</summary>
         internal async Task<bool> SawAsync(string name)
         {
-            for (int i = 0; i < 100 && !_seen.ContainsKey(name); i++)
-            {
-                await Task.Delay(50);
-            }
-
-            return _seen.ContainsKey(name);
+            Task seen = Seen(name).Task;
+            await seen.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+            return seen.IsCompleted;
         }
+
+        private TaskCompletionSource Seen(string name) =>
+            _seen.GetOrAdd(name, static _ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
     }
 
     // ------------------------------------------------------------------ distinct keys

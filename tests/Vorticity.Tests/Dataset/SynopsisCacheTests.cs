@@ -210,7 +210,7 @@ public sealed class SynopsisCacheTests
             cache.WriteFault = static _ => throw new InvalidOperationException("a write that fails past the disk's failures");
             IndexSegment failed = Admitted(1);
             Task flushed = cache.FlushAsync().AsTask();
-            Assert.Same(flushed, await Task.WhenAny(flushed, Task.Delay(TimeSpan.FromSeconds(10), Ct)));
+            await flushed.WaitAsync(TimeSpan.FromSeconds(10), Ct);
             Assert.Equal(1, cache.FailedWrites);
             Assert.False(cache.Holds(uid, failed));
 

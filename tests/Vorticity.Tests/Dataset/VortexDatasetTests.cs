@@ -386,15 +386,16 @@ public sealed class VortexDatasetTests
         DTypeArena types = new DTypeArena();
         DType schema = Schema(types);
         await using MemoryObjectStore inner = new MemoryObjectStore();
-        await using CountingObjectStore store = new CountingObjectStore(inner);
+        await using RoundStore rounds = new RoundStore(inner);
+        await using CountingObjectStore store = new CountingObjectStore(rounds);
         await using (VortexDataset writer = await VortexDataset.CreateAsync(store, schema, Options(), ct))
         {
             await writer.AppendAsync(Batches(types, schema, 0, 1_000), ct);
             await writer.AppendAsync(Batches(types, schema, 1_000, 1_000), ct);
         }
 
-        inner.Latency = TimeSpan.FromMilliseconds(20);
-        async Task<(long Steps, long Reads)> OpenAsync(bool both, bool twice)
+        // The opens' reads are held in rounds: a read sent once another's answer came would be a round of its own.
+        async Task<(long Steps, long Reads)> OpenAsync(bool both, bool twice, int round)
         {
             await using VortexDataset dataset = await VortexDataset.OpenAsync(store, Options(), ct);
             List<PositionedObject> objects = [];
@@ -406,27 +407,30 @@ public sealed class VortexDatasetTests
             Assert.Equal(2, objects.Count);
             store.Reset();
             ObjectEntry second = both ? objects[1].Entry : objects[0].Entry;
-            ValueTask<ObjectLease> first = dataset.RentAsync(objects[0].Entry, ct);
-            ValueTask<ObjectLease> other = both || twice ? dataset.RentAsync(second, ct) : default;
-            await using (await first)
-            {
-                if (both || twice)
+            return await rounds.RoundsAsync(
+                async () =>
                 {
-                    await using ObjectLease _ = await other;
-                }
-            }
+                    ValueTask<ObjectLease> first = dataset.RentAsync(objects[0].Entry, ct);
+                    ValueTask<ObjectLease> other = both || twice ? dataset.RentAsync(second, ct) : default;
+                    await using (await first)
+                    {
+                        if (both || twice)
+                        {
+                            await using ObjectLease _ = await other;
+                        }
+                    }
 
-            return (store.DependentSteps, store.CountOf(ObjectOperation.Read));
+                    return (store.DependentSteps, store.CountOf(ObjectOperation.Read));
+                },
+                [round],
+                ct);
         }
 
-        (long alone, long aloneReads) = await OpenAsync(both: false, twice: false);
-        (long together, _) = await OpenAsync(both: true, twice: false);
-        (_, long twiceReads) = await OpenAsync(both: false, twice: true);
-
-        // The entry records the object's length, so an open is the read of its tail and nothing else.
-        Assert.Equal((1L, 1L), (alone, aloneReads));
-        Assert.True(together < 2 * alone, $"{together} dependent steps for two opens, {alone} for one");
-        Assert.Equal(aloneReads, twiceReads);
+        // The entry records the object's length, so an open is the read of its tail and nothing else; two opens read their
+        // tails in one round, and an object asked for twice at once is read once.
+        Assert.Equal((1L, 1L), await OpenAsync(both: false, twice: false, round: 1));
+        Assert.Equal((1L, 2L), await OpenAsync(both: true, twice: false, round: 2));
+        Assert.Equal((1L, 1L), await OpenAsync(both: false, twice: true, round: 1));
     }
 
     // The latest version is the first key a listing of commit/ yields, which a store whose listing is
