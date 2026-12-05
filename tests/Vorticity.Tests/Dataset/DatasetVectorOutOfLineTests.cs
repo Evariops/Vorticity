@@ -4,7 +4,8 @@
 // THE READS ARE HELD ELSEWHERE: the deletion-vector oracle and the change fuzzer run with every vector
 // out of line, and answer as a dataset rewriting its objects does. What these tests hold is the rest
 // of a vector's life: its entry's bytes, the commit object it keeps alive and that a repack empties,
-// a byte torn in it, and the leaf it no longer swells.
+// a byte torn in it, the leaf it no longer swells, and a read by key range, which asks whether an
+// object has rows marked before anything has read its vector.
 using System;
 using System.Buffers;
 using System.Collections.Generic;
@@ -138,6 +139,25 @@ public sealed class DatasetVectorOutOfLineTests
     }
 
     [Fact]
+    public async Task AReadByKeyRangeAsksForMarksBeforeTheVectorIsRead()
+    {
+        // The entry the delete's leaf holds names its vector by reference, on the handle that deleted as on a cold open. The
+        // key's pruning asks whether an object has rows marked before anything reads its vector, which the entry's count
+        // answers; the read itself reads the vector at its turn.
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        long[] kept = [1, 3, 5, 7, 9, .. Enumerable.Range(10, 20).Select(key => (long)key)];
+        await using MemoryObjectStore store = new MemoryObjectStore();
+        await using (VortexDataset dataset = await CreateAsync(store, Options(), ct))
+        {
+            await dataset.DeleteAsync(EveryOther(0, 10), ct);
+            Assert.Equal(kept, await KeysBelowAsync(dataset, 30, ct));
+        }
+
+        await using VortexDataset cold = await VortexDataset.OpenAsync(store, Options(), ct);
+        Assert.Equal(kept, await KeysBelowAsync(cold, 30, ct));
+    }
+
+    [Fact]
     public async Task ALeafHoldsAReferenceWhereItHeldAVector()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -212,4 +232,8 @@ public sealed class DatasetVectorOutOfLineTests
 
     private static async Task<long> RowsAsync(VortexDataset dataset, CancellationToken ct) =>
         (await dataset.Scan<ChangeRow>().ToRecordsAsync(ct).ToListAsync(ct)).Count;
+
+    /// <summary>The keys from 0 to <paramref name="end"/>, read by a filter on the key, in order.</summary>
+    private static async Task<long[]> KeysBelowAsync(VortexDataset dataset, long end, CancellationToken ct) =>
+        [.. (await dataset.Scan<ChangeRow>().Where(row => row.Key >= 0 && row.Key < end).ToRecordsAsync(ct).ToListAsync(ct)).Select(row => row.Key).Order()];
 }

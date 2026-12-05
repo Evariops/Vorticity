@@ -1185,7 +1185,8 @@ internal sealed partial class DatasetScanBuilder
     internal async ValueTask<(List<(int First, int End)> Ranges, Indexes.GranuleGrid Grid)?> KeptGranulesAsync(
         PositionedObject held, KeyPruning pruning, ReadOnlyMemory<byte> first, bool read, CancellationToken cancellationToken)
     {
-        if (!held.Entry.Deletions.IsEmpty || held.Entry.Contents is not { KeyIndex: { } index } contents)
+        // Whether rows are marked is the entry's count: the vector itself may lie in a commit object nothing has read yet.
+        if (held.Entry.HasDeletions || held.Entry.Contents is not { KeyIndex: { } index } contents)
         {
             return null;
         }
