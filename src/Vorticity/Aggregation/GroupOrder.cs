@@ -174,13 +174,37 @@ internal abstract class ColumnOrder
     /// position <c>i</c> being group <c>groups[i]</c>, read from the groups' index rather than from a
     /// column of their keys built for it: ascending, the null group last, as the column would order.
     /// </summary>
-    internal static ColumnOrder ForKeys(GroupKeys keys, Block<int> groups, int component) => new KeyOrder(keys, groups, component);
+    internal static ColumnOrder ForKeys(GroupKeys keys, Block<int> groups, int component) => new KeyOrder(keys, groups, component, descending: false, owns: false, memory: null);
 
-    private sealed class KeyOrder(GroupKeys keys, Block<int> groups, int component) : ColumnOrder([], descending: false)
+    /// <summary>
+    /// <see cref="ForKeys(GroupKeys, Block{int}, int)"/> in either direction, the null group last whichever, over a copy of
+    /// <paramref name="groups"/> the order holds until its release: the order of a key whose column has none, a list's.
+    /// </summary>
+    internal static ColumnOrder ForKeys(GroupKeys keys, ReadOnlySpan<int> groups, int component, bool descending, QueryMemory? memory)
     {
-        protected override int CompareValues(int a, int b) => keys.CompareKeys(groups[a], groups[b], component);
+        Block<int> held = Blocks.Rent<int>(memory, Math.Max(1, groups.Length), "order of a group key");
+        groups.CopyTo(held.AsSpan(0, groups.Length));
+        return new KeyOrder(keys, held, component, descending, owns: true, memory);
+    }
 
-        internal override bool TryKeys(Span<ulong> into) => keys.TryOrderKeys(groups.AsSpan(0, into.Length), component, into);
+    private sealed class KeyOrder(GroupKeys keys, Block<int> groups, int component, bool descending, bool owns, QueryMemory? memory) : ColumnOrder([], descending: false)
+    {
+        // Descending turns the values round, never the null group, which stays last whichever the direction.
+        protected override int CompareValues(int a, int b)
+        {
+            int order = keys.CompareKeys(groups[a], groups[b], component);
+            return descending && !keys.IsNullKey(groups[a], component) && !keys.IsNullKey(groups[b], component) ? -order : order;
+        }
+
+        internal override bool TryKeys(Span<ulong> into) => !descending && keys.TryOrderKeys(groups.AsSpan(0, into.Length), component, into);
+
+        internal override void Release()
+        {
+            if (owns)
+            {
+                Blocks.Return(memory, groups);
+            }
+        }
     }
 
     /// <summary>The order of <paramref name="node"/>, a canonical column of <paramref name="type"/>, held over its buffers while the arena keeps them.</summary>

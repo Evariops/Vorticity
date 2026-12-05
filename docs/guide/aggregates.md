@@ -96,6 +96,22 @@ The same query in query syntax builds the same plan:
 .As<CityDayTotal>()
 ```
 
+A list of text, binary or numbers is a key like another, alone or in a tuple. Two lists are one group when they hold the same elements in the same order, and the key comes back as the list:
+
+```csharp
+await foreach (StackTotal stack in file.Scan<Sample>()
+    .GroupBy(r => (r.Stack, r.StackFiles))
+    .OrderByDescending(g => g.Sum(r => r.Value)).Take(5_000)
+    .Select(g => (g.Key.Stack, g.Key.StackFiles, g.Sum(r => r.Value)))
+    .As<StackTotal>()
+    .ToRecordsAsync())
+
+[VortexRecord]
+public partial record struct StackTotal(ReadOnlyMemory<string> Stack, ReadOnlyMemory<string> StackFiles, long Value);
+```
+
+No column of fingerprints is needed to group stacks, and no chosen row to bring their frames back: the key is the frames. A null list is a group of its own, apart from the empty list, and `OrderBy(g => g.Key)` orders the lists element by element, a list before the lists it starts. A key of more than eight columns cannot hold a list.
+
 The result's scan is a scan like any other. A `Where` filters its batches, a `GroupBy` aggregates it
 again (the daily totals from the hourly ones), `CountAsync` and the other single answers read it, and
 a writer writes it with `writer.WriteAsync(result)`, a batch at a time.

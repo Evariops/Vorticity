@@ -699,6 +699,9 @@ internal ref struct PrefixList
         }
     }
 
+    /// <summary>Whether row <paramref name="row"/>'s list is not null.</summary>
+    internal readonly bool IsValid(int row) => _validity.IsEmpty || ((_validity[row >> 6] >> (row & 63)) & 1) != 0;
+
     /// <summary>Row <paramref name="row"/>'s first element and its count: none for a null row.</summary>
     internal readonly (int Start, int Count) Range(int row)
     {
@@ -709,6 +712,23 @@ internal ref struct PrefixList
 
         return (Read(_offsets, _offsetPType, row), Read(_sizes, _sizePType, row));
     }
+
+    /// <summary>Whether element <paramref name="element"/> is not null.</summary>
+    internal readonly bool IsElementValid(int element) =>
+        _elementValidity.IsEmpty || ((_elementValidity[element >> 6] >> (element & 63)) & 1) != 0;
+
+    /// <summary>
+    /// A word two equal elements of this batch share at best and two different ones never: a text's or a binary's view, a
+    /// number's bits. Equal elements may still have two, a text decoded twice into one buffer, a float's two zeros.
+    /// </summary>
+    internal readonly UInt128 Identity(int element) => _width switch
+    {
+        0 => _texts.ViewAt(element),
+        1 => _numbers[element],
+        2 => BinaryPrimitives.ReadUInt16LittleEndian(_numbers[(element * 2)..]),
+        4 => BinaryPrimitives.ReadUInt32LittleEndian(_numbers[(element * 4)..]),
+        _ => BinaryPrimitives.ReadUInt64LittleEndian(_numbers[(element * 8)..]),
+    };
 
     /// <summary>Whether elements <paramref name="left"/> and <paramref name="right"/> of the batch are equal: both null, or of the same bytes.</summary>
     internal readonly bool Same(int left, int right)

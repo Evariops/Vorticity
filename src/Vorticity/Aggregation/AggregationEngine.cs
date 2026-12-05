@@ -570,6 +570,7 @@ internal sealed class AggregationPlan
         3 or 4 => new PackedKeys<UInt128>(Keys, facts, account: account),
         <= 8 when Tuples && TupleLayout(memory ?? account?.Memory) is { } layout => new TupleKeys(layout, ProbeAhead, account),
         <= 8 => new PackedKeys<PackedTuple>(Keys, facts, account: account),
+        _ when Array.Find(Keys, key => key.ListElement is not null) is { } list => throw list.Unsupported("a key of more than eight columns"),
         _ => new CompositeKeys(Keys, account),
     };
 
@@ -662,6 +663,7 @@ internal sealed class AggregationPlan
             StorageKind.Uuid => new FixedKeys<UInt128>(key, sorted, probeAhead: probeAhead, account: account, aheadBytes: aheadBytes),
             StorageKind.Bool => new BoolKeys(key),
             StorageKind.Bytes => new ShortTextKeys(key, sorted, probeAhead, account, aheadBytes),
+            _ when key.ListElement is not null => new ListKeys(key, account),
             _ => throw key.Unsupported("a group key"),
         };
 }

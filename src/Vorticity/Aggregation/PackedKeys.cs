@@ -1068,6 +1068,8 @@ internal sealed class PackedKeys<TKey> : GroupKeys
 
     internal override bool Orders(int component) => _parts[component].Orders(0);
 
+    internal override bool IsNullKey(int group, int component) => _parts[component].IsNullKey(Id(_keys[group], component), 0);
+
     internal override int CompareKeys(int a, int b, int component) =>
         _parts[component].CompareKeys(Id(_keys[a], component), Id(_keys[b], component), 0);
 
