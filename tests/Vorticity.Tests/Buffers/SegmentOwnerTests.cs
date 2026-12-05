@@ -107,6 +107,9 @@ public sealed class SegmentOwnerTests
         CountingOwner owner = new CountingOwner();
         owner.Release();
         long until = Environment.TickCount64 + 200;
+        int lent = 0;
+        int refused = 0;
+        int strays = 0;
         Parallel.Invoke(
             () =>
             {
@@ -115,9 +118,11 @@ public sealed class SegmentOwnerTests
                     try
                     {
                         owner.Retain();
+                        Interlocked.Increment(ref lent);
                     }
                     catch (ObjectDisposedException)
                     {
+                        Interlocked.Increment(ref refused);
                     }
                 }
             },
@@ -131,11 +136,13 @@ public sealed class SegmentOwnerTests
                     }
                     catch (ObjectDisposedException)
                     {
+                        Interlocked.Increment(ref strays);
                     }
                 }
             });
 
-        Assert.Equal(1, owner.Frees);
+        Assert.True(lent == 0 && refused > 0, $"a freed owner lent {lent} references and refused {refused}");
+        Assert.True(owner.Frees == 1, $"freed {owner.Frees} times, {strays} stray releases refused");
         Assert.Equal(0, owner.RefCount);
     }
 

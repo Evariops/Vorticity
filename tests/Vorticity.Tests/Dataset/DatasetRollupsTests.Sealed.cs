@@ -62,7 +62,7 @@ public sealed partial class DatasetRollupsTests
     private static async Task<List<string>> CountByServiceAsync(VortexDataset dataset, bool synopses)
     {
         List<string> rows = [];
-        await using (IAsyncEnumerator<RecordBatch> batches = CountByService(dataset, synopses).Query.Batches(Ct))
+        await using (IAsyncEnumerator<RecordBatch> batches = CountByService(dataset, synopses).Query.BatchesAsync(Ct))
         {
             while (await batches.MoveNextAsync())
             {

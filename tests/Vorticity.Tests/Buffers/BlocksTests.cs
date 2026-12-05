@@ -214,21 +214,16 @@ public sealed class BlocksTests
         Assert.Equal(0, account.Held);
 
         using QueryMemory memory = new QueryMemory(new QueryMemoryBudget(1L << 40, process: null));
-        try
+        bool rented = false;
+        Exception? thrown = Record.Exception(() => rented = Blocks.TryRent<long>(memory, past, out _));
+        if (thrown is null && !rented)
         {
-            if (!Blocks.TryRent<long>(memory, past, out _))
-            {
-                // Refused before the rent, the bytes were never taken: the case this test is about did not arise.
-                Assert.Equal(0, memory.Held);
-                Assert.Skip("The machine's memory grants no 2 GiB: the budget refused the bytes before the rent.");
-            }
-
-            Assert.Fail("A block past the longest array was handed out.");
-        }
-        catch (ArgumentOutOfRangeException)
-        {
+            // Refused before the rent, the bytes were never taken: the case this test is about did not arise.
+            Assert.Equal(0, memory.Held);
+            Assert.Skip("The machine's memory grants no 2 GiB: the budget refused the bytes before the rent.");
         }
 
+        Assert.True(thrown is ArgumentOutOfRangeException, $"A block past the longest array was handed out, or the rent threw {thrown}.");
         Assert.Equal(0, memory.Held);
     }
 

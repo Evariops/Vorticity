@@ -134,11 +134,15 @@ internal sealed class BatchAsyncEnumerable : IAsyncEnumerable<RecordBatch>
     /// it is not one. The token is honoured directly, so <c>WithCancellation</c> behaves
     /// identically.
     /// </remarks>
-    public IAsyncEnumerator<RecordBatch> GetAsyncEnumerator(CancellationToken cancellationToken = default) =>
-        Keyed(new BatchAsyncEnumerator(
+    public IAsyncEnumerator<RecordBatch> GetAsyncEnumerator(CancellationToken cancellationToken = default)
+    {
+        BatchAsyncEnumerator enumerator = new(
             _file, _tree, _read, _keep, _schema, _plan, Lanes, WindowFor(_take), _filter, _take, live: null, _metrics,
             cancellationToken, reverse: _reverse, compact: Compact, keepEncodings: KeepEncodings, sinkDecodes: SinkDecodes,
-            readAhead: ReadsAhead, account: Account, decoders: Decoders, handover: Handover));
+            readAhead: ReadsAhead, account: Account, decoders: Decoders, handover: Handover);
+        TellKeys(enumerator);
+        return enumerator;
+    }
 
     /// <summary>
     /// The chunks of the variant columns the scan reads through some shredded keys alone; null when it
@@ -158,10 +162,8 @@ internal sealed class BatchAsyncEnumerable : IAsyncEnumerable<RecordBatch>
     /// </summary>
     internal Indexes.GranuleGeometry? Granules { get; set; }
 
-    // An enumerator is never awaited, so the Async suffix VSTHRD200 asks of what returns one does not apply.
-#pragma warning disable VSTHRD200
-    /// <summary>The enumerator, its lanes told which chunks of variants they read by keys, and which chunks' geometry they know.</summary>
-    private BatchAsyncEnumerator Keyed(BatchAsyncEnumerator enumerator)
+    /// <summary>Tells the lanes of <paramref name="enumerator"/> which chunks of variants they read by keys, and which chunks' geometry they know.</summary>
+    private void TellKeys(BatchAsyncEnumerator enumerator)
     {
         if (VariantKeys is { } keys)
         {
@@ -177,10 +179,7 @@ internal sealed class BatchAsyncEnumerable : IAsyncEnumerable<RecordBatch>
         {
             enumerator.Granules = geometry;
         }
-
-        return enumerator;
     }
-#pragma warning restore VSTHRD200
 
     /// <summary>Batches decoded ahead of the consumer, on lanes of their own; or, below zero, <see cref="ReadsAhead"/>.</summary>
     internal int Prefetch { get; init; }
@@ -253,18 +252,19 @@ internal sealed class BatchAsyncEnumerable : IAsyncEnumerable<RecordBatch>
     /// </summary>
     private const int TakeWindowPerLane = 3;
 
-    // An enumerator is never awaited, so the Async suffix VSTHRD200 asks of what returns one does not apply.
-#pragma warning disable VSTHRD200
     /// <summary>Starts a scan that reads only the splits <paramref name="live"/> keeps.</summary>
     /// <param name="live">The mask of live blocks the pruning pass refined, or null for every block.</param>
     /// <param name="cancellationToken">Cancels at batch boundaries.</param>
     /// <param name="zones">The zone maps that pass read, which prove some splits whole; or null.</param>
-    internal IAsyncEnumerator<RecordBatch> GetAsyncEnumerator(
-        BlockMask? live, CancellationToken cancellationToken, ZonePruner? zones = null) =>
-        Keyed(new BatchAsyncEnumerator(
+    internal IAsyncEnumerator<RecordBatch> ScanAsync(BlockMask? live, CancellationToken cancellationToken, ZonePruner? zones = null)
+    {
+        BatchAsyncEnumerator enumerator = new(
             _file, _tree, _read, _keep, _schema, _plan, Lanes, WindowFor(_take), _filter, _take, live, _metrics,
             cancellationToken, reverse: _reverse, compact: Compact, keepEncodings: KeepEncodings, sinkDecodes: SinkDecodes,
-            zones: zones, widenRows: WidenRows, readAhead: ReadsAhead, account: Account, decoders: Decoders, handover: Handover));
+            zones: zones, widenRows: WidenRows, readAhead: ReadsAhead, account: Account, decoders: Decoders, handover: Handover);
+        TellKeys(enumerator);
+        return enumerator;
+    }
 
     /// <summary>
     /// The most rows a run of zones the zone maps prove whole is read in as one batch, rather than
@@ -281,13 +281,15 @@ internal sealed class BatchAsyncEnumerable : IAsyncEnumerable<RecordBatch>
     /// <param name="live">The mask of live blocks, or null.</param>
     /// <param name="proven">The rows the filter selects.</param>
     /// <param name="cancellationToken">Cancels at batch boundaries.</param>
-    internal IAsyncEnumerator<RecordBatch> GetAsyncEnumerator(
-        BlockMask? live, RowSelection proven, CancellationToken cancellationToken) =>
-        Keyed(new BatchAsyncEnumerator(
+    internal IAsyncEnumerator<RecordBatch> ScanAsync(BlockMask? live, RowSelection proven, CancellationToken cancellationToken)
+    {
+        BatchAsyncEnumerator enumerator = new(
             _file, _tree, _read, _keep, _schema, _plan, Lanes, WindowFor(proven), _filter, proven, live, _metrics,
             cancellationToken, filterProven: true, reverse: _reverse, keepEncodings: KeepEncodings, sinkDecodes: SinkDecodes,
-            readAhead: ReadsAhead, account: Account, decoders: Decoders, handover: Handover));
-#pragma warning restore VSTHRD200
+            readAhead: ReadsAhead, account: Account, decoders: Decoders, handover: Handover);
+        TellKeys(enumerator);
+        return enumerator;
+    }
 
     /// <summary>Whether the scan already has a take of the caller's.</summary>
     internal bool HasTake => _take is not null;
@@ -959,15 +961,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
             // the set registered and ready to retry, per ISegmentSource), so the next batch
             // registers on top of them and issues one coalesced read covering a superset of the
             // split it is actually reading.
-            try
-            {
-                lane.Context.ResetBatch();
-            }
-            catch
-            {
-                // The I/O failure is what the caller needs to see, not a release failure behind it.
-            }
-
+            lane.Context.ResetBatch();
             throw;
         }
 
@@ -1101,20 +1095,12 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         catch
         {
             _segments.Abandon(lane.Sequence);
-            try
-            {
-                lane.Context.ResetBatch();
-            }
-            catch
-            {
-                // The read's failure is what the caller needs to see, not a release failure behind it.
-            }
-
+            lane.Context.ResetBatch();
             throw;
         }
     }
 
-    /// <summary>The reads still in flight awaited, their failures dropped, and every lane released.</summary>
+    /// <summary>The reads still in flight awaited, their failures counted, and every lane released.</summary>
     private async Task DisposeAheadAsync(AheadReads ahead)
     {
         ReleaseCurrent();
@@ -1124,12 +1110,15 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
             try
             {
                 await read.ConfigureAwait(false);
-                lane.Context.ResetBatch();
             }
-            catch (Exception failure) when (VortexTelemetry.LetsGo(failure, "scan.read_ahead"))
+            catch (Exception failure) when (failure is not OutOfMemoryException)
             {
-                // Disposal must not throw, and a read nobody waits for has no one to report to.
+                // A read nobody waits for has no one to report to, and its own failure reset its lane.
+                VortexTelemetry.LetGo(failure, "scan.read_ahead");
+                continue;
             }
+
+            lane.Context.ResetBatch();
         }
 
         DisposeLanes();
@@ -3640,15 +3629,9 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
                 continue;
             }
 
-            try
-            {
-                await lane.Completion.ConfigureAwait(false);
-            }
-            catch (Exception failure) when (VortexTelemetry.LetsGo(failure, "scan.split"))
-            {
-                // Disposal must not throw, and an abandoned split's failure has no one to report to.
-            }
-
+            // An abandoned split's failure has no one to report to: it is counted.
+            await lane.Ended.ConfigureAwait(false);
+            VortexTelemetry.Ended(lane.Failure, "scan.split");
             lane.Running = false;
             Unbind(lane);
             lane.Context.ResetBatch();
@@ -4119,6 +4102,12 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
 
         /// <summary>The split in flight, to be awaited once.</summary>
         internal ValueTask<int> Completion => _done!.ResultAsync();
+
+        /// <summary>The end of the split in flight, which the scan gave up, to be awaited once: it never throws.</summary>
+        internal ValueTask Ended => _done!.EndedAsync();
+
+        /// <summary>The failure the split in flight ended with, read once <see cref="Ended"/> completed; null for none.</summary>
+        internal Exception? Failure => _done!.Failure;
 
         /// <summary>Gives the lane the split in <see cref="Rows"/>, starting its loop with the first one.</summary>
         internal void Assign(BatchAsyncEnumerator owner)

@@ -27,17 +27,8 @@ public sealed class SealedIndexTests : IDisposable
 
     public SealedIndexTests() => Directory.CreateDirectory(_directory);
 
-    public void Dispose()
-    {
-        try
-        {
-            Directory.Delete(_directory, recursive: true);
-        }
-        catch (IOException)
-        {
-            // A test failure must not be masked by a cleanup failure.
-        }
-    }
+    // A test failure must not be masked by a cleanup failure.
+    public void Dispose() => Refusals.DeleteDirectory(_directory);
 
     [Fact]
     public async Task ASealedFileIsIndexedInPlaceAsAnEpoch()

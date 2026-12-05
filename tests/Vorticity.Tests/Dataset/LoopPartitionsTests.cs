@@ -67,16 +67,13 @@ public sealed partial class LoopPartitionsTests
 
         try
         {
-            for (int wait = 0; wait < 2_000; wait++)
-            {
-                await dataset.RefreshAsync(Ct);
-                if ((await dataset.PlanCompactionAsync(cancellationToken: Ct)).Job is null)
+            await Eventually.HoldsAsync(
+                async () =>
                 {
-                    break;
-                }
-
-                await Task.Delay(5, Ct);
-            }
+                    await dataset.RefreshAsync(Ct);
+                    return (await dataset.PlanCompactionAsync(cancellationToken: Ct)).Job is null;
+                },
+                Ct);
         }
         finally
         {

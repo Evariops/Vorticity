@@ -10,14 +10,14 @@ using Vorticity.IO;
 namespace Vorticity.Dataset;
 
 /// <summary>
-/// An <see cref="IObjectStore"/> in memory, with injectable latency and faults. Thread-safe: one
-/// lock over a sorted map, never held across an await.
+/// An <see cref="IObjectStore"/> in memory, with injectable faults, that answers at once. Thread-safe:
+/// one lock over a sorted map, never held across an await.
 /// </summary>
 /// <remarks>
 /// Public on purpose, as a test double for an application's own tests: its hooks
-/// (<see cref="Fails"/>, <see cref="CrashesAfterPut"/>, <see cref="Latency"/>, <see cref="RetainFor"/>)
-/// exercise the error paths a real store reaches rarely. It holds every object in the managed heap
-/// and is not meant to serve data.
+/// (<see cref="Fails"/>, <see cref="CrashesAfterPut"/>, <see cref="RetainFor"/>) exercise the error
+/// paths a real store reaches rarely. A latency is a store wrapped around it, whose operations wait
+/// before they forward. It holds every object in the managed heap and is not meant to serve data.
 /// </remarks>
 public sealed class MemoryObjectStore : IObjectStore
 {
@@ -37,13 +37,6 @@ public sealed class MemoryObjectStore : IObjectStore
     /// (<see cref="ObjectHead.LastModified"/>). The system's by default.
     /// </summary>
     public TimeProvider TimeProvider { get; set; } = TimeProvider.System;
-
-    /// <summary>
-    /// The delay every operation waits before doing anything, zero by default. It is per operation,
-    /// and per page of a listing, so operations issued together overlap and the wall clock measures
-    /// the depth of the dependent chain rather than the request count.
-    /// </summary>
-    public TimeSpan Latency { get; set; }
 
     /// <summary>
     /// Asked before every operation, with the key or the prefix it acts on; when it returns true the
@@ -275,11 +268,7 @@ public sealed class MemoryObjectStore : IObjectStore
             ObjectKey.Check(key);
         }
 
-        await DelayAsync(cancellationToken).ConfigureAwait(false);
-        foreach (string key in keys)
-        {
-            Check(ObjectOperation.Delete, key);
-        }
+        await StartAsync(ObjectOperation.Delete, keys, cancellationToken).ConfigureAwait(false);
 
         lock (_gate)
         {
@@ -358,21 +347,34 @@ public sealed class MemoryObjectStore : IObjectStore
         return ValueTask.CompletedTask;
     }
 
-    /// <summary>The latency and the failure injection, in that order, before any operation's work.</summary>
-    private async ValueTask StartAsync(ObjectOperation operation, string key, CancellationToken cancellationToken)
+    /// <summary>
+    /// The failure injection, before any operation's work. The store answers at once: the task comes back done, and what
+    /// the checks throw is the operation's own task's, as it is for a store that answers over a network.
+    /// </summary>
+    private ValueTask StartAsync(ObjectOperation operation, string key, CancellationToken cancellationToken)
     {
-        await DelayAsync(cancellationToken).ConfigureAwait(false);
+        CheckOpen(cancellationToken);
         Check(operation, key);
+        return ValueTask.CompletedTask;
     }
 
-    private async ValueTask DelayAsync(CancellationToken cancellationToken)
+    /// <summary>The failure injection before a batch's work, each key asked in turn (<see cref="StartAsync(ObjectOperation, string, CancellationToken)"/>).</summary>
+    private ValueTask StartAsync(ObjectOperation operation, IReadOnlyList<string> keys, CancellationToken cancellationToken)
+    {
+        CheckOpen(cancellationToken);
+        foreach (string key in keys)
+        {
+            Check(operation, key);
+        }
+
+        return ValueTask.CompletedTask;
+    }
+
+    /// <summary>The store open, and the caller's token not cancelled.</summary>
+    private void CheckOpen(CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
         cancellationToken.ThrowIfCancellationRequested();
-        if (Latency > TimeSpan.Zero)
-        {
-            await Task.Delay(Latency, cancellationToken).ConfigureAwait(false);
-        }
     }
 
     private void Check(ObjectOperation operation, string key)

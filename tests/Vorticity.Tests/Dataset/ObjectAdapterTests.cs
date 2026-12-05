@@ -315,7 +315,7 @@ public sealed class ObjectAdapterTests
             await writer.CompleteAsync(default);
         }
 
-        Assert.Equal(PutOutcome.Created, await sink.CommitAsync(default));
+        Assert.Equal(PutOutcome.Created, await sink.Pending.CommitAsync(default));
     }
 
     [Theory]
@@ -362,7 +362,7 @@ public sealed class ObjectAdapterTests
             await sink.WriteAsync(new byte[128], ct);
             await sink.FlushAsync(ct);
             Assert.Equal(128, sink.Position);
-            Assert.False(sink.IsCommitted);
+            Assert.False(sink.Pending.IsCommitted);
         }
 
         Assert.Null(await store.HeadAsync("data/abandoned", ct));
@@ -385,14 +385,14 @@ public sealed class ObjectAdapterTests
         }
 
         Assert.Equal(expected.Length, sink.Position);
-        await using (Vorticity.IO.ISegmentSource content = sink.Content())
+        await using (Vorticity.IO.ISegmentSource content = sink.Pending.Content())
         {
             using Vorticity.IO.SegmentLease lease = await content.ReadAsync(new Vorticity.IO.SegmentRange(100_000, 900_000), ct);
             Assert.False(lease.IsContiguous);
             Assert.True(System.Buffers.BuffersExtensions.ToArray(lease.Bytes).AsSpan().SequenceEqual(expected.AsSpan(100_000, 900_000)));
         }
 
-        Assert.Equal(PutOutcome.Created, await sink.CommitAsync(ct));
+        Assert.Equal(PutOutcome.Created, await sink.Pending.CommitAsync(ct));
         using ObjectRange stored = await store.GetRangeAsync("data/chunked", 0, expected.Length, ct);
         Assert.True(stored.Contiguous().Span.SequenceEqual(expected));
     }
@@ -410,31 +410,63 @@ public sealed class ObjectAdapterTests
         for (int at = 0, piece = 1; at < expected.Length; at += piece, piece = (piece * 7 % 100_003) + 1)
         {
             await sink.WriteAsync(expected.AsMemory(at, Math.Min(piece, expected.Length - at)), ct);
-            Assert.True(sink.HeldBytes <= 64 << 10, $"{sink.HeldBytes} bytes held at {at}");
+            Assert.True(sink.Pending.HeldBytes <= 64 << 10, $"{sink.Pending.HeldBytes} bytes held at {at}");
         }
 
-        Assert.True(sink.IsStreamed);
-        Assert.Throws<InvalidOperationException>(() => sink.Content());
-        Assert.Equal(System.IO.Hashing.XxHash128.HashToUInt128(expected), sink.ContentHash);
-        Assert.Equal(PutOutcome.Created, await sink.CommitAsync(ct));
-        Assert.Equal(expected.Length, sink.StoredLength);
+        Assert.True(sink.Pending.IsStreamed);
+        Assert.Throws<InvalidOperationException>(() => sink.Pending.Content());
+        Assert.Equal(System.IO.Hashing.XxHash128.HashToUInt128(expected), sink.Pending.ContentHash);
+        Assert.Equal(PutOutcome.Created, await sink.Pending.CommitAsync(ct));
+        Assert.Equal(expected.Length, sink.Pending.StoredLength);
         using ObjectRange stored = await store.GetRangeAsync("data/streamed", 0, expected.Length, ct);
         Assert.True(stored.Contiguous().Span.SequenceEqual(expected));
     }
 
     [Fact]
-    public async Task AStreamedSinkGivenUpLeavesNoObject()
+    public async Task AStreamedSinkGivenUpLeavesNoObjectAndNoPutRunning()
     {
+        // The put of a streamed object reads its pipe until the object is given up, which stops it: once the giving up
+        // returns, the put has ended, and nothing of it runs into memory given back.
         CancellationToken ct = TestContext.Current.CancellationToken;
-        await using MemoryObjectStore store = new MemoryObjectStore();
+        await using MemoryObjectStore inner = new MemoryObjectStore();
+        await using PutsRunning store = new PutsRunning(inner);
         await using (ObjectSegmentSink sink = new ObjectSegmentSink(store, "data/given-up", streamedFrom: 64 << 10))
         {
             await sink.WriteAsync(new byte[200_000], ct);
-            Assert.True(sink.IsStreamed);
-            sink.Discard();
+            Assert.True(sink.Pending.IsStreamed);
+
+            // The put starts beside the writer, once it left the writer's thread.
+            await store.Started.WaitAsync(Eventually.Patience, ct);
+            await sink.Pending.DiscardAsync();
+            Assert.Equal(0, store.Running);
         }
 
-        Assert.Null(await store.HeadAsync("data/given-up", ct));
+        Assert.Null(await inner.HeadAsync("data/given-up", ct));
+    }
+
+    /// <summary>A store that counts its puts still running, and says when the first one started.</summary>
+    private sealed class PutsRunning(IObjectStore inner) : ForwardingStore(inner)
+    {
+        private readonly TaskCompletionSource _started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _running;
+
+        internal int Running => Volatile.Read(ref _running);
+
+        internal Task Started => _started.Task;
+
+        public override async ValueTask<PutOutcome> PutAsync(string key, System.IO.Pipelines.PipeReader content, long length, PutCondition condition, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _running);
+            _started.TrySetResult();
+            try
+            {
+                return await Inner.PutAsync(key, content, length, condition, cancellationToken);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _running);
+            }
+        }
     }
 
     [Fact]
@@ -446,7 +478,7 @@ public sealed class ObjectAdapterTests
 
         await using ObjectSegmentSink sink = new ObjectSegmentSink(store, "data/taken");
         await sink.WriteAsync(new byte[] { 9, 9 }, ct);
-        Assert.Equal(PutOutcome.Exists, await sink.CommitAsync(ct));
+        Assert.Equal(PutOutcome.Exists, await sink.Pending.CommitAsync(ct));
 
         ObjectHead head = Assert.NotNull(await store.HeadAsync("data/taken", ct));
         Assert.Equal(3, head.Length);
@@ -533,7 +565,7 @@ public sealed class ObjectAdapterTests
             await writer.CompleteAsync(default);
         }
 
-        Assert.Equal(PutOutcome.Created, await sink.CommitAsync(default));
+        Assert.Equal(PutOutcome.Created, await sink.Pending.CommitAsync(default));
         return sink.Position;
     }
 

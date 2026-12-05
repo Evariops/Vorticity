@@ -228,16 +228,11 @@ public sealed class DegreeOfParallelismTests
         return rows;
     }
 
-    /// <summary>The reads served since <paramref name="since"/>, once they reach <paramref name="expected"/> or ten seconds pass.</summary>
+    /// <summary>The reads served since <paramref name="since"/>, once they reach <paramref name="expected"/> or the patience runs out.</summary>
     private static async Task<int> ReadsReachingAsync(
         OverlapCountingSource source, int since, int expected, CancellationToken cancellationToken)
     {
-        long deadline = Environment.TickCount64 + 10_000;
-        while (source.Served - since < expected && Environment.TickCount64 < deadline)
-        {
-            await Task.Delay(5, cancellationToken);
-        }
-
+        await Eventually.HoldsAsync(() => source.Served - since >= expected, cancellationToken);
         return source.Served - since;
     }
 

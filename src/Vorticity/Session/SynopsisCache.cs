@@ -203,36 +203,67 @@ public sealed class SynopsisCache : IAsyncDisposable
     /// <param name="dataCapacityBytes">The bytes of data it keeps at most, beside the regions; 0 keeps none.</param>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="capacityBytes"/> is not positive, or <paramref name="dataCapacityBytes"/> is negative.</exception>
     /// <exception cref="InvalidOperationException">Another cache, in this process or another, owns the directory.</exception>
+    /// <exception cref="IOException">The system refused to create the directory or to open its lock, for another reason than a cache that holds it.</exception>
     public SynopsisCache(string directory, long capacityBytes, long dataCapacityBytes)
-        : this(directory, capacityBytes, dataCapacityBytes, root: null, rootLock: null)
+        : this(directory, capacityBytes, dataCapacityBytes, root: null, rootLock: null, OwnedLock(directory, capacityBytes, dataCapacityBytes))
     {
     }
 
-    private SynopsisCache(string directory, long capacityBytes, long dataCapacityBytes, string? root, FileStream? rootLock)
+    /// <summary>A cache of <paramref name="directory"/>, whose lock <paramref name="ownLock"/> it took alone, and keeps until it is disposed.</summary>
+    private SynopsisCache(string directory, long capacityBytes, long dataCapacityBytes, string? root, FileStream? rootLock, FileStream ownLock)
     {
-        ArgumentException.ThrowIfNullOrEmpty(directory);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacityBytes);
-        ArgumentOutOfRangeException.ThrowIfNegative(dataCapacityBytes);
         Directory = Path.GetFullPath(directory);
         CapacityBytes = capacityBytes;
         _regions = new Tier(capacityBytes);
         _data = new Tier(dataCapacityBytes);
-        CreateOwnedDirectory(Directory);
-        try
-        {
-            _lock = new FileStream(Path.Combine(Directory, LockName), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-        }
-        catch (IOException cause)
-        {
-            throw new InvalidOperationException($"The synopsis cache directory '{Directory}' is owned by another cache.", cause);
-        }
-
+        _lock = ownLock;
         _root = root;
         _rootLock = rootLock;
-        Walk();
-        if (root is not null)
+        try
         {
-            ListPeers();
+            Walk();
+            if (root is not null)
+            {
+                ListPeers();
+            }
+        }
+        catch
+        {
+            // A cache that did not open owns nothing: its directory goes back to whoever takes it next.
+            ownLock.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// The lock of <paramref name="directory"/>, created with the directory if it does not exist, held alone: what makes it one
+    /// cache's, the arguments of that cache checked first.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">Another cache holds the directory.</exception>
+    private static FileStream OwnedLock(string directory, long capacityBytes, long dataCapacityBytes)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(directory);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacityBytes);
+        ArgumentOutOfRangeException.ThrowIfNegative(dataCapacityBytes);
+        string full = Path.GetFullPath(directory);
+        return TryLock(full) ?? throw new InvalidOperationException($"The synopsis cache directory '{full}' is owned by another cache.");
+    }
+
+    /// <summary>
+    /// Creates <paramref name="directory"/> if it does not exist and takes its lock alone; null when another cache holds it. Any
+    /// other refusal of the system, a disk full, no descriptor left, a directory that may not be written, goes on with its cause.
+    /// </summary>
+    private static FileStream? TryLock(string directory)
+    {
+        CreateOwnedDirectory(directory);
+        try
+        {
+            return new FileStream(Path.Combine(directory, LockName), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        }
+        catch (IOException held) when (IO.FileLocks.HeldByAnother(held))
+        {
+            // Another cache, of this process or another, holds the directory.
+            return null;
         }
     }
 
@@ -267,6 +298,7 @@ public sealed class SynopsisCache : IAsyncDisposable
     /// <returns>The cache; its <see cref="Directory"/> is the directory it took, which it owns while it is open.</returns>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="capacityBytes"/> is not positive, or <paramref name="dataCapacityBytes"/> is negative.</exception>
     /// <exception cref="InvalidOperationException">A cache of its own owns the root, or 64 caches share it already.</exception>
+    /// <exception cref="IOException">The system refused to create a directory or to open a lock, for another reason than a cache that holds it.</exception>
     public static SynopsisCache OpenShared(string root, long capacityBytes, long dataCapacityBytes)
     {
         ArgumentException.ThrowIfNullOrEmpty(root);
@@ -281,21 +313,28 @@ public sealed class SynopsisCache : IAsyncDisposable
         {
             rootLock = new FileStream(Path.Combine(full, LockName), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
         }
-        catch (IOException cause)
+        catch (IOException held) when (IO.FileLocks.HeldByAnother(held))
         {
-            throw new InvalidOperationException($"The synopsis cache directory '{full}' is owned by a cache of its own.", cause);
+            throw new InvalidOperationException($"The synopsis cache directory '{full}' is owned by a cache of its own.", held);
         }
 
-        for (int slot = 0; slot < MaxSlots; slot++)
+        // The first directory no other cache holds. A failure to lock one for another reason, a disk full, no descriptor
+        // left, stops the search at once with its cause rather than try the 63 others.
+        try
         {
-            try
+            for (int slot = 0; slot < MaxSlots; slot++)
             {
-                return new SynopsisCache(Path.Combine(full, SlotPrefix + slot.ToString(CultureInfo.InvariantCulture)), capacityBytes, dataCapacityBytes, full, rootLock);
+                string directory = Path.Combine(full, SlotPrefix + slot.ToString(CultureInfo.InvariantCulture));
+                if (TryLock(directory) is { } ownLock)
+                {
+                    return new SynopsisCache(directory, capacityBytes, dataCapacityBytes, full, rootLock, ownLock);
+                }
             }
-            catch (InvalidOperationException)
-            {
-                // Another cache holds this directory: the next one.
-            }
+        }
+        catch
+        {
+            rootLock.Dispose();
+            throw;
         }
 
         rootLock.Dispose();
@@ -1848,8 +1887,10 @@ public sealed class SynopsisCache : IAsyncDisposable
                     return kept;
                 }
             }
-            catch (IOException)
+            catch (IOException unread)
             {
+                // A file of another cache's the system would not measure: the next directory is asked, and the refusal counted.
+                VortexTelemetry.LetGo(unread, "synopsis.peers");
             }
             finally
             {
@@ -1894,11 +1935,10 @@ public sealed class SynopsisCache : IAsyncDisposable
 
             Volatile.Write(ref _peers, [.. peers]);
         }
-        catch (IOException)
+        catch (Exception refused) when (refused is IOException or UnauthorizedAccessException)
         {
-        }
-        catch (UnauthorizedAccessException)
-        {
+            // The last listing stands: the caches beside this one are read as they were, and the refusal counted.
+            VortexTelemetry.LetGo(refused, "synopsis.peers");
         }
 
         Volatile.Write(ref _peersListed, Environment.TickCount64);
@@ -2564,10 +2604,8 @@ public sealed class SynopsisCache : IAsyncDisposable
             set => Volatile.Write(ref MapField, value);
         }
 
-        /// <summary>What <see cref="Map"/> keeps, read without the gate (<see cref="LeaseMap"/>).</summary>
-#pragma warning disable SA1401 // A field, for Volatile.Read without the gate.
+        /// <summary>What <see cref="Map"/> keeps, read without the gate (<see cref="LeaseMap"/>): a field, for <see cref="Volatile.Read{T}(ref readonly T)"/>.</summary>
         internal IO.MappedFileOwner? MapField;
-#pragma warning restore SA1401
 
         /// <summary>The mapping whose bytes a read found to hold their region's checksum; null before one did.</summary>
         internal IO.MappedFileOwner? Verified { get; set; }

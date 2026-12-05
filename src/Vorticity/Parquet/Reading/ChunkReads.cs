@@ -106,9 +106,10 @@ internal static class ChunkReads
             {
                 locations[leaves[i]] = OffsetIndex.Read(requests.GetBuffer(slots[i]).Span, rows);
             }
-            catch (ParquetFormatException)
+            catch (ParquetFormatException untrusted)
             {
-                // An index the reader may not trust: its chunk is read whole, as without one.
+                // An index the reader may not trust: its chunk is read whole, as without one, and the writer's fault counted.
+                VortexTelemetry.LetGo(untrusted, "parquet.offset_index");
             }
         }
     }

@@ -201,26 +201,27 @@ internal static class DatasetVacuum
         const long OpenedAheadBytes = 32L * CommitFormat.OpenBytes;
         List<ulong> order = [.. retained];
         order.Reverse();
-        Task<CommitObject>?[] opening = new Task<CommitObject>?[order.Count];
-        long inFlight = 0;
-        int next = 0;
-        try
+        // The commits opened ahead and not yet marked when the marking fails are called off and awaited, their failures counted:
+        // the vacuum fails with no request of its own still in flight. The window is bounded by the bytes in flight, not by
+        // a count: it holds a place for every version.
+        Ahead<ulong, CommitObject?> opening = new(order.Count, "dataset.vacuum_read_ahead", cancellationToken);
+        await using (opening.ConfigureAwait(false))
         {
+            long inFlight = 0;
+            int next = 0;
             for (int at = 0; at < order.Count; at++)
             {
                 while (next < order.Count && (next == at || inFlight + WeightOf(order[next]) <= OpenedAheadBytes))
                 {
+                    // The latest, when its open held it whole, is the head in hand: its turn opens nothing, a value task done.
                     ulong ahead = order[next];
-                    opening[next] = ahead == latest && WeightOf(ahead) <= CommitFormat.OpenBytes
-                        ? null
-                        : CommitObject.OpenWholeAsync(store, CommitKey.For(ahead), WeightOf(ahead), cancellationToken).AsTask();
+                    opening.Begin(ahead, ahead == latest && WeightOf(ahead) <= CommitFormat.OpenBytes ? default : OpenWholeAsync(ahead, opening.Token));
                     inFlight += WeightOf(ahead);
                     next++;
                 }
 
-                ulong version = order[at];
-                CommitObject commit = opening[at] is { } open ? await open.ConfigureAwait(false) : head;
-                opening[at] = null;
+                (ulong version, CommitObject? opened) = await opening.NextAsync().ConfigureAwait(false);
+                CommitObject commit = opened ?? head;
                 inFlight -= WeightOf(version);
                 pages.Open(version, commit);
                 DatasetLevels trees = DatasetLevels.Of(commit.Header);
@@ -243,22 +244,6 @@ internal static class DatasetVacuum
                 mostInHand = Math.Max(mostInHand, pages.InHand);
                 pages.Release();
             }
-        }
-        catch (Exception)
-        {
-            // The commits opened ahead and not yet marked, the batch's that failed, are waited for, their failures observed:
-            // the vacuum fails with no request of its own still in flight.
-            List<Task> pending = [];
-            foreach (Task<CommitObject>? open in opening)
-            {
-                if (open is not null)
-                {
-                    pending.Add(open);
-                }
-            }
-
-            await Task.WhenAll(pending).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            throw;
         }
 
         List<string> deleted = [];
@@ -317,52 +302,40 @@ internal static class DatasetVacuum
             }
         }
 
+        // Where each judged version's pages start, read 32 at a time; those still in flight when one fails are called off,
+        // awaited and counted. A start in hand reads nothing: its turn holds none, a value task done.
         const int StartsAtOnce = 32;
         List<ulong> sparse = [];
-        Task<long>?[] reading = new Task<long>?[Math.Min(judged.Count, StartsAtOnce)];
-        for (int from = 0; from < judged.Count; from += reading.Length)
+        int width = Math.Clamp(judged.Count, 1, StartsAtOnce);
+        Ahead<int, long?> reading = new(width, "dataset.vacuum_read_ahead", cancellationToken);
+        await using (reading.ConfigureAwait(false))
         {
-            int count = Math.Min(reading.Length, judged.Count - from);
-            for (int i = 0; i < count; i++)
+            for (int from = 0; from < judged.Count; from += width)
             {
-                ulong version = judged[from + i].Version;
-                reading[i] = pages.TryGetStart(version, out _)
-                    ? null
-                    : CommitObject.PagesStartAsync(store, CommitKey.For(version), cancellationToken).AsTask();
-            }
-
-            try
-            {
+                int count = Math.Min(width, judged.Count - from);
                 for (int i = 0; i < count; i++)
                 {
-                    (ulong version, long bytes, long length) = judged[from + i];
+                    ulong version = judged[from + i].Version;
+                    reading.Begin(from + i, pages.TryGetStart(version, out _) ? default : StartAsync(version, reading.Token));
+                }
+
+                for (int i = 0; i < count; i++)
+                {
+                    (int at, long? read) = await reading.NextAsync().ConfigureAwait(false);
+                    (ulong version, long bytes, long length) = judged[at];
                     pages.TryGetStart(version, out long start);
-#pragma warning disable VSTHRD003 // The read was started just above, for this version.
-                    start = reading[i] is { } read ? await read.ConfigureAwait(false) : start;
-#pragma warning restore VSTHRD003
-                    reading[i] = null;
-                    long body = length - start;
+                    long body = length - (read ?? start);
                     if (body > 0 && (double)bytes / body < options.RepackBelow)
                     {
                         sparse.Add(version);
                     }
                 }
             }
-            catch (Exception)
-            {
-                List<Task> pending = [];
-                foreach (Task<long>? read in reading)
-                {
-                    if (read is not null)
-                    {
-                        pending.Add(read);
-                    }
-                }
-
-                await Task.WhenAll(pending).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-                throw;
-            }
         }
+
+        // Where a version's pages start, read from its commit object's head.
+        async ValueTask<long?> StartAsync(ulong version, CancellationToken token) =>
+            await CommitObject.PagesStartAsync(store, CommitKey.For(version), token).ConfigureAwait(false);
 
         sparse.Sort();
         return new VacuumResult
@@ -379,8 +352,8 @@ internal static class DatasetVacuum
             Sparse = sparse,
         };
 
-        // A page's read, started by the walk of its parent, side by side with its siblings', or started here.
-        async ValueTask MarkAsync(PageReference reference, int depth, Leaves leaves = Leaves.Objects, Task<ReadOnlyMemory<byte>>? read = null)
+        // A page, read by the walk of its parent side by side with its siblings, or read here.
+        async ValueTask MarkAsync(PageReference reference, int depth, Leaves leaves = Leaves.Objects, ReadOnlyMemory<byte>? read = null)
         {
             if (!reference.Exists || !seen.Add(reference))
             {
@@ -389,11 +362,7 @@ internal static class DatasetVacuum
 
             markedCommits.Add(reference.Version);
             live[reference.Version] = live.GetValueOrDefault(reference.Version) + reference.Length;
-#pragma warning disable VSTHRD003 // The read was started by this walk, at the page's parent.
-            ReadOnlyMemory<byte> page = read is not null
-                ? await read.ConfigureAwait(false)
-                : await pages.ReadPageAsync(reference, cancellationToken).ConfigureAwait(false);
-#pragma warning restore VSTHRD003
+            ReadOnlyMemory<byte> page = read ?? await pages.ReadPageAsync(reference, cancellationToken).ConfigureAwait(false);
             if (depth == 1 && leaves == Leaves.Rollups)
             {
                 foreach (TreeEntry leaf in TreePage.ReadLeaf(page))
@@ -459,44 +428,38 @@ internal static class DatasetVacuum
             // whole is in hand. Where a version's pages start, which a page's read needs, is learned first for the window's
             // versions this source does not know, side by side and once a version: read with each page, every sibling of that
             // version would ask for it again, and read in turn, each would wait for the one before.
+            // The window's reads still in flight when a mark fails are called off and awaited, their failures counted.
             IReadOnlyList<InternalEntry> children = TreePage.ReadInternal(page);
-            Task<ReadOnlyMemory<byte>>?[] window = new Task<ReadOnlyMemory<byte>>?[Math.Min(children.Count, DatasetTree.PrefetchWindow)];
-            for (int from = 0; from < children.Count; from += window.Length)
+            int width = Math.Min(children.Count, DatasetTree.PrefetchWindow);
+            Ahead<int, ReadOnlyMemory<byte>?> window = new(width, "dataset.vacuum_read_ahead", cancellationToken);
+            await using System.Runtime.CompilerServices.ConfiguredAsyncDisposable windowEnds = window.ConfigureAwait(false);
+            for (int from = 0; from < children.Count; from += width)
             {
-                int count = Math.Min(window.Length, children.Count - from);
+                int count = Math.Min(width, children.Count - from);
                 await LearnStartsAsync(children, from, count).ConfigureAwait(false);
                 for (int i = 0; i < count; i++)
                 {
+                    // A page in hand or walked already is read by nobody: its turn holds no page, a value task done.
                     PageReference child = children[from + i].Child;
-                    window[i] = Unread(child) ? pages.ReadPageAsync(child, cancellationToken).AsTask() : null;
+                    window.Begin(from + i, Unread(child) ? PageAsync(child, window.Token) : default);
                 }
 
-                try
+                for (int i = 0; i < count; i++)
                 {
-                    for (int i = 0; i < count; i++)
-                    {
-                        Task<ReadOnlyMemory<byte>>? childRead = window[i];
-                        window[i] = null;
-                        await MarkAsync(children[from + i].Child, depth - 1, leaves, childRead).ConfigureAwait(false);
-                    }
-                }
-                catch (Exception)
-                {
-                    // The window's reads still in flight are waited for, their failures observed.
-                    List<Task> pending = [];
-                    foreach (Task<ReadOnlyMemory<byte>>? inFlightRead in window)
-                    {
-                        if (inFlightRead is not null)
-                        {
-                            pending.Add(inFlightRead);
-                        }
-                    }
-
-                    await Task.WhenAll(pending).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-                    throw;
+                    // The read this walk started above, taken whether or not the page turns out seen since.
+                    (int at, ReadOnlyMemory<byte>? childPage) = await window.NextAsync().ConfigureAwait(false);
+                    await MarkAsync(children[at].Child, depth - 1, leaves, childPage).ConfigureAwait(false);
                 }
             }
         }
+
+        // A child page's read, as the page the walk of its parent hands it.
+        async ValueTask<ReadOnlyMemory<byte>?> PageAsync(PageReference child, CancellationToken token) =>
+            await pages.ReadPageAsync(child, token).ConfigureAwait(false);
+
+        // A version's commit object read whole, from the length its listing gave.
+        async ValueTask<CommitObject?> OpenWholeAsync(ulong version, CancellationToken token) =>
+            await CommitObject.OpenWholeAsync(store, CommitKey.For(version), WeightOf(version), token).ConfigureAwait(false);
 
         // What a version's read holds while it is in flight or marked: its whole object, as the listing measured it.
         long WeightOf(ulong version) => lengths.TryGetValue(version, out long length) ? length : CommitFormat.OpenBytes;

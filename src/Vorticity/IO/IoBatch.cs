@@ -41,7 +41,7 @@ internal sealed class IoBatch
     private int[] _read = [];
     private int[] _slots = [];
     private int[] _pending = [];
-    private readonly ValueTask<int>[] _flight = new ValueTask<int>[InFlight];
+    private readonly Execution.Begun<int>[] _flight = new Execution.Begun<int>[InFlight];
     private int _count;
 
     /// <summary>A batch of reads of <paramref name="reader"/>, empty.</summary>
@@ -200,10 +200,17 @@ internal sealed class IoBatch
         {
             for (; started < pending && started - ended < InFlight && failure is null; started++)
             {
-                // Kept to be awaited below, each exactly once: the reads are in flight together.
-#pragma warning disable CA2012
-                _flight[started % InFlight] = ReadRestAsync(_pending[started]);
-#pragma warning restore CA2012
+                try
+                {
+                    // Kept to be awaited below, each exactly once: the reads are in flight together.
+                    _flight[started % InFlight].Keep(ReadRestAsync(_pending[started]));
+                }
+                catch (Exception error)
+                {
+                    // A read that fails as it starts is the batch's failure: those in flight still end before it is thrown.
+                    failure ??= ExceptionDispatchInfo.Capture(error);
+                    break;
+                }
             }
 
             if (ended >= started)
@@ -215,7 +222,7 @@ internal sealed class IoBatch
             int i = _pending[ended];
             try
             {
-                _read[i] += await _flight[ended % InFlight].ConfigureAwait(false);
+                _read[i] += await _flight[ended % InFlight].TakeAsync().ConfigureAwait(false);
 
                 // A short count is legal and not the end; none at all is a file shorter than its footer says.
                 while (_read[i] < _lengths[i])
@@ -233,10 +240,6 @@ internal sealed class IoBatch
             {
                 // The first failure is the batch's; the reads in flight still end before it is thrown.
                 failure ??= ExceptionDispatchInfo.Capture(error);
-            }
-            finally
-            {
-                _flight[ended % InFlight] = default;
             }
         }
 

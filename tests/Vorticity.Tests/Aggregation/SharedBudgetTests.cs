@@ -73,7 +73,7 @@ public sealed partial class SharedBudgetTests
             // and built in the background would change it.
             Aggregation<long> sums = kept.Scan<Row>().GroupBy(r => r.Key).Select(g => g.Sum(x => x.Value));
             sums.Plan.CoreParted = false;
-            await using IAsyncEnumerator<long> reading = sums.GetAsyncEnumerator(Ct);
+            await using ValueEnumerator<long> reading = sums.GetAsyncEnumerator(Ct);
             Assert.True(await reading.MoveNextAsync());
             long held = budget.ReservedBytes;
             Assert.True(held > 0);

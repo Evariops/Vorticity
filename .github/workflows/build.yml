@@ -22,6 +22,8 @@ env:
   DOTNET_NOLOGO: 'true'
   DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: 'true'
+  # The commit of apache/parquet-testing whose files the Parquet tests, the Parquet fuzzer and pqdump read.
+  PARQUET_TESTING_COMMIT: 56653c437c8092f704a092d0d1d4e600124cd49f
 
 # The checks run side by side, each job on a Linux x64 runner of its own that builds what it needs:
 # a build takes under two minutes, and one runner for everything would run the suites one after
@@ -227,6 +229,25 @@ jobs:
         with:
           global-json-file: global.json
 
+      # Parquet's tests hold the reader to the values of the standard's own test files, which they read
+      # from the clone VORTICITY_PARQUET_DATA names: without it they skip, and a reader that decrypts to
+      # wrong rows or takes a page whose checksum is wrong passes. The files are kept from one run to
+      # the next under their commit. A release run fetches them anew: nothing restored from a cache runs
+      # in a release run, which zizmor cannot see through the condition.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 # zizmor: ignore[cache-poisoning]
+        id: parquet-testing
+        if: ${{ github.event_name != 'release' && contains(matrix.projects, 'tests/Vorticity.Tests') }}
+        with:
+          path: ${{ runner.temp }}/parquet-testing
+          key: parquet-testing-${{ env.PARQUET_TESTING_COMMIT }}
+
+      - name: Fetch the Parquet test files
+        if: ${{ contains(matrix.projects, 'tests/Vorticity.Tests') && steps.parquet-testing.outputs.cache-hit != 'true' }}
+        run: |
+          git init --quiet "$RUNNER_TEMP/parquet-testing"
+          git -C "$RUNNER_TEMP/parquet-testing" fetch --quiet --depth 1 https://github.com/apache/parquet-testing.git "$PARQUET_TESTING_COMMIT"
+          git -C "$RUNNER_TEMP/parquet-testing" checkout --quiet FETCH_HEAD
+
       # Without the analyzers, which the package job runs over the whole solution: they hold the code
       # to its rules, and the tests need only the assemblies. The source generators still run.
       - name: Build
@@ -249,6 +270,7 @@ jobs:
         env:
           PROJECTS: ${{ matrix.projects }}
           FILTERS: ${{ matrix.filters }}
+          VORTICITY_PARQUET_DATA: ${{ runner.temp }}/parquet-testing
         run: |
           set -f
           status=0
@@ -262,19 +284,31 @@ jobs:
 
       - name: Test the classes that run alone
         if: ${{ matrix.runs-alone }}
+        env:
+          VORTICITY_PARQUET_DATA: ${{ runner.temp }}/parquet-testing
         run: bash tests/runs-alone.sh --no-build --report-xunit-xml --results-directory "$RUNNER_TEMP/reports"
 
       - name: Test the scalar fallbacks
         if: ${{ matrix.scalar-pass }}
+        env:
+          VORTICITY_PARQUET_DATA: ${{ runner.temp }}/parquet-testing
         run: bash tests/scalar-pass.sh --no-build --report-xunit-xml --results-directory "$RUNNER_TEMP/reports"
 
       - name: Test the narrower vector paths
         if: ${{ matrix.vector-pass }}
+        env:
+          VORTICITY_PARQUET_DATA: ${{ runner.temp }}/parquet-testing
         run: |
           status=0
           PASS=avx2 bash tests/scalar-pass.sh --no-build --report-xunit-xml --results-directory "$RUNNER_TEMP/reports/avx2" || status=1
           PASS=vector128 bash tests/scalar-pass.sh --no-build --report-xunit-xml --results-directory "$RUNNER_TEMP/reports/vector128" || status=1
           exit $status
+
+      # A test that skips where it should run is a yellow line on a green run, and a check nobody makes:
+      # every case skipped is held to tests/skips-allowed.txt, by its class or its method, which says why it may.
+      - name: Check the skipped tests
+        if: ${{ !cancelled() }}
+        run: python3 tests/skips-check.py "$RUNNER_TEMP/reports" tests/skips-allowed.txt
 
       # Where the time goes, test by test, kept a fortnight: what the next split of the runners is
       # decided on.
@@ -443,8 +477,9 @@ jobs:
       # public surface alone.
       - name: Fetch the Parquet test files
         run: |
-          git clone --quiet https://github.com/apache/parquet-testing.git "$RUNNER_TEMP/parquet-testing"
-          git -C "$RUNNER_TEMP/parquet-testing" checkout --quiet 56653c437c8092f704a092d0d1d4e600124cd49f
+          git init --quiet "$RUNNER_TEMP/parquet-testing"
+          git -C "$RUNNER_TEMP/parquet-testing" fetch --quiet --depth 1 https://github.com/apache/parquet-testing.git "$PARQUET_TESTING_COMMIT"
+          git -C "$RUNNER_TEMP/parquet-testing" checkout --quiet FETCH_HEAD
 
       # The Parquet reader's half of the parser's promise: structure-aware mutations of the suite's
       # files, their Thrift varints rewritten in place to edges, each read mapped and by positional

@@ -657,7 +657,7 @@ public sealed partial class QueryMemoryTests
 
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             Aggregation<long> counts = file.Scan<Row>().GroupBy(r => r.Key).Select(g => g.Count());
-            await using (IAsyncEnumerator<long> read = counts.GetAsyncEnumerator(Ct))
+            await using (ValueEnumerator<long> read = counts.GetAsyncEnumerator(Ct))
             {
                 // The first group read, the others are still held: the result counts until it is let go.
                 Assert.True(await read.MoveNextAsync());

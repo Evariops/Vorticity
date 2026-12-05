@@ -64,8 +64,8 @@ Vorticity:     method Aggregation<TResult> Take(int)
 Vorticity:     method Aggregation<TResult> WithCancellation(CancellationToken)
 Vorticity:     method IAsyncEnumerable<AggregationEstimate> EstimateAsync(EstimateOptions = default, CancellationToken = default)
 Vorticity:     method IAsyncEnumerable<TResult> ToValuesAsync(CancellationToken = default)
-Vorticity:     method IAsyncEnumerator<TResult> GetAsyncEnumerator(CancellationToken = default)
 Vorticity:     method Scan<TRecord> As<TRecord>()
+Vorticity:     method ValueEnumerator<TResult> GetAsyncEnumerator(CancellationToken = default)
 Vorticity:     method ValueTask<AggregationPartial> PartialAsync(CancellationToken = default)
 Vorticity:     method ValueTask<List<TResult>> ToListAsync(CancellationToken = default)
 Vorticity:     method ValueTask<Nullable<TimeSpan>> CostAsync(CancellationToken = default)
@@ -1958,11 +1958,11 @@ Vorticity:     property ScanMetrics Metrics { get; }
 Vorticity: sealed class Vorticity.Projection<TResult>
 Vorticity:     method Aggregation<TResult> Distinct()
 Vorticity:     method IAsyncEnumerable<TResult> ToValuesAsync(CancellationToken = default)
-Vorticity:     method IAsyncEnumerator<TResult> GetAsyncEnumerator(CancellationToken = default)
 Vorticity:     method Projection<TResult> Skip(int)
 Vorticity:     method Projection<TResult> Take(int)
 Vorticity:     method Projection<TResult> WithCancellation(CancellationToken)
 Vorticity:     method Scan<TRecord> As<TRecord>()
+Vorticity:     method ValueEnumerator<TResult> GetAsyncEnumerator(CancellationToken = default)
 Vorticity:     method ValueTask<List<TResult>> ToListAsync(CancellationToken = default)
 Vorticity:     method ValueTask<ScanPlan> ExplainAsync(CancellationToken = default)
 Vorticity:     method ValueTask<ScanPlan> ExplainAsync(bool, CancellationToken = default)
@@ -2436,6 +2436,10 @@ Vorticity:     property string Alternative { get; init; }
 Vorticity:     property string Detail { get; init; }
 Vorticity:     property string Level { get; init; }
 Vorticity:     property string Unit { get; init; }
+Vorticity: sealed class Vorticity.ValueEnumerator<T> : IAsyncDisposable
+Vorticity:     method ValueTask DisposeAsync()
+Vorticity:     method ValueTask<bool> MoveNextAsync()
+Vorticity:     property T Current { get; }
 Vorticity: struct Vorticity.Variant : IEquatable<Variant>
 Vorticity:     method Nullable<DateOnly> AsDate()
 Vorticity:     method Nullable<DateTime> AsLocalTimestamp()
@@ -3448,7 +3452,6 @@ Vorticity.Dataset:     property Func<string, bool> CrashesAfterPut { get; set; }
 Vorticity.Dataset:     property Nullable<TimeSpan> RetainFor { get; set; }
 Vorticity.Dataset:     property ObjectStoreCapabilities Capabilities { get; }
 Vorticity.Dataset:     property TimeProvider TimeProvider { get; set; }
-Vorticity.Dataset:     property TimeSpan Latency { get; set; }
 Vorticity.Dataset:     property int Count { get; }
 Vorticity.Dataset:     property long Bytes { get; }
 Vorticity.Dataset: sealed class Vorticity.Dataset.ObjectDraft : IAsyncDisposable

@@ -126,7 +126,10 @@ public sealed class QueryMemoryBudget
     // below zero, the blocks a writer gave back went uncounted until the next collection, and a writer under a limit of 1 GiB
     // was granted a block of 64 MiB the heap had no room for, beside 252 MiB of them (2026-11-16).
     private long _reused;
-    private int _collecting;
+
+    // Held by the thread that asks for a collection, while it runs: another that finds it taken waits on it, as it would on
+    // the collection itself, and reserves against what the collection left.
+    private readonly Lock _collecting = new Lock();
     private int _futile = -1;
 
     // The count of collections at which the reservations nearing the ceiling last had the memory kept let go of a share.
@@ -1297,17 +1300,14 @@ public sealed class QueryMemoryBudget
             return null;
         }
 
-        if (Interlocked.Exchange(ref _collecting, 1) != 0)
+        if (!_collecting.TryEnter())
         {
             // Reserved against the ceiling past what lived at the last full collection, as if the collection would take all
             // the heap grew by since, eight queries under a heap held to 512 MiB reserved 276 MiB beside 235 MiB the
-            // collection found live, and the heap ran out (2026-11-16).
-            SpinWait waiting = default;
-            while (Volatile.Read(ref _collecting) != 0)
-            {
-                waiting.SpinOnce();
-            }
-
+            // collection found live, and the heap ran out (2026-11-16). The lock is taken once the collection under way
+            // ended, and let go at once.
+            _collecting.Enter();
+            _collecting.Exit();
             Observe();
             return Available();
         }
@@ -1331,7 +1331,7 @@ public sealed class QueryMemoryBudget
         }
         finally
         {
-            Volatile.Write(ref _collecting, 0);
+            _collecting.Exit();
         }
 
         return Available();

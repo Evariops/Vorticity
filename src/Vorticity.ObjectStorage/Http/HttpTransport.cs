@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
@@ -34,9 +35,12 @@ namespace Vorticity.ObjectStorage.Http;
 /// no cookie.
 /// </para>
 /// </remarks>
-internal sealed class HttpTransport : IDisposable
+internal sealed class HttpTransport : IAsyncDisposable
 {
     private readonly HttpClient _client;
+
+    // The flows that outlive the puts that started them, the abort of an upload whose start's answer was on its way.
+    private readonly List<Task> _outlived = [];
     private readonly StoreTransportOptions _options;
     private readonly string _provider;
     private readonly Func<HttpResponseMessage, CancellationToken, ValueTask<ServiceError>> _readError;
@@ -105,8 +109,37 @@ internal sealed class HttpTransport : IDisposable
     private CancellationTokenSource Stall(CancellationToken cancellationToken, out CancellationTokenRegistration joined) =>
         Deadline(_options.StallTimeout, cancellationToken, out joined);
 
-    /// <summary>Gives a token of <see cref="Outliving"/> the abort's deadline from now, its caller having given up.</summary>
-    internal void Outlive(CancellationTokenSource outliving) => outliving.CancelAfter(_options.AbortTimeout);
+    /// <summary>
+    /// Gives a token of <see cref="Outliving"/> the abort's deadline from now, its caller having given up, and keeps
+    /// <paramref name="flow"/>, what goes on under it past the caller, to be awaited as the transport closes.
+    /// </summary>
+    internal void Outlive(CancellationTokenSource outliving, Task flow)
+    {
+        outliving.CancelAfter(_options.AbortTimeout);
+        lock (_outlived)
+        {
+            _outlived.RemoveAll(static ended => ended.IsCompleted);
+            _outlived.Add(flow);
+        }
+    }
+
+    /// <summary>
+    /// Waits for the flows that outlive the puts that started them, each under the abort's deadline, then closes the
+    /// connections: an abort is sent before the client it goes through is gone.
+    /// </summary>
+    public async ValueTask DisposeAsync()
+    {
+        Task[] outlived;
+        lock (_outlived)
+        {
+            outlived = [.. _outlived];
+            _outlived.Clear();
+        }
+
+        // Each catches what an abort may meet, and counts an upload it leaves: nothing is left to observe.
+        await Task.WhenAll(outlived).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        _client.Dispose();
+    }
 
     /// <summary>
     /// Sends a request built by <paramref name="build"/> and hands its answer to
@@ -283,8 +316,8 @@ internal sealed class HttpTransport : IDisposable
     /// <summary>
     /// Sends a request that gives an upload up, under a deadline of its own rather than the caller's
     /// token, which may be what gave it up. The upload is aborted when the service answers in time,
-    /// and left to the bucket's lifecycle rule otherwise: its failure is swallowed in favour of the one
-    /// on its way out.
+    /// and left to the bucket's lifecycle rule otherwise: its failure gives way to the one on its way
+    /// out, and the upload left is counted (<c>vortex.store.uploads_left</c>).
     /// </summary>
     internal async ValueTask GiveUpAsync<TState>(string operation, TState state, Func<TState, CancellationToken, ValueTask<HttpRequestMessage>> build)
     {
@@ -301,6 +334,7 @@ internal sealed class HttpTransport : IDisposable
         }
         catch (Exception abandoned) when (abandoned is ObjectStoreException or StoreAnswerLostException or OperationCanceledException)
         {
+            StoreTelemetry.UploadLeft();
         }
     }
 
@@ -460,8 +494,6 @@ internal sealed class HttpTransport : IDisposable
             throw;
         }
     }
-
-    public void Dispose() => _client.Dispose();
 
     /// <summary>The delay before attempt <paramref name="attempt"/> + 1: full jitter over an exponential ceiling, at least what <c>Retry-After</c> asked.</summary>
     private TimeSpan Backoff(int attempt, ServiceError? refused)

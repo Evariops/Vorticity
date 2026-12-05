@@ -280,9 +280,10 @@ internal sealed class LevelZeroMemo : IAsyncDisposable
                 await made.DropAsync().ConfigureAwait(false);
             }
         }
-        catch (Exception failure) when (VortexTelemetry.LetsGo(failure, "dataset.level_zero_copy"))
+        catch (Exception failure) when (failure is not OutOfMemoryException)
         {
             // A copy that fails, or that the memo's close stops, leaves the questions to parse the object as it lies.
+            VortexTelemetry.LetGo(failure, "dataset.level_zero_copy");
         }
         finally
         {

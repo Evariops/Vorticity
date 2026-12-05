@@ -344,21 +344,8 @@ internal class FilePipeWriter : PipeWriter
             System.IO.File.Move(_temporary, _destination, overwrite: true);
         }
 
-        private protected override void Discard()
-        {
-            try
-            {
-                System.IO.File.Delete(_temporary);
-            }
-            catch (IOException)
-            {
-                // The file is this writer's alone, under a name no other writer takes: a failure here
-                // leaves it behind, and is not worth hiding the error that led here.
-            }
-            catch (UnauthorizedAccessException)
-            {
-                // The same, for a directory that has become read-only.
-            }
-        }
+        // The file is this writer's alone, under a name no other writer takes: one the system keeps is left behind, and
+        // counted, rather than hide the error that led here.
+        private protected override void Discard() => Vorticity.IO.Leftovers.TryDelete(_temporary, "writer.temporary");
     }
 }

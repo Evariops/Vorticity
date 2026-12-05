@@ -214,7 +214,7 @@ public sealed class SynopsisCacheTests
             cache.WriteFault = static _ => throw new InvalidOperationException("a write that fails past the disk's failures");
             IndexSegment failed = Admitted(1);
             Task flushed = cache.FlushAsync().AsTask();
-            Assert.Same(flushed, await Task.WhenAny(flushed, Task.Delay(TimeSpan.FromSeconds(10), Ct)));
+            await flushed.WaitAsync(TimeSpan.FromSeconds(10), Ct);
             Assert.Equal(1, cache.FailedWrites);
             Assert.False(cache.Holds(uid, failed));
 
@@ -420,6 +420,37 @@ public sealed class SynopsisCacheTests
         {
             Directory.Delete(root, recursive: true);
             Directory.Delete(owned, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// A directory of a shared root whose lock the system will not open for another reason than a cache that holds it stops
+    /// the open with the system's own failure, rather than pass to the next directory and blame the sharing at the end.
+    /// </summary>
+    [Fact]
+    public void ALockTheSystemWillNotOpenStopsTheSharedOpenWithItsCause()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Skip("A symbolic link asks Windows for a privilege a test does not hold.");
+            return;
+        }
+
+        string root = CacheDirectory();
+        try
+        {
+            // The first directory's lock is a link to a directory that does not exist: opening it fails, and nothing holds it.
+            string first = Path.Combine(root, "p0");
+            Directory.CreateDirectory(first);
+            System.IO.File.CreateSymbolicLink(Path.Combine(first, ".lock"), Path.Combine(root, "missing", "lock"));
+
+            IOException failure = Assert.ThrowsAny<IOException>(() => SynopsisCache.OpenShared(root, 1 << 20));
+            Assert.Contains("p0", failure.Message, StringComparison.Ordinal);
+            Assert.False(Directory.Exists(Path.Combine(root, "p1")), "the open stopped at the first directory");
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
         }
     }
 

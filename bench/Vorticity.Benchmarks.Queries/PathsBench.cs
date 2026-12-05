@@ -476,7 +476,7 @@ internal static partial class PathsBench
         new Question(set, name, true, (dataset, options) =>
         {
             Aggregation aggregation = ask(dataset.Scan<TRecord>().With(options with { AlignWindow = align }));
-            return new Asking(aggregation.Query.Batches(default), () => aggregation.Metrics) { Explain = () => aggregation.ExplainAsync(analyze: true) };
+            return new Asking(aggregation.Query.BatchesAsync(default), () => aggregation.Metrics) { Explain = () => aggregation.ExplainAsync(analyze: true) };
         });
 
     /// <summary>
@@ -493,7 +493,7 @@ internal static partial class PathsBench
             Window = (from, to, (dataset, options, partFrom, partTo) =>
             {
                 Aggregation aggregation = ask(within(dataset.Scan<TRecord>().With(options), partFrom, partTo));
-                return new Asking(aggregation.Query.Batches(default), () => aggregation.Metrics);
+                return new Asking(aggregation.Query.BatchesAsync(default), () => aggregation.Metrics);
             }),
         };
 
@@ -544,13 +544,7 @@ internal static partial class PathsBench
             }
             finally
             {
-                try
-                {
-                    Directory.Delete(cache, recursive: true);
-                }
-                catch (IOException)
-                {
-                }
+                Leftover.DeleteDirectory(cache);
             }
         }
 
@@ -704,13 +698,7 @@ internal static partial class PathsBench
         }
         finally
         {
-            try
-            {
-                Directory.Delete(cache, recursive: true);
-            }
-            catch (IOException)
-            {
-            }
+            Leftover.DeleteDirectory(cache);
         }
     }
 
@@ -856,13 +844,7 @@ internal static partial class PathsBench
         }
         finally
         {
-            try
-            {
-                Directory.Delete(cache, recursive: true);
-            }
-            catch (IOException)
-            {
-            }
+            Leftover.DeleteDirectory(cache);
         }
     }
 

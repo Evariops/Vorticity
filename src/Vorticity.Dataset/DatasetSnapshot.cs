@@ -235,21 +235,22 @@ internal sealed class DatasetSnapshot
     /// a cold walk a round trip of its own, one after the other; every walk reads its top first, so none is read for
     /// nothing. A handle that holds them reads nothing and allocates nothing here.
     /// </summary>
-    private async ValueTask ReadTopsAsync(List<DatasetTree> trees, CancellationToken cancellationToken)
+    private ValueTask ReadTopsAsync(List<DatasetTree> trees, CancellationToken cancellationToken)
     {
-        List<Task<ReadOnlyMemory<byte>>>? reads = null;
+        // The roots not in hand, all read side by side: each read leaves its page in hand for the walk, and the first
+        // failure calls the others off.
+        List<PageReference>? unread = null;
         foreach (DatasetTree tree in trees)
         {
             if (!Pages.TryGetInHand(tree.Root, out _))
             {
-                (reads ??= new List<Task<ReadOnlyMemory<byte>>>(trees.Count)).Add(Pages.ReadPageAsync(tree.Root, cancellationToken).AsTask());
+                (unread ??= new List<PageReference>(trees.Count)).Add(tree.Root);
             }
         }
 
-        if (reads is not null)
-        {
-            await Task.WhenAll(reads).ConfigureAwait(false);
-        }
+        return unread is null
+            ? default
+            : Execution.Waits.ForAsync(unread.Count, unread.Count, async (root, token) => await Pages.ReadPageAsync(unread[root], token).ConfigureAwait(false), cancellationToken);
     }
 
     /// <summary>
@@ -447,14 +448,13 @@ internal sealed class DatasetSnapshot
             {
                 // The lease the rent hands back goes back at once; a rent that failed as well has
                 // nothing to return, and the failure already raised says more.
-                try
+                await ((Task)renting).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                if (renting.IsCompletedSuccessfully)
                 {
                     await (await renting.ConfigureAwait(false)).DisposeAsync().ConfigureAwait(false);
                 }
-                catch (Exception) when (renting.IsFaulted || renting.IsCanceled)
-                {
-                }
 
+                VortexTelemetry.Ended(renting, "dataset.rent");
                 throw;
             }
 

@@ -240,14 +240,9 @@ internal static class SheetPruning
                 continue;
             }
 
-            try
-            {
-                await read.ConfigureAwait(false);
-            }
-            catch (Exception) when (read.IsFaulted || read.IsCanceled)
-            {
-                // The window's failure is the one thrown; this read's follows from it or adds nothing.
-            }
+            // The window's failure is the one thrown; this read's follows from it or adds nothing.
+            await ((Task)read).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            VortexTelemetry.Ended(read, "dataset.read_ahead");
         }
     }
 

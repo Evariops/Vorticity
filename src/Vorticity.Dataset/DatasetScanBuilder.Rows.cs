@@ -77,9 +77,9 @@ internal sealed partial class DatasetScanBuilder
         ObjectLease lease = held.Level == 0 && _variantKeys is { Count: > 0 } keys
             ? await _dataset.LevelZero.RentAsync(_dataset, _version, held.Entry, keys, cancellationToken).ConfigureAwait(false)
             : (opened ?? _opener?.TakeAsync(held.Entry) ?? _question?.Opener?.TakeAsync(held.Entry)) is { } ahead
-#pragma warning disable VSTHRD003 // The open was started by an opener of this scan or its question, before the scan came to it (ObjectOpener).
+
+            // The open was started by an opener of this scan or its question, before the scan came to it (ObjectOpener).
             ? await ahead.ConfigureAwait(false)
-#pragma warning restore VSTHRD003
             : await _version.RentAsync(held.Entry, cancellationToken, rows).ConfigureAwait(false);
         if (lease.IsCopy)
         {
@@ -509,16 +509,16 @@ internal sealed partial class DatasetScanBuilder
                     continue;
                 }
 
-                try
+                await ((Task)found).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                if (found.IsCompletedSuccessfully)
                 {
                     foreach (RecordBatch batch in await found.ConfigureAwait(false) ?? [])
                     {
                         batch.Dispose();
                     }
                 }
-                catch (Exception) when (found.IsFaulted || found.IsCanceled)
-                {
-                }
+
+                VortexTelemetry.Ended(found, "dataset.read_ahead");
             }
 
             reading?.Dispose();
@@ -694,9 +694,7 @@ internal sealed partial class DatasetScanBuilder
                 }
 
                 // The read this walk began, above.
-#pragma warning disable VSTHRD003
                 giving = await found[o].ConfigureAwait(false);
-#pragma warning restore VSTHRD003
                 found[o] = Given;
                 for (given = 0; giving is not null && given < giving.Count; given++)
                 {
@@ -724,16 +722,16 @@ internal sealed partial class DatasetScanBuilder
             await stopped.CancelAsync().ConfigureAwait(false);
             foreach (Task<List<RecordBatch>?> rows in found)
             {
-                try
+                await ((Task)rows).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                if (rows.IsCompletedSuccessfully)
                 {
                     foreach (RecordBatch batch in await rows.ConfigureAwait(false) ?? [])
                     {
                         ahead.Release(batch);
                     }
                 }
-                catch (Exception) when (rows.IsFaulted || rows.IsCanceled)
-                {
-                }
+
+                VortexTelemetry.Ended(rows, "dataset.read_ahead");
             }
         }
     }

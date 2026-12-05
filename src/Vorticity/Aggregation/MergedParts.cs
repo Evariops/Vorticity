@@ -332,6 +332,8 @@ internal sealed class MergedParts : ResultParts
 
         // Each worker on a lane of the session's it holds while it builds, as many as are free: the reader merges and builds
         // the parts none took.
+        // The flow that completes the channel once they ended: its end and its failure are the channel's, which the reader
+        // drains to its completion, and it never throws.
         Task[] running = Execution.Lanes.Start(lanes, workers, _ => new ValueTask(PublishAsync(built.Writer, token)));
         _ = CompleteAsync(running, built.Writer);
     }
@@ -398,9 +400,10 @@ internal sealed class MergedParts : ResultParts
                 }
             }
         }
-        catch (Exception failure) when (VortexTelemetry.LetsGo(failure, "aggregation.release"))
+        catch (Exception failure) when (failure is not OutOfMemoryException)
         {
             // The merge failed or was called off: the release gives back what it built, and has no one to report to.
+            VortexTelemetry.LetGo(failure, "aggregation.release");
         }
 
         _built = null;

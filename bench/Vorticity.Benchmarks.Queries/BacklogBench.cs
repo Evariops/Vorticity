@@ -411,6 +411,8 @@ internal static class BacklogBench
             }
             catch (OperationCanceledException) when (built.IsCancellationRequested)
             {
+                // The backlog is built: the reader stops with it.
+                return;
             }
         }))];
 

@@ -68,13 +68,10 @@ public sealed class SharedFiles : IDisposable
     /// <summary>Deletes the files once every test has run.</summary>
     public void Dispose()
     {
-        try
+        // No test may have asked for a shared file, and the directory then never was.
+        if (Directory.Exists(Root))
         {
             Directory.Delete(Root, recursive: true);
-        }
-        catch (DirectoryNotFoundException)
-        {
-            // No test asked for a shared file.
         }
     }
 }

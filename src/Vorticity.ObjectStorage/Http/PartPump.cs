@@ -200,16 +200,10 @@ internal static class PartPump
         Exception? first = null;
         foreach (Task task in tasks)
         {
-            try
-            {
-                await task.ConfigureAwait(false);
-            }
-            catch (Exception failure) when (failure is not OperationCanceledException)
+            await task.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            if (task.Exception is { InnerException: { } failure and not OperationCanceledException })
             {
                 first ??= failure;
-            }
-            catch (OperationCanceledException)
-            {
             }
         }
 

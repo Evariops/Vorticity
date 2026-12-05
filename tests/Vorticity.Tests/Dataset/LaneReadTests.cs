@@ -85,7 +85,7 @@ public sealed partial class LaneReadTests : IClassFixture<LaneReadTests.Fixture>
         Vorticity.Aggregation asked = Ask(dataset, question, lanes);
         store.Reset();
         List<string> rows = [];
-        await using (IAsyncEnumerator<RecordBatch> batches = asked.Query.Batches(Ct))
+        await using (IAsyncEnumerator<RecordBatch> batches = asked.Query.BatchesAsync(Ct))
         {
             while (await batches.MoveNextAsync())
             {

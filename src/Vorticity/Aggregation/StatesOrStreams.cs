@@ -23,7 +23,7 @@ internal sealed class StatesOrStreams(AggregationQuery query, StateRequest state
             ScanSpec spec = await query.Host.AlignedSpecAsync(query.Plan, query.RowFilter, cancellationToken, query.Operators).ConfigureAwait(false);
             ScanSource source = query.Host.Source;
             bool taken = source.States is { } kept && await kept.TakesStatesAsync(spec, states, cancellationToken).ConfigureAwait(false);
-            _groups = taken ? new GroupBatches(query, cancellationToken) : query.Streamed(cancellationToken);
+            _groups = taken ? new GroupBatches(query, cancellationToken) : query.StreamedAsync(cancellationToken);
         }
 
         return await _groups.MoveNextAsync().ConfigureAwait(false);

@@ -277,7 +277,7 @@ internal sealed class EstimateRun
     private async Task ReadWholeAsync(long rows, CancellationToken cancellationToken)
     {
         AggregationQuery part = _question.Ranged(new RangeHost(_question.Host, new RowRange(0, rows), _counters));
-        IAsyncEnumerator<RecordBatch> groups = part.Groups(cancellationToken);
+        IAsyncEnumerator<RecordBatch> groups = part.GroupsAsync(cancellationToken);
         await using (groups.ConfigureAwait(false))
         {
             while (await groups.MoveNextAsync().ConfigureAwait(false))
@@ -316,7 +316,7 @@ internal sealed class EstimateRun
                     token.ThrowIfCancellationRequested();
                     (int stratum, RowRange range) = drawn[at];
                     AggregationQuery part = _question.Ranged(new RangeHost(_question.Host, range, _counters));
-                    IAsyncEnumerator<RecordBatch> groups = part.Groups(token);
+                    IAsyncEnumerator<RecordBatch> groups = part.GroupsAsync(token);
                     await using (groups.ConfigureAwait(false))
                     {
                         while (await groups.MoveNextAsync().ConfigureAwait(false))
@@ -896,7 +896,7 @@ internal sealed class EstimateQuery : ResultQuery
 
     internal override ScanCounters Counters => _counters;
 
-    internal override IAsyncEnumerator<RecordBatch> Batches(CancellationToken cancellationToken) => new EstimateBatches(this, cancellationToken);
+    internal override IAsyncEnumerator<RecordBatch> BatchesAsync(CancellationToken cancellationToken) => new EstimateBatches(this, cancellationToken);
 
     /// <summary>The question's plan, the question an estimate.</summary>
     internal override async ValueTask<ScanPlan> ExplainAsync(bool analyze, CancellationToken cancellationToken)

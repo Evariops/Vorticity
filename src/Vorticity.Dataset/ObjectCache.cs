@@ -49,6 +49,9 @@ internal sealed class ObjectCache : IAsyncDisposable
     private long _heldBytes;
     private bool _disposed;
 
+    // The closes an eviction started without waiting for them, awaited as the cache is disposed.
+    private readonly List<Task> _closing = [];
+
     // The turn of the registry's slow timer under way: an object that goes idle in it carries it.
     private int _turn;
 
@@ -179,13 +182,13 @@ internal sealed class ObjectCache : IAsyncDisposable
             }
 
             // Another rent is opening this object, and shares it once open. An open cancelled by its
-            // own caller is not this rent's failure: it tries again.
-            try
+            // own caller is not this rent's failure: it tries again, as it does once the object is open.
+            Task<Held> shared = theirs!.WaitAsync(cancellationToken);
+            await ((Task)shared).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (shared.IsFaulted)
             {
-                await theirs!.WaitAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-            {
+                await shared.ConfigureAwait(false);
             }
         }
     }
@@ -206,7 +209,16 @@ internal sealed class ObjectCache : IAsyncDisposable
                 _opening.Remove(handle);
             }
 
-            opening.TrySetException(failure);
+            // Called off by its caller, the open is cancelled for the rents that share it, which try again; failed, it fails them.
+            if (failure is OperationCanceledException cancelled)
+            {
+                opening.TrySetCanceled(cancelled.CancellationToken);
+            }
+            else
+            {
+                opening.TrySetException(failure);
+            }
+
             throw;
         }
 
@@ -450,6 +462,16 @@ internal sealed class ObjectCache : IAsyncDisposable
         }
 
         await CloseAsync(open).ConfigureAwait(false);
+
+        // The closes an eviction started and did not wait for, each counting its own failure.
+        Task[] closing;
+        lock (_gate)
+        {
+            closing = [.. _closing];
+            _closing.Clear();
+        }
+
+        await Task.WhenAll(closing).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
     }
 
     /// <summary>
@@ -541,12 +563,30 @@ internal sealed class ObjectCache : IAsyncDisposable
 
         if (closing is not null)
         {
-            // Asked by a reservation or a sweep, which must not wait for files to close: a failure to close is observed.
-            Task closed = Execution.Waits.StartAsync(() => CloseAsync(closing));
-            _ = closed.ContinueWith(static close => _ = close.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+            // Asked by a reservation or a sweep, which must not wait for files to close: the cache keeps the close, which
+            // counts its own failure, and awaits it as it is disposed.
+            Task closed = Execution.Waits.StartAsync(() => CloseCountedAsync(closing));
+            lock (_gate)
+            {
+                _closing.RemoveAll(static ended => ended.IsCompleted);
+                _closing.Add(closed);
+            }
         }
 
         return given;
+    }
+
+    /// <summary>Closes what an eviction let go, which nobody waits for: a file that will not close is counted.</summary>
+    private static async ValueTask CloseCountedAsync(List<Held> closing)
+    {
+        try
+        {
+            await CloseAsync(closing).ConfigureAwait(false);
+        }
+        catch (Exception failure) when (failure is not OutOfMemoryException)
+        {
+            VortexTelemetry.LetGo(failure, "dataset.cache_close");
+        }
     }
 
     private static async ValueTask CloseAsync(List<Held> closing)

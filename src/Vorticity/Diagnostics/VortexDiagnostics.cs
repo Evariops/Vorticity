@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using System.Runtime.ExceptionServices;
+using System.Threading.Tasks;
 using Vorticity.Scanning;
 
 namespace Vorticity;
@@ -73,25 +75,109 @@ internal static class VortexTelemetry
         "vortex.failures.swallowed", "{failure}",
         "Failures a path of comfort let go, a read ahead, a cache, a give-back, a periodic vacuum, by where: one that repeats shows here, where it slowed the work and stopped nothing.");
 
+    private static readonly Counter<long> LeftOnDisk = Meter.CreateCounter<long>(
+        "vortex.files.left_behind", "{file}",
+        "Files and directories the library meant to delete and the system kept, by where: each holds disk outside every budget until a sweep or the system takes it.");
+
     /// <summary>
-    /// Whether a path of comfort lets <paramref name="failure"/> go, where nobody waits for it and the work goes on without:
-    /// any failure but an out-of-memory, which goes on to what the process does with it, kept quiet nowhere. One let go is
-    /// counted by <paramref name="site"/> where something listens, so that a failure that repeats is seen.
+    /// Counts <paramref name="failure"/>, one from outside the library (the store, the disk, a file another wrote) that a path
+    /// of comfort lets go, the work going on without what it would have brought: by <paramref name="site"/> and by the
+    /// failure's type, where something listens, so that a failure that repeats is seen.
     /// </summary>
-    /// <remarks>An exception filter: <c>catch (Exception e) when (VortexTelemetry.LetsGo(e, "…"))</c>, which leaves the rest uncaught.</remarks>
-    internal static bool LetsGo(Exception failure, string site)
+    /// <remarks>
+    /// Called from the body of the catch, whose filter lets an out-of-memory go on:
+    /// <c>catch (Exception failure) when (failure is not OutOfMemoryException) { VortexTelemetry.LetGo(failure, "…"); }</c>.
+    /// A cancellation, the end the work asked for when it gave up, is no failure and counts nothing.
+    /// </remarks>
+    internal static void LetGo(Exception failure, string site)
     {
-        if (failure is OutOfMemoryException)
+        Debug.Assert(failure is not OutOfMemoryException, "An out-of-memory goes on to what the process does with it.");
+        if (failure is OperationCanceledException)
         {
-            return false;
+            return;
         }
 
         if (Swallowed.Enabled)
         {
-            Swallowed.Add(1, new KeyValuePair<string, object?>("vortex.site", site));
+            Swallowed.Add(
+                1,
+                new KeyValuePair<string, object?>("vortex.site", site),
+                new KeyValuePair<string, object?>("exception.type", failure.GetType().FullName));
+        }
+    }
+
+    /// <summary>
+    /// What a flow makes of <paramref name="task"/>, one it started and nobody waits for any more, once it has awaited it
+    /// without throwing (<see cref="ConfigureAwaitOptions.SuppressThrowing"/>): an out-of-memory goes on, any other failure is
+    /// counted by <paramref name="site"/> (<see cref="LetGo"/>), and a cancellation, the end the flow asked for, is nothing.
+    /// </summary>
+    internal static void Ended(Task task, string site)
+    {
+        if (task.Exception is not { } failed)
+        {
+            return;
         }
 
-        return true;
+        ThrowOutOfMemory(failed);
+        for (int i = 0; i < failed.InnerExceptions.Count; i++)
+        {
+            LetGo(failed.InnerExceptions[i], site);
+        }
+    }
+
+    /// <summary>
+    /// The same for <paramref name="failure"/>, what a flow nobody waits for any more ended with, read once its end was awaited
+    /// without throwing; null for none.
+    /// </summary>
+    internal static void Ended(Exception? failure, string site)
+    {
+        if (failure is OutOfMemoryException)
+        {
+            ExceptionDispatchInfo.Throw(failure);
+        }
+
+        if (failure is not null)
+        {
+            LetGo(failure, site);
+        }
+    }
+
+    /// <summary>
+    /// What a flow makes of <paramref name="task"/>, one it gave up and whose failure the giving up caused, once it has
+    /// awaited it without throwing: an out-of-memory goes on, and nothing else is counted.
+    /// </summary>
+    internal static void Ended(Task task)
+    {
+        if (task.Exception is { } failed)
+        {
+            ThrowOutOfMemory(failed);
+        }
+    }
+
+    /// <summary>
+    /// Counts <paramref name="kept"/>, the system's refusal to delete a file or a directory the library made for itself, by
+    /// <paramref name="site"/> and by the refusal's type.
+    /// </summary>
+    internal static void LeftBehind(Exception kept, string site)
+    {
+        if (LeftOnDisk.Enabled)
+        {
+            LeftOnDisk.Add(
+                1,
+                new KeyValuePair<string, object?>("vortex.site", site),
+                new KeyValuePair<string, object?>("exception.type", kept.GetType().FullName));
+        }
+    }
+
+    private static void ThrowOutOfMemory(AggregateException failed)
+    {
+        for (int i = 0; i < failed.InnerExceptions.Count; i++)
+        {
+            if (failed.InnerExceptions[i] is OutOfMemoryException outOfMemory)
+            {
+                ExceptionDispatchInfo.Throw(outOfMemory);
+            }
+        }
     }
 
     // The memory the library holds, by sort, read when a listener collects: the same numbers as MemoryReport.

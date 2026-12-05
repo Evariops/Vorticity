@@ -434,8 +434,7 @@ internal static class Upload
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            transport.Outlive(outliving);
-            _ = AbortOnceStartedAsync(service, starting, outliving);
+            transport.Outlive(outliving, AbortOnceStartedAsync(service, starting, outliving));
             throw;
         }
         catch
@@ -454,14 +453,19 @@ internal static class Upload
         try
         {
             // The start the put left behind, which this outlives it for.
-#pragma warning disable VSTHRD003
+#pragma warning disable VSTHRD003 // The put hands over the start it gave up on, which only its answer names.
             UploadState upload = await starting.ConfigureAwait(false);
 #pragma warning restore VSTHRD003
             await service.AbortAsync(upload).ConfigureAwait(false);
         }
         catch (Exception lost) when (lost is ObjectStoreException or StoreAnswerLostException or OperationCanceledException)
         {
-            // No upload made, or one left to the bucket's lifecycle rule.
+            // Refused, the start made no upload. Its answer lost, or out of time, it may have made one, which nothing names
+            // and the bucket's lifecycle rule takes: counted.
+            if (lost is not ObjectStoreException)
+            {
+                StoreTelemetry.UploadLeft();
+            }
         }
         finally
         {

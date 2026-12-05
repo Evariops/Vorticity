@@ -144,14 +144,8 @@ internal static class Lanes
             return;
         }
 
-        try
-        {
-            await Task.WhenAll(others).ConfigureAwait(false);
-        }
-        catch (Exception)
-        {
-            // Each worker's own failure is read from its task below.
-        }
+        // Each worker's own failure is read from its task below.
+        await Task.WhenAll(others).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
 
         foreach (Task other in others)
         {

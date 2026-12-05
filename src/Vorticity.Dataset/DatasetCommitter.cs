@@ -551,9 +551,20 @@ internal static class DatasetCommitter
             catch (ObjectNotFoundException)
             {
                 // Vacuumed since it was seen: the listing finds what is there now.
+                return await ListedAsync(store, known, held, cancellationToken).ConfigureAwait(false);
             }
         }
 
+        return await ListedAsync(store, known, held, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The latest version the commits listed name, and its commit object: <paramref name="held"/> when it is
+    /// <paramref name="known"/>'s and nothing came after it, read otherwise.
+    /// </summary>
+    private static async ValueTask<(ulong Version, CommitObject? Commit)> ListedAsync(
+        IObjectStore store, ulong known, CommitObject? held, CancellationToken cancellationToken)
+    {
         ulong listed = await NewestVersionAsync(store, cancellationToken).ConfigureAwait(false);
         if (listed == known && held is not null)
         {

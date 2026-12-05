@@ -183,10 +183,10 @@ internal sealed class ProjectionQuery : ResultQuery
 
     internal override ScanCounters Counters => Host.Counters;
 
-    internal override IAsyncEnumerator<RecordBatch> Batches(CancellationToken cancellationToken) => new ProjectedBatches(this, cancellationToken);
+    internal override IAsyncEnumerator<RecordBatch> BatchesAsync(CancellationToken cancellationToken) => new ProjectedBatches(this, cancellationToken);
 
     /// <summary>The projected rows, read under <paramref name="memory"/>, the question's that sorts them, when one is given.</summary>
-    internal override IAsyncEnumerator<RecordBatch> Batches(Aggregating.QueryMemory? memory, CancellationToken cancellationToken) =>
+    internal override IAsyncEnumerator<RecordBatch> BatchesAsync(Aggregating.QueryMemory? memory, CancellationToken cancellationToken) =>
         new ProjectedBatches(this, cancellationToken, memory);
 
     internal override ValueTask<ScanPlan> ExplainAsync(bool analyze, CancellationToken cancellationToken) =>

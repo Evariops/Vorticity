@@ -51,13 +51,8 @@ public sealed partial class DatasetDataCacheTests
             try
             {
                 // The reader's own segment reaches the cache while it waits for the other lane's.
-                DateTime until = DateTime.UtcNow.AddSeconds(10);
                 Vorticity.Buffers.SegmentOwner? kept = null;
-                while ((kept = await cache.ReadDataAsync(uid, ownSegment, TestAccount.Shared)) is null && DateTime.UtcNow < until)
-                {
-                    await Task.Delay(10, Ct);
-                }
-
+                await Eventually.HoldsAsync(async () => (kept = await cache.ReadDataAsync(uid, ownSegment, TestAccount.Shared)) is not null, Ct);
                 Assert.True(kept is not null, "the reader's own segment must reach the cache before it waits for the other lane's");
                 kept!.Dispose();
                 Assert.False(reading.IsCompleted);

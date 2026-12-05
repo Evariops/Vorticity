@@ -346,10 +346,10 @@ public sealed partial class JobMemoryTests
         await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Row.Schema, Options(VortexSession.Default, fanout: 4), Ct);
         long whole = DatasetCompactor.GatherCeiling(dataset);
         CompactionJob job = new CompactionJob(0, 1, CompactionStyle.Tiered, CompactionTrigger.Consolidation, [], 0, 0);
-        JobStoppedException Stopped(CompactionJob of, bool learned) =>
-            new JobStoppedException(of, 8L << 20, 8L << 20, new VortexMemoryException("short of room")) { Learned = learned };
+        JobStopped Stopped(CompactionJob of, bool learned) =>
+            new JobStopped(of, 8L << 20, 8L << 20, new VortexMemoryException("short of room")) { Learned = learned };
 
-        JobStoppedException first = Stopped(job, learned: false);
+        JobStopped first = Stopped(job, learned: false);
         dataset.StoppedShort(null, first);
         dataset.StoppedShort(first, Stopped(job, learned: true));
         dataset.StoppedShort(first, Stopped(new CompactionJob(0, 0, CompactionStyle.Tiered, CompactionTrigger.Tier, [], 0, 0), learned: false));

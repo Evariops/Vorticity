@@ -106,13 +106,8 @@ internal static class HostScenario
         double last = 0;
         while (!stop.IsCancellationRequested)
         {
-            try
-            {
-                await Task.Delay(TimeSpan.FromSeconds(sample), stop.Token);
-            }
-            catch (OperationCanceledException)
-            {
-            }
+            // A sample at each period, and one more as the scenario stops.
+            await Task.Delay(TimeSpan.FromSeconds(sample), stop.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
 
             double now = clock.Elapsed.TotalSeconds;
             GCGenerationInfo pinned = GC.GetGCMemoryInfo(GCKind.Any).GenerationInfo[4];
@@ -143,7 +138,7 @@ internal static class HostScenario
         double second = samples.Count - half == 0 ? 0 : samples.Skip(half).Average(s => s.PinnedFree);
         Console.WriteLine(string.Create(
             CultureInfo.InvariantCulture,
-            $"host: pinned heap free {Mib((long)first)} MiB in the first half, {Mib((long)second)} MiB in the second; {counts.FollowerPasses} follower passes, {counts.Questions} questions, {counts.Refused} refused, {counts.Failed} failed otherwise; {Slabs.Slab.Made} slabs made, {GC.CollectionCount(2)} full collections, {GC.GetTotalPauseDuration().TotalSeconds:F1} s paused"));
+            $"host: pinned heap free {Mib((long)first)} MiB in the first half, {Mib((long)second)} MiB in the second; {counts.FollowerPasses} follower passes, {counts.Questions} questions, {counts.Refused} refused, {counts.Failed} failed otherwise, {counts.Cancelled} called off at the end; {Slabs.Slab.Made} slabs made, {GC.CollectionCount(2)} full collections, {GC.GetTotalPauseDuration().TotalSeconds:F1} s paused"));
         return 0;
     }
 
@@ -172,13 +167,7 @@ internal static class HostScenario
             TimeSpan rest = TimeSpan.FromSeconds(period) - pass.Elapsed;
             if (rest > TimeSpan.Zero)
             {
-                try
-                {
-                    await Task.Delay(rest, stop);
-                }
-                catch (OperationCanceledException)
-                {
-                }
+                await Task.Delay(rest, stop).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             }
         }
     }
@@ -229,13 +218,7 @@ internal static class HostScenario
                 GC.KeepAlive(new byte[1024]);
             }
 
-            try
-            {
-                await Task.Delay(100, stop);
-            }
-            catch (OperationCanceledException)
-            {
-            }
+            await Task.Delay(100, stop).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
 
         GC.KeepAlive(kept);
@@ -260,6 +243,7 @@ internal static class HostScenario
         internal long Questions;
         internal long Refused;
         internal long Failed;
+        internal long Cancelled;
 
         /// <summary>Runs one read: a refusal of memory is counted and the read given up, as the host's follower and pages do.</summary>
         internal async Task RunAsync(Func<Task<long>> read)
@@ -274,6 +258,8 @@ internal static class HostScenario
             }
             catch (OperationCanceledException)
             {
+                // Called off as the scenario stops.
+                Interlocked.Increment(ref Cancelled);
             }
             catch (Exception e) when (e is not OutOfMemoryException)
             {

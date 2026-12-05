@@ -12,6 +12,7 @@ using BenchmarkDotNet.Attributes;
 
 using Vorticity.Dataset;
 using Vorticity.IO;
+using Vorticity.Tests.Dataset;
 
 namespace Vorticity.Benchmarks.Audit;
 
@@ -64,8 +65,9 @@ public partial class AuditIndexingBenchmarks
             _store.PutAsync(key, content, bytes.Length, PutCondition.None, CancellationToken.None).AsTask().GetAwaiter().GetResult();
         }
 
-        _dataset = VortexDataset.OpenAsync(_store).AsTask().GetAwaiter().GetResult();
-        _store.Latency = TimeSpan.FromMilliseconds(5);
+        SlowStore slow = _store.WithLatency(TimeSpan.Zero);
+        _dataset = VortexDataset.OpenAsync(slow).AsTask().GetAwaiter().GetResult();
+        slow.Latency = TimeSpan.FromMilliseconds(5);
     }
 
     /// <summary>Disposes the dataset and its store.</summary>

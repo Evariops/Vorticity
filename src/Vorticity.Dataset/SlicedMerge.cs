@@ -391,22 +391,14 @@ internal sealed class SlicedMerge : IMergedRuns
 
     /// <summary>
     /// Runs the merge of slice <paramref name="slice"/> ahead on the lane <paramref name="entered"/>, which it gives back
-    /// at its end, then tells <paramref name="ahead"/> it ended: its failure went through its runs.
+    /// at its end, then tells <paramref name="ahead"/> it ended, which the taking flow awaits. It never throws: the merge's
+    /// failure, one that mattered, failed the merge as the taking flow took its runs, which carry it.
     /// </summary>
     private async Task MergedAheadAsync(int slice, Ahead ahead, long entered)
     {
-        try
-        {
-            await Execution.Lanes.RunOnAsync(_lanes, entered, () => new ValueTask(MergeAheadAsync(slice, ahead))).ConfigureAwait(false);
-        }
-        catch (Exception)
-        {
-            // Its runs completed with it, and the flow that takes them throws it.
-        }
-        finally
-        {
-            ahead.Done.Release();
-        }
+        await Execution.Lanes.RunOnAsync(_lanes, entered, () => new ValueTask(MergeAheadAsync(slice, ahead)))
+            .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        ahead.Done.Release();
     }
 
     /// <summary>

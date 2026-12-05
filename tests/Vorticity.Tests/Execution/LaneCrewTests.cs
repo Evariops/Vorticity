@@ -318,19 +318,17 @@ public sealed class LaneCrewTests
     internal static async Task AssertEveryLaneBackAsync(LaneBudget budget)
     {
         int taken = 0;
-        Stopwatch waited = Stopwatch.StartNew();
-        while (taken < budget.Lanes && waited.Elapsed < TimeSpan.FromSeconds(10))
-        {
-            if (budget.TryEnter(out _))
+        await Eventually.HoldsAsync(
+            () =>
             {
-                taken++;
-            }
-            else
-            {
-                await Task.Delay(10, Ct);
-            }
-        }
+                while (taken < budget.Lanes && budget.TryEnter(out _))
+                {
+                    taken++;
+                }
 
+                return taken == budget.Lanes;
+            },
+            Ct);
         Assert.Equal(budget.Lanes, taken);
         Assert.False(budget.TryEnter(out _), "a lane was given back twice");
         for (int i = 0; i < taken; i++)

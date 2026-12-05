@@ -234,7 +234,7 @@ internal sealed class ObjectStoreSource : ISegmentReader
 
         // The reads and their blocks hold references: arrays the set keeps, cleared below once read.
         SegmentReadArrays arrays = requests.ReadArrays;
-        ValueTask<ObjectRead>[] reads = SegmentReadArrays.Ensure(ref arrays.Reads, registered);
+        Execution.Begun<ObjectRead>[] reads = SegmentReadArrays.Ensure(ref arrays.Reads, registered);
         BlockOwner?[] blocks = SegmentReadArrays.Ensure(ref arrays.Owners, registered);
         int started = 0;
         try
@@ -268,9 +268,7 @@ internal sealed class ObjectStoreSource : ISegmentReader
 
                 // Kept to be awaited below, each exactly once: the runs are in flight together, the
                 // session's bound counting the batch, the store's connections the requests.
-#pragma warning disable CA2012
-                reads[started] = RangeAsync(run.Start, block.WritableMemory(pad, length), token, cancellationToken);
-#pragma warning restore CA2012
+                reads[started].Keep(RangeAsync(run.Start, block.WritableMemory(pad, length), token, cancellationToken));
             }
 
             // Every read is awaited before anything throws, so that none is left running into a block
@@ -280,7 +278,7 @@ internal sealed class ObjectStoreSource : ISegmentReader
             {
                 try
                 {
-                    ObjectRead read = await reads[r].ConfigureAwait(false);
+                    ObjectRead read = await reads[r].TakeAsync().ConfigureAwait(false);
                     Note(read.Token);
                     NoteLength(read.ObjectLength);
                     if (read.BytesRead != runs[r].Length)
@@ -327,14 +325,15 @@ internal sealed class ObjectStoreSource : ISegmentReader
             // it is awaited before the block goes back.
             for (int r = 0; r < started; r++)
             {
-                try
+                if (!reads[r].IsHeld)
                 {
-                    await reads[r].ConfigureAwait(false);
+                    continue;
                 }
-                catch
-                {
-                    // The failure that is on its way out says more.
-                }
+
+                // The failure that is on its way out says more: this read's is counted.
+                Task read = reads[r].TakeAsync().AsTask();
+                await read.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                VortexTelemetry.Ended(read, "source.read");
             }
 
             for (int r = 0; r < blocks.Length && blocks[r] is not null; r++)

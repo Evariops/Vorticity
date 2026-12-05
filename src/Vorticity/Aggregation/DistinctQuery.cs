@@ -108,7 +108,7 @@ internal sealed class DistinctQuery : ResultQuery
 
     internal override ScanCounters Counters => Projection.Counters;
 
-    internal override IAsyncEnumerator<RecordBatch> Batches(CancellationToken cancellationToken) => new DistinctBatches(this, cancellationToken);
+    internal override IAsyncEnumerator<RecordBatch> BatchesAsync(CancellationToken cancellationToken) => new DistinctBatches(this, cancellationToken);
 
     /// <summary>The projection's plan, and the question: the distinct values of its columns, an aggregate by them alone.</summary>
     internal override async ValueTask<ScanPlan> ExplainAsync(bool analyze, CancellationToken cancellationToken)
@@ -670,12 +670,12 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
         {
             _pass = null;
             await _stopping!.CancelAsync().ConfigureAwait(false);
-            try
+
+            // Called off just above: its cancellation is the end asked for, and any other end of it the reader's to meet.
+            await pass.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            if (pass.Exception is { InnerException: not OperationCanceledException })
             {
                 await pass.ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
             }
         }
 

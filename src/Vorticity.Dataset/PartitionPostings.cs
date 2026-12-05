@@ -233,64 +233,59 @@ internal sealed class PartitionPostings : IDisposable
             Guid identity = Guid.NewGuid();
             UInt128 uid = VortexDataset.Uid(identity);
             string key = CommitKey.ForData(identity.ToString("N", System.Globalization.CultureInfo.InvariantCulture));
-            ObjectSegmentSink sink = new ObjectSegmentSink(dataset.Store, key, QueryMemoryBudget.JobsOf(dataset.Session));
-            using PartitionIndex.Writer writer = new PartitionIndex.Writer(sink);
-            try
+            // Given up as the scope ends unless it was committed: an upload it streams is stopped and awaited.
+            PendingObject pending = new PendingObject(
+                dataset.Store, key, QueryMemoryBudget.JobsOf(dataset.Session), ObjectSegmentSink.DefaultStreamedFromBytes, bound: -1);
+            await using ConfiguredAsyncDisposable givenUp = pending.ConfigureAwait(false);
+            using PartitionIndex.Writer writer = new PartitionIndex.Writer(new ObjectSegmentSink(pending));
+            for (int i = 0; i < _identifiers.Length; i++)
             {
-                for (int i = 0; i < _identifiers.Length; i++)
+                // The previous index's postings of the identifier, unless their places span other blocks than its
+                // objects' now do: those objects are then no longer covered for it, and their rows read as any.
+                PartitionIndex.Entry? held = old?.Of(_identifiers[i], PartitionIndex.EntryKind.Postings) is { } named && named.UnitBlocks == _unitBlocks[i]
+                    ? named
+                    : null;
+                ulong[] covered = Covered(held, renamed, objects.Count);
+                for (int rank = kept; rank < objects.Count; rank++)
                 {
-                    // The previous index's postings of the identifier, unless their places span other blocks than its
-                    // objects' now do: those objects are then no longer covered for it, and their rows read as any.
-                    PartitionIndex.Entry? held = old?.Of(_identifiers[i], PartitionIndex.EntryKind.Postings) is { } named && named.UnitBlocks == _unitBlocks[i]
-                        ? named
-                        : null;
-                    ulong[] covered = Covered(held, renamed, objects.Count);
-                    for (int rank = kept; rank < objects.Count; rank++)
+                    covered[rank >> 6] |= 1UL << (rank & 63);
+                }
+
+                int hashBits = HashBits(i, ranks, held);
+                writer.Begin(_identifiers[i], PartitionIndex.EntryKind.Postings, _unitBlocks[i], covered, hashBits, objects);
+                await MergeAsync(writer, i, ranks, held, before, renamed, hashBits, cancellationToken).ConfigureAwait(false);
+                await writer.EndAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            // Where each located column's values lie: the outputs that handed theirs, and the objects kept the index
+            // before covered for it.
+            for (int field = 0; field < _columns.Length; field++)
+            {
+                PartitionIndex.Entry? held = old?.Of(_columns[field], PartitionIndex.EntryKind.Locate);
+                ulong[] covered = Covered(held, renamed, objects.Count);
+                bool any = Array.Exists(covered, static word => word != 0);
+                for (int rank = kept; rank < objects.Count; rank++)
+                {
+                    if (_located.ContainsKey((objects[rank].Uid, field)))
                     {
                         covered[rank >> 6] |= 1UL << (rank & 63);
+                        any = true;
                     }
+                }
 
-                    int hashBits = HashBits(i, ranks, held);
-                    writer.Begin(_identifiers[i], PartitionIndex.EntryKind.Postings, _unitBlocks[i], covered, hashBits, objects);
-                    await MergeAsync(writer, i, ranks, held, before, renamed, hashBits, cancellationToken).ConfigureAwait(false);
+                if (any)
+                {
+                    int hashBits = HashBits(-1 - field, ranks, held);
+                    writer.Begin(_columns[field], PartitionIndex.EntryKind.Locate, 1, covered, hashBits, objects);
+                    await MergeAsync(writer, -1 - field, ranks, held, before, renamed, hashBits, cancellationToken).ConfigureAwait(false);
                     await writer.EndAsync(cancellationToken).ConfigureAwait(false);
                 }
-
-                // Where each located column's values lie: the outputs that handed theirs, and the objects kept the index
-                // before covered for it.
-                for (int field = 0; field < _columns.Length; field++)
-                {
-                    PartitionIndex.Entry? held = old?.Of(_columns[field], PartitionIndex.EntryKind.Locate);
-                    ulong[] covered = Covered(held, renamed, objects.Count);
-                    bool any = Array.Exists(covered, static word => word != 0);
-                    for (int rank = kept; rank < objects.Count; rank++)
-                    {
-                        if (_located.ContainsKey((objects[rank].Uid, field)))
-                        {
-                            covered[rank >> 6] |= 1UL << (rank & 63);
-                            any = true;
-                        }
-                    }
-
-                    if (any)
-                    {
-                        int hashBits = HashBits(-1 - field, ranks, held);
-                        writer.Begin(_columns[field], PartitionIndex.EntryKind.Locate, 1, covered, hashBits, objects);
-                        await MergeAsync(writer, -1 - field, ranks, held, before, renamed, hashBits, cancellationToken).ConfigureAwait(false);
-                        await writer.EndAsync(cancellationToken).ConfigureAwait(false);
-                    }
-                }
-
-                await writer.FinishAsync(objects, cancellationToken).ConfigureAwait(false);
-                if (await sink.CommitAsync(cancellationToken).ConfigureAwait(false) != PutOutcome.Created)
-                {
-                    throw new ObjectStoreException($"'{key}' was taken, which a fresh uid cannot be.");
-                }
             }
-            catch
+
+            await writer.FinishAsync(objects, cancellationToken).ConfigureAwait(false);
+            if (await pending.CommitAsync(cancellationToken).ConfigureAwait(false) != PutOutcome.Created)
             {
-                sink.Discard();
-                throw;
+                throw new ObjectStoreException($"'{key}' was taken, which a fresh uid cannot be.");
             }
 
             List<UInt128> coverage = new List<UInt128>(objects.Count);
@@ -299,7 +294,7 @@ internal sealed class PartitionPostings : IDisposable
                 coverage.Add(held.Uid);
             }
 
-            return new PartitionIndexEntry(partition, key, uid, sink.StoredLength, 0, coverage);
+            return new PartitionIndexEntry(partition, key, uid, pending.StoredLength, 0, coverage);
         }
         finally
         {

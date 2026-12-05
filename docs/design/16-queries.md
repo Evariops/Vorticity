@@ -75,17 +75,7 @@ once, when a zoned timestamp binds (see [temporal
 extensions](07-dotnet-mapping.md#3-temporal-extensions-one-resolution-at-binding)), and the BCL has
 no asynchronous form of it.
 
-The plan ends at the right place. `Aggregation<T>` and `Projection<T>`, of one value, are enumerated
-with `await foreach`, through the pattern a scan is enumerated by, rather than as an
-`IAsyncEnumerable<T>`. VSTHRD200, an error in this repository, requires a method that returns a
-stream to await to end in `Async`, and `Select` only builds a query. `WithCancellation` gives them a
-token as it gives a scan one, and `ToValuesAsync()` hands their values to
-`System.Linq.AsyncEnumerable`, whose operators then run on the values delivered. A `Where`, an
-`OrderBy` or a `GroupBy` written there is LINQ to objects, correct but not pushed down, while their
-own `Skip`, `Take`, `ToListAsync` and `As` stay in the plan. `Aggregation` and `Projection`, of
-several values, are not enumerable at all, and `As<TRecord>()` is how they are read. Either way,
-`As<TRecord>()` returns a scan, on which the plan's own operators continue (see
-[`As<TRecord>`](#71-astrecord)).
+The plan ends at the right place. `Aggregation<T>` and `Projection<T>`, of one value, are enumerated with `await foreach`, through the pattern a scan is enumerated by, rather than as an `IAsyncEnumerable<T>`. VSTHRD200, an error in this repository, requires a method that returns a stream to await to end in `Async`, and `Select` only builds a query. Their `GetAsyncEnumerator` returns a `ValueEnumerator<T>`, which, like a scan's `AsyncEnumerator`, implements `IAsyncDisposable` and not `IAsyncEnumerator<T>`: `await foreach` finds its members by name, and the rule has nothing to ask of it. `WithCancellation` gives them a token as it gives a scan one, and `ToValuesAsync()` hands their values to `System.Linq.AsyncEnumerable`, whose operators then run on the values delivered. A `Where`, an `OrderBy` or a `GroupBy` written there is LINQ to objects, correct but not pushed down, while their own `Skip`, `Take`, `ToListAsync` and `As` stay in the plan. `Aggregation` and `Projection`, of several values, are not enumerable at all, and `As<TRecord>()` is how they are read. Either way, `As<TRecord>()` returns a scan, on which the plan's own operators continue (see [`As<TRecord>`](#71-astrecord)).
 
 What does not compile marks where a query over one table ends:
 

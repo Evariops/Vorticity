@@ -70,10 +70,9 @@ public sealed class CredentialChainTests
     private static async Task<string> RenewedAsync(Func<Task<string>> read, string renewed)
     {
         string value = await read();
-        for (int i = 0; i < 3_000 && value != renewed; i++)
+        if (value != renewed)
         {
-            await Task.Delay(10, TestContext.Current.CancellationToken);
-            value = await read();
+            await Eventually.HoldsAsync(async () => (value = await read()) == renewed, TestContext.Current.CancellationToken);
         }
 
         return value;

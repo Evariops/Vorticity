@@ -185,15 +185,14 @@ internal sealed class JobInputs : IAsyncDisposable
             {
                 if (DateTime.UtcNow - Directory.GetLastWriteTimeUtc(left) > TimeSpan.FromDays(1))
                 {
-                    Directory.Delete(left, recursive: true);
+                    Leftovers.TryDeleteDirectory(left, "job.sweep");
                 }
             }
         }
-        catch (IOException)
+        catch (Exception refused) when (refused is IOException or UnauthorizedAccessException)
         {
-        }
-        catch (UnauthorizedAccessException)
-        {
+            // The scratch the system will not list: what jobs left there stays until a sweep may.
+            VortexTelemetry.LeftBehind(refused, "job.sweep");
         }
     }
 
@@ -209,18 +208,9 @@ internal sealed class JobInputs : IAsyncDisposable
     {
         await _cache.DisposeAsync().ConfigureAwait(false);
         await _local.DisposeAsync().ConfigureAwait(false);
-        try
-        {
-            Directory.Delete(_directory, recursive: true);
-        }
-        catch (IOException)
-        {
-            // A file still open on a system that will not delete it: the next job's sweep takes it once a day old.
-        }
-        catch (UnauthorizedAccessException)
-        {
-        }
 
+        // A file still open on a system that will not delete it: the next job's sweep takes it once a day old.
+        Leftovers.TryDeleteDirectory(_directory, "job.inputs");
         if (_reserved > 0)
         {
             _budget!.Release(_reserved);

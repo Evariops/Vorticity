@@ -126,6 +126,37 @@ says which column the questions keep paying for. A dataset's compaction lag has 
 a tag per dataset would make a series per dataset, so export `VortexDataset.Lag` for the datasets you
 care about.
 
+### The failures let go
+
+Some work goes on without what a failure would have brought: a read ahead that failed is read again at its turn, a periodic vacuum that failed runs at the next turn, a file that could not be deleted is swept later. Two counters show such failures, so that one that repeats is seen where it slows the work and stops nothing. Both are tagged with `vortex.site`, where the failure was let go, and `exception.type`, the full name of what was thrown.
+
+| instrument | what it counts |
+|---|---|
+| `vortex.failures.swallowed` | a failure from outside the library, the store, the disk, a file another wrote, on a path that answers without it |
+| `vortex.files.left_behind` | a file or a directory the library made for itself and the system kept, held open or under a directory turned read-only: disk outside every budget until a sweep or the system takes it |
+
+An out-of-memory is never let go, and a cancellation the work asked for is never counted.
+
+| `vortex.site` | where |
+|---|---|
+| `scan.read_ahead`, `scan.split` | a scan's read ahead, or one of its splits, given up as the scan ends |
+| `source.read` | a read of a batch's segments still in flight when another read of the batch failed |
+| `parquet.read_ahead` | a Parquet reader's read ahead, given up as the reader ends |
+| `parquet.offset_index` | an offset index another writer wrote that the reader may not trust: its chunk is read whole |
+| `synopsis.peers` | the listing of the other caches of a shared synopsis root, refused by the system: the last one stands |
+| `aggregation.release` | the parts an aggregation built, given back as its consumer leaves |
+| `file.close_failed_open` | the source of a file whose open failed, closed |
+| `writer.given_up_piece`, `writer.block_after_failure` | what a writer had in flight when it failed |
+| `dataset.read_ahead` | a dataset scan's read ahead, an index, a page, a partition or an object's rows, given up as the scan ends or fails |
+| `dataset.rent` | an object a read opened beside a vector it read out of line, when the vector's read failed |
+| `dataset.vacuum` | the periodic vacuum of a compaction loop |
+| `dataset.delete_unnamed` | the objects a job wrote that no version names, which the store refused to delete: the vacuum takes them |
+| `dataset.level_zero_copy` | the copy of a level 0 object a handle keeps to read it faster |
+| `dataset.give_back` | an object a question opened ahead and no reader took |
+| `sealed.plain_end` | the end of an object read back to tell a plain file from a sealed one, which the store did not answer |
+
+The stores add `vortex.store.uploads_left`, the uploads in parts a put gave up and could not abort, or may have started without learning it: their parts are billed until the bucket's lifecycle rule takes them.
+
 ### The memory
 
 The memory the library holds is on the same meter as gauges, read when a listener collects, one per sort of memory:

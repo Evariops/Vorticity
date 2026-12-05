@@ -161,7 +161,8 @@ public sealed class DatasetBudgetTests
         // counts, are still one per leaf.
         CancellationToken ct = TestContext.Current.CancellationToken;
         await using MemoryObjectStore inner = new MemoryObjectStore();
-        await using CountingObjectStore store = new CountingObjectStore(inner);
+        await using SlowStore slow = inner.WithLatency(TimeSpan.Zero);
+        await using CountingObjectStore store = new CountingObjectStore(slow);
         List<DatasetOperation> operations = new List<DatasetOperation>(40_000);
         for (int i = 0; i < 40_000; i++)
         {
@@ -173,7 +174,7 @@ public sealed class DatasetBudgetTests
         // A latency, because a store that answers synchronously never has two requests in flight
         // and every request is its own step whatever the walk does -- the same reason the next test
         // injects one.
-        inner.Latency = TimeSpan.FromMilliseconds(2);
+        slow.Latency = TimeSpan.FromMilliseconds(2);
         store.Reset();
         (ulong version, CommitObject? commit) = await DatasetCommitter.LatestAsync(store, ct);
         CommitObject found = Assert.IsType<CommitObject>(commit);
@@ -207,7 +208,8 @@ public sealed class DatasetBudgetTests
         // one reads a clock.
         CancellationToken ct = TestContext.Current.CancellationToken;
         await using MemoryObjectStore inner = new MemoryObjectStore();
-        await using CountingObjectStore store = new CountingObjectStore(inner);
+        await using SlowStore slow = inner.WithLatency(TimeSpan.Zero);
+        await using CountingObjectStore store = new CountingObjectStore(slow);
 
         List<DatasetOperation> operations = new List<DatasetOperation>(2_000);
         for (int i = 0; i < 2_000; i++)
@@ -218,7 +220,7 @@ public sealed class DatasetBudgetTests
         await DatasetCommitter.CommitAsync(store, operations, Options(), ct);
 
         TimeSpan latency = TimeSpan.FromMilliseconds(20);
-        inner.Latency = latency;
+        slow.Latency = latency;
         store.Reset();
 
         Stopwatch clock = Stopwatch.StartNew();

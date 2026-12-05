@@ -352,41 +352,42 @@ public sealed class FlatBufferMalformedTests
     {
         for (int field = 0; field < 8; field++)
         {
-            try
-            {
-                FlatBufferTable table = FlatBufferTable.Root(bytes);
-                _ = table.HasField(field);
-                _ = table.GetInt8(field);
-                _ = table.GetUInt8(field);
-                _ = table.GetInt16(field);
-                _ = table.GetUInt16(field);
-                _ = table.GetInt32(field);
-                _ = table.GetUInt32(field);
-                _ = table.GetInt64(field);
-                _ = table.GetUInt64(field);
-                _ = table.GetFloat32(field);
-                _ = table.GetFloat64(field);
-                _ = table.GetBool(field);
-                _ = table.TryGetBool(field, out _);
-                _ = table.TryGetUInt8(field, out _);
-                _ = table.TryGetUInt64(field, out _);
-                _ = table.TryGetStruct(field, out SegmentSpecLike _);
-                _ = table.GetStringUtf8(field).Length;
-                _ = table.GetByteVector(field).Length;
-                _ = table.TryGetStructVector(field, out ReadOnlySpan<ushort> _);
-                _ = table.GetTable(field).IsNull;
+            // The one exception type a malformed buffer may produce.
+            int probed = field;
+            Refusals.ReadOrRefused<VortexFormatException>(() => Probe(bytes, probed));
+        }
+    }
 
-                FlatBufferVector vector = table.GetVector(field);
-                for (int i = 0; i < vector.Count; i++)
-                {
-                    _ = vector.GetTable(i).IsNull;
-                    _ = vector.GetStringUtf8(i).Length;
-                }
-            }
-            catch (VortexFormatException)
-            {
-                // The one exception type a malformed buffer may produce.
-            }
+    /// <summary>Every accessor of field <paramref name="field"/>.</summary>
+    private static void Probe(byte[] bytes, int field)
+    {
+        FlatBufferTable table = FlatBufferTable.Root(bytes);
+        _ = table.HasField(field);
+        _ = table.GetInt8(field);
+        _ = table.GetUInt8(field);
+        _ = table.GetInt16(field);
+        _ = table.GetUInt16(field);
+        _ = table.GetInt32(field);
+        _ = table.GetUInt32(field);
+        _ = table.GetInt64(field);
+        _ = table.GetUInt64(field);
+        _ = table.GetFloat32(field);
+        _ = table.GetFloat64(field);
+        _ = table.GetBool(field);
+        _ = table.TryGetBool(field, out _);
+        _ = table.TryGetUInt8(field, out _);
+        _ = table.TryGetUInt64(field, out _);
+        _ = table.TryGetStruct(field, out SegmentSpecLike _);
+        _ = table.GetStringUtf8(field).Length;
+        _ = table.GetByteVector(field).Length;
+        _ = table.TryGetStructVector(field, out ReadOnlySpan<ushort> _);
+        _ = table.GetTable(field).IsNull;
+
+        FlatBufferVector vector = table.GetVector(field);
+        for (int i = 0; i < vector.Count; i++)
+        {
+            _ = vector.GetTable(i).IsNull;
+            _ = vector.GetStringUtf8(i).Length;
         }
     }
 }

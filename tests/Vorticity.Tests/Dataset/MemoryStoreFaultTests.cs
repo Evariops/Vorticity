@@ -1,14 +1,13 @@
-// The three injections of the in-memory store — latency, failures, crashes — and what each one
-// is for.
+// The injections of the in-memory store, failures and crashes, and what each one is for; and the
+// latency a test wraps around it (SlowStore), since the store itself answers at once.
 //
-// THE LATENCY IS NOT A TEST HELPER: the dataset's lookup invariant is stated in units of λ. The
-// in-memory store injects a latency λ and no CPU cost; a cold clustering-key lookup completes
-// within D × λ, D the number of dependent requests it makes, which no total of requests can
-// prove, since parallel requests hide in a total. So the store must be able to be slow, and the
-// first test here is the smallest possible instance of that invariant: requests issued together
-// cost one λ, and requests issued in a row cost one λ each.
+// The dataset's lookup invariant is stated in dependent requests: a cold clustering-key lookup
+// completes within D round trips, D the requests it makes one after another, which no total of
+// requests can prove, since parallel requests hide in a total. The first test here is the smallest
+// instance of what the tests of that invariant count: requests issued together are one step, and
+// requests issued in a row one step each. Its requests are held in rounds, which a busy machine
+// cannot move, where a latency made the count a race.
 using System;
-using System.Diagnostics;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -23,47 +22,51 @@ public sealed class MemoryStoreFaultTests
     private static byte[] Bytes(string text) => Encoding.UTF8.GetBytes(text);
 
     [Fact]
-    public async Task RequestsIssuedTogetherCostOneLatencyAndOneStep()
+    public async Task RequestsIssuedTogetherAreOneStepAndRequestsInARowOneEach()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         await using MemoryObjectStore inner = new MemoryObjectStore();
         await inner.PutIfAbsentAsync("data/one", Bytes("0123456789"), ct);
-        await using CountingObjectStore store = new CountingObjectStore(inner);
+        await using RoundStore rounds = new RoundStore(inner);
+        await using CountingObjectStore store = new CountingObjectStore(rounds);
 
-        TimeSpan latency = TimeSpan.FromMilliseconds(50);
-        inner.Latency = latency;
-        store.Reset();
+        // Eight requests sent before any answer: one round, in flight together while it is held, and one step.
+        int read = await rounds.RoundsAsync(
+            async () =>
+            {
+                Task<ObjectRange>[] reads = new Task<ObjectRange>[8];
+                for (int i = 0; i < reads.Length; i++)
+                {
+                    reads[i] = store.GetRangeAsync("data/one", i, 1, ct).AsTask();
+                }
 
-        Task<ObjectRange>[] reads = new Task<ObjectRange>[8];
-        for (int i = 0; i < reads.Length; i++)
-        {
-            reads[i] = store.GetRangeAsync("data/one", i, 1, ct).AsTask();
-        }
+                foreach (Task<ObjectRange> range in reads)
+                {
+                    (await range).Dispose();
+                }
 
-        foreach (Task<ObjectRange> read in reads)
-        {
-            (await read).Dispose();
-        }
-
-        Assert.Equal(8, store.CountOf(ObjectOperation.Read));
-
-        // Eight requests, one step: they never waited for each other. The step count is the proof,
-        // and no clock is asked to agree: a wall-clock ceiling is a flake on a busy runner, where
-        // the suite's classes contend for the pool that resumes the delays.
+                return reads.Length;
+            },
+            [8],
+            ct);
+        Assert.Equal(read, store.CountOf(ObjectOperation.Read));
         Assert.Equal(1, store.DependentSteps);
 
+        // Four requests, each sent once the one before answered: four rounds of one, and four steps.
         store.Reset();
-        Stopwatch watch = Stopwatch.StartNew();
-        for (int i = 0; i < 4; i++)
-        {
-            using ObjectRange range = await store.GetRangeAsync("data/one", i, 1, ct);
-        }
+        await rounds.RoundsAsync(
+            async () =>
+            {
+                for (int i = 0; i < 4; i++)
+                {
+                    using ObjectRange range = await store.GetRangeAsync("data/one", i, 1, ct);
+                }
 
-        // Four requests one after another: four steps, and the clock agrees.
+                return 4;
+            },
+            [1, 1, 1, 1],
+            ct);
         Assert.Equal(4, store.DependentSteps);
-        Assert.True(
-            watch.Elapsed >= TimeSpan.FromMilliseconds(4 * 50 * 0.8),
-            $"four dependent requests at {latency.TotalMilliseconds} ms took {watch.Elapsed.TotalMilliseconds} ms");
     }
 
     [Fact]
@@ -123,12 +126,13 @@ public sealed class MemoryStoreFaultTests
     [Fact]
     public async Task CancellationIsHonouredWhileWaitingOutTheLatency()
     {
-        await using MemoryObjectStore store = new MemoryObjectStore { Latency = TimeSpan.FromSeconds(30) };
+        // The latency the tests that time round trips wrap around the store: a put cancelled while it waits never reaches it.
+        await using MemoryObjectStore store = new MemoryObjectStore();
+        await using SlowStore slow = store.WithLatency(TimeSpan.FromSeconds(30));
         using CancellationTokenSource cancellation = new CancellationTokenSource();
-        Task put = store.PutIfAbsentAsync("data/slow", Bytes("x"), cancellation.Token).AsTask();
+        Task put = slow.PutIfAbsentAsync("data/slow", Bytes("x"), cancellation.Token).AsTask();
         await cancellation.CancelAsync();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await put);
-        store.Latency = TimeSpan.Zero;
         Assert.Null(await store.HeadAsync("data/slow", TestContext.Current.CancellationToken));
     }
 }

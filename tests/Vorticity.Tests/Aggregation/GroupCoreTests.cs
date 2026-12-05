@@ -360,8 +360,9 @@ public sealed partial class GroupCoreTests
     [Fact]
     public async Task ASlowedHolderLeavesNoBatchBehind()
     {
-        // Every burst waits once it holds its part: the lanes deposit past it, on stacks the holder took
-        // or not, and every batch is applied once, by a burst or at the end.
+        // A holder keeps every part's lock while the lanes deposit past it, as a burst that holds its part a long while
+        // does: their bursts find the lock taken, their batches wait on the stacks, and once it lets go every batch is
+        // applied once, by a burst or at the end.
         Row[] rows = Rows_(20_000);
         string path = await WriteAsync(rows);
         try
@@ -369,15 +370,17 @@ public sealed partial class GroupCoreTests
             await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = 14);
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             Dictionary<int, KeyStats> reference = ByKey(await ListAsync(Reference(file)));
+            using PartsHeld held = new PartsHeld(PastHeld);
             Vorticity.Aggregation slowed = Query(
                 file,
-                static plan =>
+                plan =>
                 {
                     Tiny(plan);
-                    plan.CoreBurstSpin = 20_000;
+                    plan.CoreMade = held.Hold;
                 },
                 batchRows: 1_024);
             Assert.Equal(reference, ByKey(await ListAsync(slowed.As<KeyStats>())));
+            Assert.True(held.Reached, $"the lanes deposited {held.Deposited} entries past the held parts");
             Assert.True(slowed.Plan.LastRun?.Core?.Bursts > 0);
         }
         finally
@@ -389,6 +392,7 @@ public sealed partial class GroupCoreTests
     [Fact]
     public async Task ACancelledPassInTheMiddleOfItsBurstsGivesEverythingBack()
     {
+        // The pass is cancelled while its parts are held and their stacks full: it gives back everything it reserved.
         Row[] rows = Rows_(20_000);
         string path = await WriteAsync(rows);
         try
@@ -401,27 +405,104 @@ public sealed partial class GroupCoreTests
             });
 
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+            using CancellationTokenSource cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+            using PartsHeld held = new PartsHeld(PastHeld, whileHeld: cancel.Cancel);
             Vorticity.Aggregation slowed = Query(
                 file,
-                static plan =>
+                plan =>
                 {
                     Tiny(plan);
-                    plan.CoreBurstSpin = 200_000;
+                    plan.CoreMade = held.Hold;
                 },
                 batchRows: 1_024);
-            using CancellationTokenSource cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct);
-            cancel.CancelAfter(TimeSpan.FromMilliseconds(20));
             await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
             {
                 await foreach (KeyStats _ in slowed.As<KeyStats>().ToRecordsAsync(cancel.Token))
                 {
                 }
             });
+            Assert.True(held.Reached, $"the lanes deposited {held.Deposited} entries past the held parts");
             Assert.Equal(0, budget.ReservedBytes);
         }
         finally
         {
             System.IO.File.Delete(path);
+        }
+    }
+
+    /// <summary>The entries the lanes deposit past held parts before the holder lets go: a few bursts' worth of the tiny core.</summary>
+    private const long PastHeld = 256;
+
+    /// <summary>
+    /// Holds every part of a core from a thread of its own, from the core's making until the lanes deposited
+    /// <paramref name="entries"/> entries past it, then runs <paramref name="whileHeld"/>, if any, and lets go.
+    /// </summary>
+    private sealed class PartsHeld(long entries, Action? whileHeld = null) : IDisposable
+    {
+        private readonly ManualResetEventSlim _taken = new ManualResetEventSlim(false);
+        private Thread? _holder;
+        private CorePart[] _parts = [];
+
+        /// <summary>Whether the lanes deposited the entries past the held parts before the patience ran out.</summary>
+        internal bool Reached { get; private set; }
+
+        /// <summary>The entries on the parts' stacks when the holder let go.</summary>
+        internal long Deposited { get; private set; }
+
+        /// <summary>Takes every part's lock before the making lane deposits anything; the query's first core alone.</summary>
+        internal void Hold(GroupCore core)
+        {
+            if (_holder is not null)
+            {
+                return;
+            }
+
+            _parts = core.Parts;
+            _holder = new Thread(Run) { IsBackground = true, Name = "parts held" };
+            _holder.Start();
+            _taken.Wait();
+        }
+
+        public void Dispose()
+        {
+            _holder?.Join();
+            _taken.Dispose();
+        }
+
+        private void Run()
+        {
+            foreach (CorePart part in _parts)
+            {
+                part.Gate.Enter();
+            }
+
+            _taken.Set();
+            try
+            {
+                // The lanes run on other threads, and the parts' locks are this thread's to let go: it spins on their
+                // stacks, which only a deposit grows while they are held.
+                Reached = SpinWait.SpinUntil(() => Pending() >= entries, Eventually.Patience);
+                Deposited = Pending();
+                whileHeld?.Invoke();
+            }
+            finally
+            {
+                foreach (CorePart part in _parts)
+                {
+                    part.Gate.Exit();
+                }
+            }
+        }
+
+        private long Pending()
+        {
+            long pending = 0;
+            foreach (CorePart part in _parts)
+            {
+                pending += Volatile.Read(ref part.Pending.Value);
+            }
+
+            return pending;
         }
     }
 

@@ -172,13 +172,8 @@ internal sealed class TreeWalk : IAsyncDisposable
         {
             if (pending.Read is { } read)
             {
-                try
-                {
-                    await read.ConfigureAwait(false);
-                }
-                catch (Exception) when (read.IsFaulted || read.IsCanceled)
-                {
-                }
+                await ((Task)read).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                VortexTelemetry.Ended(read, "dataset.read_ahead");
             }
         }
 

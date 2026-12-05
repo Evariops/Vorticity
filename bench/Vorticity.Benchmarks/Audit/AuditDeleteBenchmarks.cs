@@ -15,6 +15,7 @@ using BenchmarkDotNet.Attributes;
 
 using Vorticity.Dataset;
 using Vorticity.IO;
+using Vorticity.Tests.Dataset;
 
 namespace Vorticity.Benchmarks.Audit;
 
@@ -70,8 +71,9 @@ public partial class AuditDeleteBenchmarks
             _store.PutAsync(key, content, bytes.Length, PutCondition.None, CancellationToken.None).AsTask().GetAwaiter().GetResult();
         }
 
-        _dataset = VortexDataset.OpenAsync(_store, new DatasetOptions { Session = Lanes }).AsTask().GetAwaiter().GetResult();
-        _store.Latency = TimeSpan.FromMilliseconds(LatencyMs);
+        SlowStore slow = _store.WithLatency(TimeSpan.Zero);
+        _dataset = VortexDataset.OpenAsync(slow, new DatasetOptions { Session = Lanes }).AsTask().GetAwaiter().GetResult();
+        slow.Latency = TimeSpan.FromMilliseconds(LatencyMs);
     }
 
     /// <summary>Disposes the dataset and its store.</summary>

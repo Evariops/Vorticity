@@ -178,13 +178,8 @@ internal sealed class PartitionLookup
 
         foreach (Task<Partition?> load in loads)
         {
-            try
-            {
-                await load.ConfigureAwait(false);
-            }
-            catch (Exception) when (load.IsFaulted || load.IsCanceled)
-            {
-            }
+            await ((Task)load).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            VortexTelemetry.Ended(load, "dataset.read_ahead");
         }
     }
 

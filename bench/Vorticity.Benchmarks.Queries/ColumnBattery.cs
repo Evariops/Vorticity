@@ -298,7 +298,7 @@ internal static class ColumnBattery
         store.Reset();
         Aggregation aggregation = ask(dataset.Scan<EmitterRequest>().With(new ScanOptions { UseSynopses = synopses }));
         ResultDigest digest = default;
-        IAsyncEnumerator<RecordBatch> batches = aggregation.Query.Batches(default);
+        IAsyncEnumerator<RecordBatch> batches = aggregation.Query.BatchesAsync(default);
         await using (batches)
         {
             while (await batches.MoveNextAsync())

@@ -29,46 +29,24 @@ internal static class WindowParts
         Func<TBound, TBound, double, TAnswer, TPart> part,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        using CancellationTokenSource stopped = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        using IEnumerator<(TBound From, TBound To, double Covered)> next = parts.GetEnumerator();
-        Queue<(TBound From, TBound To, double Covered, Task<TAnswer> Answer)> ahead = new(width);
-        try
+        // The questions asked ahead of a consumer that stopped, or of a failure, are called off and awaited as it ends.
+        Ahead<(TBound From, TBound To, double Covered), TAnswer> ahead = new(width, "dataset.read_ahead", cancellationToken);
+        await using ConfiguredAsyncDisposable asked = ahead.ConfigureAwait(false);
+        foreach ((TBound from, TBound to, double covered) in parts)
         {
-            while (true)
+            if (!ahead.HasRoom)
             {
-                while (ahead.Count < width && next.MoveNext())
-                {
-                    (TBound from, TBound to, double covered) = next.Current;
-                    ahead.Enqueue((from, to, covered, question(from, to, stopped.Token).AsTask()));
-                }
-
-                if (!ahead.TryDequeue(out (TBound From, TBound To, double Covered, Task<TAnswer> Answer) turn))
-                {
-                    yield break;
-                }
-
-                // The question was asked by this walk, a few parts before.
-#pragma warning disable VSTHRD003
-                yield return part(turn.From, turn.To, turn.Covered, await turn.Answer.ConfigureAwait(false));
-#pragma warning restore VSTHRD003
+                ((TBound start, TBound end, double share), TAnswer answer) = await ahead.NextAsync().ConfigureAwait(false);
+                yield return part(start, end, share, answer);
             }
+
+            ahead.Begin((from, to, covered), question(from, to, ahead.Token));
         }
-        finally
+
+        while (ahead.Count > 0)
         {
-            // The questions asked ahead of a consumer that stopped, or of a failure, are nobody's.
-            await stopped.CancelAsync().ConfigureAwait(false);
-            foreach ((_, _, _, Task<TAnswer> answer) in ahead)
-            {
-                try
-                {
-#pragma warning disable VSTHRD003
-                    await answer.ConfigureAwait(false);
-#pragma warning restore VSTHRD003
-                }
-                catch (Exception) when (answer.IsFaulted || answer.IsCanceled)
-                {
-                }
-            }
+            ((TBound start, TBound end, double share), TAnswer answer) = await ahead.NextAsync().ConfigureAwait(false);
+            yield return part(start, end, share, answer);
         }
     }
 }

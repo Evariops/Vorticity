@@ -113,10 +113,26 @@ throws `TornCommitException`, naming its version, and `VortexDataset.RemoveTornC
 it. Run that repair only while no writer commits to the dataset, since it can take a commit being
 written for a torn one.
 
-`MemoryObjectStore` is a test double with hooks for exercising your own error paths. `Fails` refuses
-a chosen operation, `CrashesAfterPut` throws after a put has landed (so the object exists but its
-writer never learned it), `Latency` delays every call, and `TimeProvider` stamps the objects it
-creates.
+`MemoryObjectStore` is a test double with hooks for exercising your own error paths. `Fails` refuses a chosen operation, `CrashesAfterPut` throws after a put has landed (so the object exists but its writer never learned it), and `TimeProvider` stamps the objects it creates. It answers every call at once. A test that wants a slow store wraps it in a store of its own, whose calls wait before they forward:
+
+```csharp
+sealed class SlowStore(IObjectStore inner, TimeSpan latency) : IObjectStore
+{
+    public ObjectStoreCapabilities Capabilities => inner.Capabilities;
+
+    public async ValueTask<ObjectRead> ReadAsync(string key, long offset, Memory<byte> destination, string? ifToken, CancellationToken ct)
+    {
+        await Task.Delay(latency, ct);
+        return await inner.ReadAsync(key, offset, destination, ifToken, ct);
+    }
+
+    // ReadTailAsync, HeadAsync, PutAsync, DeleteAsync and ListAsync wait and forward the same way.
+
+    public ValueTask DisposeAsync() => inner.DisposeAsync();
+}
+```
+
+A test that counts round trips is better served by a store that holds the requests until the ones it expects are all in, then lets them go together: a latency makes the count depend on how busy the machine is, and holding does not.
 
 ```
 a store told to fail: ObjectStoreException: The store was told to fail Read on 'files/readings.vortex'.

@@ -134,7 +134,7 @@ internal static class AggregationPartials
         VortexFileWriter writer = query.Session.CreateWriter(new BufferPipeWriter(file), query.Schema, VortexWriteOptions.Partial);
         await using (writer.ConfigureAwait(false))
         {
-            IAsyncEnumerator<RecordBatch> groups = query.Groups(cancellationToken);
+            IAsyncEnumerator<RecordBatch> groups = query.GroupsAsync(cancellationToken);
             await using (groups.ConfigureAwait(false))
             {
                 while (await groups.MoveNextAsync().ConfigureAwait(false))

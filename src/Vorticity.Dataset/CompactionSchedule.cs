@@ -102,7 +102,7 @@ internal static class CompactionLoop
         // Off the caller's thread from the first turn: against a store that answers at once, the jobs
         // due would otherwise all run before the caller got its task back.
         await Execution.Lanes.Leave();
-        JobStoppedException? stopped = null;
+        JobStopped? stopped = null;
 
         // The first vacuum within the first four idle turns, at random, so that loops started together spread: a period of
         // half the default window, 3.5 days, would never come for a maintainer restarted every day.
@@ -131,12 +131,8 @@ internal static class CompactionLoop
             }
 
             long started = clock.GetTimestamp();
-            CompactionResult result;
-            try
-            {
-                result = await DatasetCompactor.RunAsync(dataset, job, cancellationToken).ConfigureAwait(false);
-            }
-            catch (JobStoppedException now)
+            JobRun run = await DatasetCompactor.RunAsync(dataset, job, cancellationToken).ConfigureAwait(false);
+            if (run.Stopped is { } now)
             {
                 // Ended short of room with nothing it may commit: the next plan counts its inputs at what their files said,
                 // and a job that ends so again with nothing learned fails the loop.
@@ -145,6 +141,7 @@ internal static class CompactionLoop
                 continue;
             }
 
+            CompactionResult result = run.Compacted!;
             stopped = null;
             schedule.Progress?.Report(result);
             TimeSpan pause = schedule.PauseAfter(result.BytesOut, clock.GetElapsedTime(started));
@@ -172,11 +169,11 @@ internal static class CompactionLoop
         {
             await dataset.VacuumAsync(new VacuumOptions { TimeProvider = dataset.Options.TimeProvider }, cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception failed) when (!(failed is OperationCanceledException && cancellationToken.IsCancellationRequested)
-            && VortexTelemetry.LetsGo(failed, "dataset.vacuum"))
+        catch (Exception failed) when (failed is not OutOfMemoryException && !(failed is OperationCanceledException && cancellationToken.IsCancellationRequested))
         {
             // Told by the vacuum's activity, and counted: a store that fails now may answer at the next, and one that fails
             // at each shows by the count rather than only by the store's growth.
+            VortexTelemetry.LetGo(failed, "dataset.vacuum");
         }
 
         // A quarter of the period either way: loops that vacuumed together drift apart.

@@ -86,18 +86,11 @@ public sealed class SealedFuzzTests
             }
 
             // The walk that repairs a file and judges a commit, without the key: the end of a version
-            // it gives is the object's own, or one the object really had.
-            try
+            // it gives is the object's own, or one the object really had. A format refusal is allowed, as for the open.
+            Exception? walked = await Record.ExceptionAsync(async () => finding ??= await WalkAsync(mutated, original.Length, versions, file.Length, ct));
+            if (walked is not (null or VortexFormatException))
             {
-                finding ??= await WalkAsync(mutated, original.Length, versions, file.Length, ct);
-            }
-            catch (VortexFormatException)
-            {
-                // Allowed, as for the open.
-            }
-            catch (Exception e)
-            {
-                finding = $"the walk: {e.GetType().Name}: {e.Message} {e.StackTrace?.Split('\n')[0].Trim()}";
+                finding = $"the walk: {walked.GetType().Name}: {walked.Message} {walked.StackTrace?.Split('\n')[0].Trim()}";
             }
 
             if (finding is null && clock.Elapsed > Budget)

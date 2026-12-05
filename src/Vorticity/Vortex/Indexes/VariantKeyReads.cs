@@ -320,21 +320,18 @@ internal sealed class VariantKeyReads
     private static List<Chunk> Laid(VortexFile file, int field, HashSet<long> apart)
     {
         List<Chunk> chunks = [];
-        try
+        if (!VortexFileWriter.AppendPlan.TryColumnChunks(file.LayoutTree, field, out List<(Layouts.LayoutNode Flat, long Start)>? laid))
         {
-            ReadOnlySpan<SegmentSpec> specs = file.SegmentSpecs;
-            (List<(Layouts.LayoutNode Flat, long Start)> laid, _) = VortexFileWriter.AppendPlan.ColumnChunks(file.LayoutTree, field);
-            foreach ((Layouts.LayoutNode flat, long start) in laid)
-            {
-                if (!apart.Contains(start) && flat.Segments is [uint segment] && segment < (uint)specs.Length)
-                {
-                    chunks.Add(Chunk.ResidualOf(specs[(int)segment].Offset, checked((int)flat.RowCount)));
-                }
-            }
+            return chunks;
         }
-        catch (VortexUnsupportedException)
+
+        ReadOnlySpan<SegmentSpec> specs = file.SegmentSpecs;
+        foreach ((Layouts.LayoutNode flat, long start) in laid)
         {
-            return [];
+            if (!apart.Contains(start) && flat.Segments is [uint segment] && segment < (uint)specs.Length)
+            {
+                chunks.Add(Chunk.ResidualOf(specs[(int)segment].Offset, checked((int)flat.RowCount)));
+            }
         }
 
         return chunks;

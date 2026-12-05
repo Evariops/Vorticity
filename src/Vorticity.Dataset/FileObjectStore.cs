@@ -121,13 +121,6 @@ public sealed class FileObjectStore : IObjectStore
         init => _showing = value ? (int)Showing.Link : 0;
     }
 
-    /// <summary>The <c>HResult</c> of an open refused by a lock another handle holds: Windows' sharing violation, and <c>EWOULDBLOCK</c> elsewhere.</summary>
-    private const int SharingViolation = unchecked((int)0x80070020);
-
-    private const int LinuxWouldBlock = 11;
-
-    private const int BsdWouldBlock = 35;
-
     /// <summary>The bytes a write of an object's content takes when its pieces come smaller: a megabyte.</summary>
     private const int GatheredBytes = 1 << 20;
 
@@ -1181,6 +1174,10 @@ public sealed class FileObjectStore : IObjectStore
     /// Opens an object to read it. A put holds its object exclusively until its last byte, so a read
     /// that meets one waits for the put to let go, and then reads the object whole.
     /// </summary>
+    /// <remarks>
+    /// The put may be another process's, which tells no one when it lets go: the read tries again after a pause that
+    /// doubles from 1 ms to 64, on the system's clock, the store having none of its own.
+    /// </remarks>
     private static async ValueTask<SafeFileHandle> OpenToReadAsync(string path, string key, bool kept, CancellationToken cancellationToken)
     {
         long started = Stopwatch.GetTimestamp();
@@ -1200,16 +1197,14 @@ public sealed class FileObjectStore : IObjectStore
                         $"'{key}' is still being written: its put has held it for {PutPatience.TotalSeconds:0} seconds.", held);
                 }
 
-                await Task.Delay(pause, cancellationToken).ConfigureAwait(false);
+                await Task.Delay(TimeSpan.FromMilliseconds(pause), TimeProvider.System, cancellationToken).ConfigureAwait(false);
                 pause = Math.Min(pause * 2, 64);
             }
         }
     }
 
     /// <summary>Whether an open failed because another handle holds the file exclusively, as a put does.</summary>
-    private static bool HeldByAPut(IOException failure) =>
-        failure.HResult == (OperatingSystem.IsWindows() ? SharingViolation
-            : OperatingSystem.IsLinux() || OperatingSystem.IsAndroid() ? LinuxWouldBlock : BsdWouldBlock);
+    private static bool HeldByAPut(IOException failure) => FileLocks.HeldByAnother(failure);
 
     /// <summary>The object's path, under the root and never outside it.</summary>
     private string PathOf(string key)
@@ -1254,21 +1249,9 @@ public sealed class FileObjectStore : IObjectStore
         }
     }
 
-    private static void TryDelete(string path)
-    {
-        try
-        {
-            System.IO.File.Delete(path);
-        }
-        catch (IOException)
-        {
-            // The caller's own exception is on its way up and carries the reason; throwing over it
-            // would hide that.
-        }
-        catch (UnauthorizedAccessException)
-        {
-            // Same reasoning: nothing here is recoverable, and none of it is the failure the caller
-            // is about to see.
-        }
-    }
+    /// <summary>
+    /// Deletes a file a put or a rename of the store made, on a path that is failing or giving up: the caller's own failure is
+    /// on its way up and says why, and one the system keeps is counted rather than thrown over it.
+    /// </summary>
+    private static void TryDelete(string path) => Leftovers.TryDelete(path, "store.file");
 }

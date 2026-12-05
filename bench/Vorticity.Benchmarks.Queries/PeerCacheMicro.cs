@@ -54,13 +54,7 @@ internal static class PeerCacheMicro
         }
         finally
         {
-            try
-            {
-                Directory.Delete(directory, recursive: true);
-            }
-            catch (IOException)
-            {
-            }
+            Leftover.DeleteDirectory(directory);
         }
 
         return 0;

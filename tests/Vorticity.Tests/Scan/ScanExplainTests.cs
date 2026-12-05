@@ -235,25 +235,13 @@ public sealed class ScanExplainTests
         Assert.True(plan.LiveBlocks > 0 && plan.LiveBlocks * 4 < plan.Blocks, $"{plan.LiveBlocks} live blocks of {plan.Blocks}");
     }
 
-    /// <summary>Waits, ten seconds at most, for <paramref name="count"/> reads parked on <paramref name="gated"/>.</summary>
-    private static async Task ParkedAsync(GatedSegmentSource gated, int count, CancellationToken ct)
-    {
-        long deadline = Environment.TickCount64 + 10_000;
-        while (gated.Parked < count && Environment.TickCount64 < deadline)
-        {
-            await Task.Delay(1, ct);
-        }
-    }
+    /// <summary>Waits for <paramref name="count"/> reads parked on <paramref name="gated"/>.</summary>
+    private static async Task ParkedAsync(GatedSegmentSource gated, int count, CancellationToken ct) =>
+        await Eventually.HoldsAsync(() => gated.Parked >= count, ct);
 
-    /// <summary>Waits, ten seconds at most, for <paramref name="count"/> scans of <paramref name="file"/> to wait for another's decoding.</summary>
-    private static async Task WaitingAsync(VortexFile file, int count, CancellationToken ct)
-    {
-        long deadline = Environment.TickCount64 + 10_000;
-        while (file.ZoneWaits < count && Environment.TickCount64 < deadline)
-        {
-            await Task.Delay(1, ct);
-        }
-    }
+    /// <summary>Waits for <paramref name="count"/> scans of <paramref name="file"/> to wait for another's decoding.</summary>
+    private static async Task WaitingAsync(VortexFile file, int count, CancellationToken ct) =>
+        await Eventually.HoldsAsync(() => file.ZoneWaits >= count, ct);
 
     /// <summary>
     /// Scans keeping zone maps at once, across the short list's move to the map by node, lose

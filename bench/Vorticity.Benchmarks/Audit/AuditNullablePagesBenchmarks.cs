@@ -3,7 +3,6 @@
 //
 // 1,048,576 longs, one in ten null, in pages of the writer's default size, encoded as a dictionary of 1,000 values, as
 // DELTA_BINARY_PACKED, or as BYTE_STREAM_SPLIT, uncompressed, read from memory, one lane.
-#pragma warning disable VX0003 // The encoding hints are experimental.
 using System;
 using System.Collections.Generic;
 using System.Threading;

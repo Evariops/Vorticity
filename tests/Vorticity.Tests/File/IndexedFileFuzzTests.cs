@@ -42,6 +42,7 @@ public sealed partial class IndexedFileFuzzTests
 
         Random random = new Random(20261124);
         int opened = 0;
+        int refused = 0;
         for (int i = 0; i < 400; i++)
         {
             byte[] bytes = (byte[])written.Clone();
@@ -56,6 +57,7 @@ public sealed partial class IndexedFileFuzzTests
             }
             catch (Exception expected) when (expected is VortexFormatException or VortexUnsupportedException)
             {
+                refused++;
             }
             catch (Exception error)
             {
@@ -63,8 +65,10 @@ public sealed partial class IndexedFileFuzzTests
             }
         }
 
-        // Without it, a test that refuses every mutation at the open proves nothing of the indexes.
+        // Without it, a test that refuses every mutation at the open proves nothing of the indexes; and one that refuses
+        // none, nothing of the refusals.
         Assert.True(opened > 100, $"only {opened} of 400 mutations got past the open");
+        Assert.True(refused > 0, "no mutation of 400 was refused");
     }
 
     /// <summary>

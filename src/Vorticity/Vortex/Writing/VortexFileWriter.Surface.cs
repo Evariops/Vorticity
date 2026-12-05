@@ -636,12 +636,14 @@ public sealed partial class VortexFileWriter
         if (_upload is { IsCompletedSuccessfully: false } upload)
         {
             _upload = null;
-            try
+            if (_abandoned)
+            {
+                await upload.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                VortexTelemetry.Ended(upload);
+            }
+            else
             {
                 await upload.ConfigureAwait(false);
-            }
-            catch (Exception) when (_abandoned)
-            {
             }
         }
 

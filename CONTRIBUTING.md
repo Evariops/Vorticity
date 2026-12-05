@@ -38,6 +38,17 @@ bench/gen-throughput.sh                              # once, or point VORTICITY_
                                                      # at a directory that already holds them
 ```
 
+The Parquet tests also read the standard's own test files, from a clone of apache/parquet-testing that `VORTICITY_PARQUET_DATA` names. Without it they skip, locally. CI fetches the commit `PARQUET_TESTING_COMMIT` pins in `.github/workflows/build.yml`, and the same commit runs them on a machine:
+
+```
+git init parquet-testing && cd parquet-testing
+git fetch --depth 1 https://github.com/apache/parquet-testing.git <the commit build.yml pins>
+git checkout FETCH_HEAD
+export VORTICITY_PARQUET_DATA=$PWD
+```
+
+In CI a test that skips a case fails the run unless `tests/skips-allowed.txt` names its class or its method, with the reason it may skip there: a platform, a child process, data or a tool the repository does not hold. A class whose other cases must run names only the method that may skip. A skip added without its line there is a check nobody makes.
+
 ## Hooks
 
 betterleaks, which looks for secrets in what is about to be committed, and zizmor, which reads the
@@ -140,8 +151,19 @@ lives, so a clone thirty characters deeper is red by a couple of hundred bytes o
 in lockstep. Several axes moving together by the same amount is the signature, so compare the two
 clone paths before believing the code moved.
 
-The same applies to analyzer warnings. There is no `#pragma` in this repository and no rule turned
-off in `.editorconfig`, because an analyzer worth silencing is usually right about the code.
+## Exceptions, warnings, waits
+
+Five rules keep failures visible and time out of the library's code. Four are held by a ratchet of `ShapeTests` or by a ban of `BannedSymbols.txt`, so that breaking one turns the build or the suite red rather than waiting for a review. The one on outcomes is held by review alone.
+
+A `catch` has a body that acts: it counts what it lets go (`VortexTelemetry.LetGo`, or `Leftovers` for a file the system keeps), it changes what the failure left, or it rethrows. A task awaited only to learn that it ended is awaited without throwing (`ConfigureAwaitOptions.SuppressThrowing`) and its end read, rather than caught. `ShapeTests` counts the empty catches of every area, all at zero.
+
+A method that has another path to offer its caller returns an outcome rather than throwing for the caller to catch, as `JobRun` and `TryColumnChunks` do. An exception says a real failure, one that crosses many frames: a refusal of memory, a broken format, a store that failed.
+
+A task the library starts has an owner that awaits it, or a channel that carries its end. Reads begun ahead go through one window, `Ahead`, which hands them back in the order begun and calls off, awaits and counts those nobody took, and a fan-out goes through `Execution.Waits.ForAsync`. `ShapeTests` names every file where a task is dropped with `_ =`, each with what owns it, and counts the collections of tasks a flow keeps.
+
+A warning is fixed rather than turned off. No rule is turned off in `.editorconfig`, and a `#pragma` stands only where the rule cannot read what the code does and no rewrite makes what it checks true. Four lines are such today, all `VSTHRD003`: a handover, where one flow starts a task for another to await, which is what the rule forbids and there the mechanism meant (`ObjectOpener`, twice, `PipeSegmentSink`, `Upload`). Each carries its reason on its line, and `ShapeTests` names the file of every pragma, so that a new one is a deliberate edit there. Copying a task into a local to quiet the rule is a suppression without its name: the analyzer does not follow a local, and nothing changed about what is awaited.
+
+Time does not pass by itself in the library. A pause waits on a clock a test can advance, the `TimeProvider` of its options, or `TimeProvider.System` named where the code has no clock to take, and a thread that must wait for another waits on a signal, never on a spin: `BannedSymbols.txt` refuses `Task.Delay` without a clock, `Thread.Sleep` and `SpinWait`. A test waits on what changes, a task, a progress, a counter it listens to, or the requests it holds in rounds, and reads a condition again only through `Eventually`. `ShapeTests` names the few test files still allowed a delay, each with why.
 
 ## References in comments
 

@@ -213,7 +213,7 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
         private readonly long[] _entered = [];
 
         // Each lane's decode of a window's group, awaited once a window, and each group's root, kept from one window to the next.
-        private readonly ValueTask<int>[] _groups = [];
+        private readonly Execution.Begun<int>[] _groups = [];
         private readonly int[] _roots = [];
         private readonly ScanSegments _held;
         private readonly RetainedChunks _retained;
@@ -287,7 +287,7 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
                 _lanes = new ScanContext[_scan.Degree];
                 _waiters = new GroupWaiter[_scan.Degree];
                 _entered = new long[_scan.Degree - 1];
-                _groups = new ValueTask<int>[_scan.Degree];
+                _groups = new Execution.Begun<int>[_scan.Degree];
                 _roots = new int[_scan.Degree];
                 for (int i = 0; i < _lanes.Length; i++)
                 {
@@ -787,13 +787,11 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
             {
                 // The group goes to a static worker as state rather than captured: a window costs no closure or delegate. Kept
                 // to be awaited below, exactly once.
-#pragma warning disable CA2012
-                _groups[g] = Execution.Lanes.RunOnAsync(
+                _groups[g].Keep(Execution.Lanes.RunOnAsync(
                     budget,
                     _entered[g - 1],
                     (Owner: this, Group: g, From: g * splits / groups, To: (g + 1) * splits / groups, Selection: selection),
-                    static work => work.Owner.DecodeGroupAsync(work.Owner._lanes![work.Group], work.Owner._waiters![work.Group], work.From, work.To, work.Selection));
-#pragma warning restore CA2012
+                    static work => work.Owner.DecodeGroupAsync(work.Owner._lanes![work.Group], work.Owner._waiters![work.Group], work.From, work.To, work.Selection)));
             }
 
             // Every lane is observed before a failure surfaces: an abandoned one would still be decoding into a context the
@@ -812,14 +810,12 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
             {
                 try
                 {
-                    _roots[g] = await _groups[g].ConfigureAwait(false);
+                    _roots[g] = await _groups[g].TakeAsync().ConfigureAwait(false);
                 }
                 catch (Exception error)
                 {
                     failure ??= error;
                 }
-
-                _groups[g] = default;
             }
 
             if (failure is not null)

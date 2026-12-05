@@ -32,9 +32,9 @@ internal static class QuestionBench
 
     internal static async Task<int> Run(int hours, double rate, int latency, int rounds, int budget, string? only = null, bool encrypted = false)
     {
-        await using MemoryObjectStore requestBytes = new MemoryObjectStore();
+        await using LatencyObjectStore requestBytes = new LatencyObjectStore(new MemoryObjectStore());
         await using CountingObjectStore requests = new CountingObjectStore(requestBytes);
-        await using MemoryObjectStore logBytes = new MemoryObjectStore();
+        await using LatencyObjectStore logBytes = new LatencyObjectStore(new MemoryObjectStore());
         await using CountingObjectStore logs = new CountingObjectStore(logBytes);
         using VortexKeyring? keyring = encrypted ? VortexKeyring.FromKeys(new VortexKey("questions", System.Security.Cryptography.RandomNumberGenerator.GetBytes(32))) : null;
 
@@ -202,7 +202,7 @@ internal static class QuestionBench
     /// first ask. A sealed dataset is read under <paramref name="keyring"/>.
     /// </summary>
     internal static async Task AskAsync<TRecord>(
-        MemoryObjectStore bytes, CountingObjectStore store, string name, Func<Scan<TRecord>, Aggregation> ask, int rounds, bool align = false,
+        LatencyObjectStore bytes, CountingObjectStore store, string name, Func<Scan<TRecord>, Aggregation> ask, int rounds, bool align = false,
         VortexKeyring? keyring = null)
         where TRecord : IVortexRecord<TRecord>
     {
@@ -266,7 +266,7 @@ internal static class QuestionBench
         TimeSpan cpu = Environment.CpuUsage.TotalTime;
         long begin = Stopwatch.GetTimestamp();
         long groups = 0;
-        IAsyncEnumerator<RecordBatch> batches = aggregation.Query.Batches(default);
+        IAsyncEnumerator<RecordBatch> batches = aggregation.Query.BatchesAsync(default);
         await using (batches)
         {
             while (await batches.MoveNextAsync())

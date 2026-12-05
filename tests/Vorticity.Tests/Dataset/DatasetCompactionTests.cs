@@ -926,7 +926,7 @@ public sealed class DatasetCompactionTests
         // B commits now. Its input is in level 1 as it read it, and level 2 holds A's rows inside the
         // range B writes: B's outputs would overlap them, so B is abandoned, as a compaction whose input
         // went is, and leaves its outputs to vacuum.
-        CompactionResult late = await DatasetCompactor.RunAsync(second, moving, ct);
+        CompactionResult late = Assert.IsType<CompactionResult>((await DatasetCompactor.RunAsync(second, moving, ct)).Compacted);
         Assert.Equal((OperationOutcome.Abandoned, trivialMove ? 1L : 0L), (late.Outcome, late.ObjectsMoved));
         await second.RefreshAsync(ct);
         await AssertInvariantAsync(second, options, appended);

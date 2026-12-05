@@ -90,7 +90,7 @@ public sealed class CorpusDecodeTests
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         string? root = Corpus.Root;
-        Assert.SkipWhen(root is null, "the golden corpus is not on disk");
+        Assert.True(root is not null, "The golden corpus, tests/Vorticity.Conformance/corpus, is in git: not finding it means the tree or the build output moved.");
 
         string dataPath = Path.Combine(root!, entryId + ".vortex");
         string sidecarPath = Path.Combine(root!, entryId + ".jsonl");

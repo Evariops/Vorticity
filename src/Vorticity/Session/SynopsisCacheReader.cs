@@ -96,9 +96,7 @@ internal sealed class SynopsisCacheReader : ISegmentReader, IIndexRegionReader, 
 
             if (!_cache.TryBeginRead(_uid, region, out TaskCompletionSource? mine, out Task? theirs) && !waited)
             {
-#pragma warning disable VSTHRD003
                 await theirs!.WaitAsync(cancellationToken).ConfigureAwait(false);
-#pragma warning restore VSTHRD003
                 continue;
             }
 
@@ -135,9 +133,7 @@ internal sealed class SynopsisCacheReader : ISegmentReader, IIndexRegionReader, 
 
             if (!_cache.TryBeginReadData(_uid, segment, out TaskCompletionSource? mine, out Task? theirs) && !waited)
             {
-#pragma warning disable VSTHRD003
                 await theirs!.WaitAsync(cancellationToken).ConfigureAwait(false);
-#pragma warning restore VSTHRD003
                 continue;
             }
 

@@ -65,8 +65,8 @@ public sealed class PartitionIndexPageTests
             await writer.FinishAsync(objects, Ct);
         }
 
-        Assert.Equal(PutOutcome.Created, await sink.CommitAsync(Ct));
-        byte[] bytes = new byte[sink.StoredLength];
+        Assert.Equal(PutOutcome.Created, await sink.Pending.CommitAsync(Ct));
+        byte[] bytes = new byte[sink.Pending.StoredLength];
         await store.ReadAsync("index", 0, bytes, null, Ct);
         Assert.True(PartitionIndex.TryTail(bytes.AsSpan(bytes.Length - PartitionIndex.TailBytes), out long offset, out int length, out ulong checksum));
         PartitionIndex index = PartitionIndex.Read(bytes.AsSpan((int)offset, length), checksum) ?? throw new InvalidOperationException("the directory does not decode");
@@ -94,8 +94,8 @@ public sealed class PartitionIndexPageTests
             await writer.FinishAsync(objects, Ct);
         }
 
-        await sink.CommitAsync(Ct);
-        byte[] bytes = new byte[sink.StoredLength];
+        await sink.Pending.CommitAsync(Ct);
+        byte[] bytes = new byte[sink.Pending.StoredLength];
         await store.ReadAsync("index", 0, bytes, null, Ct);
         PartitionIndex.TryTail(bytes.AsSpan(bytes.Length - PartitionIndex.TailBytes), out long offset, out int length, out ulong checksum);
         PartitionIndex.Entry entry = PartitionIndex.Read(bytes.AsSpan((int)offset, length), checksum)!.Of("Id", PartitionIndex.EntryKind.Postings)!;

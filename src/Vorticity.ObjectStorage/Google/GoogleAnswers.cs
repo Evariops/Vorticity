@@ -110,7 +110,8 @@ internal static class GoogleAnswers
         }
         catch (JsonException)
         {
-            // Not JSON: the status says enough.
+            // Not JSON past its first brace, as a proxy's page or a truncated answer is: its text, clipped, says what came back.
+            message ??= ServiceError.Clip(System.Text.Encoding.UTF8.GetString(json));
         }
 
         return (reason, message);

@@ -15,7 +15,7 @@ internal static class FacetsBench
 {
     internal static async Task<int> Run(int hours, double rate, int latency, int rounds, int budget)
     {
-        await using MemoryObjectStore bytes = new MemoryObjectStore();
+        await using LatencyObjectStore bytes = new LatencyObjectStore(new MemoryObjectStore());
         await using CountingObjectStore store = new CountingObjectStore(bytes);
         long begin = Stopwatch.GetTimestamp();
         long rows = 0;

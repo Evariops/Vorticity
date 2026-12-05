@@ -195,7 +195,7 @@ public sealed class DatasetDeletionVectorTests
         RowChangeResult deleted = await deleter.DeleteAsync<ChangeRow>(r => r.Key >= 1_000 & r.Key < 1_100, ct);
         Assert.True(deleted.ObjectsMarked > 0);
 
-        CompactionResult result = await DatasetCompactor.RunAsync(compactor, job, ct);
+        CompactionResult result = Assert.IsType<CompactionResult>((await DatasetCompactor.RunAsync(compactor, job, ct)).Compacted);
         Assert.Equal(OperationOutcome.Abandoned, result.Outcome);
 
         await compactor.RefreshAsync(ct);

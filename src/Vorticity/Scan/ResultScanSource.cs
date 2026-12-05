@@ -21,17 +21,14 @@ internal abstract class ResultQuery
     /// <summary>What the query's own scan did, which a result's scan reports as its own.</summary>
     internal abstract ScanCounters Counters { get; }
 
-    // An enumerator is never awaited, so the Async suffix VSTHRD200 asks of what returns one does not apply.
-#pragma warning disable VSTHRD200
     /// <summary>The result's batches; the query runs as they are asked for.</summary>
-    internal abstract IAsyncEnumerator<RecordBatch> Batches(CancellationToken cancellationToken);
+    internal abstract IAsyncEnumerator<RecordBatch> BatchesAsync(CancellationToken cancellationToken);
 
     /// <summary>
     /// The result's batches as a step of the question whose memory is <paramref name="memory"/>, a scan of the result that
     /// sorts it: a query that reads its source's rows reads them under it, so that the question counts one memory.
     /// </summary>
-    internal virtual IAsyncEnumerator<RecordBatch> Batches(Aggregating.QueryMemory? memory, CancellationToken cancellationToken) => Batches(cancellationToken);
-#pragma warning restore VSTHRD200
+    internal virtual IAsyncEnumerator<RecordBatch> BatchesAsync(Aggregating.QueryMemory? memory, CancellationToken cancellationToken) => BatchesAsync(cancellationToken);
 
     /// <summary>The plan of the query's scan.</summary>
     /// <summary>What running the query will do, reading the structures it would consult with <paramref name="analyze"/>.</summary>
@@ -86,6 +83,6 @@ internal sealed class ResultScanSource : StreamScanSource
     public override ValueTask<ScanPlan> ExplainAsync(ScanSpec spec, bool analyze, CancellationToken cancellationToken) => _query.ExplainAsync(analyze, cancellationToken);
 
     /// <summary>The result's batches, every column of every row: the query delivers them as it runs.</summary>
-    private protected override IAsyncEnumerator<RecordBatch> Stream(ScanSpec spec, int[]? columns, ScanCounters metrics, CancellationToken cancellationToken) =>
-        _query.Batches(spec.Memory, cancellationToken);
+    private protected override IAsyncEnumerator<RecordBatch> StreamAsync(ScanSpec spec, int[]? columns, ScanCounters metrics, CancellationToken cancellationToken) =>
+        _query.BatchesAsync(spec.Memory, cancellationToken);
 }

@@ -309,18 +309,15 @@ public sealed class FlatBufferBuilderAdversarialTests
 
         for (int length = 0; length < bytes.Length; length++)
         {
+            // The only acceptable failure mode.
             byte[] truncated = bytes.AsSpan(0, length).ToArray();
-            try
+            Refusals.ReadOrRefused<VortexFormatException>(() =>
             {
                 FlatBufferTable table = FlatBufferTable.Root(truncated);
                 _ = table.GetStringUtf8(0);
                 _ = table.GetStructVector<uint>(1);
                 _ = table.GetUInt64(2);
-            }
-            catch (VortexFormatException)
-            {
-                // The only acceptable failure mode.
-            }
+            });
         }
     }
 }

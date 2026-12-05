@@ -232,13 +232,7 @@ public sealed class ZonedMetadataTests
         for (int length = 0; length < valid.Length; length++)
         {
             byte[] truncated = valid.AsSpan(0, length).ToArray();
-            try
-            {
-                _ = MetadataCatalog.DescribeZoned(truncated);
-            }
-            catch (VortexFormatException)
-            {
-            }
+            Refusals.ReadOrRefused<VortexFormatException>(() => _ = MetadataCatalog.DescribeZoned(truncated));
         }
     }
 

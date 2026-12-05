@@ -94,7 +94,7 @@ public sealed partial class ResultAllocationTests
                 }
             }
 
-            IAsyncEnumerator<long> values = Counts(file).GetAsyncEnumerator(TestContext.Current.CancellationToken);
+            ValueEnumerator<long> values = Counts(file).GetAsyncEnumerator(TestContext.Current.CancellationToken);
             try
             {
                 // Past the first batch, which runs the query: every value after it, batches crossed included.

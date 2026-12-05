@@ -393,8 +393,8 @@ internal sealed class AggregationPlan
     /// <summary>The entries of a part's batch, or null for the core's own.</summary>
     internal int? CoreBatchEntries { get; set; }
 
-    /// <summary>The spins a burst waits once it holds its part, or null: the tests' slowed holder, which the lanes deposit past.</summary>
-    internal int? CoreBurstSpin { get; set; }
+    /// <summary>Called with the core once made, before a lane deposits to it: what a test holds its parts by. Null but in tests.</summary>
+    internal Action<GroupCore>? CoreMade { get; set; }
 
     /// <summary>
     /// Whether the core under the governor spills its largest part to the query's scratch when its

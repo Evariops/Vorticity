@@ -328,13 +328,9 @@ public sealed class TornTailTests
                     },
                     ct);
                 await watcher;
-                try
-                {
-                    await indexing;
-                }
-                catch (OperationCanceledException)
-                {
-                }
+
+                // The indexing ended, or was called off by the watcher.
+                await Refusals.ReadOrRefusedAsync<OperationCanceledException>(async () => await indexing);
 
                 // The file before the indexing or the file after it, never one in between.
                 await using VortexFile file = await VortexFile.OpenAsync(path, ct);

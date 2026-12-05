@@ -122,10 +122,10 @@ internal sealed partial class DatasetScanBuilder
         internal bool Begun { get; set; }
 
         /// <summary>
-        /// The read of its counts, begun ahead, awaited once; null before or after. A read its memo answers completes as it
-        /// begins, and takes no task.
+        /// The read of its counts, begun ahead, kept to be awaited once, by the loop that comes to it or by the cleanup that
+        /// follows a stop. A read its memo answers completes as it begins, and takes no task.
         /// </summary>
-        internal ValueTask<(ColumnCounts?, ColumnSketches?)>? Counts { get; set; }
+        internal Execution.Begun<(ColumnCounts?, ColumnSketches?)> Counts;
 
         /// <summary>The read of its columns' statistics over its granules and its measures' histograms, begun ahead; null before or after.</summary>
         internal Task<(GranuleStats?[] Stats, GranuleHistograms?[] Histograms, GranuleKeyRuns?[] Runs)>? Statistics { get; set; }
@@ -142,7 +142,11 @@ internal sealed partial class DatasetScanBuilder
         internal void Clear()
         {
             (Held, Run, Buckets, Field, Chosen, Cost, Weight, Kept, Rejected) = (default, null, null, null, null!, default, 0, 1, null);
-            (Begun, Counts, Statistics) = (false, null, null);
+            (Begun, Statistics) = (false, null);
+
+            // Its counts were taken by the loop that came to it or by the cleanup after a stop: nothing kept is let go unawaited.
+            System.Diagnostics.Debug.Assert(!Counts.IsHeld, "A unit given back with its counts' read still kept.");
+            Counts = default;
         }
     }
 
@@ -676,11 +680,10 @@ internal sealed partial class DatasetScanBuilder
 
         // The objects the walk keeps, less those whose keys the filter refutes, as a read of rows passes them over.
         KeyPruning? keys = _summaries && _indexes && _take is null ? KeyPruningOf(_filter) : null;
-        Queue<(Planned Unit, Task<(List<(int First, int End)> Ranges, Indexes.GranuleGrid Grid)?> Reading)>? reading = null;
 
         // The reads still on their way when the walk fails are called off and awaited, none reading past it.
-        ReadsAhead reads = new ReadsAhead(KeysAhead + 1, cancellationToken);
-        await using System.Runtime.CompilerServices.ConfiguredAsyncDisposable readsEnd = reads.ConfigureAwait(false);
+        Ahead<Planned, (List<(int First, int End)> Ranges, Indexes.GranuleGrid Grid)?> reading = new(KeysAhead, "dataset.read_ahead", cancellationToken);
+        await using System.Runtime.CompilerServices.ConfiguredAsyncDisposable readingEnds = reading.ConfigureAwait(false);
         await foreach (PositionedObject held in _version.WalkAsync(
             Pruner(), _from, _to, read && _considers ? _metrics : null, cancellationToken, rollups is null ? null : rollups.Covers).ConfigureAwait(false))
         {
@@ -717,33 +720,29 @@ internal sealed partial class DatasetScanBuilder
                 // oldest awaited when as many wait: each awaited in turn cost QP-1 a round trip an object on one lane.
                 if (keys is not null && unit.Weight > _version.Costs.Weight(RowsCost(held, double.Epsilon)))
                 {
-                    ValueTask<(List<(int First, int End)> Ranges, Indexes.GranuleGrid Grid)?> asked =
-                        reads.BeginAsync(token => KeptGranulesAsync(held, keys, first, read, token));
+                    ValueTask<(List<(int First, int End)> Ranges, Indexes.GranuleGrid Grid)?> asked = KeptGranulesAsync(held, keys, first, read, reading.Token);
                     if (asked.IsCompletedSuccessfully)
                     {
                         Refine(unit, await asked.ConfigureAwait(false), explain);
                         continue;
                     }
 
-                    (reading ??= new Queue<(Planned, Task<(List<(int First, int End)> Ranges, Indexes.GranuleGrid Grid)?>)>(KeysAhead)).Enqueue((unit, asked.AsTask()));
-                    if (reading.Count >= KeysAhead)
+                    if (!reading.HasRoom)
                     {
-                        (Planned waited, Task<(List<(int First, int End)> Ranges, Indexes.GranuleGrid Grid)?> its) = reading.Dequeue();
-
-                        // Each read was asked by this walk, a few objects before.
-#pragma warning disable VSTHRD003
-                        Refine(waited, await its.ConfigureAwait(false), explain);
-#pragma warning restore VSTHRD003
+                        (Planned waited, (List<(int First, int End)> Ranges, Indexes.GranuleGrid Grid)? its) = await reading.NextAsync().ConfigureAwait(false);
+                        Refine(waited, its, explain);
                     }
+
+                    reading.Begin(unit, asked);
                 }
             }
         }
 
-        while (reading is not null && reading.TryDequeue(out (Planned Unit, Task<(List<(int First, int End)> Ranges, Indexes.GranuleGrid Grid)?> Reading) last))
+        // The reads this walk asked last, in the order it asked them.
+        while (reading.Count > 0)
         {
-#pragma warning disable VSTHRD003
-            Refine(last.Unit, await last.Reading.ConfigureAwait(false), explain);
-#pragma warning restore VSTHRD003
+            (Planned waited, (List<(int First, int End)> Ranges, Indexes.GranuleGrid Grid)? its) = await reading.NextAsync().ConfigureAwait(false);
+            Refine(waited, its, explain);
         }
 
         return (rollups, read ? await SheetsKeptAsync(units, cancellationToken).ConfigureAwait(false) : units);

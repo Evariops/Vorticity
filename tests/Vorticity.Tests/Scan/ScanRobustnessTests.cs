@@ -336,17 +336,8 @@ public sealed class ScanRobustnessTests
             System.IO.Path.GetTempPath(),
             "vorticity-scan-" + Guid.NewGuid().ToString("N") + ".vortex");
 
-    private static void Delete(string path)
-    {
-        try
-        {
-            System.IO.File.Delete(path);
-        }
-        catch (IOException)
-        {
-            // A test must not fail because the temp directory is busy.
-        }
-    }
+    // A test must not fail because the temp directory is busy.
+    private static void Delete(string path) => Refusals.DeleteFile(path);
 
     /// <summary>
     /// A tracking source whose <c>ReadManyAsync</c> is an <c>async</c> method - so its failure

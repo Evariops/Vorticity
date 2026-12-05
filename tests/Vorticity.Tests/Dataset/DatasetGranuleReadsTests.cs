@@ -91,7 +91,8 @@ public sealed partial class DatasetGranuleReadsTests
         foreach (IdentifierLocation location in (IdentifierLocation[])[IdentifierLocation.Chunk, IdentifierLocation.Granule])
         {
             await using MemoryObjectStore memory = new MemoryObjectStore();
-            await using CountingObjectStore store = new CountingObjectStore(memory);
+            await using SlowStore slow = memory.WithLatency(TimeSpan.Zero);
+            await using CountingObjectStore store = new CountingObjectStore(slow);
             (VortexDataset dataset, Row[] rows) = await DayAsync(store, identifiers: [nameof(Row.Sequence)], location);
             await using (dataset)
             {
@@ -101,7 +102,7 @@ public sealed partial class DatasetGranuleReadsTests
                 indexBytes[location] = index.Bytes;
 
                 // A store that answers in 5 ms, so that the reads in flight together count one step.
-                memory.Latency = TimeSpan.FromMilliseconds(5);
+                slow.Latency = TimeSpan.FromMilliseconds(5);
 
                 foreach (long seq in sought)
                 {
@@ -187,7 +188,8 @@ public sealed partial class DatasetGranuleReadsTests
     public async Task ANeedleReadsThePartitionsIndexesSideBySide()
     {
         await using MemoryObjectStore memory = new MemoryObjectStore();
-        await using CountingObjectStore store = new CountingObjectStore(memory);
+        await using SlowStore slow = memory.WithLatency(TimeSpan.Zero);
+        await using CountingObjectStore store = new CountingObjectStore(slow);
         (VortexDataset dataset, Row[] rows) = await DayAsync(store, identifiers: [nameof(Row.Sequence)], IdentifierLocation.Chunk, CalendarUnit.Hour, shuffled: true);
         await dataset.DisposeAsync();
 
@@ -206,7 +208,7 @@ public sealed partial class DatasetGranuleReadsTests
         }
 
         // A store that answers in 20 ms, so that the reads in flight together count one step, and those one after another one each.
-        memory.Latency = TimeSpan.FromMilliseconds(20);
+        slow.Latency = TimeSpan.FromMilliseconds(20);
         List<Row> found;
         Row sought = rows[512_345];
         try
@@ -216,7 +218,7 @@ public sealed partial class DatasetGranuleReadsTests
         }
         finally
         {
-            memory.Latency = TimeSpan.Zero;
+            slow.Latency = TimeSpan.Zero;
         }
 
         Console.WriteLine($"NEEDLE OVER {indexed} INDEXED PARTITIONS OF {partitions.Count}: {store.CountOf(ObjectOperation.Read)} reads, {store.DependentSteps} dependent steps");
@@ -238,14 +240,15 @@ public sealed partial class DatasetGranuleReadsTests
     public async Task ATopReadsTheGranulesWhoseBoundsReachItsFloor()
     {
         await using MemoryObjectStore memory = new MemoryObjectStore();
-        await using CountingObjectStore store = new CountingObjectStore(memory);
+        await using SlowStore slow = memory.WithLatency(TimeSpan.Zero);
+        await using CountingObjectStore store = new CountingObjectStore(slow);
         (VortexDataset dataset, Row[] rows) = await DayAsync(store, identifiers: null, IdentifierLocation.Granule, CalendarUnit.Hour, shuffled: true);
         await dataset.DisposeAsync();
         await using VortexSession session = VortexSession.Create(static options => options.MaxDegreeOfParallelism = 1);
         await using VortexDataset cold = await VortexDataset.OpenAsync(store, new DatasetOptions { Session = session }, Ct);
         int objects = await cold.ScanBuilder().ObjectsAsync(Ct).CountAsync(Ct);
 
-        memory.Latency = TimeSpan.FromMilliseconds(20);
+        slow.Latency = TimeSpan.FromMilliseconds(20);
         List<long> top;
         Projection<long> asked = cold.Scan<Row>().OrderByDescending(r => r.Sequence).Select(r => r.Sequence).Take(10);
         try
@@ -255,7 +258,7 @@ public sealed partial class DatasetGranuleReadsTests
         }
         finally
         {
-            memory.Latency = TimeSpan.Zero;
+            slow.Latency = TimeSpan.Zero;
         }
 
         long granules = rows.Length / 8192;

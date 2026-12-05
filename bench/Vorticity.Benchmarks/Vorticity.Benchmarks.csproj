@@ -8,11 +8,10 @@
     <!-- Application properties: they belong to the executables, never to the libraries. -->
     <InvariantGlobalization>true</InvariantGlobalization>
 
-    <!-- BenchmarkDotNet's generated bootstrapper trips a handful of analyzers that the library's
-         own settings turn into errors. The measurements are what matter here, not the generated
-         harness's style. -->
-    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
     <ServerGarbageCollection>false</ServerGarbageCollection>
+
+    <!-- The audit benches measure the Parquet writer's encoding hints, part of the experimental Parquet surface. -->
+    <NoWarn>$(NoWarn);VX0003</NoWarn>
 
     <!-- The central Microsoft.CodeAnalysis.CSharp is the oldest compiler the generator loads into,
          and pinning it here would downgrade the one BenchmarkDotNet builds its harness with. This
@@ -31,6 +30,9 @@
     <ProjectReference Include="../../src/Vorticity.Dataset/Vorticity.Dataset.csproj" />
     <ProjectReference Include="../../src/Vorticity.ObjectStorage/Vorticity.ObjectStorage.csproj" />
     <Compile Include="../Vorticity.Benchmarks.Queries/PreciseDelay.cs" Link="Audit/PreciseDelay.cs" />
+    <!-- The store the tests put a latency around the in-memory one with, which answers at once. -->
+    <Compile Include="../../tests/Vorticity.Tests/Dataset/ForwardingStore.cs" Link="Audit/ForwardingStore.cs" />
+    <Compile Include="../../tests/Vorticity.Tests/Dataset/StoreLatency.cs" Link="Audit/StoreLatency.cs" />
     <ProjectReference Include="../../src/Vorticity.Generators/Vorticity.Generators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
   </ItemGroup>
 
