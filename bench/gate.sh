@@ -37,6 +37,10 @@
 set -uo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# dotnet test takes its runner from the global.json of the directory it starts in, not from the
+# solution it is handed: started anywhere else it falls back to VSTest, which knows no
+# --filter-class and stops on MSB1001, a red ratchet step with nothing broken.
+cd "$root"
 project="$root/bench/Vorticity.Benchmarks"
 throughput=0
 crosscheck=0

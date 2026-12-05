@@ -13,6 +13,9 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# dotnet test takes its runner from the global.json of the directory it starts in: from anywhere else
+# it falls back to VSTest, which knows neither --project nor --filter-class and stops on MSB1001.
+cd "$root"
 filters=()
 while IFS= read -r filter; do
   filters+=(--filter-class "$filter")

@@ -29,6 +29,9 @@
 set -uo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# dotnet test takes its runner from the global.json of the directory it starts in: from anywhere else
+# it falls back to VSTest, which knows no --filter-class and stops on MSB1001.
+cd "$root"
 out="${VORTICITY_WRITE_CORPUS:-${TMPDIR:-/tmp}/vorticity-crosscheck}"
 matrix="${VORTICITY_WRITE_MATRIX:-${TMPDIR:-/tmp}/vorticity-crosscheck-matrix}"
 objects="${VORTICITY_WRITE_OBJECTS:-${TMPDIR:-/tmp}/vorticity-crosscheck-objects}"

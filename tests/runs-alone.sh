@@ -14,6 +14,9 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# dotnet test takes its runner from the global.json of the directory it starts in: from anywhere else
+# it falls back to VSTest, which knows neither --project nor --filter-class and stops on MSB1001.
+cd "$root"
 spill=Vorticity.Tests.Aggregation.GroupSpillTests
 
 # The catalogue, which shares the count's peak with the state refused past the budget, and the two
