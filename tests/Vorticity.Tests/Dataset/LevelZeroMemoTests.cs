@@ -58,6 +58,33 @@ public sealed partial class LevelZeroMemoTests
     }
 
     /// <summary>
+    /// The same questions over a dataset that seals its objects: the object read whole is opened through the dataset's
+    /// sealing, so each is shredded once and the four questions after read the copies, as over a plain one. Before, the open
+    /// of the object read whole asked for a key it was not given, every copy failed, and every question parsed the objects.
+    /// </summary>
+    [Fact]
+    public async Task ASealedKeyOfLevelZeroIsParsedOncePerObjectAndNode()
+    {
+        using VortexKeyring keyring = Sealing.SealedObjects.Keyring();
+        await using VortexSession session = VortexSession.Create(options => options.Keyring = keyring);
+        await using MemoryObjectStore store = new MemoryObjectStore();
+        await using VortexDataset dataset = await VortexDataset.CreateAsync(
+            store, Doc.Schema, new DatasetOptions { Layout = new DatasetLayout { SortKey = [LayoutValue.Column(nameof(Doc.Id))] }, Session = session, Encrypted = true }, Ct);
+        List<Doc> rows = await AppendAsync(dataset);
+        LevelZeroMemo memo = dataset.LevelZero;
+
+        for (int question = 0; question < 5; question++)
+        {
+            Assert.Equal(Routes(rows), await RoutesAsync(dataset));
+            await dataset.LevelZero.WhenMadeAsync();
+        }
+
+        Assert.Equal(3, memo.Shredded);
+        Assert.Equal(12, memo.Served);
+        Assert.Equal(3, memo.Held);
+    }
+
+    /// <summary>
     /// A budget too small for a copy: the memory asked before one is made, as large as the object, is refused, so each
     /// question parses the object as it lies, no copy made, and answers alike.
     /// </summary>

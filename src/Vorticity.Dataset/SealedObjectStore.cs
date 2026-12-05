@@ -1104,16 +1104,7 @@ internal sealed class SealedObjectStore : IObjectStore
             SealedSegmentReader reader = await SealedSegmentReader.OpenAsync(
                 source,
                 ownsInner: true,
-                (descriptor, token) =>
-                {
-                    if (uid != UInt128.Zero && !descriptor.ObjectId.SequenceEqual(UidBytes(uid)))
-                    {
-                        throw VortexEncryptionException.Unauthenticated(
-                            $"'{key}' is not the object its entry names: its envelope binds another object id.");
-                    }
-
-                    return _keys.UnwrapAsync(descriptor, token);
-                },
+                Unwrapping(key, uid),
                 cancellationToken,
                 cache: cache,
                 trailer: trailer,
@@ -1162,6 +1153,46 @@ internal sealed class SealedObjectStore : IObjectStore
         store is SealedObjectStore sealedStore
             ? sealedStore.OpenDataAsync(key, uid, length, cancellationToken, cache, footerless)
             : new ValueTask<ISegmentReader>(new ObjectStoreSource(store, key, length));
+
+    /// <summary>
+    /// The reader over a data object of the dataset behind <paramref name="store"/> whose bytes were read whole into
+    /// <paramref name="bytes"/>, sealed or plain as the dataset is: the reader <see cref="OpenDataAsync(IObjectStore, string, UInt128, long, CancellationToken, ISealedFrameCache?, bool)"/>
+    /// opens over the store, its envelope bound to the same object id, with no read of the store.
+    /// </summary>
+    internal static ValueTask<ISegmentReader> OpenDataAsync(IObjectStore store, ReadOnlyMemory<byte> bytes, string key, UInt128 uid, CancellationToken cancellationToken) =>
+        store is SealedObjectStore { Seals: true } sealedStore
+            ? sealedStore.OpenReadAsync(bytes, key, uid, cancellationToken)
+            : new ValueTask<ISegmentReader>(new MemorySegmentSource(bytes));
+
+    /// <summary>The sealed reader over <paramref name="bytes"/>, the object <paramref name="key"/> read whole.</summary>
+    private async ValueTask<ISegmentReader> OpenReadAsync(ReadOnlyMemory<byte> bytes, string key, UInt128 uid, CancellationToken cancellationToken)
+    {
+        MemorySegmentSource source = new MemorySegmentSource(bytes);
+        try
+        {
+            return await SealedSegmentReader.OpenAsync(source, ownsInner: true, Unwrapping(key, uid), cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            await source.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// The data key of the object <paramref name="key"/>, unwrapped once its envelope is found to bind the object id its entry
+    /// records, <paramref name="uid"/>; any id when the entry records none.
+    /// </summary>
+    private Func<SealDescriptor, CancellationToken, ValueTask<DataKey>> Unwrapping(string key, UInt128 uid) => (descriptor, token) =>
+    {
+        if (uid != UInt128.Zero && !descriptor.ObjectId.SequenceEqual(UidBytes(uid)))
+        {
+            throw VortexEncryptionException.Unauthenticated(
+                $"'{key}' is not the object its entry names: its envelope binds another object id.");
+        }
+
+        return _keys.UnwrapAsync(descriptor, token);
+    };
 
     /// <summary>
     /// What verification finds wrong with a sealed object's envelope beyond its frames: two copies of

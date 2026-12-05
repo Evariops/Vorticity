@@ -486,7 +486,11 @@ internal sealed class LevelZeroMemo : IAsyncDisposable
                 at += read.BytesRead;
             }
 
-            VortexFile lying = await VortexFile.OpenAsync(new MemorySegmentSource(bytes), new VortexOpenOptions(), cancellationToken).ConfigureAwait(false);
+            // Opened as the object cache opens the object, through the dataset's sealing: a sealed object's bytes are its
+            // envelope, which an open of the bytes alone refused for want of the key. The file owns the reader, and disposes
+            // it if the open fails.
+            ISegmentReader reader = await SealedObjectStore.OpenDataAsync(dataset.Store, bytes, entry.Key, entry.Uid, cancellationToken).ConfigureAwait(false);
+            VortexFile lying = await VortexFile.OpenAsync(SessionReader.Wrap(reader, dataset.Session), ObjectCache.OpenOptions, cancellationToken).ConfigureAwait(false);
             await using (lying.ConfigureAwait(false))
             {
                 lying.Session = dataset.Session;
@@ -588,6 +592,8 @@ internal sealed class LevelZeroMemo : IAsyncDisposable
             await writer.CompleteAsync(cancellationToken).ConfigureAwait(false);
         }
 
+        // The copy is plain whatever the session: its sink is the stream's, not a sealing stage, and it never leaves the
+        // process, so its open needs no key.
         byte[] bytes = stream.GetBuffer();
         VortexFile copy = await VortexFile.OpenAsync(new MemorySegmentSource(bytes.AsMemory(0, (int)stream.Length)), new VortexOpenOptions(), cancellationToken).ConfigureAwait(false);
         copy.Session = session;
