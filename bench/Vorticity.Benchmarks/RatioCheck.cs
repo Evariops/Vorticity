@@ -457,7 +457,7 @@ internal static class RatioCheck
         ["scattered take, 64 of 64 splits"] = new(0.308, 3, 0.028),   // 3 passes, spread 0.310-0.319; carried from 0.320, -3.7% under the new binary (0.331 -> 0.319, k 3 -> 3)
         ["rewritten zoned, reference's"] = new(0.400, 2, 0.050),   // 3 passes, spread 0.380-0.399; carried from 0.418, -4.4% under the new binary (0.418 -> 0.399, k 2 -> 2)
         ["rewritten zoned, ours"] = new(0.720, 2, 0.015),   // 3 passes, spread 0.714-0.725; carried from 0.756, -4.8% under the new binary (0.762 -> 0.725, k 2 -> 2)
-        ["rewritten high card, reference's"] = new(0.834, 20, 0.027),   // 3 passes, spread 0.821-0.844; carried from 0.890, -6.3% under the new binary (0.901 -> 0.844, k 20 -> 20)
+        ["rewritten high card, reference's"] = new(0.981, 20, 0.027),   // 2026-12-05: since #208 a local read on macOS is a pread on a thread of the pool, kept asynchronous by decision; carried from 0.834, +17.6%, the tree before #208 and this one alternately, 6 and 6 passes (0.878 -> 1.032)
         ["rewritten high card, ours"] = new(0.948, 15, 0.035),   // 3 passes, spread 0.881-0.913; carried from 0.948, -0.1% under the new binary (0.914 -> 0.913, k 14 -> 15)
         ["key order, sorted column, 1% band"] = new(0.821, 9, 0.053),   // 3 passes, spread 0.737-0.778; carried from 0.849, -3.3% under the new binary (0.805 -> 0.778, k 10 -> 9)
         ["key order, uncorrelated, 64 rows"] = new(0.840, 6, 0.122),   // 3 passes, spread 0.701-0.798; carried from 0.837, +0.4% under the new binary (0.794 -> 0.798, k 6 -> 6)
