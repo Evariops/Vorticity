@@ -349,7 +349,7 @@ public sealed class FileObjectStore : IObjectStore
         int read = local ? Math.Max(0, NativeFile.TryReadWithoutWaiting(handle, destination.Span[..available], offset)) : 0;
         while (read < available)
         {
-            int got = await RandomAccess.ReadAsync(handle, destination[read..available], offset + read, cancellationToken).ConfigureAwait(false);
+            int got = await NativeFile.ReadAsync(handle, destination[read..available], offset + read, cancellationToken).ConfigureAwait(false);
             if (got == 0)
             {
                 throw new ObjectStoreException(

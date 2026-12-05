@@ -1038,19 +1038,19 @@ internal static class ThroughputCheck
 
     private static readonly Reference[] TakeReferences =
     [
-        new("alp", 1.23, 0.028),   // 3 passes, spread 1.17-1.20; carried from 1.29, -4.5% under the new binary (1.26 -> 1.20)
+        new("alp", 1.40, 0.028),   // 2026-12-05: since #208 a local read on macOS is a pread on a thread of the pool, kept asynchronous by decision; carried from 1.23, +13.7%, the tree before #208 and this one alternately, 3 and 6 passes (1.28 -> 1.46)
         new("alp_no_patches", 0.96, 0.014),   // 3 passes, spread 0.95-0.96; carried from 0.95, +0.7% under the new binary (0.95 -> 0.96)
         new("alp_patched_no_chunk_offsets", 0.99, 0.072),   // 3 passes, spread 0.92-0.99; carried from 0.98, +0.8% under the new binary (0.98 -> 0.99)
         new("alprd", 0.96, 0.043),   // 3 passes, spread 0.90-0.94; carried from 0.97, -1.0% under the new binary (0.95 -> 0.94)
-        new("bool", 0.93, 0.019),   // 3 passes, spread 0.75-0.95; carried from 0.95, -1.6% under the new binary (0.96 -> 0.95); spread 0.210 under load, the 0.019 measured idle kept
-        new("bool_bit_offset3", 0.97, 0.078),   // 3 passes, spread 0.89-0.97; carried from 0.95, +2.1% under the new binary (0.95 -> 0.97)
-        new("bool_bit_offset7", 0.97, 0.059),   // 3 passes, spread 0.92-0.98; carried from 0.95, +1.8% under the new binary (0.96 -> 0.98)
-        new("bool_bit_offset_straddle", 0.95, 0.049),   // 3 passes, spread 0.91-0.96; carried from 0.96, -1.4% under the new binary (0.97 -> 0.96)
+        new("bool", 1.13, 0.019),   // 2026-12-05: the macOS pool hop of a local read, as alp; carried from 0.93, +21.8%, 3 and 6 passes (0.94 -> 1.15)
+        new("bool_bit_offset3", 1.18, 0.078),   // 2026-12-05: the macOS pool hop of a local read, as alp; carried from 0.97, +21.8%, 3 and 6 passes (0.94 -> 1.15)
+        new("bool_bit_offset7", 1.15, 0.059),   // 2026-12-05: the macOS pool hop of a local read, as alp; carried from 0.97, +19.1%, 3 and 6 passes (0.97 -> 1.15)
+        new("bool_bit_offset_straddle", 1.15, 0.049),   // 2026-12-05: the macOS pool hop of a local read, as alp; carried from 0.95, +21.5%, 3 and 6 passes (0.93 -> 1.13)
         new("bytebool", 0.61, 0.044),   // 3 passes, spread 0.66-0.69; carried from 0.67, -9.0% under the new binary (0.76 -> 0.69)
         new("chunked", 0.99, 0.130),   // 3 passes, spread 0.86-0.98; carried from 0.93, +6.8% under the new binary (0.92 -> 0.98)
         new("chunked_empty_chunks", 0.91, 0.069),   // 3 passes, spread 0.86-0.93; carried from 0.93, -2.0% under the new binary (0.95 -> 0.93)
         new("chunked_one_chunk", 0.96, 0.041),   // 3 passes, spread 0.93-0.97; carried from 0.96, +0.1% under the new binary (0.97 -> 0.97)
-        new("constant", 0.78, 0.009),   // 3 passes, spread 0.76-0.77; carried from 0.80, -2.4% under the new binary (0.79 -> 0.77)
+        new("constant", 0.94, 0.009),   // 2026-12-05: the macOS pool hop of a local read, as alp; carried from 0.78, +20.5%, 3 and 6 passes (0.78 -> 0.94)
         new("datetimeparts", 0.98, 0.101),   // 3 passes, spread 0.90-1.00; carried from 0.98, -0.4% under the new binary (1.00 -> 1.00)
         new("decimal", 1.01, 0.073),   // 3 passes, spread 0.93-1.00; carried from 0.97, +4.1% under the new binary (0.96 -> 1.00)
         new("decimal_byte_parts", 1.09, 0.034),   // 3 passes, spread 1.03-1.06; carried from 1.07, +1.7% under the new binary (1.04 -> 1.06)
@@ -1070,17 +1070,17 @@ internal static class ThroughputCheck
         new("list", 0.82, 0.098),   // 3 passes, spread 0.78-0.86; carried from 0.81, +1.5% under the new binary (0.85 -> 0.86)
         new("listview", 0.15, 0.013),   // 3 passes, spread 0.15-0.15; was 0.74, -79.3%: a list view's take decodes the elements its rows name (2026-12-02)
         new("map", 0.54, 0.051),   // held: the old binary read 0.65 in the carry, 20% over this reference, so the -0.1% carried from it measures the load
-        new("masked", 0.88, 0.039),   // 3 passes, spread 0.62-0.91; carried from 0.95, -7.1% under the new binary (0.98 -> 0.91); spread 0.323 under load, the 0.039 measured idle kept
-        new("masked_all_invalid", 0.92, 0.063),   // 3 passes, spread 0.87-0.93; carried from 0.94, -2.5% under the new binary (0.96 -> 0.93)
+        new("masked", 1.06, 0.039),   // 2026-12-05: the macOS pool hop of a local read, as alp; carried from 0.88, +20.4%, 3 and 6 passes (0.93 -> 1.12)
+        new("masked_all_invalid", 1.11, 0.063),   // 2026-12-05: the macOS pool hop of a local read, as alp; carried from 0.92, +21.2%, 3 and 6 passes (0.92 -> 1.12)
         new("masked_all_valid", 1.00, 0.099),   // 3 passes, spread 0.88-0.98; carried from 0.97, +2.8% under the new binary (0.95 -> 0.98)
-        new("null", 0.76, 0.001),   // 3 passes, spread 0.79-0.79; carried from 0.80, -5.1% under the new binary (0.83 -> 0.79)
+        new("null", 0.91, 0.001),   // 2026-12-05: the macOS pool hop of a local read, as alp; carried from 0.76, +19.2%, 3 and 6 passes (0.78 -> 0.93)
         new("onpair", 0.89, 0.053),   // 3 passes, spread 0.82-0.87; carried from 0.87, +2.5% under the new binary (0.85 -> 0.87)
         new("parquet_variant", 0.41, 0.123),   // 3 passes, spread 0.35-0.40; carried from 0.44, -7.8% under the new binary (0.44 -> 0.40)
         new("pco", 0.15, 0.138),   // 3 passes, spread 0.14-0.16; carried from 0.14, +6.9% under the new binary (0.15 -> 0.16)
         new("primitive", 0.98, 0.034),   // 3 passes, spread 0.95-0.99; carried from 0.97, +1.5% under the new binary (0.97 -> 0.99)
-        new("runend", 0.95, 0.034),   // 3 passes, spread 0.93-0.96; carried from 0.97, -1.9% under the new binary (0.98 -> 0.96)
-        new("sequence", 0.80, 0.048),   // 3 passes, spread 0.77-0.81; carried from 0.81, -1.7% under the new binary (0.82 -> 0.81)
-        new("sparse", 1.00, 0.038),   // 3 passes, spread 0.95-0.99; carried from 1.01, -0.6% under the new binary (1.00 -> 0.99)
+        new("runend", 1.14, 0.034),   // 2026-12-05: the macOS pool hop of a local read, as alp; carried from 0.95, +20.3%, 3 and 6 passes (0.96 -> 1.15)
+        new("sequence", 0.94, 0.048),   // 2026-12-05: the macOS pool hop of a local read, as alp; carried from 0.80, +17.5%, 3 and 6 passes (0.80 -> 0.94)
+        new("sparse", 1.18, 0.038),   // 2026-12-05: the macOS pool hop of a local read, as alp; carried from 1.00, +17.7%, 3 and 6 passes (0.99 -> 1.17)
         new("struct", 0.42, 0.048),   // 3 passes, spread 0.53-0.56; carried from 0.38, +10.9% under the new binary (0.50 -> 0.56)
         new("varbin", 0.11, 0.018),   // held: the old binary read 0.16 in the carry, 45% over this reference, so the -25.9% carried from it measures the load
         new("varbinview", 0.57, 0.063),   // 3 passes, spread 0.64-0.68; carried from 0.56, +1.2% under the new binary (0.68 -> 0.68)
@@ -1088,7 +1088,7 @@ internal static class ThroughputCheck
         new("zigzag", 0.89, 0.038),   // 3 passes, spread 0.93-0.96; carried from 0.96, -7.5% under the new binary (1.04 -> 0.96)
         new("zstd", 0.085, 0.028),   // held: the old binary read 0.099 in the carry, 16% over this reference, so the -2.2% carried from it measures the load
         new("zstd_buffers", 0.64, 0.071),   // 3 passes, spread 0.55-0.59; carried from 0.67, -4.2% under the new binary (0.62 -> 0.59)
-        new("chunked_bool", 0.85, 0.049),   // 3 passes, spread 0.81-0.85; carried from 0.85, +0.1% under the new binary (0.85 -> 0.85)
+        new("chunked_bool", 1.02, 0.049),   // 2026-12-05: the macOS pool hop of a local read, as alp; carried from 0.85, +20.0%, 3 and 6 passes (0.85 -> 1.02)
         new("chunked_decimal", 0.95, 0.025),   // 3 passes, spread 0.65-0.95; carried from 0.92, +3.1% under the new binary (0.93 -> 0.95); spread 0.319 under load, the 0.025 measured idle kept
         new("chunked_mixed_validity", 0.84, 0.012),   // 3 passes, spread 0.85-0.86; carried from 0.86, -2.8% under the new binary (0.88 -> 0.86)
         new("chunked_varbinview", 0.078, 0.110),   // 3 passes, spread 0.084-0.095; carried from 0.072, +8.6% under the new binary (0.087 -> 0.095)

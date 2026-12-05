@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Diagnostics;
@@ -40,6 +41,13 @@ internal static class Waits
             ? Lanes.InTurnAsync(count, body, cancellationToken)
             : Lanes.SideBySideAsync(null, count, workers, body, cancellationToken);
     }
+
+    /// <summary>
+    /// What a read of the disk that holds its thread awaits first, to go on beside its caller on a thread of the pool and on
+    /// no lane: a <c>pread</c> on macOS, whose system serves no read without waiting and ends none through a completion of
+    /// its own, as the framework's asynchronous read there runs one on a thread of the pool.
+    /// </summary>
+    internal static ConfiguredTaskAwaitable LeaveForDisk() => Lanes.Leave();
 
     /// <summary>Starts <paramref name="work"/>, which waits on a request, beside the caller: its task.</summary>
     internal static async Task StartAsync(Func<ValueTask> work)

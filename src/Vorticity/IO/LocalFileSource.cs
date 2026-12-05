@@ -65,7 +65,10 @@ internal interface IReadAnticipation
 /// (<see cref="IoBatch"/>), which the caller awaits. Windows opens the file for asynchronous reads, which the completion
 /// port ends, and runs them side by side, where it runs the reads of a handle opened for synchronous I/O one at a time.
 /// Linux first serves on the caller's thread what its page cache holds (<c>preadv2</c> with <c>RWF_NOWAIT</c>), and only
-/// what it lacks goes to the framework's asynchronous read. What a reader serves before a mapping is the tail and the few
+/// what it lacks goes to the framework's asynchronous read. macOS serves no read without waiting, and its framework's
+/// asynchronous read is a <c>pread</c> on a thread of the pool that makes a source of completion for each handle: it reads
+/// with the same <c>pread</c> on a thread of the pool from a frame the process keeps (<see cref="NativeFile.ReadAsync"/>),
+/// so a file opened for one read allocates nothing for it. What a reader serves before a mapping is the tail and the few
 /// structures a plan reads before it decides, so its segments are read one by one, without coalescing, every read of a
 /// batch in flight together. A page of a mapping the cache does not hold still holds the thread that faults it in.
 /// </para>
@@ -354,7 +357,8 @@ internal sealed class LocalFileSource : ISegmentReader, IReadAnticipation, IPosi
     /// <inheritdoc/>
     /// <remarks>
     /// Windows reads through the completion port the handle is bound to at its first such read (<see cref="OverlappedReads"/>),
-    /// with nothing allocated a read; elsewhere the framework's read. Only a disposed reader without a handle has none: its
+    /// with nothing allocated a read; elsewhere <see cref="NativeFile.ReadAsync"/>, the framework's read or, on macOS, a
+    /// <c>pread</c> on a thread of the pool with nothing allocated a handle. Only a disposed reader without a handle has none: its
     /// mapping is gone with its dispose.
     /// </remarks>
     ValueTask<int> IPositionalReader.ReadAsync(Memory<byte> destination, long offset, CancellationToken cancellationToken)
@@ -363,7 +367,7 @@ internal sealed class LocalFileSource : ISegmentReader, IReadAnticipation, IPosi
         return OperatingSystem.IsWindows() && OverlappedReads.Available && handle.IsAsync
             && (Volatile.Read(ref _bound) ?? Bind(handle)) is { } bound
                 ? OverlappedReads.ReadAsync(handle, bound, _skips, destination, offset, cancellationToken)
-                : RandomAccess.ReadAsync(handle, destination, offset, cancellationToken);
+                : NativeFile.ReadAsync(handle, destination, offset, cancellationToken);
     }
 
     /// <summary>
