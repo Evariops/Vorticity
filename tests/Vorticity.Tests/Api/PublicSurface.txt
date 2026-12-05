@@ -3289,6 +3289,7 @@ Vorticity.Dataset:     method int GetHashCode()
 Vorticity.Dataset:     method string ToString()
 Vorticity.Dataset:     property CostProfile CostProfile { get; init; }
 Vorticity.Dataset:     property DatasetLayout Layout { get; init; }
+Vorticity.Dataset:     property IReadOnlyList<ListPaths> ListPaths { get; init; }
 Vorticity.Dataset:     property IReadOnlyList<string> Identifiers { get; init; }
 Vorticity.Dataset:     property IReadOnlyList<string> ShreddedPaths { get; init; }
 Vorticity.Dataset:     property IReadOnlyList<string> SummaryColumns { get; init; }
@@ -3419,6 +3420,20 @@ Vorticity.Dataset:     method bool op_Equality(LayoutValue, LayoutValue)
 Vorticity.Dataset:     method bool op_Inequality(LayoutValue, LayoutValue)
 Vorticity.Dataset:     method int GetHashCode()
 Vorticity.Dataset:     method string ToString()
+Vorticity.Dataset: sealed class Vorticity.Dataset.ListPaths : IEquatable<ListPaths>
+Vorticity.Dataset:     ctor ListPaths(IReadOnlyList<string>, ListEnd, IReadOnlyList<string>)
+Vorticity.Dataset:     method ListPaths <Clone>$()
+Vorticity.Dataset:     method bool Equals(ListPaths)
+Vorticity.Dataset:     method bool Equals(object)
+Vorticity.Dataset:     method bool op_Equality(ListPaths, ListPaths)
+Vorticity.Dataset:     method bool op_Inequality(ListPaths, ListPaths)
+Vorticity.Dataset:     method int GetHashCode()
+Vorticity.Dataset:     method string ToString()
+Vorticity.Dataset:     property IReadOnlyList<string> By { get; }
+Vorticity.Dataset:     property IReadOnlyList<string> Lists { get; }
+Vorticity.Dataset:     property IReadOnlyList<string> Measures { get; init; }
+Vorticity.Dataset:     property ListEnd End { get; }
+Vorticity.Dataset:     property int MostNodes { get; init; }
 Vorticity.Dataset: sealed class Vorticity.Dataset.MemoryObjectStore : IObjectStore
 Vorticity.Dataset:     ctor MemoryObjectStore()
 Vorticity.Dataset:     method IAsyncEnumerable<ObjectListing> ListAsync(string, string, CancellationToken)

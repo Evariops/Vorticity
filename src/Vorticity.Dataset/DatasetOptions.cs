@@ -457,6 +457,14 @@ public sealed record DatasetOptions
     public bool PathDirectoryOnAppend { get; init; } = true;
 
     /// <summary>
+    /// The list columns whose paths every object a job writes keeps by emitter (<see cref="Dataset.ListPaths"/>): the tree of
+    /// the prefixes of each emitter's lists, which answers a group by prefixes of one emitter over the objects a window holds
+    /// whole with no row read. Null, the default, names none. A setting of the handle that compacts: objects written while
+    /// it says nothing keep no paths, and are read as rows.
+    /// </summary>
+    public IReadOnlyList<ListPaths>? ListPaths { get; init; }
+
+    /// <summary>
     /// The bytes an object's marks may take: <see cref="MarkedVectorBytes"/>, or a part of the
     /// object's own (<see cref="MarkedVectorShare"/>), whichever is more.
     /// </summary>

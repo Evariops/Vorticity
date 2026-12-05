@@ -53,7 +53,7 @@ internal sealed class SealedSynopsisCache : ISealedFrameCache
 
     public bool KeepsData => _cache.KeepsData;
 
-    public bool TryReadTrailer(out SegmentOwner trailer) => _cache.TryReadSealed(_trailer, SealedFormat.MaxTrailerBytes, out trailer);
+    public ValueTask<SegmentOwner?> ReadTrailerAsync() => _cache.ReadSealedAsync(_trailer, SealedFormat.MaxTrailerBytes);
 
     public void AdmitTrailer(ReadOnlySpan<byte> trailer)
     {
@@ -73,7 +73,7 @@ internal sealed class SealedSynopsisCache : ISealedFrameCache
 
     public bool HoldsFrame(long cipherOffset, int length) => _cache.HoldsFrame(_uid, cipherOffset, length);
 
-    public bool TryReadFrame(long cipherOffset, int length, out SegmentOwner frame) => _cache.TryReadFrame(_uid, cipherOffset, length, out frame);
+    public ValueTask<SegmentOwner?> ReadFrameAsync(long cipherOffset, int length) => _cache.ReadFrameAsync(_uid, cipherOffset, length);
 
     public void AdmitFrame(long cipherOffset, ReadOnlySpan<byte> frame)
     {

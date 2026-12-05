@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 using Vorticity.File;
 using Vorticity.IO;
 using Vorticity.Serialization.Schemas;
@@ -261,7 +262,7 @@ internal sealed class SealedSegmentReader : ISegmentReader, IKeptRanges
         ISegmentReader inner, bool ownsInner, Func<SealDescriptor, CancellationToken, ValueTask<DataKey>> unwrap, long length,
         SegmentReadOptions? options, ISealedFrameCache cache, CancellationToken cancellationToken)
     {
-        if (!cache.TryReadTrailer(out SegmentOwner trailer))
+        if (await cache.ReadTrailerAsync().ConfigureAwait(false) is not { } trailer)
         {
             return null;
         }
@@ -445,7 +446,7 @@ internal sealed class SealedSegmentReader : ISegmentReader, IKeptRanges
             bool waits = false;
             for (int g = 0; g < groupCount; g++)
             {
-                if (_cache is not null && ServeKept(requests, runs, groups[g], groups[g + 1], sorted, order, stretches.AsSpan()))
+                if (_cache is not null && await ServeKeptAsync(requests, runs, groups[g], groups[g + 1], sorted, order, stretches).ConfigureAwait(false))
                 {
                     stored[g] = Served;
                 }
@@ -489,7 +490,8 @@ internal sealed class SealedSegmentReader : ISegmentReader, IKeptRanges
                 {
                     if (stored[g] == Waiting)
                     {
-                        stored[g] = ServeKept(requests, runs, groups[g], groups[g + 1], sorted, order, stretches.AsSpan())
+                        bool served = await ServeKeptAsync(requests, runs, groups[g], groups[g + 1], sorted, order, stretches).ConfigureAwait(false);
+                        stored[g] = served
                             ? Served
                             : Register(late, FrameStart(runs[groups[g]].Start), FrameEnd(runs[groups[g + 1] - 1].End - 1));
                     }
@@ -813,7 +815,9 @@ internal sealed class SealedSegmentReader : ISegmentReader, IKeptRanges
     {
         long frameStart = FrameStart(offset);
         long frameEnd = FrameEnd(offset + length - 1);
-        BlockOwner? block = _cache is { KeepsData: true } kept ? ReadKeptRange(kept, frameStart, frameEnd, MemoryAccount.Kept) : null;
+        BlockOwner? block = _cache is { KeepsData: true } kept
+            ? await ReadKeptRangeAsync(kept, frameStart, frameEnd, MemoryAccount.Kept).ConfigureAwait(false)
+            : null;
         if (block is null)
         {
             (long cipherStart, long cipherEnd) = CipherRange(frameStart, frameEnd);
@@ -1087,17 +1091,19 @@ internal sealed class SealedSegmentReader : ISegmentReader, IKeptRanges
     /// of a gap the group's runs read across is not asked: the cache keeps only frames a segment lay in. False when a frame is
     /// not kept; when a frame or a region fails, the frames are dropped, and the store sends them again.
     /// </summary>
-    private bool ServeKept(
-        SegmentRequestSet requests, ReadOnlySpan<CoalescedRun> runs, int firstRun, int endRun, ReadOnlySpan<SegmentSpec> sorted,
-        ReadOnlySpan<int> order, Span<long> stretches)
+    /// <remarks>Ends in the call when every frame is a view of a mapping or of a buffer waiting for its write.</remarks>
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
+    private async ValueTask<bool> ServeKeptAsync(
+        SegmentRequestSet requests, Block<CoalescedRun> runs, int firstRun, int endRun, Block<SegmentSpec> sorted,
+        Block<int> order, Block<long> stretches)
     {
         ISealedFrameCache cache = _cache!;
         long frameStart = FrameStart(runs[firstRun].Start);
         long frameEnd = FrameEnd(runs[endRun - 1].End - 1);
-        ReadOnlySpan<long> needed = stretches[..Stretches(runs, firstRun, endRun, sorted, stretches, skipDeclared: null)];
+        int needed = Stretches(runs, firstRun, endRun, sorted, stretches, skipDeclared: null);
 
         // The scan's, as the plaintext read from the store is.
-        if (ReadKept(cache, needed, frameStart, frameEnd, requests.Account) is not { } block)
+        if (await ReadKeptAsync(cache, stretches, needed, frameStart, frameEnd, requests.Account).ConfigureAwait(false) is not { } block)
         {
             return false;
         }
@@ -1106,7 +1112,7 @@ internal sealed class SealedSegmentReader : ISegmentReader, IKeptRanges
         {
             if (!DeclaredHold(cache, block, frameStart, runs, firstRun, endRun, sorted))
             {
-                DropKept(cache, needed);
+                DropKept(cache, stretches.AsSpan(0, needed));
                 return false;
             }
 
@@ -1121,19 +1127,28 @@ internal sealed class SealedSegmentReader : ISegmentReader, IKeptRanges
 
     /// <summary>
     /// The plaintext <c>[frameStart, frameEnd)</c> from the frames the cache keeps, in a block as <see cref="Decrypt"/> makes
-    /// one, those of <paramref name="stretches"/> decrypted and the rest of the block left as it came: null when the cache
-    /// does not hold every one, or one does not authenticate, the stretches' frames then dropped.
+    /// one, those of the stretches decrypted and the rest of the block left as it came: null when the cache does not hold
+    /// every one, or one does not authenticate, the stretches' frames then dropped.
     /// </summary>
     /// <param name="cache">The cache.</param>
-    /// <param name="stretches">The plaintext stretches to read, a start and an end each at frame bounds, in order, within the range.</param>
+    /// <param name="stretches">
+    /// The plaintext stretches to read, a start and an end each at frame bounds, in order, within the range, their first
+    /// <paramref name="count"/> longs; none for the one stretch <c>[frameStart, frameEnd)</c>.
+    /// </param>
+    /// <param name="count">The longs of <paramref name="stretches"/> read.</param>
     /// <param name="frameStart">The plaintext start of the block, at a frame's start.</param>
     /// <param name="frameEnd">The plaintext end of the block, at a frame's end.</param>
     /// <param name="account">What the block is rented under.</param>
-    private BlockOwner? ReadKept(ISealedFrameCache cache, ReadOnlySpan<long> stretches, long frameStart, long frameEnd, MemoryAccount account)
+    /// <remarks>A frame the cache does not hold in memory is read asynchronously, the block awaiting it.</remarks>
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
+    private async ValueTask<BlockOwner?> ReadKeptAsync(
+        ISealedFrameCache cache, Block<long> stretches, int count, long frameStart, long frameEnd, MemoryAccount account)
     {
-        for (int s = 0; s < stretches.Length; s += 2)
+        count = stretches.IsDefault ? 2 : count;
+        for (int s = 0; s < count; s += 2)
         {
-            for (long at = stretches[s]; at < stretches[s + 1]; at = FrameEnd(at))
+            (long from, long to) = StretchOf(stretches, s, frameStart, frameEnd);
+            for (long at = from; at < to; at = FrameEnd(at))
             {
                 (long offset, int length) = FrameAt(at);
                 if (!cache.HoldsFrame(offset, length))
@@ -1144,30 +1159,31 @@ internal sealed class SealedSegmentReader : ISegmentReader, IKeptRanges
         }
 
         BlockOwner block = RentPlain(frameStart, frameEnd, account);
-        Span<byte> plain = block.WritableSpan[(int)(frameStart & (VortexLimits.MaxAlignment - 1))..];
+        int plainStart = (int)(frameStart & (VortexLimits.MaxAlignment - 1));
         int current = -1;
         AesGcm? aes = null;
         bool read = false;
         try
         {
-            for (int s = 0; s < stretches.Length; s += 2)
+            for (int s = 0; s < count; s += 2)
             {
-                for (long at = stretches[s]; at < stretches[s + 1]; at = FrameEnd(at))
+                (long from, long to) = StretchOf(stretches, s, frameStart, frameEnd);
+                for (long at = from; at < to; at = FrameEnd(at))
                 {
                     // A frame whose file is torn is dropped by the cache itself.
                     (long offset, int length) = FrameAt(at);
-                    if (!cache.TryReadFrame(offset, length, out SegmentOwner frame))
+                    if (await cache.ReadFrameAsync(offset, length).ConfigureAwait(false) is not { } frame)
                     {
                         return null;
                     }
 
                     try
                     {
-                        OpenFrame(_layout, _ciphers, ref current, ref aes, at, frame.Buffer.Span, plain[(int)(at - frameStart)..]);
+                        OpenFrame(_layout, _ciphers, ref current, ref aes, at, frame.Buffer.Span, block.WritableSpan[(plainStart + (int)(at - frameStart))..]);
                     }
                     catch (VortexEncryptionException)
                     {
-                        DropKept(cache, stretches);
+                        DropKept(cache, stretches, count, frameStart, frameEnd);
                         return null;
                     }
                     finally
@@ -1196,12 +1212,27 @@ internal sealed class SealedSegmentReader : ISegmentReader, IKeptRanges
         }
     }
 
-    /// <summary>As <see cref="ReadKept"/>, for the one stretch <c>[frameStart, frameEnd)</c>.</summary>
-    private BlockOwner? ReadKeptRange(ISealedFrameCache cache, long frameStart, long frameEnd, MemoryAccount account)
+    /// <summary>Stretch <paramref name="s"/> of <paramref name="stretches"/>, or with none the one stretch <c>[frameStart, frameEnd)</c>.</summary>
+    private static (long Start, long End) StretchOf(Block<long> stretches, int s, long frameStart, long frameEnd) =>
+        stretches.IsDefault ? (frameStart, frameEnd) : (stretches[s], stretches[s + 1]);
+
+    /// <summary>Drops the frames of the stretches <see cref="ReadKeptAsync"/> read, which did not authenticate.</summary>
+    private void DropKept(ISealedFrameCache cache, Block<long> stretches, int count, long frameStart, long frameEnd)
     {
-        Span<long> stretch = [frameStart, frameEnd];
-        return ReadKept(cache, stretch, frameStart, frameEnd, account);
+        if (stretches.IsDefault)
+        {
+            Span<long> one = [frameStart, frameEnd];
+            DropKept(cache, one);
+        }
+        else
+        {
+            DropKept(cache, stretches.AsSpan(0, count));
+        }
     }
+
+    /// <summary>As <see cref="ReadKeptAsync"/>, for the one stretch <c>[frameStart, frameEnd)</c>.</summary>
+    private ValueTask<BlockOwner?> ReadKeptRangeAsync(ISealedFrameCache cache, long frameStart, long frameEnd, MemoryAccount account) =>
+        ReadKeptAsync(cache, default, 2, frameStart, frameEnd, account);
 
     /// <summary>
     /// The stretches of frames the segments of the runs <c>[firstRun, endRun)</c> lie in, written into

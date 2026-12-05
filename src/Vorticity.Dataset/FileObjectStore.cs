@@ -133,9 +133,9 @@ public sealed class FileObjectStore : IObjectStore
     private readonly string _root;
     private bool _disposed;
 
-    // The bytes below which a read takes the file in place: SmallRead on a local disk; none on a share, whose round trip
-    // would hold a thread of the pool, past the reach of the cancellation token.
-    private readonly int _inPlaceBelow;
+    // Whether the directory lies on this machine's disk, where Linux serves a read its page cache holds on the caller's
+    // thread before the system's asynchronous read takes the rest; a share's reads are the asynchronous read alone.
+    private readonly bool _local;
 
     // The objects read lately, held open, the most recently read first; under the gate.
     private readonly Dictionary<string, HeldFile> _held = new Dictionary<string, HeldFile>(StringComparer.Ordinal);
@@ -149,7 +149,7 @@ public sealed class FileObjectStore : IObjectStore
         ArgumentException.ThrowIfNullOrWhiteSpace(root);
         _root = Path.GetFullPath(root);
         Directory.CreateDirectory(_root);
-        _inPlaceBelow = OnShare(_root) ? 0 : SmallRead;
+        _local = !OnShare(_root);
     }
 
     /// <summary>
@@ -231,6 +231,7 @@ public sealed class FileObjectStore : IObjectStore
     /// file deleted between the two is caught as <see cref="ReadAsync"/>'s absence. A read that names the token of a file
     /// held open reads it as <see cref="ReadAsync"/> does, whatever its path holds now.
     /// </remarks>
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
     public async ValueTask<ObjectRead?> ReadIfPresentAsync(
         string key, long offset, Memory<byte> destination, string? ifToken, CancellationToken cancellationToken)
     {
@@ -256,6 +257,7 @@ public sealed class FileObjectStore : IObjectStore
         ReadCoreAsync(key, 0, destination, null, tail: true, cancellationToken);
 
     /// <summary>A read from <paramref name="offset"/>, or of the last bytes with <paramref name="tail"/>, on one handle that also gives the length.</summary>
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
     private async ValueTask<ObjectRead> ReadCoreAsync(
         string key, long offset, Memory<byte> destination, string? ifToken, bool tail, CancellationToken cancellationToken)
     {
@@ -269,7 +271,7 @@ public sealed class FileObjectStore : IObjectStore
         {
             try
             {
-                return await ReadAtAsync(held.Handle, key, offset, destination, held.Length, held.Token, tail: false, _inPlaceBelow, cancellationToken).ConfigureAwait(false);
+                return await ReadAtAsync(held.Handle, key, offset, destination, held.Length, held.Token, tail: false, _local, cancellationToken).ConfigureAwait(false);
             }
             finally
             {
@@ -304,7 +306,7 @@ public sealed class FileObjectStore : IObjectStore
                 throw ObjectStoreExtensions.Changed(key, ifToken, token);
             }
 
-            ObjectRead read = await ReadAtAsync(handle, key, offset, destination, size, token, tail, _inPlaceBelow, cancellationToken).ConfigureAwait(false);
+            ObjectRead read = await ReadAtAsync(handle, key, offset, destination, size, token, tail, _local, cancellationToken).ConfigureAwait(false);
             kept = Hold(key, handle, size, token);
             return read;
         }
@@ -317,15 +319,21 @@ public sealed class FileObjectStore : IObjectStore
         }
     }
 
-    /// <summary>The bytes past which a read waits for its file asynchronously; below, it reads in place.</summary>
-    private const int SmallRead = 64 << 10;
-
     /// <summary>
     /// Reads <paramref name="destination"/> from <paramref name="offset"/> of the file <paramref name="handle"/> opened, of
-    /// <paramref name="size"/> bytes under <paramref name="token"/>, or its last bytes with <paramref name="tail"/>.
+    /// <paramref name="size"/> bytes under <paramref name="token"/>, or its last bytes with <paramref name="tail"/>: by the
+    /// system's asynchronous read, which no thread waits for, after what Linux's page cache holds of a
+    /// <paramref name="local"/> file, served on the caller's thread.
     /// </summary>
+    /// <remarks>
+    /// A read of a local file of 64 KiB or less was once taken in place, on the caller's thread: a thread of the pool
+    /// waiting for the disk, briefly for a page the system caches, for the device's latency otherwise. The store opens its
+    /// files for asynchronous reads, which on Windows the completion port ends: 13 to 15 µs a read of 4 KiB on a machine
+    /// whose endpoint filter makes every overlapped read pending, where a synchronous one took 3.
+    /// </remarks>
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
     private static async ValueTask<ObjectRead> ReadAtAsync(
-        SafeFileHandle handle, string key, long offset, Memory<byte> destination, long size, string token, bool tail, int inPlaceBelow, CancellationToken cancellationToken)
+        SafeFileHandle handle, string key, long offset, Memory<byte> destination, long size, string token, bool tail, bool local, CancellationToken cancellationToken)
     {
         if (tail)
         {
@@ -337,18 +345,11 @@ public sealed class FileObjectStore : IObjectStore
         }
 
         int available = (int)Math.Min(destination.Length, size - offset);
-        int read = 0;
-        if (available <= inPlaceBelow)
-        {
-            // In place, the token looked at once before, as the read past it would.
-            cancellationToken.ThrowIfCancellationRequested();
-        }
-
+        cancellationToken.ThrowIfCancellationRequested();
+        int read = local ? Math.Max(0, NativeFile.TryReadWithoutWaiting(handle, destination.Span[..available], offset)) : 0;
         while (read < available)
         {
-            int got = available <= inPlaceBelow
-                ? RandomAccess.Read(handle, destination.Span[read..available], offset + read)
-                : await RandomAccess.ReadAsync(handle, destination[read..available], offset + read, cancellationToken).ConfigureAwait(false);
+            int got = await RandomAccess.ReadAsync(handle, destination[read..available], offset + read, cancellationToken).ConfigureAwait(false);
             if (got == 0)
             {
                 throw new ObjectStoreException(

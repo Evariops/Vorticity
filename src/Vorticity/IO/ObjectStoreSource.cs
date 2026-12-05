@@ -215,7 +215,7 @@ internal sealed class ObjectStoreSource : ISegmentReader
     }
 
     /// <inheritdoc/>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder))]
     public async ValueTask ReadManyAsync(SegmentRequestSet requests, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(requests);
@@ -365,7 +365,7 @@ internal sealed class ObjectStoreSource : ISegmentReader
     /// alignment; with <paramref name="exact"/>, an answer short of the length is a format error,
     /// otherwise the block is the bytes the object has.
     /// </summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
     private async ValueTask<SegmentOwner> ReadBlockAsync(long offset, int length, int alignmentExponent, bool exact, CancellationToken cancellationToken)
     {
         // A block read alone is a file's own read, its footer or a metadata segment: memory it keeps.

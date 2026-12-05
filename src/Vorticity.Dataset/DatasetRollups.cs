@@ -297,13 +297,55 @@ internal static class DatasetRollups
         }
 
         List<(int Field, ColumnCounts Counts, ColumnSketches? Sketches)>[] counted = await Task.WhenAll(reads).ConfigureAwait(false);
+
+        // And the paths of the lists the handle declares, each object's read side by side too.
+        int[] fields = PathFields(dataset, version);
+        Task<List<(int Field, PathCounts Paths)>>[] pathReads = new Task<List<(int, PathCounts)>>[run.Count];
+        for (int i = 0; i < pathReads.Length; i++)
+        {
+            pathReads[i] = PathsOfAsync(dataset, objects[run.First + i].Entry, fields, cancellationToken);
+        }
+
+        List<(int Field, PathCounts Paths)>[] paths = await Task.WhenAll(pathReads).ConfigureAwait(false);
         RollupBuilder builder = new RollupBuilder(level, 1, key, version.Schema.Cut);
         for (int i = 0; i < counted.Length; i++)
         {
-            builder.AddObject(objects[run.First + i], counted[i]);
+            builder.AddObject(objects[run.First + i], counted[i], paths[i]);
         }
 
         return await WriteAsync(dataset, builder, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>The first columns of the lists whose paths the handle declares (<see cref="DatasetOptions.ListPaths"/>), those the version's schema holds.</summary>
+    private static int[] PathFields(VortexDataset dataset, DatasetSnapshot version)
+    {
+        List<int> fields = [];
+        foreach (ListPaths declared in dataset.Options.ListPaths ?? [])
+        {
+            int field = version.Schema.DType.IndexOfField(declared.Lists[0]);
+            if (field >= 0 && !fields.Contains(field))
+            {
+                fields.Add(field);
+            }
+        }
+
+        return [.. fields];
+    }
+
+    /// <summary>The paths the object <paramref name="entry"/> keeps of each of <paramref name="fields"/>, those it keeps.</summary>
+    private static async Task<List<(int Field, PathCounts Paths)>> PathsOfAsync(
+        VortexDataset dataset, ObjectEntry entry, int[] fields, CancellationToken cancellationToken)
+    {
+        List<(int Field, PathCounts Paths)> kept = [];
+        foreach (int field in fields)
+        {
+            if (await dataset.ReadPathCountsAsync(entry, field, cancellationToken).ConfigureAwait(false) is { } paths)
+            {
+                kept.Add((field, paths));
+            }
+        }
+
+        return kept;
     }
 
     /// <summary>The counts the object <paramref name="entry"/> names keeps, with their sketches, by column: every column's in one round trip.</summary>
@@ -365,7 +407,17 @@ internal static class DatasetRollups
                     column.BucketSketches is { } bucketSketches && Region(bytes, bucketSketches) is { } bucketSketchBytes ? ColumnSketches.From(bucketSketchBytes) : null));
             }
 
-            builder.AddRollup(child, columns);
+            // Its paths, each list's region read from its object, which a checksum that fails leaves out.
+            List<(int, PathCounts)> paths = [];
+            foreach (RollupPaths kept in child.Paths)
+            {
+                if (Region(bytes, kept.Region) is { } pathBytes)
+                {
+                    paths.Add((kept.Field, PathCounts.From(pathBytes)));
+                }
+            }
+
+            builder.AddRollup(child, columns, paths);
         }
 
         return await WriteAsync(dataset, builder, cancellationToken).ConfigureAwait(false);

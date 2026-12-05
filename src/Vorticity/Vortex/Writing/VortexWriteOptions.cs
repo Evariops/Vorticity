@@ -360,6 +360,12 @@ public sealed record VortexWriteOptions
     internal bool Granulated { get; init; }
 
     /// <summary>
+    /// The paths the file keeps of its list columns, by emitter (<see cref="Indexes.PathCounts"/>), built as its rows are
+    /// written, a region each in the index directory; none by default. A dataset's objects keep those its options declare.
+    /// </summary>
+    internal IReadOnlyList<PathCountsPlan>? PathCounts { get; init; }
+
+    /// <summary>
     /// What each top-level variant column shreds, by its name: its chunks are written as the reference
     /// stores a shredded variant, the values the shredding names in typed columns. A column not named
     /// is written whole.

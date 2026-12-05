@@ -186,6 +186,13 @@ public sealed partial class VortexFileWriter
     private const int OverItem = 1 << 22;
 
     /// <summary>
+    /// An item that folds the flight's rows into a declared list's paths (<see cref="PathCountsBuilder"/>), the builder's
+    /// place in the low twenty bits, one state a builder so that the flights fold in their order. Among the bits of a group of
+    /// keys, which a keys item sets: told apart after it, and before any other kind.
+    /// </summary>
+    private const int PathsItem = 1 << 21;
+
+    /// <summary>
     /// Whether the line takes the block of <paramref name="rows"/> rows assembled at node <paramref name="node"/> of
     /// <paramref name="arena"/> beside others, <paramref name="pending"/> rows in transit before it: a whole block from a
     /// block's start, the file's first block posed, whose rows go into transit without crossing a chunk of the file; and
@@ -348,6 +355,16 @@ public sealed partial class VortexFileWriter
         // Once the takes are planned, which say what of the block reads no row, and before anything reads one.
         PutBackRead(flight);
         _indexes?.PrepareCounts(counted, arena, flight.FieldNodes, rows);
+
+        // The declared lists' paths made ready here, where the arena may grow, folded by an item of their own on a lane.
+        if (_paths is { } paths)
+        {
+            PathsBatch?[] prepared = flight.Paths ??= new PathsBatch?[paths.Length];
+            for (int i = 0; i < paths.Length; i++)
+            {
+                prepared[i] = paths[i].Prepare(arena, flight.FieldNodes, rows);
+            }
+        }
 
         // The wide columns' distinct values of the flight before, which this flight's counts attach first: none when a chunk's
         // emission or a block alone attached them since. A flight cut column by column has its own attached by its owner as
@@ -590,7 +607,10 @@ public sealed partial class VortexFileWriter
     private int StateOwned(int field) => (_fieldCount * 9) + 2 + _groupTotal + field;
 
     /// <summary>Whether <paramref name="state"/> is a column's <see cref="StateOwned"/>, which only the owner poses.</summary>
-    private bool IsOwnedState(int state) => state >= (_fieldCount * 9) + 2 + _groupTotal;
+    private bool IsOwnedState(int state) => state >= (_fieldCount * 9) + 2 + _groupTotal && state < StatePaths(0);
+
+    /// <summary>The state of declared list <paramref name="paths"/>'s builder, past every column's.</summary>
+    private int StatePaths(int paths) => (_fieldCount * 10) + 2 + _groupTotal + paths;
 
     private int StateNested(int field) => (_fieldCount * 4) + 2 + field;
 
@@ -610,7 +630,7 @@ public sealed partial class VortexFileWriter
             }
 
             _groupTotal = groups;
-            _stateCount = (_fieldCount * 10) + 2 + groups;
+            _stateCount = (_fieldCount * 10) + 2 + groups + (_paths?.Length ?? 0);
         }
 
         return _stateCount;
@@ -632,6 +652,10 @@ public sealed partial class VortexFileWriter
         if ((entry & KeysItem) != 0)
         {
             own = [StateGroup(entry & 0xF_FFFF, ((entry >> 20) & 0x3FF) - 1)];
+        }
+        else if ((entry & PathsItem) != 0)
+        {
+            own = [StatePaths(entry & 0xF_FFFF)];
         }
         else if ((entry & ReadItem) != 0)
         {
@@ -745,7 +769,7 @@ public sealed partial class VortexFileWriter
                 $"A flight of {_fieldCount} columns and {groups} groups of keys lays more items than one names in twenty bits.");
         }
 
-        flight.Size((_fieldCount * 12) + groups + 4);
+        flight.Size((_fieldCount * 12) + groups + 4 + (_paths?.Length ?? 0));
         flight.KeysApart = groups > 0;
         bool attaches = flight.AttachFrom is not null;
 
@@ -803,6 +827,16 @@ public sealed partial class VortexFileWriter
             if (_census![field] is not null)
             {
                 Add(flight, CensusItem | field, [], blocks[field]);
+            }
+        }
+
+        // Each declared list's paths an item of its own, the flights folded in their order: on the thread that prepares the
+        // flights, the fold of a compaction's stacks held its every lane, 17.0 s where 11.6 s wrote them with no paths.
+        for (int i = 0; flight.Paths is { } paths && i < paths.Length; i++)
+        {
+            if (paths[i] is not null)
+            {
+                Add(flight, PathsItem | i, [], -1);
             }
         }
 
@@ -1048,6 +1082,18 @@ public sealed partial class VortexFileWriter
             int field = entry & 0xF_FFFF;
             int group = ((entry >> 20) & 0x3FF) - 1;
             _indexes!.FeedGroup(field, group, flight.Keys[field]!, rows, 0, _blockRows);
+            return;
+        }
+
+        if ((entry & PathsItem) != 0)
+        {
+            int paths = entry & 0xF_FFFF;
+            if (flight.Paths![paths] is { } batch)
+            {
+                flight.Paths[paths] = null;
+                _paths![paths].Feed(batch);
+            }
+
             return;
         }
 
