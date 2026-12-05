@@ -85,6 +85,8 @@ The ids show the other lever. A dictionary of 10 000 entries stored again in eve
 what the column costs to read. In chunks of 16 MiB it is stored far fewer times, and the column gets
 smaller, faster to scan and faster to write.
 
+Lists of names whose sequences come back, a stack of frame names in each row for instance, are where `Smallest` keeps a dictionary that a frame of the strings would otherwise beat, because it frames the dictionary's codes too. A frame of the strings pays a match for every name that differs from the sequence it repeats, where a frame of the codes takes that name as a byte. A file of 32 768 rows of sixteen-name stacks with varying leaves takes 189 764 bytes this way, against 403 308 with a frame of the strings and 530 956 under `Auto`.
+
 ## Booleans
 
 Booleans that are half true stay a bitmap. Rare trues take runs, smaller than the bitmap but slower to

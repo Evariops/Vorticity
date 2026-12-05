@@ -69,6 +69,17 @@ internal static unsafe class NativeFile
     private static readonly delegate* unmanaged<int, byte*, nuint, long, nint> Pread =
         (delegate* unmanaged<int, byte*, nuint, long, nint>)Unix("pread");
 
+    // Linux's preadv2 and its RWF_NOWAIT, which serves what the page cache holds and fails with EAGAIN rather than wait
+    // for the device: a read tried on the caller's thread before the asynchronous read takes it. Cleared by the first
+    // call to a kernel that knows no preadv2 (ENOSYS), and every read then goes to the asynchronous read; a file system
+    // that refuses the flag (EOPNOTSUPP: some volumes over the network, some in memory) refuses it for its files alone.
+    private const int NoWait = 8;
+    private const int ErrorNotSupported = 95;
+    private const int ErrorNoSystemCall = 38;
+
+    private static delegate* unmanaged<int, IoVector*, int, long, int, nint> _preadNoWait =
+        OperatingSystem.IsLinux() ? (delegate* unmanaged<int, IoVector*, int, long, int, nint>)Unix("preadv2") : null;
+
     // Linux's madvise and its MADV_DONTFORK, which keeps a mapping out of a forked child, as
     // MemoryMappedFile asks of every mapping it makes there; macOS has no such advice.
     private const int DontFork = 10;
@@ -76,38 +87,48 @@ internal static unsafe class NativeFile
     private static readonly delegate* unmanaged<void*, nuint, int, int> Madvise =
         OperatingSystem.IsLinux() ? (delegate* unmanaged<void*, nuint, int, int>)Unix("madvise") : null;
 
-    // Windows' NtReadFile, which returns the read's status where ReadFile leaves an error code to
-    // ask for, and the wait of a read that went pending.
-    private static readonly delegate* unmanaged<IntPtr, IntPtr, IntPtr, IntPtr, IoStatus*, byte*, uint, long*, uint*, int> NtReadFile =
+    // Windows' CreateFileW, which opens a file for overlapped reads without binding it to a completion port: the
+    // framework's open of a handle for asynchronous I/O binds it to the pool's at once, and a handle is bound once, where
+    // the reader binds it itself (OverlappedReads). Read access; the sharing File.OpenHandle asks for with FileShare.Read
+    // and FileShare.Delete; FILE_FLAG_OVERLAPPED with FILE_FLAG_RANDOM_ACCESS, FileOptions.RandomAccess.
+    private static readonly delegate* unmanaged<char*, uint, uint, IntPtr, uint, uint, IntPtr, IntPtr> CreateFile =
         OperatingSystem.IsWindows() && Environment.Is64BitProcess
-            ? (delegate* unmanaged<IntPtr, IntPtr, IntPtr, IntPtr, IoStatus*, byte*, uint, long*, uint*, int>)FileInode.Export(["ntdll.dll"], "NtReadFile")
+            ? (delegate* unmanaged<char*, uint, uint, IntPtr, uint, uint, IntPtr, IntPtr>)FileInode.Export(["kernel32.dll"], "CreateFileW")
             : null;
 
-    private static readonly delegate* unmanaged<IntPtr, uint, uint> WaitForSingleObject =
-        NtReadFile != null ? (delegate* unmanaged<IntPtr, uint, uint>)FileInode.Export(["kernel32.dll"], "WaitForSingleObject") : null;
-
-    private static readonly delegate* unmanaged<IntPtr, int, int, IntPtr, IntPtr> CreateEvent =
-        NtReadFile != null ? (delegate* unmanaged<IntPtr, int, int, IntPtr, IntPtr>)FileInode.Export(["kernel32.dll"], "CreateEventW") : null;
-
-    private static readonly delegate* unmanaged<IntPtr, int> CloseHandle =
-        NtReadFile != null ? (delegate* unmanaged<IntPtr, int>)FileInode.Export(["kernel32.dll"], "CloseHandle") : null;
-
-    private static readonly delegate* unmanaged<IntPtr, uint, uint, uint, IntPtr> ReOpenFile =
-        NtReadFile != null ? (delegate* unmanaged<IntPtr, uint, uint, uint, IntPtr>)FileInode.Export(["kernel32.dll"], "ReOpenFile") : null;
-
-    // ReOpenFile's arguments: read access, the sharing OpenRead asks for (FILE_SHARE_READ and
-    // FILE_SHARE_DELETE), and FILE_FLAG_OVERLAPPED with FILE_FLAG_RANDOM_ACCESS, FileOptions.RandomAccess.
     private const uint GenericRead = 0x80000000;
     private const uint ShareReadDelete = 1 | 4;
+    private const uint OpenExisting = 3;
     private const uint FlagOverlapped = 0x40000000;
     private const uint FlagRandomAccess = 0x10000000;
+    private const int MaxPath = 260;
 
-    private const int StatusPending = 0x103;
-    private const int StatusEndOfFile = unchecked((int)0xC0000011);
-    private const uint Infinite = uint.MaxValue;
+    /// <summary>
+    /// <paramref name="path"/> opened for overlapped reads, bound to no completion port, on Windows; null elsewhere and
+    /// where the open fails, which the framework's open then meets and throws as it always has.
+    /// </summary>
+    private static SafeFileHandle? TryOpenOverlapped(string path)
+    {
+        if (CreateFile == null)
+        {
+            return null;
+        }
 
-    /// <summary>Whether <see cref="ReadOverlapped"/> has the calls it makes: on 64-bit Windows.</summary>
-    private static bool Overlapped => NtReadFile != null && WaitForSingleObject != null && CreateEvent != null && CloseHandle != null;
+        // The name File.OpenHandle opens, and past MAX_PATH the prefix that lifts it.
+        string full = Path.GetFullPath(path);
+        if (full.Length >= MaxPath && !full.StartsWith(@"\\?\", StringComparison.Ordinal))
+        {
+            full = full.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + full[2..] : @"\\?\" + full;
+        }
+
+        IntPtr opened;
+        fixed (char* name = full)
+        {
+            opened = CreateFile(name, GenericRead, ShareReadDelete, IntPtr.Zero, OpenExisting, FlagOverlapped | FlagRandomAccess, IntPtr.Zero);
+        }
+
+        return opened == -1 || opened == 0 ? null : new SafeFileHandle(opened, ownsHandle: true);
+    }
 
     /// <summary>
     /// <paramref name="path"/> opened to be read, as <c>File.OpenHandle</c> opens it for reading with
@@ -126,7 +147,7 @@ internal static unsafe class NativeFile
         // System.IO.File spelled out: this library has a `Vorticity.File` namespace of its own.
         // FileShare.Delete gives Windows what Unix has without asking: a file being read can be
         // deleted or replaced under its name, the reader keeping the bytes it opened.
-        SafeFileHandle handle = System.IO.File.OpenHandle(
+        SafeFileHandle handle = TryOpenOverlapped(path) ?? System.IO.File.OpenHandle(
             path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, FileOptions.RandomAccess);
         try
         {
@@ -181,83 +202,46 @@ internal static unsafe class NativeFile
         return RandomAccess.Read(handle, destination, offset);
     }
 
+    /// <summary>Whether the platform serves a read of its cache without waiting for the device: Linux, unless its kernel knows no such read.</summary>
+    internal static bool ReadsWithoutWaiting => _preadNoWait != null;
+
+    /// <summary>What <see cref="TryReadWithoutWaiting"/> answers for a read it could not serve now: the device must be waited for.</summary>
+    internal const int MustWait = -1;
+
+    /// <summary>What <see cref="TryReadWithoutWaiting"/> answers for a file whose system serves no read without waiting, nor ever will.</summary>
+    internal const int NeverWithoutWaiting = -2;
+
     /// <summary>
-    /// A second handle on the file behind <paramref name="handle"/>, opened for overlapped I/O, whose
-    /// reads <see cref="ReadOverlapped"/> runs side by side; null where the platform has none, or
-    /// the open failed.
+    /// Reads into <paramref name="destination"/> from <paramref name="offset"/> what the system cache holds, without waiting
+    /// for the device: the bytes read, as few as none; <see cref="MustWait"/> where it holds none of them or the read failed;
+    /// <see cref="NeverWithoutWaiting"/> where the platform or the file's system has no such read.
     /// </summary>
-    /// <param name="handle">A handle <see cref="OpenRead"/> opened.</param>
-    /// <remarks>
-    /// Windows runs the reads of a handle opened for synchronous I/O one at a time, whatever their
-    /// offsets: the lanes of a scan copy from the system cache at one thread's pace through it,
-    /// 10 GB/s, where 8 threads copy 19.7 GB/s through one opened for overlapped I/O. Such a read
-    /// costs 0.8 µs more, the request the system builds where a synchronous read of cached bytes is
-    /// a direct call to the cache: a scan of small reads on one lane lost 3 to 7 % to it. Reopened
-    /// from the open handle, the twin costs no path lookup, some 65 µs where endpoint filters
-    /// inspect every open.
-    /// </remarks>
-    internal static SafeFileHandle? TryOpenOverlapped(SafeFileHandle handle)
+    /// <param name="handle">A readable file handle.</param>
+    /// <param name="destination">Where the bytes go.</param>
+    /// <param name="offset">The file offset of the first byte.</param>
+    internal static int TryReadWithoutWaiting(SafeFileHandle handle, Span<byte> destination, long offset)
     {
-        if (ReOpenFile == null || !Overlapped)
+        delegate* unmanaged<int, IoVector*, int, long, int, nint> preadNoWait = _preadNoWait;
+        if (preadNoWait == null)
         {
-            return null;
+            return NeverWithoutWaiting;
+        }
+
+        if (destination.IsEmpty)
+        {
+            return MustWait;
         }
 
         bool added = false;
+        nint read;
         try
         {
             handle.DangerousAddRef(ref added);
-            IntPtr twin = ReOpenFile(handle.DangerousGetHandle(), GenericRead, ShareReadDelete, FlagOverlapped | FlagRandomAccess);
-            return twin == -1 || twin == 0 ? null : new SafeFileHandle(twin, ownsHandle: true);
-        }
-        finally
-        {
-            if (added)
-            {
-                handle.DangerousRelease();
-            }
-        }
-    }
-
-    /// <summary>
-    /// A positional read of a handle <see cref="TryOpenOverlapped"/> opened, completed on the caller's
-    /// thread before it returns: the bytes read, or -1 where the call failed, for a read of the
-    /// handle it twins to report.
-    /// </summary>
-    /// <remarks>
-    /// No completion context is passed, so a port the framework binds the handle to for a read of
-    /// its own queues no packet for this one; the status and the event say when it is done. The event
-    /// is one of <paramref name="signals"/>, which the reader that owns the handle keeps.
-    /// </remarks>
-    internal static int ReadOverlapped(SafeFileHandle handle, OverlappedSignals signals, Span<byte> destination, long offset)
-    {
-        IntPtr signal = Overlapped ? signals.Take() : IntPtr.Zero;
-        if (signal == IntPtr.Zero)
-        {
-            return -1;
-        }
-
-        bool added = false;
-        try
-        {
-            handle.DangerousAddRef(ref added);
-            IoStatus status = default;
-            int code;
             fixed (byte* bytes = destination)
             {
-                // The read clears the event as it begins, and sets it as it ends.
-                code = NtReadFile(handle.DangerousGetHandle(), signal, IntPtr.Zero, IntPtr.Zero, &status, bytes, (uint)destination.Length, &offset, null);
-                if (code == StatusPending)
-                {
-                    // Waited for before the buffer and the status block go: the read writes both.
-                    _ = WaitForSingleObject(signal, Infinite);
-                    code = (int)status.Status;
-                }
+                IoVector vector = new IoVector { Base = bytes, Length = (nuint)destination.Length };
+                read = preadNoWait((int)handle.DangerousGetHandle(), &vector, 1, offset, NoWait);
             }
-
-            // Past the end of the file there is nothing to read; any other failure is the
-            // framework's to report, with the exception it would throw.
-            return code >= 0 ? (int)status.Information : code == StatusEndOfFile ? 0 : -1;
         }
         finally
         {
@@ -265,86 +249,33 @@ internal static unsafe class NativeFile
             {
                 handle.DangerousRelease();
             }
+        }
 
-            signals.Give(signal);
+        if (read >= 0)
+        {
+            return (int)read;
+        }
+
+        // EAGAIN: the bytes are not in the cache, and the asynchronous read reads them; any other failure that read meets
+        // again and reports. A kernel that knows no such read refuses it to every call, asked no more; a file system that
+        // refuses the flag, to every read of its files.
+        switch (Marshal.GetLastSystemError())
+        {
+            case ErrorNoSystemCall:
+                _preadNoWait = null;
+                return NeverWithoutWaiting;
+            case ErrorNotSupported:
+                return NeverWithoutWaiting;
+            default:
+                return MustWait;
         }
     }
 
-    /// <summary>
-    /// The events the overlapped reads of one handle are signalled with, kept by the reader that owns the handle: each taken
-    /// by one read and given back as it ends, closed with the reader. They were a static of the process, a slot a processor,
-    /// which the rule of the library's memory leaves to no one: what holds a resource is the work's owner.
-    /// </summary>
-    internal sealed class OverlappedSignals : IDisposable
+    /// <summary>struct iovec: a buffer's address and its length.</summary>
+    private struct IoVector
     {
-        // As many as reads can run at once on one handle: no more than the threads that run them.
-        private readonly IntPtr[] _kept = new IntPtr[Environment.ProcessorCount];
-        private int _disposed;
-
-        /// <summary>An event a read gave back, or a new one; zero when the system makes none.</summary>
-        internal IntPtr Take()
-        {
-            for (int i = 0; i < _kept.Length; i++)
-            {
-                ref IntPtr slot = ref _kept[i];
-                if (Volatile.Read(ref slot) != IntPtr.Zero && Interlocked.Exchange(ref slot, IntPtr.Zero) is var kept && kept != IntPtr.Zero)
-                {
-                    return kept;
-                }
-            }
-
-            // Manual reset, which a read's start does for it.
-            return CreateEvent(IntPtr.Zero, 1, 0, IntPtr.Zero);
-        }
-
-        /// <summary>Keeps an event for the next read, or closes it when every slot holds one or the reader is gone.</summary>
-        internal void Give(IntPtr signal)
-        {
-            if (Volatile.Read(ref _disposed) == 0)
-            {
-                for (int i = 0; i < _kept.Length; i++)
-                {
-                    ref IntPtr slot = ref _kept[i];
-                    if (Volatile.Read(ref slot) == IntPtr.Zero && Interlocked.CompareExchange(ref slot, signal, IntPtr.Zero) == IntPtr.Zero)
-                    {
-                        // A dispose that ran meanwhile closes what it finds; one that found this slot empty leaves it to
-                        // this read, and whichever empties the slot first closes the event, once.
-                        if (Volatile.Read(ref _disposed) != 0 && Interlocked.Exchange(ref slot, IntPtr.Zero) is var late && late != IntPtr.Zero)
-                        {
-                            _ = CloseHandle(late);
-                        }
-
-                        return;
-                    }
-                }
-            }
-
-            _ = CloseHandle(signal);
-        }
-
-        /// <summary>Closes the events kept; a read under way closes its own as it gives it back.</summary>
-        public void Dispose()
-        {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0)
-            {
-                return;
-            }
-
-            for (int i = 0; i < _kept.Length; i++)
-            {
-                if (Interlocked.Exchange(ref _kept[i], IntPtr.Zero) is var kept && kept != IntPtr.Zero)
-                {
-                    _ = CloseHandle(kept);
-                }
-            }
-        }
-    }
-
-    /// <summary>IO_STATUS_BLOCK: a status in a pointer-sized union, then the bytes transferred.</summary>
-    private struct IoStatus
-    {
-        public nint Status;
-        public nuint Information;
+        public byte* Base;
+        public nuint Length;
     }
 
     /// <summary>

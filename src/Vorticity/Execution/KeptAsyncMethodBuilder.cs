@@ -1,0 +1,311 @@
+using System;
+using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Threading.Tasks.Sources;
+using Vorticity.Writing;
+
+namespace Vorticity.Execution;
+
+/// <summary>
+/// The builder of an async method whose frame, once it suspends, is one the process keeps between calls rather than one
+/// of its own: taken from a stack of the method's spares, given back when its caller takes the result, on whatever
+/// threads the two happen.
+/// </summary>
+/// <typeparam name="TResult">The method's result.</typeparam>
+/// <remarks>
+/// <para>
+/// The runtime's <see cref="PoolingAsyncValueTaskMethodBuilder{TResult}"/> keeps a frame on the thread that gives it back,
+/// then on the processor it runs on, and finds one only on the thread or the processor that asks. A method that suspends
+/// on an asynchronous read starts on its caller's thread and ends on a thread of the pool, which gives the frame back
+/// where the next call does not look: a call in two found none, every frame of an open allocated anew, some 290 bytes
+/// for the tail's frame alone. Kept for the process, a frame given back on one thread is the next call's on any other.
+/// </para>
+/// <para>
+/// A method that does not suspend takes no frame, its result held in the builder. One that does keeps the execution
+/// context its caller had at each wait and resumes under it, as the runtime's frames do. The spares of a method are as
+/// many as its calls under way at once, the bound of <see cref="SpareSlots{T}"/>, and the registry of kept memory lets
+/// them go as it does every spare.
+/// </para>
+/// </remarks>
+internal struct KeptAsyncMethodBuilder<TResult>
+{
+    private KeptFrame<TResult>? _frame;
+    private TResult _result;
+    private Exception? _failure;
+
+    /// <summary>A builder for a call.</summary>
+    public static KeptAsyncMethodBuilder<TResult> Create() => default;
+
+    /// <summary>The call's result: its value or its failure when it did not suspend, its frame otherwise.</summary>
+    public ValueTask<TResult> Task
+    {
+        get
+        {
+            if (_frame is { } frame)
+            {
+                return new ValueTask<TResult>(frame, frame.Version);
+            }
+
+            return _failure is { } failure ? ValueTask.FromException<TResult>(failure) : new ValueTask<TResult>(_result);
+        }
+    }
+
+    /// <summary>The call as a task of no result, for a method of none.</summary>
+    internal readonly ValueTask Untyped
+    {
+        get
+        {
+            if (_frame is { } frame)
+            {
+                return new ValueTask(frame, frame.Version);
+            }
+
+            return _failure is { } failure ? ValueTask.FromException(failure) : ValueTask.CompletedTask;
+        }
+    }
+
+    /// <summary>Runs the method to its first wait, under its caller's context, which it restores after.</summary>
+    public void Start<TStateMachine>(ref TStateMachine stateMachine)
+        where TStateMachine : IAsyncStateMachine =>
+        AsyncValueTaskMethodBuilder<TResult>.Create().Start(ref stateMachine);
+
+    /// <summary>Unused: the frame holds the state machine itself.</summary>
+    public void SetStateMachine(IAsyncStateMachine stateMachine)
+    {
+    }
+
+    /// <summary>Ends the call with <paramref name="result"/>.</summary>
+    public void SetResult(TResult result)
+    {
+        if (_frame is null)
+        {
+            _result = result;
+        }
+        else
+        {
+            _frame.SetResult(result);
+        }
+    }
+
+    /// <summary>Ends the call with <paramref name="exception"/>.</summary>
+    public void SetException(Exception exception)
+    {
+        if (_frame is null)
+        {
+            _failure = exception;
+        }
+        else
+        {
+            _frame.SetException(exception);
+        }
+    }
+
+    /// <summary>Suspends the method on <paramref name="awaiter"/>.</summary>
+    public void AwaitOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine)
+        where TAwaiter : INotifyCompletion
+        where TStateMachine : IAsyncStateMachine =>
+        awaiter.OnCompleted(Frame(ref stateMachine).Resume);
+
+    /// <summary>Suspends the method on <paramref name="awaiter"/>, which flows no context of its own.</summary>
+    public void AwaitUnsafeOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine)
+        where TAwaiter : ICriticalNotifyCompletion
+        where TStateMachine : IAsyncStateMachine =>
+        awaiter.UnsafeOnCompleted(Frame(ref stateMachine).Resume);
+
+    /// <summary>The call's frame, taken at its first wait, and the context it resumes under after this one.</summary>
+    private KeptFrame<TResult, TStateMachine> Frame<TStateMachine>(ref TStateMachine stateMachine)
+        where TStateMachine : IAsyncStateMachine
+    {
+        ExecutionContext? context = ExecutionContext.Capture();
+        if (_frame is KeptFrame<TResult, TStateMachine> running)
+        {
+            running.Context = context;
+            return running;
+        }
+
+        KeptFrame<TResult, TStateMachine> frame = KeptFrame<TResult, TStateMachine>.Take();
+
+        // Named before the state machine is copied into the frame, so that the copy's builder names it too.
+        _frame = frame;
+        frame.StateMachine = stateMachine;
+        frame.Context = context;
+        return frame;
+    }
+}
+
+/// <summary>The builder of an async method of no result whose frame the process keeps: see <see cref="KeptAsyncMethodBuilder{TResult}"/>.</summary>
+internal struct KeptAsyncMethodBuilder
+{
+    private KeptAsyncMethodBuilder<KeptFrame.None> _inner;
+
+    /// <summary>A builder for a call.</summary>
+    public static KeptAsyncMethodBuilder Create() => default;
+
+    /// <summary>The call: done or failed when it did not suspend, its frame otherwise.</summary>
+    public ValueTask Task => _inner.Untyped;
+
+    /// <summary>Runs the method to its first wait, under its caller's context, which it restores after.</summary>
+    public void Start<TStateMachine>(ref TStateMachine stateMachine)
+        where TStateMachine : IAsyncStateMachine =>
+        AsyncValueTaskMethodBuilder.Create().Start(ref stateMachine);
+
+    /// <summary>Unused: the frame holds the state machine itself.</summary>
+    public void SetStateMachine(IAsyncStateMachine stateMachine)
+    {
+    }
+
+    /// <summary>Ends the call.</summary>
+    public void SetResult() => _inner.SetResult(default);
+
+    /// <summary>Ends the call with <paramref name="exception"/>.</summary>
+    public void SetException(Exception exception) => _inner.SetException(exception);
+
+    /// <summary>Suspends the method on <paramref name="awaiter"/>.</summary>
+    public void AwaitOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine)
+        where TAwaiter : INotifyCompletion
+        where TStateMachine : IAsyncStateMachine =>
+        _inner.AwaitOnCompleted(ref awaiter, ref stateMachine);
+
+    /// <summary>Suspends the method on <paramref name="awaiter"/>, which flows no context of its own.</summary>
+    public void AwaitUnsafeOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine)
+        where TAwaiter : ICriticalNotifyCompletion
+        where TStateMachine : IAsyncStateMachine =>
+        _inner.AwaitUnsafeOnCompleted(ref awaiter, ref stateMachine);
+}
+
+/// <summary>What the frames of every result share.</summary>
+internal static class KeptFrame
+{
+    /// <summary>The result of a method of none.</summary>
+    internal readonly struct None
+    {
+    }
+}
+
+/// <summary>
+/// A frame of an async method the process keeps: its state machine, the context it resumes under, and its completion,
+/// which its caller awaits. Given back once the caller takes the result.
+/// </summary>
+/// <typeparam name="TResult">The method's result.</typeparam>
+internal abstract class KeptFrame<TResult> : IValueTaskSource<TResult>, IValueTaskSource
+{
+    // The caller resumes on the thread that ends the method, as the runtime's frames resume theirs.
+    private ManualResetValueTaskSourceCore<TResult> _core;
+
+    /// <summary>The token of the call under way.</summary>
+    internal short Version => _core.Version;
+
+    /// <summary>Ends the call with <paramref name="result"/>, resuming its caller.</summary>
+    internal void SetResult(TResult result) => _core.SetResult(result);
+
+    /// <summary>Ends the call with <paramref name="exception"/>, resuming its caller.</summary>
+    internal void SetException(Exception exception) => _core.SetException(exception);
+
+    /// <summary>
+    /// Ends the call's token and drops its result: a second taking of it then throws rather than give the frame back
+    /// twice.
+    /// </summary>
+    protected void Reset() => _core.Reset();
+
+    /// <summary>Drops what the call held and keeps the frame for the next.</summary>
+    protected abstract void GiveBack();
+
+    /// <inheritdoc/>
+    public TResult GetResult(short token)
+    {
+        Ended(token);
+        try
+        {
+            return _core.GetResult(token);
+        }
+        finally
+        {
+            GiveBack();
+        }
+    }
+
+    /// <inheritdoc/>
+    void IValueTaskSource.GetResult(short token)
+    {
+        Ended(token);
+        try
+        {
+            _core.GetResult(token);
+        }
+        finally
+        {
+            GiveBack();
+        }
+    }
+
+    /// <inheritdoc/>
+    public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
+
+    /// <inheritdoc/>
+    public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
+        _core.OnCompleted(continuation, state, token, flags);
+
+    /// <summary>
+    /// Throws, keeping the frame, when <paramref name="token"/> is not the call's or the call has not ended: a frame given
+    /// back under a call still running would be another call's.
+    /// </summary>
+    private void Ended(short token)
+    {
+        if (token != _core.Version || _core.GetStatus(token) == ValueTaskSourceStatus.Pending)
+        {
+            ThrowMisuse();
+        }
+    }
+
+    [DoesNotReturn]
+    private static void ThrowMisuse() =>
+        throw new InvalidOperationException("The result of an async call was taken before the call ended, or twice.");
+}
+
+/// <summary>The frame of one async method, its state machine held in place.</summary>
+/// <typeparam name="TResult">The method's result.</typeparam>
+/// <typeparam name="TStateMachine">The method's state machine.</typeparam>
+internal sealed class KeptFrame<TResult, TStateMachine> : KeptFrame<TResult>
+    where TStateMachine : IAsyncStateMachine
+{
+    private static readonly ContextCallback ResumeUnder = static frame =>
+        Unsafe.As<KeptFrame<TResult, TStateMachine>>(frame!).StateMachine.MoveNext();
+
+    /// <summary>The method's state, which runs in place.</summary>
+    internal TStateMachine StateMachine = default!;
+
+    /// <summary>The context the method had at its last wait, which it resumes under; null where its flow was suppressed.</summary>
+    internal ExecutionContext? Context;
+
+    private KeptFrame() => Resume = MoveNext;
+
+    /// <summary>What an awaiter calls to resume the method, made once a frame.</summary>
+    internal Action Resume { get; }
+
+    /// <summary>A frame of the method's spares, or a new one: each was reset as it was given back.</summary>
+    internal static KeptFrame<TResult, TStateMachine> Take() =>
+        SpareSlots<KeptFrame<TResult, TStateMachine>>.Take() ?? new KeptFrame<TResult, TStateMachine>();
+
+    /// <inheritdoc/>
+    protected override void GiveBack()
+    {
+        StateMachine = default!;
+        Context = null;
+        Reset();
+        _ = SpareSlots<KeptFrame<TResult, TStateMachine>>.Give(this);
+    }
+
+    private void MoveNext()
+    {
+        if (Context is { } context)
+        {
+            ExecutionContext.Run(context, ResumeUnder, this);
+        }
+        else
+        {
+            StateMachine.MoveNext();
+        }
+    }
+}

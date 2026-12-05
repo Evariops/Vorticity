@@ -484,9 +484,11 @@ public sealed class KeyCursorTests
         List<long> perWindow = [];
         try
         {
+            // The first window starts the scan, which reads the zone maps before the file is mapped, asynchronously: it
+            // is awaited. The windows after it are served by the mapping, in the call.
             for (int i = 0; i < 3; i++)
             {
-                Assert.True(Advance(enumerator));
+                Assert.True(await enumerator.MoveNextAsync());
             }
 
             while (true)

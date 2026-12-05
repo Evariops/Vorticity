@@ -31,6 +31,7 @@ internal sealed class PrefixTable
     private const string What = "prefix groups";
 
     private readonly QueryMemory? _memory;
+    private readonly MemoryAccount? _account;
     private readonly int _measures;
     private int _count;
     private Block<int> _parent;
@@ -47,20 +48,32 @@ internal sealed class PrefixTable
 
     /// <summary>An empty table of <paramref name="measures"/> measures, the root alone, its blocks under <paramref name="memory"/>.</summary>
     internal PrefixTable(int measures, QueryMemory? memory)
+        : this(measures, memory, null)
+    {
+    }
+
+    /// <summary>An empty table of <paramref name="measures"/> measures, its blocks counted in <paramref name="account"/>, a writer's.</summary>
+    internal PrefixTable(int measures, MemoryAccount account)
+        : this(measures, null, account)
+    {
+    }
+
+    private PrefixTable(int measures, QueryMemory? memory, MemoryAccount? account)
     {
         _memory = memory;
+        _account = account;
         _measures = measures;
-        _parent = Blocks.Rent<int>(memory, FirstNodes, What);
-        _hash = Blocks.Rent<ulong>(memory, FirstNodes, What);
-        _start = Blocks.Rent<int>(memory, FirstNodes, What);
-        _length = Blocks.Rent<int>(memory, FirstNodes, What);
-        _rows = Blocks.Rent<long>(memory, FirstNodes, What);
-        _endingRows = Blocks.Rent<long>(memory, FirstNodes, What);
-        _sums = Blocks.Rent<Int128>(memory, Math.Max(1, FirstNodes * measures), What);
-        _endingSums = Blocks.Rent<Int128>(memory, Math.Max(1, FirstNodes * measures), What);
-        _slots = Blocks.Rent<int>(memory, 2 * FirstNodes, What);
+        _parent = Rent<int>(FirstNodes);
+        _hash = Rent<ulong>(FirstNodes);
+        _start = Rent<int>(FirstNodes);
+        _length = Rent<int>(FirstNodes);
+        _rows = Rent<long>(FirstNodes);
+        _endingRows = Rent<long>(FirstNodes);
+        _sums = Rent<Int128>(Math.Max(1, FirstNodes * measures));
+        _endingSums = Rent<Int128>(Math.Max(1, FirstNodes * measures));
+        _slots = Rent<int>(2 * FirstNodes);
         _slots.AsSpan().Clear();
-        _bytes = Blocks.Rent<byte>(memory, 16 * FirstNodes, What);
+        _bytes = Rent<byte>(16 * FirstNodes);
         _count = 1;
         _parent[0] = -1;
         _hash[0] = 0;
@@ -75,8 +88,76 @@ internal sealed class PrefixTable
     /// <summary>The nodes, the root included.</summary>
     internal int Count => _count;
 
+    /// <summary>The measures each node sums.</summary>
+    internal int Measures => _measures;
+
+    /// <summary>The child of <paramref name="parent"/> whose element is <paramref name="element"/>, -1 when there is none: none is made.</summary>
+    internal int Find(int parent, ReadOnlySpan<byte> element)
+    {
+        ulong hash = XxHash3.HashToUInt64(element, unchecked((long)_hash[parent]));
+        int mask = _slots.Length - 1;
+        int slot = (int)(hash & (ulong)mask);
+        while (true)
+        {
+            int at = _slots[slot];
+            if (at == 0)
+            {
+                return -1;
+            }
+
+            int node = at - 1;
+            if (_hash[node] == hash && _parent[node] == parent && Element(node).SequenceEqual(element))
+            {
+                return node;
+            }
+
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    /// <summary>Folds a row of <paramref name="values"/> into the rows that end at <paramref name="node"/>, and nothing else.</summary>
+    internal void FoldEnding(int node, ReadOnlySpan<long> values)
+    {
+        _endingRows[node]++;
+        Span<Int128> ending = EndingSums(node);
+        for (int m = 0; m < ending.Length; m++)
+        {
+            ending[m] += values[m];
+        }
+    }
+
+    /// <summary>
+    /// Adds <paramref name="rows"/> and <paramref name="sums"/> to the rows through <paramref name="node"/>, and, with
+    /// <paramref name="ending"/>, to those that end at it: a tree of states folded in, a node at a time, where a row folds
+    /// every node of its path.
+    /// </summary>
+    internal void Add(int node, long rows, ReadOnlySpan<Int128> sums, bool ending)
+    {
+        if (ending)
+        {
+            _endingRows[node] += rows;
+            Span<Int128> into = EndingSums(node);
+            for (int m = 0; m < into.Length; m++)
+            {
+                into[m] += sums[m];
+            }
+
+            return;
+        }
+
+        _rows[node] += rows;
+        Span<Int128> through = Sums(node);
+        for (int m = 0; m < through.Length; m++)
+        {
+            through[m] += sums[m];
+        }
+    }
+
     /// <summary>The node's parent; -1 for the root.</summary>
     internal int Parent(int node) => _parent[node];
+
+    /// <summary>The hash of the node's path, chained from the root's: the same for the same path in any table.</summary>
+    internal ulong PathHash(int node) => _hash[node];
 
     /// <summary>The bytes of the node's element: for each list of the key, its validity, its length and its bytes.</summary>
     internal ReadOnlySpan<byte> Element(int node) => _bytes.AsSpan(_start[node], _length[node]);
@@ -144,7 +225,7 @@ internal sealed class PrefixTable
     /// </summary>
     internal void Merge(PrefixTable other)
     {
-        Block<int> into = Blocks.Rent<int>(_memory, other._count, What);
+        Block<int> into = Rent<int>(other._count);
         try
         {
             into[0] = 0;
@@ -158,7 +239,26 @@ internal sealed class PrefixTable
         }
         finally
         {
-            Blocks.Return(_memory, into);
+            Give(into);
+        }
+    }
+
+    /// <summary>A block under the question's memory, or counted in the writer's account.</summary>
+    private Block<T> Rent<T>(int length)
+        where T : unmanaged =>
+        _account is { } account ? Blocks.Rent<T>(account, length) : Blocks.Rent<T>(_memory, length, What);
+
+    /// <summary>A block <see cref="Rent{T}"/> handed out, given back where it was counted.</summary>
+    private void Give<T>(Block<T> block)
+        where T : unmanaged
+    {
+        if (_account is { } account)
+        {
+            Blocks.Return(account, block);
+        }
+        else
+        {
+            Blocks.Return(_memory, block);
         }
     }
 
@@ -180,16 +280,26 @@ internal sealed class PrefixTable
     /// <summary>Gives every block back.</summary>
     internal void Release()
     {
-        Blocks.Return(_memory, _parent);
-        Blocks.Return(_memory, _hash);
-        Blocks.Return(_memory, _start);
-        Blocks.Return(_memory, _length);
-        Blocks.Return(_memory, _rows);
-        Blocks.Return(_memory, _endingRows);
-        Blocks.Return(_memory, _sums);
-        Blocks.Return(_memory, _endingSums);
-        Blocks.Return(_memory, _slots);
-        Blocks.Return(_memory, _bytes);
+        Give(_parent);
+        Give(_hash);
+        Give(_start);
+        Give(_length);
+        Give(_rows);
+        Give(_endingRows);
+        Give(_sums);
+        Give(_endingSums);
+        Give(_slots);
+        Give(_bytes);
+        _parent = default;
+        _hash = default;
+        _start = default;
+        _length = default;
+        _rows = default;
+        _endingRows = default;
+        _sums = default;
+        _endingSums = default;
+        _slots = default;
+        _bytes = default;
         _count = 0;
     }
 
@@ -234,8 +344,8 @@ internal sealed class PrefixTable
         _endingSums = Grown(_endingSums, Math.Max(1, capacity * _measures), _count * _measures);
 
         // Half full at most: the slots twice the nodes, every node placed again.
-        Blocks.Return(_memory, _slots);
-        _slots = Blocks.Rent<int>(_memory, 2 * capacity, What);
+        Give(_slots);
+        _slots = Rent<int>(2 * capacity);
         _slots.AsSpan().Clear();
         int mask = _slots.Length - 1;
         for (int node = 1; node < _count; node++)
@@ -259,9 +369,9 @@ internal sealed class PrefixTable
     private Block<T> Grown<T>(Block<T> block, int capacity, int used)
         where T : unmanaged
     {
-        Block<T> grown = Blocks.Rent<T>(_memory, capacity, What);
+        Block<T> grown = Rent<T>(capacity);
         block.AsSpan(0, used).CopyTo(grown.AsSpan(0, used));
-        Blocks.Return(_memory, block);
+        Give(block);
         return grown;
     }
 
@@ -319,6 +429,181 @@ internal sealed class PrefixTable
 }
 
 /// <summary>
+/// The path of the row folded last, a node a level from its root down, and what the rows through each level gave since it
+/// was opened: a row adds itself to its deepest level alone, and a level closed, as the next row's path leaves it, adds what
+/// it holds to its node's rows and hands it to the level above. A row that takes up the last one's path writes no node it
+/// shares with it, and each node is written once for the run of rows that pass through it.
+/// </summary>
+internal sealed class PathStack(int measures)
+{
+    private ScratchBlock<int> _nodes;
+    private ScratchBlock<long> _rows;
+    private ScratchBlock<Int128> _sums;
+
+    /// <summary>The levels open, the path's root the first.</summary>
+    internal int Levels { get; private set; }
+
+    /// <summary>The node of level <paramref name="level"/>.</summary>
+    internal int NodeAt(int level) => _nodes[level];
+
+    /// <summary>The node of the deepest level.</summary>
+    internal int Top => _nodes[Levels - 1];
+
+    // The levels every array holds room for: the pool sizes each by its bytes, so their lengths differ.
+    private int _room;
+
+    /// <summary>Makes room for <paramref name="more"/> levels below the deepest, so that pushing them grows nothing.</summary>
+    internal void Reserve(int more)
+    {
+        int levels = Levels + Math.Max(more, 1);
+        if (levels <= _room)
+        {
+            return;
+        }
+
+        Scratch.GrowKeeping(ref _nodes, levels);
+        Scratch.GrowKeeping(ref _rows, levels);
+        Scratch.GrowKeeping(ref _sums, Math.Max(1, levels * measures));
+        _room = Math.Min(Math.Min(_nodes.Length, _rows.Length), measures == 0 ? int.MaxValue : _sums.Length / measures);
+    }
+
+    /// <summary>Opens a level below the deepest for <paramref name="node"/>, which nothing has passed through yet.</summary>
+    internal void Push(int node)
+    {
+        int level = Levels;
+        if (level >= _room)
+        {
+            Reserve(1);
+        }
+
+        _nodes[level] = node;
+        _rows[level] = 0;
+        _sums.AsSpan(level * measures, measures).Clear();
+        Levels = level + 1;
+    }
+
+    /// <summary>A row through every open level: added to the deepest, which hands it up as it closes.</summary>
+    internal void Add(ReadOnlySpan<long> values)
+    {
+        int level = Levels - 1;
+        _rows[level]++;
+        Span<Int128> sums = _sums.AsSpan(level * measures, measures);
+        for (int m = 0; m < sums.Length; m++)
+        {
+            sums[m] += values[m];
+        }
+    }
+
+    /// <summary>Closes the levels past the first <paramref name="keep"/>, the deepest first, each one's rows and sums added to its node and to the level above.</summary>
+    internal void CloseTo(PrefixTable table, int keep)
+    {
+        for (int level = Levels - 1; level >= keep; level--)
+        {
+            long rows = _rows[level];
+            if (rows == 0)
+            {
+                continue;
+            }
+
+            ReadOnlySpan<Int128> sums = _sums.AsSpan(level * measures, measures);
+            table.Add(_nodes[level], rows, sums, ending: false);
+            if (level > 0)
+            {
+                _rows[level - 1] += rows;
+                Span<Int128> above = _sums.AsSpan((level - 1) * measures, measures);
+                for (int m = 0; m < above.Length; m++)
+                {
+                    above[m] += sums[m];
+                }
+            }
+        }
+
+        Levels = Math.Min(Levels, keep);
+    }
+
+    internal void Release()
+    {
+        Scratch.Return(ref _nodes);
+        Scratch.Return(ref _rows);
+        Scratch.Return(ref _sums);
+        Levels = 0;
+        _room = 0;
+    }
+}
+
+/// <summary>
+/// A column of text, binary or numbers as a batch holds it, a row's value read as bytes: text or binary by their views,
+/// numbers at their width, little-endian. What names a path's emitter.
+/// </summary>
+internal ref struct PrefixValues
+{
+    private readonly BytesBlock _texts;
+    private readonly ReadOnlySpan<ulong> _validity;
+    private readonly ReadOnlySpan<byte> _numbers;
+    private readonly int _width;
+
+    /// <summary>
+    /// The values of <paramref name="canonical"/>, a node in canonical form, under <paramref name="validity"/> read already:
+    /// what reads the arena alone, and may run beside other readers of it while the batch is written.
+    /// </summary>
+    internal PrefixValues(CanonicalArena arena, int canonical, ReadOnlySpan<ulong> validity)
+    {
+        _validity = validity;
+        ref readonly CanonicalRecord record = ref arena.RecordRef(canonical);
+        if (record.Kind == CanonicalKind.VarBinView)
+        {
+            _texts = BytesBlock.Over(arena, record.BufferA.Span, record.DataBufferStart, record.DataBufferCount, record.Length);
+            _width = 0;
+            _numbers = default;
+        }
+        else
+        {
+            _texts = default;
+            _width = record.PType.ByteWidth();
+            _numbers = record.BufferA.Span;
+        }
+    }
+
+    internal PrefixValues(CanonicalArena arena, int node)
+    {
+        int canonical = EncodedForms.Canonical(arena, node);
+        CanonicalNode values = arena.GetNode(canonical);
+        if (values.Kind == CanonicalKind.VarBinView)
+        {
+            _texts = BytesBlock.Canonical(arena, canonical, out _validity);
+            _width = 0;
+            _numbers = default;
+        }
+        else if (values.Kind == CanonicalKind.Primitive)
+        {
+            _texts = default;
+            _validity = ArenaWords.Validity(arena, canonical);
+            _width = values.PType.ByteWidth();
+            _numbers = values.Values.Span;
+        }
+        else
+        {
+            throw new VortexSchemaException($"A path's emitter is named by text, binary or numbers; this column decodes to {values.Kind}.");
+        }
+    }
+
+    /// <summary>Whether rows <paramref name="left"/> and <paramref name="right"/> hold the same value: both null, or of the same bytes.</summary>
+    internal readonly bool Same(int left, int right)
+    {
+        bool valid = Value(left, out ReadOnlySpan<byte> a);
+        return valid == Value(right, out ReadOnlySpan<byte> b) && ((_width == 0 && valid && _texts.SameView(left, right)) || a.SequenceEqual(b));
+    }
+
+    /// <summary>Row <paramref name="row"/>: whether it is valid, and its bytes.</summary>
+    internal readonly bool Value(int row, out ReadOnlySpan<byte> bytes)
+    {
+        bool valid = _validity.IsEmpty || ((_validity[row >> 6] >> (row & 63)) & 1) != 0;
+        bytes = !valid ? default : _width == 0 ? _texts[row] : _numbers.Slice(row * _width, _width);
+        return valid;
+    }
+}
+
+/// <summary>
 /// One list of a prefix group's key, as a batch holds it: each row's offset and size into its elements, and the elements,
 /// text or binary by their views, numbers at their width.
 /// </summary>
@@ -333,6 +618,51 @@ internal ref struct PrefixList
     private readonly ReadOnlySpan<ulong> _elementValidity;
     private readonly ReadOnlySpan<byte> _numbers;
     private readonly int _width;
+
+    /// <summary>
+    /// The list <paramref name="list"/> and its elements <paramref name="elements"/>, both in canonical form, under their
+    /// validities read already: what reads the arena alone, and may run beside other readers of it while the batch is written.
+    /// </summary>
+    internal PrefixList(CanonicalArena arena, int list, int elements, ReadOnlySpan<ulong> validity, ReadOnlySpan<ulong> elementValidity)
+    {
+        CanonicalNode canonical = arena.GetNode(list);
+        _validity = validity;
+        _offsets = canonical.Offsets.Span;
+        _sizes = canonical.Sizes.Span;
+        _offsetPType = canonical.OffsetPType;
+        _sizePType = canonical.SizePType;
+        _elementValidity = elementValidity;
+        ref readonly CanonicalRecord values = ref arena.RecordRef(elements);
+        if (values.Kind == CanonicalKind.VarBinView)
+        {
+            _texts = BytesBlock.Over(arena, values.BufferA.Span, values.DataBufferStart, values.DataBufferCount, values.Length);
+            _width = 0;
+            _numbers = default;
+        }
+        else
+        {
+            _texts = default;
+            _width = values.PType.ByteWidth();
+            _numbers = values.BufferA.Span;
+        }
+    }
+
+    /// <summary>The canonical forms of list <paramref name="node"/> and of its elements, which may add nodes to the arena; checked to be a list of text, binary or numbers.</summary>
+    internal static (int List, int Elements) Canonical(CanonicalArena arena, int node)
+    {
+        int list = EncodedForms.Canonical(arena, node);
+        CanonicalNode canonical = arena.GetNode(list);
+        if (canonical.Kind != CanonicalKind.ListView)
+        {
+            throw new VortexSchemaException($"A prefix group's key is a list; this column decodes to {canonical.Kind}.");
+        }
+
+        int elements = EncodedForms.Canonical(arena, canonical.ElementsIndex);
+        CanonicalKind kind = arena.RecordRef(elements).Kind;
+        return kind is CanonicalKind.VarBinView or CanonicalKind.Primitive
+            ? (list, elements)
+            : throw new VortexSchemaException($"A prefix group's lists hold text, binary or numbers; this one holds {kind}.");
+    }
 
     internal PrefixList(CanonicalArena arena, int node)
     {
@@ -399,6 +729,19 @@ internal ref struct PrefixList
         4 => BinaryPrimitives.ReadUInt32LittleEndian(_numbers[(element * 4)..]),
         _ => BinaryPrimitives.ReadUInt64LittleEndian(_numbers[(element * 8)..]),
     };
+
+    /// <summary>Whether elements <paramref name="left"/> and <paramref name="right"/> of the batch are equal: both null, or of the same bytes.</summary>
+    internal readonly bool Same(int left, int right)
+    {
+        if (left == right)
+        {
+            return true;
+        }
+
+        // Equal views, as a dictionary decoded makes of a value met again, are equal values with no byte read.
+        bool valid = Element(left, out ReadOnlySpan<byte> a);
+        return valid == Element(right, out ReadOnlySpan<byte> b) && ((_width == 0 && valid && _texts.SameView(left, right)) || a.SequenceEqual(b));
+    }
 
     /// <summary>Element <paramref name="element"/>: whether it is valid, and its bytes.</summary>
     internal readonly bool Element(int element, out ReadOnlySpan<byte> bytes)

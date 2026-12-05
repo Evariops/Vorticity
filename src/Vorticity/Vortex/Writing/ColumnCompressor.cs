@@ -952,6 +952,39 @@ internal static class ColumnCompressor
     private const int DictionaryOverhead = 512;
 
     /// <summary>
+    /// The bytes a dictionary plan writes under size first: its entries as it priced them, and its codes at the best of their
+    /// bit-packing and a zstd frame of them, which the codes' own cascade takes when they are written. Codes of a few entries
+    /// in long runs, a list's elements under a key that repeats its stacks, compress far below their width.
+    /// </summary>
+    private static long SizeFirstPrice(CanonicalArena arena, in ColumnPlan dictionary, VortexEdition target, ArrayBlobWriter.Workspace? workspace)
+    {
+        bool packs = Allows(target, "fastlanes.bitpacked");
+        int rows = dictionary.Rows;
+        long packed = CodeBytes(rows, dictionary.Entries, packs);
+        PType ptype = FsstPlan.IndexPType(dictionary.Entries);
+        int width = ptype.ByteWidth();
+
+        // The codes' own trial tries a frame from the same size up, so below it the packing is what they cost.
+        if (rows == 0 || !Allows(target, "vortex.zstd") || packed >= dictionary.PredictedBytes || (long)rows * width < ZstdMinimumBytes)
+        {
+            return dictionary.PredictedBytes;
+        }
+
+        ReadOnlySpan<int> codes = dictionary.Table is { } table ? table.Codes[..rows] : dictionary.Codes.AsSpan(0, rows);
+        VortexBuffer buffer = arena.AllocateUninitialized(rows * width, width, out Span<byte> destination);
+        ArrayBlobWriter.WriteIndices(codes, width, destination);
+        int node = arena.AddPrimitive(new DTypeArena().Primitive(ptype, Nullability.NonNullable), rows, Arrays.Validity.NonNullable, ptype, buffer);
+        if (ZstdPlan.TryBuild(arena, node, packed, workspace, anyGain: true) is not { } frame)
+        {
+            return dictionary.PredictedBytes;
+        }
+
+        long compressed = frame.CompressedLength;
+        frame.Release();
+        return dictionary.PredictedBytes - packed + Math.Min(packed, compressed);
+    }
+
+    /// <summary>
     /// What the codes of <paramref name="rows"/> rows into <paramref name="entries"/> entries cost: bit-packed at the
     /// narrowest width that indexes the entries where <paramref name="packs"/>, as their own cascade writes them at worst;
     /// at the narrowest integer otherwise. Priced so, a dictionary competes with a bit-packing at the bytes both write:
@@ -2420,6 +2453,13 @@ internal static class ColumnCompressor
                 walkedRuns.ReleaseCodes();
                 temporal?.Release();
                 alp?.Release();
+                // Under size first, the dictionary at what it will cost: its codes go through their own cascade when written,
+                // which a zstd frame of them takes where it wins, so that is their price, and the trials have to beat it.
+                if (sizeFirst && dictionary.PredictedBytes > 0)
+                {
+                    dictionary = dictionary with { PredictedBytes = SizeFirstPrice(arena, in dictionary, target, workspace) };
+                }
+
                 if (sizeFirst && dictionary.PredictedBytes > 0
                     && SmallestTrial(arena, nodeIndex, node, target, dictionary.PredictedBytes, cascade.IsValuesChild, workspace) is { Scheme: not ColumnScheme.None } smaller)
                 {

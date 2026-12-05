@@ -252,8 +252,26 @@ The aggregates are counts of rows and sums of integer columns, delivered as a `l
 Any other aggregate, and a filtered group, throw `NotSupportedException` when the query is built. `Where` keeps the
 groups whose aggregates pass it, each judged on its own: a path that reaches a floor keeps its parents, whose
 totals are larger. `OrderByDescending(g => g.Sum(r => r.Value)).Take(100)` gives the hundred heaviest paths, ties
-broken by the paths themselves, so the answer is the same bits on one lane or many. Without an order, the groups
-come in no promised order.
+broken by depth, a prefix before what it starts, then by a hash of the path, so the answer is the same bits on one
+lane or many and a window of the first holds the parents of what it holds. Without an order, the groups come in no
+promised order.
+
+A dataset can keep the paths of a list by emitter in its objects (`DatasetOptions.ListPaths`), and a group by
+prefixes that fixes the emitter then reads those trees in place of the rows, for every object its filter keeps
+whole:
+
+```csharp
+DatasetOptions options = new()
+{
+    ListPaths = [new ListPaths(["Stack"], ListEnd.Last, ["Service", "ProfileType"]) { Measures = ["Value"] }],
+};
+```
+
+The question is the same; its answer is the same to the unit. Only the objects a job wrote while the handle declared
+the paths keep them, an object the window cuts is read as rows, and an emitter whose tree in an object would pass
+`MostNodes` keeps none there and is read as rows: a source whose stacks repeat keeps its trees, one that samples events
+and rarely meets a stack twice does not
+([10-indexes.md](../design/10-indexes.md#4101-vorticitypathcountsv1-the-paths-of-a-list-by-emitter)).
 
 The memory is one node per distinct prefix met: its element's bytes, a parent, and its states, all under the
 question's memory. It follows the distinct paths, not the rows: stacks that repeat share their nodes, and a million

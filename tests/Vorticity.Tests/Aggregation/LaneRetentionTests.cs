@@ -14,22 +14,29 @@ namespace Vorticity.Tests.Aggregation;
 /// the merge worker that finished last, on its stack, where the frames of the pass still hold the
 /// lanes' partitions: at the first batch, a collection finds no lane's keys or states alive but the
 /// ones a merge in series kept as the result; a merge in parts delivers its parts as they are merged,
-/// and once the last is, a collection finds none alive.
+/// and once the last is, a collection finds none alive. Read positionally, where Windows ends every read
+/// on the completion port, the last lane resumes on a read's completion and all of that runs above its
+/// async frame: in a build that keeps the JIT's tiers, what that frame read into a temporary stays alive.
 /// </summary>
 public sealed partial class LaneRetentionTests
 {
     private const int Rows = 240_000;
 
     [Theory]
-    [InlineData(60_000, true)]
-    [InlineData(60_000, false)]
-    [InlineData(300, false)]
-    public async Task NoLaneTableOutlivesTheMerge(int keys, bool inParts)
+    [InlineData(60_000, true, true)]
+    [InlineData(60_000, false, true)]
+    [InlineData(300, false, true)]
+    [InlineData(300, false, false)]
+    public async Task NoLaneTableOutlivesTheMerge(int keys, bool inParts, bool mapped)
     {
         string path = await WriteAsync(keys);
         try
         {
-            await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = 4);
+            await using VortexSession session = VortexSession.Create(options =>
+            {
+                options.MaxDegreeOfParallelism = 4;
+                options.MapFiles = mapped;
+            });
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             Vorticity.Aggregation byKey = file.Scan<Row>().GroupBy(r => r.Key).Select(g => (g.Key, g.Count(), g.Sum(x => x.Value)));
             byKey.Plan.MergeInParts = inParts;

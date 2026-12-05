@@ -165,6 +165,9 @@ internal abstract class ScanSource
     /// <summary>The states of an aggregation it gives in place of rows; null for a source of rows alone.</summary>
     internal virtual IStatesCapability? States => null;
 
+    /// <summary>What it answers of a group by prefixes with no row read, from the trees of paths its objects keep; null when it keeps none.</summary>
+    internal virtual IPathsCapability? Paths => null;
+
     /// <summary>Its units as tasks read side by side; null when the engine cuts them.</summary>
     internal virtual ITasksCapability? Tasks => null;
 

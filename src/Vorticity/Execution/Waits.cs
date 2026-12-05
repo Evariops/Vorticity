@@ -56,18 +56,6 @@ internal static class Waits
     }
 
     /// <summary>
-    /// Starts <paramref name="work"/>, which blocks its thread on reads of the disk, beside the caller: its task, cancelled
-    /// unstarted if <paramref name="cancellationToken"/> is.
-    /// </summary>
-    internal static async Task StartBlockingAsync(Action work, CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        await Lanes.Leave();
-        cancellationToken.ThrowIfCancellationRequested();
-        work();
-    }
-
-    /// <summary>
     /// Starts <paramref name="work"/> on <paramref name="state"/> beside the caller and under no caller's context: the upkeep
     /// of what no session owns, which writes to the disk or gives memory back to the system, such as a cache's writes or the
     /// process's held memory relieved. The work handles the failures it expects itself, and says them where it must

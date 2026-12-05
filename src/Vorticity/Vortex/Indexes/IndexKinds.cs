@@ -109,6 +109,14 @@ internal static class IndexKinds
     /// </summary>
     public const string ColumnSketches = "vorticity.column.sketches.v1";
 
+    /// <summary>
+    /// The paths of a list column by emitter, on the list's first column: for each value of the columns that name an emitter,
+    /// the tree of the prefixes of its rows' lists, the nodes that weigh at least a share of the emitter kept, each with the
+    /// rows that end at it, those of its descendants left out, and the exact sums of each measure over both, in one payload
+    /// region, so that a group by prefixes of one emitter is answered with no row read (<see cref="PathCounts"/>).
+    /// </summary>
+    public const string PathCounts = "vorticity.path.counts.v1";
+
     // vorticity.block.table.v1 held each block's rows and its first and last keys, written and never read: retired, its
     // name never reused.
 
@@ -146,7 +154,7 @@ internal static class IndexKinds
         {
             BloomSbbf or BloomNgram3 or DictProbe or PostingsBlocks or SortedRuns
                 or PostingsNgram3 or PostingsTokens or PostingsHashed or KeyIndex or SliceChunks or Marks or VariantPaths or VariantDirectory or VariantBlocks
-                or ColumnSheet or ColumnCounts or ColumnSketches or GranuleStats or GranuleHistograms or ColumnLocate => true,
+                or ColumnSheet or ColumnCounts or ColumnSketches or GranuleStats or GranuleHistograms or ColumnLocate or PathCounts => true,
             _ => false,
         };
 

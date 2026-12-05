@@ -86,7 +86,8 @@ public sealed class SynopsisCacheTests
             UInt128 uid = new UInt128(0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210);
             IndexSegment region = IndexSegment.Of(4096, bytes, 6);
             cache.Admit(uid, region, bytes);
-            Assert.True(cache.TryRead(uid, region, out Vorticity.Buffers.SegmentOwner owner));
+            Vorticity.Buffers.SegmentOwner? owner = await cache.ReadAsync(uid, region);
+            Assert.NotNull(owner);
             Assert.Equal(bytes, owner.Buffer.Span.ToArray());
             owner.Release();
             string file = Directory.GetFiles(directory, SynopsisCache.NameOf(uid, region), SearchOption.AllDirectories).Single();
@@ -98,7 +99,7 @@ public sealed class SynopsisCacheTests
                 flipped[i] ^= 1;
                 await cache.CloseFilesAsync();
                 System.IO.File.WriteAllBytes(file, flipped);
-                Assert.False(cache.TryRead(uid, region, out _), $"byte {i} flipped");
+                Assert.True(await cache.ReadAsync(uid, region) is null, $"byte {i} flipped");
                 Assert.False(System.IO.File.Exists(file));
                 dropped++;
                 cache.Admit(uid, region, bytes);
@@ -108,13 +109,14 @@ public sealed class SynopsisCacheTests
             {
                 await cache.CloseFilesAsync();
                 System.IO.File.WriteAllBytes(file, bytes[..length]);
-                Assert.False(cache.TryRead(uid, region, out _), $"cut at {length}");
+                Assert.True(await cache.ReadAsync(uid, region) is null, $"cut at {length}");
                 dropped++;
                 cache.Admit(uid, region, bytes);
             }
 
             Assert.Equal(dropped, cache.Corrupt);
-            Assert.True(cache.TryRead(uid, region, out owner));
+            owner = await cache.ReadAsync(uid, region);
+            Assert.NotNull(owner);
             owner.Release();
             Assert.Equal(bytes.Length, cache.HeldBytes);
         }
@@ -157,7 +159,8 @@ public sealed class SynopsisCacheTests
                 (first, firstBytes) = Admitted(cache, 1);
                 Assert.True(cache.Holds(uid, first));
                 Assert.Equal(firstBytes.Length, cache.HeldBytes);
-                Assert.True(cache.TryRead(uid, first, out Vorticity.Buffers.SegmentOwner read));
+                Vorticity.Buffers.SegmentOwner? read = await cache.ReadAsync(uid, first);
+                Assert.NotNull(read);
                 Assert.Equal(firstBytes, read.Buffer.Span.ToArray());
                 read.Release();
 
@@ -170,7 +173,8 @@ public sealed class SynopsisCacheTests
             await using SynopsisCache reopened = new SynopsisCache(directory, 1 << 20);
             foreach ((IndexSegment region, byte[] bytes) in new[] { (first, firstBytes), (last, lastBytes) })
             {
-                Assert.True(reopened.TryRead(uid, region, out Vorticity.Buffers.SegmentOwner owner));
+                Vorticity.Buffers.SegmentOwner? owner = await reopened.ReadAsync(uid, region);
+                Assert.NotNull(owner);
                 Assert.Equal(bytes, owner.Buffer.Span.ToArray());
                 owner.Release();
             }
@@ -250,7 +254,8 @@ public sealed class SynopsisCacheTests
             System.IO.File.WriteAllBytes(left, bytes);
             await using SynopsisCache second = new SynopsisCache(directory, 1 << 20);
             Assert.Equal(bytes.Length, second.HeldBytes);
-            Assert.True(second.TryRead(uid, region, out Vorticity.Buffers.SegmentOwner owner));
+            Vorticity.Buffers.SegmentOwner? owner = await second.ReadAsync(uid, region);
+            Assert.NotNull(owner);
             Assert.Equal(bytes, owner.Buffer.Span.ToArray());
             owner.Release();
             Assert.False(System.IO.File.Exists(left));
@@ -281,10 +286,10 @@ public sealed class SynopsisCacheTests
                 return IndexSegment.Of(n * 4_096L, bytes, 0);
             }
 
-            bool Read(UInt128 uid, int n)
+            async Task<bool> ReadOnceAsync(UInt128 uid, int n)
             {
                 IndexSegment region = RegionOf(n);
-                if (cache.TryRead(uid, region, out Vorticity.Buffers.SegmentOwner owner))
+                if (await cache.ReadAsync(uid, region) is { } owner)
                 {
                     owner.Dispose();
                     return true;
@@ -299,14 +304,14 @@ public sealed class SynopsisCacheTests
             {
                 for (int n = 0; n < 4; n++)
                 {
-                    Read(hot, n);
+                    await ReadOnceAsync(hot, n);
                 }
             }
 
             UInt128 swept = 2;
             for (int n = 0; n < 100; n++)
             {
-                Read(swept, n);
+                await ReadOnceAsync(swept, n);
             }
 
             Assert.All(Enumerable.Range(0, 4), n => Assert.True(cache.Holds(hot, RegionOf(n)), $"hot region {n} pushed out"));
@@ -346,20 +351,22 @@ public sealed class SynopsisCacheTests
 
             (IndexSegment kept, byte[] keptBytes) = RegionOf(1);
             first.Admit(uid, kept, keptBytes);
-            Assert.True(second.TryRead(uid, kept, out Vorticity.Buffers.SegmentOwner owner));
+            Vorticity.Buffers.SegmentOwner? owner = await second.ReadAsync(uid, kept);
+            Assert.NotNull(owner);
             Assert.Equal(keptBytes, owner.Buffer.Span.ToArray());
             owner.Release();
             Assert.Equal((1L, 1L, 0L, 0L), (second.Hits, second.PeerHits, second.Misses, second.HeldBytes));
 
             (IndexSegment other, byte[] otherBytes) = RegionOf(2);
             second.Admit(uid, other, otherBytes);
-            Assert.True(first.TryRead(uid, other, out owner));
+            owner = await first.ReadAsync(uid, other);
+            Assert.NotNull(owner);
             Assert.Equal(otherBytes, owner.Buffer.Span.ToArray());
             owner.Release();
 
             (IndexSegment neither, _) = RegionOf(3);
-            Assert.False(second.TryRead(uid, neither, out _));
-            Assert.False(first.TryRead(uid, neither, out _));
+            Assert.True(await second.ReadAsync(uid, neither) is null);
+            Assert.True(await first.ReadAsync(uid, neither) is null);
             Assert.Equal((1L, 1L), (first.Misses, second.Misses));
 
             // Torn in the first's directory: not served to the second, and still the first's. The second keeps open the
@@ -369,7 +376,7 @@ public sealed class SynopsisCacheTests
             flipped[7] ^= 1;
             await second.CloseFilesAsync();
             System.IO.File.WriteAllBytes(file, flipped);
-            Assert.False(second.TryRead(uid, kept, out _));
+            Assert.True(await second.ReadAsync(uid, kept) is null);
             Assert.True(System.IO.File.Exists(file));
             Assert.Equal(0L, second.Corrupt);
         }
@@ -407,7 +414,7 @@ public sealed class SynopsisCacheTests
 
             await using SynopsisCache alone = new SynopsisCache(root, 1 << 20);
             Assert.Equal(0, alone.HeldBytes);
-            Assert.False(alone.TryRead(42, region, out _));
+            Assert.True(await alone.ReadAsync(42, region) is null);
         }
         finally
         {
@@ -437,7 +444,8 @@ public sealed class SynopsisCacheTests
             }
 
             staying.ListPeers();
-            Assert.True(staying.TryRead(uid, region, out Vorticity.Buffers.SegmentOwner owner));
+            Vorticity.Buffers.SegmentOwner? owner = await staying.ReadAsync(uid, region);
+            Assert.NotNull(owner);
             Assert.Equal(bytes, owner.Buffer.Span.ToArray());
             owner.Release();
 
@@ -480,12 +488,13 @@ public sealed class SynopsisCacheTests
 
             Assert.True(second.HoldsSealed(frameName));
             byte[] read = new byte[frame.Length];
-            Assert.True(second.TryReadSealed(frameName, read));
+            Assert.True(await second.ReadSealedAsync(frameName, read));
             Assert.Equal(frame, read);
-            Assert.True(second.TryReadSealed(trailerName, 1_024, out Vorticity.Buffers.SegmentOwner owner));
+            Vorticity.Buffers.SegmentOwner? owner = await second.ReadSealedAsync(trailerName, 1_024);
+            Assert.NotNull(owner);
             Assert.Equal(trailer, owner.Buffer.Span.ToArray());
             owner.Release();
-            Assert.Equal(page, second.TryReadPage(hash, page.Length));
+            Assert.Equal(page, await second.ReadPageAsync(hash, page.Length));
             Assert.Equal((3L, 0L), (second.PeerHits, second.HeldBytes));
         }
         finally

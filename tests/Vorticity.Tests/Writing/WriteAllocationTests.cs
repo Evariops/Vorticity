@@ -552,8 +552,13 @@ public sealed class WriteAllocationTests
     /// PathAllocationTests prices it: 193 408 B for a full scan of the largest file here. The
     /// figures below are therefore an upper bound on what writing costs, which is the honest
     /// direction for a ceiling.
+    ///
+    /// The rewrite keeps its frame as the library keeps its own (KeptAsyncMethodBuilder): its open
+    /// suspends on the tail read where the system serves none without waiting, Windows, and a
+    /// frame of the runtime would charge 180 to 210 bytes a file there and none on Linux.
     /// </remarks>
-    private static async Task<long> Rewrite(string path)
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
+    private static async ValueTask<long> Rewrite(string path)
     {
         long rows = 0;
         await using VortexFile source = await VortexFile.OpenAsync(path, CancellationToken.None);

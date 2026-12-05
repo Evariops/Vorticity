@@ -36,10 +36,15 @@ public sealed partial class ExecutionShapeTests
     [GeneratedRegex(@"\bLanes\.(TryTake|Take|TakeInto)\(")]
     private static partial Regex LaneHandedOver();
 
-    /// <summary>One class of the library writes a source of waits by hand: <c>LaneSignal</c>, which every other wait uses.</summary>
+    /// <summary>
+    /// One class of the library writes a source of waits by hand: <c>LaneSignal</c>, which every other wait uses. The frames
+    /// <c>KeptAsyncMethodBuilder</c> keeps implement the same interface and wait for nothing: a frame is what an async method
+    /// suspended on any wait is, kept for the process because the runtime's pooled frames are lost when the wait ends on
+    /// another thread, as a wait that resumes its waiter on the pool always does.
+    /// </summary>
     [Fact]
     public void OneClassImplementsASourceOfWaits() =>
-        Assert.Equal(["Vorticity/Execution/LaneSignal.cs"], Files(WaitSource()));
+        Assert.Equal(["Vorticity/Execution/KeptAsyncMethodBuilder.cs", "Vorticity/Execution/LaneSignal.cs"], Files(WaitSource()));
 
     /// <summary>Only the execution leaves its caller's thread for the pool (<c>Lanes.Leave</c>, <c>Lanes.YieldBehind</c>).</summary>
     [Fact]

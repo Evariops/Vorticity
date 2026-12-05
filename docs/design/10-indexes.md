@@ -459,6 +459,50 @@ A column whose values hold 2 048 rows each on average, of 8 192 values at most, 
 
 Both are decided once the object is written, from its rows and its values, but the writer of an object whose rows it knows settles them as soon as they are certain: a compaction knows the rows of its inputs, and an append that sorts its rows by a key or a partition knows them too. Values only grow and the rows are bounded, so a column past the bound's rows over 256 values builds no more sketches, and one past them over 2 048 builds no more registers, the end of the object keeping neither. Without that bound a column built registers for up to 8 192 values, 16 MiB a wide column, in blocks that double. A consolidation of 3 305 small objects into one of 13 234 rows held 1.3 GB of registers for its 39 pairs of a column and a wide column, all dropped at its end, and peaked at 1.9 GB. Its writer now builds none, and the job peaks at 590 MB.
 
+### 4.10.1 `vorticity.path.counts.v1`: the paths of a list, by emitter
+
+An object a dataset's job writes keeps, for each list column its handle declares (`DatasetOptions.ListPaths`), the
+tree of its rows' paths by emitter: for each value of the columns that name an emitter, a service and a type of
+profile say, the tree of the prefixes of its rows' lists from one end, each node with the rows that end at it,
+the rows of its descendants left out, its others, and the exact sums of each declared measure over both. A
+node's total is not kept: it is its own rows, its others and its kept children's totals, which a reader adds up
+from the leaves. It is the one synopsis that crosses columns: the emitter's columns are declared with the list,
+because a stack is a path only within one program.
+
+The writer folds every row into the tree of its emitter as the object's rows are taken, a prefix table under its
+account, an emitter's own node at depth one. A row takes up the previous row's path as far as their elements agree,
+two views equal before any byte is compared, and each level's rows are written to its node once the path leaves it,
+so a stack met again costs its comparisons alone. An emitter whose tree would pass `MostNodes`, 16 384 by default,
+gives it up for the object: its rows are no longer folded, and the region names it as an emitter of no tree. The
+stacks of a source that samples events hardly repeat, its tree is about as large as its rows, and its objects are
+read as rows; a source whose stacks repeat keeps its trees whole. A table refused by the writer's account gives the
+region up. The region's format keeps a node's others and an emitter's completeness for trees that leave nodes out,
+which a bounded answer will write; this writer leaves none out.
+
+The entry is on the first list, its one run the region: a version byte, the emitter's, the lists' and the measures'
+columns, the end, a share kept for pruned trees, 0, the distinct elements of every node once, each element the validity, length and bytes
+of each list's element of one rank; then the emitters sorted by their keys, each its key, whether it is complete,
+its nodes and the bytes of its block; then the blocks, a node each its parent's rank and its element's number, its
+ending rows and sums, its others' rows and sums, rows as varints and sums as zigzag varints of 128 bits. The
+directory's checksum covers it.
+
+A group by prefixes reads it in place of an object's rows when the filter fixes the emitter by an equality on each
+of its columns, the object's summaries prove the rest of the filter true over its every row, no delete marked it,
+and its tree of the emitter is complete; an object whose region does not name the emitter holds none of its rows,
+and answers with nothing. Every other object is read as rows, so the answer is exact. The reader reads the object's
+index directory, its entries on the list alone, then the region, two requests, kept by the handle's memo.
+
+A rollup sums its children's trees as it sums their counts, with no row read ([rollups](15-compaction.md#rollups)): the
+paths of each list the handle that rolls up declares, kept when every child keeps them, each emitter's trees folded into
+one by their paths, an emitter whose tree a child gave up, or whose summed tree passes 16 384 nodes, named with no
+tree. Its entry names the region by the list's first column (`RollupEntry.Paths`, a field an earlier reader skips). A
+question takes the rollups first, the highest rank first, none covering another's objects, under the rules an object
+answers by, the rollup's summaries in place of the object's; the walk of the objects then passes over those a rollup
+covers. A commit that changes an object takes away the rollups that cover it, so a rollup's trees are always its
+objects'. The trees'
+bytes follow the distinct paths of an object, not its rows: stacks that repeat, an allocation profile's, make a tree
+a small fraction of the rows it answers for.
+
 ### 4.11 `vorticity.granule.stats.v1`: a column over the granules
 
 An object a dataset's job writes with a table of contents keeps, for each top-level column with a sheet,
