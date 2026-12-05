@@ -175,6 +175,12 @@ public sealed partial class VortexFileWriter
         internal PathCensus.Counting[]? Census;
 
         /// <summary>
+        /// Each declared list's paths, the flight's rows made ready to fold (<see cref="PathCountsBuilder.Prepare"/>), a batch
+        /// a builder, null for one given up; null for a writer that keeps none.
+        /// </summary>
+        internal PathsBatch?[]? Paths;
+
+        /// <summary>
         /// Per shredded column whose rows the line takes block by block (<see cref="ShredChain"/>), the flight's rows made ready
         /// and where they fall in the column's chunk, -1 for a column whose chain does not take them.
         /// </summary>
@@ -329,6 +335,11 @@ public sealed partial class VortexFileWriter
             KeysApart = false;
             Staging = null;
             Census = null;
+            if (Paths is { } paths)
+            {
+                System.Array.Clear(paths);
+            }
+
             AttachFrom = null;
             System.Array.Clear(RunsTaken);
         }

@@ -66,7 +66,7 @@ public class AuditSynopsisViewsBenchmarks
         int hits = 0;
         foreach ((UInt128 uid, IndexSegment region) in _regions)
         {
-            if (_cache.TryRead(uid, region, out SegmentOwner owner))
+            if (_cache.ReadAsync(uid, region).GetAwaiter().GetResult() is { } owner)
             {
                 owner.Release();
                 hits++;
@@ -83,9 +83,9 @@ public class AuditSynopsisViewsBenchmarks
         int hits = 0;
         foreach ((UInt128 uid, IndexSegment region) in _regions)
         {
-            if (_cache.TryReadView(uid, region, out SegmentOwner owner, out VortexBuffer view))
+            if (_cache.ReadViewAsync(uid, region).GetAwaiter().GetResult() is { Owner: { } owner } view)
             {
-                hits += view.Length > 0 ? 1 : 0;
+                hits += view.Buffer.Length > 0 ? 1 : 0;
                 owner.Release();
             }
         }

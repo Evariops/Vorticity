@@ -111,27 +111,32 @@ public sealed partial class PrefixGroupTests
     }
 
     /// <summary>
-    /// The heaviest paths, in the order of their totals, ties broken by the paths from the root: the oracle's, and the same
-    /// on one lane and on several.
+    /// The heaviest paths, in the order of their totals, ties broken by depth, a prefix before what it starts, then by a hash
+    /// of the path: the oracle's totals and depths in that order, and the same paths in the same order on one lane and on
+    /// several.
     /// </summary>
-    [Theory]
-    [InlineData(1)]
-    [InlineData(4)]
-    public async Task TheHeaviestPathsComeInOrder(int degree)
+    [Fact]
+    public async Task TheHeaviestPathsComeInOrder()
     {
         Sample[] rows = Samples(29);
-        await WithFileAsync(rows, degree, async file =>
+        List<Frame> expected = [.. Oracle(rows, ListEnd.Last, r => r.Stack).Values.Where(f => f.Rows > 1)
+            .OrderByDescending(f => f.Total).ThenBy(f => f.Path.Length).Skip(3).Take(400)];
+        List<Frame>[] runs = new List<Frame>[2];
+        int run = 0;
+        foreach (int degree in (int[])[1, 4])
         {
-            List<Frame> expected = [.. Oracle(rows, ListEnd.Last, r => r.Stack).Values.Where(f => f.Rows > 1)
-                .OrderByDescending(f => f.Total).ThenBy(f => f.Path.ToArray(), PathComparer.Instance).Skip(3).Take(40)];
-            List<Frame> frames = await file.Scan<Sample>().GroupByPrefixes(r => r.Stack, ListEnd.Last)
-                .Where(g => g.Count() > 1)
-                .OrderByDescending(g => g.Sum(r => r.Value)).Skip(3).Take(40)
-                .Select(g => (g.Key, g.Count(), g.Sum(r => r.Value), g.Ending.Count(), g.Ending.Sum(r => r.Value)))
-                .As<Frame>().ToRecordsAsync(Ct).ToListAsync(Ct);
+            await WithFileAsync(rows, degree, async file =>
+            {
+                runs[run++] = await file.Scan<Sample>().GroupByPrefixes(r => r.Stack, ListEnd.Last)
+                    .Where(g => g.Count() > 1)
+                    .OrderByDescending(g => g.Sum(r => r.Value)).Skip(3).Take(400)
+                    .Select(g => (g.Key, g.Count(), g.Sum(r => r.Value), g.Ending.Count(), g.Ending.Sum(r => r.Value)))
+                    .As<Frame>().ToRecordsAsync(Ct).ToListAsync(Ct);
+            });
+        }
 
-            Assert.Equal(expected.Select(f => (Name(f.Path), f.Total)), frames.Select(f => (Name(f.Path), f.Total)));
-        });
+        Assert.Equal(expected.Select(f => (f.Total, f.Path.Length)), runs[0].Select(f => (f.Total, f.Path.Length)));
+        Assert.Equal(runs[0].Select(f => Name(f.Path)), runs[1].Select(f => Name(f.Path)));
     }
 
     /// <summary>A window of the groups, and a filter that keeps none.</summary>
@@ -233,27 +238,6 @@ public sealed partial class PrefixGroupTests
 
     private static string[] Paired(Sample row) => [.. row.Stack.Zip(row.Files, static (f, file) => $"{f}@{file}")];
 
-    /// <summary>Paths from the root, element by element in ordinal order, a path before those it starts; written leaf first.</summary>
-    private sealed class PathComparer : IComparer<string[]>
-    {
-        internal static readonly PathComparer Instance = new PathComparer();
-
-        public int Compare(string[]? x, string[]? y)
-        {
-            string[] left = [.. x!.Reverse()];
-            string[] right = [.. y!.Reverse()];
-            for (int i = 0; i < Math.Min(left.Length, right.Length); i++)
-            {
-                int c = string.CompareOrdinal(left[i], right[i]);
-                if (c != 0)
-                {
-                    return c;
-                }
-            }
-
-            return left.Length.CompareTo(right.Length);
-        }
-    }
 
     private static string Name(ReadOnlyMemory<string> path) => string.Join('/', path.ToArray());
 

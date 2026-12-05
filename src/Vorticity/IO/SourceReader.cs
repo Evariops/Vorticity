@@ -37,7 +37,7 @@ internal sealed class SourceReader : ISegmentReader
         return new ValueTask<long>(_source.Length);
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
     public async ValueTask<SegmentOwner> ReadAsync(SegmentSpec spec, CancellationToken cancellationToken)
     {
         SegmentIo.ValidateSpec(in spec, out long offset, out int length);
@@ -51,7 +51,7 @@ internal sealed class SourceReader : ISegmentReader
         return Adopt(ref lease, offset, length, 1 << spec.AlignmentExponent, MemoryAccount.Kept);
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder))]
     public async ValueTask ReadManyAsync(SegmentRequestSet requests, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(requests);
@@ -128,7 +128,7 @@ internal sealed class SourceReader : ISegmentReader
         }
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
     public async ValueTask<SegmentOwner> ReadRangeAsync(long offset, int length, int alignment, CancellationToken cancellationToken)
     {
         int actual = SegmentIo.ClampRange(offset, length, alignment, _source.Length);

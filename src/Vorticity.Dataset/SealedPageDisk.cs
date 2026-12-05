@@ -38,7 +38,7 @@ internal sealed class SealedPageDisk
     /// </summary>
     internal async ValueTask<byte[]?> TryReadAsync(PageReference reference, CancellationToken cancellationToken)
     {
-        if (_cache.TryReadSealedPage(reference.Hash, reference.Length, reference.Length + MaxOverheadBytes) is not { } kept)
+        if (await _cache.ReadSealedPageAsync(reference.Hash, reference.Length, reference.Length + MaxOverheadBytes).ConfigureAwait(false) is not { } kept)
         {
             return null;
         }

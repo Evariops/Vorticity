@@ -17,7 +17,7 @@ internal static class SegmentLeases
         return new SegmentSpec((ulong)range.Offset, (uint)range.Length, alignmentExponent, 0, 0);
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
     internal static async ValueTask<SegmentLease> ReadAsync(ISegmentReader reader, SegmentRange range, CancellationToken cancellationToken)
     {
         SegmentOwner owner = await reader.ReadAsync(SpecOf(range), cancellationToken).ConfigureAwait(false);

@@ -13,8 +13,11 @@ namespace Vorticity.Sealing;
 /// </summary>
 internal interface ISealedFrameCache
 {
-    /// <summary>The object's trailer as the store holds it; false when the cache does not hold it.</summary>
-    bool TryReadTrailer(out SegmentOwner trailer);
+    /// <summary>
+    /// The object's trailer as the store holds it, for the caller to release; null when the cache does not hold it. Read on
+    /// the system's asynchronous read when its bytes are not in memory.
+    /// </summary>
+    ValueTask<SegmentOwner?> ReadTrailerAsync();
 
     /// <summary>Keeps the object's trailer, once it has opened the object.</summary>
     void AdmitTrailer(ReadOnlySpan<byte> trailer);
@@ -39,9 +42,10 @@ internal interface ISealedFrameCache
 
     /// <summary>
     /// The frame of <paramref name="length"/> bytes at <paramref name="cipherOffset"/>, for the caller to release: a view of its
-    /// file, or of the buffer it waits in for its write; false when not held, or torn.
+    /// file, or of the buffer it waits in for its write, in the call; its bytes read asynchronously otherwise; null when
+    /// not held, or torn.
     /// </summary>
-    bool TryReadFrame(long cipherOffset, int length, out SegmentOwner frame);
+    ValueTask<SegmentOwner?> ReadFrameAsync(long cipherOffset, int length);
 
     /// <summary>Keeps the frame at <paramref name="cipherOffset"/> of a declared region, once authenticated.</summary>
     void AdmitFrame(long cipherOffset, ReadOnlySpan<byte> frame);

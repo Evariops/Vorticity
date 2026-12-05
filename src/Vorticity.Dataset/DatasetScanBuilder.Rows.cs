@@ -1204,7 +1204,7 @@ internal sealed partial class DatasetScanBuilder
 
         // The granules a kept row may lie in: where the filter's values lie, and where it kept one before.
         ulong[]? may = Volatile.Read(ref _narrowed) is { } narrowed && narrowed.TryGetValue(held.Entry.Uid, out ulong[]? located) ? located : null;
-        if (predicate != default && _dataset.Predicates.Of(held.Entry.Uid, predicate, granules, cache) is { } pages)
+        if (predicate != default && await _dataset.Predicates.OfAsync(held.Entry.Uid, predicate, granules, cache).ConfigureAwait(false) is { } pages)
         {
             may = may is null || may.Length != pages.Length ? pages : Both(may, pages);
         }

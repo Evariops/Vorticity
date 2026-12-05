@@ -3,7 +3,10 @@ using System.Buffers.Binary;
 using System.Globalization;
 using System.IO.Hashing;
 using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Threading.Tasks;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 
 namespace Vorticity.Dataset;
 
@@ -76,17 +79,25 @@ internal sealed class PredicatePages
 
     /// <summary>
     /// The pages of filter <paramref name="filter"/> in the object <paramref name="uid"/> of <paramref name="granules"/>
-    /// granules, a bit a granule, from the handle or the cache; null when neither holds them.
+    /// granules, a bit a granule, from the handle or the cache; null when neither holds them. In the call from the handle;
+    /// from the cache, read asynchronously.
     /// </summary>
-    internal ulong[]? Of(UInt128 uid, UInt128 filter, int granules, SynopsisCache? cache)
+    internal ValueTask<ulong[]?> OfAsync(UInt128 uid, UInt128 filter, int granules, SynopsisCache? cache)
     {
         int words = (granules + 63) / 64;
         if (_held.TryGet((uid, filter), out ulong[]? held))
         {
-            return held.Length == words ? held : null;
+            return new ValueTask<ulong[]?>(held.Length == words ? held : null);
         }
 
-        if (cache is null || !cache.TryReadSealed(NameOf(uid, filter), (words * sizeof(ulong)) + 16, out SegmentOwner owner))
+        return cache is null ? default : CachedAsync(uid, filter, words, cache);
+    }
+
+    /// <summary>The pages of filter <paramref name="filter"/> in the object <paramref name="uid"/>, <paramref name="words"/> words, from the cache; null when it does not hold them whole.</summary>
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
+    private static async ValueTask<ulong[]?> CachedAsync(UInt128 uid, UInt128 filter, int words, SynopsisCache cache)
+    {
+        if (await cache.ReadSealedAsync(NameOf(uid, filter), (words * sizeof(ulong)) + 16).ConfigureAwait(false) is not { } owner)
         {
             return null;
         }
@@ -100,15 +111,15 @@ internal sealed class PredicatePages
                 return null;
             }
 
-            held = new ulong[words];
+            ulong[] held = new ulong[words];
             for (int i = 0; i < words; i++)
             {
                 held[i] = BinaryPrimitives.ReadUInt64LittleEndian(bytes[(i * sizeof(ulong))..]);
             }
-        }
 
-        // Read from the disk cache, they stay there: none of them in memory beside it (Keep).
-        return held;
+            // Read from the disk cache, they stay there: none of them in memory beside it (Keep).
+            return held;
+        }
     }
 
     /// <summary>The bytes <paramref name="words"/> are counted at in the handle's budget.</summary>

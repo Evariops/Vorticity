@@ -216,7 +216,7 @@ internal sealed class ScanSegments : IDisposable
     /// <param name="own">An empty set of the batch's.</param>
     /// <param name="metrics">The scan's counters, or null.</param>
     /// <param name="cancellationToken">Cancels the read.</param>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder))]
     internal async ValueTask ReadOwnAsync(
         SegmentRequestSet requests, long batch, ISegmentReader source, SegmentRequestSet own, ScanCounters? metrics, CancellationToken cancellationToken)
     {

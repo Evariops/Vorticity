@@ -757,8 +757,17 @@ The scan is cut into parts at its chunks or objects, as an aggregation's ranges 
 session's lanes, a table a lane that takes the next part as it finishes one, and the tables merge into the first,
 each one's nodes in the order it made them, a parent before its children, each found by its parent's node in the
 merged table and its element. Every array is a block under the question's memory. The answer is the same at every
-degree: the sums are exact, and an order breaks its ties by the prefixes from the root, element by element, a
-prefix before those it starts.
+degree: the sums are exact, and an order breaks its ties by depth, a prefix before what it starts, then by the
+hash of the path, which depends on the path alone, then by the paths themselves for two of one hash. A tie is
+settled in constant time: broken by the paths alone, the order of a tree of a million nodes, whose leaves' totals
+often tie, walked each path to the root and took most of its question.
+
+Before reading rows, the query asks its source for trees of paths (`IPathsCapability`): a dataset whose objects
+keep the paths of the key's lists by emitter ([10-indexes.md](10-indexes.md#4101-vorticitypathcountsv1-the-paths-of-a-list-by-emitter))
+answers, for each object its filter keeps whole and whose tree of the emitter is complete, with that tree, and
+the query reads the rows of the other objects alone, cut around those. A tree folds in as a merge does: each node
+found by its parent's and its element, its ending rows and sums where it ends, its total, its own, its others'
+and its descendants', where the rows pass through it.
 
 What follows the group by is the query's own: `Where` over its aggregates, one `OrderBy` or `OrderByDescending`
 of an aggregate, then `Skip` and `Take`, in that order. The aggregates are counts and integer sums as a `long`; an

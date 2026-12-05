@@ -36,7 +36,7 @@ namespace Vorticity;
 /// sources: the union has no keys.
 /// </para>
 /// </remarks>
-internal sealed class UnionScanSource : ScanSource, IRowsCapability, IStatisticsCapability, IStatesCapability, ITasksCapability, ICostCapability
+internal sealed class UnionScanSource : ScanSource, IRowsCapability, IStatisticsCapability, IStatesCapability, ITasksCapability, ICostCapability, IPathsCapability
 {
     private readonly ScanSource[] _members;
 
@@ -106,6 +106,32 @@ internal sealed class UnionScanSource : ScanSource, IRowsCapability, IStatistics
     internal override ITasksCapability Tasks => this;
 
     internal override ICostCapability Cost => this;
+
+    /// <summary>Its, when a member keeps trees of paths: the others give their rows beside them.</summary>
+    internal override IPathsCapability? Paths => Array.Exists(_members, static member => member.Paths is not null) ? this : null;
+
+    /// <summary>Each member's trees, the rows they answer at the member's place in the whole.</summary>
+    public async ValueTask<PathAnswer?> AnswerPathsAsync(ScanSpec spec, PathQuestion question, ScanCounters counters, CancellationToken cancellationToken)
+    {
+        List<PathAnswered> trees = [];
+        List<RowRange> rows = [];
+        for (int m = 0; m < _members.Length; m++)
+        {
+            if (_members[m].Paths is not { } paths || MemberSpec(m, spec) is not { } asked
+                || await paths.AnswerPathsAsync(asked, question, counters, cancellationToken).ConfigureAwait(false) is not { } answer)
+            {
+                continue;
+            }
+
+            trees.AddRange(answer.Trees);
+            foreach (RowRange answered in answer.Rows)
+            {
+                rows.Add(new RowRange(answered.Start + _starts[m], answered.End + _starts[m]));
+            }
+        }
+
+        return rows.Count == 0 ? null : new PathAnswer(trees, rows);
+    }
 
     /// <summary>Whether a member settles its blocks itself: the others read theirs as rows.</summary>
     public bool SettlesBlocks { get; }

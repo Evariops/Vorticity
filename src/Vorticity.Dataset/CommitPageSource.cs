@@ -248,7 +248,7 @@ internal sealed class CommitPageSource : IPageSource
         }
 
         // The disk's, when an earlier handle read the page: checked against its hash, as a page the store gives is.
-        if (_disk?.TryReadPage(reference.Hash, reference.Length) is { } held)
+        if (_disk is not null && await _disk.ReadPageAsync(reference.Hash, reference.Length).ConfigureAwait(false) is { } held)
         {
             if (XxHash128.HashToUInt128(held) == reference.Hash)
             {
