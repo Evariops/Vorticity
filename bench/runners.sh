@@ -75,6 +75,8 @@ cleanup() {
     git -C "$root" worktree prune > /dev/null 2>&1
 }
 trap cleanup EXIT
+source "$root/bench/leftover-trees.sh"
+say_leftover_trees "$root"
 
 # Publishes the runner of <commit> into the store, unless it is there already, and sets `kept` to its
 # directory. It sets a variable rather than echoing one: a subshell would lose the worktree to remove.

@@ -42,6 +42,8 @@ cleanup() {
     git -C "$root" worktree prune > /dev/null 2>&1
 }
 trap cleanup EXIT
+source "$root/bench/leftover-trees.sh"
+say_leftover_trees "$root"
 
 # Builds <commit> in a throwaway worktree with TODAY'S scenario project copied in, and sets
 # `side_dir` to the output directory.
