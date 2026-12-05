@@ -53,32 +53,8 @@ public sealed class NativeFileTests
     }
 
     [Fact]
-    public void AnOverlappedTwinReadsWhatItsHandleReads()
+    public async Task AnOpenOnWindowsReadsAsynchronouslyAndSideBySide()
     {
-        Assert.SkipUnless(OperatingSystem.IsWindows(), "only Windows runs a handle's reads one at a time");
-        byte[] content = Pattern(FileLength);
-        using TempFile file = new TempFile(content);
-        using SafeFileHandle handle = NativeFile.OpenRead(file.Path_, out _);
-        using SafeFileHandle twin = Assert.IsType<SafeFileHandle>(NativeFile.TryOpenOverlapped(handle));
-        using NativeFile.OverlappedSignals signals = new NativeFile.OverlappedSignals();
-
-        Assert.True(twin.IsAsync);
-        foreach ((int offset, int length) in new[] { (0, 1), (17, 4_096), (FileLength - 1_000, 1_000), (FileLength / 2, 3) })
-        {
-            byte[] read = new byte[length];
-            Assert.Equal(length, NativeFile.ReadOverlapped(twin, signals, read, offset));
-            Assert.True(read.AsSpan().SequenceEqual(content.AsSpan(offset, length)));
-        }
-
-        byte[] past = new byte[100];
-        Assert.Equal(10, NativeFile.ReadOverlapped(twin, signals, past, FileLength - 10));
-        Assert.Equal(0, NativeFile.ReadOverlapped(twin, signals, past, FileLength));
-    }
-
-    [Fact]
-    public void ThreadsReadingThroughATwinAtOnceEachGetTheirOwnBytes()
-    {
-        Assert.SkipUnless(OperatingSystem.IsWindows(), "only Windows runs a handle's reads one at a time");
         // Every word its own offset, so that a read handed another's bytes shows.
         byte[] content = new byte[4 << 20];
         for (int at = 0; at < content.Length; at += sizeof(long))
@@ -88,20 +64,27 @@ public sealed class NativeFileTests
 
         using TempFile file = new TempFile(content);
         using SafeFileHandle handle = NativeFile.OpenRead(file.Path_, out _);
-        using SafeFileHandle twin = Assert.IsType<SafeFileHandle>(NativeFile.TryOpenOverlapped(handle));
-        using NativeFile.OverlappedSignals signals = new NativeFile.OverlappedSignals();
 
-        // Each thread its own stride of the file, the events of the reads in flight taken and given
-        // back across threads all the while.
-        Parallel.For(0, 16, new ParallelOptions { MaxDegreeOfParallelism = 16 }, lane =>
+        // Windows runs the reads of a handle opened for synchronous I/O one at a time: the open asks for asynchronous ones.
+        Assert.Equal(OperatingSystem.IsWindows(), handle.IsAsync);
+
+        // Readers of their own strides of the file at once, each read the system's asynchronous one.
+        Task[] readers = new Task[16];
+        for (int lane = 0; lane < readers.Length; lane++)
         {
-            byte[] read = new byte[64 * 1024];
-            for (int offset = lane * read.Length; offset < content.Length; offset += 16 * read.Length)
+            int first = lane;
+            readers[lane] = Task.Run(async () =>
             {
-                Assert.Equal(read.Length, NativeFile.ReadOverlapped(twin, signals, read, offset));
-                Assert.True(read.AsSpan().SequenceEqual(content.AsSpan(offset, read.Length)));
-            }
-        });
+                byte[] read = new byte[64 * 1024];
+                for (int offset = first * read.Length; offset < content.Length; offset += 16 * read.Length)
+                {
+                    Assert.Equal(read.Length, await RandomAccess.ReadAsync(handle, read, offset, TestContext.Current.CancellationToken));
+                    Assert.True(read.AsSpan().SequenceEqual(content.AsSpan(offset, read.Length)));
+                }
+            }, TestContext.Current.CancellationToken);
+        }
+
+        await Task.WhenAll(readers);
     }
 
     [Fact]

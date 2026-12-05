@@ -1282,6 +1282,10 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
             // Such an object, which a job writes in its key's order, in blocks, keeps each column's statistics over them.
             Granulated = contents && synopses,
 
+            // And the paths the handle declares of its list columns, by emitter, which a group by prefixes reads in place of
+            // its rows.
+            PathCounts = contents && synopses && _options.ListPaths is { Count: > 0 } paths ? Dataset.ListPaths.Plans(paths) : null,
+
             // A job's writer gathers its columns within its share of the jobs' budget, writing a chunk early past it; the job
             // after one refused at its narrowest within less (GatherCeiling).
             GatheredBytesCeiling = budget is null ? 0 : DatasetCompactor.GatherCeiling(this),
@@ -3989,6 +3993,93 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
             && (sketched is not { } sketchRegion || _synopses.TryGet(entry.Uid, sketchRegion.Offset, out held))
                 ? new((counts, held))
                 : ReadCountsUnheldAsync(entry, contents, counted, sketched, cancellationToken);
+    }
+
+    /// <summary>What the memo keeps of an object that keeps no paths of a list column, so that it is not asked again.</summary>
+    private static readonly object NoPaths = new object();
+
+    /// <summary>
+    /// The paths of the list whose first column is <paramref name="field"/> a rollup keeps (<see cref="RollupEntry.Paths"/>),
+    /// read with no open, none once this handle read them, the read counted in <paramref name="counters"/>; null for a rollup
+    /// that keeps none, or whose region fails its checksum.
+    /// </summary>
+    internal async ValueTask<Indexes.PathCounts?> ReadRollupPathsAsync(RollupEntry rollup, int field, ScanCounters? counters, CancellationToken cancellationToken)
+    {
+        if (rollup.PathsOf(field) is not { } region)
+        {
+            return null;
+        }
+
+        object?[] read = new object?[1];
+        Indexes.IndexSegment?[] regions = [region];
+        if (Recalled(rollup.Uid, regions, read, 0) > 0)
+        {
+            counters?.AddRequests(1, region.Length);
+            await ReadRollupRegionsAsync(rollup, regions, read, static (_, bytes) => (Indexes.PathCounts.From(bytes), bytes.Length), 0, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        return read[0] as Indexes.PathCounts;
+    }
+
+    /// <summary>
+    /// The paths the object <paramref name="entry"/> names keeps of the list column <paramref name="field"/>, by emitter
+    /// (<see cref="Indexes.PathCounts"/>), read with no open of the object: its index directory's entries on the column, then
+    /// the region, two round trips cold, none once this handle read them, each counted in <paramref name="counters"/>. Null
+    /// for an object that keeps none, or carries no table of contents this library reads.
+    /// </summary>
+    internal async ValueTask<Indexes.PathCounts?> ReadPathCountsAsync(ObjectEntry entry, int field, CancellationToken cancellationToken, ScanCounters? counters = null)
+    {
+        if (entry.Contents is not { DirectoryRegion: { } region } contents)
+        {
+            return null;
+        }
+
+        // Kept under an offset no region takes, the column's place from the top: the region's own offset is known only once
+        // the directory is read.
+        ulong memo = ulong.MaxValue - (ulong)field;
+        if (_synopses.TryGet(entry.Uid, memo, out object? held))
+        {
+            return held as Indexes.PathCounts;
+        }
+
+        Indexes.PathCounts? counts = null;
+        ISegmentReader source = await OpenFooterlessAsync(entry, contents, cancellationToken).ConfigureAwait(false);
+        await using (source.ConfigureAwait(false))
+        {
+            ISegmentReader reader = Footerless(source, entry, contents);
+            Indexes.IndexDirectory? directory;
+            using (Buffers.SegmentOwner bytes = await reader.ReadAsync(
+                new Serialization.Schemas.SegmentSpec(region.Offset, region.Length, region.AlignmentExponent, 0, 0), cancellationToken).ConfigureAwait(false))
+            {
+                counters?.AddRequests(1, region.Length);
+                directory = region.Holds(bytes.Buffer.Span)
+                    && Indexes.IndexDirectory.TryParse(bytes.Buffer.Span, Indexes.IndexDirectory.UnknownRows, region.Offset, column => column == (uint)field, out Indexes.IndexDirectory? parsed, out _)
+                    ? parsed
+                    : null;
+            }
+
+            Indexes.IndexSegment? paths = null;
+            foreach (Indexes.IndexEntry index in directory?.Entries ?? [])
+            {
+                if (index.Kind == Indexes.IndexKinds.PathCounts && index.ColumnPath is [uint column] && column == (uint)field
+                    && index.Runs is [{ Payload: [Indexes.IndexSegment payload] }])
+                {
+                    paths = payload;
+                }
+            }
+
+            if (paths is { } found)
+            {
+                using Buffers.SegmentOwner bytes = await reader.ReadAsync(
+                    new Serialization.Schemas.SegmentSpec(found.Offset, found.Length, found.AlignmentExponent, 0, 0), cancellationToken).ConfigureAwait(false);
+                counters?.AddRequests(1, found.Length);
+                counts = found.Holds(bytes.Buffer.Span) ? Indexes.PathCounts.From(bytes.Buffer.Span) : null;
+            }
+        }
+
+        _synopses.Keep(entry.Uid, memo, counts ?? NoPaths, counts?.Bytes ?? 64);
+        return counts;
     }
 
     /// <summary><see cref="ReadCountsAsync"/>'s regions, one at least not in the memo, read side by side in one round trip.</summary>

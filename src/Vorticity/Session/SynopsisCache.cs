@@ -390,36 +390,37 @@ public sealed class SynopsisCache : IAsyncDisposable
     internal Action<UInt128, IndexSegment>? Asked { get; set; }
 
     /// <summary>
-    /// The region of object <paramref name="uid"/> from the disk, checked against its checksum; false when the
+    /// The region of object <paramref name="uid"/> from the disk, checked against its checksum; null when the
     /// cache does not hold it, or held it torn, which it then drops.
     /// </summary>
-    internal bool TryRead(UInt128 uid, IndexSegment region, out SegmentOwner owner)
-    {
-        bool read = TryReadView(uid, region, out SegmentOwner parent, out VortexBuffer view);
-        owner = read ? Sliced(parent, view) : null!;
-        return read;
-    }
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
+    internal async ValueTask<SegmentOwner?> ReadAsync(UInt128 uid, IndexSegment region) =>
+        Sliced(await ReadViewAsync(uid, region).ConfigureAwait(false));
 
     /// <summary>
-    /// As <see cref="TryRead"/>, the region handed over as the owner of the memory it lies in, a reference retained for
-    /// the caller, and its view in it: what a request set takes, with no owner made for the region alone.
+    /// As <see cref="ReadAsync"/>, the region handed over as the owner of the memory it lies in, a reference retained for
+    /// the caller, and its view in it: what a request set takes, with no owner made for the region alone. Ends in the call
+    /// unless its bytes are read from a file rather than viewed in a mapping, the system's asynchronous read.
     /// </summary>
-    internal bool TryReadView(UInt128 uid, IndexSegment region, out SegmentOwner owner, out VortexBuffer buffer)
+    internal ValueTask<CachedView> ReadViewAsync(UInt128 uid, IndexSegment region)
     {
-        owner = null!;
-        buffer = default;
-
         // The region's name made on the stack and looked up as it lies: a string made for each read was one an object
         // a question read.
         ReadOnlySpan<char> name = NameOf(uid, region, stackalloc char[MaxNameLength]);
-        if (TryPending(name, out owner, out buffer))
+        if (TryPending(name, out SegmentOwner owner, out VortexBuffer buffer))
         {
-            return true;
+            return new ValueTask<CachedView>(new CachedView(owner, buffer));
         }
 
         if (Find(name) is not { } entry)
         {
-            return _root is not null && TryPeerRegion(region, name, out owner, out buffer);
+            if (_root is null)
+            {
+                return default;
+            }
+
+            // Leased here, where the name lies on the stack; read asynchronously.
+            return LeasePeer(name, checked((int)region.Length)) is { } file ? PeerRegionAsync(file, region) : CountMissAsync<CachedView>();
         }
 
         // The entry's file mapped, once, while the cache keeps its handle: a region read is then a view of it, with no
@@ -457,29 +458,35 @@ public sealed class SynopsisCache : IAsyncDisposable
             if (!held)
             {
                 Drop(entry, corrupt: true);
-                return false;
+                return default;
             }
 
             Served(length);
-            return true;
+            return new ValueTask<CachedView>(new CachedView(owner, buffer));
         }
 
+        return RegionAsync(entry, region);
+    }
+
+    /// <summary>The region <paramref name="entry"/> keeps read from its file, checked against its checksum; dropped when torn.</summary>
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
+    private async ValueTask<CachedView> RegionAsync(Entry entry, IndexSegment region)
+    {
+        int length = checked((int)region.Length);
         BlockOwner block = MemoryAccount.Kept.Rent(length, VortexLimits.MaxAlignment);
         bool read = false;
         try
         {
-            Span<byte> bytes = block.WritableSpan[..length];
-            if (!ReadWhole(entry, bytes) || !region.Holds(bytes))
+            if (!await ReadWholeAsync(entry, block.WritableMemory(0, length)).ConfigureAwait(false)
+                || !region.Holds(block.WritableSpan[..length]))
             {
                 Drop(entry, corrupt: true);
-                return false;
+                return default;
             }
 
             read = true;
-            owner = block;
-            buffer = VortexBuffer.FromPinned(bytes, region.AlignmentExponent);
             Served(length);
-            return true;
+            return new CachedView(block, VortexBuffer.FromPinned(block.WritableSpan[..length], region.AlignmentExponent));
         }
         finally
         {
@@ -503,20 +510,38 @@ public sealed class SynopsisCache : IAsyncDisposable
         }
     }
 
+    /// <summary>What a read found as an owner of its own; null when it found nothing.</summary>
+    private static SegmentOwner? Sliced(CachedView found) => found.Owner is { } parent ? Sliced(parent, found.Buffer) : null;
+
+    /// <summary>A miss counted, ending in the call.</summary>
+    private ValueTask<T> CountMissAsync<T>()
+    {
+        Missed();
+        return default;
+    }
+
     /// <summary>
-    /// The bytes kept under <paramref name="name"/>, a sealed object's as its store holds them, read whole into
-    /// <paramref name="destination"/>, whose length the file must have; false when the cache does not hold them,
-    /// or held them torn, which it then drops. The reader authenticates them, and drops them through
-    /// <see cref="DropSealed"/> when they fail: they then count as read from the disk and as corrupt.
+    /// Whether the bytes kept under <paramref name="name"/>, a sealed object's as its store holds them, were read whole
+    /// into <paramref name="destination"/>, whose length the file must have: false when the cache does not hold them, or
+    /// held them torn, which it then drops. The reader authenticates them, and drops them through
+    /// <see cref="DropSealed"/> when they fail: they then count as read from the disk and as corrupt. The memory stays
+    /// the caller's, and must stay valid, until the read ends.
     /// </summary>
-    internal bool TryReadSealed(string name, Span<byte> destination)
+    internal ValueTask<bool> ReadSealedAsync(string name, Memory<byte> destination)
     {
         if (Find(name) is not { } entry)
         {
-            return _root is not null && TryPeerBytes(name, destination);
+            return _root is not null ? PeerBytesAsync(name, destination) : new ValueTask<bool>(false);
         }
 
-        if (!ReadWhole(entry, destination))
+        return SealedBytesAsync(entry, destination);
+    }
+
+    /// <summary>The bytes <paramref name="entry"/> keeps read into <paramref name="destination"/>; dropped when torn.</summary>
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
+    private async ValueTask<bool> SealedBytesAsync(Entry entry, Memory<byte> destination)
+    {
+        if (!await ReadWholeAsync(entry, destination).ConfigureAwait(false))
         {
             Drop(entry, corrupt: true);
             return false;
@@ -527,30 +552,37 @@ public sealed class SynopsisCache : IAsyncDisposable
     }
 
     /// <summary>
-    /// As <see cref="TryReadSealed(string, Span{byte})"/>, for bytes whose length only their file says, no more
-    /// than <paramref name="maxLength"/>: an object's trailer.
+    /// As <see cref="ReadSealedAsync(string, Memory{byte})"/>, for bytes whose length only their file says, no more
+    /// than <paramref name="maxLength"/>: an object's trailer, in an owner for the caller to release; null when the cache
+    /// does not hold them, or held them torn.
     /// </summary>
-    internal bool TryReadSealed(string name, int maxLength, out SegmentOwner owner)
+    internal ValueTask<SegmentOwner?> ReadSealedAsync(string name, int maxLength)
     {
-        owner = null!;
         if (Find(name) is not { } entry)
         {
-            return _root is not null && TryPeerWhole(name, maxLength, out owner);
+            return _root is not null ? PeerWholeAsync(name, maxLength) : default;
         }
 
+        return SealedWholeAsync(entry, maxLength);
+    }
+
+    /// <summary>The bytes <paramref name="entry"/> keeps, of no more than <paramref name="maxLength"/>, read into an owner; dropped when torn.</summary>
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
+    private async ValueTask<SegmentOwner?> SealedWholeAsync(Entry entry, int maxLength)
+    {
         long length = entry.Bytes;
         BlockOwner? block = length is > 0 && length <= maxLength ? MemoryAccount.Kept.Rent((int)length, VortexLimits.MaxAlignment) : null;
-        if (block is null || !ReadWhole(entry, block.WritableSpan[..(int)length]))
+        if (block is null || !await ReadWholeAsync(entry, block.WritableMemory(0, (int)length)).ConfigureAwait(false))
         {
             block?.Release();
             Drop(entry, corrupt: true);
-            return false;
+            return null;
         }
 
-        owner = new IO.SliceSegmentOwner(block, VortexBuffer.FromPinned(block.WritableSpan[..(int)length], 0));
+        SegmentOwner owner = new IO.SliceSegmentOwner(block, VortexBuffer.FromPinned(block.WritableSpan[..(int)length], 0));
         block.Release();
         Served((int)length);
-        return true;
+        return owner;
     }
 
     /// <summary>Whether the cache keeps the data its readers read, the segments of plain objects and the frames of sealed ones: whether it has a quota for them.</summary>
@@ -558,30 +590,32 @@ public sealed class SynopsisCache : IAsyncDisposable
 
     /// <summary>
     /// The data segment <paramref name="segment"/> of object <paramref name="uid"/> from the disk, checked against the
-    /// checksum its file holds after it; false when the cache does not hold it, or, when it shares a root, another cache of
+    /// checksum its file holds after it; null when the cache does not hold it, or, when it shares a root, another cache of
     /// the root, or held it torn, which it then drops.
     /// </summary>
-    internal bool TryReadData(UInt128 uid, IndexSegment segment, MemoryAccount account, out SegmentOwner owner)
-    {
-        bool read = TryReadDataView(uid, segment, account, out SegmentOwner parent, out VortexBuffer view);
-        owner = read ? Sliced(parent, view) : null!;
-        return read;
-    }
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
+    internal async ValueTask<SegmentOwner?> ReadDataAsync(UInt128 uid, IndexSegment segment, MemoryAccount account) =>
+        Sliced(await ReadDataViewAsync(uid, segment, account).ConfigureAwait(false));
 
-    /// <summary>As <see cref="TryReadData"/>, the segment handed over as <see cref="TryReadView"/> hands a region over.</summary>
-    internal bool TryReadDataView(UInt128 uid, IndexSegment segment, MemoryAccount account, out SegmentOwner owner, out VortexBuffer buffer)
+    /// <summary>As <see cref="ReadDataAsync"/>, the segment handed over as <see cref="ReadViewAsync"/> hands a region over.</summary>
+    internal ValueTask<CachedView> ReadDataViewAsync(UInt128 uid, IndexSegment segment, MemoryAccount account)
     {
-        owner = null!;
-        buffer = default;
         ReadOnlySpan<char> name = DataNameOf(uid, segment, stackalloc char[MaxDataNameLength]);
-        if (TryPending(name, out owner, out buffer))
+        if (TryPending(name, out SegmentOwner owner, out VortexBuffer buffer))
         {
-            return true;
+            return new ValueTask<CachedView>(new CachedView(owner, buffer));
         }
 
         if (Find(name) is not { } entry)
         {
-            return _root is not null && TryPeerData(segment, name, account, out owner, out buffer);
+            if (_root is null)
+            {
+                return default;
+            }
+
+            return LeasePeer(name, checked((int)segment.Length) + DataTrailerBytes) is { } file
+                ? PeerDataAsync(file, segment, account)
+                : CountMissAsync<CachedView>();
         }
 
         // Mapped and verified once a mapping, as a region is.
@@ -612,29 +646,35 @@ public sealed class SynopsisCache : IAsyncDisposable
             if (!held)
             {
                 Drop(entry, corrupt: true);
-                return false;
+                return default;
             }
 
             Served(length);
-            return true;
+            return new ValueTask<CachedView>(new CachedView(owner, buffer));
         }
 
+        return DataAsync(entry, segment, account);
+    }
+
+    /// <summary>The data segment <paramref name="entry"/> keeps read from its file, checked against the checksum after it; dropped when torn.</summary>
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
+    private async ValueTask<CachedView> DataAsync(Entry entry, IndexSegment segment, MemoryAccount account)
+    {
+        int length = checked((int)segment.Length);
         BlockOwner block = account.Rent(length + DataTrailerBytes, VortexLimits.MaxAlignment);
         bool read = false;
         try
         {
-            Span<byte> bytes = block.WritableSpan[..(length + DataTrailerBytes)];
-            if (!ReadWhole(entry, bytes) || !HoldsTrailer(bytes[..length], bytes[length..]))
+            if (!await ReadWholeAsync(entry, block.WritableMemory(0, length + DataTrailerBytes)).ConfigureAwait(false)
+                || !HoldsTrailer(block.WritableSpan[..length], block.WritableSpan[length..(length + DataTrailerBytes)]))
             {
                 Drop(entry, corrupt: true);
-                return false;
+                return default;
             }
 
             read = true;
-            owner = block;
-            buffer = VortexBuffer.FromPinned(bytes[..length], segment.AlignmentExponent);
             Served(length);
-            return true;
+            return new CachedView(block, VortexBuffer.FromPinned(block.WritableSpan[..length], segment.AlignmentExponent));
         }
         finally
         {
@@ -697,10 +737,10 @@ public sealed class SynopsisCache : IAsyncDisposable
     /// The frame of <paramref name="length"/> bytes at <paramref name="cipherOffset"/> of the sealed object
     /// <paramref name="uid"/>, kept for a region or for the data, as its store holds it, for the caller to release: a view of
     /// its file, mapped as a region's is, of the buffer it waits in for its write, or its bytes read from the directory of
-    /// another cache of the root. False when no one holds it, or its file is torn, which the cache then drops. Its reader
+    /// another cache of the root. Null when no one holds it, or its file is torn, which the cache then drops. Its reader
     /// authenticates it, and drops it through <see cref="DropFrame"/> when it fails.
     /// </summary>
-    internal bool TryReadFrame(UInt128 uid, long cipherOffset, int length, out SegmentOwner frame)
+    internal ValueTask<SegmentOwner?> ReadFrameAsync(UInt128 uid, long cipherOffset, int length)
     {
         Span<char> room = stackalloc char[MaxFrameNameLength];
         for (int kind = 0; kind < 2; kind++)
@@ -708,36 +748,24 @@ public sealed class SynopsisCache : IAsyncDisposable
             ReadOnlySpan<char> name = FrameNameOf(uid, cipherOffset, length, data: kind == 1, room);
             if (TryPending(name, out SegmentOwner pending, out VortexBuffer bytes))
             {
-                frame = Sliced(pending, bytes);
-                return true;
+                return new ValueTask<SegmentOwner?>(Sliced(pending, bytes));
             }
 
             if (Lookup(name) is { } entry)
             {
-                return TryReadFrameOf(entry, length, out frame);
+                return FrameOfAsync(entry, length);
             }
         }
 
-        for (int kind = 0; _root is not null && kind < 2; kind++)
-        {
-            ReadOnlySpan<char> name = FrameNameOf(uid, cipherOffset, length, data: kind == 1, room);
-            if (PeersHold(name) && TryPeerFrame(name, length, out frame))
-            {
-                return true;
-            }
-        }
-
-        Missed();
-        frame = null!;
-        return false;
+        return _root is null ? CountMissAsync<SegmentOwner?>() : PeerFramesAsync(uid, cipherOffset, length);
     }
 
-    /// <summary>The frame <paramref name="entry"/> keeps, of <paramref name="length"/> bytes: a view of its file's mapping, or its bytes read; false, the entry dropped, when its file is torn.</summary>
-    private bool TryReadFrameOf(Entry entry, int length, out SegmentOwner frame)
+    /// <summary>The frame <paramref name="entry"/> keeps, of <paramref name="length"/> bytes: a view of its file's mapping, in the call, or its bytes read; null, the entry dropped, when its file is torn.</summary>
+    private ValueTask<SegmentOwner?> FrameOfAsync(Entry entry, int length)
     {
-        frame = null!;
         if (entry.Bytes == length && length > 0 && LeaseMap(entry) is { } map)
         {
+            SegmentOwner frame;
             try
             {
                 frame = new IO.SliceSegmentOwner(map, map.View(0, length, 0));
@@ -748,27 +776,59 @@ public sealed class SynopsisCache : IAsyncDisposable
             }
 
             Served(length);
-            return true;
+            return new ValueTask<SegmentOwner?>(frame);
         }
 
+        return FrameReadAsync(entry, length);
+    }
+
+    /// <summary>The frame <paramref name="entry"/> keeps read from its file; null, the entry dropped, when torn.</summary>
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
+    private async ValueTask<SegmentOwner?> FrameReadAsync(Entry entry, int length)
+    {
         BlockOwner block = MemoryAccount.Kept.Rent(length, VortexLimits.MaxAlignment);
         try
         {
-            Span<byte> bytes = block.WritableSpan[..length];
-            if (!ReadWhole(entry, bytes))
+            if (!await ReadWholeAsync(entry, block.WritableMemory(0, length)).ConfigureAwait(false))
             {
                 Drop(entry, corrupt: true);
-                return false;
+                return null;
             }
 
-            frame = new IO.SliceSegmentOwner(block, VortexBuffer.FromPinned(bytes, 0));
             Served(length);
-            return true;
+            return new IO.SliceSegmentOwner(block, VortexBuffer.FromPinned(block.WritableSpan[..length], 0));
         }
         finally
         {
             block.Release();
         }
+    }
+
+    /// <summary>
+    /// The frame read from the directory of another cache of the root, kept for a region or for the data, the first that
+    /// reads whole; null, counted a miss, when none does.
+    /// </summary>
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
+    private async ValueTask<SegmentOwner?> PeerFramesAsync(UInt128 uid, long cipherOffset, int length)
+    {
+        for (int kind = 0; kind < 2; kind++)
+        {
+            if (LeasePeerFrame(uid, cipherOffset, length, data: kind == 1) is { } file
+                && await PeerFrameAsync(file, length).ConfigureAwait(false) is { } frame)
+            {
+                return frame;
+            }
+        }
+
+        Missed();
+        return null;
+    }
+
+    /// <summary>The file of another cache of the root that holds the frame of that kind, leased as <see cref="LeasePeer"/> does; null when none holds it.</summary>
+    private PeerFile? LeasePeerFrame(UInt128 uid, long cipherOffset, int length, bool data)
+    {
+        ReadOnlySpan<char> name = FrameNameOf(uid, cipherOffset, length, data, stackalloc char[MaxFrameNameLength]);
+        return PeersHold(name) ? LeasePeer(name, length) : null;
     }
 
     /// <summary>
@@ -1045,7 +1105,7 @@ public sealed class SynopsisCache : IAsyncDisposable
     /// the one waiting for its write; null when the cache does not hold it. Its reader checks it against the hash, and
     /// drops it through <see cref="DropPage"/> when it does not hold it.
     /// </summary>
-    internal byte[]? TryReadPage(UInt128 hash, int length)
+    internal ValueTask<byte[]?> ReadPageAsync(UInt128 hash, int length)
     {
         string name = PageNameOf(hash, length);
         byte[]? waiting = null;
@@ -1061,22 +1121,28 @@ public sealed class SynopsisCache : IAsyncDisposable
         if (waiting is not null)
         {
             Served(length);
-            return waiting;
+            return new ValueTask<byte[]?>(waiting);
         }
 
         if (Find(name) is not { } entry)
         {
-            return _root is not null ? TryPeerPage(name, length) : null;
+            return _root is not null ? PeerPageAsync(name, length) : default;
         }
 
-        byte[] page = new byte[length];
-        if (!ReadWhole(entry, page))
+        return PageAsync(entry, new byte[length]);
+    }
+
+    /// <summary>The page <paramref name="entry"/> keeps read whole into <paramref name="page"/>; null, the entry dropped, when torn.</summary>
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
+    private async ValueTask<byte[]?> PageAsync(Entry entry, byte[] page)
+    {
+        if (!await ReadWholeAsync(entry, page).ConfigureAwait(false))
         {
             Drop(entry, corrupt: true);
             return null;
         }
 
-        Served(length);
+        Served(page.Length);
         return page;
     }
 
@@ -1105,7 +1171,7 @@ public sealed class SynopsisCache : IAsyncDisposable
     /// hold it, holds it torn, or holds more than <paramref name="maxLength"/> bytes of it. Its reader opens it and checks the
     /// page against the hash, and drops it through <see cref="DropSealedPage"/> when either fails.
     /// </summary>
-    internal byte[]? TryReadSealedPage(UInt128 hash, int length, int maxLength)
+    internal ValueTask<byte[]?> ReadSealedPageAsync(UInt128 hash, int length, int maxLength)
     {
         string name = SealedPageNameOf(hash, length);
         byte[]? waiting = null;
@@ -1121,41 +1187,40 @@ public sealed class SynopsisCache : IAsyncDisposable
         if (waiting is not null)
         {
             Served(waiting.Length);
-            return waiting;
+            return new ValueTask<byte[]?>(waiting);
         }
 
         if (Find(name) is not { } entry)
         {
-            if (_root is null || !TryPeerWhole(name, maxLength, out SegmentOwner peer))
-            {
-                return null;
-            }
-
-            try
-            {
-                return peer.Buffer.Span.ToArray();
-            }
-            finally
-            {
-                peer.Release();
-            }
+            return _root is null ? default : PeerSealedPageAsync(name, maxLength);
         }
 
         if (entry.Bytes <= 0 || entry.Bytes > maxLength)
         {
             Drop(entry, corrupt: true);
-            return null;
+            return default;
         }
 
-        byte[] kept = new byte[entry.Bytes];
-        if (!ReadWhole(entry, kept))
+        return PageAsync(entry, new byte[entry.Bytes]);
+    }
+
+    /// <summary>What another cache of the root kept of a sealed page, of no more than <paramref name="maxLength"/> bytes, as an array; null when none holds it.</summary>
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
+    private async ValueTask<byte[]?> PeerSealedPageAsync(string name, int maxLength)
+    {
+        if (await PeerWholeAsync(name, maxLength).ConfigureAwait(false) is not { } peer)
         {
-            Drop(entry, corrupt: true);
             return null;
         }
 
-        Served(kept.Length);
-        return kept;
+        try
+        {
+            return peer.Buffer.Span.ToArray();
+        }
+        finally
+        {
+            peer.Release();
+        }
     }
 
     /// <summary>Drops what the cache kept of a sealed page under <paramref name="hash"/>, which did not open or did not hash to it: a corrupt entry.</summary>
@@ -1250,9 +1315,11 @@ public sealed class SynopsisCache : IAsyncDisposable
     /// <remarks>
     /// Through the entry's handle, opened at its first read and kept while it is held: an open and a close cost
     /// about 85 µs on Windows, where a read of a region the system caches costs a few, and they took half of a
-    /// warm question's time. Its length is the one the cache learned when it kept the file or found it.
+    /// warm question's time. Its length is the one the cache learned when it kept the file or found it. Read on the
+    /// system's asynchronous read (FileReads), no thread waiting for it, the handle held until the read ends.
     /// </remarks>
-    private bool ReadWhole(Entry entry, Span<byte> bytes)
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
+    private async ValueTask<bool> ReadWholeAsync(Entry entry, Memory<byte> bytes)
     {
         if (entry.Bytes != bytes.Length)
         {
@@ -1264,7 +1331,7 @@ public sealed class SynopsisCache : IAsyncDisposable
             (SafeFileHandle file, bool kept) = Lease(entry);
             try
             {
-                return ReadAll(file, bytes);
+                return await IO.FileReads.ReadWholeAsync(file, bytes, 0).ConfigureAwait(false);
             }
             finally
             {
@@ -1289,6 +1356,13 @@ public sealed class SynopsisCache : IAsyncDisposable
     }
 
     /// <summary>
+    /// How the cache opens the files it reads, its own and the other caches' of its root: for asynchronous reads on Windows,
+    /// which the completion port ends, so that a read of a file the cache does not map waits on no thread
+    /// (<see cref="IO.FileReads"/>). A mapping of such a handle reads as any.
+    /// </summary>
+    private static readonly FileOptions ReadOptions = OperatingSystem.IsWindows() ? FileOptions.Asynchronous : FileOptions.None;
+
+    /// <summary>
     /// The handle of <paramref name="entry"/>'s file, a reference to it taken, and whether the entry keeps it; one opened
     /// for the read alone when the entry left the cache meanwhile, which the caller disposes.
     /// </summary>
@@ -1304,7 +1378,7 @@ public sealed class SynopsisCache : IAsyncDisposable
             }
         }
 
-        SafeFileHandle opened = System.IO.File.OpenHandle(PathOf(entry), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        SafeFileHandle opened = System.IO.File.OpenHandle(PathOf(entry), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, ReadOptions);
         SafeFileHandle? closed = null;
         try
         {
@@ -1454,92 +1528,82 @@ public sealed class SynopsisCache : IAsyncDisposable
     }
 
     /// <summary>
-    /// The region named <paramref name="name"/> read from the directory of another cache of the root, checked against its
-    /// checksum, counted a hit; false, counted a miss, when no directory holds it whole. It stays in that directory, which
-    /// the other cache keeps or drops as its own reads say: a region the caches read is kept once.
+    /// The region read from the directory of another cache of the root, checked against its checksum, counted a hit;
+    /// nothing, counted a miss, when that file does not hold it whole. It stays in that directory, which the other cache
+    /// keeps or drops as its own reads say: a region the caches read is kept once.
     /// </summary>
-    private bool TryPeerRegion(IndexSegment region, ReadOnlySpan<char> name, out SegmentOwner owner, out VortexBuffer buffer)
+    /// <remarks>The file is <paramref name="file"/>, leased by the caller where the region's name lies on its stack, and released here.</remarks>
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
+    private async ValueTask<CachedView> PeerRegionAsync(PeerFile file, IndexSegment region)
     {
-        owner = null!;
-        buffer = default;
         int length = checked((int)region.Length);
-        if (LeasePeer(name, length) is { } file)
+        BlockOwner block = MemoryAccount.Kept.Rent(length, VortexLimits.MaxAlignment);
+        bool read = false;
+        try
         {
-            BlockOwner block = MemoryAccount.Kept.Rent(length, VortexLimits.MaxAlignment);
-            bool read = false;
-            try
+            if (await ReadPeerAsync(file, block.WritableMemory(0, length)).ConfigureAwait(false)
+                && (file.Verified || region.Holds(block.WritableSpan[..length])))
             {
-                Span<byte> bytes = block.WritableSpan[..length];
-                if (ReadPeer(file, bytes) && (file.Verified || region.Holds(bytes)))
-                {
-                    file.Verified = true;
-                    read = true;
-                    owner = block;
-                    buffer = VortexBuffer.FromPinned(bytes, region.AlignmentExponent);
-                    ServedByPeer(length);
-                    return true;
-                }
-
-                ForgetPeer(file);
+                file.Verified = true;
+                read = true;
+                ServedByPeer(length);
+                return new CachedView(block, VortexBuffer.FromPinned(block.WritableSpan[..length], region.AlignmentExponent));
             }
-            finally
+
+            ForgetPeer(file);
+        }
+        finally
+        {
+            if (!read)
             {
-                if (!read)
-                {
-                    block.Release();
-                }
-
-                file.Handle.DangerousRelease();
+                block.Release();
             }
+
+            file.Handle.DangerousRelease();
         }
 
         Missed();
-        return false;
+        return default;
     }
 
     /// <summary>
-    /// As <see cref="TryPeerRegion"/>, for a data segment, checked against the checksum its file holds after it. It stays in
-    /// that directory, so that a segment the caches read lies once on the disk.
+    /// As <see cref="PeerRegionAsync"/>, for a data segment, checked against the checksum its file holds after it. It stays
+    /// in that directory, so that a segment the caches read lies once on the disk.
     /// </summary>
-    private bool TryPeerData(IndexSegment segment, ReadOnlySpan<char> name, MemoryAccount account, out SegmentOwner owner, out VortexBuffer buffer)
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
+    private async ValueTask<CachedView> PeerDataAsync(PeerFile file, IndexSegment segment, MemoryAccount account)
     {
-        owner = null!;
-        buffer = default;
         int length = checked((int)segment.Length);
-        if (LeasePeer(name, length + DataTrailerBytes) is { } file)
+        BlockOwner block = account.Rent(length + DataTrailerBytes, VortexLimits.MaxAlignment);
+        bool read = false;
+        try
         {
-            BlockOwner block = account.Rent(length + DataTrailerBytes, VortexLimits.MaxAlignment);
-            bool read = false;
-            try
+            // Once its bytes held their checksum, a file's read leaves the checksum unread.
+            bool verified = file.Verified;
+            int wanted = verified ? length : length + DataTrailerBytes;
+            if (await ReadPeerAsync(file, block.WritableMemory(0, wanted)).ConfigureAwait(false)
+                && (verified || HoldsTrailer(block.WritableSpan[..length], block.WritableSpan[length..wanted])))
             {
-                // Once its bytes held their checksum, a file's read leaves the checksum unread.
-                bool verified = file.Verified;
-                Span<byte> bytes = block.WritableSpan[..(verified ? length : length + DataTrailerBytes)];
-                if (ReadPeer(file, bytes) && (verified || HoldsTrailer(bytes[..length], bytes[length..])))
-                {
-                    file.Verified = true;
-                    read = true;
-                    owner = block;
-                    buffer = VortexBuffer.FromPinned(bytes[..length], segment.AlignmentExponent);
-                    ServedByPeer(length);
-                    return true;
-                }
-
-                ForgetPeer(file);
+                file.Verified = true;
+                read = true;
+                ServedByPeer(length);
+                return new CachedView(block, VortexBuffer.FromPinned(block.WritableSpan[..length], segment.AlignmentExponent));
             }
-            finally
+
+            ForgetPeer(file);
+        }
+        finally
+        {
+            if (!read)
             {
-                if (!read)
-                {
-                    block.Release();
-                }
-
-                file.Handle.DangerousRelease();
+                block.Release();
             }
+
+            file.Handle.DangerousRelease();
         }
 
         Missed();
-        return false;
+        return default;
     }
 
     /// <summary>
@@ -1613,11 +1677,12 @@ public sealed class SynopsisCache : IAsyncDisposable
     }
 
     /// <summary>Whether <paramref name="bytes"/> were read whole from the start of a file of another cache of the root.</summary>
-    private static bool ReadPeer(PeerFile file, Span<byte> bytes)
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
+    private static async ValueTask<bool> ReadPeerAsync(PeerFile file, Memory<byte> bytes)
     {
         try
         {
-            return ReadAll(file.Handle, bytes);
+            return await IO.FileReads.ReadWholeAsync(file.Handle, bytes, 0).ConfigureAwait(false);
         }
         catch (IOException)
         {
@@ -1643,13 +1708,14 @@ public sealed class SynopsisCache : IAsyncDisposable
     }
 
     /// <summary>
-    /// As <see cref="TryPeerRegion"/>, for the bytes of a sealed object kept under <paramref name="name"/>, which their
+    /// As <see cref="PeerRegionAsync"/>, for the bytes of a sealed object kept under <paramref name="name"/>, which their
     /// reader authenticates, read whole into <paramref name="destination"/>.
     /// </summary>
-    private bool TryPeerBytes(ReadOnlySpan<char> name, Span<byte> destination)
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
+    private async ValueTask<bool> PeerBytesAsync(string name, Memory<byte> destination)
     {
         using SafeFileHandle? file = OpenPeer(name, destination.Length, out _);
-        if (file is not null && ReadAll(file, destination))
+        if (file is not null && await IO.FileReads.ReadWholeAsync(file, destination, 0).ConfigureAwait(false))
         {
             ServedByPeer(destination.Length);
             return true;
@@ -1659,10 +1725,10 @@ public sealed class SynopsisCache : IAsyncDisposable
         return false;
     }
 
-    /// <summary>As <see cref="TryPeerBytes"/>, for a sealed object's trailer, whose length only its file says, of no more than <paramref name="maxLength"/>.</summary>
-    private bool TryPeerWhole(string name, int maxLength, out SegmentOwner owner)
+    /// <summary>As <see cref="PeerBytesAsync"/>, for a sealed object's trailer, whose length only its file says, of no more than <paramref name="maxLength"/>, in an owner for the caller to release.</summary>
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
+    private async ValueTask<SegmentOwner?> PeerWholeAsync(string name, int maxLength)
     {
-        owner = null!;
         using (SafeFileHandle? file = OpenPeer(name, -maxLength, out long length))
         {
             if (file is not null)
@@ -1670,12 +1736,10 @@ public sealed class SynopsisCache : IAsyncDisposable
                 BlockOwner block = MemoryAccount.Kept.Rent((int)length, VortexLimits.MaxAlignment);
                 try
                 {
-                    Span<byte> bytes = block.WritableSpan[..(int)length];
-                    if (ReadAll(file, bytes))
+                    if (await IO.FileReads.ReadWholeAsync(file, block.WritableMemory(0, (int)length), 0).ConfigureAwait(false))
                     {
-                        owner = new IO.SliceSegmentOwner(block, VortexBuffer.FromPinned(bytes, 0));
                         ServedByPeer((int)length);
-                        return true;
+                        return new IO.SliceSegmentOwner(block, VortexBuffer.FromPinned(block.WritableSpan[..(int)length], 0));
                     }
                 }
                 finally
@@ -1686,15 +1750,16 @@ public sealed class SynopsisCache : IAsyncDisposable
         }
 
         Missed();
-        return false;
+        return null;
     }
 
-    /// <summary>As <see cref="TryPeerBytes"/>, for a page of a dataset's tree, read into a new array, which its reader checks against its hash.</summary>
-    private byte[]? TryPeerPage(string name, int length)
+    /// <summary>As <see cref="PeerBytesAsync"/>, for a page of a dataset's tree, read into a new array, which its reader checks against its hash.</summary>
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
+    private async ValueTask<byte[]?> PeerPageAsync(string name, int length)
     {
         using SafeFileHandle? file = OpenPeer(name, length, out _);
         byte[]? page = file is null ? null : new byte[length];
-        if (page is not null && ReadAll(file!, page))
+        if (page is not null && await IO.FileReads.ReadWholeAsync(file!, page, 0).ConfigureAwait(false))
         {
             ServedByPeer(length);
             return page;
@@ -1705,31 +1770,25 @@ public sealed class SynopsisCache : IAsyncDisposable
     }
 
     /// <summary>
-    /// As <see cref="TryPeerBytes"/>, for a frame of a sealed object, its bytes read into a block for the caller to release,
-    /// the file kept open as a data segment's is (<see cref="LeasePeer"/>). Its reader authenticates it. It stays in that
-    /// directory, so that a frame the caches read lies once on the disk.
+    /// As <see cref="PeerBytesAsync"/>, for a frame of a sealed object, its bytes read into a block for the caller to
+    /// release, from <paramref name="file"/>, leased as a data segment's is (<see cref="LeasePeer"/>) and released here. Its
+    /// reader authenticates it. It stays in that directory, so that a frame the caches read lies once on the disk. Null,
+    /// the file let go, when it does not read whole.
     /// </summary>
-    private bool TryPeerFrame(ReadOnlySpan<char> name, int length, out SegmentOwner frame)
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
+    private async ValueTask<SegmentOwner?> PeerFrameAsync(PeerFile file, int length)
     {
-        frame = null!;
-        if (LeasePeer(name, length) is not { } file)
-        {
-            return false;
-        }
-
         BlockOwner block = MemoryAccount.Kept.Rent(length, VortexLimits.MaxAlignment);
         try
         {
-            Span<byte> bytes = block.WritableSpan[..length];
-            if (ReadPeer(file, bytes))
+            if (await ReadPeerAsync(file, block.WritableMemory(0, length)).ConfigureAwait(false))
             {
-                frame = new IO.SliceSegmentOwner(block, VortexBuffer.FromPinned(bytes, 0));
                 ServedByPeer(length);
-                return true;
+                return new IO.SliceSegmentOwner(block, VortexBuffer.FromPinned(block.WritableSpan[..length], 0));
             }
 
             ForgetPeer(file);
-            return false;
+            return null;
         }
         finally
         {
@@ -1767,7 +1826,7 @@ public sealed class SynopsisCache : IAsyncDisposable
             try
             {
                 file = System.IO.File.OpenHandle(
-                    Path.Join(peer, ShardOfName(name), name), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    Path.Join(peer, ShardOfName(name), name), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, ReadOptions);
             }
             catch (IOException)
             {
@@ -2183,22 +2242,11 @@ public sealed class SynopsisCache : IAsyncDisposable
 
     private string PathOf(Entry entry) => Path.Combine(Directory, entry.Shard, entry.Name);
 
-    private static bool ReadAll(SafeFileHandle file, Span<byte> bytes)
-    {
-        int done = 0;
-        while (done < bytes.Length)
-        {
-            int read = RandomAccess.Read(file, bytes[done..], done);
-            if (read <= 0)
-            {
-                return false;
-            }
-
-            done += read;
-        }
-
-        return true;
-    }
+    /// <summary>
+    /// What a read of the cache found: the owner of the memory it lies in, a reference retained for the caller, and its
+    /// view in it; no owner when the cache did not hold it.
+    /// </summary>
+    internal readonly record struct CachedView(SegmentOwner? Owner, VortexBuffer Buffer);
 
     /// <summary>
     /// Learns what the directory holds: every entry by its file's size, oldest written first, the files a

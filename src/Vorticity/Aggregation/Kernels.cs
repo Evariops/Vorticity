@@ -805,6 +805,19 @@ internal static class Scratch
         }
     }
 
+    /// <summary>Makes <paramref name="block"/> hold at least <paramref name="length"/> elements, its content copied into a grown block.</summary>
+    internal static void GrowKeeping<T>(ref ScratchBlock<T> block, int length)
+        where T : unmanaged
+    {
+        if (block.Length < length)
+        {
+            ScratchBlock<T> grown = ScratchBlock<T>.Rent(Capacity(length, block.Length));
+            block.AsSpan().CopyTo(grown.AsSpan());
+            Blocks.ReturnBytes(block.Bytes);
+            block = grown;
+        }
+    }
+
     /// <summary>Gives <paramref name="block"/> back to the pool, its owner done with it, and leaves it empty.</summary>
     internal static void Return<T>(ref ScratchBlock<T> block)
         where T : unmanaged
