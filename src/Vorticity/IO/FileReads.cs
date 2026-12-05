@@ -11,8 +11,9 @@ namespace Vorticity.IO;
 /// <summary>
 /// A read of a whole destination from a file handle at an offset, which no thread waits for: Linux serves on the caller's
 /// thread what its page cache holds (<c>preadv2</c> with <c>RWF_NOWAIT</c>), and the rest is the system's asynchronous
-/// read, the completion port on Windows for a handle opened for asynchronous reads, the framework's on Unix until io_uring
-/// serves it there. What reads files it opens itself, a cache's directory, a local object store, reads through it.
+/// read (<see cref="NativeFile.ReadAsync"/>): the completion port on Windows for a handle opened for asynchronous reads, the
+/// framework's on Linux until io_uring serves it there, a <c>pread</c> on a thread of the pool from a frame the process keeps
+/// on macOS. What reads files it opens itself, a cache's directory, a local object store, reads through it.
 /// </summary>
 internal static class FileReads
 {
@@ -40,7 +41,7 @@ internal static class FileReads
     {
         while (done < destination.Length)
         {
-            int read = await RandomAccess.ReadAsync(handle, destination[done..], offset + done).ConfigureAwait(false);
+            int read = await NativeFile.ReadAsync(handle, destination[done..], offset + done, CancellationToken.None).ConfigureAwait(false);
             if (read <= 0)
             {
                 return false;

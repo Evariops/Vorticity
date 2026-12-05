@@ -1,11 +1,14 @@
 using System;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 
 namespace Vorticity.IO;
 
@@ -200,6 +203,36 @@ internal static unsafe class NativeFile
         }
 
         return RandomAccess.Read(handle, destination, offset);
+    }
+
+    /// <summary>
+    /// The system's asynchronous read into <paramref name="destination"/> from <paramref name="offset"/> of the file behind
+    /// <paramref name="handle"/>, which leaves the caller's thread: the bytes read, fewer than asked at the end of the file.
+    /// </summary>
+    /// <remarks>
+    /// The framework's, but on macOS. There the framework's is a <c>pread</c> on a thread of the pool, through a source of
+    /// completion it makes for each handle at the handle's first such read, 144 bytes, which a file opened for one read pays
+    /// at every open; this is the same <c>pread</c> on a thread of the pool (<see cref="Waits.LeaveForDisk"/>), from a frame
+    /// the process keeps. Linux keeps the framework's, which serves only what <see cref="TryReadWithoutWaiting"/> left, and
+    /// Windows' readers that bind their handle read through <see cref="OverlappedReads"/>.
+    /// </remarks>
+    /// <param name="handle">A readable file handle, which must stay open until the read ends.</param>
+    /// <param name="destination">Where the bytes go, which must stay valid until the read ends.</param>
+    /// <param name="offset">The file offset of the first byte.</param>
+    /// <param name="cancellationToken">Cancels the read until it starts.</param>
+    internal static ValueTask<int> ReadAsync(SafeFileHandle handle, Memory<byte> destination, long offset, CancellationToken cancellationToken) =>
+        OperatingSystem.IsMacOS()
+            ? ReadOnPoolAsync(handle, destination, offset, cancellationToken)
+            : RandomAccess.ReadAsync(handle, destination, offset, cancellationToken);
+
+    /// <summary>A <c>pread</c> on a thread of the pool, as the framework's asynchronous read on Unix is: cancelled until it starts.</summary>
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
+    private static async ValueTask<int> ReadOnPoolAsync(SafeFileHandle handle, Memory<byte> destination, long offset, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        await Waits.LeaveForDisk();
+        cancellationToken.ThrowIfCancellationRequested();
+        return Read(handle, destination.Span, offset);
     }
 
     /// <summary>Whether the platform serves a read of its cache without waiting for the device: Linux, unless its kernel knows no such read.</summary>
