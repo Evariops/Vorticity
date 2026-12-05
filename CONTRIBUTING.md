@@ -47,7 +47,7 @@ git checkout FETCH_HEAD
 export VORTICITY_PARQUET_DATA=$PWD
 ```
 
-In CI a test class that skips a case fails the run unless `tests/skips-allowed.txt` names it, with the reason it may skip there: a platform, a child process, data or a tool the repository does not hold. A skip added without its line there is a check nobody makes.
+In CI a test that skips a case fails the run unless `tests/skips-allowed.txt` names its class or its method, with the reason it may skip there: a platform, a child process, data or a tool the repository does not hold. A class whose other cases must run names only the method that may skip. A skip added without its line there is a check nobody makes.
 
 ## Hooks
 

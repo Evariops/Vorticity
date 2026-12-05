@@ -1,11 +1,13 @@
-# The test classes that may skip a case in CI, one a line, each with the reason a skip there is no regression.
-# .github/workflows/build.yml reads the reports of each runner and fails when a class not named here skipped a case:
-# a test that skips where it should run is a yellow line on a green run, and a check nobody makes.
+# The test classes, or the test methods, that may skip a case in CI, one a line, each with the reason a skip there is no
+# regression. A class allows every case of it, a method its own cases alone: a class whose other cases must run names the
+# one that may skip. .github/workflows/build.yml reads the reports of each runner and fails when a case skipped is not
+# named here: a test that skips where it should run is a yellow line on a green run, and a check nobody makes.
 #
 # A class whose case runs only where an environment variable names data or a tool the repository does not hold.
 Vorticity.Tests.ObjectStorage.LiveServiceTests        # a live bucket, named by VORTICITY_CONTRACT_S3, _AZURE or _GCS
 Vorticity.Tests.Parquet.RealDataTests                 # files of real data, named by VORTICITY_REAL_DATA
 Vorticity.Tests.Parquet.ProbeTests                    # a file to probe, named by VORTICITY_PARQUET_PROBE
+Vorticity.Tests.Parquet.DocumentedFileTests.WritesOutAFilesRows   # a file to write out, named by VORTICITY_PARQUET_DUMP; the class's other cases read the suite's files, and run
 Vorticity.Tests.Parquet.FuzzSeeds                     # the fuzzer's seeds, named by VX_FUZZ_SEEDS
 Vorticity.Tests.Writing.RoundTripSweepTests           # the corpus the Rust cross-check reads, written where VORTICITY_WRITE_CORPUS says
 Vorticity.Tests.Types.Variants.ShreddedVariantWriteTests   # shredded variants for the Rust cross-check, VORTICITY_WRITE_SHREDDED

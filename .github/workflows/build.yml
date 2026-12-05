@@ -305,7 +305,7 @@ jobs:
           exit $status
 
       # A test that skips where it should run is a yellow line on a green run, and a check nobody makes:
-      # every class that skipped a case is held to tests/skips-allowed.txt, which says why it may.
+      # every case skipped is held to tests/skips-allowed.txt, by its class or its method, which says why it may.
       - name: Check the skipped tests
         if: ${{ !cancelled() }}
         run: python3 tests/skips-check.py "$RUNNER_TEMP/reports" tests/skips-allowed.txt

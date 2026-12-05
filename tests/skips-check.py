@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Fails when a test class that skipped a case is not named in the list of the skips allowed.
+"""Fails when a test case skipped is not named in the list of the skips allowed, by its class or by its method.
 
-Reads every xunit report (*.xml) under the directory given, the classes that skipped a case, and the list
-tests/skips-allowed.txt, one class a line, a reason after a '#'. A test that skips where it should run is a
-yellow line on a green run: CI holds every skip to a reason written down.
+Reads every xunit report (*.xml) under the directory given, the cases skipped, and the list tests/skips-allowed.txt,
+a class or a method a line, a reason after a '#'. A class allows every case of it, a method its own cases alone, so that
+a class whose other cases must run names only the one that may skip. A test that skips where it should run is a yellow
+line on a green run: CI holds every skip to a reason written down.
 
     python3 tests/skips-check.py "$RUNNER_TEMP/reports" tests/skips-allowed.txt
 """
@@ -31,12 +32,20 @@ def skipped(reports):
     return found
 
 
+def allows(allow, name, case):
+    """Whether the list names the case's class, or its method: the case itself, or one of a theory's cases."""
+    return name in allow or any(case == entry or case.startswith(entry + "(") for entry in allow)
+
+
 def main(reports, allowed_path):
     allow = allowed(allowed_path)
     found = skipped(reports)
-    unexpected = {name: cases for name, cases in found.items() if name not in allow}
+    unexpected = {}
     for name, cases in sorted(found.items()):
-        print(f"{'allowed' if name in allow else 'NOT ALLOWED'}: {name}, {len(cases)} case(s) skipped")
+        refused = [case for case in cases if not allows(allow, name, case)]
+        print(f"{'NOT ALLOWED' if refused else 'allowed'}: {name}, {len(cases)} case(s) skipped")
+        if refused:
+            unexpected[name] = refused
     if unexpected:
         print(f"\n{len(unexpected)} class(es) skipped cases without a line in {allowed_path}:", file=sys.stderr)
         for name, cases in sorted(unexpected.items()):
