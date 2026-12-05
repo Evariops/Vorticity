@@ -301,16 +301,30 @@ internal sealed class ObjectCache : IAsyncDisposable
         // store for its fence page and segments at every question. A sealed object's reader keeps its trailer and its frames
         // in that cache when it keeps data, as the store holds them, and decrypts them at each read: its open then reads
         // nothing from the store once the cache holds the object's tail.
+        // A sealed object's first read holds what the open reads, the object whole or its footer, as its entry says: it held
+        // two frames, and the open asked again for the rest, two requests one after the other for an object read whole.
         SynopsisCache? synopses = _session.Options.SynopsisCache;
+        VortexOpenOptions options = OpenOptionsOf(entry, fragments, rows ? _wholeBytes : 0);
         ISegmentReader source = await SealedObjectStore.OpenDataAsync(
             _store, entry.Key, entry.Uid, entry.Bytes, cancellationToken,
-            _store is SealedObjectStore { Seals: true } && synopses is { KeepsData: true } ? SealedSynopsisCache.Over(synopses, entry.Uid, entry.Contents) : null).ConfigureAwait(false);
+            _store is SealedObjectStore { Seals: true } && synopses is { KeepsData: true } ? SealedSynopsisCache.Over(synopses, entry.Uid, entry.Contents) : null,
+            tailBytes: options.InitialReadBytes).ConfigureAwait(false);
         try
         {
             ISegmentReader read = source is ObjectStoreSource
                 ? SynopsisCacheReader.Over(source, _session.Options.SynopsisCache, entry.Uid, entry.Contents)
                 : source;
-            VortexOpenOptions options = OpenOptionsOf(entry, fragments, rows ? _wholeBytes : 0);
+
+            // An open that reads no rows reads the object whole when its reader holds it whole, as a read of its rows left it in
+            // the cache: the disk answers it, where its footer alone, a range of its own, went to the store. A warm-up opens
+            // the objects as a read of rows does (Scan.WarmAsync), and a count after it asked the store for each footer.
+            if (!rows && _wholeBytes > 0 && entry.Bytes <= _wholeBytes && read is IKeptRanges kept
+                && await read.GetLengthAsync(cancellationToken).ConfigureAwait(false) is > 0 and <= int.MaxValue and var length
+                && kept.Keeps(0, (int)length, VortexLimits.MaxAlignment))
+            {
+                options = OpenOptionsOf(entry, fragments, _wholeBytes);
+            }
+
             VortexFile file = await VortexFile.OpenAsync(SessionReader.Wrap(read, _session), options, cancellationToken).ConfigureAwait(false);
             file.Session = _session;
 

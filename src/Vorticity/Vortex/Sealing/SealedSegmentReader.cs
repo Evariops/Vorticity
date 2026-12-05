@@ -51,7 +51,7 @@ namespace Vorticity.Sealing;
 /// ends its reads before it waits for another's, so two batches whose groups cross never wait for each other.
 /// </para>
 /// </remarks>
-internal sealed class SealedSegmentReader : ISegmentReader
+internal sealed class SealedSegmentReader : ISegmentReader, IKeptRanges
 {
     /// <summary>A run at or below this size is always published by slicing, as a plain source does.</summary>
     private const int AlwaysSliceRunBytes = 64 * 1024;
@@ -116,13 +116,19 @@ internal sealed class SealedSegmentReader : ISegmentReader
     /// no tail ahead, what a read of regions a table of contents declares wants; empty for none.
     /// </param>
     /// <param name="keepTrailer">Whether an open that reads the trailer keeps a copy of its bytes (<see cref="Trailer"/>).</param>
+    /// <param name="tailBytes">
+    /// The plaintext's last bytes the open that follows reads, when its caller knows them before any read: the first read
+    /// then holds them with the trailer (<see cref="SealedFormat.OpenReadBytesFor"/>), where it held two frames and the open
+    /// asked again for the rest; 0 for two frames. An object's entry records its length and its footer's: a small object read
+    /// whole cost two requests, its last 132 KiB and then all of it.
+    /// </param>
     /// <returns>The reader; on failure nothing is left open but <paramref name="inner"/>, which the caller still owns.</returns>
     /// <exception cref="VortexFormatException">The bytes are not a sealed object.</exception>
     /// <exception cref="VortexEncryptionException">A commitment fails, or the key cannot be unwrapped.</exception>
     internal static async ValueTask<SealedSegmentReader> OpenAsync(
         ISegmentReader inner, bool ownsInner, Func<SealDescriptor, CancellationToken, ValueTask<DataKey>> unwrap,
         CancellationToken cancellationToken, SegmentReadOptions? options = null, ISealedFrameCache? cache = null,
-        ReadOnlyMemory<byte> trailer = default, bool keepTrailer = false)
+        ReadOnlyMemory<byte> trailer = default, bool keepTrailer = false, long tailBytes = 0)
     {
         ArgumentNullException.ThrowIfNull(inner);
         ArgumentNullException.ThrowIfNull(unwrap);
@@ -144,7 +150,7 @@ internal sealed class SealedSegmentReader : ISegmentReader
             return given;
         }
 
-        int window = (int)Math.Min(length, SealedFormat.OpenReadBytes);
+        int window = (int)Math.Min(length, Math.Min(SealedFormat.OpenReadBytesFor(tailBytes), int.MaxValue));
         long endStart = length - window;
         SegmentOwner end = await inner.ReadRangeAsync(endStart, window, VortexLimits.MaxAlignment, cancellationToken).ConfigureAwait(false);
         EpochCipher[]? ciphers = null;
@@ -605,6 +611,44 @@ internal sealed class SealedSegmentReader : ISegmentReader
         long skipped = endStart <= last.FramesStart ? 0 : ((endStart - last.FramesStart) + stride - 1) / stride;
         long start = last.PlainStart + (skipped * frameSize);
         return Math.Min(start, last.PlainEnd);
+    }
+
+    /// <summary>
+    /// Whether the cache holds every frame of plaintext <c>[offset, offset + length)</c>, without reading them: a read of the
+    /// range asks the store nothing. The tail the open decrypted counts as held while the reader keeps it.
+    /// </summary>
+    public bool Keeps(long offset, int length, int alignment)
+    {
+        if (length <= 0)
+        {
+            return length == 0;
+        }
+
+        if (offset < 0 || offset + length > _plainLength)
+        {
+            return false;
+        }
+
+        if (offset >= _tailStart && Volatile.Read(ref _tail) is not null)
+        {
+            return true;
+        }
+
+        if (_cache is not { KeepsData: true } cache)
+        {
+            return false;
+        }
+
+        for (long at = FrameStart(offset); at < offset + length; at = FrameEnd(at))
+        {
+            (long cipher, int bytes) = FrameAt(at);
+            if (!cache.HoldsFrame(cipher, bytes))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     // ---- frames -----------------------------------------------------------------------------

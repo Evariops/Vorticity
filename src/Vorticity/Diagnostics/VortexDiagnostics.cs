@@ -233,6 +233,16 @@ internal static class VortexTelemetry
             activity.SetTag("vortex.bytes_requested", metrics.BytesRequested);
             activity.SetTag("vortex.blocks_decoded", metrics.BlocksDecoded);
             activity.SetTag("vortex.blocks_pruned", metrics.BlocksPruned);
+            if (metrics.Lanes > 0)
+            {
+                activity.SetTag("vortex.lanes", metrics.Lanes);
+            }
+
+            if (metrics.OpensInFlight > 0)
+            {
+                activity.SetTag("vortex.opens_in_flight", metrics.OpensInFlight);
+            }
+
             activity.Dispose();
         }
     }

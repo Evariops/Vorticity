@@ -238,6 +238,7 @@ in no promised order without one.
 | `SplitAsync(n)` | at most `n` scans of disjoint rows, in the rows' order: a file's cut where every column it reads starts a chunk, a dataset's at its objects. On `Scan<TRecord>` and on the untyped `Scan` | nothing until a part is enumerated | the first split of each part |
 | `writer.WriteAsync(scan)` | the batches of any scan, written as they come | the writer's own work, and a rollup builds no record | |
 | `ExplainAsync()` | the `ScanPlan` | statistics and zone maps, never data | |
+| `WarmAsync()` | the bytes it read from the store into the session's synopsis cache, about | nothing decoded: of a dataset, each object's declared regions, and under a quota for data its open and the segments of the columns read, those the cache holds left alone; nothing of a file. On `Scan<TRecord>` and on the untyped `Scan` | at the end of the walk |
 
 The plan ends at the sink. A query has LINQ's names and syntax up to its last operator, and
 everything up to there is pushed down. Past it are values: `ToRecordsAsync()` and `ToValuesAsync()`
@@ -377,8 +378,9 @@ VX1011 accompanies the compiler's own error, to name the fix.
 - `Vorticity.Dataset`: `VortexDataset.Scan<TRecord>()` returns the same `Scan<TRecord>` as a file,
   over every object of the version the handle read, which a later commit does not move. A batch's
   `StartRow` and a cursor's `Row` are positions in the dataset, and a cursor walks both ways like a
-  file's. Its objects are opened ahead of the one being read, and read side by side at a degree above
-  one, so the first batch only waits for the first object and no object boundary stalls the stream.
+  file's. Its objects are opened ahead of the one being read, as many at once as the session reads at
+  once whatever the degree, and read side by side at a degree above one, so the first batch only waits
+  for the first object and no object boundary stalls the stream.
   Every query of [16-queries.md](16-queries.md) runs over it, with an object as a range of a parallel
   aggregation. `DeleteAsync` and `UpdateAsync` take the same lambda as `Where`, and
   `EvolveSchemaAsync` takes a `VortexSchema` and the renamed columns, `AddIdentifiersAsync` and

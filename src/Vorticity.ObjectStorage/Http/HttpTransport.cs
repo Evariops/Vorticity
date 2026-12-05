@@ -162,7 +162,7 @@ internal sealed class HttpTransport : IDisposable
             try
             {
                 response = await FirstByteAsync(state, build, cancellationToken).ConfigureAwait(false);
-                StoreTelemetry.FirstByteAfter(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+                StoreTelemetry.FirstByteAfter(Stopwatch.GetElapsedTime(started).TotalMilliseconds, operation, _provider);
                 int status = (int)response.StatusCode;
                 StoreTelemetry.Request(operation, _provider, status);
                 if (!ServiceError.IsRetryable(status))

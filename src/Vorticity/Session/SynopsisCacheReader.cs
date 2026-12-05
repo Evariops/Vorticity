@@ -22,7 +22,7 @@ namespace Vorticity;
 /// Readers that miss the same region or segment at once wait for one read of it. A request set whose regions another
 /// reader is fetching reads the rest beside that read, so the wait costs no round trip of its own.
 /// </remarks>
-internal sealed class SynopsisCacheReader : ISegmentReader, IIndexRegionReader
+internal sealed class SynopsisCacheReader : ISegmentReader, IIndexRegionReader, IKeptRanges
 {
     private readonly ISegmentReader _inner;
     private readonly SynopsisCache _cache;
@@ -161,6 +161,22 @@ internal sealed class SynopsisCacheReader : ISegmentReader, IIndexRegionReader
 
     /// <summary>A segment of the object's other than its regions, as the cache keeps it: its place, its length, its alignment, no checksum.</summary>
     private static IndexSegment DataOf(SegmentSpec spec) => new IndexSegment(spec.Offset, spec.Length, spec.AlignmentExponent);
+
+    /// <summary>Whether the cache holds the region or the data segment <c>[offset, offset + length)</c> names, without reading it.</summary>
+    public bool Keeps(long offset, int length, int alignment)
+    {
+        if (offset < 0 || length <= 0)
+        {
+            return length == 0;
+        }
+
+        if (_regions.TryGetValue(((ulong)offset, (uint)length), out IndexSegment region))
+        {
+            return _cache.Holds(_uid, region);
+        }
+
+        return _cache.KeepsData && _cache.HoldsData(_uid, new IndexSegment((ulong)offset, (uint)length, (byte)BitOperations.Log2((uint)Math.Max(alignment, 1))));
+    }
 
     public ValueTask ReadManyAsync(SegmentRequestSet requests, CancellationToken cancellationToken) =>
         ReadSetAsync(requests, default, cancellationToken);

@@ -405,9 +405,11 @@ await using VortexSession session = VortexSession.Create(options =>
     options.SynopsisCache = new SynopsisCache("/var/cache/vorticity", capacityBytes: 20L << 30));
 await using VortexDataset dataset = await VortexDataset.OpenAsync(store, new DatasetOptions { Session = session });
 
-// Optional: read the last month's directories before the first question needs them.
-long warmed = await dataset.WarmAsync<Request>(r => r.At >= DateTimeOffset.UtcNow.AddDays(-30));
+// Optional: read what the last month's questions read before the first one needs it.
+long warmed = await dataset.Scan<Request>().Where(r => r.At >= DateTimeOffset.UtcNow.AddDays(-30)).WarmAsync();
 ```
+
+`WarmAsync` reads what the scan would read from the store, decoding nothing: of each object its filter keeps, the directories its table of contents declares, and, when the cache keeps data (below), its open and the segments of the record's columns and the filter's. A segment the cache holds is not read again, so a second warm-up over the same version reads nothing from the store, and one asked after each refresh reads only what the commits since brought. That is the case of a dataset that appends every few seconds and merges what it appended: its recent rows move into new objects without end, each new to a cache keyed by object, and a question over the recent hours would open each of them at the store's latency.
 
 By default only what an object's table of contents declares enters the cache: the directories that find its rows, of its chunks, its pages, its indexes and its variants' paths, never its data, along with the filters' pages questions evaluated, which an encrypted dataset keeps in memory alone. A read with no open of an object, such as a lookup of an identifier in a large one, needs nothing else before its data; a read that opens the object reads its last 64 KiB from the store first. An object never changes, so an entry never goes stale. An object of 64 KiB at most holds its table of contents itself and is read through its open, which brings it whole: the cache keeps it when it keeps data, and nothing of it otherwise. The pages of the dataset's tree, which say where its objects are, enter the cache too, so a handle opened after a restart finds its objects with no request: an encrypted dataset's as the store holds them, which each read from the disk decrypts.
 

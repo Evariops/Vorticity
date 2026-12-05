@@ -1011,79 +1011,18 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
     }
 
     /// <summary>
-    /// Reads into the session's <see cref="VortexSessionOptions.SynopsisCache"/>, before a question needs
-    /// them, the directories of every object whose summaries say it may hold a row
-    /// <paramref name="filter"/> selects: <c>dataset.WarmAsync&lt;Request&gt;(r =&gt; r.At &gt;= DateTime.UtcNow.AddDays(-30))</c>.
+    /// Reads through <paramref name="cache"/> the regions of the object <paramref name="entry"/> names that its table of
+    /// contents declares and the cache does not hold yet, in one request set: the bytes it read. Of a sealed object, the cache
+    /// keeps the trailer and the frames that hold the regions, the bytes the store holds. Nothing for an object whose entry
+    /// carries no table of contents. What a scan's warm-up reads of an object first (<see cref="Scan{TRecord}.WarmAsync"/>).
     /// </summary>
-    /// <typeparam name="TRecord">The record the filter is written against.</typeparam>
-    /// <param name="filter">A lambda over the record's columns.</param>
-    /// <param name="cancellationToken">Cancels the reads.</param>
-    /// <returns>The bytes read from the store into the cache; zero without a cache, or when it held them all.</returns>
-    /// <remarks>
-    /// Each object's regions are read in one request set, the objects side by side as many as the session
-    /// lets reads be in flight, and the regions the cache holds are not read again. Of a sealed object, the
-    /// cache keeps the trailer and the frames that hold the regions, the bytes the store holds.
-    /// </remarks>
-    public ValueTask<long> WarmAsync<TRecord>(Func<Probe<TRecord>, Predicate> filter, CancellationToken cancellationToken = default)
-        where TRecord : IVortexRecord<TRecord>
+    internal async Task<long> WarmRegionsAsync(SynopsisCache cache, ObjectEntry entry, CancellationToken cancellationToken)
     {
-        ArgumentNullException.ThrowIfNull(filter);
-        Predicate predicate = filter(new Probe<TRecord>(RecordBinding.For<TRecord>(Schema, Session.Options.Extensions)));
-        return predicate.IsNone ? ValueTask.FromResult(0L) : WarmCoreAsync(Checked(predicate.Node), cancellationToken);
-    }
-
-    /// <summary>
-    /// As <see cref="WarmAsync{TRecord}(Func{Probe{TRecord}, Predicate}, CancellationToken)"/>, for a caller
-    /// without a record type.
-    /// </summary>
-    /// <param name="filter">The filter, from <see cref="VortexExpr.Parse"/> or combined with operators.</param>
-    /// <param name="cancellationToken">Cancels the reads.</param>
-    /// <returns>The bytes read from the store into the cache.</returns>
-    /// <exception cref="VortexSchemaException">The filter names a column the dataset does not have, or compares one with a literal of a type it cannot compare to.</exception>
-    public ValueTask<long> WarmAsync(VortexExpr filter, CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(filter);
-        return WarmCoreAsync(Checked(ToolPaths.Check(Schema, filter)), cancellationToken);
-    }
-
-    private async ValueTask<long> WarmCoreAsync(VortexExpr? filter, CancellationToken cancellationToken)
-    {
-        if (Session.Options.SynopsisCache is not { } cache)
+        if (entry.Contents is not { } contents)
         {
             return 0;
         }
 
-        List<ObjectEntry> held = [];
-        await foreach (PositionedObject walked in Snapshot.WalkAsync(filter is null ? null : new SummaryPruner(filter), 0, long.MaxValue, null, cancellationToken)
-            .ConfigureAwait(false))
-        {
-            if (walked.Entry.Contents is not null)
-            {
-                held.Add(walked.Entry);
-            }
-        }
-
-        // As many objects at once as the session reads, as AskByValuesAsync does: a task and a request each for every object
-        // of the version at once was a hundred thousand of each on a dataset of as many objects, their answers held until read.
-        long[] read = new long[held.Count];
-        await Execution.Waits.ForAsync(
-            held.Count,
-            Session.Options.MaxConcurrentReads,
-            async (i, token) => read[i] = await WarmObjectAsync(cache, held[i], held[i].Contents!, token).ConfigureAwait(false),
-            cancellationToken).ConfigureAwait(false);
-
-        long bytes = 0;
-        foreach (long one in read)
-        {
-            bytes += one;
-        }
-
-        return bytes;
-    }
-
-    /// <summary>Reads through the cache the regions of one object it does not hold yet: the bytes it read.</summary>
-    private async Task<long> WarmObjectAsync(SynopsisCache cache, ObjectEntry entry, Indexes.ObjectContents contents, CancellationToken cancellationToken)
-    {
         if (_store is SealedObjectStore { Seals: true })
         {
             return await WarmSealedAsync(cache, entry, contents, cancellationToken).ConfigureAwait(false);

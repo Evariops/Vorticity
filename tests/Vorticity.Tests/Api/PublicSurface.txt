@@ -2031,6 +2031,7 @@ Vorticity:     method ValueTask<ScanPlan> ExplainAsync(bool, CancellationToken =
 Vorticity:     method ValueTask<VariantPaths> PathsAsync(string, PathsOptions = default, CancellationToken = default)
 Vorticity:     method ValueTask<bool> AnyAsync(CancellationToken = default)
 Vorticity:     method ValueTask<long> CountAsync(CancellationToken = default)
+Vorticity:     method ValueTask<long> WarmAsync(CancellationToken = default)
 Vorticity:     property ScanMetrics Metrics { get; }
 Vorticity: sealed class Vorticity.Scan.AsyncEnumerator : IAsyncDisposable
 Vorticity:     method ValueTask DisposeAsync()
@@ -2089,6 +2090,7 @@ Vorticity:     method ValueTask<long> SumAsync(Func<Probe<TRecord>, Sym<Nullable
 Vorticity:     method ValueTask<long> SumAsync(Func<Probe<TRecord>, Sym<int>>, CancellationToken = default)
 Vorticity:     method ValueTask<long> SumAsync(Func<Probe<TRecord>, Sym<sbyte>>, CancellationToken = default)
 Vorticity:     method ValueTask<long> SumAsync(Func<Probe<TRecord>, Sym<short>>, CancellationToken = default)
+Vorticity:     method ValueTask<long> WarmAsync(CancellationToken = default)
 Vorticity:     method ValueTask<ulong> SumAsync(Func<Probe<TRecord>, Sym<Nullable<byte>>>, CancellationToken = default)
 Vorticity:     method ValueTask<ulong> SumAsync(Func<Probe<TRecord>, Sym<Nullable<uint>>>, CancellationToken = default)
 Vorticity:     method ValueTask<ulong> SumAsync(Func<Probe<TRecord>, Sym<Nullable<ushort>>>, CancellationToken = default)
@@ -3625,8 +3627,6 @@ Vorticity.Dataset:     method ValueTask<VortexDataset> OpenAsync(IObjectStore, u
 Vorticity.Dataset:     method ValueTask<VortexDataset> OpenAsync(string, DatasetOptions = default, CancellationToken = default)
 Vorticity.Dataset:     method ValueTask<VortexDataset> OpenAsync(string, ulong, DatasetOptions = default, CancellationToken = default)
 Vorticity.Dataset:     method ValueTask<int> RollUpAsync(CancellationToken = default)
-Vorticity.Dataset:     method ValueTask<long> WarmAsync(VortexExpr, CancellationToken = default)
-Vorticity.Dataset:     method ValueTask<long> WarmAsync<TRecord>(Func<Probe<TRecord>, Predicate>, CancellationToken = default)
 Vorticity.Dataset:     method ValueTask<ulong> AddIdentifiersAsync(IReadOnlyList<string>, CancellationToken = default)
 Vorticity.Dataset:     method ValueTask<ulong> AppendAsync(IAsyncEnumerable<RecordBatch>, CancellationToken = default)
 Vorticity.Dataset:     method ValueTask<ulong> AppendAsync(ObjectDraft, CancellationToken = default)

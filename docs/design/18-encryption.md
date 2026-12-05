@@ -181,10 +181,12 @@ a store, as a plain one does. A plain file opened by such a session costs 64 KiB
 which a store answers in the same round trip. On a disk, where a plaintext open reads its last
 8 KiB, the sealed open reads about 130 KiB, one positional read. A file sealed with frames larger
 than 64 KiB, or whose trailer is longer than usual, which only a long key id or many epochs make,
-costs a second read, as a footer larger than the window does today. A trailer whose length passes the
+costs a second read. A trailer whose length passes the
 longest one the format allows, the longest descriptor and every epoch a trailer may list, a little over
 5 MiB, is refused from that length alone, so a corrupt length never makes a reader fetch what it cannot
 use. A header's descriptor is held to its own longest length the same way.
+
+A dataset's data object opens knowing more than a file does: its entry records its length and its footer's. Its first read is sized by what the open that follows reads, the trailer with the frames of the object whole when a read of its rows opens it whole, and with the frames of its footer otherwise, never less than the two frames above. It took two requests one after the other when the open wanted more than the two frames: an object of 132 to 320 KiB read whole asked for its last 132 KiB, then for all of it, those 132 KiB included, and a footer longer than two frames asked again for the rest. Both now take one request. A footer the entry does not record, or frames larger than 64 KiB, cost the second read as before.
 
 A sealed file is recognised by the last bytes of its tail read, `VXSE` where a plaintext file has
 `VTXF`, so a session without a keyring that opens one fails with a message saying the file is sealed.

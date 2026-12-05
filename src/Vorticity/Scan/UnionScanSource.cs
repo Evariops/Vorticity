@@ -506,6 +506,25 @@ internal sealed class UnionScanSource : ScanSource, IRowsCapability, IStatistics
         }
     }
 
+    /// <summary>Each member warms what a read of its share of <paramref name="spec"/> would read, side by side: the bytes they read, summed.</summary>
+    public async ValueTask<long> WarmAsync(ScanSpec spec, ScanCounters metrics, CancellationToken cancellationToken)
+    {
+        if (spec.MatchesNothing)
+        {
+            return 0;
+        }
+
+        long[] warmed = await EachAsync<long>(
+            spec, async (member, asked) => await member.Rows.WarmAsync(asked, metrics, cancellationToken).ConfigureAwait(false), 0).ConfigureAwait(false);
+        long bytes = 0;
+        foreach (long one in warmed)
+        {
+            bytes += one;
+        }
+
+        return bytes;
+    }
+
     /// <summary>
     /// The plans of the members, summed: their rows, their blocks, what their structures pruned, their units one member
     /// after the other, and the cost of them all at the union's profile.
@@ -826,6 +845,52 @@ internal sealed class UnionScanSource : ScanSource, IRowsCapability, IStatistics
         }
 
         return pieces.Count > 1 ? [.. pieces] : null;
+    }
+
+    /// <summary>
+    /// Each member opens ahead the objects of its own pieces among <paramref name="order"/>, at their places in it, in the order
+    /// the lanes take them; null when none does.
+    /// </summary>
+    public IAsyncDisposable? OpenAhead(ScanSpec pass, IReadOnlyList<RowRange> order, ScanCounters metrics, CancellationToken cancellationToken)
+    {
+        List<IAsyncDisposable>? opened = null;
+        for (int m = 0; m < _members.Length; m++)
+        {
+            if (_members[m].Tasks is not { } tasks)
+            {
+                continue;
+            }
+
+            long start = _starts[m];
+            long end = _starts[m + 1];
+            List<RowRange>? own = null;
+            foreach (RowRange piece in order)
+            {
+                if (piece.Start >= start && piece.Start < end)
+                {
+                    (own ??= []).Add(new RowRange(piece.Start - start, piece.End - start));
+                }
+            }
+
+            if (own is { Count: > 1 } && tasks.OpenAhead(pass, own, metrics, cancellationToken) is { } member)
+            {
+                (opened ??= []).Add(member);
+            }
+        }
+
+        return opened is null ? null : new AllOpened(opened);
+    }
+
+    /// <summary>The members' opens ahead, given back together.</summary>
+    private sealed class AllOpened(List<IAsyncDisposable> members) : IAsyncDisposable
+    {
+        public async ValueTask DisposeAsync()
+        {
+            foreach (IAsyncDisposable member in members)
+            {
+                await member.DisposeAsync().ConfigureAwait(false);
+            }
+        }
     }
 
     /// <summary>The ranges an estimate draws from, each member's lists at their places in the whole; null when a member has no cut of its own.</summary>

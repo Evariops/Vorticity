@@ -198,9 +198,7 @@ The engine is fed by the dataset's scan, which holds to seven rules.
    same bits: an application with several nodes spreads
    a heavy question over them. A part's partial is its groups' states, those a synopsis keeps, which the
    merge folds as a synopsis's ([16-queries.md](16-queries.md#58-parts-of-a-question-merged)).
-7. **Objects opened ahead, even on one lane.** An object read as rows costs an open, a request for its
-   end, then its chunks: two round trips after one another. The objects that read their rows next are
-   opened ahead, eight at most, and left open in the handle's cache for the read that comes to them.
+7. **Objects opened ahead, even on one lane.** An object read as rows costs an open, a request for its end, then its chunks: two round trips after one another. The objects that read their rows next are opened ahead by the question's opener, as many at once as the session reads at once and within the 16 MiB it reserves, and the parts that read their rows take over their leases ([13-dataset.md](13-dataset.md#91-dependent-round-trips-not-bytes)).
 
 ## 5. The synopses, all per column
 

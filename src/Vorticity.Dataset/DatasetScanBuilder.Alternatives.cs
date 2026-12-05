@@ -130,9 +130,6 @@ internal sealed partial class DatasetScanBuilder
         /// <summary>The read of its columns' statistics over its granules and its measures' histograms, begun ahead; null before or after.</summary>
         internal Task<(GranuleStats?[] Stats, GranuleHistograms?[] Histograms, GranuleKeyRuns?[] Runs)>? Statistics { get; set; }
 
-        /// <summary>Its open, begun ahead; null before or after.</summary>
-        internal Task? Opened { get; set; }
-
         /// <summary>Makes this unit, chosen before or given back, the object <paramref name="held"/>'s, as new: nothing chosen or begun.</summary>
         internal Planned Of(in PositionedObject held, int? field)
         {
@@ -145,7 +142,7 @@ internal sealed partial class DatasetScanBuilder
         internal void Clear()
         {
             (Held, Run, Buckets, Field, Chosen, Cost, Weight, Kept, Rejected) = (default, null, null, null, null!, default, 0, 1, null);
-            (Begun, Counts, Statistics, Opened) = (false, null, null, null);
+            (Begun, Counts, Statistics) = (false, null, null);
         }
     }
 

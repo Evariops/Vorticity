@@ -186,6 +186,27 @@ public sealed partial class Scan
         }
     }
 
+    /// <summary>
+    /// Reads into the session's synopsis cache, ahead of a question, what this scan would read from an object store, decoding
+    /// nothing, as <see cref="Scan{TRecord}.WarmAsync"/> does: of a dataset, each object its filter keeps, its directories,
+    /// its open, and the segments of the columns named and the filter's when the cache keeps data.
+    /// </summary>
+    /// <param name="cancellationToken">Cancels the reads.</param>
+    /// <returns>The bytes read from the store into the cache, about; 0 when the cache held them all.</returns>
+    public async ValueTask<long> WarmAsync(CancellationToken cancellationToken = default)
+    {
+        Begin();
+        VortexTelemetry.MakeCurrent(_activity);
+        try
+        {
+            return await _source.Rows.WarmAsync(Spec(), _counters, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            End();
+        }
+    }
+
     /// <summary>Whether the scan keeps at least one row.</summary>
     /// <param name="cancellationToken">Cancels the reads.</param>
     /// <returns>Whether a row matches.</returns>

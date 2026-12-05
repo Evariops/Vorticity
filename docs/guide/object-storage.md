@@ -153,6 +153,8 @@ batches in flight, 128 by default, which also bounds the memory their reads hold
 its coalesced ranges together. The store sends at most `StoreTransportOptions.MaxConnections` requests
 at once, 64 by default, and a request past them waits for a connection.
 
+A question over a dataset opens the objects it will read ahead of their turn, as many at once as `MaxConcurrentReads` lets it and whatever the session's degree of parallelism: the degree sets how many cores compute, and an open that waits for the store holds none of them. A count, a scan of rows and an aggregation's lanes alike see an object's open start before they reach it. An object of 320 KiB at most that a question reads the rows of is opened whole, in one request, sealed or not.
+
 A service that throttles, `SlowDown` on S3, `ServerBusy` on Azure, a 429 elsewhere, halves the
 requests the store sends at once, once per episode: the requests in flight when it halved do not
 halve it again. Once the service has been calm for 10 seconds, each success gives one back, up to
