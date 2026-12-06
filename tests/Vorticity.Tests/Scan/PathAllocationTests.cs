@@ -613,8 +613,9 @@ public sealed class PathAllocationTests
     /// <para>
     /// The paths keep their frames as the library keeps its own (<see cref="KeptAsyncMethodBuilder{TResult}"/>). A path
     /// whose open suspends on its tail read would otherwise pay its frame as a box of the runtime every run, 144 bytes for
-    /// the footer alone and 240 for a scan: on Windows, which serves no read without waiting, and not on Linux, which serves
-    /// a read of its cache on the caller's thread. A figure that moved with the platform would say nothing of the library.
+    /// the footer alone and 240 for a scan: on Windows and macOS, which serve no read without waiting, and not on Linux,
+    /// which serves a read of its cache on the caller's thread. A figure that moved with the platform would say nothing of
+    /// the library.
     /// </para>
     /// </remarks>
     private static long Complete(ValueTask<long> work)
