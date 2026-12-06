@@ -1804,6 +1804,28 @@ internal partial class CanonicalArena
     }
 
     /// <summary>
+    /// <see cref="NamedBytes"/> and <see cref="NamedDataBytes"/> of <see cref="CanonicalKind.VarBinView"/> node
+    /// <paramref name="nodeIndex"/> together, from one walk of its views, where asking each walks them once.
+    /// </summary>
+    internal (long Named, long Data) NamedAndDataBytes(int nodeIndex)
+    {
+        CanonicalRecord record = RecordRef(nodeIndex);
+        long data = ViewedBytes(record.BufferA.Span, record.Length);
+        long named = record.BufferA.Length + record.BufferB.Length + data;
+        if (record.Validity.Kind == ValidityKind.Bitmap)
+        {
+            named += Size(record.Validity.CanonicalNodeIndex, named: true);
+        }
+
+        for (int i = 0; i < record.ChildCount; i++)
+        {
+            named += Size(_children[record.ChildStart + i], named: true);
+        }
+
+        return (named, data);
+    }
+
+    /// <summary>
     /// The data bytes <see cref="CanonicalKind.VarBinView"/> node <paramref name="nodeIndex"/> stands for when its buffers
     /// keep a run of repeated values' bytes once (<see cref="CanonicalRecord.SharesBytes"/>); -1 when they hold what it holds.
     /// </summary>
