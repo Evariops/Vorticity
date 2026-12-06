@@ -398,10 +398,10 @@ public sealed class WriteAllocationTests
 
     /// <summary>Writes the degree axis's batch and returns the chunks of columns compressed side by side.</summary>
     /// <remarks>
-    /// Its state pooled as the writer's own: a write on several threads awaits its helpers and suspends, and the test's
-    /// own method with it, whose state a plain builder makes anew each time.
+    /// Its frame kept for the process as the writer's own are: a write on several threads awaits its helpers and suspends,
+    /// and the test's own method with it, whose state a plain builder makes anew each time.
     /// </remarks>
-    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
     private static async ValueTask<int> WriteDense(DType schema, CanonicalArena arena, int root, VortexWriteOptions options)
     {
         await using VortexFileWriter writer = VortexFileWriter.Create(new NullSink(), schema, options);
