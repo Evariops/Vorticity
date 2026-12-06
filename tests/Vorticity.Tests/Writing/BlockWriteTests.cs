@@ -65,6 +65,53 @@ public sealed class BlockWriteTests
     }
 
     /// <summary>
+    /// The rows written in calls whose batches own their bytes, each batch's arena reset as soon as its write returns, so that
+    /// the next call's copy takes back the same blocks: the whole blocks of a call are lent to the writer, not copied, and
+    /// whatever of them the writer still reads after the call returned would read the next call's rows. The file is the
+    /// bytes of the rows written at once, on one lane and on four.
+    /// </summary>
+    [Fact]
+    public async Task ACallersBlocksAreTakenBackOnceItsWriteReturns()
+    {
+        (DType schema, CanonicalArena arena, int root) = Build();
+        (byte[] once, _) = await WriteAsync(schema, arena, root, Rows, degree: 1);
+        foreach (int calls in (int[])[5_000, 3 * Block])
+        {
+            foreach (int degree in (int[])[1, 4])
+            {
+                byte[] file = await WriteOwnedAsync(schema, arena, root, calls, degree);
+                Assert.True(once.AsSpan().SequenceEqual(file), $"calls of {calls} rows, degree {degree}: {file.Length} bytes against {once.Length}");
+            }
+        }
+    }
+
+    /// <summary>The file of <paramref name="root"/>'s rows written in calls of <paramref name="calls"/> rows, each a batch that owns its bytes, its arena reset once its write returns.</summary>
+    private static async Task<byte[]> WriteOwnedAsync(DType schema, CanonicalArena arena, int root, int calls, int degree)
+    {
+        await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = degree);
+        using MemoryStream stream = new MemoryStream();
+        await using (VortexFileWriter writer = VortexFileWriter.Create(new StreamSegmentSink(stream, ownsStream: false), schema, Options, session))
+        {
+            CanonicalArena owned = new CanonicalArena();
+            for (int start = 0; start < Rows; start += calls)
+            {
+                int count = Math.Min(calls, Rows - start);
+                int rows = owned.CopyFrom(owned, CanonicalSlice.SliceAcross(arena, owned, root, start, count));
+                using (RecordBatch batch = new RecordBatch(owned, rows, start))
+                {
+                    await writer.WriteAsync(batch);
+                }
+
+                owned.Reset();
+            }
+
+            await writer.CompleteAsync();
+        }
+
+        return stream.ToArray();
+    }
+
+    /// <summary>
     /// The rows written on four lanes by a writer whose work admits no block in flight past the one that must go (its write
     /// advance refused): each block goes through once the one before landed, and the file is the bytes of one lane.
     /// </summary>
