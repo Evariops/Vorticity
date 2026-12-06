@@ -93,8 +93,10 @@ dotnet run -c Release --project bench/Vorticity.Benchmarks -- --throughput --che
 ```
 
 `bench/gate.sh` is the short answer to "is this safe to push": the ten deterministic ratchets, a
-row-count agreement with the reference through FFI, and every ratio against it. It is a command with
-an exit code, so a hook can run it:
+row-count agreement with the reference through FFI, and every ratio against it. The ratios come after
+a canary that says whether the machine is in the state their references were set in: a step that
+exits 3 measured on a machine that was not, and is run again once it is quiet (see the canary in
+`bench/README.md`). It is a command with an exit code, so a hook can run it:
 
 ```
 ln -s ../../bench/gate.sh .git/hooks/pre-push

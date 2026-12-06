@@ -160,6 +160,19 @@ internal static class ThroughputCheck
         Console.Out.WriteLine(
             $"RECALIBRATE: {passes} PROCESSES. Nothing is gated; paste the table below into " +
             $"ThroughputCheck.{TableName}.");
+
+        // A table is printed only from a machine in the state it is set for: the passes are not run on one that is not.
+        Canary.Reading state = await Canary.ReadAsync(RatioCheck.GateFile).ConfigureAwait(false);
+        Console.Out.WriteLine(state.Line("before"));
+        if (state.OutOfState)
+        {
+            Console.Error.WriteLine(
+                "REFUSED: the canary says the machine is not in the state the tables are set in, and a table " +
+                "measured now would carry that state into every reference. Recalibrate on a quiet machine.");
+            await GateLedger.AppendAsync(LedgerName, rebaseFrom is null ? "recalibrate" : "carry", Canary.NotInState, state, null, [])
+                .ConfigureAwait(false);
+            return Canary.NotInState;
+        }
         if (rebaseFrom is not null)
         {
             if (RustReader.FingerprintOf(rebaseFrom) is not { } old)
@@ -271,6 +284,21 @@ internal static class ThroughputCheck
 
             Console.Out.WriteLine(
                 $"  pass {pass} of {passes}{(underOld ? ", under the old binary" : string.Empty)}: {seen} encoding(s).");
+        }
+
+        // The canary once the passes are in: a machine that strayed while they ran prints no table.
+        Canary.Reading after = await Canary.ReadAsync(RatioCheck.GateFile).ConfigureAwait(false);
+        Console.Out.WriteLine(after.Line("after"));
+        int exit = after.OutOfState ? Canary.NotInState : 0;
+        await GateLedger.AppendAsync(
+            LedgerName, rebaseFrom is null ? "recalibrate" : "carry", exit, state, after,
+            measured.Select(m => (m.Key, m.Value.Max()))).ConfigureAwait(false);
+        if (after.OutOfState)
+        {
+            Console.Error.WriteLine(
+                "REFUSED: the machine left its state while the passes ran, as the canary line says, so no table is printed: its " +
+                "references would carry the machine's state. Recalibrate on a quiet machine.");
+            return Canary.NotInState;
         }
 
         return PrintRecalibration(measured, grouped, passes, rebase, hold, rebaseFrom is null ? null : before);
@@ -1330,6 +1358,14 @@ internal static class ThroughputCheck
                 $"  held to reference x {Margin.ToString("F2", CultureInfo.InvariantCulture)}");
         }
 
+        // The machine's state, read by the run that decides before anything is timed; a pass or a confirming run reads none.
+        bool decides = check && rust && recalibrate == 0 && !IsConfirming;
+        Canary.Reading before = decides ? await Canary.ReadAsync(RatioCheck.GateFile).ConfigureAwait(false) : default;
+        if (decides)
+        {
+            Console.Out.WriteLine(before.Line("before"));
+        }
+
         Console.Out.WriteLine(
             rust
                 ? "  encoding                             rows      ours      rust  ns/value   rust ns/v  ratio  [   95% interval]   n   k     mde" +
@@ -1698,8 +1734,35 @@ internal static class ThroughputCheck
                 ? "Every encoding is inside its ceiling."
                 : $"{over.Count} encoding(s) above ceiling in TWO processes. A ratio only moves " +
                   "when the code moves: find the change, do not raise the ceiling.");
-        return over.Count == 0 ? 0 : 1;
+
+        // A red is read again against the machine: the canary once more, after the files.
+        Canary.Reading? after = over.Count > 0 ? await Canary.ReadAsync(RatioCheck.GateFile).ConfigureAwait(false) : null;
+        if (after is { } read)
+        {
+            Console.Out.WriteLine(read.Line("after"));
+        }
+
+        int exit = over.Count == 0 ? 0 : 1;
+        if (before.OutOfState || after?.OutOfState == true)
+        {
+            Console.Out.WriteLine(
+                "MACHINE NOT IN STATE, as the canary lines say: these verdicts say as much about the " +
+                "machine as about the code. Run the gate again on a quiet machine before believing them.");
+            exit = Canary.NotInState;
+        }
+
+        await GateLedger.AppendAsync(LedgerName, "check", exit, before, after, shown.Select(s => (s.Encoding, s.Measured.Ratio.Median)))
+            .ConfigureAwait(false);
+        return exit;
     }
+
+    /// <summary>The gate's name in the register of runs: the axis it measures.</summary>
+    private static string LedgerName => Axis switch
+    {
+        Workload.Take => "take",
+        Workload.Write => "write",
+        _ => "throughput",
+    };
 
     /// <summary>True when this process is the second opinion, not the one that decides.</summary>
     private static bool IsConfirming =>
