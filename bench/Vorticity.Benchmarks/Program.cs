@@ -71,6 +71,13 @@ internal static class Program
             return await FfiCheck(args[1..]).ConfigureAwait(false);
         }
 
+        // `--clients N [seconds]` asks the gate's filtered scan of a 1 % band from N clients at once: the rate and the bytes a scan.
+        if (args.Length > 1 && args[0] == "--clients" && int.TryParse(args[1], CultureInfo.InvariantCulture, out int clients) && clients > 0)
+        {
+            double length = args.Length > 2 && double.TryParse(args[2], CultureInfo.InvariantCulture, out double given) ? given : 5;
+            return await ConcurrentScans.RunAsync(clients, length).ConfigureAwait(false);
+        }
+
         // `--scenario` is one scenario in this process, for `--report` to spawn and time. It prints
         // the rows it rendered and what the process cost, and nothing else: a parent parses it.
         if (args.Length > 0 && args[0] == "--scenario")

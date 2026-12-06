@@ -10,6 +10,7 @@ using Vorticity.Arrays;
 using Vorticity.Arrays.Decoders.Canonical;
 using Vorticity.Buffers;
 using Vorticity.Compute;
+using Vorticity.Execution;
 using Vorticity.Expressions;
 using Vorticity.IO;
 using Vorticity.Layouts;
@@ -982,11 +983,11 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
     /// a scan of one lane decodes.
     /// </summary>
     /// <remarks>
-    /// A read in flight is a pooled value task, awaited once, by this step or by the dispose, which
+    /// A read in flight is a value task of a kept frame, awaited once, by this step or by the dispose, which
     /// awaits every read still in flight whatever failed: none is left unawaited, and none allocates.
     /// A read that fails gives up its claims and resets its lane itself.
     /// </remarks>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
     private async ValueTask<bool> MoveNextAheadAsync(AheadReads ahead)
     {
         FillAhead(ahead);
@@ -1067,9 +1068,9 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
     /// <summary>
     /// A split's read, started ahead: its claims, then the read of what it claimed, published at once
     /// for the splits after it, made while it waits for a segment an earlier split is reading rather
-    /// than reading it twice. Pooled, as the scan's own steps are: a split read ahead allocates nothing.
+    /// than reading it twice. Its frame kept, as the scan's own steps keep theirs: a split read ahead allocates nothing.
     /// </summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder))]
     private async ValueTask ReadAheadAsync(Lane lane)
     {
         try
@@ -2735,9 +2736,10 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
 
     // -------------------------------------------------------------------------------- pipelined
 
-    // Pooled, as the lanes' own work is: the state machine of a call that suspends is rented rather
-    // than allocated, so the pipelined path allocates nothing per batch in steady state either.
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    // Its frame kept, as the scan's other steps keep theirs: the state machine of a call that suspends is taken from the
+    // frames the process keeps rather than allocated, on whatever thread its read resumes, so the pipelined path allocates
+    // nothing per batch in steady state either.
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
     private async ValueTask<bool> MoveNextPipelinedAsync()
     {
         ReleaseCurrent();
@@ -3018,7 +3020,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
     /// from the page cache costs a few microseconds, so the trip was most of what a projection of it
     /// paid. Only once no split is in flight, so that the batches keep their order.
     /// </remarks>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
     private async ValueTask<bool> MoveNextInlineAsync()
     {
         ReleaseCurrent();
@@ -3417,7 +3419,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
     }
 
     /// <summary>A split read and decoded on the caller's flow: what a scan run inline does.</summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
     private async ValueTask<int> RunLaneAsync(Lane lane)
     {
         await ReadSplitAsync(lane).ConfigureAwait(false);
@@ -3431,7 +3433,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
     /// are then reserved with the job giving back what it started ahead, where a lane asks without waiting and leaves its
     /// split to the consumer.
     /// </param>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder))]
     private async ValueTask ReadSplitAsync(Lane lane, bool waits = false)
     {
         ScanContext context = lane.Context;

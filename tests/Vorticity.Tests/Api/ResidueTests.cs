@@ -131,6 +131,13 @@ public sealed class ResidueTests
         (Dataset, @"\bWriterJobBytes\b", 0),
         (Dataset, @"\bLearnWriterBytes\b", 0),
         (Writer, @"\bLargestLeaf\b", 0),
+
+        // The frames the runtime's pool keeps on the thread that gives them back, then on its processor: a method whose read
+        // resumes on another thread gives its frame back where its next call does not look, and allocates one on some calls
+        // and not on others, as the scan's steps did on macOS (2026-12-06). Each goes to a frame the process keeps, family by
+        // family, the scan's first; at none, the builder is banned.
+        ("src/Vorticity/**", @"typeof\((System\.Runtime\.CompilerServices\.)?PoolingAsyncValueTaskMethodBuilder", 42),
+        ("src/Vorticity.Dataset/**", @"typeof\((System\.Runtime\.CompilerServices\.)?PoolingAsyncValueTaskMethodBuilder", 1),
     ];
 
     [Fact]
@@ -183,11 +190,15 @@ public sealed class ResidueTests
     }
 
     /// <summary>The lines of the file <paramref name="where"/>, or of the files of the directory, that match <paramref name="pattern"/>.</summary>
+    /// <summary>The lines of the sources under <paramref name="where"/> that match: a file, a directory's own files, or every file below a directory named with a trailing <c>/**</c>, its builds aside.</summary>
     private static int Count(string root, string where, Regex pattern)
     {
-        string path = Path.Combine(root, where);
+        bool deep = where.EndsWith("/**", StringComparison.Ordinal);
+        string path = Path.Combine(root, deep ? where[..^3] : where);
+        char separator = Path.DirectorySeparatorChar;
         IEnumerable<string> files = Directory.Exists(path)
-            ? Directory.EnumerateFiles(path, "*.cs", SearchOption.TopDirectoryOnly)
+            ? Directory.EnumerateFiles(path, "*.cs", deep ? SearchOption.AllDirectories : SearchOption.TopDirectoryOnly)
+                .Where(file => !file.Contains($"{separator}obj{separator}", StringComparison.Ordinal) && !file.Contains($"{separator}bin{separator}", StringComparison.Ordinal))
             : System.IO.File.Exists(path) ? [path] : [];
         int count = 0;
         foreach (string file in files)

@@ -306,7 +306,7 @@ public sealed partial class Scan
 
         /// <summary>Moves to the next batch, releasing the current one.</summary>
         /// <returns>Whether there is one.</returns>
-        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
         public async ValueTask<bool> MoveNextAsync()
         {
             if (await _inner.MoveNextAsync().ConfigureAwait(false))

@@ -327,7 +327,7 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
 
         public RecordBatch Current => _sorted?.Current ?? throw new InvalidOperationException("The stream has no current batch.");
 
-        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
         public async ValueTask<bool> MoveNextAsync()
         {
             if (_sorted is null)
@@ -475,7 +475,7 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
 
         public RecordBatch Current => _current ?? throw new InvalidOperationException("The stream has no current batch.");
 
-        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
         public async ValueTask<bool> MoveNextAsync()
         {
             while (await _inner.MoveNextAsync().ConfigureAwait(false))
