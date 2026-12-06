@@ -263,6 +263,37 @@ that is green unpinned reports several axes over their ceiling with the pin, `fu
 `bench/ab.sh` pins on purpose and says why: both of its sides are the same runtime, and the pin
 removes a JIT difference between them. A ratio against native code is the opposite case.
 
+### The canary, and the register of runs
+
+A gate cannot tell a regression from a machine that slows our side alone. After a restart on 2026-12-05, 43 of 61 take
+lines and 16 of 24 ratio axes read over their references, on encodings no change had touched, and the tree from before
+the change suspected read its references again a few hours later. A machine slower as a whole slows both readers and
+leaves the ratios as they were, so timing the reference alone would not have seen it.
+
+The canary is the gate's own binary as it stood at one commit (`Canary.Commit`), published once with its runtime into
+`~/.local/share/vorticity/canary/<commit>/` by `bench/canary.sh build`. It times the `full scan` axis against the
+reference, as a recalibration pass does, and its ratio is held to a standard recorded under each reference binary
+(`Canary.Standards`). It does not change with the code under test, and it runs on the machine as it is.
+
+A reading also names the busiest other process, and one past half a core marks the machine busy, as `bench/duckdb.sh`
+does. A ratio does not see a machine shared: with builds running beside a gate at a load of 15 to 21, the canary read
+within 0.7 % of its standard while one axis went 22 % over its ceiling and others 16 % under (2026-12-06).
+
+Every gate that judges reads it before timing anything, and once more after when its verdict is red. `--recalibrate` and
+`--rebase-from` read it before and after their passes. A reading past its tolerance, or a busy machine, prints `MACHINE NOT IN STATE`:
+a check still prints its verdicts and exits 3, and a recalibration prints no table. With no kept binary or no standard
+under the running reference binary, the canary says so and the gate judges as before.
+
+The standard is measured, not chosen: `-- --canary 10` reads the canary ten times, one process each, and prints the
+median and the largest share by which a reading strayed from it, to record with the date and the load. Readings taken at
+different hours of a quiet day give a tolerance a gate will meet; one sitting gives a narrower one. A new reference
+binary takes a new standard, measured in the same sitting as its carry, and the kept binary is published again only when
+`tools/vxbench-rs/src` changes.
+
+Each run of a gate adds a line to `~/.cache/vorticity/gates/runs.tsv`: the time, the gate and its mode, the exit, the
+commit and the tree of `src/` measured, the reference binary, the load, the canary before and after, and every line's
+ratio. A number read once is read again there rather than measured again.
+
 ### `--throughput [family…] [--check]`
 
 This reads the per-encoding corpus at a million rows per file, where the fixed open-and-walk cost is
@@ -344,19 +375,33 @@ A new reference binary is carried over, not recalibrated. Both gates record the 
 since a ratio through a different denominator is a number about the rebuild. Another machine builds
 another binary, and its ratios are its own: there, `--ratio-check --out` and `--throughput --take
 --out` (or `--write`) measure every axis or file for that machine's page and hold none to a
-reference. After rebuilding `tools/vxbench-rs` (a new `vortex` pin, a new toolchain, a changed entry
-point), keep the previous build and carry the tables over:
+reference.
+
+The gate finds its binary without help. It takes the one `VORTICITY_VXBENCH` names; else the one the tables name, kept by
+its fingerprint in `~/.local/share/vorticity/vxbench/<fingerprint>/`, then in `~/.cache/vorticity/vxbench/<fingerprint>/`;
+else the one built in the tree. So a tree whose build moved on to another `vortex` is still judged under the binary of
+its tables, and says that a carry is due: the tables record the version of Vortex they were set on (`CalibratedVortex`),
+and a gate prints a line when `tools/vxbench-rs` pins another one. A copy outside the cache is the one that counts: the
+build is not reproducible to the byte, and a lost binary leaves only a recalibration, which loses every line's history.
+
+After rebuilding `tools/vxbench-rs` (a new `vortex` pin, a new toolchain, a changed entry point), copy the new build into
+both kept directories under its fingerprint, then carry the tables over, the new build named in `VORTICITY_VXBENCH` so
+that it is the one running:
 
 ```
-dotnet run -c Release PROJ -- --ratio-check --recalibrate 3 --rebase-from <previous libvxbench.dylib>
-dotnet run -c Release PROJ -- --throughput [--take|--write] --recalibrate 3 --rebase-from <previous libvxbench.dylib>
+VORTICITY_VXBENCH=<new libvxbench.dylib> dotnet run -c Release PROJ -- --ratio-check --recalibrate 3 --rebase-from <previous libvxbench.dylib>
+VORTICITY_VXBENCH=<new libvxbench.dylib> dotnet run -c Release PROJ -- --throughput [--take|--write] --recalibrate 3 --rebase-from <previous libvxbench.dylib>
 ```
+
+When Renovate moves the `vortex` pin, the carry is a pull request of its own, after Renovate's. No check in CI asks for
+it: the gates run only on a machine of ours, and a pin skipped is caught up at the next carry, as long as the binary of
+the current tables is kept.
 
 Each pass is a pair of processes, one under each binary, and each reference moves by as much as the
 new binary moved its ratio. Our side is the same build under both, so an axis the table held over its
 ceiling, or stale under it, is still over or stale after the carry, where a plain `--rebase` to the
-new measurement would have absorbed it. Paste the tables and the `CalibratedShim` line they print
-together, the three throughput tables before the fingerprint.
+new measurement would have absorbed it. Paste the tables and the `CalibratedShim` and `CalibratedVortex` lines they
+print together, the three throughput tables before the fingerprint.
 
 A red gate is not believed on the first run. The spread from run to run reaches a fifth on some axes,
 and a run can come out red with no byte changed. Replay it three times: two reds out of three is a

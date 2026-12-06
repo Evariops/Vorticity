@@ -21,7 +21,11 @@ command that produces it rather than with a stack trace.
 
 The first is the Rust shim, needed for anything that compares against the reference. `--ffi-check` and
 `--ratio-check` load a cdylib built from `tools/vxbench-rs`, which means `bench/gate.sh` is red on a
-fresh clone until you build it, and so is `--throughput --check` in any of its forms.
+fresh clone until you build it, and so is `--throughput --check` in any of its forms. The gates judge
+only under the build their tables were set under, found by its fingerprint in
+`~/.local/share/vorticity/vxbench/`: a build of your own measures, and gates only on the machine
+that set the tables (see "A new reference binary is carried over" in `bench/README.md`). A move of
+the `vortex` pin calls for a carry of the tables, in a pull request of its own.
 
 ```
 cd tools/vxbench-rs && cargo build --release
@@ -93,8 +97,10 @@ dotnet run -c Release --project bench/Vorticity.Benchmarks -- --throughput --che
 ```
 
 `bench/gate.sh` is the short answer to "is this safe to push": the ten deterministic ratchets, a
-row-count agreement with the reference through FFI, and every ratio against it. It is a command with
-an exit code, so a hook can run it:
+row-count agreement with the reference through FFI, and every ratio against it. The ratios come after
+a canary that says whether the machine is in the state their references were set in: a step that
+exits 3 measured on a machine that was not, and is run again once it is quiet (see the canary in
+`bench/README.md`). It is a command with an exit code, so a hook can run it:
 
 ```
 ln -s ../../bench/gate.sh .git/hooks/pre-push
