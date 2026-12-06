@@ -29,11 +29,51 @@ namespace Vorticity.Execution;
 internal static class Lanes
 {
     /// <summary>
-    /// What work that starts beside its caller awaits first: the rest of the method runs on the pool, whatever thread called
-    /// it and whatever synchronization context that thread has, under the caller's execution context. The one spelling by
-    /// which work leaves its caller's thread.
+    /// What work that starts beside its caller awaits first: the rest of the method runs on the pool, on the queue of the
+    /// thread that leaves, whatever synchronization context that thread has, under the caller's execution context. The
+    /// spelling of a method whose frame the process keeps (<see cref="KeptAsyncMethodBuilder"/>), whose frame the pool then
+    /// runs itself.
     /// </summary>
-    internal static ConfiguredTaskAwaitable Leave() => Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+    /// <remarks>
+    /// A method of the runtime's builder, one that returns a task, leaves by <see cref="LeaveFromTask"/>: awaiting this one,
+    /// it would have its frame wrapped in a work item of 40 bytes, which the runtime makes for no frame of its own.
+    /// </remarks>
+    internal static Departure Leave() => default;
+
+    /// <summary>
+    /// What a method of the runtime's builder, one that returns a task, awaits to leave its caller's thread as
+    /// <see cref="Leave"/> does: the runtime queues its own frame on the pool, with nothing made around it.
+    /// </summary>
+    /// <remarks>
+    /// A method whose frame the process keeps leaves by <see cref="Leave"/>: awaiting this one, its frame would be wrapped in
+    /// a work item of 40 bytes, which the runtime spares only its own frames.
+    /// </remarks>
+    internal static ConfiguredTaskAwaitable LeaveFromTask() => Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+
+    /// <summary>
+    /// What <see cref="Leave"/> gives a method to await: it always suspends, and the rest of the method runs on the pool. A
+    /// frame the process keeps is queued itself (<see cref="KeptFrame.ResumeOnPool"/>); any other continuation goes through
+    /// the forced yield of a completed task.
+    /// </summary>
+    internal readonly struct Departure : ICriticalNotifyCompletion
+    {
+        /// <summary>The awaiter, which is the departure itself.</summary>
+        public Departure GetAwaiter() => this;
+
+        /// <summary>Never: the method always leaves.</summary>
+        public bool IsCompleted => false;
+
+        /// <summary>Nothing: a departure carries no result.</summary>
+        public void GetResult()
+        {
+        }
+
+        /// <inheritdoc/>
+        public void OnCompleted(Action continuation) => LeaveFromTask().GetAwaiter().OnCompleted(continuation);
+
+        /// <inheritdoc/>
+        public void UnsafeOnCompleted(Action continuation) => LeaveFromTask().GetAwaiter().UnsafeOnCompleted(continuation);
+    }
 
     /// <summary>
     /// What a flow awaits to go on behind the work the pool has queued already: a reader that takes its turn behind the
@@ -206,7 +246,7 @@ internal static class Lanes
     {
         try
         {
-            await Leave();
+            await LeaveFromTask();
             return await worker().ConfigureAwait(false);
         }
         finally
@@ -243,7 +283,7 @@ internal static class Lanes
     {
         try
         {
-            await Leave();
+            await LeaveFromTask();
             await worker().ConfigureAwait(false);
         }
         finally
@@ -259,7 +299,7 @@ internal static class Lanes
     /// </summary>
     internal static async Task RunHeldAsync(LaneBudget lanes, Func<ValueTask> work, CancellationToken cancellationToken)
     {
-        await Leave();
+        await LeaveFromTask();
         long entered = await lanes.EnterAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -386,7 +426,7 @@ internal static class Lanes
     /// <summary>A helper of <see cref="Start"/>: its worker, on a lane it takes as it starts, or nothing when none is free.</summary>
     private static async Task StartedAsync(LaneBudget? lanes, int number, Func<int, ValueTask> worker)
     {
-        await Leave();
+        await LeaveFromTask();
         if (lanes is null)
         {
             await worker(number).ConfigureAwait(false);

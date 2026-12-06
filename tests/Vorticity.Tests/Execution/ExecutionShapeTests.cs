@@ -3,8 +3,9 @@
 // What starts work beside its caller by hand, a work item of the pool, a task run, a parallel loop, a thread, is banned
 // outright (BannedSymbols.txt, proven by tests/MustNotCompile/Bans). What the bans cannot say is held here, on the lines of
 // code of `src`, never in comments, the way `PerRowDispatchTests` reads them: one source of waits written by hand
-// (`LaneSignal`), the ways of leaving the caller's thread and of entering a lane written in `src/Vorticity/Execution` alone,
-// and the callers that take a lane to hand it over named one by one.
+// (`LaneSignal`), one work item of the pool (the frames `KeptAsyncMethodBuilder` keeps, with the one member of the pool's
+// the bans leave open), the ways of leaving the caller's thread and of entering a lane written in `src/Vorticity/Execution`
+// alone, and the callers that take a lane to hand it over named one by one.
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -28,6 +29,10 @@ public sealed partial class ExecutionShapeTests
     [GeneratedRegex(@"ConfigureAwaitOptions\.ForceYielding|Task\.Yield\(")]
     private static partial Regex Leaving();
 
+    /// <summary>A work item of the pool, or the one member of the pool's that queues one.</summary>
+    [GeneratedRegex(@"\bIThreadPoolWorkItem\b|\bUnsafeQueueUserWorkItem\(")]
+    private static partial Regex PoolWorkItem();
+
     /// <summary>A lane of the session's entered directly.</summary>
     [GeneratedRegex(@"\.TryEnter\(out ")]
     private static partial Regex LaneEntered();
@@ -46,10 +51,23 @@ public sealed partial class ExecutionShapeTests
     public void OneClassImplementsASourceOfWaits() =>
         Assert.Equal(["Vorticity/Execution/KeptAsyncMethodBuilder.cs", "Vorticity/Execution/LaneSignal.cs"], Files(WaitSource()));
 
-    /// <summary>Only the execution leaves its caller's thread for the pool (<c>Lanes.Leave</c>, <c>Lanes.YieldBehind</c>).</summary>
+    /// <summary>
+    /// Only the execution leaves its caller's thread for the pool (<c>Lanes.Leave</c>, <c>Lanes.LeaveFromTask</c>,
+    /// <c>Lanes.YieldBehind</c>).
+    /// </summary>
     [Fact]
     public void OnlyTheExecutionLeavesItsCallersThread() =>
         Assert.All(Files(Leaving()), file => Assert.StartsWith(Execution, file, StringComparison.Ordinal));
+
+    /// <summary>
+    /// One file writes a work item of the pool and queues it: <c>KeptAsyncMethodBuilder</c>, whose frames resume on the pool
+    /// as the runtime's own do, with nothing made around them. Every other wait that resumes such a frame on the pool wraps
+    /// it in a work item of its own; <c>BannedSymbols.txt</c> leaves that one member of the pool's open, and this, not the
+    /// bans, holds it to the frames.
+    /// </summary>
+    [Fact]
+    public void OneFileQueuesAWorkItemOnThePool() =>
+        Assert.Equal(["Vorticity/Execution/KeptAsyncMethodBuilder.cs"], Files(PoolWorkItem()));
 
     /// <summary>
     /// Only the execution enters a lane of the session's directly: a crew's loop as it wakes, a helper as it starts, and the

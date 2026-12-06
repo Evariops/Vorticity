@@ -17,6 +17,10 @@ public sealed class KeptAsyncMethodBuilderTests
 {
     private static readonly AsyncLocal<int> Ambient = new();
 
+    /// <summary>Whether this thread is inside the close of a signal.</summary>
+    [ThreadStatic]
+    private static bool Closing;
+
     [Fact]
     public async Task AMethodThatDoesNotSuspendEndsInTheCall()
     {
@@ -120,6 +124,80 @@ public sealed class KeptAsyncMethodBuilderTests
         (long started, long ended) = across.Run();
         Assert.Equal(0, started);
         Assert.Equal(0, ended);
+    }
+
+    /// <summary>
+    /// A frame that leaves its caller's thread, or waits on a signal another flow closes, resumes on the pool as the pool's
+    /// work item itself: the thread that leaves and the thread that closes allocate nothing, where a work item made around
+    /// the frame cost 40 and 32 bytes.
+    /// </summary>
+    [Fact]
+    public async Task AFrameThatResumesOnThePoolIsQueuedItself()
+    {
+        LaneSignal<int> signal = new();
+        long left = 0;
+        long signalled = 0;
+
+        // The first round makes the frames and compiles what the calls run.
+        for (int round = 0; round < 2; round++)
+        {
+            left = 0;
+            signalled = 0;
+            for (int i = 0; i < 16; i++)
+            {
+                long start = GC.GetAllocatedBytesForCurrentThread();
+                ValueTask leaving = Leaving();
+                left += GC.GetAllocatedBytesForCurrentThread() - start;
+                await leaving;
+
+                signal.Reset();
+                start = GC.GetAllocatedBytesForCurrentThread();
+                ValueTask<int> waiting = Waiting(signal);
+                signal.Set(i);
+                signalled += GC.GetAllocatedBytesForCurrentThread() - start;
+                Assert.Equal(i, await waiting);
+            }
+        }
+
+        Assert.Equal(0, left);
+        Assert.Equal(0, signalled);
+    }
+
+    /// <summary>A signal resumes a frame it queues on the pool, never inside the close: the closer goes on with its own work.</summary>
+    [Fact]
+    public async Task ASignalResumesAFrameOutsideTheClose()
+    {
+        LaneSignal<int> signal = new();
+        for (int i = 0; i < 16; i++)
+        {
+            signal.Reset();
+            ValueTask<bool> waiting = WaitingOutside(signal);
+            Assert.False(waiting.IsCompleted);
+            Closing = true;
+            try
+            {
+                signal.Set(i);
+            }
+            finally
+            {
+                Closing = false;
+            }
+
+            Assert.True(await waiting, "the frame resumed inside the close");
+        }
+    }
+
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder))]
+    private static async ValueTask Leaving() => await Lanes.Leave();
+
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
+    private static async ValueTask<int> Waiting(LaneSignal<int> signal) => await signal.ResultAsync();
+
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
+    private static async ValueTask<bool> WaitingOutside(LaneSignal<int> signal)
+    {
+        _ = await signal.ResultAsync();
+        return !Closing;
     }
 
     /// <summary>Takes the result of <paramref name="call"/> as it stands, which is the source's to refuse when it has not ended.</summary>
