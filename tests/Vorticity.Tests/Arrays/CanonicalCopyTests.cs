@@ -15,7 +15,11 @@ using System;
 using System.Collections.Generic;
 
 using Vorticity.Arrays;
+using Vorticity.Arrays.Decoders.Canonical;
 using Vorticity.Buffers;
+using Vorticity.Compute;
+using Vorticity.Layouts;
+using Vorticity.Tests.Arrays.Decoders.Canonical;
 using Vorticity.Types;
 using Vorticity.Types.Numerics;
 using Xunit;
@@ -607,6 +611,93 @@ public sealed class CanonicalCopyTests
         nuint address = (nuint)System.Runtime.CompilerServices.Unsafe.AsPointer(
             ref System.Runtime.InteropServices.MemoryMarshal.GetReference(buffer.Span));
         Assert.True(address % alignment == 0, $"{path}: {width}-byte values start {address % alignment} bytes past a multiple of {alignment}");
+    }
+
+    /// <summary>
+    /// Copies placed one after another in an arena lie end to end, leaf by leaf, and a concatenation of them borrows each
+    /// leaf's values whole, where it copied them: a writer's rows that wait for their chunk. A run too small for the copies
+    /// moves, and the copies placed before move with it: the third copy here passes the two the runs were sized for.
+    /// </summary>
+    [Fact]
+    public void CopiesPlacedOneAfterAnotherAreConcatenatedWhereTheyLie()
+    {
+        DTypeArena types = new DTypeArena();
+        DType i64 = types.Primitive(PType.I64, Nullability.NonNullable);
+        DType schema = types.Struct(["a", "b"], [i64, i64], Nullability.NonNullable);
+        using ScanContext scan = new ScanContext(TestEncodings.Ids);
+        CanonicalArena keep = scan.Canonical;
+        CanonicalArena source = new CanonicalArena();
+
+        const int Rows = 1024;
+        const int Parts = 4;
+        int[] parts = new int[Parts];
+        for (int p = 0; p < Parts; p++)
+        {
+            int first = p * Rows;
+            int a = Primitive(source, i64, Rows, i => first + i);
+            int b = Primitive(source, i64, Rows, i => -(first + i));
+            int root = source.AddStruct(schema, Rows, Validity.NonNullable, [a, b]);
+            parts[p] = keep.CopyFrom(source, root, placeRows: 2 * Rows);
+
+            // Placed copies own their bytes as any copy does.
+            source.Reset();
+        }
+
+        int all = CanonicalConcat.Concat(scan.Decode, schema, Parts * Rows, parts);
+        CanonicalNode whole = keep.GetNode(all);
+        for (int field = 0; field < 2; field++)
+        {
+            CanonicalNode leaf = keep.GetNode(whole.GetFieldIndex(field));
+            CanonicalNode firstLeaf = keep.GetNode(keep.GetNode(parts[0]).GetFieldIndex(field));
+            Assert.True(
+                System.Runtime.CompilerServices.Unsafe.AreSame(
+                    ref System.Runtime.InteropServices.MemoryMarshal.GetReference(leaf.Values.Span),
+                    ref System.Runtime.InteropServices.MemoryMarshal.GetReference(firstLeaf.Values.Span)),
+                $"field {field} was copied by the concatenation, not borrowed");
+            long sign = field == 0 ? 1 : -1;
+            for (int i = 0; i < Parts * Rows; i++)
+            {
+                Assert.Equal(sign * i, ReadI64(leaf, i));
+            }
+        }
+
+        // Each copy still reads its own rows after the runs moved under the first two.
+        for (int p = 0; p < Parts; p++)
+        {
+            CanonicalNode a = keep.GetNode(keep.GetNode(parts[p]).GetFieldIndex(0));
+            Assert.Equal(p * Rows, ReadI64(a, 0));
+            Assert.Equal((p * Rows) + Rows - 1, ReadI64(a, Rows - 1));
+        }
+    }
+
+    /// <summary>A copy that places nothing lies where any copy lies, and a concatenation of such copies copies them.</summary>
+    [Fact]
+    public void CopiesThatPlaceNothingAreCopiedByTheirConcatenation()
+    {
+        DTypeArena types = new DTypeArena();
+        DType i64 = types.Primitive(PType.I64, Nullability.NonNullable);
+        DType schema = types.Struct(["a", "b"], [i64, i64], Nullability.NonNullable);
+        using ScanContext scan = new ScanContext(TestEncodings.Ids);
+        CanonicalArena keep = scan.Canonical;
+        CanonicalArena source = new CanonicalArena();
+
+        const int Rows = 1024;
+        int[] parts = new int[2];
+        for (int p = 0; p < 2; p++)
+        {
+            int a = Primitive(source, i64, Rows, i => i);
+            int b = Primitive(source, i64, Rows, i => -i);
+            parts[p] = keep.CopyFrom(source, source.AddStruct(schema, Rows, Validity.NonNullable, [a, b]));
+            source.Reset();
+        }
+
+        CanonicalNode whole = keep.GetNode(CanonicalConcat.Concat(scan.Decode, schema, 2 * Rows, parts));
+        CanonicalNode leaf = keep.GetNode(whole.GetFieldIndex(0));
+        CanonicalNode firstLeaf = keep.GetNode(keep.GetNode(parts[0]).GetFieldIndex(0));
+        Assert.False(System.Runtime.CompilerServices.Unsafe.AreSame(
+            ref System.Runtime.InteropServices.MemoryMarshal.GetReference(leaf.Values.Span),
+            ref System.Runtime.InteropServices.MemoryMarshal.GetReference(firstLeaf.Values.Span)));
+        Assert.Equal(Rows - 1, ReadI64(leaf, (2 * Rows) - 1));
     }
 
     private static int Primitive(
