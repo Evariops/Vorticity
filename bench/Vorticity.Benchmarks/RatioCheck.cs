@@ -540,6 +540,9 @@ internal static class RatioCheck
     /// <summary>How many warm-up iterations each axis got, for the report.</summary>
     private static readonly Dictionary<string, int> Warmed = [];
 
+    /// <summary>The file the gate's axes read, which the canary reads too.</summary>
+    internal static string GateFile => Corpus.Dataset("VORTICITY_BENCH_DATA", "containers/zoned_many_zones_nulls");
+
     /// <summary>Runs the selected axes and reports.</summary>
     /// <param name="only">
     /// Substrings selecting axes by name; empty runs all of them. A kernel change touches one axis
@@ -584,7 +587,7 @@ internal static class RatioCheck
             return 2;
         }
 
-        string path = Corpus.Dataset("VORTICITY_BENCH_DATA", "containers/zoned_many_zones_nulls");
+        string path = GateFile;
 
         // THE GATE REFUSES A FILE OF ANOTHER SHAPE rather than deriving one.
         // The classes that only report can adapt to whatever file they are given; these thirteen
@@ -662,13 +665,32 @@ internal static class RatioCheck
                 return 2;
             }
 
-            return onePass
-                ? await PassOnceAsync(path, axes).ConfigureAwait(false)
-                : recalibrate > 0 && rebaseFrom is not null
-                    ? await CarryAsync(axes, recalibrate, rebaseFrom).ConfigureAwait(false)
-                : recalibrate > 0
-                    ? await RecalibrateAsync(axes, recalibrate, rebase, abSame).ConfigureAwait(false)
-                    : await CheckAsync(path, axes).ConfigureAwait(false);
+            if (onePass)
+            {
+                return await PassOnceAsync(path, axes).ConfigureAwait(false);
+            }
+
+            // A table is printed only from a machine in the state it is set for: the passes are not run on one that is not.
+            if (recalibrate > 0)
+            {
+                Canary.Reading before = await Canary.ReadAsync(path).ConfigureAwait(false);
+                Console.Out.WriteLine(before.Line("before"));
+                if (before.OutOfState)
+                {
+                    Console.Error.WriteLine(
+                        "REFUSED: the canary says the machine is not in the state the tables are set in, and a table " +
+                        "measured now would carry that state into every reference. Recalibrate on a quiet machine.");
+                    await GateLedger.AppendAsync("ratio", rebaseFrom is null ? "recalibrate" : "carry", Canary.NotInState, before, null, [])
+                        .ConfigureAwait(false);
+                    return Canary.NotInState;
+                }
+
+                return rebaseFrom is not null
+                    ? await CarryAsync(path, axes, recalibrate, rebaseFrom, before).ConfigureAwait(false)
+                    : await RecalibrateAsync(path, axes, recalibrate, rebase, abSame, before).ConfigureAwait(false);
+            }
+
+            return await CheckAsync(path, axes).ConfigureAwait(false);
         }
         finally
         {
@@ -716,6 +738,14 @@ internal static class RatioCheck
                 "(`--ratio-check --recalibrate 3 --rebase`) and record its fingerprint, or restore the " +
                 "binary the references name.");
             return 2;
+        }
+
+        // The machine's state, read before anything is timed: a reading out of its tolerance leaves the verdicts printed
+        // and the exit its own.
+        Canary.Reading before = held ? await Canary.ReadAsync(path).ConfigureAwait(false) : default;
+        if (held)
+        {
+            Console.Out.WriteLine(before.Line("before"));
         }
 
         Console.Out.WriteLine(
@@ -840,7 +870,30 @@ internal static class RatioCheck
             await ResultsPage.WriteAsync(Page, [("in-process", Section(measured, running))]).ConfigureAwait(false);
         }
 
-        return over == 0 ? 0 : 1;
+        if (!held)
+        {
+            return over == 0 ? 0 : 1;
+        }
+
+        // A red is read again against the machine: the canary once more, after the axes.
+        Canary.Reading? after = over > 0 ? await Canary.ReadAsync(path).ConfigureAwait(false) : null;
+        if (after is { } read)
+        {
+            Console.Out.WriteLine(read.Line("after"));
+        }
+
+        int exit = over == 0 ? 0 : 1;
+        if (before.OutOfState || after?.OutOfState == true)
+        {
+            Console.Out.WriteLine(
+                "MACHINE NOT IN STATE: the canary strayed past its tolerance, so these verdicts say as much about the " +
+                "machine as about the code. Run the gate again on a quiet machine before believing them.");
+            exit = Canary.NotInState;
+        }
+
+        await GateLedger.AppendAsync("ratio", "check", exit, before, after, measured.Select(m => (m.Axis, m.Measured.Ratio.Median)))
+            .ConfigureAwait(false);
+        return exit;
     }
 
     /// <summary>The axes that compare one reader with the other, for the page's <c>in-process</c> section.</summary>
@@ -904,7 +957,7 @@ internal static class RatioCheck
     /// also pass its own gate would be a ratchet setting itself.
     /// </remarks>
     private static async Task<int> RecalibrateAsync(
-        Axis[] axes, int passes, bool rebase, bool abSame)
+        string path, Axis[] axes, int passes, bool rebase, bool abSame, Canary.Reading before)
     {
         Console.Out.WriteLine(
             $"RECALIBRATE: {passes} PROCESSES over {axes.Length} axis/axes. " +
@@ -938,6 +991,11 @@ internal static class RatioCheck
             {
                 return bad;
             }
+        }
+
+        if (await StateAfterAsync(path, "recalibrate", before, ratios).ConfigureAwait(false) is int notInState)
+        {
+            return notInState;
         }
 
         // A reference binary other than the one the table names is a new denominator under every
@@ -1065,7 +1123,7 @@ internal static class RatioCheck
     /// the same build of ours, so the factor is the binary's alone, and whatever the table held
     /// against our code, an axis over its ceiling or one stale under it, it still holds.
     /// </remarks>
-    private static async Task<int> CarryAsync(Axis[] axes, int passes, string from)
+    private static async Task<int> CarryAsync(string path, Axis[] axes, int passes, string from, Canary.Reading state)
     {
         if (RustReader.FingerprintOf(from) is not { } old)
         {
@@ -1095,6 +1153,11 @@ internal static class RatioCheck
             }
         }
 
+        if (await StateAfterAsync(path, "carry", state, after).ConfigureAwait(false) is int notInState)
+        {
+            return notInState;
+        }
+
         foreach (Axis axis in axes)
         {
             List<double> seen = after[axis.Name];
@@ -1122,6 +1185,28 @@ internal static class RatioCheck
             $"\nPaste alongside it, into RatioCheck.CalibratedShim:\n" +
             $"    private static readonly string? CalibratedShim = \"{RustReader.Fingerprint ?? "unknown"}\";");
         return 0;
+    }
+
+    /// <summary>
+    /// Reads the canary once the passes of a recalibration or a carry are in, registers the run, and returns
+    /// <see cref="Canary.NotInState"/> when the machine strayed, for the table not to be printed; null when it may be.
+    /// </summary>
+    private static async Task<int?> StateAfterAsync(
+        string path, string mode, Canary.Reading before, Dictionary<string, List<double>> ratios)
+    {
+        Canary.Reading after = await Canary.ReadAsync(path).ConfigureAwait(false);
+        Console.Out.WriteLine(after.Line("after"));
+        int? exit = after.OutOfState ? Canary.NotInState : null;
+        await GateLedger.AppendAsync(
+            "ratio", mode, exit ?? 0, before, after, ratios.Select(r => (r.Key, r.Value.Max()))).ConfigureAwait(false);
+        if (exit is not null)
+        {
+            Console.Error.WriteLine(
+                "REFUSED: the canary strayed past its tolerance while the passes ran, so no table is printed: its " +
+                "references would carry the machine's state. Recalibrate on a quiet machine.");
+        }
+
+        return exit;
     }
 
     /// <summary>Runs one recalibration pass in a CHILD PROCESS and folds its result in.</summary>

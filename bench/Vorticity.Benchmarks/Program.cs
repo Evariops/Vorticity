@@ -26,6 +26,9 @@
 // is under a percent instead of most of the measurement; `-- --throughput --check` turns it into
 // the same kind of gate, per encoding. That is where the largest measured gaps in this repository
 // live, and until the gate existed nothing defended them.
+//
+// `-- --canary [N]` reads the gates' canary N times, ten by default, one process each, and prints the
+// standard and the tolerance to record in Canary.cs. See Canary.cs for what the canary is.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -69,6 +72,13 @@ internal static class Program
         if (args.Length > 0 && args[0] == "--ffi-check")
         {
             return await FfiCheck(args[1..]).ConfigureAwait(false);
+        }
+
+        // `--canary [N]` reads the gates' canary N times, one process each, and prints the standard to record.
+        if (args.Length > 0 && args[0] == "--canary")
+        {
+            int readings = args.Length > 1 && int.TryParse(args[1], CultureInfo.InvariantCulture, out int count) && count > 0 ? count : 10;
+            return await Canary.MeasureAsync(RatioCheck.GateFile, readings).ConfigureAwait(false);
         }
 
         // `--scenario` is one scenario in this process, for `--report` to spawn and time. It prints

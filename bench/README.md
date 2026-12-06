@@ -263,6 +263,33 @@ that is green unpinned reports several axes over their ceiling with the pin, `fu
 `bench/ab.sh` pins on purpose and says why: both of its sides are the same runtime, and the pin
 removes a JIT difference between them. A ratio against native code is the opposite case.
 
+### The canary, and the register of runs
+
+A gate cannot tell a regression from a machine that slows our side alone. After a restart on 2026-12-05, 43 of 61 take
+lines and 16 of 24 ratio axes read over their references, on encodings no change had touched, and the tree from before
+the change suspected read its references again a few hours later. A machine slower as a whole slows both readers and
+leaves the ratios as they were, so timing the reference alone would not have seen it.
+
+The canary is the gate's own binary as it stood at one commit (`Canary.Commit`), published once with its runtime into
+`~/.local/share/vorticity/canary/<commit>/` by `bench/canary.sh build`. It times the `full scan` axis against the
+reference, as a recalibration pass does, and its ratio is held to a standard recorded under each reference binary
+(`Canary.Standards`). It does not change with the code under test, and it runs on the machine as it is.
+
+Every gate that judges reads it before timing anything, and once more after when its verdict is red. `--recalibrate` and
+`--rebase-from` read it before and after their passes. A reading past its tolerance prints `MACHINE NOT IN STATE`:
+a check still prints its verdicts and exits 3, and a recalibration prints no table. With no kept binary or no standard
+under the running reference binary, the canary says so and the gate judges as before.
+
+The standard is measured, not chosen: `-- --canary 10` reads the canary ten times, one process each, and prints the
+median and the largest share by which a reading strayed from it, to record with the date and the load. Readings taken at
+different hours of a quiet day give a tolerance a gate will meet; one sitting gives a narrower one. A new reference
+binary takes a new standard, measured in the same sitting as its carry, and the kept binary is published again only when
+`tools/vxbench-rs/src` changes.
+
+Each run of a gate adds a line to `~/.cache/vorticity/gates/runs.tsv`: the time, the gate and its mode, the exit, the
+commit and the tree of `src/` measured, the reference binary, the load, the canary before and after, and every line's
+ratio. A number read once is read again there rather than measured again.
+
 ### `--throughput [family…] [--check]`
 
 This reads the per-encoding corpus at a million rows per file, where the fixed open-and-walk cost is
