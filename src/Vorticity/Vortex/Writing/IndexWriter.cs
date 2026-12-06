@@ -1512,7 +1512,7 @@ internal sealed class IndexWriter : IDisposable
     /// chunks column by column closes each column's as the column is emitted, in the slots' order, as
     /// <see cref="CloseChunkAsync(int, int, long, long, CancellationToken)"/> closes them all.
     /// </summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder))]
     internal async ValueTask CloseChunkAsync(int slot, int firstBlock, int blocks, long firstRow, long rows, CancellationToken cancellationToken)
     {
         foreach (IndexBuilder builder in _builders[slot])
@@ -1522,7 +1522,7 @@ internal sealed class IndexWriter : IDisposable
         }
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder))]
     internal async ValueTask CloseChunkAsync(int firstBlock, int blocks, long firstRow, long rows, CancellationToken cancellationToken)
     {
         foreach (List<IndexBuilder> builders in _builders)

@@ -6,10 +6,51 @@ namespace MustNotCompile;
 /// <summary>The ways of starting work beside the caller that the library bans, each overload used once.</summary>
 internal static class WorkBeside
 {
+    /// <summary>
+    /// Every member of the pool but the one the frames <c>KeptAsyncMethodBuilder</c> keeps queue themselves with,
+    /// <c>UnsafeQueueUserWorkItem(IThreadPoolWorkItem, bool)</c>, which <c>ExecutionShapeTests</c> holds to their file.
+    /// </summary>
     internal static void Pool()
     {
         ThreadPool.UnsafeQueueUserWorkItem(static _ => { }, null); // expect: RS0030 "Execution.Lanes"
+        ThreadPool.UnsafeQueueUserWorkItem(static (int _) => { }, 0, preferLocal: true); // expect: RS0030 "Execution.Lanes"
         ThreadPool.QueueUserWorkItem(static _ => { }); // expect: RS0030 "Execution.Lanes"
+        ThreadPool.QueueUserWorkItem(static _ => { }, null); // expect: RS0030 "Execution.Lanes"
+        ThreadPool.QueueUserWorkItem(static (int _) => { }, 0, preferLocal: true); // expect: RS0030 "Execution.Lanes"
+    }
+
+    internal static void PoolWaits(WaitHandle handle)
+    {
+        _ = ThreadPool.RegisterWaitForSingleObject(handle, static (_, _) => { }, null, 0, true); // expect: RS0030 "Execution.Lanes"
+        _ = ThreadPool.RegisterWaitForSingleObject(handle, static (_, _) => { }, null, 0L, true); // expect: RS0030 "Execution.Lanes"
+        _ = ThreadPool.RegisterWaitForSingleObject(handle, static (_, _) => { }, null, System.TimeSpan.Zero, true); // expect: RS0030 "Execution.Lanes"
+        _ = ThreadPool.RegisterWaitForSingleObject(handle, static (_, _) => { }, null, 0u, true); // expect: RS0030 "Execution.Lanes"
+        _ = ThreadPool.UnsafeRegisterWaitForSingleObject(handle, static (_, _) => { }, null, 0, true); // expect: RS0030 "Execution.Lanes"
+        _ = ThreadPool.UnsafeRegisterWaitForSingleObject(handle, static (_, _) => { }, null, 0L, true); // expect: RS0030 "Execution.Lanes"
+        _ = ThreadPool.UnsafeRegisterWaitForSingleObject(handle, static (_, _) => { }, null, System.TimeSpan.Zero, true); // expect: RS0030 "Execution.Lanes"
+        _ = ThreadPool.UnsafeRegisterWaitForSingleObject(handle, static (_, _) => { }, null, 0u, true); // expect: RS0030 "Execution.Lanes"
+    }
+
+    internal static unsafe void PoolHandles(System.Runtime.InteropServices.SafeHandle handle)
+    {
+        if (System.OperatingSystem.IsWindows())
+        {
+            _ = ThreadPool.UnsafeQueueNativeOverlapped(null); // expect: RS0030 "Execution.Lanes"
+            _ = ThreadPool.BindHandle(handle); // expect: RS0030 "Execution.Lanes"
+            _ = ThreadPool.BindHandle(System.IntPtr.Zero); // expect: RS0030 CS0618 "ThreadPool.BindHandle(nint)"
+        }
+    }
+
+    internal static void PoolSize()
+    {
+        _ = ThreadPool.SetMinThreads(1, 1); // expect: RS0030 "Execution.Lanes"
+        _ = ThreadPool.SetMaxThreads(1, 1); // expect: RS0030 "Execution.Lanes"
+        ThreadPool.GetMinThreads(out _, out _); // expect: RS0030 "Execution.Lanes"
+        ThreadPool.GetMaxThreads(out _, out _); // expect: RS0030 "Execution.Lanes"
+        ThreadPool.GetAvailableThreads(out _, out _); // expect: RS0030 "Execution.Lanes"
+        _ = ThreadPool.ThreadCount; // expect: RS0030 "Execution.Lanes"
+        _ = ThreadPool.PendingWorkItemCount; // expect: RS0030 "Execution.Lanes"
+        _ = ThreadPool.CompletedWorkItemCount; // expect: RS0030 "Execution.Lanes"
     }
 
     internal static void Runs()
@@ -39,12 +80,5 @@ internal static class WorkBeside
         _ = new Thread(static () => { }, 0); // expect: RS0030 "creates no thread"
         _ = new Thread(static _ => { }); // expect: RS0030 "creates no thread"
         _ = new Thread(static _ => { }, 0); // expect: RS0030 "creates no thread"
-    }
-
-    private sealed class Item : IThreadPoolWorkItem // expect: RS0030 "LaneCrew"
-    {
-        public void Execute()
-        {
-        }
     }
 }

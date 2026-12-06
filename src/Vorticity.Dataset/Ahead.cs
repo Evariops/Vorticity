@@ -67,7 +67,7 @@ internal sealed class Ahead<TTurn, T> : IAsyncDisposable
 
     /// <summary>The oldest read begun, awaited, with its turn.</summary>
     /// <exception cref="InvalidOperationException">No read is ahead.</exception>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
     internal async ValueTask<(TTurn Turn, T Read)> NextAsync()
     {
         (TTurn turn, ValueTask<T> read) = Take();

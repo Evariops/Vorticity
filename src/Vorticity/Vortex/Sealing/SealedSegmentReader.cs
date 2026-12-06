@@ -395,7 +395,7 @@ internal sealed class SealedSegmentReader : ISegmentReader, IKeptRanges
     }
 
     /// <inheritdoc/>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder))]
     public async ValueTask ReadManyAsync(SegmentRequestSet requests, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(requests);

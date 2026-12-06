@@ -197,7 +197,7 @@ internal sealed class ZoneDecidedGroups(AggregationQuery query, CancellationToke
 
     public RecordBatch Current => _inner is null ? throw new InvalidOperationException("The stream has no current batch.") : _inner.Current;
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
     public async ValueTask<bool> MoveNextAsync()
     {
         _inner ??= await ZoneFinality.PlanAsync(query, cancellationToken).ConfigureAwait(false) is { } zones

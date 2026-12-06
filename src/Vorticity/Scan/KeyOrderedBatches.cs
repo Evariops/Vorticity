@@ -778,7 +778,7 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
         /// The splits cut into <paramref name="groups"/> contiguous groups, the first the caller's and each other on a lane
         /// <see cref="DecodeAsync"/> took, handed over to the group's decode.
         /// </summary>
-        [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+        [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
         private async ValueTask<int> DecodeLanesAsync(int groups, RowSelection selection)
         {
             int splits = _splits.Count;
@@ -837,7 +837,7 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
         /// Registers, reads and executes the splits in <c>[from, to)</c> in one context, reading
         /// only what the scan does not hold and waiting for what another group is reading.
         /// </summary>
-        [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+        [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
         private async ValueTask<int> DecodeGroupAsync(ScanContext context, GroupWaiter? waiter, int from, int to, RowSelection selection)
         {
             LayoutTree tree = _scan.Tree;

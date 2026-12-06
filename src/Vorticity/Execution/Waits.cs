@@ -14,7 +14,7 @@ namespace Vorticity.Execution;
 /// <remarks>
 /// Every start of work beside its caller goes through <see cref="Lanes"/>; one that waits goes through here, so that what
 /// computes and what waits are told apart by where they start. Each is a method its caller awaits, which leaves the
-/// caller's thread by <see cref="Lanes.Leave"/>, but for the upkeep of what no session owns.
+/// caller's thread by <see cref="Lanes.LeaveFromTask"/>, but for the upkeep of what no session owns.
 /// </remarks>
 internal static class Waits
 {
@@ -45,21 +45,22 @@ internal static class Waits
     /// <summary>
     /// What a read of the disk that holds its thread awaits first, to go on beside its caller on a thread of the pool and on
     /// no lane: a <c>pread</c> on macOS, whose system serves no read without waiting and ends none through a completion of
-    /// its own, as the framework's asynchronous read there runs one on a thread of the pool.
+    /// its own, as the framework's asynchronous read there runs one on a thread of the pool. For a method whose frame the
+    /// process keeps, as <see cref="Lanes.Leave"/> is.
     /// </summary>
-    internal static ConfiguredTaskAwaitable LeaveForDisk() => Lanes.Leave();
+    internal static Lanes.Departure LeaveForDisk() => Lanes.Leave();
 
     /// <summary>Starts <paramref name="work"/>, which waits on a request, beside the caller: its task.</summary>
     internal static async Task StartAsync(Func<ValueTask> work)
     {
-        await Lanes.Leave();
+        await Lanes.LeaveFromTask();
         await work().ConfigureAwait(false);
     }
 
     /// <summary>Starts <paramref name="work"/>, which waits on a request, beside the caller: its task.</summary>
     internal static async Task<T> StartAsync<T>(Func<ValueTask<T>> work)
     {
-        await Lanes.Leave();
+        await Lanes.LeaveFromTask();
         return await work().ConfigureAwait(false);
     }
 
@@ -91,7 +92,7 @@ internal static class Waits
 
     private static async Task UpkeepOfAsync<TState>(Action<TState> work, TState state, string holder)
     {
-        await Lanes.Leave();
+        await Lanes.LeaveFromTask();
         try
         {
             work(state);

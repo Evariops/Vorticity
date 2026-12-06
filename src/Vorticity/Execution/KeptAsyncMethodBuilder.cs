@@ -16,7 +16,7 @@ namespace Vorticity.Execution;
 /// <typeparam name="TResult">The method's result.</typeparam>
 /// <remarks>
 /// <para>
-/// The runtime's <see cref="PoolingAsyncValueTaskMethodBuilder{TResult}"/> keeps a frame on the thread that gives it back,
+/// The runtime's <c>PoolingAsyncValueTaskMethodBuilder&lt;TResult&gt;</c>, banned since every method went to this one, keeps a frame on the thread that gives it back,
 /// then on the processor it runs on, and finds one only on the thread or the processor that asks. A method that suspends
 /// on an asynchronous read starts on its caller's thread and ends on a thread of the pool, which gives the frame back
 /// where the next call does not look: a call in two found none, every frame of an open allocated anew, some 290 bytes
@@ -27,6 +27,13 @@ namespace Vorticity.Execution;
 /// context its caller had at each wait and resumes under it, as the runtime's frames do. The spares of a method are as
 /// many as its calls under way at once, the bound of <see cref="SpareSlots{T}"/>, and the registry of kept memory lets
 /// them go as it does every spare.
+/// </para>
+/// <para>
+/// A frame that resumes on the pool is the pool's work item itself, as the runtime queues its own frames: after
+/// <see cref="Lanes.Leave"/>, and after a <see cref="LaneSignal{T}"/>, which queues the frames it knows. Any other wait
+/// that resumes its waiter on the pool, a task completed elsewhere or the framework's own sources, knows only the
+/// frame's <see cref="KeptFrame.Resume"/> and wraps it in a work item of its own, 32 to 40 bytes a resumption, which the
+/// runtime spares only its own frames.
 /// </para>
 /// </remarks>
 internal struct KeptAsyncMethodBuilder<TResult>
@@ -108,11 +115,24 @@ internal struct KeptAsyncMethodBuilder<TResult>
         where TStateMachine : IAsyncStateMachine =>
         awaiter.OnCompleted(Frame(ref stateMachine).Resume);
 
-    /// <summary>Suspends the method on <paramref name="awaiter"/>, which flows no context of its own.</summary>
+    /// <summary>
+    /// Suspends the method on <paramref name="awaiter"/>, which flows no context of its own: a leave of the caller's thread
+    /// queues the frame itself on the pool.
+    /// </summary>
     public void AwaitUnsafeOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine)
         where TAwaiter : ICriticalNotifyCompletion
-        where TStateMachine : IAsyncStateMachine =>
-        awaiter.UnsafeOnCompleted(Frame(ref stateMachine).Resume);
+        where TStateMachine : IAsyncStateMachine
+    {
+        // The test is on a type the compiler knows for each call site, which the JIT folds away.
+        if (typeof(TAwaiter) == typeof(Lanes.Departure))
+        {
+            Frame(ref stateMachine).ResumeOnPool();
+        }
+        else
+        {
+            awaiter.UnsafeOnCompleted(Frame(ref stateMachine).Resume);
+        }
+    }
 
     /// <summary>The call's frame, taken at its first wait, and the context it resumes under after this one.</summary>
     private KeptFrame<TResult, TStateMachine> Frame<TStateMachine>(ref TStateMachine stateMachine)
@@ -175,9 +195,18 @@ internal struct KeptAsyncMethodBuilder
         _inner.AwaitUnsafeOnCompleted(ref awaiter, ref stateMachine);
 }
 
-/// <summary>What the frames of every result share.</summary>
-internal static class KeptFrame
+/// <summary>What the frames of every result share: how a wait resumes one.</summary>
+internal abstract class KeptFrame
 {
+    /// <summary>What an awaiter calls to resume the method in line, made once a frame.</summary>
+    internal abstract Action Resume { get; }
+
+    /// <summary>
+    /// Queues the frame itself on the pool, on the queue of the thread that calls, to resume the method there: no work item
+    /// is made, as none is for the runtime's own frames.
+    /// </summary>
+    internal abstract void ResumeOnPool();
+
     /// <summary>The result of a method of none.</summary>
     internal readonly struct None
     {
@@ -189,7 +218,7 @@ internal static class KeptFrame
 /// which its caller awaits. Given back once the caller takes the result.
 /// </summary>
 /// <typeparam name="TResult">The method's result.</typeparam>
-internal abstract class KeptFrame<TResult> : IValueTaskSource<TResult>, IValueTaskSource
+internal abstract class KeptFrame<TResult> : KeptFrame, IValueTaskSource<TResult>, IValueTaskSource
 {
     // The caller resumes on the thread that ends the method, as the runtime's frames resume theirs.
     private ManualResetValueTaskSourceCore<TResult> _core;
@@ -267,11 +296,17 @@ internal abstract class KeptFrame<TResult> : IValueTaskSource<TResult>, IValueTa
 /// <summary>The frame of one async method, its state machine held in place.</summary>
 /// <typeparam name="TResult">The method's result.</typeparam>
 /// <typeparam name="TStateMachine">The method's state machine.</typeparam>
-internal sealed class KeptFrame<TResult, TStateMachine> : KeptFrame<TResult>
+/// <remarks>
+/// The one work item of the pool the library writes by hand, and the one place it queues work there itself: the pool runs
+/// the frame as it runs the runtime's own, with nothing made around it.
+/// </remarks>
+internal sealed class KeptFrame<TResult, TStateMachine> : KeptFrame<TResult>, IThreadPoolWorkItem
     where TStateMachine : IAsyncStateMachine
 {
     private static readonly ContextCallback ResumeUnder = static frame =>
         Unsafe.As<KeptFrame<TResult, TStateMachine>>(frame!).StateMachine.MoveNext();
+
+    private readonly Action _resume;
 
     /// <summary>The method's state, which runs in place.</summary>
     internal TStateMachine StateMachine = default!;
@@ -279,10 +314,16 @@ internal sealed class KeptFrame<TResult, TStateMachine> : KeptFrame<TResult>
     /// <summary>The context the method had at its last wait, which it resumes under; null where its flow was suppressed.</summary>
     internal ExecutionContext? Context;
 
-    private KeptFrame() => Resume = MoveNext;
+    private KeptFrame() => _resume = MoveNext;
 
-    /// <summary>What an awaiter calls to resume the method, made once a frame.</summary>
-    internal Action Resume { get; }
+    /// <inheritdoc/>
+    internal override Action Resume => _resume;
+
+    /// <inheritdoc/>
+    internal override void ResumeOnPool() => ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: true);
+
+    /// <inheritdoc/>
+    void IThreadPoolWorkItem.Execute() => MoveNext();
 
     /// <summary>A frame of the method's spares, or a new one: each was reset as it was given back.</summary>
     internal static KeptFrame<TResult, TStateMachine> Take() =>

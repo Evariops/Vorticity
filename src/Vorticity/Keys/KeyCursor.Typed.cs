@@ -229,7 +229,7 @@ namespace Vorticity
                 : _walker;
 
         /// <summary>Awaits a move, and marks the cursor unpositioned when the move does not complete.</summary>
-        [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+        [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
         private async ValueTask<bool> MoveAsync(ValueTask<bool> move)
         {
             try

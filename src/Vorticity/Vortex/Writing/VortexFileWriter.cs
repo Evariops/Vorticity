@@ -1834,7 +1834,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     /// emission that reads it, and the call waits for those emissions rather than for the flights alone: the chunk a flight
     /// ends is emitted on its lanes after the flight lands, from the block's records.
     /// </remarks>
-    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder))]
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder))]
     private async ValueTask WriteInBlocksAsync(CanonicalArena arena, int root, int rows, CancellationToken cancellationToken)
     {
         int block = _stagedRows;
@@ -3320,7 +3320,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     /// The merge and the writer took turns on one thread: at degree 14, the merge's thread spent 46 % of the job's processor
     /// time, and every block the writer's lanes ingested waited for it.
     /// </remarks>
-    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder))]
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder))]
     private async ValueTask FlyAsync(CancellationToken cancellationToken)
     {
         Staging staging = _staging!;
@@ -3408,7 +3408,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     /// <see cref="FlyAsync"/> on the writer's line: the block admitted as the next flight and its assembly offered, then the
     /// flights up to the one <see cref="FlightDepth"/> back waited for, the entries ready run meanwhile.
     /// </summary>
-    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder))]
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder))]
     private async ValueTask FlyOnLineAsync(Staging staging, CancellationToken cancellationToken)
     {
         FlightLine line = Line;
@@ -3473,7 +3473,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     /// Waits for the rows in flight to have gone through, throwing what failed them, and keeps their staging for the rows
     /// staged after the next ones: before anything else changes the writer, a caller's declarations at the end among them.
     /// </summary>
-    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder))]
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder))]
     internal async ValueTask LandAsync()
     {
         if (_line is { } line)
@@ -3676,7 +3676,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     /// Folds one batch into the open block of every column, closing blocks as it crosses them: a
     /// batch that straddles a boundary is cut there and its leftover continues the next block.
     /// </summary>
-    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder))]
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder))]
     private async ValueTask IngestAsync(CanonicalArena arena, int rootIndex)
     {
         CanonicalNode root = arena.GetNode(rootIndex);
@@ -3711,7 +3711,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     private CountedRows? _counted;
 
     /// <summary>Folds the batch's <paramref name="rows"/> into the open block of every column and feeds the indexes, crossing the blocks.</summary>
-    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder))]
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder))]
     private async ValueTask IngestRowsAsync(CanonicalArena arena, int rows)
     {
         if (_blockRows == 0)
@@ -3770,7 +3770,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     /// column's index builders are an item of their own, its field above three bits of zero, which
     /// feeds them the batch block by block as the ingest on one thread does.
     /// </remarks>
-    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder))]
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder))]
     private async ValueTask IngestAcrossAsync(CrewPiece fan, CanonicalArena arena, int rows)
     {
         _ingestGathered = _gatherInIngest;
@@ -3819,7 +3819,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     /// (<see cref="IndexWriter.FeedKeys"/>), a group on each lane. A log's hundreds of keys, fed on the one thread that
     /// ingested their column, held every block of a merge of log records at fourteen lanes.
     /// </summary>
-    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder))]
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder))]
     private async ValueTask IngestKeysApartAsync(CrewPiece fan, IndexWriter indexes, Flight flight, int groups)
     {
         try

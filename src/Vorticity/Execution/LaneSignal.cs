@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Threading.Tasks.Sources;
@@ -21,10 +22,17 @@ namespace Vorticity.Execution;
 /// on that thread first. Run inside the close, the owner's flow, and the code of whoever consumes it, held the loop on its
 /// stack until its next await: the work queued meanwhile waited for it.
 /// </para>
+/// <para>
+/// A waiter whose frame the process keeps (<see cref="KeptAsyncMethodBuilder"/>) is queued on the pool as its frame, by
+/// the close (<see cref="KeptFrame.ResumeOnPool"/>). Left to the core, which runs a continuation on the pool by wrapping it
+/// in a work item of 32 bytes unless it is the runtime's own frame, every wait of such a waiter that suspended allocated.
+/// </para>
 /// </remarks>
 /// <typeparam name="T">What a close carries to the waiter.</typeparam>
 internal sealed class LaneSignal<T> : IValueTaskSource<T>, IValueTaskSource
 {
+    private static readonly Action<object?> ResumeFrame = static frame => Unsafe.As<KeptFrame>(frame!).ResumeOnPool();
+
     private ManualResetValueTaskSourceCore<T> _core;
     private Exception? _failure;
     private Ending? _ending;
@@ -74,14 +82,53 @@ internal sealed class LaneSignal<T> : IValueTaskSource<T>, IValueTaskSource
     ValueTaskSourceStatus IValueTaskSource<T>.GetStatus(short token) => _core.GetStatus(token);
 
     void IValueTaskSource<T>.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
-        _core.OnCompleted(continuation, state, token, flags);
+        OnCompleted(continuation, state, token, flags);
 
     void IValueTaskSource.GetResult(short token) => _core.GetResult(token);
 
     ValueTaskSourceStatus IValueTaskSource.GetStatus(short token) => _core.GetStatus(token);
 
     void IValueTaskSource.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
+        OnCompleted(continuation, state, token, flags);
+
+    /// <summary>
+    /// Registers the waiter of the cycle open now. A frame the process keeps is resumed by the close, which queues it on the
+    /// pool and goes on; any other waiter is run on the pool by the core, the runtime's frames queued as they are.
+    /// </summary>
+    /// <remarks>
+    /// An awaiter of a value task hands a frame's <see cref="KeptFrame.Resume"/> as the state its continuation invokes; that
+    /// frame queued is that frame resumed, under the context the frame took at its wait. A waiter whose awaiter asks for its
+    /// synchronization context, or its scheduler, where one is set goes to the core, which resumes it there.
+    /// </remarks>
+    private void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+    {
+        if (state is Action { Target: KeptFrame frame } resume
+            && ReferenceEquals(resume, frame.Resume)
+            && ((flags & ValueTaskSourceOnCompletedFlags.UseSchedulingContext) == 0 || !SchedulingContextIsSet()))
+        {
+            if (_core.GetStatus(token) != ValueTaskSourceStatus.Pending)
+            {
+                // Closed since the awaiter looked: the frame goes on the pool now, as the core would queue it.
+                frame.ResumeOnPool();
+                return;
+            }
+
+            // In line, the core calls the queuing of the frame from inside the close, which returns at once.
+            _core.RunContinuationsAsynchronously = false;
+            _core.OnCompleted(ResumeFrame, frame, token, ValueTaskSourceOnCompletedFlags.None);
+            return;
+        }
+
+        _core.RunContinuationsAsynchronously = true;
         _core.OnCompleted(continuation, state, token, flags);
+    }
+
+    /// <summary>Whether the core would resume a waiter that asks for its scheduling context on that context rather than on the pool.</summary>
+    private static bool SchedulingContextIsSet()
+    {
+        SynchronizationContext? context = SynchronizationContext.Current;
+        return (context is not null && context.GetType() != typeof(SynchronizationContext)) || TaskScheduler.Current != TaskScheduler.Default;
+    }
 
     /// <summary>The close of a cycle as a waiter that gave up its value sees it: closed, whatever it carries.</summary>
     private sealed class Ending(LaneSignal<T> signal) : IValueTaskSource
@@ -92,6 +139,6 @@ internal sealed class LaneSignal<T> : IValueTaskSource<T>, IValueTaskSource
             signal._core.GetStatus(token) == ValueTaskSourceStatus.Pending ? ValueTaskSourceStatus.Pending : ValueTaskSourceStatus.Succeeded;
 
         public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
-            signal._core.OnCompleted(continuation, state, token, flags);
+            signal.OnCompleted(continuation, state, token, flags);
     }
 }

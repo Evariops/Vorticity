@@ -58,7 +58,7 @@ public sealed partial class VortexFileWriter
     /// own order, the column's chunk after next for a column that gathers, the next for one chunked with the file, so that
     /// the file is the same bytes at any degree.
     /// </remarks>
-    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder))]
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder))]
     private async ValueTask EmitApartAsync(CanonicalArena arena, int rootIndex, long rows, int blocks, CancellationToken cancellationToken)
     {
         int firstBlock = _emittedBlocks;

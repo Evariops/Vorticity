@@ -446,7 +446,7 @@ internal sealed class PendingObject : IAsyncDisposable
     /// </summary>
     private async Task<(PutOutcome Outcome, long StoredLength)> PutStreamedAsync(PipeReader content)
     {
-        await Execution.Lanes.Leave();
+        await Execution.Lanes.LeaveFromTask();
         PutCondition condition = SealedObjectStore.TryUid(_key, out _) ? PutCondition.None : PutCondition.IfAbsent;
         if (_store is SealedObjectStore sealedStore)
         {
