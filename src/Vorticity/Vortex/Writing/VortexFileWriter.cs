@@ -1815,12 +1815,18 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
 
     /// <summary>
     /// Takes a call of a block or more a block at a time, as a merge hands its writer its blocks: the rows staged before it
-    /// completed to a block from the call's first rows, copied in; then each whole block of the call, held where it lies in the
-    /// caller's arena and copied as its block is assembled, by a loop of the writer's crew when it has lanes; and the rows past
-    /// the last whole block staged for the next call. Every cut is made in the caller's arena before a block flies: the
-    /// assemblies read it, and a slice made meanwhile would grow it under them. The call returns once every block landed, so
-    /// that the caller may reset its arena.
+    /// completed to a block from the call's first rows, copied in; then each whole block of the call, lent where it lies in the
+    /// caller's arena and assembled there, its records over the caller's buffers, by a loop of the writer's crew when it has
+    /// lanes; and the rows past the last whole block staged for the next call. Every cut is made in the caller's arena before a
+    /// block flies: the assemblies read it, and a slice made meanwhile would grow it under them. The call returns once every
+    /// block landed and the chunks they ended were emitted, so that the caller may reset its arena.
     /// </summary>
+    /// <remarks>
+    /// Each whole block was copied as it was assembled, its texts compacted, then copied again by the emission of its chunk:
+    /// 30 % of the write of a table of mixed columns, for the same bytes out (2026-12-06). Lent, a block is copied once, by the
+    /// emission that reads it, and the call waits for those emissions rather than for the flights alone: the chunk a flight
+    /// ends is emitted on its lanes after the flight lands, from the block's records.
+    /// </remarks>
     [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask WriteInBlocksAsync(CanonicalArena arena, int root, int rows, CancellationToken cancellationToken)
     {
@@ -1838,6 +1844,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
                 blocks[b] = CanonicalSlice.SliceAcross(arena, arena, root, head + (b * block), block);
             }
 
+            bool lent = false;
             try
             {
                 if (headNode >= 0 && Stage(arena, headNode, head).Rows >= block)
@@ -1849,6 +1856,8 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
                 {
                     Staging staging = StagingOf();
                     staging.Parts.Add(new StagedPart(arena, blocks[b], 0, block, -1));
+                    staging.Lent = true;
+                    lent = true;
                     staging.Rows = block;
                     staging.Bytes = arena.NamedBytes(blocks[b]);
                     Interlocked.Add(ref _decodedBytes, staging.Bytes);
@@ -1868,6 +1877,12 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
             }
 
             await LandAsync().ConfigureAwait(false);
+
+            // The chunks the lent blocks ended are emitted from the caller's buffers: out, before the caller takes them back.
+            if (lent)
+            {
+                await LandEmissionsAsync(cancellationToken).ConfigureAwait(false);
+            }
         }
         finally
         {
@@ -2726,6 +2741,24 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     /// </summary>
     private int Assemble(Staging staging)
     {
+        // A block its caller lends, one part cut where its rows lie: assembled where they lie, as records of the staging's
+        // arena over the caller's buffers, which the caller keeps until the block's chunk is emitted (WriteInBlocksAsync).
+        if (staging.Lent)
+        {
+            staging.Lent = false;
+            List<StagedPart> lent = staging.Parts;
+            if (lent.Count == 1 && lent[0].Source is { } source && !_mayShareChildren && RunsHeld(staging) is null)
+            {
+                StagedPart part = lent[0];
+                CanonicalArena into = staging.Context.Canonical;
+                int where = into.DecodedTree(CanonicalSlice.SliceAcross(source, into, part.Root, part.Row, part.Rows));
+                staging.Gathers = false;
+                lent.Clear();
+                Ledger?.Release(staging, ref staging.FirstRun);
+                return where;
+            }
+        }
+
         // Runs still in a merge's inputs: each column gathered run after run from the inputs' batches, in one pass. Which
         // variant columns' rows are taken from what the inputs took of them is decided first: it decides what is gathered
         // of their values.
@@ -3528,6 +3561,12 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
 
         /// <summary>The number its first run kept in a merge's input took in the merge's ledger, -1 while it keeps none.</summary>
         internal long FirstRun = -1;
+
+        /// <summary>
+        /// Whether its one part is rows its caller lends, cut where they lie, which the caller keeps until the block's emissions
+        /// land (<see cref="WriteInBlocksAsync"/>): assembled where they lie rather than copied.
+        /// </summary>
+        internal bool Lent;
 
         /// <summary>The unit that assembles its block, kept from one block to the next.</summary>
         internal AssemblyUnit? Assembly;
