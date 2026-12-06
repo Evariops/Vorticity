@@ -203,9 +203,11 @@ internal static class ArrayBlobWriter
             return Held(arena.NamedBytes(nodeIndex));
         }
 
+        // One walk of the views for both sizes, where asking each walked them, and the bytes they name twice.
         long views = (long)node.Length * ViewSize;
-        long values = arena.NamedDataBytes(nodeIndex) + ((long)node.Length * CanonicalSupport.MaxInlineViewLength);
-        return Held(views) + Held(values) + Held(arena.NamedBytes(nodeIndex) - views - arena.NamedDataBytes(nodeIndex));
+        (long named, long data) = arena.NamedAndDataBytes(nodeIndex);
+        long values = data + ((long)node.Length * CanonicalSupport.MaxInlineViewLength);
+        return Held(views) + Held(values) + Held(named - views - data);
     }
 
     /// <summary>

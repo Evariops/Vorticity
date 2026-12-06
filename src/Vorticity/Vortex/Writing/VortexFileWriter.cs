@@ -1938,13 +1938,20 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
 
         await UnstageAsync(cancellationToken).ConfigureAwait(false);
 
-        // Rows that go out without waiting: what they weigh decoded, which the rows staged count as they are staged.
-        Interlocked.Add(ref _decodedBytes, arena.NamedBytes(root));
-        await WriteDecodedAsync(arena, root, rows, seal, cancellationToken).ConfigureAwait(false);
+        // Rows that go out without waiting: what they weigh decoded, which the rows staged count as they are staged. Sized
+        // once: the size walks every view of the rows' texts, and the write below asks it again.
+        long named = arena.NamedBytes(root);
+        Interlocked.Add(ref _decodedBytes, named);
+        await WriteDecodedAsync(arena, root, rows, seal, cancellationToken, named).ConfigureAwait(false);
     }
 
     /// <summary><see cref="WriteCoreAsync"/> for rows checked against the schema and decoded, which go out now or wait in transit.</summary>
-    private async ValueTask WriteDecodedAsync(CanonicalArena arena, int root, int rows, bool seal, CancellationToken cancellationToken)
+    /// <remarks>
+    /// A batch of a list of texts was sized twice, once for the bytes the writer counts and once for whether it goes out
+    /// where it lies: each a walk of every view, 11 % of its write each (2026-12-06). The caller that sized it passes the
+    /// bytes its rows name (<see cref="CanonicalArena.NamedBytes"/>) as <paramref name="named"/>, -1 otherwise.
+    /// </remarks>
+    private async ValueTask WriteDecodedAsync(CanonicalArena arena, int root, int rows, bool seal, CancellationToken cancellationToken, long named = -1)
     {
         if (_rowBlock == 0)
         {
@@ -1964,7 +1971,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         long gathered = _gatheredBytes > 0 && rows >= _rowBlock ? GatheredChunkRows(arena, root, rows) : long.MaxValue;
         if ((_automaticChunks && !(seal && _pending.Count == 0 && rows % _rowBlock == 0)) || gathered < rows)
         {
-            (long widest, long total) = _automaticChunks ? ColumnBytes(arena, root) : (0, 0);
+            (long widest, long total) = _automaticChunks ? ColumnBytes(arena, root, named) : (0, 0);
             long chunk = _automaticChunks ? Math.Min(AutomaticChunkRows(widest, total, rows), gathered) : gathered;
             await WriteInChunksAsync(arena, root, rows, chunk, cancellationToken).ConfigureAwait(false);
             while (seal && _pendingRows >= _rowBlock)
@@ -1982,7 +1989,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         // Nothing pending and already big enough: write it where it lies, with no transit copy.
         if (_pending.Count == 0 &&
             rows >= _rowBlock &&
-            (seal || arena.NamedBytes(root) >= _blockBytes) &&
+            (seal || (named >= 0 ? named : arena.NamedBytes(root)) >= _blockBytes) &&
             rows % _rowBlock == 0)
         {
             await EmitChunkAsync(arena, root, rows, cancellationToken).ConfigureAwait(false);
@@ -2187,11 +2194,14 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     /// of a text column, the bytes its rows name, since a batch cut from a larger one keeps that
     /// one's whole heap and would otherwise be sized as holding it.
     /// </summary>
-    private (long Widest, long Total) ColumnBytes(CanonicalArena arena, int root)
+    /// <param name="arena">The arena holding the rows.</param>
+    /// <param name="root">The rows' node.</param>
+    /// <param name="named">The bytes the rows name when the caller sized them already; -1 when it did not.</param>
+    private (long Widest, long Total) ColumnBytes(CanonicalArena arena, int root, long named = -1)
     {
         if (!_isTabular)
         {
-            long bytes = arena.NamedBytes(root);
+            long bytes = named >= 0 ? named : arena.NamedBytes(root);
             return (bytes, bytes);
         }
 
