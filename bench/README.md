@@ -275,8 +275,12 @@ The canary is the gate's own binary as it stood at one commit (`Canary.Commit`),
 reference, as a recalibration pass does, and its ratio is held to a standard recorded under each reference binary
 (`Canary.Standards`). It does not change with the code under test, and it runs on the machine as it is.
 
+A reading also names the busiest other process, and one past half a core marks the machine busy, as `bench/duckdb.sh`
+does. A ratio does not see a machine shared: with builds running beside a gate at a load of 15 to 21, the canary read
+within 0.7 % of its standard while one axis went 22 % over its ceiling and others 16 % under (2026-12-06).
+
 Every gate that judges reads it before timing anything, and once more after when its verdict is red. `--recalibrate` and
-`--rebase-from` read it before and after their passes. A reading past its tolerance prints `MACHINE NOT IN STATE`:
+`--rebase-from` read it before and after their passes. A reading past its tolerance, or a busy machine, prints `MACHINE NOT IN STATE`:
 a check still prints its verdicts and exits 3, and a recalibration prints no table. With no kept binary or no standard
 under the running reference binary, the canary says so and the gate judges as before.
 

@@ -28,6 +28,10 @@ namespace Vorticity.Benchmarks;
 /// Its runtime is published with it: a binary that took the runtime installed would move with a patch of the SDK.
 /// </para>
 /// <para>
+/// The ratio does not see a machine shared, a build beside the gate slowing both readers alike, so a reading also names
+/// the busiest other process, and one past <see cref="BusyCores"/> puts the machine out of state whatever the ratio says.
+/// </para>
+/// <para>
 /// It reads before a gate judges, and once more after only when the verdict is red or a table is about to be printed. A
 /// state that raised our ratios cannot make a red green, but nothing shows that no state lowers them, so the reading
 /// before is never skipped. A reading out of its tolerance leaves the verdicts printed and exits with
@@ -52,6 +56,9 @@ internal static class Canary
     /// </summary>
     private static readonly Dictionary<string, (double Standard, double Tolerance)> Standards = new(StringComparer.Ordinal)
     {
+        // 2026-12-06, the M4 Pro: 20 processes in two sittings, 10 at 16:14 under a load of 4.5 to 6.4 and 10 at 17:15
+        // under 2.8 to 3.0, from 0.4068 to 0.4384.
+        ["ce29a58870e3"] = (0.4193, 0.0457),
     };
 
     /// <summary>Where the kept binary lives: outside the tree, where no clean of it reaches.</summary>
@@ -62,25 +69,46 @@ internal static class Canary
     internal static string Binary =>
         Path.Combine(Directory, OperatingSystem.IsWindows() ? "Vorticity.Benchmarks.exe" : "Vorticity.Benchmarks");
 
+    /// <summary>
+    /// The share of a core another process may take while the gate measures: more, and the machine is busy. A build beside a
+    /// gate, at a load of 15 to 21, left the canary's ratio within 0.7 % of its standard while it pushed one axis 22 % over
+    /// and pulled others 16 % under (2026-12-06): a ratio does not see a machine shared, a process list does.
+    /// `bench/duckdb.sh` holds a row back on the same half core.
+    /// </summary>
+    private const double BusyCores = 0.5;
+
     /// <summary>What one reading found.</summary>
     /// <param name="Ratio">The ratio the kept binary read, or null when it could not read one.</param>
     /// <param name="Standard">The standard under the running reference binary, or null when none is recorded.</param>
     /// <param name="Tolerance">The share of the standard a reading may stray by.</param>
     /// <param name="Problem">Why no ratio was read, or null.</param>
-    internal readonly record struct Reading(double? Ratio, double? Standard, double Tolerance, string? Problem)
+    /// <param name="Busiest">The busiest other process as the reading ended, and the cores it took, or null when none was read.</param>
+    internal readonly record struct Reading(double? Ratio, double? Standard, double Tolerance, string? Problem, (string Name, double Cores)? Busiest = null)
     {
-        /// <summary>Whether the reading says the machine is out of state: a ratio read, a standard recorded, and the ratio past its tolerance.</summary>
-        internal bool OutOfState => Ratio is { } ratio && Standard is { } standard && Math.Abs((ratio / standard) - 1) > Tolerance;
+        /// <summary>Whether another process took more than <see cref="BusyCores"/> as the reading ended.</summary>
+        internal bool Busy => Busiest is { Cores: > BusyCores };
+
+        /// <summary>
+        /// Whether the reading says the machine is out of state: another process busy, or a ratio read under a recorded
+        /// standard and past its tolerance.
+        /// </summary>
+        internal bool OutOfState => Busy || (Ratio is { } ratio && Standard is { } standard && Math.Abs((ratio / standard) - 1) > Tolerance);
 
         /// <summary>The reading as one line of a gate's output.</summary>
-        internal string Line(string when) =>
-            Problem is { } problem
-                ? $"  canary {when}: none, {problem}"
+        internal string Line(string when)
+        {
+            string busy = Busiest is { } other
+                ? string.Create(CultureInfo.InvariantCulture, $"; busiest other process {other.Name} at {other.Cores:F1} cores{(Busy ? ", busy" : string.Empty)}")
+                : string.Empty;
+            string verdict = OutOfState ? ": MACHINE NOT IN STATE" : ": in state";
+            return Problem is { } problem
+                ? $"  canary {when}: none, {problem}{busy}{(Busy ? verdict : string.Empty)}"
                 : Standard is not { } standard
-                    ? string.Create(CultureInfo.InvariantCulture, $"  canary {when}: {Ratio:F3}, no standard recorded under this reference binary")
+                    ? string.Create(CultureInfo.InvariantCulture, $"  canary {when}: {Ratio:F3}, no standard recorded under this reference binary{busy}{(Busy ? verdict : string.Empty)}")
                     : string.Create(
                         CultureInfo.InvariantCulture,
-                        $"  canary {when}: {Ratio:F3} against {standard:F3} ({((Ratio!.Value / standard) - 1) * 100:+0.0;-0.0}%, tolerance {Tolerance * 100:F1}%){(OutOfState ? ": MACHINE NOT IN STATE" : ": in state")}");
+                        $"  canary {when}: {Ratio:F3} against {standard:F3} ({((Ratio!.Value / standard) - 1) * 100:+0.0;-0.0}%, tolerance {Tolerance * 100:F1}%){busy}{verdict}");
+        }
     }
 
     /// <summary>Reads the machine's state, timing <see cref="Axis"/> over <paramref name="file"/> with the kept binary.</summary>
@@ -91,11 +119,61 @@ internal static class Canary
             RustReader.Fingerprint is { } running && Standards.TryGetValue(running, out var known) ? known : null;
         if (!System.IO.File.Exists(Binary))
         {
-            return new Reading(null, standard?.Standard, standard?.Tolerance ?? 0, $"no kept binary at {Binary}: bench/canary.sh build");
+            return new Reading(
+                null, standard?.Standard, standard?.Tolerance ?? 0, $"no kept binary at {Binary}: bench/canary.sh build",
+                await BusiestAsync().ConfigureAwait(false));
         }
 
         (double? ratio, string? problem) = await TimeAsync(file).ConfigureAwait(false);
-        return new Reading(ratio, standard?.Standard, standard?.Tolerance ?? 0, problem);
+        return new Reading(ratio, standard?.Standard, standard?.Tolerance ?? 0, problem, await BusiestAsync().ConfigureAwait(false));
+    }
+
+    /// <summary>The busiest process other than this one, by the share of a core `ps` gives it; null where `ps` gives nothing.</summary>
+    private static async Task<(string Name, double Cores)?> BusiestAsync()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return null;
+        }
+
+        ProcessStartInfo start = new ProcessStartInfo("ps")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        foreach (string argument in (string[])["-Ao", "pid=,pcpu=,comm="])
+        {
+            start.ArgumentList.Add(argument);
+        }
+
+        string printed;
+        try
+        {
+            using Process ps = Process.Start(start) ?? throw new InvalidOperationException("ps did not start.");
+            Task<string> output = ps.StandardOutput.ReadToEndAsync();
+            Task<string> errors = ps.StandardError.ReadToEndAsync();
+            await ps.WaitForExitAsync().ConfigureAwait(false);
+            printed = await output.ConfigureAwait(false);
+            _ = await errors.ConfigureAwait(false);
+        }
+        catch (Exception failure) when (failure is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            return null;
+        }
+
+        int self = Environment.ProcessId;
+        (string Name, double Cores)? busiest = null;
+        foreach (string line in printed.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            string[] parts = line.Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 3 && int.TryParse(parts[0], CultureInfo.InvariantCulture, out int pid) && pid != self &&
+                double.TryParse(parts[1], CultureInfo.InvariantCulture, out double percent) && percent / 100 > (busiest?.Cores ?? 0))
+            {
+                busiest = (Path.GetFileName(parts[2]), percent / 100);
+            }
+        }
+
+        return busiest;
     }
 
     /// <summary>

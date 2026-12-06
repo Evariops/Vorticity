@@ -296,7 +296,7 @@ internal static class ThroughputCheck
         if (after.OutOfState)
         {
             Console.Error.WriteLine(
-                "REFUSED: the canary strayed past its tolerance while the passes ran, so no table is printed: its " +
+                "REFUSED: the machine left its state while the passes ran, as the canary line says, so no table is printed: its " +
                 "references would carry the machine's state. Recalibrate on a quiet machine.");
             return Canary.NotInState;
         }
@@ -1746,7 +1746,7 @@ internal static class ThroughputCheck
         if (before.OutOfState || after?.OutOfState == true)
         {
             Console.Out.WriteLine(
-                "MACHINE NOT IN STATE: the canary strayed past its tolerance, so these verdicts say as much about the " +
+                "MACHINE NOT IN STATE, as the canary lines say: these verdicts say as much about the " +
                 "machine as about the code. Run the gate again on a quiet machine before believing them.");
             exit = Canary.NotInState;
         }
