@@ -232,7 +232,7 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
 
     public RecordBatch Current => _current ?? throw new InvalidOperationException("The stream has no current batch.");
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
     public async ValueTask<bool> MoveNextAsync()
     {
         long end = _query.Take == long.MaxValue ? long.MaxValue : _query.Skip + _query.Take;

@@ -221,10 +221,10 @@ internal static class Lanes
     /// </summary>
     /// <remarks>
     /// For a caller that hands lanes over round after round, such as a key-ordered read once a window: the state goes in
-    /// rather than captured, so that a static worker costs no closure or delegate, and the frame is the pool's, so that a
-    /// round costs no task. Awaited once, as every value task is.
+    /// rather than captured, so that a static worker costs no closure or delegate, and the frame is one the process keeps,
+    /// so that a round costs no task, on whatever thread it ends. Awaited once, as every value task is.
     /// </remarks>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
     internal static async ValueTask<T> RunOnAsync<TState, T>(LaneBudget lanes, long entered, TState state, Func<TState, ValueTask<T>> worker)
     {
         try
@@ -311,7 +311,7 @@ internal static class Lanes
     private static Exception Cause(Exception? kept, Exception next) =>
         kept is null || (kept is OperationCanceledException && next is not OperationCanceledException) ? next : kept;
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder))]
     private static async ValueTask ForkAsync(LaneBudget lanes, Fork fork)
     {
         for (int h = 0; h < fork.Helpers; h++)
@@ -329,7 +329,7 @@ internal static class Lanes
     }
 
     /// <summary>A helper of <paramref name="fork"/>: its items, on a lane it takes as it starts, unless none is left by then.</summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder))]
     private static async ValueTask HelpAsync(LaneBudget lanes, Fork fork)
     {
         await Leave();

@@ -362,7 +362,7 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
         Release();
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
     private async ValueTask<bool> RunAsync()
     {
         long started = Stopwatch.GetTimestamp();
@@ -516,7 +516,7 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
     }
 
     /// <summary>The next batch of the sorted rows within the window, cut where the window cuts it.</summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
     private async ValueTask<bool> NextSortedAsync()
     {
         while (true)
@@ -568,7 +568,7 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
     /// window: those the workers built as they applied them, as they come, those the core spilled built
     /// once brought back, after.
     /// </summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
     private async ValueTask<bool> NextPartAsync()
     {
         while (true)

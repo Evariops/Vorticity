@@ -80,7 +80,7 @@ public sealed class ValueEnumerator<T> : IAsyncDisposable
 
     /// <summary>Reads the next batch into values; <see cref="Current"/> is then its first.</summary>
     /// <returns>Whether there is one.</returns>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
     internal async ValueTask<bool> NextBatchAsync() => Load(await _batches.MoveNextAsync().ConfigureAwait(false));
 
     private bool Load(bool more)

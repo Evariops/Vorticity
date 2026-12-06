@@ -136,8 +136,8 @@ public sealed class ResidueTests
         // resumes on another thread gives its frame back where its next call does not look, and allocates one on some calls
         // and not on others, as the scan's steps did on macOS (2026-12-06). Each goes to a frame the process keeps, family by
         // family, the scan's first; at none, the builder is banned.
-        ("src/Vorticity/**", @"typeof\((System\.Runtime\.CompilerServices\.)?PoolingAsyncValueTaskMethodBuilder", 42),
-        ("src/Vorticity.Dataset/**", @"typeof\((System\.Runtime\.CompilerServices\.)?PoolingAsyncValueTaskMethodBuilder", 1),
+        ("src/Vorticity/**", @"typeof\((System\.Runtime\.CompilerServices\.)?PoolingAsyncValueTaskMethodBuilder", 29),
+        ("src/Vorticity.Dataset/**", @"typeof\((System\.Runtime\.CompilerServices\.)?PoolingAsyncValueTaskMethodBuilder", 0),
     ];
 
     [Fact]
