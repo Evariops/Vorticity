@@ -16,7 +16,12 @@
 #                                the requests, bytes and allocations of each query path of a
 #                                dataset of periods
 #   2. --ffi-check               ours and the reference agree on row counts, < 1 s
-#   3. --ratio-check             every ratio against the reference, key order included, ~45 s
+#   3. --ratio-check             every ratio against the reference, key order included, ~45 s,
+#                                after a canary that says whether the machine is in the state the
+#                                tables were set in (bench/Vorticity.Benchmarks/Canary.cs); out of
+#                                it, the verdicts are printed and the step exits 3
+#
+# All three run on one build made first, with no build server left running.
 #
 # WHAT IT DOES NOT RUN, and these are decisions rather than omissions:
 #
@@ -72,18 +77,28 @@ step() {
 
 echo "gate: $(git -C "$root" rev-parse --short HEAD)$(git -C "$root" diff --quiet || echo ' (dirty)')"
 
+# ONE BUILD, THEN NO BUILD SERVER. Every step after it runs with --no-build, and the compiler server
+# and the MSBuild nodes a build leaves behind are shut down first: left running, they kept the load at
+# 9 through the gate that followed (2026-12-05). -p:Measure=true is the ratchets' (half of them
+# measure allocations, which a plain `dotnet test` leaves out); it changes nothing else it builds.
+step "build" dotnet build "$root/Vorticity.slnx" -c Release -p:Measure=true -v q --nologo
+dotnet build-server shutdown > /dev/null 2>&1
+if [ ${#failed[@]} -gt 0 ]; then
+    echo "gate: the build is red, nothing else ran."
+    exit 1
+fi
+
 # One `--filter-class` per class: the flag repeats, and a comma-separated list matches nothing at
 # all (exit 5, "zero tests ran") rather than erroring, which is exactly how a gate silently stops
 # gating.
 filter=()
 for class in "${ratchets[@]}"; do filter+=(--filter-class "*$class"); done
-# -p:Measure=true: half of the ratchets measure allocations, which a plain `dotnet test` leaves out.
 step "ratchets (${#ratchets[@]} classes)" \
-    dotnet test "$root/Vorticity.slnx" -c Release -p:Measure=true "${filter[@]}"
-step "--ffi-check" dotnet run -c Release --project "$project" -- --ffi-check
-step "--ratio-check" dotnet run -c Release --project "$project" -- --ratio-check
+    dotnet test "$root/Vorticity.slnx" -c Release -p:Measure=true --no-build "${filter[@]}"
+step "--ffi-check" dotnet run --no-build -c Release --project "$project" -- --ffi-check
+step "--ratio-check" dotnet run --no-build -c Release --project "$project" -- --ratio-check
 [ "$throughput" = 1 ] && step "--throughput --check" \
-    dotnet run -c Release --project "$project" -- --throughput --check
+    dotnet run --no-build -c Release --project "$project" -- --throughput --check
 [ "$crosscheck" = 1 ] && step "cross-check (cargo)" "$root/bench/crosscheck.sh"
 
 if [ ${#failed[@]} -eq 0 ]; then
@@ -94,7 +109,8 @@ fi
 echo "gate: ${#failed[@]} red (${failed[*]}) in ${SECONDS}s."
 case " ${failed[*]} " in
     *--ratio-check*|*--throughput*)
-        echo "A ratio gate is red. Replay it twice before believing it: two of three is a" \
-             "regression, one of three is noise." ;;
+        echo "A ratio gate is red. If its canary said MACHINE NOT IN STATE, run it again on a quiet" \
+             "machine. Otherwise replay it twice before believing it: two of three is a regression," \
+             "one of three is noise." ;;
 esac
 exit 1
