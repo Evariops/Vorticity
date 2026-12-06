@@ -31,6 +31,19 @@ internal interface IRowsCapability
     /// </summary>
     bool SettlesBlocks => false;
 
+    /// <summary>
+    /// Told as a scan claims its one sink, before anything of the rows is read: a source that keeps what an older read may
+    /// ask for, a dataset's open objects, counts the read from here (<see cref="EndRead"/>). Nothing for the others.
+    /// </summary>
+    void BeginRead()
+    {
+    }
+
+    /// <summary>Told once as the scan that began a read ends, whatever became of the read.</summary>
+    void EndRead()
+    {
+    }
+
     /// <summary>The batches, borrowed: each is valid until the next is asked for.</summary>
     IAsyncEnumerable<RecordBatch> BatchesAsync(ScanSpec spec, ScanCounters metrics);
 

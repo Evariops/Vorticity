@@ -102,6 +102,18 @@ internal sealed class ObjectCache : IAsyncDisposable
     /// <summary>How many open objects a lease holds: none once every read has given its objects back.</summary>
     internal int Leased => _open.Count - _idleCount;
 
+    /// <summary>The objects open now, leased or idle.</summary>
+    internal int Count
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _open.Count;
+            }
+        }
+    }
+
     /// <summary>
     /// <see cref="OpenOptions"/> with the index fragments an object's entry names, which the dataset
     /// vouches for: they come from its commits, sealed whole when it is encrypted, and a session that
@@ -148,6 +160,7 @@ internal sealed class ObjectCache : IAsyncDisposable
         ObjectEntry entry, CommitPageSource pages, CancellationToken cancellationToken, bool rows = false)
     {
         string handle = HandleOf(entry);
+        ulong version = pages.Reading;
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -160,12 +173,13 @@ internal sealed class ObjectCache : IAsyncDisposable
                 {
                     Hits++;
                     held.Leases++;
+                    Lent(version);
                     if (held.IsIdle)
                     {
                         Unidle(held);
                     }
 
-                    return new ObjectLease(this, held, cached: true);
+                    return new ObjectLease(this, held, cached: true, version);
                 }
 
                 if (!_opening.TryGetValue(handle, out theirs))
@@ -178,7 +192,7 @@ internal sealed class ObjectCache : IAsyncDisposable
 
             if (mine is not null)
             {
-                return await OpenAsync(entry, pages, handle, mine, rows, cancellationToken).ConfigureAwait(false);
+                return await OpenAsync(entry, pages, handle, mine, rows, version, cancellationToken).ConfigureAwait(false);
             }
 
             // Another rent is opening this object, and shares it once open. An open cancelled by its
@@ -195,7 +209,7 @@ internal sealed class ObjectCache : IAsyncDisposable
 
     /// <summary>Opens an object outside the gate, then publishes it to the rents waiting on it.</summary>
     private async ValueTask<ObjectLease> OpenAsync(
-        ObjectEntry entry, CommitPageSource pages, string handle, TaskCompletionSource<Held> opening, bool rows, CancellationToken cancellationToken)
+        ObjectEntry entry, CommitPageSource pages, string handle, TaskCompletionSource<Held> opening, bool rows, ulong version, CancellationToken cancellationToken)
     {
         Held held;
         try
@@ -233,6 +247,7 @@ internal sealed class ObjectCache : IAsyncDisposable
                 // order every time would close, at each open, the idle object it rents next.
                 _open[handle] = held;
                 _heldBytes += held.Weight;
+                Lent(version);
             }
         }
 
@@ -245,7 +260,7 @@ internal sealed class ObjectCache : IAsyncDisposable
         }
 
         opening.TrySetResult(held);
-        return new ObjectLease(this, held, cached: false);
+        return new ObjectLease(this, held, cached: false, version);
     }
 
     /// <summary>
@@ -355,27 +370,241 @@ internal sealed class ObjectCache : IAsyncDisposable
     /// Gives a lease of <paramref name="held"/> back; the object stays open until something else needs the room. The lease
     /// holds the object itself: no lookup by its handle, no closure over it, and no node to make as it goes idle.
     /// </summary>
-    internal ValueTask ReturnAsync(Held held)
+    internal ValueTask ReturnAsync(Held held, ulong version)
     {
         List<Held>? closing;
         lock (_gate)
         {
             // An object the cache let go, once disposed, is closed already.
+            if (_disposed)
+            {
+                return ValueTask.CompletedTask;
+            }
+
+            bool last = Unlent(version);
             if (held.Gone)
             {
                 return ValueTask.CompletedTask;
             }
 
             held.Leases--;
+            closing = null;
             if (held.Leases <= 0 && !held.IsIdle)
             {
-                Idle(held);
+                if (held.RetiredAt != 0 && !LentBefore(held.RetiredAt))
+                {
+                    Drop(held);
+                    (closing = []).Add(held);
+                }
+                else
+                {
+                    Idle(held);
+                }
             }
 
-            closing = Evict();
+            // The last lease of a version given back may leave views retired after it that nothing older reads now.
+            if (last && _retired.Count > 0)
+            {
+                Sweep(ref closing);
+            }
+
+            if (Evict() is { } evicted)
+            {
+                (closing ??= []).AddRange(evicted);
+            }
         }
 
         return closing is null ? ValueTask.CompletedTask : CloseAsync(closing);
+    }
+
+    /// <summary>
+    /// Lets go of the views <paramref name="entries"/> name, which the commit of <paramref name="version"/> made by this
+    /// handle took the place of. No read of that version or a later one asks for them again, and a read of an earlier one
+    /// that has one leased, or another object leased, may: a view closes once it is idle and no lease taken through an
+    /// earlier version is out, at once or as the last of them is given back.
+    /// </summary>
+    internal ValueTask RetireAsync(IReadOnlyList<ObjectEntry> entries, ulong version)
+    {
+        List<Held>? closing = null;
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return ValueTask.CompletedTask;
+            }
+
+            bool older = LentBefore(version);
+            foreach (ObjectEntry entry in entries)
+            {
+                if (!_open.TryGetValue(HandleOf(entry), out Held? held) || held.RetiredAt != 0)
+                {
+                    continue;
+                }
+
+                if (held.IsIdle && !older)
+                {
+                    Unidle(held);
+                    Drop(held);
+                    (closing ??= []).Add(held);
+                    continue;
+                }
+
+                held.RetiredAt = version;
+                _retired.Add(held);
+            }
+        }
+
+        return closing is null ? ValueTask.CompletedTask : CloseAsync(closing);
+    }
+
+    /// <summary>Counts a lease taken through <paramref name="version"/>, under the gate.</summary>
+    private void Lent(ulong version)
+    {
+        _lent.TryGetValue(version, out int count);
+        _lent[version] = count + 1;
+    }
+
+    /// <summary>Counts a lease taken through <paramref name="version"/> given back, under the gate: true when it was the version's last.</summary>
+    private bool Unlent(ulong version)
+    {
+        if (!_lent.TryGetValue(version, out int count))
+        {
+            return false;
+        }
+
+        if (count > 1)
+        {
+            _lent[version] = count - 1;
+            return false;
+        }
+
+        _lent.Remove(version);
+        return true;
+    }
+
+    /// <summary>
+    /// Whether a read of a version before <paramref name="version"/> is under way, or a lease taken through one is out, under
+    /// the gate: either may ask for a view that version's commit retired.
+    /// </summary>
+    private bool LentBefore(ulong version)
+    {
+        foreach (ulong lent in _lent.Keys)
+        {
+            if (lent < version)
+            {
+                return true;
+            }
+        }
+
+        foreach (ulong read in _reading.Keys)
+        {
+            if (read < version)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>Whether a read of a version before <paramref name="version"/>, or a lease taken through one, is under way.</summary>
+    internal bool ReadBefore(ulong version)
+    {
+        lock (_gate)
+        {
+            return LentBefore(version);
+        }
+    }
+
+    /// <summary>
+    /// Counts a read of <paramref name="version"/> under way, from the moment its scan claims its sink, or a cursor, a change
+    /// of rows or a job begins, before anything is read: until it ends, no view a later commit retired closes under it.
+    /// </summary>
+    internal void BeginRead(ulong version)
+    {
+        lock (_gate)
+        {
+            _reading.TryGetValue(version, out int count);
+            _reading[version] = count + 1;
+        }
+    }
+
+    /// <summary>
+    /// Counts the end of a read of <paramref name="version"/>: the last of a version lets go of the views retired after it
+    /// that nothing older reads, closed on a thread of the pool as the registry's turns close theirs, the cache keeping the
+    /// close and awaiting it as it is disposed. The scan that ends cannot wait: its end is not asynchronous.
+    /// </summary>
+    internal void EndRead(ulong version)
+    {
+        List<Held>? closing = null;
+        lock (_gate)
+        {
+            if (!_reading.TryGetValue(version, out int count))
+            {
+                return;
+            }
+
+            if (count > 1)
+            {
+                _reading[version] = count - 1;
+                return;
+            }
+
+            _reading.Remove(version);
+            if (!_disposed && _retired.Count > 0)
+            {
+                Sweep(ref closing);
+            }
+        }
+
+        if (closing is not null)
+        {
+            Task closed = Execution.Waits.StartAsync(() => CloseCountedAsync(closing));
+            lock (_gate)
+            {
+                _closing.RemoveAll(static ended => ended.IsCompleted);
+                _closing.Add(closed);
+            }
+        }
+    }
+
+    // The reads under way, by the version they read: a handful, those of the questions in flight.
+    private readonly Dictionary<ulong, int> _reading = [];
+
+    /// <summary>Takes out of the cache the views retired that are idle with no lease of an earlier version out, under the gate.</summary>
+    private void Sweep(ref List<Held>? closing)
+    {
+        for (int i = _retired.Count - 1; i >= 0; i--)
+        {
+            Held held = _retired[i];
+            if (held.Gone)
+            {
+                _retired.RemoveAt(i);
+                continue;
+            }
+
+            if (held.IsIdle && !LentBefore(held.RetiredAt))
+            {
+                Unidle(held);
+                Drop(held);
+                (closing ??= []).Add(held);
+                _retired.RemoveAt(i);
+            }
+        }
+    }
+
+    // The leases out, by the version they were taken through: a handful of versions, those its reads under way hold.
+    private readonly Dictionary<ulong, int> _lent = [];
+
+    // The views a commit of the handle retired that a read or a lease of an earlier version kept open.
+    private readonly List<Held> _retired = [];
+
+    /// <summary>Takes <paramref name="held"/>, which no lease holds and is out of the idle objects, out of the cache, under the gate.</summary>
+    private void Drop(Held held)
+    {
+        _open.Remove(held.Handle);
+        _heldBytes -= held.Weight;
+        held.Gone = true;
     }
 
     /// <summary>Puts <paramref name="held"/> at the newest end of the idle objects, under the gate.</summary>
@@ -630,6 +859,9 @@ internal sealed class ObjectCache : IAsyncDisposable
         /// <summary>Whether the cache let it go, evicted or disposed: a lease given back after has nothing to return to.</summary>
         internal bool Gone { get; set; }
 
+        /// <summary>The version whose commit, made by the handle, took its place; 0 while every version since names it.</summary>
+        internal ulong RetiredAt { get; set; }
+
         internal IReadOnlyList<string> FragmentRefusals { get; init; } = [];
 
         /// <summary>What it keeps while open, as the cache bounds it: the tail its open read, and its footer parsed (<see cref="ParsedPerFooterByte"/>).</summary>
@@ -643,16 +875,21 @@ internal sealed class ObjectLease : IAsyncDisposable
     private readonly Func<ValueTask>? _giveBack;
     private readonly ObjectCache? _cache;
     private readonly ObjectCache.Held? _held;
+    private readonly ulong _version;
     private bool _returned;
 
-    /// <summary>A lease of the object <paramref name="cache"/> holds open as <paramref name="held"/>, which disposing gives back.</summary>
-    internal ObjectLease(ObjectCache cache, ObjectCache.Held held, bool cached)
+    /// <summary>
+    /// A lease of the object <paramref name="cache"/> holds open as <paramref name="held"/>, taken through
+    /// <paramref name="version"/>, which disposing gives back.
+    /// </summary>
+    internal ObjectLease(ObjectCache cache, ObjectCache.Held held, bool cached, ulong version)
     {
         File = held.File;
         WasCached = cached;
         FragmentRefusals = held.FragmentRefusals;
         _cache = cache;
         _held = held;
+        _version = version;
     }
 
     /// <summary>A lease of <paramref name="file"/>, which disposing gives back through <paramref name="giveBack"/>.</summary>
@@ -705,6 +942,6 @@ internal sealed class ObjectLease : IAsyncDisposable
 
         _returned = true;
         _question?.Release(File);
-        return _cache is not null ? _cache.ReturnAsync(_held!) : _giveBack!();
+        return _cache is not null ? _cache.ReturnAsync(_held!, _version) : _giveBack!();
     }
 }

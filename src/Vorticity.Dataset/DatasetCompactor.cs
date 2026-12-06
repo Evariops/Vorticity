@@ -271,6 +271,10 @@ internal static partial class DatasetCompactor
         // again.
         using SegmentCache.PassingScope passing = SegmentCache.Pass();
 
+        // A read of the version it starts on until it ends: the objects another commit of the handle retires meanwhile stay
+        // open for it, and those its own commit retires close as it ends.
+        using VortexDataset.ReadScope reading = dataset.Reading(dataset.Version);
+
         // One activity over the job, its commit's as a child; a job counted however it ends.
         Activity? activity = DatasetTelemetry.StartCompaction(job, dataset.Location);
         JobRun run;

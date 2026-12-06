@@ -201,6 +201,33 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
     /// <summary>What the objects open between scans weigh, given back above <see cref="DatasetOptions.OpenObjectFloorBytes"/> when the process asks.</summary>
     internal long OpenObjectBytes => _objects.HeldBytes;
 
+    /// <summary>The objects open now, and the rents that had to open one (<see cref="ObjectCache.Misses"/>).</summary>
+    internal (int Open, long Opened) OpenObjects => (_objects.Count, _objects.Misses);
+
+    /// <summary>
+    /// Counts a read of <paramref name="version"/> under way, from before anything of it is read: a scan as it claims its
+    /// sink, a cursor as it opens, a change of rows or a job as it begins. Until its <see cref="EndRead"/>, the open objects a
+    /// later commit of this handle retired stay open for it.
+    /// </summary>
+    internal void BeginRead(ulong version) => _objects.BeginRead(version);
+
+    /// <summary>Counts the end of a read <see cref="BeginRead"/> counted: the open objects a later commit retired, which no read still asks for, go.</summary>
+    internal void EndRead(ulong version) => _objects.EndRead(version);
+
+    /// <summary>A read of <paramref name="version"/> counted for as long as the scope lasts (<see cref="BeginRead"/>).</summary>
+    internal ReadScope Reading(ulong version)
+    {
+        BeginRead(version);
+        return new ReadScope(this, version);
+    }
+
+    /// <summary>A read counted with the handle, ended when the scope is disposed.</summary>
+    internal readonly struct ReadScope(VortexDataset dataset, ulong version) : IDisposable
+    {
+        /// <inheritdoc/>
+        public void Dispose() => dataset.EndRead(version);
+    }
+
     /// <summary>
     /// What a row of the dataset weighed decoded in the last merge this handle ran, over the batches its inputs held: what
     /// the next job's plan prices an input's batch by; 0 before any merge measured one.
@@ -2882,6 +2909,14 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
         // As the writer holds it: reading it back would cost a request per version probed, then the
         // read that opens it, for bytes this process wrote.
         MoveTo(result.Version, result.Commit, result.KnownAt);
+
+        // What the commit took the place of, which no read of its version asks for, leaves the objects open once no read of
+        // an earlier version asks for it.
+        if (result.Superseded.Count > 0)
+        {
+            await _objects.RetireAsync(result.Superseded, result.Version).ConfigureAwait(false);
+        }
+
         return result;
     }
 
