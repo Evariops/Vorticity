@@ -616,6 +616,13 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
 
     private long _pendingRows;
     private long _pendingBytes;
+
+    // Whether the rows the write under way takes are a lent block's records over its caller's buffers, holding nothing of their
+    // own (Staging.BorrowsOnly): those that wait in transit are held over the same buffers (Hold).
+    private bool _borrowing;
+
+    // The places in _pending of the rows held over a caller's buffers, copied before the call that lent them returns.
+    private readonly List<int> _borrowedPending = [];
     private int[]? _zoneSegments;
     private byte[][]? _zoneMetadata;
     private long _rowCount;
@@ -1871,17 +1878,21 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
             }
             catch
             {
-                // The blocks that flew land, whatever becomes of them, before the caller, failed, may reset its arena.
+                // The blocks that flew land, whatever becomes of them, before the caller, failed, may reset its arena; what
+                // waits over its buffers is copied.
                 await SettleAsync().ConfigureAwait(false);
+                OwnBorrowed();
                 throw;
             }
 
             await LandAsync().ConfigureAwait(false);
 
-            // The chunks the lent blocks ended are emitted from the caller's buffers: out, before the caller takes them back.
+            // The chunks the lent blocks ended are emitted from the caller's buffers: out, before the caller takes them back,
+            // and the rows of them that wait for their chunk copied.
             if (lent)
             {
                 await LandEmissionsAsync(cancellationToken).ConfigureAwait(false);
+                OwnBorrowed();
             }
         }
         finally
@@ -1978,7 +1989,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
             return;
         }
 
-        Hold(arena, root);
+        Hold(arena, root, _borrowing);
         while (_pendingRows >= _rowBlock && (seal || _pendingBytes >= _blockBytes))
         {
             await EmitBlockAsync(cancellationToken).ConfigureAwait(false);
@@ -2093,7 +2104,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
             int take = (int)Math.Min(left, chunk - _pendingRows);
             int part = take == rows ? root : CanonicalSlice.SliceAcross(arena, arena, root, offset, take);
             await IngestAsync(arena, part).ConfigureAwait(false);
-            Hold(arena, part);
+            Hold(arena, part, _borrowing);
             offset += take;
         }
 
@@ -2257,13 +2268,50 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         _pendingBytes += WaitingBytes(transit, node);
     }
 
-    /// <summary>Copies the rows of node <paramref name="root"/> into the transit arena, where they wait for their chunk.</summary>
-    private void Hold(CanonicalArena arena, int root)
+    /// <summary>
+    /// Copies the rows of node <paramref name="root"/> into the transit arena, where they wait for their chunk; or, for rows
+    /// of a lent block whose records hold nothing of their own (<paramref name="borrow"/>), keeps records of them over the
+    /// caller's buffers, which the call copies before it returns if their chunk has not gone out (<see cref="OwnBorrowed"/>).
+    /// </summary>
+    private void Hold(CanonicalArena arena, int root, bool borrow = false)
     {
         CanonicalArena transit = Transit();
+        if (borrow)
+        {
+            _pending.Add(transit.ReferenceFrom(arena, root));
+            _borrowedPending.Add(_pending.Count - 1);
+            _pendingRows += arena.GetNode(root).Length;
+            _pendingBytes += WaitingBytes(transit, _pending[^1]);
+            return;
+        }
+
         _pending.Add(Owned(transit, arena, root));
         _pendingRows += arena.GetNode(root).Length;
         _pendingBytes += transit.ByteSize(_pending[^1]);
+    }
+
+    /// <summary>
+    /// Copies into the transit the rows it holds over a caller's buffers, whose chunk has not gone out: before the call that
+    /// lent them returns, every flight landed and every emission written, so that nothing reads them as the caller takes its
+    /// buffers back.
+    /// </summary>
+    private void OwnBorrowed()
+    {
+        if (_borrowedPending.Count == 0)
+        {
+            return;
+        }
+
+        CanonicalArena transit = Transit();
+        foreach (int at in _borrowedPending)
+        {
+            int borrowed = _pending[at];
+            _pendingBytes -= WaitingBytes(transit, borrowed);
+            _pending[at] = Owned(transit, transit, borrowed);
+            _pendingBytes += transit.ByteSize(_pending[at]);
+        }
+
+        _borrowedPending.Clear();
     }
 
     /// <summary>
@@ -2751,7 +2799,9 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
             {
                 StagedPart part = lent[0];
                 CanonicalArena into = staging.Context.Canonical;
-                int where = into.DecodedTree(CanonicalSlice.SliceAcross(source, into, part.Root, part.Row, part.Rows));
+                int sliced = CanonicalSlice.SliceAcross(source, into, part.Root, part.Row, part.Rows);
+                int where = into.DecodedTree(sliced);
+                staging.BorrowsOnly = where == sliced;
                 staging.Gathers = false;
                 lent.Clear();
                 Ledger?.Release(staging, ref staging.FirstRun);
@@ -3513,7 +3563,16 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
             bool counting = _census is not null && CountPaths(context.Canonical, node, rows);
             try
             {
-                await WriteDecodedAsync(context.Canonical, node, rows, seal: false, cancellationToken).ConfigureAwait(false);
+                _borrowing = staging.BorrowsOnly;
+                staging.BorrowsOnly = false;
+                try
+                {
+                    await WriteDecodedAsync(context.Canonical, node, rows, seal: false, cancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _borrowing = false;
+                }
             }
             catch
             {
@@ -3567,6 +3626,12 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         /// land (<see cref="WriteInBlocksAsync"/>): assembled where they lie rather than copied.
         /// </summary>
         internal bool Lent;
+
+        /// <summary>
+        /// Whether its block, lent, was assembled as records over its caller's buffers alone, with nothing decoded into its own
+        /// arena: rows of it that wait in transit may be held over the same buffers (<see cref="Hold"/>).
+        /// </summary>
+        internal bool BorrowsOnly;
 
         /// <summary>The unit that assembles its block, kept from one block to the next.</summary>
         internal AssemblyUnit? Assembly;
@@ -4163,6 +4228,9 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
             return;
         }
 
+        // A carry outlives the call that lent its rows: what is held over a caller's buffers is copied first.
+        OwnBorrowed();
+
         // What is carried is cut from one batch, never from the concatenation: a slice keeps the
         // whole of what it was cut from for the forms that share storage, so carrying a slice of
         // the concatenated block would drag every byte already emitted and grow without bound. The
@@ -4256,6 +4324,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         // Let go of when the emissions of its rows read it still (EndSharing): the next rows go into another.
         _transit![_current]?.Canonical.Reset();
         _pending.Clear();
+        _borrowedPending.Clear();
         _pendingRows = 0;
         _pendingBytes = 0;
     }
