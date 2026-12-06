@@ -283,6 +283,11 @@ internal static class Churn
         }
 
         long heap = GC.GetTotalMemory(forceFullCollection: true);
+        checkpoint.OpenObjects = dataset.OpenObjectBytes;
+        IReadOnlyDictionary<string, long> holders = VortexDiagnostics.GetMemoryReport().RetainedByHolder;
+        checkpoint.Kept = holders.GetValueOrDefault("datasets");
+        checkpoint.Segments = holders.GetValueOrDefault("segments");
+        checkpoint.Pool = holders.GetValueOrDefault("pool");
         using Process process = Process.GetCurrentProcess();
         process.Refresh();
         CompactionPlan plan = await dataset.PlanCompactionAsync(Compaction(options)).ConfigureAwait(false);
@@ -295,7 +300,9 @@ internal static class Churn
         Console.Out.WriteLine(string.Create(
             CultureInfo.InvariantCulture,
             $"checkpoint after {op} ops: version {dataset.Version}, {dataset.RowCount} rows, {Shape(plan)}; {content}" +
-            $"heap {heap / (1024.0 * 1024.0):F1} MiB, working set {process.WorkingSet64 / (1024.0 * 1024.0):F0} MiB"));
+            $"heap {heap / (1024.0 * 1024.0):F1} MiB, the handle keeping {checkpoint.Kept / (1024.0 * 1024.0):F1} MiB of which " +
+            $"{checkpoint.OpenObjects / (1024.0 * 1024.0):F1} MiB of open objects, the session's segments {checkpoint.Segments / (1024.0 * 1024.0):F1} MiB, " +
+            $"the pool's free blocks {checkpoint.Pool / (1024.0 * 1024.0):F1} MiB, working set {process.WorkingSet64 / (1024.0 * 1024.0):F0} MiB"));
         Console.Out.WriteLine(checkpoint.Table());
         return checkpoint;
     }
@@ -495,13 +502,26 @@ internal static class Churn
             }
         }
 
-        StringBuilder heap = new StringBuilder($"{"heap MiB",-16}");
-        foreach (Checkpoint checkpoint in checkpoints)
+        // The heap after a full collection, then what the registry of kept memory says is kept, by holder: the handle, of
+        // which its open objects, the session's segments and the pool's free blocks. A heap that grows where these do not
+        // is held by something none of them counts.
+        foreach ((string title, Func<Checkpoint, long> bytes) in new (string, Func<Checkpoint, long>)[]
         {
-            heap.Append(CultureInfo.InvariantCulture, $"{checkpoint.Heap / (1024.0 * 1024.0),12:F1}");
-        }
+            ("heap MiB", static checkpoint => checkpoint.Heap),
+            ("handle MiB", static checkpoint => checkpoint.Kept),
+            ("open objs MiB", static checkpoint => checkpoint.OpenObjects),
+            ("segments MiB", static checkpoint => checkpoint.Segments),
+            ("pool MiB", static checkpoint => checkpoint.Pool),
+        })
+        {
+            StringBuilder row = new StringBuilder($"{title,-16}");
+            foreach (Checkpoint checkpoint in checkpoints)
+            {
+                row.Append(CultureInfo.InvariantCulture, $"{bytes(checkpoint) / (1024.0 * 1024.0),12:F1}");
+            }
 
-        Console.Out.WriteLine(heap.ToString());
+            Console.Out.WriteLine(row.ToString());
+        }
     }
 
     /// <summary>What one window of operations cost, per kind.</summary>
@@ -581,6 +601,18 @@ internal static class Churn
         internal List<Probe> Probes { get; } = [];
 
         internal long Heap { get; set; }
+
+        /// <summary>What the handle's open objects weigh, as its cache counts them.</summary>
+        internal long OpenObjects { get; set; }
+
+        /// <summary>What the handle keeps, as the registry of kept memory reads it.</summary>
+        internal long Kept { get; set; }
+
+        /// <summary>What the session's segment cache keeps, as the registry reads it.</summary>
+        internal long Segments { get; set; }
+
+        /// <summary>The free blocks the pool keeps, as the registry reads it.</summary>
+        internal long Pool { get; set; }
 
         internal void Add(string name, double ms, long requests, int calls) => Probes.Add(new Probe(name, ms, requests, calls));
 
