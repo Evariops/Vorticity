@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Arrays;
 using Vorticity.Arrays.Metadata;
+using Vorticity.Execution;
 using Vorticity.Expressions;
 using Vorticity.Layouts;
 using Vorticity.Types;
@@ -88,6 +90,10 @@ internal static class ZonePruningPlan
     /// nothing.
     /// </param>
     /// <param name="question">What the question the scan belongs to read already, its variant directories kept for its other scans; null for none.</param>
+    // This method and the three the zone maps' read goes through keep their frames. A local file's read resumes on the
+    // pool on macOS and Windows, and whether it has finished by the time it is awaited is a race: a frame of the runtime
+    // was allocated each time it had not, 1 096 bytes for the four, on some opens of a filtered scan and not on others.
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
     internal static async ValueTask<PruningPlan> PlanAsync(
         VortexFile file, LayoutTree tree, VortexExpr filter, CancellationToken cancellationToken,
         List<PruningStep>? steps = null, Scanning.ScanCounters? metrics = null, bool indexes = true,
@@ -725,6 +731,7 @@ internal static class ZonePruningPlan
     /// consulting the zone maps cost this scan -- and without the columns <paramref name="locating"/>
     /// answers alone.
     /// </summary>
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
     private static async ValueTask<(ZonePruner? Pruner, int Segments, long Bytes)> BuildCountedAsync(
         VortexFile file, LayoutTree tree, VortexExpr filter, Scanning.ScanCounters? metrics,
         Indexes.KeyIndexPruner? locating, CancellationToken cancellationToken)
@@ -765,6 +772,7 @@ internal static class ZonePruningPlan
     /// is taken, one another scan decodes now awaited, and the others decoded here, in one read, and
     /// kept on the file. Returns the segments and bytes this scan asked for.
     /// </summary>
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
     private static async ValueTask<(int Segments, long Bytes)> SettleAsync(
         VortexFile file, List<Candidate> candidates, ZoneColumn[] columns, Scanning.ScanCounters? metrics,
         CancellationToken cancellationToken)
@@ -832,6 +840,7 @@ internal static class ZonePruningPlan
     /// Reads and decodes the zone maps of the candidates this scan <paramref name="claims"/>, and fills
     /// them in; returns the segments and bytes asked for.
     /// </summary>
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
     private static async ValueTask<(int Segments, long Bytes)> DecodeAsync(
         VortexFile file, List<Candidate> candidates, ZoneColumn[] columns, Claims claims,
         Scanning.ScanCounters? metrics, CancellationToken cancellationToken)

@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Compute;
+using Vorticity.Execution;
 using Vorticity.Keys;
 using Vorticity.Layouts;
 
@@ -158,9 +159,10 @@ internal sealed class FilteredBatches : IAsyncEnumerable<RecordBatch>
         public RecordBatch Current =>
             _inner is null ? ScanThrow.NoCurrentBatch<RecordBatch>() : _inner.Current;
 
-        // Pooled, as the inner enumerator's own steps are: a step that suspends on its read rents
-        // its state machine instead of allocating one per batch.
-        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        // A step that suspends takes a frame the process keeps instead of allocating one per batch. Not the runtime's
+        // pooled frame: the first step suspends on the zone maps' read, resumes on the pool, and gives its frame back to
+        // that thread, where the next scan's first step, on the caller's thread, does not look: 224 bytes on some opens.
+        [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
         public async ValueTask<bool> MoveNextAsync()
         {
             if (_inner is null)
