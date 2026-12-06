@@ -56,6 +56,12 @@ internal sealed class DatasetSnapshot
     /// <summary>The version.</summary>
     internal ulong Version => Header.Version;
 
+    /// <summary>Counts a read of this version under way with the handle's open objects (<see cref="ObjectCache.BeginRead"/>).</summary>
+    internal void BeginRead() => _objects.BeginRead(Version);
+
+    /// <summary>Counts the end of a read <see cref="BeginRead"/> counted.</summary>
+    internal void EndRead() => _objects.EndRead(Version);
+
     /// <summary>Its levels, where level 0 is the one an append lands in.</summary>
     internal DatasetLevels Levels { get; }
 

@@ -150,6 +150,13 @@ internal sealed record CommitResult(
     public bool Lost { get; init; }
 
     /// <summary>
+    /// The entries <see cref="Version"/> no longer holds as the version before held them, once it was created: the objects
+    /// a replacement took out, and an object's view before a fragment's change. A read of an older version may still ask
+    /// for them; one of this version never does.
+    /// </summary>
+    public IReadOnlyList<ObjectEntry> Superseded { get; init; } = [];
+
+    /// <summary>
     /// Whether another writer committed since the version the writer held: an attempt lost, or the version created past
     /// another's. The writer's next commit asks first (<see cref="CommitOptions.AsksFirst"/>).
     /// </summary>
@@ -319,7 +326,7 @@ internal static class DatasetCommitter
                 Identifiers = template.Identifiers,
                 ShreddedPaths = template.ShreddedPaths,
             };
-            (Dictionary<int, List<TreeChange>> changes, List<OperationOutcome> outcomes, Relocation repack) =
+            (Dictionary<int, List<TreeChange>> changes, List<OperationOutcome> outcomes, Relocation repack, List<ObjectEntry> superseded) =
                 await ApplyAsync(levels, operations, pages, builder, schema, options.InlineVectorBytes, cancellationToken).ConfigureAwait(false);
 
             pages.Writing(builder, version);
@@ -456,6 +463,7 @@ internal static class DatasetCommitter
                 {
                     Created = true,
                     Raced = attempt > 1 || version - 1 != options.Known,
+                    Superseded = superseded,
                 };
             }
 
@@ -997,8 +1005,11 @@ internal static class DatasetCommitter
         return (recorded, rollups, indexes, StartsOf(named, builder.Version, pages));
     }
 
-    /// <summary>Re-applies the operations to the levels as they are now.</summary>
-    private static async ValueTask<(Dictionary<int, List<TreeChange>> Changes, List<OperationOutcome> Outcomes, Relocation Repack)>
+    /// <summary>
+    /// Re-applies the operations to the levels as they are now; with the entries they took the place of, those of objects a
+    /// replacement took out and the views a fragment's change made stale, each as the version before read it.
+    /// </summary>
+    private static async ValueTask<(Dictionary<int, List<TreeChange>> Changes, List<OperationOutcome> Outcomes, Relocation Repack, List<ObjectEntry> Superseded)>
         ApplyAsync(
             DatasetLevels levels,
             IReadOnlyList<DatasetOperation> operations,
@@ -1027,6 +1038,7 @@ internal static class DatasetCommitter
         List<PartitionIndexEntry>? heldIndexes = null;
         bool reschemed = false;
         List<OperationOutcome> outcomes = new List<OperationOutcome>(operations.Count);
+        List<ObjectEntry> superseded = [];
 
         foreach (DatasetOperation operation in operations)
         {
@@ -1067,6 +1079,7 @@ internal static class DatasetCommitter
 
                     PageReference written = builder.AddFragment(fragment.Fragment.Span);
                     Put(fragment.Level, fragment.Key, entry.With(written));
+                    superseded.Add(entry);
                     outcomes.Add(OperationOutcome.Applied);
                     break;
                 }
@@ -1087,6 +1100,7 @@ internal static class DatasetCommitter
                     }
 
                     Put(drop.Level, drop.Key, entry.Without(drop.Fragment));
+                    superseded.Add(entry);
                     outcomes.Add(OperationOutcome.Applied);
                     break;
                 }
@@ -1156,6 +1170,16 @@ internal static class DatasetCommitter
                         }
 
                         PutIndex(put.Entry with { Version = builder.Version, Covered = covered });
+                    }
+
+                    // An input among the outputs, moved whole to another level or put back with its rows marked, is the
+                    // same object, still read.
+                    foreach (ObjectEntry? current in currents)
+                    {
+                        if (current is not null && !Kept(replace, current.Key))
+                        {
+                            superseded.Add(current);
+                        }
                     }
 
                     outcomes.Add(OperationOutcome.Applied);
@@ -1366,7 +1390,20 @@ internal static class DatasetCommitter
             batches[level] = [.. sorted.Values];
         }
 
-        return (batches, outcomes, repack);
+        return (batches, outcomes, repack, superseded);
+
+        static bool Kept(DatasetOperation.ReplaceObjects replace, string key)
+        {
+            foreach ((int _, ReadOnlyMemory<byte> _, ObjectEntry output) in replace.Outputs)
+            {
+                if (string.Equals(output.Key, key, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
 
         async ValueTask InvalidateAsync()
         {

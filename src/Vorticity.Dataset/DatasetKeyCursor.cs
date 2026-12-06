@@ -92,6 +92,8 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
 
     private DatasetKeyCursor(DatasetSnapshot version, DatasetKey key, bool bounded, bool distinct, bool indexes)
     {
+        // A read of the version from its opening to its disposal: the objects a later commit retires stay open for it.
+        version.BeginRead();
         _version = version;
         _key = key;
         _bounded = bounded;
@@ -778,6 +780,8 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
                 await slot.Lease.DisposeAsync().ConfigureAwait(false);
             }
         }
+
+        _version.EndRead();
     }
 
     /// <summary>

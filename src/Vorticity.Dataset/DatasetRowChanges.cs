@@ -138,6 +138,9 @@ internal static class DatasetRowChanges
         for (int attempt = 1; attempt <= attempts; attempt++)
         {
             DatasetSnapshot version = dataset.Snapshot;
+
+            // A read of the version until the attempt ends: the objects a commit retires meanwhile stay open for it.
+            using VortexDataset.ReadScope reading = dataset.Reading(version.Version);
             ChangedRows? changed = start?.Invoke(version.Schema, await dataset.EndAsync(cancellationToken).ConfigureAwait(false));
             List<(int Level, ReadOnlyMemory<byte> Key)> inputs = [];
             List<ObjectEntry> expected = [];

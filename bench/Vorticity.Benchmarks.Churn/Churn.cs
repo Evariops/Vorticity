@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Dataset;
 
@@ -122,6 +123,24 @@ internal static class Churn
         Console.Out.WriteLine();
         Console.Out.WriteLine(Window.Header);
 
+        // The readers ask the writer's handle the checkpoint's questions until the operations end.
+        using CancellationTokenSource reading = new CancellationTokenSource();
+        long reads = 0;
+        Task[] readers = new Task[Math.Max(options.Readers, 0)];
+        for (int i = 0; i < readers.Length; i++)
+        {
+            Random own = new Random(options.Seed + 1 + i);
+            readers[i] = Task.Run(async () =>
+            {
+                (string Name, int Calls, Func<VortexDataset, Random, ValueTask<long>> Probe)[] probes = Probes(options);
+                while (!reading.IsCancellationRequested)
+                {
+                    await probes[own.Next(probes.Length)].Probe(dataset, own).ConfigureAwait(false);
+                    Interlocked.Increment(ref reads);
+                }
+            });
+        }
+
         int op = 1;
         for (; op <= options.Ops; op++)
         {
@@ -223,6 +242,13 @@ internal static class Churn
                     CultureInfo.InvariantCulture, $"stopped after {op} operations: {run.Elapsed.TotalMinutes:F1} minutes"));
                 break;
             }
+        }
+
+        reading.Cancel();
+        await Task.WhenAll(readers).ConfigureAwait(false);
+        if (readers.Length > 0)
+        {
+            Console.Out.WriteLine(string.Create(CultureInfo.InvariantCulture, $"readers: {readers.Length}, {reads} reads beside the operations"));
         }
 
         if (checkpoints[^1].Op != Math.Min(op, options.Ops))

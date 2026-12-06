@@ -144,9 +144,19 @@ public sealed record DatasetOptions
     /// the process takes back what they weigh above <see cref="OpenObjectFloorBytes"/> when its work needs the room.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// A scan in key order holds open at once every object whose keys interleave with another's,
     /// whatever this bound, and the next such scan opens again those the bound did not keep: a
     /// bound at the number of objects spares it every open.
+    /// </para>
+    /// <para>
+    /// What the bound holds is the objects the dataset's versions name: an object a commit of this handle replaced, a
+    /// compaction's input or a rewritten object, closes as soon as no read of an earlier version is under way. In bytes, an
+    /// open object holds the tail its open read and about six bytes per byte of its footer: some 41 KB for an object of a few
+    /// thousand rows of five columns, so 4 096 of them are some 165 MiB, with their segments in the session's cache beside.
+    /// A handle that only reads sees no commit of its own, and lets an object another writer replaced go at the turns of
+    /// the registry of kept memory, when it is idle.
+    /// </para>
     /// </remarks>
     public int MaxOpenObjects { get; init; } = 4_096;
 

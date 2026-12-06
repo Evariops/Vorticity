@@ -159,6 +159,12 @@ internal sealed partial class DatasetScanSource
 
     internal override IRowsCapability Rows => this;
 
+    /// <summary>Counts the scan's read of its version with the handle, which closes no view a later commit retired under it.</summary>
+    void IRowsCapability.BeginRead() => _dataset.BeginRead(_version.Version);
+
+    /// <inheritdoc/>
+    void IRowsCapability.EndRead() => _dataset.EndRead(_version.Version);
+
     internal override IStatisticsCapability Statistics => this;
 
     internal override IKeysCapability Keys => this;
