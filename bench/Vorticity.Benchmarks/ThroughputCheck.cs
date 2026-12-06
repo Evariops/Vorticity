@@ -431,8 +431,9 @@ internal static class ThroughputCheck
         // The table and the binary it was measured through belong to the same paste. A table
         // recorded without one cannot be told apart later from a binary that moved under it.
         Console.Out.WriteLine(
-            $"\nPaste alongside it, into ThroughputCheck.CalibratedShim:\n" +
-            $"    private static readonly string? CalibratedShim = \"{RustReader.Fingerprint ?? "unknown"}\";");
+            $"\nPaste alongside it, into ThroughputCheck.CalibratedShim and CalibratedVortex:\n" +
+            $"    private static readonly string? CalibratedShim = \"{RustReader.Fingerprint ?? "unknown"}\";\n" +
+            $"    private const string CalibratedVortex = \"{RustReader.PinnedVortex() ?? "unknown"}\";");
         return 0;
     }
 
@@ -735,67 +736,67 @@ internal static class ThroughputCheck
     /// </remarks>
     private static readonly Reference[] References =
     [
-        new("alp", 0.94, 0.036),   // 3 passes, spread 0.88-0.91; carried from 0.95, -1.6% under the new binary (0.93 -> 0.91)
-        new("alp_no_patches", 0.84, 0.062),   // 3 passes, spread 0.77-0.83; carried from 0.84, 0.0% under the new binary (0.83 -> 0.83)
-        new("alp_patched_no_chunk_offsets", 0.83, 0.127),   // 3 passes, spread 0.73-0.83; carried from 0.83, -0.4% under the new binary (0.84 -> 0.83)
-        new("alprd", 0.89, 0.023),   // 3 passes, spread 0.83-0.85; carried from 0.97, -7.8% under the new binary (0.92 -> 0.85)
-        new("bool", 0.95, 0.041),   // 3 passes, spread 0.91-0.94; carried from 0.95, +0.3% under the new binary (0.94 -> 0.94)
-        new("bool_bit_offset3", 0.90, 0.067),   // 3 passes, spread 0.88-0.94; carried from 0.94, -3.8% under the new binary (0.98 -> 0.94)
-        new("bool_bit_offset7", 0.95, 0.049),   // 3 passes, spread 0.92-0.96; carried from 0.94, +1.4% under the new binary (0.95 -> 0.96)
-        new("bool_bit_offset_straddle", 0.92, 0.020),   // 3 passes, spread 0.93-0.95; carried from 0.94, -2.2% under the new binary (0.97 -> 0.95)
-        new("bytebool", 0.84, 0.010),   // 3 passes, spread 0.86-0.87; carried from 0.88, -4.8% under the new binary (0.91 -> 0.87)
-        new("chunked", 0.73, 0.017),   // held: the old binary read 0.86 in the carry, 18% over this reference, so the -0.2% carried from it measures the load
-        new("chunked_bool", 0.87, 0.020),   // 3 passes, spread 0.88-0.90; carried from 0.90, -3.1% under the new binary (0.93 -> 0.90)
-        new("chunked_decimal", 0.91, 0.072),   // 3 passes, spread 0.82-0.88; carried from 0.87, +4.7% under the new binary (0.84 -> 0.88)
-        new("chunked_empty_chunks", 0.73, 0.025),   // held: the old binary read 0.91 in the carry, 25% over this reference, so the -6.4% carried from it measures the load
-        new("chunked_mixed_validity", 0.77, 0.030),   // held: the old binary read 0.95 in the carry, 23% over this reference, so the -3.1% carried from it measures the load
-        new("chunked_one_chunk", 0.93, 0.019),   // 3 passes, spread 0.92-0.94; carried from 0.95, -2.6% under the new binary (0.97 -> 0.94)
-        new("chunked_varbinview", 0.67, 0.059),   // 3 passes, spread 0.67-0.71; carried from 0.70, -3.7% under the new binary (0.74 -> 0.71)
-        new("constant", 0.78, 0.063),   // 3 passes, spread 0.76-0.81; carried from 0.78, 0.0% under the new binary (0.81 -> 0.81)
-        new("datetimeparts", 1.04, 0.052),   // 3 passes, spread 0.92-0.97; carried from 1.03, +0.9% under the new binary (0.96 -> 0.97)
-        new("decimal", 0.99, 0.052),   // 3 passes, spread 0.95-1.00; carried from 1.02, -2.8% under the new binary (1.03 -> 1.00)
-        new("decimal_byte_parts", 1.04, 0.048),   // 3 passes, spread 0.99-1.04; carried from 1.03, +0.9% under the new binary (1.03 -> 1.04)
-        new("dict", 0.78, 0.033),   // 3 passes, spread 0.81-0.84; carried from 0.88, -11.3% under the new binary (0.94 -> 0.84)
-        new("dict_nullable_codes", 0.44, 0.029),   // 3 passes, spread 0.45-0.47; carried from 0.49, -10.1% under the new binary (0.52 -> 0.47)
-        new("dict_nullable_values_nonnull_codes", 0.82, 0.068),   // 3 passes, spread 0.84-0.90; carried from 0.92, -11.4% under the new binary (1.01 -> 0.90)
-        new("dict_u64_codes", 0.81, 0.022),   // 3 passes, spread 0.83-0.85; carried from 0.94, -14.0% under the new binary (0.99 -> 0.85)
-        new("dict_u8_codes", 0.90, 0.022),   // held: the old binary read 1.15 in the carry, 28% over this reference, so the -21.1% carried from it measures the load
-        new("ext", 1.03, 0.028),   // 3 passes, spread 1.00-1.03; carried from 1.03, 0.0% under the new binary (1.03 -> 1.03)
-        new("fastlanes_bitpacked", 0.94, 0.028),   // 3 passes, spread 0.90-0.92; carried from 0.95, -0.6% under the new binary (0.93 -> 0.92)
-        new("fastlanes_bitpacked_patched_no_chunk_offsets", 0.98, 0.100),   // 3 passes, spread 0.84-0.93; carried from 0.96, +1.7% under the new binary (0.92 -> 0.93)
-        new("fastlanes_delta", 0.59, 0.004),   // 3 passes, spread 0.61-0.61; carried from 0.60, -0.9% under the new binary (0.62 -> 0.61)
-        new("fastlanes_for", 0.86, 0.036),   // 3 passes, spread 0.84-0.87; carried from 0.89, -3.9% under the new binary (0.91 -> 0.87)
-        new("fastlanes_rle", 0.88, 0.053),   // 3 passes, spread 0.82-0.86; carried from 0.85, +3.7% under the new binary (0.83 -> 0.86)
-        new("fixed_size_list", 0.99, 0.012),   // 3 passes, spread 0.98-0.99; carried from 1.02, -2.7% under the new binary (1.02 -> 0.99)
-        new("fsst", 0.79, 0.018),   // 3 passes, spread 0.75-0.76; carried from 0.81, -2.6% under the new binary (0.78 -> 0.76)
-        new("list", 0.77, 0.034),   // 3 passes, spread 0.75-0.78; carried from 0.68, +12.8% under the new binary (0.69 -> 0.78)
-        new("listview", 0.82, 0.042),   // 3 passes, spread 0.83-0.87; carried from 0.84, -2.7% under the new binary (0.89 -> 0.87)
-        new("map", 0.74, 0.080),   // 3 passes, spread 0.77-0.84; carried from 0.75, -1.3% under the new binary (0.85 -> 0.84)
-        new("masked", 1.06, 0.047),   // 3 passes, spread 1.00-1.05; carried from 1.02, +3.7% under the new binary (1.01 -> 1.05)
-        new("masked_all_invalid", 0.98, 0.026),   // 3 passes, spread 0.97-0.99; carried from 1.01, -3.0% under the new binary (1.02 -> 0.99)
-        new("masked_all_valid", 1.05, 0.068),   // 3 passes, spread 0.98-1.05; carried from 1.02, +3.2% under the new binary (1.01 -> 1.05)
-        new("null", 0.76, 0.051),   // 3 passes, spread 0.73-0.77; carried from 0.77, -1.3% under the new binary (0.78 -> 0.77)
-        new("onpair", 0.86, 0.006),   // 3 passes, spread 0.85-0.86; carried from 0.86, -0.1% under the new binary (0.86 -> 0.86)
-        new("parquet_variant", 0.45, 0.019),   // 3 passes, spread 0.49-0.50; carried from 0.51, -11.6% under the new binary (0.57 -> 0.50)
-        new("pco", 0.26, 0.024),   // 3 passes, spread 0.25-0.26; carried from 0.26, +1.9% under the new binary (0.26 -> 0.26)
-        new("pco_f32", 1.56, 0.022),   // 3 passes, spread 1.53-1.56; the new binary's passes, not carried: 0.93.0 writes other bytes than the ones 0.87 was set on (1.45 on them under the old binary)
-        new("pco_i16", 0.67, 0.010),   // 3 passes, spread 0.66-0.67; carried from 0.67, -0.7% under the new binary (0.67 -> 0.67)
-        new("pco_nullable", 0.68, 0.017),   // 3 passes, spread 0.68-0.69; carried from 0.71, -3.5% under the new binary (0.72 -> 0.69)
-        new("pco_u32", 1.00, 0.006),   // 3 passes, spread 0.90-0.91; carried from 0.91, +10.0% under the new binary (0.82 -> 0.91)
-        new("primitive", 1.03, 0.076),   // 3 passes, spread 0.95-1.02; carried from 1.02, +0.9% under the new binary (1.01 -> 1.02)
-        new("runend", 0.87, 0.014),   // 3 passes, spread 0.86-0.87; carried from 0.87, +0.2% under the new binary (0.87 -> 0.87)
-        new("sequence", 0.98, 0.037),   // 3 passes, spread 0.92-0.95; carried from 1.01, -3.2% under the new binary (0.98 -> 0.95)
-        new("sparse", 1.02, 0.041),   // 3 passes, spread 1.03-1.08; carried from 0.99, +2.7% under the new binary (1.05 -> 1.08)
-        new("struct", 0.56, 0.030),   // held: the old binary read 0.70 in the carry, 25% over this reference, so the -7.5% carried from it measures the load
-        new("table_mixed", 0.81, 0.031),   // 3 passes, spread 0.81-0.83; carried from 0.81, -0.5% under the new binary (0.84 -> 0.83)
-        new("table_wide", 1.04, 0.081),   // 3 passes, spread 0.92-1.00; carried from 1.00, +3.8% under the new binary (0.96 -> 1.00)
-        new("varbin", 0.48, 0.035),   // 3 passes, spread 0.52-0.54; carried from 0.55, -12.2% under the new binary (0.61 -> 0.54)
-        new("varbinview", 0.65, 0.066),   // 3 passes, spread 0.64-0.68; carried from 0.72, -9.1% under the new binary (0.75 -> 0.68)
-        new("variant", 0.82, 0.035),   // 3 passes, spread 0.79-0.81; carried from 0.81, +1.7% under the new binary (0.80 -> 0.81)
-        new("zigzag", 0.86, 0.022),   // 3 passes, spread 0.80-0.81; carried from 0.88, -1.8% under the new binary (0.83 -> 0.81)
-        new("zstd", 0.68, 0.021),   // 3 passes, spread 0.65-0.67; carried from 0.75, -9.6% under the new binary (0.74 -> 0.67)
-        new("zstd_buffers", 0.74, 0.047),   // 3 passes, spread 0.62-0.65; carried from 0.75, -1.0% under the new binary (0.66 -> 0.65)
-        new("zstd_nullable", 0.52, 0.016),   // 3 passes, spread 0.51-0.52; carried from 0.54, -3.6% under the new binary (0.54 -> 0.52)
+        new("alp", 0.95, 0.032),   // 3 passes, spread 0.91-0.94; carried from 0.94, +1.1% under the new binary (0.93 -> 0.94)
+        new("alp_no_patches", 0.87, 0.083),   // 3 passes, spread 0.79-0.86; carried from 0.84, +3.0% under the new binary (0.84 -> 0.86)
+        new("alp_patched_no_chunk_offsets", 0.81, 0.011),   // 3 passes, spread 0.82-0.83; carried from 0.83, -2.6% under the new binary (0.85 -> 0.83)
+        new("alprd", 1.02, 0.055),   // 3 passes, spread 1.05-1.12; carried from 0.89, +14.4% under the new binary (0.98 -> 1.12)
+        new("bool", 1.16, 0.019),   // 2026-12-06: carried to the 0.96 binary at 0.96 (+0.7%, 1.15 -> 1.16), then for the macOS pool hop of a local read, as on the take axis: +21.2%, the tree before #208 and this one alternately under the 0.96 binary, 3 and 3 passes (0.926 -> 1.123)
+        new("bool_bit_offset3", 1.09, 0.011),   // 2026-12-06: carried to the 0.96 binary at 0.89 (-1.1%, 1.16 -> 1.15), then for the macOS pool hop of a local read, as bool: +22.8%, 3 and 3 passes (0.925 -> 1.136)
+        new("bool_bit_offset7", 1.15, 0.025),   // 2026-12-06: carried to the 0.96 binary at 0.95 (+0.1%, 1.14 -> 1.14), then for the macOS pool hop of a local read, as bool: +20.9%, 3 and 3 passes (0.926 -> 1.120)
+        new("bool_bit_offset_straddle", 1.12, 0.038),   // 2026-12-06: carried to the 0.96 binary at 0.93 (+1.0%, 1.15 -> 1.16), then for the macOS pool hop of a local read, as bool: +20.0%, 3 and 3 passes (0.930 -> 1.117)
+        new("bytebool", 0.84, 0.019),   // 3 passes, spread 0.87-0.88; carried from 0.84, -0.4% under the new binary (0.89 -> 0.88)
+        new("chunked", 0.87, 0.161),   // 2026-12-06: the 0.96 binary's peak of 3 passes (0.73-0.87), not carried: two values from one run to the next under 0.90, 0.74-0.86 in the tree that set 0.73 and 0.66-0.87 in main
+        new("chunked_bool", 0.92, 0.009),   // 2026-12-06: carried to the 0.96 binary at 0.76 (-12.2%, 1.08 -> 0.95), then for the macOS pool hop of a local read, as bool: +20.4%, 3 and 3 passes (0.788 -> 0.948)
+        new("chunked_decimal", 0.79, 0.027),   // 3 passes, spread 0.74-0.76; carried from 0.91, -13.0% under the new binary (0.87 -> 0.76)
+        new("chunked_empty_chunks", 0.90, 0.178),   // 2026-12-06: the 0.96 binary's peak of 3 passes (0.74-0.90), not carried: two values from one run to the next under 0.90, 0.88 in the tree that set 0.73 and 0.70-0.91 in main
+        new("chunked_mixed_validity", 0.92, 0.174),   // 2026-12-06: the 0.96 binary's peak of 3 passes (0.76-0.92), not carried: two values from one run to the next under 0.90, 0.77-0.90 in the tree that set 0.77 and 0.83-0.95 in main
+        new("chunked_one_chunk", 0.93, 0.003),   // 3 passes, spread 0.96-0.96; carried from 0.93, +0.1% under the new binary (0.96 -> 0.96)
+        new("chunked_varbinview", 0.65, 0.012),   // 3 passes, spread 0.69-0.70; carried from 0.67, -3.1% under the new binary (0.72 -> 0.70)
+        new("constant", 0.92, 0.023),   // 2026-12-06: carried to the 0.96 binary at 0.79 (+0.9%, 0.93 -> 0.94), then for the macOS pool hop of a local read, as bool: +16.3%, 3 and 3 passes (0.767 -> 0.892)
+        new("datetimeparts", 1.05, 0.022),   // 3 passes, spread 1.01-1.03; carried from 1.04, +0.6% under the new binary (1.02 -> 1.03)
+        new("decimal", 0.99, 0.037),   // 3 passes, spread 0.98-1.02; carried from 0.99, -0.1% under the new binary (1.02 -> 1.02)
+        new("decimal_byte_parts", 1.04, 0.015),   // 3 passes, spread 1.01-1.03; carried from 1.04, 0.0% under the new binary (1.03 -> 1.03)
+        new("dict", 0.77, 0.016),   // 3 passes, spread 0.88-0.89; carried from 0.78, -0.8% under the new binary (0.90 -> 0.89)
+        new("dict_nullable_codes", 0.66, 0.012),   // 3 passes, spread 0.70-0.71; carried from 0.44, +49.9% under the new binary (0.47 -> 0.71)
+        new("dict_nullable_values_nonnull_codes", 0.68, 0.004),   // 3 passes, spread 0.76-0.76; carried from 0.82, -17.3% under the new binary (0.92 -> 0.76)
+        new("dict_u64_codes", 0.81, 0.061),   // 3 passes, spread 0.89-0.95; carried from 0.81, +0.1% under the new binary (0.95 -> 0.95)
+        new("dict_u8_codes", 0.90, 0.021),   // 3 passes, spread 0.91-0.93; carried from 0.90, +0.5% under the new binary (0.92 -> 0.93)
+        new("ext", 1.03, 0.013),   // 3 passes, spread 1.01-1.02; carried from 1.03, +0.3% under the new binary (1.02 -> 1.02)
+        new("fastlanes_bitpacked", 0.93, 0.007),   // 3 passes, spread 0.96-0.96; carried from 0.94, -1.2% under the new binary (0.97 -> 0.96)
+        new("fastlanes_bitpacked_patched_no_chunk_offsets", 0.97, 0.001),   // 3 passes, spread 0.96-0.96; carried from 0.98, -1.5% under the new binary (0.97 -> 0.96)
+        new("fastlanes_delta", 0.78, 0.123),   // 3 passes, spread 0.65-0.75; carried from 0.59, +32.3% under the new binary (0.56 -> 0.75)
+        new("fastlanes_for", 0.85, 0.016),   // 3 passes, spread 0.89-0.91; carried from 0.86, -0.6% under the new binary (0.91 -> 0.91)
+        new("fastlanes_rle", 1.26, 0.014),   // 3 passes, spread 1.27-1.29; carried from 0.88, +42.8% under the new binary (0.90 -> 1.29)
+        new("fixed_size_list", 1.00, 0.021),   // 3 passes, spread 1.00-1.02; carried from 0.99, +1.3% under the new binary (1.01 -> 1.02)
+        new("fsst", 0.70, 0.027),   // 3 passes, spread 0.67-0.69; carried from 0.79, -11.6% under the new binary (0.78 -> 0.69)
+        new("list", 0.64, 0.122),   // 3 passes, spread 0.57-0.65; carried from 0.77, -17.3% under the new binary (0.79 -> 0.65)
+        new("listview", 0.81, 0.018),   // 3 passes, spread 0.83-0.84; carried from 0.82, -1.3% under the new binary (0.86 -> 0.84)
+        new("map", 0.79, 0.077),   // 3 passes, spread 0.73-0.79; carried from 0.74, +6.4% under the new binary (0.74 -> 0.79)
+        new("masked", 1.06, 0.023),   // 3 passes, spread 1.01-1.03; carried from 1.06, +0.1% under the new binary (1.03 -> 1.03)
+        new("masked_all_invalid", 0.98, 0.007),   // 3 passes, spread 1.02-1.03; carried from 0.98, 0.0% under the new binary (1.03 -> 1.03)
+        new("masked_all_valid", 1.05, 0.009),   // 3 passes, spread 1.02-1.03; carried from 1.05, +0.2% under the new binary (1.03 -> 1.03)
+        new("null", 0.88, 0.020),   // 2026-12-06: carried to the 0.96 binary at 0.75 (-1.2%, 0.94 -> 0.93), then for the macOS pool hop of a local read, as bool: +17.4%, 3 and 3 passes (0.770 -> 0.904)
+        new("onpair", 0.89, 0.050),   // 3 passes, spread 0.84-0.88; carried from 0.86, +3.5% under the new binary (0.85 -> 0.88)
+        new("parquet_variant", 0.42, 0.015),   // 3 passes, spread 0.47-0.47; carried from 0.45, -7.4% under the new binary (0.51 -> 0.47)
+        new("pco", 0.26, 0.005),   // 3 passes, spread 0.27-0.27; carried from 0.26, -1.1% under the new binary (0.27 -> 0.27)
+        new("pco_f32", 1.63, 0.124),   // 3 passes, spread 1.46-1.67; carried from 1.56, +4.4% under the new binary (1.60 -> 1.67)
+        new("pco_i16", 0.70, 0.129),   // 3 passes, spread 0.62-0.71; carried from 0.67, +4.9% under the new binary (0.67 -> 0.71)
+        new("pco_nullable", 0.71, 0.062),   // 3 passes, spread 0.69-0.74; carried from 0.68, +4.8% under the new binary (0.70 -> 0.74)
+        new("pco_u32", 0.98, 0.090),   // 3 passes, spread 0.82-0.90; carried from 1.00, -1.5% under the new binary (0.91 -> 0.90)
+        new("primitive", 1.03, 0.020),   // 3 passes, spread 1.01-1.03; carried from 1.03, +0.2% under the new binary (1.03 -> 1.03)
+        new("runend", 0.87, 0.010),   // 3 passes, spread 0.87-0.88; carried from 0.87, +0.2% under the new binary (0.88 -> 0.88)
+        new("sequence", 0.98, 0.011),   // 3 passes, spread 1.00-1.01; carried from 0.98, -0.4% under the new binary (1.01 -> 1.01)
+        new("sparse", 1.00, 0.013),   // 3 passes, spread 1.07-1.09; carried from 1.02, -2.2% under the new binary (1.11 -> 1.09)
+        new("struct", 0.54, 0.020),   // 3 passes, spread 0.56-0.57; carried from 0.56, -3.1% under the new binary (0.58 -> 0.57)
+        new("table_mixed", 0.78, 0.005),   // 3 passes, spread 0.83-0.83; carried from 0.81, -3.9% under the new binary (0.87 -> 0.83)
+        new("table_wide", 1.03, 0.018),   // 3 passes, spread 0.97-0.99; carried from 1.04, -1.1% under the new binary (1.00 -> 0.99)
+        new("varbin", 0.48, 0.045),   // 3 passes, spread 0.52-0.54; carried from 0.48, -0.4% under the new binary (0.54 -> 0.54)
+        new("varbinview", 0.67, 0.049),   // 3 passes, spread 0.71-0.75; carried from 0.65, +2.7% under the new binary (0.73 -> 0.75)
+        new("variant", 0.98, 0.044),   // 2026-12-06: carried to the 0.96 binary at 0.84 (+2.4%, 0.97 -> 1.00), then for the macOS pool hop of a local read, as bool: +16.2%, 3 and 3 passes (0.801 -> 0.931)
+        new("zigzag", 1.03, 0.023),   // 3 passes, spread 1.02-1.04; carried from 0.86, +19.6% under the new binary (0.87 -> 1.04)
+        new("zstd", 0.68, 0.023),   // 3 passes, spread 0.69-0.70; carried from 0.68, +0.4% under the new binary (0.70 -> 0.70)
+        new("zstd_buffers", 0.74, 0.007),   // 3 passes, spread 0.66-0.66; carried from 0.74, -0.6% under the new binary (0.67 -> 0.66)
+        new("zstd_nullable", 0.52, 0.009),   // 3 passes, spread 0.53-0.53; carried from 0.52, +0.1% under the new binary (0.53 -> 0.53)
     ];
 
     /// <summary>
@@ -974,131 +975,131 @@ internal static class ThroughputCheck
     /// </remarks>
     private static readonly Reference[] WriteReferences =
     [
-        new("alp", 0.25, 0.023),   // 3 passes, spread 0.24-0.25; carried from 0.23, +7.6% under the new binary (0.23 -> 0.25)
-        new("alp_no_patches", 0.31, 0.016),   // 3 passes, spread 0.31-0.31; carried from 0.28, +12.0% under the new binary (0.28 -> 0.31)
-        new("alp_patched_no_chunk_offsets", 0.27, 0.042),   // 3 passes, spread 0.25-0.26; carried from 0.23, +15.4% under the new binary (0.22 -> 0.26)
-        new("alprd", 0.34, 0.038),   // 3 passes, spread 0.31-0.32; carried from 0.30, +13.1% under the new binary (0.29 -> 0.32)
-        new("bool", 0.30, 0.018),   // held: the old binary read 0.39 in the carry, 30% over this reference, so the -7.8% carried from it measures the load
-        new("bool_bit_offset3", 0.29, 0.044),   // 3 passes, spread 0.30-0.32; carried from 0.28, +3.0% under the new binary (0.31 -> 0.32)
-        new("bool_bit_offset7", 0.33, 0.057),   // 3 passes, spread 0.31-0.33; carried from 0.29, +13.5% under the new binary (0.29 -> 0.33)
-        new("bool_bit_offset_straddle", 0.33, 0.110),   // 3 passes, spread 0.30-0.34; carried from 0.29, +15.2% under the new binary (0.30 -> 0.34)
-        new("bytebool", 0.38, 0.014),   // 3 passes, spread 0.39-0.40; carried from 0.35, +7.6% under the new binary (0.37 -> 0.40)
-        new("chunked", 0.13, 0.040),   // 3 passes, spread 0.15-0.15; carried from 0.13, +3.2% under the new binary (0.15 -> 0.15)
-        new("chunked_bool", 0.35, 0.074),   // 3 passes, spread 0.35-0.38; carried from 0.30, +15.4% under the new binary (0.33 -> 0.38)
-        new("chunked_decimal", 0.21, 0.046),   // 3 passes, spread 0.22-0.23; carried from 0.20, +4.4% under the new binary (0.22 -> 0.23)
-        new("chunked_empty_chunks", 0.11, 0.056),   // 3 passes, spread 0.12-0.13; carried from 0.11, +1.3% under the new binary (0.13 -> 0.13)
-        new("chunked_mixed_validity", 0.35, 0.015),   // 3 passes, spread 0.33-0.34; carried from 0.31, +11.6% under the new binary (0.30 -> 0.34)
-        new("chunked_one_chunk", 0.089, 0.076),   // held: the old binary read 0.11 in the carry, 24% over this reference, so the -1.8% carried from it measures the load
-        new("chunked_varbinview", 0.78, 0.025),   // 3 passes, spread 0.78-0.80; carried from 0.69, +12.7% under the new binary (0.71 -> 0.80)
-        new("constant", 0.051, 0.030),   // held: the old binary read 0.095 in the carry, 86% over this reference, so the -7.3% carried from it measures the load
-        new("datetimeparts", 0.15, 0.042),   // 3 passes, spread 0.16-0.17; carried from 0.16, -3.6% under the new binary (0.17 -> 0.17)
-        new("decimal", 0.13, 0.065),   // 3 passes, spread 0.14-0.15; carried from 0.13, +3.0% under the new binary (0.15 -> 0.15)
-        new("decimal_byte_parts", 0.14, 0.010),   // 3 passes, spread 0.15-0.15; carried from 0.13, +6.1% under the new binary (0.15 -> 0.15)
-        new("dict", 0.51, 0.035),   // 3 passes, spread 0.48-0.50; carried from 0.48, +5.3% under the new binary (0.47 -> 0.50)
-        new("dict_nullable_codes", 0.60, 0.056),   // 3 passes, spread 0.54-0.58; carried from 0.53, +12.8% under the new binary (0.51 -> 0.58)
-        new("dict_nullable_values_nonnull_codes", 0.63, 0.029),   // 3 passes, spread 0.59-0.61; carried from 0.59, +6.6% under the new binary (0.57 -> 0.61)
-        new("dict_u64_codes", 0.53, 0.038),   // 3 passes, spread 0.49-0.51; carried from 0.48, +9.7% under the new binary (0.47 -> 0.51)
-        new("dict_u8_codes", 0.94, 0.025),   // 3 passes, spread 0.95-0.97; carried from 0.94, -0.4% under the new binary (0.97 -> 0.97)
-        new("ext", 0.052, 0.074),   // 3 passes, spread 0.062-0.067; carried from 0.051, +2.5% under the new binary (0.066 -> 0.067)
-        new("fastlanes_bitpacked", 0.47, 0.043),   // 3 passes, spread 0.43-0.45; carried from 0.44, +6.7% under the new binary (0.43 -> 0.45)
-        new("fastlanes_bitpacked_patched_no_chunk_offsets", 0.25, 0.047),   // 3 passes, spread 0.25-0.27; carried from 0.24, +5.1% under the new binary (0.25 -> 0.27)
-        new("fastlanes_delta", 0.12, 0.090),   // 3 passes, spread 0.14-0.15; carried from 0.11, +6.8% under the new binary (0.14 -> 0.15)
-        new("fastlanes_for", 0.53, 0.040),   // 3 passes, spread 0.52-0.54; carried from 0.47, +13.4% under the new binary (0.47 -> 0.54)
-        new("fastlanes_rle", 0.31, 0.043),   // 3 passes, spread 0.32-0.34; carried from 0.31, +0.6% under the new binary (0.33 -> 0.34)
-        new("fixed_size_list", 0.053, 0.048),   // held: the old binary read 0.065 in the carry, 23% over this reference, so the -1.1% carried from it measures the load
-        new("fsst", 0.16, 0.034),   // 3 passes, spread 0.15-0.16; carried from 0.16, +3.0% under the new binary (0.16 -> 0.16)
-        new("masked", 0.36, 0.043),   // 3 passes, spread 0.31-0.33; carried from 0.31, +16.5% under the new binary (0.28 -> 0.33)
-        new("masked_all_invalid", 0.49, 0.020),   // 3 passes, spread 0.51-0.52; carried from 0.43, +14.5% under the new binary (0.46 -> 0.52)
-        new("masked_all_valid", 0.060, 0.039),   // held: the old binary read 0.085 in the carry, 42% over this reference, so the -1.7% carried from it measures the load
-        new("null", 0.28, 0.054),   // 3 passes, spread 0.23-0.27; carried from 0.25, +11.2% under the new binary (0.25 -> 0.27); spread 0.161 under load, the 0.054 measured idle kept
-        new("onpair", 0.77, 0.030),   // 3 passes, spread 0.75-0.78; carried from 0.65, +19.1% under the new binary (0.65 -> 0.78)
-        new("pco", 0.070, 0.020),   // 3 passes, spread 0.079-0.080; carried from 0.067, +5.1% under the new binary (0.076 -> 0.080)
-        new("primitive", 0.092, 0.028),   // 3 passes, spread 0.11-0.12; carried from 0.087, +6.2% under the new binary (0.11 -> 0.12)
-        new("runend", 0.17, 0.032),   // 3 passes, spread 0.18-0.19; carried from 0.16, +8.6% under the new binary (0.17 -> 0.19)
-        new("sequence", 0.066, 0.042),   // 3 passes, spread 0.075-0.078; carried from 0.063, +5.1% under the new binary (0.074 -> 0.078)
-        new("sparse", 0.42, 0.048),   // 3 passes, spread 0.42-0.44; carried from 0.36, +15.3% under the new binary (0.38 -> 0.44)
-        new("struct", 0.31, 0.005),   // 3 passes, spread 0.34-0.34; carried from 0.35, -11.6% under the new binary (0.38 -> 0.34)
-        new("table_mixed", 0.24, 0.008),   // held: the old binary read 0.33 in the carry, 38% over this reference, so the -5.6% carried from it measures the load
-        new("table_wide", 0.21, 0.023),   // 3 passes, spread 0.25-0.25; carried from 0.20, +2.6% under the new binary (0.25 -> 0.25)
-        new("varbin", 0.36, 0.027),   // 3 passes, spread 0.34-0.35; carried from 0.37, -3.3% under the new binary (0.37 -> 0.35)
-        new("varbinview", 0.82, 0.026),   // 3 passes, spread 0.78-0.81; carried from 0.71, +15.3% under the new binary (0.70 -> 0.81)
-        new("variant", 0.20, 0.026),   // 3 passes, spread 0.16-0.20; carried from 0.22, -7.1% under the new binary (0.21 -> 0.20); spread 0.175 under load, the 0.026 measured idle kept
-        new("zigzag", 0.17, 0.042),   // 3 passes, spread 0.18-0.18; carried from 0.17, +0.5% under the new binary (0.18 -> 0.18)
-        new("zstd", 0.85, 0.020),   // 3 passes, spread 0.83-0.85; carried from 0.70, +20.8% under the new binary (0.70 -> 0.85)
-        new("zstd_buffers", 0.59, 0.014),   // 3 passes, spread 0.56-0.57; carried from 0.52, +13.4% under the new binary (0.50 -> 0.57)
-        new("list", 0.32, 0.050),   // 3 passes, spread 0.29-0.31; carried from 0.31, +4.1% under the new binary (0.30 -> 0.31)
-        new("listview", 0.28, 0.035),   // 3 passes, spread 0.26-0.27; carried from 0.27, +4.2% under the new binary (0.26 -> 0.27)
-        new("map", 0.30, 0.025),   // 3 passes, spread 0.32-0.33; carried from 0.31, -3.1% under the new binary (0.34 -> 0.33)
-        new("zstd_nullable", 0.60, 0.053),   // 3 passes, spread 0.55-0.58; carried from 0.50, +20.3% under the new binary (0.48 -> 0.58)
-        new("pco_f32", 0.37, 0.013),   // 3 passes, spread 0.36-0.37; the new binary's passes, not carried: 0.93.0 writes other bytes than the ones 0.26 was set on (0.33 on them under the old binary)
-        new("pco_i16", 0.53, 0.008),   // 3 passes, spread 0.52-0.53; carried from 0.51, +4.0% under the new binary (0.51 -> 0.53)
-        new("pco_nullable", 0.49, 0.024),   // 3 passes, spread 0.45-0.46; carried from 0.43, +12.9% under the new binary (0.41 -> 0.46)
-        new("pco_u32", 1.02, 0.054),   // 3 passes, spread 0.92-0.97; carried from 0.94, +8.4% under the new binary (0.90 -> 0.97)
+        new("alp", 0.31, 0.020),   // 3 passes, spread 0.29-0.30; carried from 0.25, +22.4% under the new binary (0.25 -> 0.30)
+        new("alp_no_patches", 0.42, 0.015),   // 3 passes, spread 0.42-0.42; carried from 0.31, +35.5% under the new binary (0.31 -> 0.42)
+        new("alp_patched_no_chunk_offsets", 0.39, 0.028),   // 3 passes, spread 0.37-0.38; carried from 0.27, +45.2% under the new binary (0.26 -> 0.38)
+        new("alprd", 0.42, 0.033),   // 3 passes, spread 0.38-0.40; carried from 0.34, +23.0% under the new binary (0.32 -> 0.40)
+        new("bool", 0.28, 0.077),   // 3 passes, spread 0.30-0.33; carried from 0.30, -8.0% under the new binary (0.35 -> 0.33)
+        new("bool_bit_offset3", 0.32, 0.037),   // 3 passes, spread 0.36-0.38; carried from 0.29, +10.6% under the new binary (0.34 -> 0.38)
+        new("bool_bit_offset7", 0.38, 0.066),   // 3 passes, spread 0.36-0.39; carried from 0.33, +14.5% under the new binary (0.34 -> 0.39)
+        new("bool_bit_offset_straddle", 0.37, 0.063),   // 3 passes, spread 0.36-0.39; carried from 0.33, +13.5% under the new binary (0.34 -> 0.39)
+        new("bytebool", 0.34, 0.051),   // 3 passes, spread 0.35-0.37; carried from 0.38, -11.6% under the new binary (0.42 -> 0.37)
+        new("chunked", 0.14, 0.020),   // 3 passes, spread 0.15-0.15; carried from 0.13, +5.7% under the new binary (0.14 -> 0.15)
+        new("chunked_bool", 0.30, 0.112),   // 3 passes, spread 0.29-0.33; carried from 0.35, -14.8% under the new binary (0.38 -> 0.33)
+        new("chunked_decimal", 0.14, 0.032),   // 3 passes, spread 0.14-0.15; carried from 0.21, -33.0% under the new binary (0.22 -> 0.15)
+        new("chunked_empty_chunks", 0.11, 0.060),   // 3 passes, spread 0.11-0.12; carried from 0.11, +4.4% under the new binary (0.11 -> 0.12)
+        new("chunked_mixed_validity", 0.44, 0.014),   // 3 passes, spread 0.42-0.43; carried from 0.35, +25.9% under the new binary (0.34 -> 0.43)
+        new("chunked_one_chunk", 0.093, 0.020),   // 3 passes, spread 0.096-0.098; carried from 0.089, +4.0% under the new binary (0.094 -> 0.098)
+        new("chunked_varbinview", 0.99, 0.044),   // 3 passes, spread 0.97-1.01; carried from 0.78, +26.3% under the new binary (0.80 -> 1.01)
+        new("constant", 0.84, 0.131),   // 3 passes, spread 0.84-0.96; carried from 0.051, +1555.9% under the new binary (0.058 -> 0.96)
+        new("datetimeparts", 0.28, 0.091),   // 3 passes, spread 0.29-0.31; carried from 0.15, +87.4% under the new binary (0.17 -> 0.31)
+        new("decimal", 0.084, 0.037),   // 3 passes, spread 0.087-0.091; carried from 0.13, -35.2% under the new binary (0.14 -> 0.091)
+        new("decimal_byte_parts", 0.099, 0.114),   // 3 passes, spread 0.089-0.10; carried from 0.14, -29.4% under the new binary (0.14 -> 0.10)
+        new("dict", 0.77, 0.046),   // 3 passes, spread 0.73-0.76; carried from 0.51, +51.6% under the new binary (0.50 -> 0.76)
+        new("dict_nullable_codes", 0.85, 0.030),   // 3 passes, spread 0.75-0.78; carried from 0.60, +42.2% under the new binary (0.55 -> 0.78)
+        new("dict_nullable_values_nonnull_codes", 0.85, 0.042),   // 3 passes, spread 0.73-0.77; carried from 0.63, +34.7% under the new binary (0.57 -> 0.77)
+        new("dict_u64_codes", 0.79, 0.025),   // 3 passes, spread 0.75-0.77; carried from 0.53, +48.7% under the new binary (0.52 -> 0.77)
+        new("dict_u8_codes", 0.13, 0.015),   // 3 passes, spread 0.14-0.14; carried from 0.94, -86.1% under the new binary (1.02 -> 0.14)
+        new("ext", 0.098, 0.047),   // 3 passes, spread 0.096-0.10; carried from 0.052, +87.6% under the new binary (0.054 -> 0.10)
+        new("fastlanes_bitpacked", 0.81, 0.004),   // 3 passes, spread 0.78-0.78; carried from 0.47, +72.1% under the new binary (0.45 -> 0.78)
+        new("fastlanes_bitpacked_patched_no_chunk_offsets", 0.36, 0.015),   // 3 passes, spread 0.36-0.36; carried from 0.25, +44.5% under the new binary (0.25 -> 0.36)
+        new("fastlanes_delta", 0.13, 0.079),   // 3 passes, spread 0.11-0.12; carried from 0.12, +9.2% under the new binary (0.11 -> 0.12)
+        new("fastlanes_for", 0.70, 0.005),   // 3 passes, spread 0.69-0.69; carried from 0.53, +31.9% under the new binary (0.52 -> 0.69)
+        new("fastlanes_rle", 0.34, 0.020),   // 3 passes, spread 0.31-0.32; carried from 0.31, +8.2% under the new binary (0.29 -> 0.32)
+        new("fixed_size_list", 0.056, 0.038),   // 3 passes, spread 0.053-0.055; carried from 0.053, +5.5% under the new binary (0.052 -> 0.055)
+        new("fsst", 0.20, 0.020),   // 3 passes, spread 0.20-0.20; carried from 0.16, +27.2% under the new binary (0.16 -> 0.20)
+        new("masked", 0.68, 0.006),   // 3 passes, spread 0.60-0.61; carried from 0.36, +88.1% under the new binary (0.32 -> 0.61)
+        new("masked_all_invalid", 2.99, 0.027),   // 3 passes, spread 3.23-3.32; carried from 0.49, +510.6% under the new binary (0.54 -> 3.32)
+        new("masked_all_valid", 0.062, 0.057),   // 3 passes, spread 0.059-0.062; carried from 0.060, +2.6% under the new binary (0.061 -> 0.062)
+        new("null", 0.95, 0.090),   // 3 passes, spread 0.82-0.90; carried from 0.28, +238.7% under the new binary (0.27 -> 0.90)
+        new("onpair", 0.83, 0.028),   // 3 passes, spread 0.83-0.86; carried from 0.77, +7.9% under the new binary (0.79 -> 0.86)
+        new("pco", 0.073, 0.045),   // 3 passes, spread 0.073-0.077; carried from 0.070, +3.7% under the new binary (0.074 -> 0.077)
+        new("primitive", 0.096, 0.063),   // 3 passes, spread 0.087-0.093; carried from 0.092, +4.0% under the new binary (0.089 -> 0.093)
+        new("runend", 0.16, 0.011),   // 3 passes, spread 0.16-0.16; carried from 0.17, -4.2% under the new binary (0.17 -> 0.16)
+        new("sequence", 0.068, 0.044),   // 3 passes, spread 0.069-0.072; carried from 0.066, +3.2% under the new binary (0.070 -> 0.072)
+        new("sparse", 0.43, 0.023),   // 3 passes, spread 0.40-0.41; carried from 0.42, +1.4% under the new binary (0.41 -> 0.41)
+        new("struct", 0.37, 0.028),   // 3 passes, spread 0.40-0.41; carried from 0.31, +18.1% under the new binary (0.35 -> 0.41)
+        new("table_mixed", 0.30, 0.007),   // 3 passes, spread 0.39-0.39; carried from 0.24, +23.1% under the new binary (0.32 -> 0.39)
+        new("table_wide", 0.25, 0.063),   // 3 passes, spread 0.28-0.30; carried from 0.21, +19.7% under the new binary (0.25 -> 0.30)
+        new("varbin", 0.42, 0.023),   // 3 passes, spread 0.41-0.42; carried from 0.36, +15.6% under the new binary (0.36 -> 0.42)
+        new("varbinview", 1.00, 0.008),   // 3 passes, spread 1.00-1.01; carried from 0.82, +21.7% under the new binary (0.83 -> 1.01)
+        new("variant", 0.32, 0.167),   // 3 passes, spread 0.28-0.33; carried from 0.20, +60.1% under the new binary (0.21 -> 0.33)
+        new("zigzag", 0.20, 0.044),   // 3 passes, spread 0.19-0.20; carried from 0.17, +17.1% under the new binary (0.17 -> 0.20)
+        new("zstd", 0.90, 0.005),   // 3 passes, spread 0.90-0.90; carried from 0.85, +5.5% under the new binary (0.86 -> 0.90)
+        new("zstd_buffers", 0.82, 0.026),   // 3 passes, spread 0.79-0.81; carried from 0.59, +38.8% under the new binary (0.58 -> 0.81)
+        new("list", 0.38, 0.021),   // 3 passes, spread 0.34-0.35; carried from 0.32, +17.8% under the new binary (0.30 -> 0.35)
+        new("listview", 0.37, 0.028),   // 3 passes, spread 0.35-0.36; carried from 0.28, +31.7% under the new binary (0.27 -> 0.36)
+        new("map", 0.37, 0.042),   // 3 passes, spread 0.38-0.40; carried from 0.30, +24.0% under the new binary (0.32 -> 0.40)
+        new("zstd_nullable", 0.69, 0.048),   // 3 passes, spread 0.65-0.68; carried from 0.60, +14.9% under the new binary (0.59 -> 0.68)
+        new("pco_f32", 0.53, 0.032),   // 3 passes, spread 0.50-0.52; carried from 0.37, +42.7% under the new binary (0.37 -> 0.52)
+        new("pco_i16", 0.41, 0.050),   // 3 passes, spread 0.39-0.41; carried from 0.53, -22.1% under the new binary (0.53 -> 0.41)
+        new("pco_nullable", 0.71, 0.014),   // 3 passes, spread 0.68-0.69; carried from 0.49, +44.6% under the new binary (0.48 -> 0.69)
+        new("pco_u32", 0.73, 0.040),   // 3 passes, spread 0.64-0.67; carried from 1.02, -28.3% under the new binary (0.94 -> 0.67)
     ];
 
     private static readonly Reference[] TakeReferences =
     [
-        new("alp", 1.40, 0.028),   // 2026-12-05: since #208 a local read on macOS is a pread on a thread of the pool, kept asynchronous by decision; carried from 1.23, +13.7%, the tree before #208 and this one alternately, 3 and 6 passes (1.28 -> 1.46)
-        new("alp_no_patches", 0.96, 0.014),   // 3 passes, spread 0.95-0.96; carried from 0.95, +0.7% under the new binary (0.95 -> 0.96)
-        new("alp_patched_no_chunk_offsets", 0.99, 0.072),   // 3 passes, spread 0.92-0.99; carried from 0.98, +0.8% under the new binary (0.98 -> 0.99)
-        new("alprd", 0.96, 0.043),   // 3 passes, spread 0.90-0.94; carried from 0.97, -1.0% under the new binary (0.95 -> 0.94)
-        new("bool", 1.13, 0.019),   // 2026-12-05: the macOS pool hop of a local read, as alp; carried from 0.93, +21.8%, 3 and 6 passes (0.94 -> 1.15)
-        new("bool_bit_offset3", 1.18, 0.078),   // 2026-12-05: the macOS pool hop of a local read, as alp; carried from 0.97, +21.8%, 3 and 6 passes (0.94 -> 1.15)
-        new("bool_bit_offset7", 1.15, 0.059),   // 2026-12-05: the macOS pool hop of a local read, as alp; carried from 0.97, +19.1%, 3 and 6 passes (0.97 -> 1.15)
-        new("bool_bit_offset_straddle", 1.15, 0.049),   // 2026-12-05: the macOS pool hop of a local read, as alp; carried from 0.95, +21.5%, 3 and 6 passes (0.93 -> 1.13)
-        new("bytebool", 0.61, 0.044),   // 3 passes, spread 0.66-0.69; carried from 0.67, -9.0% under the new binary (0.76 -> 0.69)
-        new("chunked", 0.99, 0.130),   // 3 passes, spread 0.86-0.98; carried from 0.93, +6.8% under the new binary (0.92 -> 0.98)
-        new("chunked_empty_chunks", 0.91, 0.069),   // 3 passes, spread 0.86-0.93; carried from 0.93, -2.0% under the new binary (0.95 -> 0.93)
-        new("chunked_one_chunk", 0.96, 0.041),   // 3 passes, spread 0.93-0.97; carried from 0.96, +0.1% under the new binary (0.97 -> 0.97)
-        new("constant", 0.94, 0.009),   // 2026-12-05: the macOS pool hop of a local read, as alp; carried from 0.78, +20.5%, 3 and 6 passes (0.78 -> 0.94)
-        new("datetimeparts", 0.98, 0.101),   // 3 passes, spread 0.90-1.00; carried from 0.98, -0.4% under the new binary (1.00 -> 1.00)
-        new("decimal", 1.01, 0.073),   // 3 passes, spread 0.93-1.00; carried from 0.97, +4.1% under the new binary (0.96 -> 1.00)
-        new("decimal_byte_parts", 1.09, 0.034),   // 3 passes, spread 1.03-1.06; carried from 1.07, +1.7% under the new binary (1.04 -> 1.06)
-        new("dict", 0.88, 0.028),   // 3 passes, spread 0.92-0.95; carried from 0.97, -9.2% under the new binary (1.04 -> 0.95)
-        new("dict_nullable_codes", 0.90, 0.011),   // 3 passes, spread 0.90-0.91; carried from 0.92, -1.9% under the new binary (0.92 -> 0.91)
-        new("dict_nullable_values_nonnull_codes", 0.94, 0.048),   // 3 passes, spread 0.89-0.93; carried from 0.97, -3.4% under the new binary (0.96 -> 0.93)
-        new("dict_u64_codes", 0.93, 0.033),   // 3 passes, spread 0.95-0.98; carried from 0.96, -2.7% under the new binary (1.00 -> 0.98)
-        new("dict_u8_codes", 0.99, 0.053),   // 3 passes, spread 0.92-0.97; carried from 0.97, +2.0% under the new binary (0.96 -> 0.97)
-        new("ext", 0.98, 0.031),   // 3 passes, spread 0.98-1.01; carried from 1.03, -4.5% under the new binary (1.06 -> 1.01)
-        new("fastlanes_bitpacked", 0.99, 0.059),   // 3 passes, spread 0.93-0.99; carried from 0.99, +0.4% under the new binary (0.99 -> 0.99)
-        new("fastlanes_bitpacked_patched_no_chunk_offsets", 1.02, 0.074),   // 3 passes, spread 0.94-1.01; carried from 0.99, +2.5% under the new binary (0.99 -> 1.01)
-        new("fastlanes_delta", 0.17, 0.090),   // 3 passes, spread 0.15-0.16; carried from 0.16, +3.4% under the new binary (0.16 -> 0.16)
-        new("fastlanes_for", 0.97, 0.070),   // 3 passes, spread 0.91-0.98; carried from 0.95, +2.5% under the new binary (0.96 -> 0.98)
-        new("fastlanes_rle", 0.83, 0.073),   // 3 passes, spread 0.77-0.83; carried from 0.85, -2.1% under the new binary (0.84 -> 0.83)
-        new("fixed_size_list", 0.74, 0.088),   // 3 passes, spread 0.69-0.76; carried from 0.68, +8.5% under the new binary (0.70 -> 0.76)
-        new("fsst", 1.08, 0.059),   // 3 passes, spread 0.97-1.03; carried from 1.05, +2.7% under the new binary (1.00 -> 1.03)
-        new("list", 0.82, 0.098),   // 3 passes, spread 0.78-0.86; carried from 0.81, +1.5% under the new binary (0.85 -> 0.86)
-        new("listview", 0.15, 0.013),   // 3 passes, spread 0.15-0.15; was 0.74, -79.3%: a list view's take decodes the elements its rows name (2026-12-02)
-        new("map", 0.54, 0.051),   // held: the old binary read 0.65 in the carry, 20% over this reference, so the -0.1% carried from it measures the load
-        new("masked", 1.06, 0.039),   // 2026-12-05: the macOS pool hop of a local read, as alp; carried from 0.88, +20.4%, 3 and 6 passes (0.93 -> 1.12)
-        new("masked_all_invalid", 1.11, 0.063),   // 2026-12-05: the macOS pool hop of a local read, as alp; carried from 0.92, +21.2%, 3 and 6 passes (0.92 -> 1.12)
-        new("masked_all_valid", 1.00, 0.099),   // 3 passes, spread 0.88-0.98; carried from 0.97, +2.8% under the new binary (0.95 -> 0.98)
-        new("null", 0.91, 0.001),   // 2026-12-05: the macOS pool hop of a local read, as alp; carried from 0.76, +19.2%, 3 and 6 passes (0.78 -> 0.93)
-        new("onpair", 0.89, 0.053),   // 3 passes, spread 0.82-0.87; carried from 0.87, +2.5% under the new binary (0.85 -> 0.87)
-        new("parquet_variant", 0.41, 0.123),   // 3 passes, spread 0.35-0.40; carried from 0.44, -7.8% under the new binary (0.44 -> 0.40)
-        new("pco", 0.15, 0.138),   // 3 passes, spread 0.14-0.16; carried from 0.14, +6.9% under the new binary (0.15 -> 0.16)
-        new("primitive", 0.98, 0.034),   // 3 passes, spread 0.95-0.99; carried from 0.97, +1.5% under the new binary (0.97 -> 0.99)
-        new("runend", 1.14, 0.034),   // 2026-12-05: the macOS pool hop of a local read, as alp; carried from 0.95, +20.3%, 3 and 6 passes (0.96 -> 1.15)
-        new("sequence", 0.94, 0.048),   // 2026-12-05: the macOS pool hop of a local read, as alp; carried from 0.80, +17.5%, 3 and 6 passes (0.80 -> 0.94)
-        new("sparse", 1.18, 0.038),   // 2026-12-05: the macOS pool hop of a local read, as alp; carried from 1.00, +17.7%, 3 and 6 passes (0.99 -> 1.17)
-        new("struct", 0.42, 0.048),   // 3 passes, spread 0.53-0.56; carried from 0.38, +10.9% under the new binary (0.50 -> 0.56)
-        new("varbin", 0.11, 0.018),   // held: the old binary read 0.16 in the carry, 45% over this reference, so the -25.9% carried from it measures the load
-        new("varbinview", 0.57, 0.063),   // 3 passes, spread 0.64-0.68; carried from 0.56, +1.2% under the new binary (0.68 -> 0.68)
-        new("variant", 0.84, 0.113),   // 3 passes, spread 0.74-0.84; carried from 0.82, +2.8% under the new binary (0.81 -> 0.84)
-        new("zigzag", 0.89, 0.038),   // 3 passes, spread 0.93-0.96; carried from 0.96, -7.5% under the new binary (1.04 -> 0.96)
-        new("zstd", 0.085, 0.028),   // held: the old binary read 0.099 in the carry, 16% over this reference, so the -2.2% carried from it measures the load
-        new("zstd_buffers", 0.64, 0.071),   // 3 passes, spread 0.55-0.59; carried from 0.67, -4.2% under the new binary (0.62 -> 0.59)
-        new("chunked_bool", 1.02, 0.049),   // 2026-12-05: the macOS pool hop of a local read, as alp; carried from 0.85, +20.0%, 3 and 6 passes (0.85 -> 1.02)
-        new("chunked_decimal", 0.95, 0.025),   // 3 passes, spread 0.65-0.95; carried from 0.92, +3.1% under the new binary (0.93 -> 0.95); spread 0.319 under load, the 0.025 measured idle kept
-        new("chunked_mixed_validity", 0.84, 0.012),   // 3 passes, spread 0.85-0.86; carried from 0.86, -2.8% under the new binary (0.88 -> 0.86)
-        new("chunked_varbinview", 0.078, 0.110),   // 3 passes, spread 0.084-0.095; carried from 0.072, +8.6% under the new binary (0.087 -> 0.095)
-        new("table_mixed", 0.072, 0.038),   // held: the old binary read 0.100 in the carry, 39% over this reference, so the -4.3% carried from it measures the load
-        new("table_wide", 0.81, 0.048),   // 3 passes, spread 0.75-0.79; carried from 0.80, +1.8% under the new binary (0.77 -> 0.79)
-        new("zstd_nullable", 0.080, 0.044),   // held: the old binary read 0.16 in the carry, twice this reference, so the -31.7% carried from it measures the load
-        new("pco_f32", 0.25, 0.017),   // 3 passes, spread 0.19-0.25; the new binary's passes, not carried: 0.93.0 writes other bytes than the ones 0.15 was set on (0.20 on them under the old binary); spread 0.238 under load, the 0.017 measured idle kept
-        new("pco_i16", 0.15, 0.132),   // 3 passes, spread 0.14-0.16; carried from 0.14, +10.4% under the new binary (0.15 -> 0.16)
-        new("pco_nullable", 1.46, 0.052),   // 3 passes, spread 1.37-1.45; carried from 1.40, +3.9% under the new binary (1.39 -> 1.45)
-        new("pco_u32", 0.15, 0.056),   // 3 passes, spread 0.13-0.16; carried from 0.13, +14.2% under the new binary (0.14 -> 0.16); spread 0.178 under load, the 0.056 measured idle kept
+        new("alp", 1.38, 0.127),   // 3 passes, spread 1.23-1.41; carried from 1.40, -1.4% under the new binary (1.43 -> 1.41)
+        new("alp_no_patches", 0.95, 0.009),   // 3 passes, spread 0.95-0.95; carried from 0.96, -0.6% under the new binary (0.96 -> 0.95)
+        new("alp_patched_no_chunk_offsets", 0.95, 0.035),   // 3 passes, spread 0.94-0.98; carried from 0.99, -4.5% under the new binary (1.02 -> 0.98)
+        new("alprd", 0.97, 0.024),   // 3 passes, spread 0.97-1.00; carried from 0.96, +1.5% under the new binary (0.98 -> 1.00)
+        new("bool", 1.14, 0.151),   // 3 passes, spread 0.99-1.17; carried from 1.13, +1.3% under the new binary (1.16 -> 1.17)
+        new("bool_bit_offset3", 1.15, 0.011),   // 3 passes, spread 1.13-1.15; carried from 1.18, -2.5% under the new binary (1.17 -> 1.15)
+        new("bool_bit_offset7", 1.12, 0.008),   // 3 passes, spread 1.15-1.15; carried from 1.15, -2.2% under the new binary (1.18 -> 1.15)
+        new("bool_bit_offset_straddle", 1.15, 0.075),   // 3 passes, spread 1.07-1.15; carried from 1.15, +0.1% under the new binary (1.15 -> 1.15)
+        new("bytebool", 0.60, 0.037),   // 3 passes, spread 0.67-0.70; carried from 0.61, -2.1% under the new binary (0.71 -> 0.70)
+        new("chunked", 0.86, 0.025),   // 3 passes, spread 0.81-0.84; carried from 0.99, -13.3% under the new binary (0.96 -> 0.84)
+        new("chunked_empty_chunks", 0.81, 0.010),   // 3 passes, spread 0.83-0.84; carried from 0.91, -11.2% under the new binary (0.95 -> 0.84)
+        new("chunked_one_chunk", 0.99, 0.047),   // 3 passes, spread 0.96-1.00; carried from 0.96, +2.7% under the new binary (0.98 -> 1.00)
+        new("constant", 0.94, 0.009),   // 3 passes, spread 0.93-0.94; carried from 0.94, -0.3% under the new binary (0.94 -> 0.94)
+        new("datetimeparts", 0.95, 0.012),   // 3 passes, spread 0.97-0.99; carried from 0.98, -3.1% under the new binary (1.02 -> 0.99)
+        new("decimal", 1.00, 0.027),   // 3 passes, spread 0.96-0.99; carried from 1.01, -0.6% under the new binary (1.00 -> 0.99)
+        new("decimal_byte_parts", 1.06, 0.024),   // 3 passes, spread 1.03-1.05; carried from 1.09, -2.7% under the new binary (1.08 -> 1.05)
+        new("dict", 0.87, 0.006),   // 3 passes, spread 0.96-0.97; carried from 0.88, -1.5% under the new binary (0.98 -> 0.97)
+        new("dict_nullable_codes", 0.91, 0.005),   // 3 passes, spread 0.93-0.93; carried from 0.90, +1.5% under the new binary (0.92 -> 0.93)
+        new("dict_nullable_values_nonnull_codes", 0.93, 0.032),   // 3 passes, spread 0.95-0.98; carried from 0.94, -0.5% under the new binary (0.99 -> 0.98)
+        new("dict_u64_codes", 0.92, 0.035),   // 3 passes, spread 0.95-0.98; carried from 0.93, -0.7% under the new binary (0.99 -> 0.98)
+        new("dict_u8_codes", 0.99, 0.004),   // 3 passes, spread 0.97-0.97; carried from 0.99, 0.0% under the new binary (0.97 -> 0.97)
+        new("ext", 0.95, 0.019),   // 3 passes, spread 1.01-1.03; carried from 0.98, -2.6% under the new binary (1.06 -> 1.03)
+        new("fastlanes_bitpacked", 0.98, 0.024),   // 3 passes, spread 0.95-0.98; carried from 0.99, -1.1% under the new binary (0.99 -> 0.98)
+        new("fastlanes_bitpacked_patched_no_chunk_offsets", 1.02, 0.037),   // 3 passes, spread 0.95-0.99; carried from 1.02, +0.2% under the new binary (0.99 -> 0.99)
+        new("fastlanes_delta", 1.06, 0.037),   // 3 passes, spread 0.99-1.03; carried from 0.17, +520.9% under the new binary (0.17 -> 1.03)
+        new("fastlanes_for", 0.95, 0.008),   // 3 passes, spread 0.95-0.96; carried from 0.97, -1.8% under the new binary (0.98 -> 0.96)
+        new("fastlanes_rle", 1.34, 0.094),   // 3 passes, spread 1.23-1.36; carried from 0.83, +61.0% under the new binary (0.85 -> 1.36)
+        new("fixed_size_list", 0.73, 0.005),   // 3 passes, spread 0.70-0.71; carried from 0.74, -1.3% under the new binary (0.72 -> 0.71)
+        new("fsst", 1.09, 0.019),   // 3 passes, spread 1.01-1.03; carried from 1.08, +1.3% under the new binary (1.02 -> 1.03)
+        new("list", 0.28, 0.044),   // 3 passes, spread 0.28-0.30; carried from 0.82, -65.4% under the new binary (0.86 -> 0.30)
+        new("listview", 0.043, 0.063),   // 3 passes, spread 0.044-0.047; carried from 0.15, -71.0% under the new binary (0.16 -> 0.047)
+        new("map", 0.068, 0.027),   // 3 passes, spread 0.070-0.072; carried from 0.54, -87.4% under the new binary (0.57 -> 0.072)
+        new("masked", 0.70, 0.031),   // 3 passes, spread 0.73-0.75; carried from 1.06, -34.1% under the new binary (1.14 -> 0.75)
+        new("masked_all_invalid", 0.75, 0.036),   // 3 passes, spread 0.73-0.76; carried from 1.11, -32.2% under the new binary (1.12 -> 0.76)
+        new("masked_all_valid", 1.00, 0.016),   // 3 passes, spread 0.95-0.97; carried from 1.00, -0.2% under the new binary (0.97 -> 0.97)
+        new("null", 0.91, 0.007),   // 3 passes, spread 0.93-0.94; carried from 0.91, +0.2% under the new binary (0.93 -> 0.94)
+        new("onpair", 0.88, 0.015),   // 3 passes, spread 0.84-0.86; carried from 0.89, -1.2% under the new binary (0.87 -> 0.86)
+        new("parquet_variant", 0.20, 0.002),   // 3 passes, spread 0.23-0.23; carried from 0.41, -51.2% under the new binary (0.46 -> 0.23)
+        new("pco", 0.15, 0.006),   // 3 passes, spread 0.14-0.15; carried from 0.15, +0.6% under the new binary (0.14 -> 0.15)
+        new("primitive", 0.98, 0.030),   // 3 passes, spread 0.95-0.98; carried from 0.98, -0.2% under the new binary (0.98 -> 0.98)
+        new("runend", 1.12, 0.066),   // 3 passes, spread 1.09-1.16; carried from 1.14, -2.0% under the new binary (1.19 -> 1.16)
+        new("sequence", 0.93, 0.117),   // 3 passes, spread 0.84-0.95; carried from 0.94, -1.5% under the new binary (0.96 -> 0.95)
+        new("sparse", 1.18, 0.055),   // 3 passes, spread 1.12-1.19; carried from 1.18, +0.4% under the new binary (1.18 -> 1.19)
+        new("struct", 0.42, 0.046),   // 3 passes, spread 0.40-0.41; carried from 0.42, -0.3% under the new binary (0.42 -> 0.41)
+        new("varbin", 0.11, 0.005),   // 3 passes, spread 0.12-0.12; carried from 0.11, -1.8% under the new binary (0.12 -> 0.12)
+        new("varbinview", 0.57, 0.047),   // 3 passes, spread 0.64-0.67; carried from 0.57, +0.5% under the new binary (0.67 -> 0.67)
+        new("variant", 0.83, 0.009),   // 3 passes, spread 0.94-0.95; carried from 0.84, -0.9% under the new binary (0.96 -> 0.95)
+        new("zigzag", 0.87, 0.021),   // 3 passes, spread 0.96-0.98; carried from 0.89, -2.7% under the new binary (1.00 -> 0.98)
+        new("zstd", 0.089, 0.031),   // 3 passes, spread 0.083-0.085; carried from 0.085, +4.4% under the new binary (0.082 -> 0.085)
+        new("zstd_buffers", 0.64, 0.025),   // 3 passes, spread 0.57-0.58; carried from 0.64, -0.2% under the new binary (0.58 -> 0.58)
+        new("chunked_bool", 1.00, 0.013),   // 3 passes, spread 0.99-1.00; carried from 1.02, -2.3% under the new binary (1.03 -> 1.00)
+        new("chunked_decimal", 0.86, 0.056),   // 3 passes, spread 0.82-0.87; carried from 0.95, -9.0% under the new binary (0.95 -> 0.87)
+        new("chunked_mixed_validity", 0.87, 0.012),   // 3 passes, spread 0.88-0.90; carried from 0.84, +3.5% under the new binary (0.87 -> 0.90)
+        new("chunked_varbinview", 0.084, 0.046),   // 3 passes, spread 0.074-0.077; carried from 0.078, +7.6% under the new binary (0.072 -> 0.077)
+        new("table_mixed", 0.078, 0.116),   // 3 passes, spread 0.070-0.079; carried from 0.072, +8.0% under the new binary (0.073 -> 0.079)
+        new("table_wide", 0.81, 0.020),   // 3 passes, spread 0.74-0.75; carried from 0.81, -0.2% under the new binary (0.75 -> 0.75)
+        new("zstd_nullable", 0.080, 0.021),   // 3 passes, spread 0.080-0.081; carried from 0.080, +0.5% under the new binary (0.081 -> 0.081)
+        new("pco_f32", 0.26, 0.033),   // 3 passes, spread 0.21-0.21; carried from 0.25, +4.4% under the new binary (0.20 -> 0.21)
+        new("pco_i16", 0.14, 0.005),   // 3 passes, spread 0.13-0.13; carried from 0.15, -6.6% under the new binary (0.14 -> 0.13)
+        new("pco_nullable", 0.048, 0.026),   // 3 passes, spread 0.050-0.051; carried from 1.46, -96.7% under the new binary (1.55 -> 0.051)
+        new("pco_u32", 0.15, 0.012),   // 3 passes, spread 0.14-0.14; carried from 0.15, -1.1% under the new binary (0.14 -> 0.14)
     ];
 
     private const double StaleBelow = 0.70;
@@ -1140,7 +1141,13 @@ internal static class ThroughputCheck
     /// reads 1.56 there, where it read 0.87 on the old bytes. `fsst` moves by 224 bytes and reads as
     /// it did, so it was carried.
     /// </remarks>
-    private static readonly string? CalibratedShim = "ce29a58870e3";
+    private static readonly string? CalibratedShim = "e9964e980e60";
+
+    /// <summary>The version of Vortex <see cref="CalibratedShim"/> was built on.</summary>
+    private const string CalibratedVortex = "0.96.0";
+
+    /// <summary>The fingerprint the references were set under, by which the gate finds its binary (<see cref="RustReader"/>).</summary>
+    internal static string? Calibrated => CalibratedShim;
 
     /// <summary>Measures every generated file and reports ns/value for both readers.</summary>
     /// <param name="check">Whether to hold each ratio to its ceiling and exit non-zero when over.</param>
@@ -1307,6 +1314,10 @@ internal static class ThroughputCheck
                     ? $"  reference binary: {running}, the one these references were calibrated against"
                     : $"  reference binary: {running}, but these references were calibrated against " +
                       $"{CalibratedShim}: the denominator is not the one they were set on");
+            if (RustReader.CarryDue(CalibratedVortex) is { } due)
+            {
+                Console.Out.WriteLine(due);
+            }
 
             // Refusing rather than reporting: a ratio measured through a different reference binary
             // is not a smaller or larger version of the same number, it is a number about something
@@ -1317,9 +1328,10 @@ internal static class ThroughputCheck
             {
                 Console.Error.WriteLine(
                     $"REFUSED: these references were calibrated against reference binary " +
-                    $"{CalibratedShim} and this process loaded {running}. Recalibrate under the one " +
-                    $"in the tree (`--throughput --recalibrate 3`) and record its fingerprint, or " +
-                    $"restore the binary the references name.");
+                    $"{CalibratedShim} and this process loaded {running}. Keep that binary as " +
+                    $"{RustReader.KeptDirectories[0]}/{CalibratedShim}/, where the gate finds it alone, or name it in " +
+                    "VORTICITY_VXBENCH, or carry the tables to the binary loaded (bench/README.md, \"A new reference " +
+                    "binary is carried over\").");
                 return 2;
             }
         }

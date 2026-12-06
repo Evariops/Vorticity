@@ -447,30 +447,30 @@ internal static class RatioCheck
     /// </remarks>
     private static readonly Dictionary<string, Reference> References = new()
     {
-        ["full scan"] = new(0.404, 2, 0.031),   // 3 passes, spread 0.397-0.409; carried from 0.415, -2.7% under the new binary (0.421 -> 0.409, k 2 -> 2)
-        ["projected scan, 1 of 5 columns"] = new(0.499, 8, 0.110),   // 3 passes, spread 0.437-0.492; carried from 0.494, +1.1% under the new binary (0.487 -> 0.492, k 9 -> 8)
-        ["open to first batch"] = new(0.086, 7, 0.024),   // 3 passes, spread 0.085-0.087; carried from 0.090, -4.8% under the new binary (0.091 -> 0.087, k 8 -> 7)
-        ["open, footer only"] = new(0.678, 25, 0.054),   // 2026-12-06: the macOS pool hop of a local read, as "rewritten high card, reference's"; carried from 0.577, +17.5%, the tree before #208 and main alternately, 4 and 4 passes (0.592 -> 0.696)
-        ["read and write back"] = new(0.346, 1, 0.049),   // 3 passes, spread 0.308-0.324; carried from 0.369, -6.3% under the new binary (0.346 -> 0.324, k 1 -> 1)
-        ["filtered scan, 1% band"] = new(0.324, 9, 0.123),   // 3 passes, spread 0.289-0.329; carried from 0.323, +0.3% under the new binary (0.328 -> 0.329, k 10 -> 9); the first of two carries, the second gave 0.296 off a pass of the old binary 10% over its reference, and a check beside it read 0.340
-        ["filtered scan, half the rows"] = new(0.353, 4, 0.074),   // 3 passes, spread 0.323-0.348; carried from 0.363, -2.8% under the new binary (0.358 -> 0.348, k 5 -> 4)
-        ["scattered take, 64 of 64 splits"] = new(0.308, 3, 0.028),   // 3 passes, spread 0.310-0.319; carried from 0.320, -3.7% under the new binary (0.331 -> 0.319, k 3 -> 3)
-        ["rewritten zoned, reference's"] = new(0.400, 2, 0.050),   // 3 passes, spread 0.380-0.399; carried from 0.418, -4.4% under the new binary (0.418 -> 0.399, k 2 -> 2)
-        ["rewritten zoned, ours"] = new(0.720, 2, 0.015),   // 3 passes, spread 0.714-0.725; carried from 0.756, -4.8% under the new binary (0.762 -> 0.725, k 2 -> 2)
-        ["rewritten high card, reference's"] = new(0.981, 20, 0.027),   // 2026-12-05: since #208 a local read on macOS is a pread on a thread of the pool, kept asynchronous by decision; carried from 0.834, +17.6%, the tree before #208 and this one alternately, 6 and 6 passes (0.878 -> 1.032)
-        ["rewritten high card, ours"] = new(0.948, 15, 0.035),   // 3 passes, spread 0.881-0.913; carried from 0.948, -0.1% under the new binary (0.914 -> 0.913, k 14 -> 15)
-        ["key order, sorted column, 1% band"] = new(0.821, 9, 0.053),   // 3 passes, spread 0.737-0.778; carried from 0.849, -3.3% under the new binary (0.805 -> 0.778, k 10 -> 9)
-        ["key order, uncorrelated, 64 rows"] = new(0.840, 6, 0.122),   // 3 passes, spread 0.701-0.798; carried from 0.837, +0.4% under the new binary (0.794 -> 0.798, k 6 -> 6)
-        ["count, exact cover, 1% band"] = new(0.796, 9, 0.029),   // 2026-12-06: the macOS pool hop of a local read, as "rewritten high card, reference's"; carried from 0.695, +14.6%, the tree before #208 and main alternately, 4 and 4 passes (0.711 -> 0.815)
-        ["key order, uncorrelated, against a take"] = new(1.328, 7, 0.058),   // 3 passes, spread 1.105-1.174; carried from 1.418, -6.3% under the new binary (1.253 -> 1.174, k 10 -> 7)
-        ["filtered scan, string equality, fsst"] = new(0.853, 4, 0.077),   // 3 passes, spread 0.682-0.739; carried from 0.871, -2.0% under the new binary (0.755 -> 0.739, k 4 -> 4)
-        ["filtered scan, string prefix, fsst"] = new(1.104, 2, 0.019),   // 3 passes, spread 0.964-0.983; carried from 1.183, -6.7% under the new binary (1.054 -> 0.983, k 2 -> 2)
-        ["filtered scan, string equality, dict"] = new(0.828, 12, 0.025),   // 2026-12-06: 3 passes of a recalibration, spread 0.807-0.828, then two checks beside it, 0.812 and 0.821; was 0.898, -7.8% (k 10 -> 12)
-        ["filtered scan, string prefix, dict"] = new(0.944, 7, 0.117),   // 3 passes, spread 0.741-0.839; carried from 0.945, -0.1% under the new binary (0.840 -> 0.839, k 8 -> 7)
-        ["filtered scan, band, runend"] = new(0.805, 11, 0.027),   // 3 passes, spread 0.772-0.794; carried from 0.892, -9.7% under the new binary (0.879 -> 0.794, k 12 -> 11)
-        ["filtered scan, band, bitpacked"] = new(1.104, 9, 0.097),   // 3 passes, spread 0.909-1.007; carried from 1.090, +1.3% under the new binary (0.994 -> 1.007, k 11 -> 9)
-        ["full scan, 1M table"] = new(0.970, 1, 0.063),   // 3 passes, spread 0.925-0.987; carried from 0.920, +5.5% under the new binary (0.936 -> 0.987, k 1 -> 1)
-        ["projected scan, 1 of 50 columns"] = new(0.759, 12, 0.030),   // 3 passes, spread 0.761-0.785; carried from 0.771, -1.6% under the new binary (0.797 -> 0.785, k 13 -> 12)
+        ["full scan"] = new(0.401, 2, 0.008),   // 3 passes, spread 0.407-0.410; carried from 0.404, -0.7% under the new binary (0.413 -> 0.410, k 2 -> 2)
+        ["projected scan, 1 of 5 columns"] = new(0.508, 9, 0.037),   // 3 passes, spread 0.489-0.508; carried from 0.499, +1.8% under the new binary (0.499 -> 0.508, k 9 -> 9)
+        ["open to first batch"] = new(0.085, 9, 0.027),   // 3 passes, spread 0.098-0.100; carried from 0.086, -1.6% under the new binary (0.102 -> 0.100, k 9 -> 9)
+        ["open, footer only"] = new(0.693, 29, 0.096),   // 3 passes, spread 0.634-0.701; carried from 0.678, +2.2% under the new binary (0.686 -> 0.701, k 29 -> 29)
+        ["read and write back"] = new(0.400, 1, 0.017),   // 3 passes, spread 0.362-0.368; carried from 0.346, +15.5% under the new binary (0.319 -> 0.368, k 1 -> 1)
+        ["filtered scan, 1% band"] = new(0.348, 10, 0.032),   // 2026-12-06: carried to the 0.96 binary at 0.307 (-5.4%, 0.376 -> 0.356), then for the macOS pool hop of a local read, as "open, footer only": +13.3%, the tree before #208 and this one alternately under the 0.96 binary, 4 and 4 passes (0.321 -> 0.363)
+        ["filtered scan, half the rows"] = new(0.341, 6, 0.070),   // 3 passes, spread 0.341-0.367; carried from 0.353, -3.5% under the new binary (0.380 -> 0.367, k 6 -> 6)
+        ["scattered take, 64 of 64 splits"] = new(0.305, 3, 0.017),   // 3 passes, spread 0.320-0.325; carried from 0.308, -1.1% under the new binary (0.329 -> 0.325, k 3 -> 3)
+        ["rewritten zoned, reference's"] = new(0.393, 2, 0.012),   // 3 passes, spread 0.408-0.413; carried from 0.400, -1.8% under the new binary (0.421 -> 0.413, k 2 -> 2)
+        ["rewritten zoned, ours"] = new(0.720, 2, 0.012),   // 3 passes, spread 0.751-0.759; carried from 0.720, 0.0% under the new binary (0.759 -> 0.759, k 2 -> 2)
+        ["rewritten high card, reference's"] = new(0.957, 23, 0.037),   // 3 passes, spread 1.004-1.042; carried from 0.981, -2.5% under the new binary (1.068 -> 1.042, k 24 -> 23)
+        ["rewritten high card, ours"] = new(1.121, 18, 0.034),   // 2026-12-06: carried to the 0.96 binary at 0.937 (-1.1%, 1.116 -> 1.103), then for the macOS pool hop of a local read, as "rewritten high card, reference's": +19.7%, the tree before #208 and this one alternately under the 0.96 binary, 4 and 4 passes (0.882 -> 1.055)
+        ["key order, sorted column, 1% band"] = new(0.767, 12, 0.005),   // 3 passes, spread 0.746-0.750; carried from 0.821, -6.6% under the new binary (0.802 -> 0.750, k 12 -> 12)
+        ["key order, uncorrelated, 64 rows"] = new(0.814, 7, 0.034),   // 3 passes, spread 0.823-0.852; carried from 0.840, -3.1% under the new binary (0.880 -> 0.852, k 7 -> 7)
+        ["count, exact cover, 1% band"] = new(0.753, 9, 0.036),   // 3 passes, spread 0.763-0.792; carried from 0.796, -5.4% under the new binary (0.838 -> 0.792, k 9 -> 9)
+        ["key order, uncorrelated, against a take"] = new(1.294, 9, 0.035),   // 3 passes, spread 1.329-1.377; carried from 1.328, -2.6% under the new binary (1.413 -> 1.377, k 7 -> 9)
+        ["filtered scan, string equality, fsst"] = new(0.802, 4, 0.114),   // 3 passes, spread 0.724-0.818; carried from 0.853, -6.0% under the new binary (0.869 -> 0.818, k 4 -> 4)
+        ["filtered scan, string prefix, fsst"] = new(1.070, 2, 0.021),   // 3 passes, spread 1.030-1.052; carried from 1.104, -3.1% under the new binary (1.085 -> 1.052, k 2 -> 2)
+        ["filtered scan, string equality, dict"] = new(0.790, 12, 0.006),   // 3 passes, spread 0.782-0.787; carried from 0.828, -4.6% under the new binary (0.825 -> 0.787, k 12 -> 12)
+        ["filtered scan, string prefix, dict"] = new(0.971, 8, 0.012),   // 3 passes, spread 0.871-0.881; carried from 0.944, +2.9% under the new binary (0.856 -> 0.881, k 8 -> 8)
+        ["filtered scan, band, runend"] = new(0.730, 17, 0.021),   // 3 passes, spread 0.703-0.718; carried from 0.805, -9.3% under the new binary (0.792 -> 0.718, k 17 -> 17)
+        ["filtered scan, band, bitpacked"] = new(0.997, 12, 0.017),   // 3 passes, spread 0.978-0.995; carried from 1.104, -9.7% under the new binary (1.102 -> 0.995, k 12 -> 12)
+        ["full scan, 1M table"] = new(0.965, 1, 0.031),   // 3 passes, spread 0.884-0.913; carried from 0.970, -0.5% under the new binary (0.917 -> 0.913, k 1 -> 1)
+        ["projected scan, 1 of 50 columns"] = new(0.762, 15, 0.016),   // 3 passes, spread 0.768-0.780; carried from 0.759, +0.4% under the new binary (0.777 -> 0.780, k 15 -> 15)
     };
 
     /// <summary>
@@ -483,10 +483,17 @@ internal static class RatioCheck
     /// <c>--rebase</c>, because the denominator changed, as a new k changes it.
     ///
     /// Before rebuilding the binary, keep a copy of the one named here, as
-    /// <c>~/.cache/vorticity/vxbench/&lt;fingerprint&gt;/libvxbench.dylib</c>: <c>--rebase-from</c>
-    /// carries the tables across a rebuild from that copy alone, our code held still.
+    /// <c>~/.local/share/vorticity/vxbench/&lt;fingerprint&gt;/libvxbench.dylib</c> and in the cache beside it: the gate
+    /// finds it there alone, and <c>--rebase-from</c> carries the tables across a rebuild from that copy, our code held
+    /// still.
     /// </remarks>
-    private static readonly string? CalibratedShim = "ce29a58870e3";
+    private static readonly string? CalibratedShim = "e9964e980e60";
+
+    /// <summary>The version of Vortex <see cref="CalibratedShim"/> was built on.</summary>
+    private const string CalibratedVortex = "0.96.0";
+
+    /// <summary>The fingerprint the references were set under, by which the gate finds its binary (<see cref="RustReader"/>).</summary>
+    internal static string? Calibrated => CalibratedShim;
 
     /// <summary>
     /// How far under its reference a ratio may sit before it is called stale.
@@ -700,6 +707,10 @@ internal static class RatioCheck
             : string.Equals(running, CalibratedShim, StringComparison.Ordinal)
                 ? $"  reference binary: {running}, the one the references were calibrated against"
                 : $"  reference binary: {running}, but the references were calibrated against {CalibratedShim}");
+        if (RustReader.CarryDue(CalibratedVortex) is { } due)
+        {
+            Console.Out.WriteLine(due);
+        }
 
         // The references are the calibrating machine's: another machine builds another binary, and
         // its ratios are its own. Its page is still measured, every axis of it, and held to nothing.
@@ -712,9 +723,9 @@ internal static class RatioCheck
         {
             Console.Error.WriteLine(
                 $"REFUSED: the references were calibrated against reference binary {CalibratedShim} and " +
-                $"this process loaded {running}. Recalibrate under the one in the tree " +
-                "(`--ratio-check --recalibrate 3 --rebase`) and record its fingerprint, or restore the " +
-                "binary the references name.");
+                $"this process loaded {running}. Keep that binary as {RustReader.KeptDirectories[0]}/{CalibratedShim}/, " +
+                "where the gate finds it alone, or name it in VORTICITY_VXBENCH, or carry the tables to the binary " +
+                "loaded (bench/README.md, \"A new reference binary is carried over\").");
             return 2;
         }
 
@@ -1009,8 +1020,9 @@ internal static class RatioCheck
 
         // The table and the binary it was measured through belong to the same paste.
         Console.Out.WriteLine(
-            $"\nPaste alongside it, into RatioCheck.CalibratedShim:\n" +
-            $"    private static readonly string? CalibratedShim = \"{RustReader.Fingerprint ?? "unknown"}\";");
+            $"\nPaste alongside it, into RatioCheck.CalibratedShim and CalibratedVortex:\n" +
+            $"    private static readonly string? CalibratedShim = \"{RustReader.Fingerprint ?? "unknown"}\";\n" +
+            $"    private const string CalibratedVortex = \"{RustReader.PinnedVortex() ?? "unknown"}\";");
         if (held > 0)
         {
             Console.Out.WriteLine(
@@ -1119,8 +1131,9 @@ internal static class RatioCheck
         }
 
         Console.Out.WriteLine(
-            $"\nPaste alongside it, into RatioCheck.CalibratedShim:\n" +
-            $"    private static readonly string? CalibratedShim = \"{RustReader.Fingerprint ?? "unknown"}\";");
+            $"\nPaste alongside it, into RatioCheck.CalibratedShim and CalibratedVortex:\n" +
+            $"    private static readonly string? CalibratedShim = \"{RustReader.Fingerprint ?? "unknown"}\";\n" +
+            $"    private const string CalibratedVortex = \"{RustReader.PinnedVortex() ?? "unknown"}\";");
         return 0;
     }
 
