@@ -396,6 +396,29 @@ public sealed class WriteAllocationTests
         return floor;
     }
 
+    /// <summary>
+    /// A table written in one call, fewer rows than a chunk, is copied once. Its blocks wait in transit for the chunk, each
+    /// copied as the call returns and placed end to end with the others, and the chunk's concatenation borrows them as they
+    /// lie. Copied as they waited and again into one buffer as the chunk went out, they were copied twice: 16 % of the
+    /// write of a table of wide integers, against 8 % before its rows were taken a block at a time (2026-12-06).
+    /// </summary>
+    [Fact]
+    public async Task ATableWrittenInOneCallFewerRowsThanAChunkIsCopiedOnce()
+    {
+        const int Rows = 50_000;
+        (DType schema, CanonicalArena arena, int root) = Dense(Rows);
+        long values = (long)Rows * (sizeof(long) + sizeof(double));
+        using CanonicalArena.Listening listening = CanonicalArena.CountMaterialized();
+        long before = CanonicalArena.BytesMaterialized;
+        _ = await WriteDense(schema, arena, root, new VortexWriteOptions());
+        long copied = CanonicalArena.BytesMaterialized - before;
+        Console.Out.WriteLine(string.Create(
+            CultureInfo.InvariantCulture, $"ONE CALL: {copied} bytes copied for {values} bytes of values"));
+        Assert.True(
+            copied <= values * 5 / 4,
+            string.Create(CultureInfo.InvariantCulture, $"{copied} bytes copied for {values} bytes of values: more than one copy"));
+    }
+
     /// <summary>Writes the degree axis's batch and returns the chunks of columns compressed side by side.</summary>
     /// <remarks>
     /// Its frame kept for the process as the writer's own are: a write on several threads awaits its helpers and suspends,

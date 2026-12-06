@@ -615,6 +615,13 @@ internal partial class CanonicalArena
     // arena of every scan and every write.
     private VortexBuffer[]? _words;
 
+    // The runs copies place the values of their primitive leaves in, one a leaf by its path from the root copied
+    // (CopyFrom's placeRows), and the nodes placed there, by index in the high word and path in the low one: rows that wait
+    // in a writer's transit for their chunk, copied in one after another, lie end to end, and the concatenation that sends
+    // them out borrows them whole. Made by the first placement, emptied with the records.
+    private System.Collections.Generic.Dictionary<int, ValueRun>? _runs;
+    private System.Collections.Generic.List<long>? _placed;
+
     private readonly BlockPool _pool;
 
     /// <summary>The pool the arena rents its blocks from: the library's, or a test's that observes its rents.</summary>
@@ -905,6 +912,10 @@ internal partial class CanonicalArena
         _recordCount = 0;
         _childCount = 0;
         _dataBufferCount = 0;
+
+        // The runs view blocks the reset has just returned or kept, and the nodes placed in them are gone.
+        _runs?.Clear();
+        _placed?.Clear();
     }
 
     /// <summary>How many idle blocks a rent looks at, from the cursor on, before it rents from the pool.</summary>
@@ -2136,7 +2147,17 @@ internal partial class CanonicalArena
     /// <paramref name="shareRepeats"/> is not: the copy holds the bytes its rows name, as encoders size it, and the rows of a
     /// value repeated have equal views, which a search for runs passes over whole. The columns a writer gathers.
     /// </param>
-    internal int CopyFrom(CanonicalArena source, int sourceIndex, bool shareRepeats = false, bool viewRepeats = false)
+    /// <param name="placeRows">
+    /// Rows the copy and those placed after it in this arena are expected to come to, or 0: each primitive leaf's values go
+    /// end to end with those copied before them at the same leaf (<see cref="Place"/>), in a run sized for this many rows,
+    /// so that a concatenation of the copies borrows them whole rather than copy them again. A writer's transit, whose
+    /// rows wait for their chunk.
+    /// </param>
+    internal int CopyFrom(CanonicalArena source, int sourceIndex, bool shareRepeats = false, bool viewRepeats = false, int placeRows = 0) =>
+        CopyNode(source, sourceIndex, shareRepeats, viewRepeats, placeRows, placeRows > 0 ? 1 : 0);
+
+    /// <summary><see cref="CopyFrom"/> of one node, its path from the root copied <paramref name="path"/>: 0 places nothing.</summary>
+    private int CopyNode(CanonicalArena source, int sourceIndex, bool shareRepeats, bool viewRepeats, int placeRows, int path)
     {
         ArgumentNullException.ThrowIfNull(source);
         if ((uint)sourceIndex >= (uint)source._recordCount)
@@ -2153,14 +2174,15 @@ internal partial class CanonicalArena
         // a copy outlives what its source names.
         if (src.Kind == CanonicalKind.Shredded)
         {
-            return CopyFrom(this, Decoded(ReferenceFrom(source, sourceIndex)), shareRepeats, viewRepeats);
+            return CopyNode(this, Decoded(ReferenceFrom(source, sourceIndex)), shareRepeats, viewRepeats, placeRows, path);
         }
 
-        // Validity first: its bitmap is a node like any other, and the copy must name the new index.
+        // Validity first: its bitmap is a node like any other, and the copy must name the new index. Its bits are never
+        // placed: a concatenation joins them a bit at a time whatever lies where.
         Validity validity = src.Validity;
         if (validity.Kind == ValidityKind.Bitmap)
         {
-            validity = Validity.Bitmap(CopyFrom(source, validity.CanonicalNodeIndex, shareRepeats, viewRepeats));
+            validity = Validity.Bitmap(CopyNode(source, validity.CanonicalNodeIndex, shareRepeats, viewRepeats, 0, 0));
         }
 
         // A VarBinView is copied compact, and that is not an optimization but the difference
@@ -2181,13 +2203,16 @@ internal partial class CanonicalArena
         int childStart = ReserveChildren(childCount);
         for (int i = 0; i < childCount; i++)
         {
-            int child = CopyFrom(source, source._children[src.ChildStart + i], shareRepeats, viewRepeats);
+            // A child's path follows from its parent's and its place: the same leaf of every copy of rows of one schema.
+            int childPath = path == 0 ? 0 : (unchecked((path * 31) + i + 1) | int.MinValue);
+            int child = CopyNode(source, source._children[src.ChildStart + i], shareRepeats, viewRepeats, placeRows, childPath);
             _children[childStart + i] = child;
         }
 
+        bool places = path != 0 && src.Kind == CanonicalKind.Primitive && src.BufferA.Length > 0;
         CanonicalRecord copy = src;
         copy.Validity = validity;
-        copy.BufferA = CopyBuffer(src.BufferA);
+        copy.BufferA = places ? Place(path, src.PType.ByteWidth(), src.BufferA, placeRows) : CopyBuffer(src.BufferA);
         copy.BufferB = CopyBuffer(src.BufferB);
         copy.ChildStart = childCount > 0 ? childStart : -1;
         copy.ChildCount = childCount;
@@ -2195,6 +2220,10 @@ internal partial class CanonicalArena
         copy.DataBufferCount = 0;
 
         int index = Commit(ref copy);
+        if (places)
+        {
+            (_placed ??= []).Add(((long)index << 32) | (uint)path);
+        }
 
         if (src.DataBufferCount > 0)
         {
@@ -2544,6 +2573,100 @@ internal partial class CanonicalArena
     /// per buffer, and a buffer too large for the slab has a block of its own, aligned already.
     /// </para>
     /// </remarks>
+    /// <summary>
+    /// Copies <paramref name="source"/>, the values of a primitive leaf of <paramref name="width"/> bytes a value, into the
+    /// run of leaf <paramref name="path"/>, after the values placed there before, and returns where they lie.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A run is a block of its own, sized for <paramref name="rows"/> rows at first. Each placement starts at the next
+    /// boundary of <see cref="Decoders.Canonical.CanonicalSupport.MaxRequiredAlignment"/>, as a copied buffer does, so a
+    /// copy is aligned as <see cref="CopyBuffer"/> aligns one; values of a whole block, a multiple of that, leave no gap,
+    /// and the next copy starts where they end. A concatenation then finds the copies end to end and borrows them as one
+    /// buffer (<c>CanonicalConcat.TryBorrowRun</c>).
+    /// </para>
+    /// <para>
+    /// A run too small for the values is moved into one twice as large, or as large as they need, and every node placed
+    /// in it before repointed there: the copies stay end to end, at the price of copying what the run held once more, at
+    /// most as many bytes again as the run ends up holding. The run moved stays the arena's until it is reset, so a node
+    /// that viewed it, a slice of a node placed there, still reads the same bytes.
+    /// </para>
+    /// <para>
+    /// The rows of a table written in one call, fewer than a chunk, were copied as each block waited, then again into one
+    /// buffer as the chunk went out: 16 % of the write of a table of wide integers went to the two copies, against 8 % to
+    /// the one the writer made before its rows were taken a block at a time (2026-12-06).
+    /// </para>
+    /// </remarks>
+    private VortexBuffer Place(int path, int width, VortexBuffer source, int rows)
+    {
+        const int Align = Decoders.Canonical.CanonicalSupport.MaxRequiredAlignment;
+        int bytes = source.Length;
+        _runs ??= [];
+        ref ValueRun run = ref CollectionsMarshal.GetValueRefOrAddDefault(_runs, path, out bool exists);
+        int at = (run.Used + Align - 1) & -Align;
+        if (!exists || run.Width != width || (long)at + bytes > run.Buffer.Length)
+        {
+            bool keeps = exists && run.Width == width && run.Used > 0;
+            long wanted = Math.Max((long)rows * width, (keeps ? at : 0) + (long)bytes);
+            if (keeps)
+            {
+                wanted = Math.Max(wanted, 2L * run.Buffer.Length);
+            }
+
+            Renew(ref run, path, width, (int)Math.Min(wanted, Array.MaxLength), keeps);
+            at = (run.Used + Align - 1) & -Align;
+        }
+
+        Materialized(bytes);
+        source.Span.CopyTo(Writable(run.Buffer).Slice(at, bytes));
+        run.Used = at + bytes;
+        return run.Buffer.Slice(at, bytes);
+    }
+
+    /// <summary>
+    /// Gives leaf <paramref name="path"/> a run of <paramref name="capacity"/> bytes of <paramref name="width"/>-byte values:
+    /// what it held moved there, and the nodes placed there repointed, when <paramref name="keeps"/>; empty otherwise.
+    /// </summary>
+    private void Renew(ref ValueRun run, int path, int width, int capacity, bool keeps)
+    {
+        VortexBuffer grown = AllocateUninitialized(
+            capacity, Decoders.Canonical.CanonicalSupport.MaxRequiredAlignment, out Span<byte> writable);
+        if (keeps)
+        {
+            run.Buffer.Span[..run.Used].CopyTo(writable);
+            ref byte from = ref MemoryMarshal.GetReference(run.Buffer.Span);
+            foreach (long placed in _placed!)
+            {
+                if ((int)placed != path)
+                {
+                    continue;
+                }
+
+                // Only what lies in the run moved: a run of the same path left behind when its width changed is not.
+                ref CanonicalRecord record = ref RecordRefMutable((int)(placed >> 32));
+                long offset = Unsafe.ByteOffset(ref from, ref MemoryMarshal.GetReference(record.BufferA.Span));
+                if (offset >= 0 && offset + record.BufferA.Length <= run.Used)
+                {
+                    record.BufferA = grown.Slice((int)offset, record.BufferA.Length);
+                }
+            }
+        }
+
+        run = new ValueRun(grown, width, keeps ? run.Used : 0);
+    }
+
+    /// <summary>The bytes of <paramref name="buffer"/>, a block this arena rented, writable.</summary>
+    private static Span<byte> Writable(VortexBuffer buffer) =>
+        MemoryMarshal.CreateSpan(ref MemoryMarshal.GetReference(buffer.Span), buffer.Length);
+
+    /// <summary>A leaf's run: its block, the width of its values, and the bytes placed in it so far.</summary>
+    private struct ValueRun(VortexBuffer buffer, int width, int used)
+    {
+        internal VortexBuffer Buffer = buffer;
+        internal int Width = width;
+        internal int Used = used;
+    }
+
     private VortexBuffer CopyBuffer(VortexBuffer source)
     {
         if (source.Length == 0)

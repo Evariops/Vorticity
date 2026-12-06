@@ -432,6 +432,8 @@ internal static class CanonicalConcat
         VortexBuffer values = CanonicalSupport.AllocateUninitialized(
             context, totalBytes, Align, out Span<byte> writable);
 
+        // Counted as a copy is, for a test that asks whether the chunks were borrowed.
+        CanonicalArena.Materialized(totalBytes);
         int offset = 0;
         for (int i = 0; i < chunks.Length; i++)
         {

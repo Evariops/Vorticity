@@ -2285,8 +2285,9 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
             return;
         }
 
-        _pending.Add(Owned(transit, arena, root));
-        _pendingRows += arena.GetNode(root).Length;
+        int rows = arena.GetNode(root).Length;
+        _pending.Add(Owned(transit, arena, root, placeRows: TransitRows(rows)));
+        _pendingRows += rows;
         _pendingBytes += transit.ByteSize(_pending[^1]);
     }
 
@@ -2307,7 +2308,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         {
             int borrowed = _pending[at];
             _pendingBytes -= WaitingBytes(transit, borrowed);
-            _pending[at] = Owned(transit, transit, borrowed);
+            _pending[at] = Owned(transit, transit, borrowed, placeRows: TransitRows(0));
             _pendingBytes += transit.ByteSize(_pending[at]);
         }
 
@@ -2356,8 +2357,12 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         return bytes;
     }
 
-    /// <summary>A copy of the rows of node <paramref name="root"/> in <paramref name="into"/>, owning their bytes.</summary>
-    private int Owned(CanonicalArena into, CanonicalArena arena, int root, bool shareRepeats = false) =>
+    /// <summary>
+    /// A copy of the rows of node <paramref name="root"/> in <paramref name="into"/>, owning their bytes; its primitive
+    /// values placed end to end with those copied before it there when <paramref name="placeRows"/> is not 0
+    /// (<see cref="CanonicalArena.CopyFrom"/>).
+    /// </summary>
+    private int Owned(CanonicalArena into, CanonicalArena arena, int root, bool shareRepeats = false, int placeRows = 0) =>
         // Materialized, not borrowed: the batch's arena is the scan's and is reset as soon as the
         // caller asks for the next batch, so rows that wait must own their bytes. Narrowed before
         // it is owned, since a batch cut from a large list chunk shares that chunk's elements whole
@@ -2365,8 +2370,17 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         // works on views, so the copy pays for the window alone. Narrowing here also keeps the
         // concatenation tight, because rebasing uses each chunk's whole child length.
         _mayShareChildren
-            ? into.CopyFrom(into, ChunkCompactor.Compact(into, into.ReferenceFrom(arena, root)), shareRepeats)
-            : into.CopyFrom(arena, root, shareRepeats);
+            ? into.CopyFrom(into, ChunkCompactor.Compact(into, into.ReferenceFrom(arena, root)), shareRepeats, placeRows: placeRows)
+            : into.CopyFrom(arena, root, shareRepeats, placeRows: placeRows);
+
+    /// <summary>
+    /// The rows the transit is expected to hold before its chunk goes out, once <paramref name="adding"/> more join it: those
+    /// waiting, those staged, which join it as their block lands, and a block more. What a copy into the transit sizes the
+    /// runs its values are placed in by (<see cref="Owned"/>), so that the rows of a chunk written in one call lie end to
+    /// end; rows that come past it move the runs into larger ones.
+    /// </summary>
+    private int TransitRows(long adding) =>
+        (int)Math.Min(Array.MaxLength, _pendingRows + adding + (_staging?.Rows ?? 0) + Math.Max(_rowBlock, 0));
 
     /// <summary>
     /// The rows below which a batch waits with the next ones rather than going through the writer
@@ -4280,16 +4294,18 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
 
         // The remainder moves to the other arena before this one is reset, because a slice is a
         // view onto the storage the reset would hand back.
+        // Placed end to end there, as the rows of the next chunk that join them will be.
         ScanContext to = _transit[_current ^ 1] ??= TransitContexts.Rent(Account);
+        int carrying = (int)Math.Min(Array.MaxLength, total - emit + (_staging?.Rows ?? 0) + (long)Math.Max(_rowBlock, 0));
         _carry.Clear();
         if (straddleTail >= 0)
         {
-            _carry.Add(to.Canonical.CopyFrom(from.Canonical, straddleTail));
+            _carry.Add(to.Canonical.CopyFrom(from.Canonical, straddleTail, placeRows: carrying));
         }
 
         for (int i = going; i < _pending.Count; i++)
         {
-            _carry.Add(to.Canonical.CopyFrom(from.Canonical, _pending[i]));
+            _carry.Add(to.Canonical.CopyFrom(from.Canonical, _pending[i], placeRows: carrying));
         }
 
         long carriedBytes = 0;
