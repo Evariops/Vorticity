@@ -1224,7 +1224,8 @@ public sealed partial class VortexFileWriter
             }
             else
             {
-                Hold(flight.Arena, flight.Node);
+                // A lent block whose records hold nothing of their own waits over its caller's buffers (OwnBorrowed).
+                Hold(flight.Arena, flight.Node, staging.BorrowsOnly);
             }
 
             BatchesIngestedAcross++;
@@ -1246,6 +1247,7 @@ public sealed partial class VortexFileWriter
         }
 
         staging.Assembled = -1;
+        staging.BorrowsOnly = false;
         staging.Rows = 0;
         staging.Bytes = 0;
 

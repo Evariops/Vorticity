@@ -255,6 +255,7 @@ public sealed partial class Scan
             throw new InvalidOperationException("A scan is single-use: build another one for another sink.");
         }
 
+        _source.Rows.BeginRead();
         _activity = VortexTelemetry.StartScan("tool");
         _within = VortexTelemetry.Within(_activity);
     }
@@ -263,6 +264,11 @@ public sealed partial class Scan
     {
         if (Interlocked.Exchange(ref _ended, 1) == 0)
         {
+            if (Volatile.Read(ref _used) != 0)
+            {
+                _source.Rows.EndRead();
+            }
+
             VortexTelemetry.ScanEnded(_counters, _activity);
             _activity = null;
             _within = null;

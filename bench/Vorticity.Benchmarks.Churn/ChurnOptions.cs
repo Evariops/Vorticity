@@ -38,7 +38,7 @@ internal sealed record ChurnOptions
         "         [--compact none|drain|inline] [--compact-every N] [--vacuum-every N] [--probe-every N] [--report-every N]\n" +
         "         [--store file|memory] [--dir PATH] [--seed N] [--minutes N] [--load-chunk N] [--index-budget PERMILLE]\n" +
         "         [--max-object MiB] [--level-one KiB] [--open-objects N] [--marks on|off] [--mark-bytes KiB] [--purge on|off] [--probe-rounds N]\n" +
-        "         [--pick auto|largest|round-robin] [--moves on|off]";
+        "         [--pick auto|largest|round-robin] [--moves on|off] [--readers N]";
 
     /// <summary>The rows loaded before the first operation.</summary>
     public long Rows { get; init; } = 1_000_000;
@@ -105,6 +105,13 @@ internal sealed record ChurnOptions
 
     /// <summary>How many objects a handle keeps open; 0 for the library's default.</summary>
     public int OpenObjects { get; init; }
+
+    /// <summary>
+    /// How many readers ask the writer's own handle the checkpoint's questions, one after the other, for as long as the
+    /// operations run: reads that begin before a commit and go on after it, which a checkpoint, between two operations,
+    /// never makes. None by default.
+    /// </summary>
+    public int Readers { get; init; }
 
     /// <summary>
     /// Whether a delete or an update marks the rows it takes in the objects that hold them, as the
@@ -186,6 +193,7 @@ internal sealed record ChurnOptions
                 "--max-object" => options with { MaxObjectMiB = Int(flag, value) },
                 "--level-one" => options with { LevelOneKiB = Int(flag, value) },
                 "--open-objects" => options with { OpenObjects = Int(flag, value) },
+                "--readers" => options with { Readers = Int(flag, value) },
                 "--marks" => options with { Marks = value == "on" ? true : value == "off" ? false : throw new ArgumentException($"--marks takes on or off, not '{value}'.") },
                 "--mark-bytes" => options with { MarkKiB = Int(flag, value) },
                 "--purge" => options with { Purge = value == "on" ? true : value == "off" ? false : throw new ArgumentException($"--purge takes on or off, not '{value}'.") },
