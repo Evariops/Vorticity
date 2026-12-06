@@ -53,6 +53,8 @@ cleanup() {
     git -C "$root" worktree prune > /dev/null 2>&1
 }
 trap cleanup EXIT
+source "$root/bench/leftover-trees.sh"
+say_leftover_trees "$root"
 
 sha="$(git -C "$root" rev-parse --short "$before_commit")" || exit 2
 tree="$root/bench/.ab/bdn-before-$sha"

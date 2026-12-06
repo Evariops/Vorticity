@@ -74,6 +74,8 @@ cleanup() {
     git -C "$root" worktree prune > /dev/null 2>&1
 }
 trap cleanup EXIT
+source "$root/bench/leftover-trees.sh"
+say_leftover_trees "$root"
 
 # Builds <commit> in a throwaway worktree with today's queries bench, and sets `side_bin` to its
 # binary. It sets a variable rather than echoing one: a subshell would lose the worktree to remove.
