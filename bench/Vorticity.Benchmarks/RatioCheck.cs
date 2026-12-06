@@ -483,10 +483,17 @@ internal static class RatioCheck
     /// <c>--rebase</c>, because the denominator changed, as a new k changes it.
     ///
     /// Before rebuilding the binary, keep a copy of the one named here, as
-    /// <c>~/.cache/vorticity/vxbench/&lt;fingerprint&gt;/libvxbench.dylib</c>: <c>--rebase-from</c>
-    /// carries the tables across a rebuild from that copy alone, our code held still.
+    /// <c>~/.local/share/vorticity/vxbench/&lt;fingerprint&gt;/libvxbench.dylib</c> and in the cache beside it: the gate
+    /// finds it there alone, and <c>--rebase-from</c> carries the tables across a rebuild from that copy, our code held
+    /// still.
     /// </remarks>
     private static readonly string? CalibratedShim = "ce29a58870e3";
+
+    /// <summary>The version of Vortex <see cref="CalibratedShim"/> was built on.</summary>
+    private const string CalibratedVortex = "0.93.0";
+
+    /// <summary>The fingerprint the references were set under, by which the gate finds its binary (<see cref="RustReader"/>).</summary>
+    internal static string? Calibrated => CalibratedShim;
 
     /// <summary>
     /// How far under its reference a ratio may sit before it is called stale.
@@ -700,6 +707,10 @@ internal static class RatioCheck
             : string.Equals(running, CalibratedShim, StringComparison.Ordinal)
                 ? $"  reference binary: {running}, the one the references were calibrated against"
                 : $"  reference binary: {running}, but the references were calibrated against {CalibratedShim}");
+        if (RustReader.CarryDue(CalibratedVortex) is { } due)
+        {
+            Console.Out.WriteLine(due);
+        }
 
         // The references are the calibrating machine's: another machine builds another binary, and
         // its ratios are its own. Its page is still measured, every axis of it, and held to nothing.
@@ -712,9 +723,9 @@ internal static class RatioCheck
         {
             Console.Error.WriteLine(
                 $"REFUSED: the references were calibrated against reference binary {CalibratedShim} and " +
-                $"this process loaded {running}. Recalibrate under the one in the tree " +
-                "(`--ratio-check --recalibrate 3 --rebase`) and record its fingerprint, or restore the " +
-                "binary the references name.");
+                $"this process loaded {running}. Keep that binary as {RustReader.KeptDirectories[0]}/{CalibratedShim}/, " +
+                "where the gate finds it alone, or name it in VORTICITY_VXBENCH, or carry the tables to the binary " +
+                "loaded (bench/README.md, \"A new reference binary is carried over\").");
             return 2;
         }
 
@@ -1009,8 +1020,9 @@ internal static class RatioCheck
 
         // The table and the binary it was measured through belong to the same paste.
         Console.Out.WriteLine(
-            $"\nPaste alongside it, into RatioCheck.CalibratedShim:\n" +
-            $"    private static readonly string? CalibratedShim = \"{RustReader.Fingerprint ?? "unknown"}\";");
+            $"\nPaste alongside it, into RatioCheck.CalibratedShim and CalibratedVortex:\n" +
+            $"    private static readonly string? CalibratedShim = \"{RustReader.Fingerprint ?? "unknown"}\";\n" +
+            $"    private const string CalibratedVortex = \"{RustReader.PinnedVortex() ?? "unknown"}\";");
         if (held > 0)
         {
             Console.Out.WriteLine(
@@ -1119,8 +1131,9 @@ internal static class RatioCheck
         }
 
         Console.Out.WriteLine(
-            $"\nPaste alongside it, into RatioCheck.CalibratedShim:\n" +
-            $"    private static readonly string? CalibratedShim = \"{RustReader.Fingerprint ?? "unknown"}\";");
+            $"\nPaste alongside it, into RatioCheck.CalibratedShim and CalibratedVortex:\n" +
+            $"    private static readonly string? CalibratedShim = \"{RustReader.Fingerprint ?? "unknown"}\";\n" +
+            $"    private const string CalibratedVortex = \"{RustReader.PinnedVortex() ?? "unknown"}\";");
         return 0;
     }
 

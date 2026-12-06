@@ -431,8 +431,9 @@ internal static class ThroughputCheck
         // The table and the binary it was measured through belong to the same paste. A table
         // recorded without one cannot be told apart later from a binary that moved under it.
         Console.Out.WriteLine(
-            $"\nPaste alongside it, into ThroughputCheck.CalibratedShim:\n" +
-            $"    private static readonly string? CalibratedShim = \"{RustReader.Fingerprint ?? "unknown"}\";");
+            $"\nPaste alongside it, into ThroughputCheck.CalibratedShim and CalibratedVortex:\n" +
+            $"    private static readonly string? CalibratedShim = \"{RustReader.Fingerprint ?? "unknown"}\";\n" +
+            $"    private const string CalibratedVortex = \"{RustReader.PinnedVortex() ?? "unknown"}\";");
         return 0;
     }
 
@@ -1142,6 +1143,12 @@ internal static class ThroughputCheck
     /// </remarks>
     private static readonly string? CalibratedShim = "ce29a58870e3";
 
+    /// <summary>The version of Vortex <see cref="CalibratedShim"/> was built on.</summary>
+    private const string CalibratedVortex = "0.93.0";
+
+    /// <summary>The fingerprint the references were set under, by which the gate finds its binary (<see cref="RustReader"/>).</summary>
+    internal static string? Calibrated => CalibratedShim;
+
     /// <summary>Measures every generated file and reports ns/value for both readers.</summary>
     /// <param name="check">Whether to hold each ratio to its ceiling and exit non-zero when over.</param>
     /// <param name="only">Family name substrings; empty measures everything.</param>
@@ -1307,6 +1314,10 @@ internal static class ThroughputCheck
                     ? $"  reference binary: {running}, the one these references were calibrated against"
                     : $"  reference binary: {running}, but these references were calibrated against " +
                       $"{CalibratedShim}: the denominator is not the one they were set on");
+            if (RustReader.CarryDue(CalibratedVortex) is { } due)
+            {
+                Console.Out.WriteLine(due);
+            }
 
             // Refusing rather than reporting: a ratio measured through a different reference binary
             // is not a smaller or larger version of the same number, it is a number about something
@@ -1317,9 +1328,10 @@ internal static class ThroughputCheck
             {
                 Console.Error.WriteLine(
                     $"REFUSED: these references were calibrated against reference binary " +
-                    $"{CalibratedShim} and this process loaded {running}. Recalibrate under the one " +
-                    $"in the tree (`--throughput --recalibrate 3`) and record its fingerprint, or " +
-                    $"restore the binary the references name.");
+                    $"{CalibratedShim} and this process loaded {running}. Keep that binary as " +
+                    $"{RustReader.KeptDirectories[0]}/{CalibratedShim}/, where the gate finds it alone, or name it in " +
+                    "VORTICITY_VXBENCH, or carry the tables to the binary loaded (bench/README.md, \"A new reference " +
+                    "binary is carried over\").");
                 return 2;
             }
         }

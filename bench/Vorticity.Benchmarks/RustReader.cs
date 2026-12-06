@@ -392,12 +392,90 @@ internal static partial class RustReader
     private static string RelativePath() =>
         Path.Combine("tools", "vxbench-rs", "target", "release", FileName());
 
+    /// <summary>
+    /// The version of Vortex <c>tools/vxbench-rs</c> pins, read from its manifest above the gate's assembly; null where no
+    /// manifest is found or it pins none.
+    /// </summary>
+    internal static string? PinnedVortex()
+    {
+        DirectoryInfo? directory = new DirectoryInfo(AppContext.BaseDirectory);
+        while (directory is not null)
+        {
+            string manifest = Path.Combine(directory.FullName, "tools", "vxbench-rs", "Cargo.toml");
+            if (System.IO.File.Exists(manifest))
+            {
+                foreach (string line in System.IO.File.ReadLines(manifest))
+                {
+                    const string Pin = "version = \"=";
+                    int at = line.IndexOf(Pin, StringComparison.Ordinal);
+                    if (line.StartsWith("vortex ", StringComparison.Ordinal) && at >= 0)
+                    {
+                        int start = at + Pin.Length;
+                        int end = line.IndexOf('"', start);
+                        return end > start ? line[start..end] : null;
+                    }
+                }
+
+                return null;
+            }
+
+            directory = directory.Parent;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// The line a gate prints when the tables were set on another version of Vortex than the one the tree pins, or null when
+    /// they agree or either is unknown. The gate judges anyway, under the binary of its tables.
+    /// </summary>
+    internal static string? CarryDue(string? tables)
+    {
+        string? pinned = PinnedVortex();
+        return tables is null || pinned is null || string.Equals(tables, pinned, StringComparison.Ordinal)
+            ? null
+            : $"  the tables are set on Vortex {tables} and tools/vxbench-rs pins {pinned}: a carry of the tables is due " +
+              "(bench/README.md, \"A new reference binary is carried over\"); judged under the binary of the tables";
+    }
+
+    /// <summary>
+    /// Where the reference binaries the tables were set under are kept, by their fingerprint: first outside any cache, where
+    /// `bench/README.md` has a carried binary copied, then in the cache, which has emptied twice.
+    /// </summary>
+    internal static string[] KeptDirectories { get; } =
+    [
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "share", "vorticity", "vxbench"),
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".cache", "vorticity", "vxbench"),
+    ];
+
+    /// <summary>
+    /// The binary the gate loads: the one <c>VORTICITY_VXBENCH</c> names; else the one the tables were set under, kept by its
+    /// fingerprint (<see cref="KeptDirectories"/>); else the one built in the tree. A gate finds its binary with no variable
+    /// set, and a tree whose build moved on to another version of Vortex is still judged under the binary of its tables.
+    /// </summary>
     private static string? Locate()
     {
         string? configured = Environment.GetEnvironmentVariable("VORTICITY_VXBENCH");
         if (!string.IsNullOrEmpty(configured))
         {
             return configured;
+        }
+
+        foreach (string? fingerprint in (string?[])[RatioCheck.Calibrated, ThroughputCheck.Calibrated])
+        {
+            if (fingerprint is null)
+            {
+                continue;
+            }
+
+            foreach (string kept in KeptDirectories)
+            {
+                string candidate = Path.Combine(kept, fingerprint, FileName());
+                if (System.IO.File.Exists(candidate))
+                {
+                    return candidate;
+                }
+            }
         }
 
         DirectoryInfo? directory = new DirectoryInfo(AppContext.BaseDirectory);
