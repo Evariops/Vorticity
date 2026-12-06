@@ -375,19 +375,33 @@ A new reference binary is carried over, not recalibrated. Both gates record the 
 since a ratio through a different denominator is a number about the rebuild. Another machine builds
 another binary, and its ratios are its own: there, `--ratio-check --out` and `--throughput --take
 --out` (or `--write`) measure every axis or file for that machine's page and hold none to a
-reference. After rebuilding `tools/vxbench-rs` (a new `vortex` pin, a new toolchain, a changed entry
-point), keep the previous build and carry the tables over:
+reference.
+
+The gate finds its binary without help. It takes the one `VORTICITY_VXBENCH` names; else the one the tables name, kept by
+its fingerprint in `~/.local/share/vorticity/vxbench/<fingerprint>/`, then in `~/.cache/vorticity/vxbench/<fingerprint>/`;
+else the one built in the tree. So a tree whose build moved on to another `vortex` is still judged under the binary of
+its tables, and says that a carry is due: the tables record the version of Vortex they were set on (`CalibratedVortex`),
+and a gate prints a line when `tools/vxbench-rs` pins another one. A copy outside the cache is the one that counts: the
+build is not reproducible to the byte, and a lost binary leaves only a recalibration, which loses every line's history.
+
+After rebuilding `tools/vxbench-rs` (a new `vortex` pin, a new toolchain, a changed entry point), copy the new build into
+both kept directories under its fingerprint, then carry the tables over, the new build named in `VORTICITY_VXBENCH` so
+that it is the one running:
 
 ```
-dotnet run -c Release PROJ -- --ratio-check --recalibrate 3 --rebase-from <previous libvxbench.dylib>
-dotnet run -c Release PROJ -- --throughput [--take|--write] --recalibrate 3 --rebase-from <previous libvxbench.dylib>
+VORTICITY_VXBENCH=<new libvxbench.dylib> dotnet run -c Release PROJ -- --ratio-check --recalibrate 3 --rebase-from <previous libvxbench.dylib>
+VORTICITY_VXBENCH=<new libvxbench.dylib> dotnet run -c Release PROJ -- --throughput [--take|--write] --recalibrate 3 --rebase-from <previous libvxbench.dylib>
 ```
+
+When Renovate moves the `vortex` pin, the carry is a pull request of its own, after Renovate's. No check in CI asks for
+it: the gates run only on a machine of ours, and a pin skipped is caught up at the next carry, as long as the binary of
+the current tables is kept.
 
 Each pass is a pair of processes, one under each binary, and each reference moves by as much as the
 new binary moved its ratio. Our side is the same build under both, so an axis the table held over its
 ceiling, or stale under it, is still over or stale after the carry, where a plain `--rebase` to the
-new measurement would have absorbed it. Paste the tables and the `CalibratedShim` line they print
-together, the three throughput tables before the fingerprint.
+new measurement would have absorbed it. Paste the tables and the `CalibratedShim` and `CalibratedVortex` lines they
+print together, the three throughput tables before the fingerprint.
 
 A red gate is not believed on the first run. The spread from run to run reaches a fifth on some axes,
 and a run can come out red with no byte changed. Replay it three times: two reds out of three is a
