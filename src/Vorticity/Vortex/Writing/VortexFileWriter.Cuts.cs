@@ -267,7 +267,7 @@ public sealed partial class VortexFileWriter
     /// (<see cref="StateOwned"/>). Once every column is emitted, the chunk's indexes are judged and their payloads written,
     /// and the chunk counted, as the chunk's emission does it. Whether every column was.
     /// </summary>
-    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
     private async ValueTask<bool> EmitCutColumnsAsync(Flight flight, CancellationToken cancellationToken)
     {
         int blocks = ChunkBlocks(flight.Rows, _blockRows);

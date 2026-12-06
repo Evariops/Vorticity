@@ -1304,7 +1304,7 @@ public sealed partial class VortexFileWriter
     }
 
     /// <summary>Emits the chunk the rows of <paramref name="flight"/> ended, every flight before it landed, then records its landing.</summary>
-    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder))]
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder))]
     private async ValueTask EmitAfterAsync(Flight flight, CancellationToken cancellationToken)
     {
         FlushAttach();
@@ -1326,7 +1326,7 @@ public sealed partial class VortexFileWriter
     /// Sends <paramref name="flight"/>'s block through alone, every flight before it landed, as a merge's writer sent every
     /// block before the line: its rows written as a batch of their own, its assembly done.
     /// </summary>
-    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder))]
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder))]
     private async ValueTask AloneAsync(Flight flight, CancellationToken cancellationToken)
     {
         FlushAttach();
@@ -1517,7 +1517,7 @@ public sealed partial class VortexFileWriter
         /// Waits, running the entries ready meanwhile and doing what falls to the owner, until the flights before
         /// <paramref name="target"/> landed; rethrows what failed a flight, unless <paramref name="quietly"/>.
         /// </summary>
-        [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder))]
+        [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder))]
         internal async ValueTask SettleAsync(long target, bool quietly, CancellationToken cancellationToken)
         {
             // A writer given up does no more work on the line: its flights land as a failed one's do.
@@ -1611,7 +1611,7 @@ public sealed partial class VortexFileWriter
         }
 
         /// <summary>Does what falls to the owner for the oldest flight not landed: the emission of the chunk it ends, or its block alone.</summary>
-        [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder))]
+        [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder))]
         private async ValueTask OwnAsync(Flight flight, CancellationToken cancellationToken)
         {
             if (flight.Cuts)
@@ -1674,7 +1674,7 @@ public sealed partial class VortexFileWriter
         /// emitted, closes its chunk and is through with it, landing it if its epilogue ran. Whatever fails, every column is
         /// given back to the flights after, which would wait for it forever otherwise.
         /// </summary>
-        [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder))]
+        [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder))]
         private async ValueTask OwnCutAsync(Flight flight, CancellationToken cancellationToken)
         {
             bool finished;

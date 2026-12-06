@@ -217,7 +217,7 @@ internal sealed class RunCursor : IDisposable
     }
 
     /// <summary>Loads the next window and steps onto its first entry; false when the run has none left.</summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
     internal async ValueTask<bool> FillAsync(CancellationToken cancellationToken)
     {
         _index = -1;
@@ -329,7 +329,7 @@ internal sealed class RawWindowSource(RunScratch scratch, RawRun run) : IWindowS
         return new ValueTask<bool>(true);
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
     private async ValueTask<bool> ReadAsync(RawWindow window, RunCursor cursor, CancellationToken cancellationToken)
     {
         Block<byte> staged = Blocks.Rent<byte>(run.WindowBytes(window));
@@ -494,7 +494,7 @@ internal sealed class RawRunWriter : IRunSink, IDisposable
         return ValueTask.CompletedTask;
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder))]
     private async ValueTask FlushToFileAsync(int bytes, CancellationToken cancellationToken)
     {
         Block<byte> staged = Blocks.Rent<byte>(bytes);
@@ -558,7 +558,7 @@ internal sealed class RawRunWriter : IRunSink, IDisposable
     }
 
     /// <summary>Lays the last window and returns the run.</summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
     internal async ValueTask<RawRun> FinishAsync(CancellationToken cancellationToken)
     {
         await FlushAsync(cancellationToken).ConfigureAwait(false);
@@ -591,7 +591,7 @@ internal static class RunMerger
     /// postings key's lists are concatenated in that order. The merge runs synchronously until a
     /// cursor has spent its window or the sink asks for a flush, and resumes once that is awaited.
     /// </summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder))]
     internal static async ValueTask MergeAsync(
         List<RunCursor> cursors, KeyLayout layout, bool hasRows, IRunSink sink, CancellationToken cancellationToken)
     {

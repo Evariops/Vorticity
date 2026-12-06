@@ -547,7 +547,7 @@ internal sealed class KeyIndexBuilder : IndexBuilder
     /// <summary>Its chunk's keys are cut, spilled and queued as the chunk closes.</summary>
     internal override bool ClosesChunkLater => true;
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder))]
     internal override async ValueTask CloseChunkAsync(
         int firstBlock, int blocks, long firstRow, long rows, CancellationToken cancellationToken)
     {
@@ -945,7 +945,7 @@ internal sealed class KeyIndexBuilder : IndexBuilder
     }
 
     // Every array here is rented, and goes back once the chunk's run is laid in the scratch.
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
     private async ValueTask<RawRun> PostingsRawAsync(
         RunScratch scratch, ChunkKeys chunk, int firstBlock, int blocks, CancellationToken cancellationToken)
     {
@@ -1083,7 +1083,7 @@ internal sealed class KeyIndexBuilder : IndexBuilder
         return (keys, offsets);
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
     private async ValueTask<RawRun> SortedRawAsync(
         RunScratch scratch, ChunkKeys chunk, int firstBlock, int blocks, CancellationToken cancellationToken)
     {

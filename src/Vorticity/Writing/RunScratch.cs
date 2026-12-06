@@ -158,7 +158,7 @@ internal sealed class RunScratch : IDisposable
         return AppendToFileAsync(bytes, cancellationToken);
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
     private async ValueTask<long> AppendToFileAsync(ReadOnlyMemory<byte> bytes, CancellationToken cancellationToken)
     {
         await SpillAsync(cancellationToken).ConfigureAwait(false);
@@ -248,7 +248,7 @@ internal sealed class RunScratch : IDisposable
             : ValueTask.CompletedTask;
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder))]
     private async ValueTask ReadFileAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken)
     {
         while (!destination.IsEmpty)
@@ -441,7 +441,7 @@ internal sealed class ScratchFrames : IDisposable
     }
 
     /// <summary>Appends plaintext: each frame it fills is sealed and written, the rest kept for the next append.</summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder))]
     internal async ValueTask AppendAsync(SafeFileHandle file, ReadOnlyMemory<byte> bytes, CancellationToken cancellationToken)
     {
         while (!bytes.IsEmpty)
@@ -467,7 +467,7 @@ internal sealed class ScratchFrames : IDisposable
     }
 
     /// <summary>Reads plaintext from <paramref name="offset"/>: the frames written, read in one call and opened, and the frame being filled.</summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder))]
     internal async ValueTask ReadAsync(SafeFileHandle file, long offset, Memory<byte> destination, CancellationToken cancellationToken)
     {
         // What lies past the frames written is copied out of the frame being filled under the gate the
