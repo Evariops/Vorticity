@@ -157,6 +157,14 @@ internal sealed record CommitResult(
     public IReadOnlyList<ObjectEntry> Superseded { get; init; } = [];
 
     /// <summary>
+    /// The deletion vectors and counts of deleted rows, written out of their entries, that <see cref="Version"/> no longer
+    /// names as the version before named them: those of the objects a replacement took out, and those a delete or a move
+    /// wrote anew. The handle that wrote them keeps them (<see cref="CommitPageSource.Keep"/>); a read of an older version
+    /// may still ask for them, one of this version never does.
+    /// </summary>
+    public IReadOnlyList<PageReference> RetiredPages { get; init; } = [];
+
+    /// <summary>
     /// Whether another writer committed since the version the writer held: an attempt lost, or the version created past
     /// another's. The writer's next commit asks first (<see cref="CommitOptions.AsksFirst"/>).
     /// </summary>
@@ -326,7 +334,7 @@ internal static class DatasetCommitter
                 Identifiers = template.Identifiers,
                 ShreddedPaths = template.ShreddedPaths,
             };
-            (Dictionary<int, List<TreeChange>> changes, List<OperationOutcome> outcomes, Relocation repack, List<ObjectEntry> superseded) =
+            (Dictionary<int, List<TreeChange>> changes, List<OperationOutcome> outcomes, Relocation repack, List<ObjectEntry> superseded, List<PageReference> retiredPages) =
                 await ApplyAsync(levels, operations, pages, builder, schema, options.InlineVectorBytes, cancellationToken).ConfigureAwait(false);
 
             pages.Writing(builder, version);
@@ -464,6 +472,7 @@ internal static class DatasetCommitter
                     Created = true,
                     Raced = attempt > 1 || version - 1 != options.Known,
                     Superseded = superseded,
+                    RetiredPages = retiredPages,
                 };
             }
 
@@ -1009,7 +1018,7 @@ internal static class DatasetCommitter
     /// Re-applies the operations to the levels as they are now; with the entries they took the place of, those of objects a
     /// replacement took out and the views a fragment's change made stale, each as the version before read it.
     /// </summary>
-    private static async ValueTask<(Dictionary<int, List<TreeChange>> Changes, List<OperationOutcome> Outcomes, Relocation Repack, List<ObjectEntry> Superseded)>
+    private static async ValueTask<(Dictionary<int, List<TreeChange>> Changes, List<OperationOutcome> Outcomes, Relocation Repack, List<ObjectEntry> Superseded, List<PageReference> RetiredPages)>
         ApplyAsync(
             DatasetLevels levels,
             IReadOnlyList<DatasetOperation> operations,
@@ -1039,6 +1048,7 @@ internal static class DatasetCommitter
         bool reschemed = false;
         List<OperationOutcome> outcomes = new List<OperationOutcome>(operations.Count);
         List<ObjectEntry> superseded = [];
+        List<PageReference> retiredPages = [];
 
         foreach (DatasetOperation operation in operations)
         {
@@ -1144,9 +1154,10 @@ internal static class DatasetCommitter
                         Remove(level, input);
                     }
 
+                    HashSet<PageReference> named = [];
                     foreach ((int level, ReadOnlyMemory<byte> key, ObjectEntry entry) in replace.Outputs)
                     {
-                        Put(level, key, WithCurrentFragments(entry, key, replace.Inputs, currents));
+                        Put(level, key, WithCurrentFragments(entry, key, replace.Inputs, currents), named: named);
                     }
 
                     // The inputs an index of their partition covers leave its coverage; a new index covers the outputs and
@@ -1180,6 +1191,13 @@ internal static class DatasetCommitter
                         {
                             superseded.Add(current);
                         }
+
+                        // What an input named out of line and no output names: a vector a delete wrote anew, or an object's
+                        // gone with it. An output moved whole names its input's still.
+                        if (current is not null)
+                        {
+                            RetireOutOfLine(current, now: null, named);
+                        }
                     }
 
                     outcomes.Add(OperationOutcome.Applied);
@@ -1209,6 +1227,7 @@ internal static class DatasetCommitter
                             }
 
                             ObjectEntry entry = held ?? ObjectEntry.FromBytes(leaf.Value);
+                            ObjectEntry moved = entry;
                             PageReference[] fragments = [.. entry.Fragments];
                             for (int i = 0; i < fragments.Length; i++)
                             {
@@ -1238,7 +1257,7 @@ internal static class DatasetCommitter
                                 repack.Moved++;
                             }
 
-                            Put(level, leaf.Key, entry);
+                            Put(level, leaf.Key, entry, replaced: moved);
                         }
                     }
 
@@ -1390,7 +1409,7 @@ internal static class DatasetCommitter
             batches[level] = [.. sorted.Values];
         }
 
-        return (batches, outcomes, repack, superseded);
+        return (batches, outcomes, repack, superseded, retiredPages);
 
         static bool Kept(DatasetOperation.ReplaceObjects replace, string key)
         {
@@ -1599,7 +1618,24 @@ internal static class DatasetCommitter
             return false;
         }
 
-        void Put(int level, ReadOnlyMemory<byte> key, ObjectEntry entry)
+        // The vector and the counts of deleted rows written out of `old`, that `now` does not name, and that neither does any
+        // entry of `named`: written by a commit before, read by no version from this one on.
+        void RetireOutOfLine(ObjectEntry old, ObjectEntry? now, HashSet<PageReference>? named)
+        {
+            if (old.VectorAt.Exists && old.VectorAt != now?.VectorAt && named?.Contains(old.VectorAt) != true)
+            {
+                retiredPages.Add(old.VectorAt);
+            }
+
+            if (old.NegativesAt.Exists && old.NegativesAt != now?.NegativesAt && named?.Contains(old.NegativesAt) != true)
+            {
+                retiredPages.Add(old.NegativesAt);
+            }
+        }
+
+        // `replaced`, the entry this one takes the place of, retires what it named out of line that this one does not; `named`
+        // gathers what this one names, for the inputs of a replacement to be weighed against.
+        void Put(int level, ReadOnlyMemory<byte> key, ObjectEntry entry, ObjectEntry? replaced = null, HashSet<PageReference>? named = null)
         {
             // A vector too long for its entry goes into this commit object, once, and the entry, in
             // every page that will hold it, carries its reference instead.
@@ -1622,6 +1658,23 @@ internal static class DatasetCommitter
             byte[] stored = Stored(level, key.Span);
             Batch(level)[stored] = TreeChange.Put(stored, entry.ToBytes(), entry.Rows);
             Pending(level)[stored] = entry;
+            if (named is not null)
+            {
+                if (entry.VectorAt.Exists)
+                {
+                    named.Add(entry.VectorAt);
+                }
+
+                if (entry.NegativesAt.Exists)
+                {
+                    named.Add(entry.NegativesAt);
+                }
+            }
+
+            if (replaced is not null)
+            {
+                RetireOutOfLine(replaced, entry, named: null);
+            }
         }
 
         void Remove(int level, ReadOnlyMemory<byte> key)

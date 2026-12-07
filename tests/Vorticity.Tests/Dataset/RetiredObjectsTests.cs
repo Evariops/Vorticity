@@ -67,6 +67,63 @@ public sealed partial class RetiredObjectsTests
         Assert.True(dataset.OpenObjects.Open <= 1, $"{dataset.OpenObjects.Open} objects open once the read ended");
     }
 
+    /// <summary>
+    /// Deletes one after another in one object write its deletion vector and its counts of deleted rows anew each time,
+    /// out of its entry, and the handle keeps each as it writes them: those a later delete replaced leave its pages, where
+    /// they stayed until the registry's next turn, two pages a delete.
+    /// </summary>
+    [Fact]
+    public async Task DeletesLeaveTheVectorsTheyReplaced()
+    {
+        await using MemoryObjectStore store = new MemoryObjectStore();
+        await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Row.Schema, Marking(), Ct);
+        List<Row> all = await AppendAsync(dataset, appends: 1);
+        const int Deletes = 20;
+        for (int i = 0; i < Deletes; i++)
+        {
+            long sequence = i;
+            RowChangeResult deleted = await dataset.DeleteAsync<Row>(r => r.Sequence == sequence, Ct);
+            Assert.Equal(1, deleted.Rows);
+        }
+
+        Assert.True(dataset.KeptPages <= 4, $"{dataset.KeptPages} pages kept after {Deletes} deletes in one object");
+        Assert.Equal(all.Count - Deletes, (await dataset.Scan<Row>().ToRecordsAsync(Ct).ToListAsync(Ct)).Count);
+    }
+
+    /// <summary>
+    /// A read of the object begun before a delete keeps the vector it may ask for until it ends: the delete's commit does
+    /// not let go of it under the read, which would ask the store for it again.
+    /// </summary>
+    [Fact]
+    public async Task AReadBegunBeforeADeleteKeepsTheVectorItMayAskFor()
+    {
+        await using MemoryObjectStore store = new MemoryObjectStore();
+        await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Row.Schema, Marking(), Ct);
+        List<Row> all = await AppendAsync(dataset, appends: 1);
+        _ = await dataset.DeleteAsync<Row>(r => r.Sequence == 0, Ct);
+        int kept = dataset.KeptPages;
+        await using (Scan<Row>.AsyncEnumerator batches = dataset.Scan<Row>().GetAsyncEnumerator(Ct))
+        {
+            _ = await dataset.DeleteAsync<Row>(r => r.Sequence == 1, Ct);
+            Assert.True(dataset.KeptPages > kept, $"{dataset.KeptPages} pages kept under a read begun before the delete, {kept} before it");
+            long read = 0;
+            while (await batches.MoveNextAsync())
+            {
+                read += batches.Current.RowCount;
+            }
+
+            Assert.Equal(all.Count - 1, read);
+        }
+
+        Assert.True(dataset.KeptPages <= kept, $"{dataset.KeptPages} pages kept once the read ended, {kept} before the delete");
+    }
+
+    /// <summary>
+    /// <see cref="Options"/> under which a delete marks its rows in the object's entry, whatever the object's size and
+    /// however many of its rows are marked, its vector written out of the entry: what a large object's deletes do.
+    /// </summary>
+    private static DatasetOptions Marking() => Options() with { MarkedObjectBytes = 0, MarkedShare = 1, InlineVectorBytes = 1 };
+
     private static DatasetOptions Options() => new DatasetOptions
     {
         Layout = new DatasetLayout

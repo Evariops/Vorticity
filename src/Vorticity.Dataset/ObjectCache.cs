@@ -60,13 +60,61 @@ internal sealed class ObjectCache : IAsyncDisposable
 
     /// <summary>A cache of <paramref name="capacity"/> open objects at most, which keeps <paramref name="floorBytes"/> of them whatever the registry asks.</summary>
     internal ObjectCache(
-        IObjectStore store, int capacity, VortexSession? session = null, long floorBytes = 0, long wholeBytes = 0)
+        IObjectStore store, int capacity, VortexSession? session = null, long floorBytes = 0, long wholeBytes = 0, PageCache? pages = null)
     {
         _store = store;
         _capacity = Math.Max(1, capacity);
         _floorBytes = Math.Max(0, floorBytes);
         _session = session ?? VortexSession.Default;
         _wholeBytes = wholeBytes;
+        _pages = pages;
+    }
+
+    // The handle's pages, which the vectors and counts a commit retired leave by the same rule as the views it retired.
+    private readonly PageCache? _pages;
+
+    // The pages a commit of the handle retired that a read or a lease of an earlier version may still ask for, each with
+    // the version that retired it.
+    private readonly List<(PageReference Page, ulong Version)> _retiredPages = [];
+
+    /// <summary>
+    /// Lets go of the pages <paramref name="pages"/> name, the deletion vectors and the counts of deleted rows the commit
+    /// of <paramref name="version"/> made by this handle wrote anew or took out with their objects, as
+    /// <see cref="RetireAsync"/> lets go of the views it retired: at once when no read or lease of an earlier version is
+    /// under way, else as the last of them ends.
+    /// </summary>
+    /// <remarks>
+    /// The handle keeps each vector it writes, so that its next reads of the object ask the store for nothing, and nothing
+    /// else let go of it: 12 848 such pages, 54 MB, after 10 000 operations of the churn, the registry not passing in
+    /// the run (2026-12-07).
+    /// </remarks>
+    internal void RetirePages(IReadOnlyList<PageReference> pages, ulong version)
+    {
+        if (_pages is null || pages.Count == 0)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            bool older = LentBefore(version);
+            foreach (PageReference page in pages)
+            {
+                if (older)
+                {
+                    _retiredPages.Add((page, version));
+                }
+                else
+                {
+                    _pages.Forget(page);
+                }
+            }
+        }
     }
 
     /// <summary>
@@ -403,7 +451,7 @@ internal sealed class ObjectCache : IAsyncDisposable
             }
 
             // The last lease of a version given back may leave views retired after it that nothing older reads now.
-            if (last && _retired.Count > 0)
+            if (last && (_retired.Count > 0 || _retiredPages.Count > 0))
             {
                 Sweep(ref closing);
             }
@@ -551,7 +599,7 @@ internal sealed class ObjectCache : IAsyncDisposable
             }
 
             _reading.Remove(version);
-            if (!_disposed && _retired.Count > 0)
+            if (!_disposed && (_retired.Count > 0 || _retiredPages.Count > 0))
             {
                 Sweep(ref closing);
             }
@@ -589,6 +637,16 @@ internal sealed class ObjectCache : IAsyncDisposable
                 Drop(held);
                 (closing ??= []).Add(held);
                 _retired.RemoveAt(i);
+            }
+        }
+
+        for (int i = _retiredPages.Count - 1; i >= 0; i--)
+        {
+            (PageReference page, ulong version) = _retiredPages[i];
+            if (!LentBefore(version))
+            {
+                _pages!.Forget(page);
+                _retiredPages.RemoveAt(i);
             }
         }
     }
