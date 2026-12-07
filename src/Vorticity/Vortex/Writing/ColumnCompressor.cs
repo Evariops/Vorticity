@@ -186,6 +186,12 @@ internal readonly struct ColumnPlan
     /// </remarks>
     internal DistinctTable? Table { get; init; }
 
+    /// <summary>
+    /// For a dictionary of texts <see cref="Table"/> priced, the bytes its rows name past an inline value's, as the table
+    /// summed them when the chunk's last block closed (<see cref="DistinctTable.NamedDataBytes"/>); null otherwise.
+    /// </summary>
+    internal long? TableNamedBytes { get; init; }
+
     /// <summary>How many entries a dictionary has: codes of <see cref="Table"/>, or rows of <see cref="Gather"/>.</summary>
     internal int Entries { get; init; }
 
@@ -2956,7 +2962,7 @@ internal static class ColumnCompressor
         CanonicalNode node, in ChunkStats chunk, int length, long budget, bool packs)
     {
         DistinctTable table = chunk.Table!;
-        (int entries, long heap) = chunk.TableAtClose;
+        (int entries, long heap, long named) = chunk.TableAtClose;
 
         long encoded = CodeBytes(length, entries, packs) + EntriesSizeOf(node, entries, heap);
         if (encoded + DictionaryOverhead >= budget)
@@ -2970,6 +2976,7 @@ internal static class ColumnCompressor
         return ColumnPlan.Dictionary([], []) with
         {
             Table = table,
+            TableNamedBytes = named >= 0 && node.Kind == CanonicalKind.VarBinView ? named : null,
             Entries = entries,
             Rows = length,
             PredictedBytes = encoded,

@@ -169,11 +169,19 @@ internal static class ArrayBlobWriter
     /// read as one batch, 4.5 of them the dictionary: counted at the bytes its rows name, the batch alone was 12 MB
     /// (2026-11-21).
     /// </remarks>
-    private static void SharesRows(Workspace blob, CanonicalArena arena, int nodeIndex)
+    /// <param name="blob">The blob being written.</param>
+    /// <param name="arena">The arena of the node.</param>
+    /// <param name="nodeIndex">The node, whose rows a batch names its texts of.</param>
+    /// <param name="named">
+    /// The bytes the rows name past an inline value's when the caller has them, summed as the chunk's distinct table read
+    /// each view (<see cref="ColumnPlan.TableNamedBytes"/>); null to read them from the views, a walk of every row: 1.7 % of
+    /// the write of a dictionary of texts of a million rows (2026-12-06).
+    /// </param>
+    private static void SharesRows(Workspace blob, CanonicalArena arena, int nodeIndex, long? named = null)
     {
         if (arena.GetNode(nodeIndex).Kind == CanonicalKind.VarBinView)
         {
-            blob.PastNamed -= arena.NamedDataBytes(nodeIndex);
+            blob.PastNamed -= named ?? arena.NamedDataBytes(nodeIndex);
         }
     }
 
@@ -1858,9 +1866,9 @@ internal static class ArrayBlobWriter
         int valuesNode = WriteCompressed(blob, arena, values, encodings, cascade: Cascade.ValuesChild(owner));
 
         // The dictionary's values, which a read of any row decodes whole: the row's code may name any of them. The rows'
-        // batch then names its texts there.
+        // batch then names its texts there, which the table that priced the plan summed as it probed them.
         Shares(blob, arena, values);
-        SharesRows(blob, arena, nodeIndex);
+        SharesRows(blob, arena, nodeIndex, plan.Table is not null ? plan.TableNamedBytes : null);
 
         Span<int> children = stackalloc int[2];
         children[0] = codes;

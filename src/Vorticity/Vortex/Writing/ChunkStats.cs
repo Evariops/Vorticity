@@ -112,11 +112,11 @@ internal readonly struct ChunkStats
     internal DistinctTable? Table => _frozen is { } frozen ? frozen.Table : _column?.Table;
 
     /// <summary>
-    /// The table's distinct count and heap bytes when the chunk's last block closed — the entries
-    /// that are this chunk's, as opposed to the carried tail's.
+    /// The table's distinct count, heap bytes and the bytes its rows name past an inline value's when the chunk's last block
+    /// closed — the entries and the rows that are this chunk's, as opposed to the carried tail's.
     /// </summary>
-    internal (int Distinct, long Heap) TableAtClose =>
-        _frozen is { } frozen ? frozen.TableAtClose : _column is null ? (-1, 0) : _column.TableAtClose(_firstBlock + _blockCount - 1);
+    internal (int Distinct, long Heap, long Named) TableAtClose =>
+        _frozen is { } frozen ? frozen.TableAtClose : _column is null ? (-1, 0, -1) : _column.TableAtClose(_firstBlock + _blockCount - 1);
 
     /// <summary>
     /// Whether a table was running when the chunk's last block closed — so a table that cannot
@@ -138,7 +138,7 @@ internal readonly struct ChunkStats
     internal bool TableServes(int rows)
     {
         DistinctTable? table = Table;
-        (int distinct, _) = TableAtClose;
+        (int distinct, _, _) = TableAtClose;
         return table is { Abandoned: false } && table.Rows >= rows
             && distinct > 0 && distinct <= table.Distinct;
     }
