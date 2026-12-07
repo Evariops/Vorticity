@@ -36,8 +36,8 @@ internal sealed class ChunkSnapshot
     /// <summary>The chunk's distinct table, taken from the column; null when it ran none. Given back once the chunk is compressed.</summary>
     internal DistinctTable? Table;
 
-    /// <summary>What the table held when the chunk's last block closed, or <c>(-1, 0)</c>.</summary>
-    internal (int Distinct, long Heap) TableAtClose;
+    /// <summary>What the table held when the chunk's last block closed, or <c>(-1, 0, -1)</c>.</summary>
+    internal (int Distinct, long Heap, long Named) TableAtClose;
 
     /// <summary>The snapshots of the column's children, <see cref="ChildCount"/> of them.</summary>
     internal ChunkSnapshot?[] Children = [];

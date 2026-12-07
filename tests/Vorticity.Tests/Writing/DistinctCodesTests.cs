@@ -121,6 +121,48 @@ public sealed class DistinctCodesTests
         }
     }
 
+    /// <summary>
+    /// The bytes a text column's rows name past an inline value's, summed as the table probes the rows, are those the
+    /// arena reads from the views: inline labels, labels out of line and nulls, probed in two ranges as a chunk's batches
+    /// are. The writer counts what a reader's batch of a dictionary's rows weighs from that sum rather than walk the views
+    /// again.
+    /// </summary>
+    [Theory]
+    [InlineData(5)]
+    [InlineData(200)]
+    public void TheTableSumsTheBytesItsRowsNameAsTheViewsDo(int labels)
+    {
+        const int rows = 4_096;
+        Random random = new Random(labels + 1);
+        string[] pool = new string[labels];
+        for (int i = 0; i < labels; i++)
+        {
+            pool[i] = i % 3 == 2 ? $"a label out of line, {i}" : $"key-{i}";
+        }
+
+        string?[] column = new string?[rows];
+        for (int row = 0; row < rows; row++)
+        {
+            column[row] = random.Next(7) == 0 ? null : pool[random.Next(labels)];
+        }
+
+        CanonicalArena arena = new CanonicalArena();
+        try
+        {
+            int node = Strings(arena, column);
+            DistinctTable table = DistinctTable.For(arena.GetNode(node))!;
+            table.Probe(arena, arena.GetNode(node), 0, rows / 2);
+            table.Probe(arena, arena.GetNode(node), rows / 2, rows - (rows / 2));
+            Assert.Equal(arena.NamedDataBytes(node), table.NamedDataBytes);
+            table.Reset();
+            Assert.Equal(0, table.NamedDataBytes);
+        }
+        finally
+        {
+            arena.Reset();
+        }
+    }
+
     /// <summary>A nullable string column of <paramref name="column"/>, a value past twelve bytes out of line.</summary>
     private static int Strings(CanonicalArena arena, string?[] column)
     {

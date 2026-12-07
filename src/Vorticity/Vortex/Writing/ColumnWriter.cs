@@ -95,7 +95,7 @@ internal sealed class ColumnWriter
     /// chunk closes the table has probed rows beyond it, but since codes are handed out in order of
     /// first appearance, the chunk's rows use exactly the codes below the count at close.
     /// </summary>
-    private readonly AppendList<(int Distinct, long Heap)> _tableAtClose = new AppendList<(int Distinct, long Heap)>();
+    private readonly AppendList<(int Distinct, long Heap, long Named)> _tableAtClose = new AppendList<(int Distinct, long Heap, long Named)>();
 
     /// <summary>
     /// The column's last row, kept because run continuity is a question about the previous row and
@@ -715,9 +715,12 @@ internal sealed class ColumnWriter
         System.Threading.Interlocked.CompareExchange(ref _spareTable, table, null);
     }
 
-    /// <summary>What the table held when block <paramref name="block"/> closed, or <c>(-1, 0)</c>.</summary>
-    internal (int Distinct, long Heap) TableAtClose(int block) =>
-        (uint)block < (uint)_tableAtClose.Count ? _tableAtClose[block] : (-1, 0);
+    /// <summary>
+    /// What the table held when block <paramref name="block"/> closed: its distinct count, its heap bytes, and the bytes
+    /// its rows name past an inline value's (<see cref="DistinctTable.NamedDataBytes"/>); or <c>(-1, 0, -1)</c>.
+    /// </summary>
+    internal (int Distinct, long Heap, long Named) TableAtClose(int block) =>
+        (uint)block < (uint)_tableAtClose.Count ? _tableAtClose[block] : (-1, 0, -1);
 
     /// <summary>
     /// Probes rows <c>[start, start + count)</c> into the table only — the statistics already hold
@@ -824,7 +827,7 @@ internal sealed class ColumnWriter
         if ((parts & IngestParts.Table) != 0)
         {
             _tableAtClose.Add(
-                _table is null || !DictionaryLive ? (-1, 0) : (_table.Distinct, _table.HeapBytes));
+                _table is null || !DictionaryLive ? (-1, 0, -1) : (_table.Distinct, _table.HeapBytes, _table.NamedDataBytes));
         }
 
         if ((parts & IngestParts.Statistics) == 0)
@@ -875,7 +878,7 @@ internal sealed class ColumnWriter
         {
             _closed.Add(blocks[i]);
             _widths.Add(WidthSlots.None);
-            _tableAtClose.Add((-1, 0));
+            _tableAtClose.Add((-1, 0, -1));
             _stringZones?.Seed(strings?[i]);
         }
 

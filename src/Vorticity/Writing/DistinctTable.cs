@@ -80,6 +80,7 @@ internal sealed class DistinctTable
     private int _distinct;
     private int _nullCode = -1;
     private bool _abandoned;
+    private long _namedData;
 
     /// <summary>What the previous chunk needed, so the next one is rented at that size in one go.</summary>
     private int _lastDistinct;
@@ -102,6 +103,13 @@ internal sealed class DistinctTable
 
     /// <summary>For a view column, the bytes of the distinct non-null values.</summary>
     internal long HeapBytes => _heapUsed;
+
+    /// <summary>
+    /// For a view column, the bytes the rows probed name past an inline value's, each row's, as
+    /// <c>CanonicalArena.NamedDataBytes</c> reads them from the views: summed as the probe reads each view, so that the
+    /// writer need not read them again to tell what a reader's batch of the rows weighs.
+    /// </summary>
+    internal long NamedDataBytes => _namedData;
 
     /// <summary>
     /// Whether the chunk exceeded <see cref="MaxEntries"/>, after which nothing here is a summary.
@@ -211,6 +219,7 @@ internal sealed class DistinctTable
         _nullCode = -1;
         _heapUsed = 0;
         _abandoned = false;
+        _namedData = 0;
     }
 
     /// <summary>
@@ -949,6 +958,9 @@ internal sealed class DistinctTable
             _rows = first + i;
             if (!mask.IsValid(row))
             {
+                // Counted as the views count it, whatever row it is.
+                int named = (int)(uint)pairs[i * 2];
+                _namedData += named > 12 ? named : 0;
                 NullRow();
             }
             else
@@ -956,6 +968,7 @@ internal sealed class DistinctTable
                 ulong low = pairs[i * 2];
                 ulong high = pairs[(i * 2) + 1];
                 int size = (int)(uint)low;
+                _namedData += size > 12 ? size : 0;
                 if (size <= 12)
                 {
                     InsertInline(low, high, size, views.Slice((row * ViewSize) + 4, size));
