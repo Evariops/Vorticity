@@ -63,10 +63,10 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
     {
         _store = store;
         _options = options;
+        _pageCache = PageCache.Kept(options.PageFloorBytes);
         _objects = new ObjectCache(
             store, options.MaxOpenObjects, options.Session, options.OpenObjectFloorBytes,
-            ObjectCache.WholeBytesUnder(options.CostProfile ?? store.CostProfile));
-        _pageCache = PageCache.Kept(options.PageFloorBytes);
+            ObjectCache.WholeBytesUnder(options.CostProfile ?? store.CostProfile), _pageCache);
         Predicates = options.KeepsPredicatePages ? PredicatePages.Kept() : new PredicatePages(0);
         _snapshot = new DatasetSnapshot(commit, PagesOf(version, commit), _objects, knownAt, Costs);
         Buffers.HeldMemory.Register(this);
@@ -203,6 +203,9 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
 
     /// <summary>The objects open now, and the rents that had to open one (<see cref="ObjectCache.Misses"/>).</summary>
     internal (int Open, long Opened) OpenObjects => (_objects.Count, _objects.Misses);
+
+    /// <summary>The pages the handle keeps from one version to the next: those its walks read and those its commits wrote.</summary>
+    internal int KeptPages => _pageCache.Count;
 
     /// <summary>
     /// Counts a read of <paramref name="version"/> under way, from before anything of it is read: a scan as it claims its
@@ -2916,6 +2919,9 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
         {
             await _objects.RetireAsync(result.Superseded, result.Version).ConfigureAwait(false);
         }
+
+        // And the vectors and counts of deleted rows it wrote anew or took out, which the handle kept as it wrote them.
+        _objects.RetirePages(result.RetiredPages, result.Version);
 
         return result;
     }

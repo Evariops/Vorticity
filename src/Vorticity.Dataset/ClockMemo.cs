@@ -32,6 +32,9 @@ internal sealed class ClockMemo<TKey, TValue>
     private readonly Lock _gate = new Lock();
     private long _held;
 
+    // The slots forgotten that the order still holds, passed over as they come out of it.
+    private int _forgotten;
+
     // The turn of the registry's slow timer under way: a value read or kept in it carries it.
     private int _turn;
 
@@ -122,6 +125,12 @@ internal sealed class ClockMemo<TKey, TValue>
             int chances = _order.Count;
             while (held > Budget && _order.TryDequeue(out Slot? oldest))
             {
+                if (oldest.Forgotten)
+                {
+                    _forgotten--;
+                    continue;
+                }
+
                 if (ReferenceEquals(oldest, slot) || (oldest.Used && chances-- > 0))
                 {
                     oldest.Used = false;
@@ -153,6 +162,12 @@ internal sealed class ClockMemo<TKey, TValue>
             int chances = _order.Count;
             for (int left = 2 * _order.Count; left > 0 && given < bytes && held > Floor && _order.TryDequeue(out Slot? oldest); left--)
             {
+                if (oldest.Forgotten)
+                {
+                    _forgotten--;
+                    continue;
+                }
+
                 if (stale ? oldest.Turn == _turn : oldest.Used && chances-- > 0)
                 {
                     oldest.Used &= stale;
@@ -175,9 +190,49 @@ internal sealed class ClockMemo<TKey, TValue>
         return given;
     }
 
+    /// <summary>
+    /// Lets go of the value kept under <paramref name="key"/>, which no lookup will ask for again: a value its owner knows
+    /// dead, as a dataset handle knows the pages a commit of its replaced. A lookup that holds it keeps it valid.
+    /// </summary>
+    /// <remarks>
+    /// The slot leaves the keys at once and its bytes the count, and stays in the order, which passes over it, until it comes
+    /// out of it: a memo with no budget of its own, as a handle's is, passes only at the registry's turns. The order is
+    /// rebuilt without the slots forgotten once they are as many as the others, so that it holds at most twice the values
+    /// kept, and its values with it.
+    /// </remarks>
+    internal void Forget(TKey key)
+    {
+        lock (_gate)
+        {
+            if (!_slots.TryRemove(key, out Slot? slot))
+            {
+                return;
+            }
+
+            slot.Forgotten = true;
+            Interlocked.Exchange(ref _held, _held - slot.Bytes);
+            if (++_forgotten > _order.Count - _forgotten)
+            {
+                for (int left = _order.Count; left > 0; left--)
+                {
+                    Slot held = _order.Dequeue();
+                    if (!held.Forgotten)
+                    {
+                        _order.Enqueue(held);
+                    }
+                }
+
+                _forgotten = 0;
+            }
+        }
+    }
+
     /// <summary>One value kept: its key, its bytes, and whether a lookup used it since an eviction last passed it.</summary>
     private sealed class Slot(TKey key, TValue value, long bytes)
     {
+        /// <summary>Whether its owner let go of it (<see cref="Forget"/>): the order passes over it.</summary>
+        internal bool Forgotten { get; set; }
+
         internal TKey Key { get; } = key;
 
         internal TValue Value { get; } = value;

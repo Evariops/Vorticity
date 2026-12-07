@@ -67,6 +67,12 @@ internal sealed class PageCache
     /// </summary>
     public long LetGo(long bytes, bool stale) => _pages.LetGo(bytes, stale);
 
+    /// <summary>
+    /// Lets go of the page <paramref name="reference"/> names, which no read asks for again: a deletion vector, or the counts
+    /// of a delete, a commit of the handle replaced and no read of an earlier version may still ask for.
+    /// </summary>
+    public void Forget(PageReference reference) => _pages.Forget(reference);
+
     /// <summary>A page read from the store that <paramref name="reference"/> names, when the cache holds it.</summary>
     public bool TryGet(PageReference reference, out ReadOnlyMemory<byte> page) => _pages.TryGet(reference, out page);
 
