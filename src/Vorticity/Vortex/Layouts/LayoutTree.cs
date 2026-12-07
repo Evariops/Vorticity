@@ -445,23 +445,45 @@ internal sealed class LayoutTree
 
     /// <summary>Mutable state for one parse, which the tree copies what it needs out of.</summary>
     /// <remarks>
-    /// Parses share one builder and the scratch it grew, taken for a parse and given back after it
-    /// holding nothing of it: the tree keeps no reference to its builder, and a parse runs to its
-    /// end on the thread that began it. A parse that finds the builder taken makes its own, whose
-    /// scratch goes back to the shared pools.
+    /// <para>
+    /// Parses take a builder and the scratch it grew from the spares the process keeps
+    /// (<see cref="Writing.SpareSlots{T}"/>), as many as parses under way at once, and give it back after, holding nothing
+    /// of the parse: the tree keeps no reference to its builder, and a parse runs to its end on the thread that began it.
+    /// The registry of kept memory lets go of the spares no parse took since its last turn, their blocks back to the pool.
+    /// </para>
+    /// <para>
+    /// One builder was shared, and a parse that found it taken made its own, its scratch grown from nothing: fourteen
+    /// clients scanning a file they opened each time allocated 6 KB more of records a scan than one did, with the zone maps,
+    /// the offsets and the builder itself (2026-12-07).
+    /// </para>
     /// </remarks>
-    internal sealed class Builder
+    internal sealed class Builder : IDisposable
     {
-        /// <summary>The scratch the shared builder keeps from one parse to the next: what an ordinary tree needs.</summary>
+        /// <summary>The scratch a spare builder keeps from one parse to the next: what an ordinary tree needs.</summary>
         internal const long KeptScratchBytes = 1L << 20;
-
-        /// <summary>The builder parses share; null while a parse holds it.</summary>
-        private static Builder? Cached;
 
         private LayoutEncodingId[]? _detachedEncodings;
 
-        /// <summary>The scratch the shared builder keeps now, or 0 while a parse holds it.</summary>
-        internal static long CachedScratchBytes => Volatile.Read(ref Cached)?.ScratchBytes ?? 0;
+        /// <summary>The scratch a spare builder keeps, or 0 when none is kept: for a test, which takes one and gives it back.</summary>
+        internal static long SpareScratchBytes()
+        {
+            if (Writing.SpareSlots<Builder>.Take() is not { } spare)
+            {
+                return 0;
+            }
+
+            long bytes = spare.ScratchBytes;
+            if (!Writing.SpareSlots<Builder>.Give(spare))
+            {
+                spare.ReturnScratch();
+            }
+
+            return bytes;
+        }
+
+        /// <inheritdoc/>
+        /// <remarks>A spare the registry lets go of gives its blocks back to the pool.</remarks>
+        public void Dispose() => ReturnScratch();
 
         private long ScratchBytes =>
             ((long)Records.Length * Unsafe.SizeOf<LayoutNodeRecord>())
@@ -474,17 +496,17 @@ internal sealed class LayoutTree
         {
         }
 
-        /// <summary>The shared builder, or a new one when another parse holds it, ready for a parse.</summary>
+        /// <summary>A spare builder, or a new one when none is kept, ready for a parse.</summary>
         internal static Builder Take(VortexFile? file, string[]? detachedEncodingIds, int segmentSpecCount, byte[] layoutBytes)
         {
-            Builder builder = Interlocked.Exchange(ref Cached, null) ?? new Builder();
+            Builder builder = Writing.SpareSlots<Builder>.Take() ?? new Builder();
             builder.Begin(file, detachedEncodingIds, segmentSpecCount, layoutBytes);
             return builder;
         }
 
         /// <summary>
         /// Forgets the parse and keeps the builder and its scratch for the next one, or lets go of the
-        /// scratch when another builder is kept already.
+        /// scratch when as many builders are kept as the spares' bound.
         /// </summary>
         internal void Give()
         {
@@ -514,7 +536,7 @@ internal sealed class LayoutTree
                 ReturnScratch();
             }
 
-            if (Interlocked.CompareExchange(ref Cached, this, null) is not null)
+            if (!Writing.SpareSlots<Builder>.Give(this))
             {
                 ReturnScratch();
             }
