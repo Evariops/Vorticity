@@ -81,7 +81,7 @@ public sealed class LayoutTreeStructureTests
 
         LayoutTree tree = Parse(new SyntheticLayout("vortex.chunked", (ulong)chunks.Length).With(chunks), I64, segmentCount: 1);
         Assert.Equal(chunks.Length, tree.Root.ChildCount);
-        Assert.InRange(LayoutTree.Builder.CachedScratchBytes, 0, LayoutTree.Builder.KeptScratchBytes);
+        Assert.InRange(LayoutTree.Builder.SpareScratchBytes(), 0, LayoutTree.Builder.KeptScratchBytes);
     }
 
     [Fact]
