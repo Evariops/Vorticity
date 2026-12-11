@@ -766,13 +766,12 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "vortex-array"
 version = "0.1.0"
-source = "git+https://github.com/vortex-data/vortex?tag=0.96.0#eb4f83de6db1e938283079fa454b4d71c8a9c7e7"
+source = "git+https://github.com/vortex-data/vortex?tag=0.97.0#390302a43979701c9f59c015291237ea6e85da44"
 dependencies = [
  "arc-swap",
  "arcref",
  "arrow-buffer",
  "bytes",
- "cfg-if",
  "enum-iterator",
  "fearless_simd",
  "fearless_simd_macros",
@@ -782,7 +781,6 @@ dependencies = [
  "humansize",
  "inventory",
  "itertools",
- "jiff",
  "num-traits",
  "num_enum",
  "parking_lot",
@@ -808,7 +806,7 @@ dependencies = [
 [[package]]
 name = "vortex-array-macros"
 version = "0.1.0"
-source = "git+https://github.com/vortex-data/vortex?tag=0.96.0#eb4f83de6db1e938283079fa454b4d71c8a9c7e7"
+source = "git+https://github.com/vortex-data/vortex?tag=0.97.0#390302a43979701c9f59c015291237ea6e85da44"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -818,7 +816,7 @@ dependencies = [
 [[package]]
 name = "vortex-buffer"
 version = "0.1.0"
-source = "git+https://github.com/vortex-data/vortex?tag=0.96.0#eb4f83de6db1e938283079fa454b4d71c8a9c7e7"
+source = "git+https://github.com/vortex-data/vortex?tag=0.97.0#390302a43979701c9f59c015291237ea6e85da44"
 dependencies = [
  "allocator-api2",
  "arrow-buffer",
@@ -834,7 +832,7 @@ dependencies = [
 [[package]]
 name = "vortex-compute"
 version = "0.1.0"
-source = "git+https://github.com/vortex-data/vortex?tag=0.96.0#eb4f83de6db1e938283079fa454b4d71c8a9c7e7"
+source = "git+https://github.com/vortex-data/vortex?tag=0.97.0#390302a43979701c9f59c015291237ea6e85da44"
 dependencies = [
  "vortex-buffer",
 ]
@@ -842,7 +840,7 @@ dependencies = [
 [[package]]
 name = "vortex-error"
 version = "0.1.0"
-source = "git+https://github.com/vortex-data/vortex?tag=0.96.0#eb4f83de6db1e938283079fa454b4d71c8a9c7e7"
+source = "git+https://github.com/vortex-data/vortex?tag=0.97.0#390302a43979701c9f59c015291237ea6e85da44"
 dependencies = [
  "arrow-schema",
  "flatbuffers",
@@ -853,7 +851,7 @@ dependencies = [
 [[package]]
 name = "vortex-mask"
 version = "0.1.0"
-source = "git+https://github.com/vortex-data/vortex?tag=0.96.0#eb4f83de6db1e938283079fa454b4d71c8a9c7e7"
+source = "git+https://github.com/vortex-data/vortex?tag=0.97.0#390302a43979701c9f59c015291237ea6e85da44"
 dependencies = [
  "itertools",
  "vortex-buffer",
@@ -863,7 +861,7 @@ dependencies = [
 [[package]]
 name = "vortex-row"
 version = "0.1.0"
-source = "git+https://github.com/vortex-data/vortex?tag=0.96.0#eb4f83de6db1e938283079fa454b4d71c8a9c7e7"
+source = "git+https://github.com/vortex-data/vortex?tag=0.97.0#390302a43979701c9f59c015291237ea6e85da44"
 dependencies = [
  "num-traits",
  "smallvec",
@@ -877,7 +875,7 @@ dependencies = [
 [[package]]
 name = "vortex-session"
 version = "0.1.0"
-source = "git+https://github.com/vortex-data/vortex?tag=0.96.0#eb4f83de6db1e938283079fa454b4d71c8a9c7e7"
+source = "git+https://github.com/vortex-data/vortex?tag=0.97.0#390302a43979701c9f59c015291237ea6e85da44"
 dependencies = [
  "arc-swap",
  "lasso",
@@ -889,7 +887,7 @@ dependencies = [
 [[package]]
 name = "vortex-utils"
 version = "0.1.0"
-source = "git+https://github.com/vortex-data/vortex?tag=0.96.0#eb4f83de6db1e938283079fa454b4d71c8a9c7e7"
+source = "git+https://github.com/vortex-data/vortex?tag=0.97.0#390302a43979701c9f59c015291237ea6e85da44"
 dependencies = [
  "hashbrown 0.17.1",
 ]
