@@ -32,9 +32,15 @@ fi
 
 rid="$(dotnet --info | sed -n 's/^ *RID: *//p' | head -1)"
 tree="$root/bench/.ab/canary-$commit"
+# Published beside the target, then moved into place whole: a publish cut short leaves no executable at the target that
+# the check above, and a gate, would take for a complete one.
+partial="$target.partial"
+rm -rf "$partial"
 git worktree add --detach "$tree" "$commit" > /dev/null
-trap 'git worktree remove --force "$tree"' EXIT
+trap 'git worktree remove --force "$tree"; rm -rf "$partial"' EXIT
 
 # Self-contained: a binary that took the runtime installed would move with a patch of the SDK.
-dotnet publish "$tree/bench/Vorticity.Benchmarks" -c Release -r "$rid" --self-contained -v q --nologo -o "$target"
+dotnet publish "$tree/bench/Vorticity.Benchmarks" -c Release -r "$rid" --self-contained -v q --nologo -o "$partial"
+rm -rf "$target"
+mv "$partial" "$target"
 echo "published: $target ($rid)"
