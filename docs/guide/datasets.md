@@ -432,7 +432,10 @@ not kept.
 Each region is checked against its checksum whenever it is read from the disk, and one that fails is
 read again from the store. One process owns a directory at a time, and the entries outlive it: the
 next session that opens the directory finds them. A second cache on the same directory, in the same
-process or another, throws `InvalidOperationException`. Processes of one machine share a root instead:
+process or another, throws `InvalidOperationException`. Any other refusal of the system, a disk full,
+no descriptor left, a directory that may not be written, throws its own `IOException`: up to version
+0.15 it was an `InvalidOperationException` too, which blamed another cache. Processes of one machine
+share a root instead:
 
 ```csharp
 options.SynopsisCache = SynopsisCache.OpenShared("/var/cache/vorticity", capacityBytes: 64L * 1024 * 1024 * 1024);

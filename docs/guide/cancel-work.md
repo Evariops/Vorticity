@@ -41,7 +41,10 @@ is not an `IAsyncEnumerable<T>`, so the scan carries the token: call `WithCancel
 builder chain, like `With(options)`. `MoveNextAsync` checks it at each batch boundary and passes it to
 the reads underneath. The enumerator, which returns the scan's buffers, is disposed on the way out,
 cancelled or not. A loop written out by hand passes the token to `GetAsyncEnumerator(ct)` instead,
-which takes precedence.
+which takes precedence. Over an aggregation or a projection, that enumerator is a `ValueEnumerator<T>`,
+which `await foreach` walks without an interface: keep it in a `var`. Up to version 0.15 it was an
+`IAsyncEnumerator<T>`, and code that typed the variable so changes the type; `ToValuesAsync` still
+gives an `IAsyncEnumerable<T>` for the operators of `System.Linq`.
 
 Breaking out of an `await foreach` is the other clean way to stop. The enumerator is disposed, the
 scan stops, and nothing throws.
