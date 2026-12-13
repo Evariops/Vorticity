@@ -564,9 +564,41 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      # Two commits: a pull request's merge commit and the base it merges into, whose pins the next
+      # step compares.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
+
+      # The corpus and the row vectors are what the reference wrote at the version the tool that
+      # writes each pins, and spec/ the schemas of the corpus's version (CorpusPinTests holds the
+      # two together). A pull request that moves a tool's pin writes its files again, or what is
+      # committed is no longer what the repository's tools write: a dependency bump alone fails here.
+      - name: Check that what the reference wrote moves with its pin
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          status=0
+          check() {
+            local tool=$1 pattern=$2 written=$3 declared=$4 before after
+            git show "HEAD^1:$tool" > "$RUNNER_TEMP/before.toml" 2>/dev/null || : > "$RUNNER_TEMP/before.toml"
+            before=$(grep -m1 -oE "$pattern" "$RUNNER_TEMP/before.toml" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)
+            after=$(grep -m1 -oE "$pattern" "$tool" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
+            if [ "$before" != "$after" ] && [ "$declared" != "$after" ]; then
+              echo "::error title=Written by another version::$tool moves vortex from ${before:-nothing} to $after, and $written still says $declared: run the tool again in this pull request."
+              status=1
+            else
+              echo "$tool: vortex ${before:-nothing} to $after, $written written by $declared"
+            fi
+          }
+          corpus=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["generator"]["vortex_version"])' \
+            tests/Vorticity.Conformance/corpus/manifest.json)
+          vectors=$(python3 -c 'import json, sys; print(json.loads(open(sys.argv[1]).readline())["vortex_version"])' \
+            tests/Vorticity.Conformance/row-vectors/vectors.jsonl)
+          check tools/conformance-gen/Cargo.toml '^vortex = "=[0-9.]+"' tests/Vorticity.Conformance/corpus/manifest.json "$corpus"
+          check tools/row-vectors/Cargo.toml '^vortex-row = .*tag = "[0-9.]+"' tests/Vorticity.Conformance/row-vectors/vectors.jsonl "$vectors"
+          exit $status
 
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:

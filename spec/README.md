@@ -8,7 +8,7 @@ these files, never from documentation prose and never from memory.
 They are Apache-2.0 licensed and remain the copyright of the Vortex contributors — see
 [NOTICE](../NOTICE).
 
-Pinned to tag **`0.95.0`**, matching the vortex pin in [`tools/conformance-gen/Cargo.toml`](../tools/conformance-gen/Cargo.toml). Moving one means moving both.
+Pinned to tag **`0.95.0`**, the version that wrote the conformance corpus, which `CorpusPinTests` holds it to: moving one means moving both. The corpus's version is the one its generator pins in [`tools/conformance-gen/Cargo.toml`](../tools/conformance-gen/Cargo.toml), and CI fails a pull request that moves that pin without writing the corpus again. The generator pins `0.97.0` since a dependency update moved it alone, before that check: the corpus and these files follow when the corpus is next written.
 
 | Vendored path | Upstream path up to `0.86.1` | Upstream path from `0.90.0` (`0.95.0` too), and on `develop` |
 |---|---|---|
