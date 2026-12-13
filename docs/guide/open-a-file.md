@@ -161,6 +161,11 @@ asked again its round trips.
 
 * A source handed to `OpenAsync` belongs to the file. Keep the bytes of a `MemorySegmentSource`
   alive until the file is disposed.
+* `session.OpenAsync(path)` may be blocked on, `GetAwaiter().GetResult()`, by a caller that cannot
+  await, such as a console's entry. The value tasks the library returns elsewhere, a scan's
+  enumerators or a store's reads, keep their frames for the process: they are awaited once, as a
+  `ValueTask` asks, and blocking on one before it ends throws `InvalidOperationException`. A caller
+  that must block on one takes `AsTask()` first.
 * Dispose the files before the session. Disposing a session while one of its files is open throws
   `InvalidOperationException`, naming the file.
 * Two files opened over the same path are two independent readers. Opened from a path in the same

@@ -212,6 +212,9 @@ clouds that speak its API, Azure and Cloud Storage are in the `Vorticity.ObjectS
   concurrent creations, run many times over, are the check.
 * `ReadAsync` writes into the caller's memory until it returns, so that memory must stay alive and
   untouched until the read completes, even when the caller gives up on it.
+* The reads of `FileObjectStore` keep their frames for the process, as the library's own reads do:
+  await each value task once. Blocking on one before it ends throws `InvalidOperationException`; a
+  caller that must block takes `AsTask()` first.
 
 ## Run it
 
