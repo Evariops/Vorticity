@@ -55,7 +55,12 @@ internal struct KeptAsyncMethodBuilder<TResult>
                 return new ValueTask<TResult>(frame, frame.Version);
             }
 
-            return _failure is { } failure ? ValueTask.FromException<TResult>(failure) : new ValueTask<TResult>(_result);
+            return _failure switch
+            {
+                null => new ValueTask<TResult>(_result),
+                OperationCanceledException cancelled => new CancelledCall<TResult>(cancelled).Typed,
+                { } failure => ValueTask.FromException<TResult>(failure),
+            };
         }
     }
 
@@ -69,7 +74,12 @@ internal struct KeptAsyncMethodBuilder<TResult>
                 return new ValueTask(frame, frame.Version);
             }
 
-            return _failure is { } failure ? ValueTask.FromException(failure) : ValueTask.CompletedTask;
+            return _failure switch
+            {
+                null => ValueTask.CompletedTask,
+                OperationCanceledException cancelled => new CancelledCall<TResult>(cancelled).Untyped,
+                { } failure => ValueTask.FromException(failure),
+            };
         }
     }
 
@@ -193,6 +203,38 @@ internal struct KeptAsyncMethodBuilder
         where TAwaiter : ICriticalNotifyCompletion
         where TStateMachine : IAsyncStateMachine =>
         _inner.AwaitUnsafeOnCompleted(ref awaiter, ref stateMachine);
+}
+
+/// <summary>
+/// A call that was cancelled before it suspended: canceled, as the runtime's builders end such a call and as a frame ends
+/// one cancelled after a wait, rather than faulted, its exception thrown as it was raised. Made on the cancellation alone.
+/// </summary>
+/// <typeparam name="TResult">The call's result.</typeparam>
+internal sealed class CancelledCall<TResult> : IValueTaskSource<TResult>, IValueTaskSource
+{
+    private ManualResetValueTaskSourceCore<TResult> _core;
+
+    /// <summary>A call ended by <paramref name="cancelled"/>.</summary>
+    internal CancelledCall(OperationCanceledException cancelled) => _core.SetException(cancelled);
+
+    /// <summary>The call, of its result.</summary>
+    internal ValueTask<TResult> Typed => new ValueTask<TResult>(this, _core.Version);
+
+    /// <summary>The call, of no result.</summary>
+    internal ValueTask Untyped => new ValueTask(this, _core.Version);
+
+    /// <inheritdoc/>
+    public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
+
+    /// <inheritdoc/>
+    public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
+        _core.OnCompleted(continuation, state, token, flags);
+
+    /// <inheritdoc/>
+    public TResult GetResult(short token) => _core.GetResult(token);
+
+    /// <inheritdoc/>
+    void IValueTaskSource.GetResult(short token) => _core.GetResult(token);
 }
 
 /// <summary>What the frames of every result share: how a wait resumes one.</summary>

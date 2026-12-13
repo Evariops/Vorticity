@@ -187,6 +187,52 @@ public sealed class KeptAsyncMethodBuilderTests
         }
     }
 
+    /// <summary>
+    /// A call cancelled before it suspends ends canceled, as one cancelled after a wait does and as the runtime's builders end
+    /// one, with or without a result: its exception is the one raised, and a task of it is canceled rather than faulted.
+    /// </summary>
+    [Fact]
+    public async Task ACancellationEndsTheCallCanceledBeforeOrAfterAWait()
+    {
+        using CancellationTokenSource source = new CancellationTokenSource();
+        await source.CancelAsync();
+        OperationCanceledException raised = new OperationCanceledException("given up", source.Token);
+
+        ValueTask<int> early = Cancelled(null, raised);
+        Assert.True(early.IsCanceled);
+        Assert.Same(raised, await Assert.ThrowsAsync<OperationCanceledException>(async () => await early));
+        Assert.True(Cancelled(null, raised).AsTask().IsCanceled);
+
+        ValueTask none = CancelledNothing(raised);
+        Assert.True(none.IsCanceled);
+        Assert.Same(raised, await Assert.ThrowsAsync<OperationCanceledException>(async () => await none));
+
+        Gate gate = new();
+        ValueTask<int> late = Cancelled(gate, raised);
+        Assert.False(late.IsCompleted);
+        await Task.Run(gate.Open, TestContext.Current.CancellationToken);
+        Assert.True(late.IsCanceled);
+        Assert.Same(raised, await Assert.ThrowsAsync<OperationCanceledException>(async () => await late));
+    }
+
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
+    private static async ValueTask<int> Cancelled(Gate? gate, OperationCanceledException cancelled)
+    {
+        if (gate is not null)
+        {
+            await gate.WaitAsync();
+        }
+
+        throw cancelled;
+    }
+
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder))]
+    private static async ValueTask CancelledNothing(OperationCanceledException cancelled)
+    {
+        await Task.CompletedTask;
+        throw cancelled;
+    }
+
     [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder))]
     private static async ValueTask Leaving() => await Lanes.Leave();
 
