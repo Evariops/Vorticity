@@ -713,14 +713,14 @@ internal ref struct PrefixList
         CanonicalNode canonical = arena.GetNode(list);
         if (canonical.Kind != CanonicalKind.ListView)
         {
-            throw new VortexSchemaException($"A prefix group's key is a list; this column decodes to {canonical.Kind}.");
+            throw new VortexSchemaException($"A key of lists reads a list column; this column decodes to {canonical.Kind}.");
         }
 
         int elements = EncodedForms.Canonical(arena, canonical.ElementsIndex);
         CanonicalKind kind = arena.RecordRef(elements).Kind;
         return kind is CanonicalKind.VarBinView or CanonicalKind.Primitive
             ? (list, elements)
-            : throw new VortexSchemaException($"A prefix group's lists hold text, binary or numbers; this one holds {kind}.");
+            : throw new VortexSchemaException($"A key's lists hold text, binary or numbers; this one holds {kind}.");
     }
 
     internal PrefixList(CanonicalArena arena, int node)
@@ -729,7 +729,7 @@ internal ref struct PrefixList
         CanonicalNode canonical = arena.GetNode(list);
         if (canonical.Kind != CanonicalKind.ListView)
         {
-            throw new VortexSchemaException($"A prefix group's key is a list; this column decodes to {canonical.Kind}.");
+            throw new VortexSchemaException($"A key of lists reads a list column; this column decodes to {canonical.Kind}.");
         }
 
         _validity = ArenaWords.Validity(arena, list);
@@ -754,7 +754,7 @@ internal ref struct PrefixList
         }
         else
         {
-            throw new VortexSchemaException($"A prefix group's lists hold text, binary or numbers; this one holds {values.Kind}.");
+            throw new VortexSchemaException($"A key's lists hold text, binary or numbers; this one holds {values.Kind}.");
         }
     }
 
