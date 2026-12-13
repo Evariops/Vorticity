@@ -316,8 +316,9 @@ public sealed class LocalFileSourceTests
     public async Task AReadTheCacheHoldsEndsInTheCallOnLinux()
     {
         // Linux serves what its page cache holds without waiting for the device (preadv2, RWF_NOWAIT): the read ends
-        // on the caller's thread, with no asynchronous read. Elsewhere every read is one, and the
-        // bytes are the same.
+        // on the caller's thread, with no asynchronous read. A file system in memory, a tmpfs /tmp as recent
+        // distributions mount it, refuses the flag, and its files are read as any file elsewhere: every read the
+        // asynchronous one, and the bytes are the same.
         const int length = 1 << 20;
         byte[] content = Pattern(length);
         using TempFile file = new TempFile(content);
@@ -337,8 +338,9 @@ public sealed class LocalFileSourceTests
         using SegmentOwner owner = await read;
         Assert.True(owner.Buffer.Span.SequenceEqual(content.AsSpan(4_096, 64 * 1024)));
 
-        // The test files lie on a system that takes such reads wherever the suite runs on Linux.
-        Assert.Equal(OperatingSystem.IsLinux(), source.ReadsWithoutWaiting);
+        // A disk's file system takes such reads on Linux; one in memory refuses them, for its files alone.
+        bool inMemory = Vorticity.Aggregating.GroupCore.InMemory(System.IO.Path.GetDirectoryName(file.Path_)!);
+        Assert.Equal(OperatingSystem.IsLinux() && !inMemory, source.ReadsWithoutWaiting);
     }
 
     [Fact]
