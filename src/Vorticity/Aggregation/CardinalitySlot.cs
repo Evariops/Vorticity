@@ -569,7 +569,7 @@ internal sealed class BytesCardinalitySlot : CardinalitySlot
         }
     }
 
-    private readonly struct Sink(BytesCardinalitySlot slot) : IBytesSink
+    private readonly struct Sink(BytesCardinalitySlot slot) : IIdempotentBytesSink
     {
         public void Take(int group, ReadOnlySpan<byte> value) => slot.Add(group, Hash(value));
     }

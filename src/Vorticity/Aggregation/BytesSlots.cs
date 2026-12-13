@@ -56,6 +56,15 @@ internal interface IBytesSink
     void Take(int group, ReadOnlySpan<byte> value);
 }
 
+/// <summary>
+/// A sink that takes a value of a group handed over again as once: an extreme, a distinct count, a cardinality. What a
+/// walk of a dictionary's rows asks (<see cref="BytesWalk.Rows"/>), which forgets the pairs of a group and a code it handed
+/// over and hands them over again (<see cref="SeenPairs"/>): a sink that counted each value it took would count wrong.
+/// </summary>
+internal interface IIdempotentBytesSink : IBytesSink
+{
+}
+
 /// <summary>The values of a text or binary block handed to a sink in the form the block arrives in: once per constant, per run, per distinct code, or per row.</summary>
 internal static class BytesWalk
 {
@@ -173,7 +182,7 @@ internal static class BytesWalk
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static void Coded<TSink>(ref TSink sink, in BatchInput input, ReadOnlySpan<int> groups, ref MaskCache mask, ref SeenPairs seen)
-        where TSink : struct, IBytesSink
+        where TSink : struct, IIdempotentBytesSink
     {
         CanonicalArena arena = input.Arena;
         int node = input.Node;
@@ -207,7 +216,7 @@ internal static class BytesWalk
     /// code met again are passed over (<see cref="Coded"/>).
     /// </summary>
     internal static void Rows<TSink>(ref TSink sink, in BatchInput input, ReadOnlySpan<int> groups, ref MaskCache mask, ref SeenPairs seen)
-        where TSink : struct, IBytesSink
+        where TSink : struct, IIdempotentBytesSink
     {
         CanonicalArena arena = input.Arena;
         int node = input.Node;
@@ -651,7 +660,7 @@ internal sealed class BytesExtremeSlot<TResult> : AggregateSlot<TResult>, IBytes
     /// <summary>The bytes a value of <paramref name="length"/> takes in a page: whole words, so that a value a little longer still fits.</summary>
     private static int RoomOf(int length) => (length + 7) & ~7;
 
-    private readonly struct Sink : IBytesSink
+    private readonly struct Sink : IIdempotentBytesSink
     {
         private readonly BytesExtremeSlot<TResult> _slot;
 
@@ -1058,7 +1067,7 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
         return added;
     }
 
-    private readonly struct Sink : IBytesSink
+    private readonly struct Sink : IIdempotentBytesSink
     {
         private readonly BytesDistinctSlot _slot;
 
