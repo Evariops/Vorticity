@@ -116,7 +116,7 @@ internal sealed class PrefixTable
     }
 
     /// <summary>Folds a row of <paramref name="values"/> into the rows that end at <paramref name="node"/>, and nothing else.</summary>
-    internal void FoldEnding(int node, ReadOnlySpan<long> values)
+    internal void FoldEnding(int node, ReadOnlySpan<Int128> values)
     {
         _endingRows[node]++;
         Span<Int128> ending = EndingSums(node);
@@ -195,27 +195,6 @@ internal sealed class PrefixTable
             }
 
             slot = (slot + 1) & mask;
-        }
-    }
-
-    /// <summary>Folds a row of <paramref name="values"/>, one a measure, into the node; and into its ending when <paramref name="ends"/>.</summary>
-    internal void Fold(int node, ReadOnlySpan<long> values, bool ends)
-    {
-        _rows[node]++;
-        Span<Int128> sums = Sums(node);
-        for (int m = 0; m < sums.Length; m++)
-        {
-            sums[m] += values[m];
-        }
-
-        if (ends)
-        {
-            _endingRows[node]++;
-            Span<Int128> ending = EndingSums(node);
-            for (int m = 0; m < ending.Length; m++)
-            {
-                ending[m] += values[m];
-            }
         }
     }
 
@@ -483,7 +462,7 @@ internal sealed class PathStack(int measures)
     }
 
     /// <summary>A row through every open level: added to the deepest, which hands it up as it closes.</summary>
-    internal void Add(ReadOnlySpan<long> values)
+    internal void Add(ReadOnlySpan<Int128> values)
     {
         int level = Levels - 1;
         _rows[level]++;

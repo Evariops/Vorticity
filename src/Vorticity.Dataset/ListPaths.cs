@@ -20,6 +20,10 @@ namespace Vorticity.Dataset;
 /// A list is a hierarchy only when the application says so: labels are a set, a stack is a path. The emitter's columns are
 /// those a question fixes, a service and a type of profile say, so that a tree holds one emitter's rows and no other's.
 /// </para>
+/// <para>
+/// The paths never refuse a row. An object that holds a row whose lists walked together differ in length, or whose trees
+/// its writer's memory refuses, keeps no paths of them, and is read as rows; the object itself is written as any other.
+/// </para>
 /// </remarks>
 public sealed record ListPaths
 {

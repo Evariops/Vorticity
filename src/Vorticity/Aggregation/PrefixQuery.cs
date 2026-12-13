@@ -20,7 +20,8 @@ namespace Vorticity.Aggregating;
 /// <summary>What a prefix group's aggregate counts: the rows or a measure's sum, over the rows through the prefix or those that end at it.</summary>
 /// <param name="Measure">The measure summed, -1 for a count of rows.</param>
 /// <param name="Ending">Whether it reads the rows whose lists end at the prefix.</param>
-internal readonly record struct PrefixAggregate(int Measure, bool Ending);
+/// <param name="Unsigned">Whether it is the sum of an unsigned column, delivered as an unsigned long, as a group by sums one.</param>
+internal readonly record struct PrefixAggregate(int Measure, bool Ending, bool Unsigned = false);
 
 /// <summary>The order of a prefix scan's groups: by an aggregate, ties broken by the prefixes from the root, the shorter first.</summary>
 /// <param name="Aggregate">The aggregate the groups are in the order of.</param>
@@ -191,7 +192,8 @@ internal sealed class PrefixQuery : ResultQuery
             return new PrefixAggregate(-1, ending);
         }
 
-        if (aggregate.Kind == AggregateKind.Sum && node is AggregateNode<long> && aggregate.Input is { Kind: StorageKind.Primitive } input && input.PType.IsInteger())
+        if (aggregate.Kind == AggregateKind.Sum && aggregate.Input is { Kind: StorageKind.Primitive } input && input.PType.IsInteger()
+            && (node is AggregateNode<long> || (node is AggregateNode<ulong> && input.PType.IsUnsignedInteger())))
         {
             int at = measures.FindIndex(m => m.Is(input));
             if (at < 0)
@@ -200,17 +202,20 @@ internal sealed class PrefixQuery : ResultQuery
                 measures.Add(input);
             }
 
-            return new PrefixAggregate(at, ending);
+            return new PrefixAggregate(at, ending, Unsigned: node is AggregateNode<ulong>);
         }
 
         throw new NotSupportedException(
-            $"'{node}' is not an aggregate a prefix group answers: it counts its rows and sums integer columns as a long, over the rows through the prefix or those that end at it.");
+            $"'{node}' is not an aggregate a prefix group answers: it counts its rows and sums integer columns, a signed one's as a long and an unsigned one's as an unsigned long, over the rows through the prefix or those that end at it.");
     }
 
     private static InvalidOperationException NotAggregate(string what) =>
         new InvalidOperationException($"'{what}' is neither the group's key nor an aggregate of it.");
 
-    /// <summary>The result's columns as a tuple's elements are named: each list of the key of its column's type, each aggregate a long.</summary>
+    /// <summary>
+    /// The result's columns as a tuple's elements are named: each list of the key of its column's type, each aggregate a long,
+    /// the sum of an unsigned column an unsigned long.
+    /// </summary>
     private VortexSchema Natural()
     {
         VortexField[] fields = new VortexField[_nodes.Length];
@@ -218,13 +223,16 @@ internal sealed class PrefixQuery : ResultQuery
         {
             fields[i] = _nodes[i] is IKeyNode key
                 ? new VortexField(TupleNames.Item(i), _lists[key.Component].Type.NonNullable)
-                : new VortexField(TupleNames.Item(i), VortexType.Int64);
+                : new VortexField(TupleNames.Item(i), _elements[i].Unsigned ? VortexType.UInt64 : VortexType.Int64);
         }
 
         return VortexSchema.Create(fields);
     }
 
-    /// <summary>The value of <paramref name="aggregate"/> for <paramref name="node"/> of <paramref name="table"/>.</summary>
+    /// <summary>
+    /// The value of <paramref name="aggregate"/> for <paramref name="node"/> of <paramref name="table"/>: the bits of an unsigned
+    /// long for the sum of an unsigned column, which its column holds as they are.
+    /// </summary>
     private static long Value(PrefixTable table, int node, PrefixAggregate aggregate)
     {
         if (aggregate.Measure < 0)
@@ -233,6 +241,13 @@ internal sealed class PrefixQuery : ResultQuery
         }
 
         Int128 sum = aggregate.Ending ? table.EndingSums(node)[aggregate.Measure] : table.Sums(node)[aggregate.Measure];
+        if (aggregate.Unsigned)
+        {
+            return sum >= 0 && sum <= ulong.MaxValue
+                ? unchecked((long)(ulong)sum)
+                : throw new OverflowException($"A prefix group's sum of {sum} passes an unsigned 64-bit integer.");
+        }
+
         return sum >= long.MinValue && sum <= long.MaxValue
             ? (long)sum
             : throw new OverflowException($"A prefix group's sum of {sum} passes a 64-bit integer.");
@@ -480,10 +495,10 @@ internal sealed class PrefixQuery : ResultQuery
         }
     }
 
-    /// <summary>What a lane folds its batches with: the measures of a batch widened to 64 bits, and the bytes of an element of the path.</summary>
+    /// <summary>What a lane folds its batches with: the measures of a batch widened to 128 bits, and the bytes of an element of the path.</summary>
     private sealed class Folder(PrefixQuery query)
     {
-        private ScratchBlock<long> _values;
+        private ScratchBlock<Int128> _values;
         private ScratchBlock<byte> _composed;
 
         // The row of the batch folded last, its lists, and its path's levels, which the next row takes up as far as their
@@ -511,11 +526,11 @@ internal sealed class PrefixQuery : ResultQuery
             PrefixList second = lists.Length > 1 ? new PrefixList(arena, FilterEvaluator.Resolve(arena, batch.RootIndex, lists[1].Field, rows)) : default;
             PrefixList third = lists.Length > 2 ? new PrefixList(arena, FilterEvaluator.Resolve(arena, batch.RootIndex, lists[2].Field, rows)) : default;
 
-            // The measures, each widened to 64 bits once a batch, row by row, a null as nothing added.
+            // The measures, each widened to 128 bits once a batch, row by row, a null as nothing added.
             ColumnShape[] measures = query._measures;
             int width = measures.Length;
             Scratch.Grow(ref _values, Math.Max(1, rows * width));
-            Span<long> values = _values.AsSpan(0, Math.Max(1, rows * width));
+            Span<Int128> values = _values.AsSpan(0, Math.Max(1, rows * width));
             for (int m = 0; m < width; m++)
             {
                 Measure(arena, FilterEvaluator.Resolve(arena, batch.RootIndex, measures[m].Field, rows), measures[m].PType, values, m, width, rows);
@@ -541,7 +556,7 @@ internal sealed class PrefixQuery : ResultQuery
         }
 
         private void FoldRow(
-            PrefixTable table, PathStack stack, ReadOnlySpan<long> values, (int Start, int Count) range0, (int Start, int Count) range1,
+            PrefixTable table, PathStack stack, ReadOnlySpan<Int128> values, (int Start, int Count) range0, (int Start, int Count) range1,
             (int Start, int Count) range2, in PrefixList first, in PrefixList second, in PrefixList third, int lists)
         {
             int count = range0.Count;
@@ -609,8 +624,12 @@ internal sealed class PrefixQuery : ResultQuery
         }
     }
 
-    /// <summary>Widens measure <paramref name="m"/> of every row to 64 bits into its place of <paramref name="into"/>, a null as 0.</summary>
-    internal static void Measure(CanonicalArena arena, int node, PType ptype, Span<long> into, int m, int width, int rows)
+    /// <summary>
+    /// Widens measure <paramref name="m"/> of every row into its place of <paramref name="into"/>, a null as 0: to 128 bits,
+    /// where the sums are kept, so that every integer type, an unsigned 64-bit value past the signed range included, adds
+    /// exactly.
+    /// </summary>
+    internal static void Measure(CanonicalArena arena, int node, PType ptype, Span<Int128> into, int m, int width, int rows)
     {
         int canonical = EncodedForms.Canonical(arena, node);
         ReadOnlySpan<ulong> validity = ArenaWords.Validity(arena, canonical);
@@ -628,14 +647,14 @@ internal sealed class PrefixQuery : ResultQuery
         }
     }
 
-    private static void Widen<T>(ReadOnlySpan<byte> bytes, ReadOnlySpan<ulong> validity, Span<long> into, int m, int width, int rows)
+    private static void Widen<T>(ReadOnlySpan<byte> bytes, ReadOnlySpan<ulong> validity, Span<Int128> into, int m, int width, int rows)
         where T : unmanaged, IBinaryInteger<T>
     {
         ReadOnlySpan<T> values = MemoryMarshal.Cast<byte, T>(bytes)[..rows];
         for (int r = 0; r < rows; r++)
         {
             bool valid = validity.IsEmpty || ((validity[r >> 6] >> (r & 63)) & 1) != 0;
-            into[(r * width) + m] = valid ? long.CreateChecked(values[r]) : 0;
+            into[(r * width) + m] = valid ? Int128.CreateTruncating(values[r]) : Int128.Zero;
         }
     }
 
@@ -727,9 +746,11 @@ internal sealed class PrefixQuery : ResultQuery
                 depths[node] = depths[table.Parent(node)] + 1;
             }
 
+            // An unsigned sum's bits with the sign flipped, which orders as a long as the sum does as an unsigned one.
+            long flip = _orderAggregate.Unsigned ? long.MinValue : 0;
             foreach (int node in nodes)
             {
-                values[node] = Value(table, node, _orderAggregate);
+                values[node] = Value(table, node, _orderAggregate) ^ flip;
             }
 
             nodes.Sort(new NodeOrder(table, values, depths, _order!.Descending, order));
