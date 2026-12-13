@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Aggregating;
+using Vorticity.Arrays;
 using Vorticity.Expressions;
 using Vorticity.Indexes;
 using Vorticity.Scanning;
@@ -18,7 +19,8 @@ internal sealed partial class DatasetScanSource : IPathsCapability
 
     /// <summary>
     /// The trees of the objects that answer a group by prefixes of one emitter whole: the filter names the emitter by an
-    /// equality on each of its columns, and the object's summaries prove the rest true over its every row; no delete marked
+    /// equality on each of its columns, and the object's summaries prove the rest true over its every row, an equality on a
+    /// column that is not one of the emitter's among the rest; no delete marked
     /// a row of it; its columns are the version's in their places; and it keeps the paths of the question's lists from its
     /// end with every measure it sums. Such an object whose paths name no such emitter holds no row of it: it answers with
     /// no tree. One whose emitter's tree left out a node is read as rows, as any other.
@@ -30,16 +32,18 @@ internal sealed partial class DatasetScanSource : IPathsCapability
             return null;
         }
 
-        // The equalities that may name an emitter, by the column they fix; the rest, which an object's summaries prove.
+        // The equalities that may name an emitter, by the column they fix; the rest, which an object's summaries prove. Which
+        // columns name the emitter is known once an object's paths are read: an equality its key does not read is proven
+        // with the rest (Unkeyed), or the filter would lose it.
         DType schema = _version.Schema.DType;
         List<VortexExpr> conjuncts = [];
         GroupPredicates.Conjuncts(filter, conjuncts);
-        Dictionary<int, FilterLiteral> fixes = [];
+        Dictionary<int, Fix> fixes = [];
         List<VortexExpr> rest = [];
         foreach (VortexExpr conjunct in conjuncts)
         {
             if (conjunct is ComparisonExpr { Field: ColumnFieldExpr column, Op: ComparisonOp.Equal } equality
-                && schema.IndexOfField(column.Path) is int field and >= 0 && fixes.TryAdd(field, equality.Value))
+                && schema.IndexOfField(column.Path) is int field and >= 0 && fixes.TryAdd(field, new Fix(equality.Value, conjunct)))
             {
                 continue;
             }
@@ -54,12 +58,13 @@ internal sealed partial class DatasetScanSource : IPathsCapability
 
         SummaryPruner? others = GroupPredicates.And(null, rest) is { } left ? new SummaryPruner(left) : null;
         SummaryPruner pruner = new SummaryPruner(filter);
+        Unkeyed unkeyed = new Unkeyed(fixes);
         List<PathAnswered> trees = [];
         List<RowRange> rows = [];
 
         // The rollups that answer, of the highest rank first, none covering another's objects: each in place of every object
         // it covers, which the walk below passes over.
-        List<RollupEntry> chosen = await RollupsAsync(question, schema, fixes, pruner, others, trees, counters, cancellationToken).ConfigureAwait(false);
+        List<RollupEntry> chosen = await RollupsAsync(question, schema, fixes, unkeyed, pruner, others, trees, counters, cancellationToken).ConfigureAwait(false);
         await foreach (PositionedObject held in _version.WalkAsync(pruner, 0, long.MaxValue, null, cancellationToken).ConfigureAwait(false))
         {
             ObjectEntry entry = held.Entry;
@@ -69,19 +74,21 @@ internal sealed partial class DatasetScanSource : IPathsCapability
                 continue;
             }
 
-            if (entry.HasDeletions || entry.Contents is not { DirectoryRegion: not null } || !_version.Schema.Holds(entry)
-                || (others is not null && !others.MustMatch(held.Summaries(_version.Schema.Key).Columns, entry.PhysicalRows)))
+            if (entry.HasDeletions || entry.Contents is not { DirectoryRegion: not null } || !_version.Schema.Holds(entry))
             {
                 continue;
             }
 
-            if (await _dataset.ReadPathCountsAsync(entry, question.Lists[0], cancellationToken, counters).ConfigureAwait(false) is not { } counts
-                || !Answers(counts, question, out int[] measureOf) || Key(counts, schema, fixes) is not { } key)
+            IReadOnlyList<ColumnSummary> summaries = held.Summaries(_version.Schema.Key).Columns;
+            if ((others is not null && !others.MustMatch(summaries, entry.PhysicalRows))
+                || await _dataset.ReadPathCountsAsync(entry, question.Lists[0], cancellationToken, counters).ConfigureAwait(false) is not { } counts
+                || !Answers(counts, question, out int[] measureOf) || !TryKey(counts, schema, fixes, out byte[]? key)
+                || (unkeyed.Of(counts) is { } proven && !proven.MustMatch(summaries, entry.PhysicalRows)))
             {
                 continue;
             }
 
-            int emitter = counts.Find(key);
+            int emitter = key is null ? -1 : counts.Find(key);
             if (emitter >= 0 && !counts.IsComplete(emitter))
             {
                 continue;
@@ -106,7 +113,7 @@ internal sealed partial class DatasetScanSource : IPathsCapability
     /// no commit changed since, a commit that changes one taking the rollup away.
     /// </summary>
     private async ValueTask<List<RollupEntry>> RollupsAsync(
-        PathQuestion question, DType schema, Dictionary<int, FilterLiteral> fixes, SummaryPruner pruner, SummaryPruner? others,
+        PathQuestion question, DType schema, Dictionary<int, Fix> fixes, Unkeyed unkeyed, SummaryPruner pruner, SummaryPruner? others,
         List<PathAnswered> trees, ScanCounters counters, CancellationToken cancellationToken)
     {
         List<RollupEntry> chosen = [];
@@ -124,12 +131,13 @@ internal sealed partial class DatasetScanSource : IPathsCapability
             }
 
             if (await _dataset.ReadRollupPathsAsync(rollup, question.Lists[0], counters, cancellationToken).ConfigureAwait(false) is not { } counts
-                || !Answers(counts, question, out int[] measureOf) || Key(counts, schema, fixes) is not { } key)
+                || !Answers(counts, question, out int[] measureOf) || !TryKey(counts, schema, fixes, out byte[]? key)
+                || (unkeyed.Of(counts) is { } proven && !proven.MustMatch(rollup.Summaries.Columns, rollup.Rows)))
             {
                 continue;
             }
 
-            int emitter = counts.Find(key);
+            int emitter = key is null ? -1 : counts.Find(key);
             if (emitter >= 0 && !counts.IsComplete(emitter))
             {
                 continue;
@@ -198,21 +206,25 @@ internal sealed partial class DatasetScanSource : IPathsCapability
 
     /// <summary>
     /// The emitter the equalities name, composed as the writer composes it: each of the paths' emitter columns' value, its
-    /// validity, its length and its bytes, text and binary as they are, an integer at its column's width; null when an
-    /// emitter column is not fixed, or by a value of another kind.
+    /// validity, its length and its bytes, text and binary as they are, an integer at its column's width. False when an
+    /// emitter column is not fixed, or by a value of another kind: the object is read as rows. True with no key when an
+    /// integer lies outside its column's type, which no row holds: no emitter, and the object answers with nothing.
     /// </summary>
-    private static byte[]? Key(PathCounts counts, DType schema, Dictionary<int, FilterLiteral> fixes)
+    private static bool TryKey(PathCounts counts, DType schema, Dictionary<int, Fix> fixes, out byte[]? key)
     {
-        List<byte> key = [];
+        key = null;
+        List<byte> composed = [];
         Span<byte> number = stackalloc byte[sizeof(ulong)];
         Span<byte> length = stackalloc byte[sizeof(int)];
+        bool held = true;
         foreach (int field in counts.ByFields)
         {
-            if (!fixes.TryGetValue(field, out FilterLiteral value) || field >= schema.FieldCount)
+            if (!fixes.TryGetValue(field, out Fix fix) || field >= schema.FieldCount)
             {
-                return null;
+                return false;
             }
 
+            FilterLiteral value = fix.Value;
             DType type = schema.GetField(field);
             scoped ReadOnlySpan<byte> bytes;
             if (type.Kind is DTypeKind.Utf8 or DTypeKind.Binary && value.Kind == FilterLiteralKind.Bytes)
@@ -221,20 +233,60 @@ internal sealed partial class DatasetScanSource : IPathsCapability
             }
             else if (type.Kind == DTypeKind.Primitive && type.PType.IsInteger() && value.Kind is FilterLiteralKind.Signed or FilterLiteralKind.Unsigned)
             {
+                // Cut to the column's width, a value past its type would name another one: 300 the 44 of a byte column.
+                held &= value.Kind == FilterLiteralKind.Signed
+                    ? TypedScalarReader.FitsSigned(value.SignedValue, type.PType)
+                    : TypedScalarReader.FitsUnsigned(value.UnsignedValue, type.PType);
                 BinaryPrimitives.WriteUInt64LittleEndian(number, value.Kind == FilterLiteralKind.Signed ? unchecked((ulong)value.SignedValue) : value.UnsignedValue);
                 bytes = number[..type.PType.ByteWidth()];
             }
             else
             {
-                return null;
+                return false;
             }
 
             BinaryPrimitives.WriteInt32LittleEndian(length, bytes.Length);
-            key.Add(1);
-            key.AddRange(length);
-            key.AddRange(bytes);
+            composed.Add(1);
+            composed.AddRange(length);
+            composed.AddRange(bytes);
         }
 
-        return [.. key];
+        key = held ? [.. composed] : null;
+        return true;
+    }
+
+    /// <summary>An equality of the filter that may name an emitter: the value it fixes its column to, and the conjunct itself.</summary>
+    private readonly record struct Fix(FilterLiteral Value, VortexExpr Conjunct);
+
+    /// <summary>
+    /// The equalities an emitter's key does not read, on a column that is not one of its paths' emitter columns, as a pruner
+    /// the summaries must prove true over every row, as they prove the rest of the filter; null when the key reads them all.
+    /// The last set of emitter columns is kept with its pruner, since the objects of one declaration share it.
+    /// </summary>
+    private sealed class Unkeyed(Dictionary<int, Fix> fixes)
+    {
+        private int[]? _by;
+        private SummaryPruner? _pruner;
+
+        internal SummaryPruner? Of(PathCounts counts)
+        {
+            if (_by is not null && _by.AsSpan().SequenceEqual(counts.ByFields))
+            {
+                return _pruner;
+            }
+
+            List<VortexExpr> left = [];
+            foreach ((int field, Fix fix) in fixes)
+            {
+                if (Array.IndexOf(counts.ByFields, field) < 0)
+                {
+                    left.Add(fix.Conjunct);
+                }
+            }
+
+            _by = counts.ByFields;
+            _pruner = GroupPredicates.And(null, left) is { } and ? new SummaryPruner(and) : null;
+            return _pruner;
+        }
     }
 }
