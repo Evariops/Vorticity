@@ -140,7 +140,12 @@ next read with a `VortexFormatException` rather than mixing two objects.
 
 A file written to a location appears whole when its writer completes, or not at all, and replaces the
 object that was there, as a file written to a path replaces it. A writer given up cancels its upload
-at once, parts in flight included, and aborts it.
+at once, parts in flight included, and aborts it. The abort is sent under a deadline of its own, 30
+seconds, rather than under the caller's token, which has given up already: a dataset's append or
+compaction cancelled while its object streams to the store waits for that put to end, its upload
+aborted, before its cancellation ends, and disposing a store waits, up to that deadline each, for
+the aborts still in flight. Over a store of your own (`IObjectStore`), the wait lasts until its
+`PutAsync` ends, which it must do once its content pipe fails.
 
 A file at a location is not appended to: an object cannot grow, so `session.OpenWriterAsync(location)`
 throws a `NotSupportedException`. Write the file again, or keep rows that keep coming in a dataset,

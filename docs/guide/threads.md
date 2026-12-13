@@ -309,6 +309,10 @@ an `await`. Do the columnar work, then await what you need, then let the loop mo
   spills only keeps a tenth of that free space, and a large one can get its pod evicted. Give its
   sessions a `ScratchBudget` under the pod's limit, minus whatever else the pod writes: a query that
   would exceed it then fails with `VortexMemoryException` instead, and its files are removed.
+* A scratch directory may be shared by processes, but a file there a day old is taken as left by a
+  process that died. The first run of a sort deletes the runs written a day ago or more, whatever
+  process wrote them, and a compaction does the same with the inputs copied for its jobs: a process
+  whose sorts or jobs last longer than a day needs a directory of its own.
 
 The contracts are described in
 [the concurrency design](../design/09-contracts.md#1-concurrency-and-thread-safety) and

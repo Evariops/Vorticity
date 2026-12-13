@@ -114,6 +114,9 @@ explicitly. A file whose tail was torn by a crash is a different case, covered i
   later call takes its own.
 * A scan is single-use, cancelled or not. Build another one to start again.
 * Cancelling does not dispose the file, the cursor or the writer. `await using` still does that.
+* A read of a local file that the system is making is not cancelled: the token stops the work
+  between reads. A cancelled question over a slow network mount waits for the reads it has in
+  flight, where an object store's requests, which the token cancels, end at once.
 * A writer that gave its file up is only disposed, which abandons the file: write it again with a new
   writer. Up to version 0.15, it took the calls after the failure, and could complete a file without
   the chunks the failure had let go.
