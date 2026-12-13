@@ -150,13 +150,19 @@ internal sealed class LaneCrew
         }
     }
 
-    /// <summary>A lane was given back while the crew wanted one: a loop wakes on it when work is queued.</summary>
-    internal void LaneFreed()
+    /// <summary>
+    /// A lane was given back while the crew wanted one: a loop wakes on it when work is queued. False when none is, its owner
+    /// having taken its work back meanwhile: the lane is the next crew's.
+    /// </summary>
+    internal bool LaneFreed()
     {
-        if (Volatile.Read(ref _queued) > 0)
+        if (Volatile.Read(ref _queued) == 0)
         {
-            Wake(1);
+            return false;
         }
+
+        Wake(1);
+        return true;
     }
 
     /// <summary>

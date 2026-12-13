@@ -211,30 +211,39 @@ internal sealed class LaneBudget
     /// <summary>A loop gave its lane to a waiter at a claim's end, for <see cref="Yields"/>.</summary>
     internal void NoteYield() => Interlocked.Increment(ref _yields);
 
-    /// <summary>Calls the crew that wanted a lane first, which wakes a loop on the lane given back, or wants it again.</summary>
+    /// <summary>
+    /// Calls the crew that wanted a lane first, which wakes a loop on the lane given back, or wants it again; past those that
+    /// have nothing queued now, their owners having taken their work back, while the lane is still free.
+    /// </summary>
     private void CallWanting()
     {
-        LaneCrew? crew;
-        lock (_wantGate)
+        while (true)
         {
-            crew = _firstWanting;
-            if (crew is null)
+            LaneCrew? crew;
+            lock (_wantGate)
+            {
+                crew = _firstWanting;
+                if (crew is null)
+                {
+                    return;
+                }
+
+                _firstWanting = crew.NextWanting;
+                if (_firstWanting is null)
+                {
+                    _lastWanting = null;
+                }
+
+                crew.Wanting = false;
+                crew.NextWanting = null;
+                _wanting--;
+            }
+
+            if (crew.LaneFreed() || _free.CurrentCount == 0)
             {
                 return;
             }
-
-            _firstWanting = crew.NextWanting;
-            if (_firstWanting is null)
-            {
-                _lastWanting = null;
-            }
-
-            crew.Wanting = false;
-            crew.NextWanting = null;
-            _wanting--;
         }
-
-        crew.LaneFreed();
     }
 
     /// <summary>Takes a lane free now, without waiting: false when none is.</summary>
