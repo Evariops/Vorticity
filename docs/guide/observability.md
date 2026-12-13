@@ -159,6 +159,19 @@ An out-of-memory is never let go, and a cancellation the work asked for is never
 
 The stores add `vortex.store.uploads_left`, the uploads in parts a put gave up and could not abort, or may have started without learning it: their parts are billed until the bucket's lifecycle rule takes them.
 
+### The failures that end the process
+
+Two failures end the process with `Environment.FailFast` rather than with an exception: the upkeep
+of what no session owns, such as a synopsis cache's writes or memory given back to the system,
+throwing past what it handles, and a claim of a crew's work, which the writers and the reads of
+Parquet files run on their lanes, throwing against its contract. Both are bugs of the library, and either leaves state
+that nothing would release, a budget's turn held for good or a lane short. `AppDomain.UnhandledException`
+is not raised and nothing the host registered for the way out runs, so a host that flushes its logs
+as it ends does not get to. The runtime writes the message and the stack to the standard error, and
+on Windows to the event log; with crash dumps enabled (`DOTNET_DbgEnableMiniDump=1`), the dump is
+taken at the fault. Up to version 0.15, both ran on threads of the pool, where an exception ended the
+process too, but through `AppDomain.UnhandledException`.
+
 ### The memory
 
 The memory the library holds is on the same meter as gauges, read when a listener collects, one per sort of memory:
