@@ -25,3 +25,5 @@ Vorticity.Tests.Buffers.BlocksKeptTests               # also a 2 GiB block the m
 # A class whose case holds on another platform only.
 Vorticity.Tests.IO.NativeFileTests                    # Windows runs a handle's reads one at a time
 Vorticity.Tests.IO.MappedFileCacheTests               # a platform that tells one file from another
+Vorticity.Tests.IO.SegmentSourceFailureTests.A_path_that_cannot_be_read_positionally_is_closed_as_it_is_refused   # Windows opens no named pipe by path
+Vorticity.Tests.IO.MapFilesTests.AFileCutShortUnderAScanFailsTheReadNotTheProcess   # Windows' share mode keeps a writer out of a file a reader holds
