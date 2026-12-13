@@ -13,9 +13,11 @@ namespace Vorticity.Sealing;
 /// <remarks>
 /// <para>
 /// Every key handed out is lent under the cache's lock: the holder disposes it once it has derived
-/// what it needs, and a key the cache let go is wiped when its last holder does. A key not lent yet is
-/// never let go, so no holder can be lent a key already wiped. A session disposed wipes what it holds,
-/// and a key it was still waiting for is wiped as it arrives, by the flow that asked the keyring.
+/// what it needs, and a key the cache let go is wiped when its last holder does. A key on its way, or
+/// one a caller still waits to be lent, is never let go, so no holder can be lent a key already wiped;
+/// one that arrived for callers who all gave up waiting goes past the bounds as a key lent does. A
+/// session disposed wipes what it holds, and a key it was still waiting for is wiped as it arrives, by
+/// the flow that asked the keyring.
 /// </para>
 /// <para>
 /// The cache keeps at most <see cref="MaxKeys"/> keys, each for at most <see cref="MaxAge"/>,
@@ -148,7 +150,8 @@ internal sealed class SessionKeys : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_unwrapped.TryGetValue(name, out Entry? found) && (!found.Lent || _clock.GetUtcNow() - found.Added < MaxAge))
+            if (_unwrapped.TryGetValue(name, out Entry? found)
+                && (!found.Lent || found.Waiting > 0 || _clock.GetUtcNow() - found.Added < MaxAge))
             {
                 if (found.Lent)
                 {
@@ -172,11 +175,29 @@ internal sealed class SessionKeys : IDisposable
                 _order.Enqueue(name);
                 Trim();
             }
+
+            entry.Waiting++;
         }
 
-        ExceptionDispatchInfo? failure = await entry.Arriving!.WaitAsync(cancellationToken).ConfigureAwait(false);
+        ExceptionDispatchInfo? failure;
+        try
+        {
+            failure = await entry.Arriving!.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Given up: the key, once it arrives, is the cache's to let go if no one else waits for it.
+            lock (_gate)
+            {
+                entry.Waiting--;
+            }
+
+            throw;
+        }
+
         lock (_gate)
         {
+            entry.Waiting--;
             if (failure is not null)
             {
                 // A key the ring could not unwrap is not kept: the next open asks again, and says why again.
@@ -251,7 +272,10 @@ internal sealed class SessionKeys : IDisposable
         }
     }
 
-    /// <summary>Lets the oldest unwrapped keys go past the bound on their count; one still being unwrapped waits its turn.</summary>
+    /// <summary>
+    /// Lets the oldest unwrapped keys go past the bound on their count; one still being unwrapped, or one a caller still waits
+    /// to be lent, waits its turn.
+    /// </summary>
     private void Trim()
     {
         int passes = _order.Count;
@@ -262,14 +286,14 @@ internal sealed class SessionKeys : IDisposable
                 continue;
             }
 
-            if (!entry.Lent)
+            if (entry.Waiting > 0 || entry.Arriving is { IsCompleted: false })
             {
                 _order.Enqueue(oldest);
                 continue;
             }
 
             _unwrapped.Remove(oldest);
-            entry.Key!.Dispose();
+            entry.Key?.Dispose();
         }
     }
 
@@ -297,7 +321,10 @@ internal sealed class SessionKeys : IDisposable
         /// <summary>The key, once it arrived: the cache's hold on it.</summary>
         internal DataKey? Key { get; set; }
 
-        /// <summary>Whether a holder was lent the key, which the cache may then let go past its bounds.</summary>
+        /// <summary>Whether a holder was lent the key.</summary>
         internal bool Lent { get; set; }
+
+        /// <summary>The callers waiting for the key to arrive, or to be lent it once it did: the cache keeps it while one is.</summary>
+        internal int Waiting { get; set; }
     }
 }
