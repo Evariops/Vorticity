@@ -15,7 +15,9 @@ namespace Vorticity;
 /// </summary>
 /// <remarks>
 /// It does not implement <see cref="IAsyncEnumerator{T}"/>: <c>await foreach</c> finds its members by name, and the
-/// operators of <c>System.Linq.AsyncEnumerable</c> run on <c>ToValuesAsync</c>, after the query.
+/// operators of <c>System.Linq.AsyncEnumerable</c> run on <c>ToValuesAsync</c>, after the query. Up to version 0.15,
+/// <c>GetAsyncEnumerator</c> returned an <see cref="IAsyncEnumerator{T}"/>: code that kept it in a variable of that type
+/// keeps it in a <c>var</c>, or walks the result with <c>await foreach</c>, which compiles the same against either.
 /// </remarks>
 /// <typeparam name="T">The value's type.</typeparam>
 public sealed class ValueEnumerator<T> : IAsyncDisposable
@@ -28,6 +30,7 @@ public sealed class ValueEnumerator<T> : IAsyncDisposable
     private T[] _values = [];
     private int _count;
     private int _index;
+    private bool _ended;
 
     private ValueEnumerator(ResultQuery query, CancellationTokenSource? linked, CancellationToken cancellationToken)
     {
@@ -39,13 +42,15 @@ public sealed class ValueEnumerator<T> : IAsyncDisposable
     }
 
     /// <summary>The current value, valid until the next <see cref="MoveNextAsync"/>.</summary>
-    public T Current => _values[_index];
+    /// <exception cref="InvalidOperationException">No <see cref="MoveNextAsync"/> returned true yet, or the last returned false.</exception>
+    public T Current => (uint)_index < (uint)_count ? _values[_index] : throw new InvalidOperationException(
+        "The enumerator holds no value: Current is read after a MoveNextAsync that returned true, and before the next.");
 
     /// <summary>The values of the current batch.</summary>
     internal ReadOnlySpan<T> Batch => _values.AsSpan(0, _count);
 
     /// <summary>Moves to the next value, reading the next batch when the current one is spent.</summary>
-    /// <returns>Whether there is one.</returns>
+    /// <returns>Whether there is one: false once the values are spent, however often it is asked again.</returns>
     public ValueTask<bool> MoveNextAsync()
     {
         if (++_index < _count)
@@ -78,20 +83,29 @@ public sealed class ValueEnumerator<T> : IAsyncDisposable
         return new ValueEnumerator<T>(query, linked, token);
     }
 
-    /// <summary>Reads the next batch into values; <see cref="Current"/> is then its first.</summary>
+    /// <summary>Reads the next batch of a row at least into values; <see cref="Current"/> is then its first.</summary>
     /// <returns>Whether there is one.</returns>
     [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
-    internal async ValueTask<bool> NextBatchAsync() => Load(await _batches.MoveNextAsync().ConfigureAwait(false));
-
-    private bool Load(bool more)
+    internal async ValueTask<bool> NextBatchAsync()
     {
         _index = 0;
-        if (!more)
+        _count = 0;
+        while (!_ended && await _batches.MoveNextAsync().ConfigureAwait(false))
         {
-            _count = 0;
-            return false;
+            if (Load())
+            {
+                return true;
+            }
         }
 
+        // The batches are spent: asked again, they would start the query anew, which a query run once refuses.
+        _ended = true;
+        return false;
+    }
+
+    /// <summary>Reads the current batch into values: false for a batch of no row, which the next is read past.</summary>
+    private bool Load()
+    {
         RecordBatch batch = _batches.Current;
         CanonicalArena arena = batch.Arena;
         int rows = batch.RowCount;
