@@ -1,6 +1,8 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Diagnostics;
+using Vorticity.Buffers;
 using Vorticity.Types.Variants;
 using Xunit;
 
@@ -50,7 +52,7 @@ public sealed class VariantBoundsTests
         Assert.Throws<VortexFormatException>(() => VariantEncoding.Json(FourKeys, overlapping));
         Assert.Throws<VortexFormatException>(() => VariantEncoding.ValueHash(FourKeys, overlapping));
         Assert.Throws<VortexFormatException>(() => VariantEncoding.ValueEquals(FourKeys, overlapping, FourKeys, overlapping));
-        Assert.Throws<VortexFormatException>(() => VariantEncoding.CollectKeys(FourKeys, overlapping, new List<byte[]>()));
+        Assert.Throws<VortexFormatException>(() => VariantEncoding.CollectKeys(FourKeys, overlapping, new HashSet<byte[]>(ByteKeys.Instance)));
         Assert.Throws<VortexFormatException>(() =>
         {
             VariantEncoding.Composer composer = new(64);
@@ -66,6 +68,33 @@ public sealed class VariantBoundsTests
 
         // The same shape with its fields apart reads.
         Assert.Equal(VariantKind.Object, Variant.FromBytes(FourKeys, Apart(depth: 3)).Kind);
+    }
+
+    [Fact]
+    public void AnObjectWhoseFieldsAreOutOfOrderIsComposedInNLogN()
+    {
+        // 200 000 fields, written last key first: the keys' order reversed, which a file may hold.
+        const int Fields = 200_000;
+        List<byte[]> keys = new(Fields);
+        List<(int Id, byte[] Value)> reversed = new(Fields);
+        for (int i = 0; i < Fields; i++)
+        {
+            keys.Add(System.Text.Encoding.UTF8.GetBytes($"k{i:D6}"));
+            reversed.Add((Fields - 1 - i, VariantEncoding.Integer(Fields - 1 - i)));
+        }
+
+        Variant read = Variant.FromBytes(VariantEncoding.Metadata(keys), VariantEncoding.Object(reversed));
+        Stopwatch clock = Stopwatch.StartNew();
+        Variant composed = Variant.Array(read);
+        clock.Stop();
+
+        Variant field = Assert.IsType<Variant>(composed[0]);
+        Assert.Equal(Fields, field.Count);
+        string[] names = field.GetKeys();
+        Assert.Equal("k000000", names[0]);
+        Assert.Equal($"k{Fields - 1:D6}", names[^1]);
+        Assert.Equal(123_456L, field["k123456"]?.AsInt64());
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(2), $"Composing an object of {Fields} fields out of order took {clock.Elapsed}.");
     }
 
     /// <summary>
