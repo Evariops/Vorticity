@@ -104,7 +104,11 @@ internal static unsafe class OverlappedReads
         }
         finally
         {
-            _ = SpareSlots<Slot>.Give(slot);
+            // The read ended: a slot past those kept lets its structure go now rather than to a finalizer.
+            if (!SpareSlots<Slot>.Give(slot))
+            {
+                slot.Dispose();
+            }
         }
     }
 
@@ -112,8 +116,11 @@ internal static unsafe class OverlappedReads
     private static IOException Failure(int error) =>
         new IOException(Marshal.GetPInvokeErrorMessage(error), new Win32Exception(error).HResult);
 
-    /// <summary>One read in flight: its overlapped structure, made once with the slot, and the signal its end closes.</summary>
-    private sealed class Slot
+    /// <summary>
+    /// One read in flight: its overlapped structure, made once with the slot, and the signal its end closes. Disposed once no
+    /// read is in flight, as the spares let it go or past those kept.
+    /// </summary>
+    private sealed class Slot : IDisposable
     {
         private static readonly IOCompletionCallback Completed = OnCompleted;
 
@@ -184,6 +191,9 @@ internal static unsafe class OverlappedReads
                 slot.Done.Fail(Failure((int)error));
             }
         }
+
+        /// <summary>Lets the overlapped structure go, which no read uses any more.</summary>
+        public void Dispose() => _overlapped.Dispose();
 
         /// <summary>Frees the structure the read was given and unpins its memory.</summary>
         private void End()
