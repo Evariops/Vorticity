@@ -674,7 +674,7 @@ jobs:
         if: ${{ !cancelled() }}
         continue-on-error: true
         run: |
-          ./spec/refresh.sh
+          ./spec/refresh.sh develop
           if ! git diff --quiet -- spec/; then
             echo "::warning title=Upstream schema drift::spec/ differs from upstream develop"
             git diff -- spec/
