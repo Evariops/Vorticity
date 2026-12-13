@@ -768,20 +768,27 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
 
         _disposed = true;
         _current = null;
-        foreach (Slot slot in _reached)
+        try
         {
-            if (slot.Cursor is not null)
+            foreach (Slot slot in _reached)
             {
-                await slot.Cursor.DisposeAsync().ConfigureAwait(false);
-            }
+                if (slot.Cursor is not null)
+                {
+                    await slot.Cursor.DisposeAsync().ConfigureAwait(false);
+                }
 
-            if (slot.Lease is not null)
-            {
-                await slot.Lease.DisposeAsync().ConfigureAwait(false);
+                if (slot.Lease is not null)
+                {
+                    await slot.Lease.DisposeAsync().ConfigureAwait(false);
+                }
             }
         }
-
-        _version.EndRead();
+        finally
+        {
+            // A cursor or a lease that failed to close ends the read all the same: counted for life, it would keep every
+            // view a later commit retires open.
+            _version.EndRead();
+        }
     }
 
     /// <summary>

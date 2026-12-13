@@ -86,7 +86,7 @@ a bucket or a token.
 
 The time to the first byte runs from the moment the request is handed to the HTTP client, so a request that waits for a new connection counts its TLS handshake. The connections themselves are the platform's: `System.Net.Http` reports the connections open (`http.client.open_connections`), how long a request waited for one (`http.client.request.time_in_queue`), and the requests and their durations, which OpenTelemetry collects as it does for any other client. A first byte that is slow only when the connections open grow is a handshake, not the service.
 
-The package Vorticity.Dataset adds seven instruments to the same meter, the first time a dataset
+The package Vorticity.Dataset adds nine instruments to the same meter, the first time a dataset
 commits, compacts, vacuums or reads:
 
 ```
@@ -97,6 +97,8 @@ instrument vortex.dataset.compaction.bytes_read (By): Bytes the compactions that
 instrument vortex.dataset.compaction.bytes_written (By): Bytes the compactions that ran to their commit wrote, by trigger.
 instrument vortex.dataset.vacuum.objects_deleted ({object}): Objects vacuums deleted.
 instrument vortex.dataset.layout.avoidable_bytes (By): Bytes the objects read as rows under a filter would have been spared by an order of the rows by the filter's column or variant key, by value (ComponentAdvice).
+instrument vortex.dataset.key_index.unreadable ({object}): Objects read without their key index, its pages not holding the keys its table names: a damaged index, which slows a read and changes no answer.
+instrument vortex.dataset.retired_held ({item}): Open objects and pages the commits of the dataset handles retired that a read of an earlier version still keeps: a count that only grows is a read that never ended, an enumerator of a scan never disposed.
 ```
 
 A commit is tagged with `vortex.operation` (`create`, `append`, `import`, `replace`, `delete`, `update`,
@@ -172,6 +174,7 @@ The memory the library holds is on the same meter as gauges, read when a listene
 | `vortex.memory.rest.part`, tagged by `part` | the parts of the rest: what the heap held past the work at the last full collection (`live`), what it grew by since (`uncertain`), what the collector keeps committed and free, which a collection gives back (`reclaimable`), the free space between the arrays of the pinned heap, which none does (`pinned_free`), what the work let go and no collection took yet (`pending`), and in a container what it uses past what the library knows (`container`) |
 | `vortex.memory.pinned` | the pinned memory the library holds: its slabs, which its blocks are cut from, and its blocks past the pool's classes |
 | `vortex.dataset.handles` | the dataset handles open |
+| `vortex.dataset.retired_held` | the open objects and pages the commits of the dataset handles replaced that a read of an earlier version still keeps: a count that only grows is a read that never ended, an enumerator of a scan or a cursor never disposed ([datasets.md](datasets.md#watch-out)) |
 
 Three counters go with them, counted since the process started:
 

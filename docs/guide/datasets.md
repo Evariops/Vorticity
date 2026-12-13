@@ -676,6 +676,11 @@ never lend its values to an unrelated column.
   where objects of an hour keep the default parts of 16 MiB.
 * `DatasetOptions.Session` is the session whose pool, cache and parallelism the dataset's scans use,
   and `DatasetOptions.TimeProvider` is the clock a commit reads its creation time from.
+* Dispose what reads a dataset, a scan's enumerator or a cursor. Until a read ends, the handle keeps
+  open for it the objects its later commits replaced, so that it never opens them again: a loop
+  written by hand without `await using`, its enumerator left undisposed, keeps them for as long as
+  the handle lives. `vortex.dataset.retired_held` ([observability.md](observability.md#the-memory))
+  counts what such reads keep, and one that only grows is a read that never ended.
 
 ## Run it
 

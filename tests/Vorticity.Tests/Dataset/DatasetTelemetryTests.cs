@@ -107,6 +107,69 @@ public sealed class DatasetTelemetryTests
         }
     }
 
+    /// <summary>
+    /// The gauge of what the commits retired and a read of an earlier version keeps: up while a read begun before a merge is
+    /// left under way, its enumerator not disposed, and back where it was once it is.
+    /// </summary>
+    [Fact]
+    public async Task WhatAReadLeftUnderWayKeepsIsOnItsGauge()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string directory = Path.Combine(Path.GetTempPath(), "vortex-telemetry-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Decoders.EnsureRegistered();
+            await using VortexDataset dataset = await VortexDataset.CreateAsync(directory, ChangeRow.Schema, Options(), ct);
+            for (int append = 0; append < 3; append++)
+            {
+                await AppendAsync(dataset, append, ct);
+            }
+
+            Assert.Equal(150, (await dataset.Scan<ChangeRow>().ToRecordsAsync(ct).ToListAsync(ct)).Count);
+            long before = RetiredHeld();
+            Scan<ChangeRow>.AsyncEnumerator left = dataset.Scan<ChangeRow>().GetAsyncEnumerator(ct);
+            try
+            {
+                Assert.True(await left.MoveNextAsync());
+                CompactionResult applied = Assert.IsType<CompactionResult>(await dataset.CompactAsync(new CompactionOptions { LevelZeroCeiling = 2 }, ct));
+                Assert.Equal(OperationOutcome.Applied, applied.Outcome);
+                Assert.Equal(before + dataset.RetiredHeld, RetiredHeld());
+                Assert.True(dataset.RetiredHeld > 0, $"{dataset.RetiredHeld} objects kept for the read left under way");
+            }
+            finally
+            {
+                await left.DisposeAsync();
+            }
+
+            Assert.Equal(before, RetiredHeld());
+        }
+        finally
+        {
+            if (Directory.Exists(directory))
+            {
+                Directory.Delete(directory, recursive: true);
+            }
+        }
+    }
+
+    /// <summary>What the gauge of the retired views and pages kept reads now.</summary>
+    private static long RetiredHeld()
+    {
+        long held = 0;
+        using MeterListener listener = new MeterListener();
+        listener.InstrumentPublished = (instrument, meters) =>
+        {
+            if (instrument.Meter.Name == VortexDiagnostics.MeterName && instrument.Name == "vortex.dataset.retired_held")
+            {
+                meters.EnableMeasurementEvents(instrument);
+            }
+        };
+        listener.SetMeasurementEventCallback<long>((_, value, _, _) => held = value);
+        listener.Start();
+        listener.RecordObservableInstruments();
+        return held;
+    }
+
     [Fact]
     public void WithNothingListeningTheTelemetryAllocatesNothing()
     {
