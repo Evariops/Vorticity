@@ -19,6 +19,7 @@ internal static class NumberWidening
         where TFrom : unmanaged, INumberBase<TFrom>
         where TTo : unmanaged, INumberBase<TTo>
     {
+        Require(from.Length, into.Length);
         int count = into.Length;
         int done = 0;
         if (typeof(TTo) == typeof(long) || typeof(TTo) == typeof(ulong))
@@ -248,6 +249,7 @@ internal static class NumberWidening
     /// </summary>
     internal static void BigEndian(ReadOnlySpan<byte> bytes, Span<UInt128> into)
     {
+        Require(bytes.Length, (long)into.Length * 16);
         int count = into.Length;
         int i = 0;
         if (BitConverter.IsLittleEndian)
@@ -292,6 +294,7 @@ internal static class NumberWidening
     /// </summary>
     internal static void SignExtend(ReadOnlySpan<long> from, Span<Int128> into)
     {
+        Require(from.Length, into.Length);
         int count = into.Length;
         int i = 0;
         if (BitConverter.IsLittleEndian)
@@ -318,6 +321,7 @@ internal static class NumberWidening
     /// <summary>Each 32-bit integer extended by its sign to 128 bits, as <see cref="SignExtend(ReadOnlySpan{long}, Span{Int128})"/> does a long.</summary>
     internal static void SignExtend(ReadOnlySpan<int> from, Span<Int128> into)
     {
+        Require(from.Length, into.Length);
         int count = into.Length;
         int i = 0;
         if (BitConverter.IsLittleEndian)
@@ -339,6 +343,18 @@ internal static class NumberWidening
         }
 
         SignExtendScalar(from[i..count], into[i..]);
+    }
+
+    /// <summary>
+    /// Throws unless the source holds what the destination's values are made from: checked once a call, since the vectors
+    /// read the source without a bound.
+    /// </summary>
+    private static void Require(long have, long need)
+    {
+        if (have < need)
+        {
+            throw new ArgumentException($"The source holds {have} of the {need} values or bytes the destination is made from.");
+        }
     }
 
     /// <summary>The loop a value of the sign extensions to 128 bits.</summary>
