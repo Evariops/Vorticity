@@ -733,12 +733,21 @@ internal static class PathTrees
 /// folded into the rollup's, the emitter's own node at depth one. An emitter whose tree a child gave up, or whose tree passes
 /// the most nodes, keeps none; children whose paths are of other columns break the merge.
 /// </summary>
+/// <remarks>
+/// An emitter's summed tree only grows as children are folded into it: one that passes the most nodes is given up at once,
+/// and no child's tree of it is folded after, so that the table holds at most the most nodes and one child's tree an
+/// emitter, where it held the sum of every child's.
+/// </remarks>
 internal sealed class PathMerge(int mostNodes)
 {
     private PrefixTable? _table;
     private PathCounts? _shape;
     private readonly HashSet<int> _givenUp = [];
+    private readonly Dictionary<int, int> _sizes = [];
     private bool _broken;
+
+    /// <summary>The nodes the merge holds, the root and the emitters' own included: what it costs, for a test.</summary>
+    internal int Nodes => _table?.Count ?? 0;
 
     /// <summary>Adds a child's paths.</summary>
     internal void Add(PathCounts counts)
@@ -776,7 +785,14 @@ internal sealed class PathMerge(int mostNodes)
             }
             else if (!_givenUp.Contains(emitter))
             {
+                int before = table.Count;
                 PathTrees.Fold(table, emitter, counts, counts.TreeOf(e), identity);
+                ref int size = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(_sizes, emitter, out _);
+                size += table.Count - before;
+                if (size > mostNodes)
+                {
+                    _givenUp.Add(emitter);
+                }
             }
         }
     }
@@ -792,24 +808,8 @@ internal sealed class PathMerge(int mostNodes)
 
         try
         {
-            // An emitter whose summed tree passes the most nodes keeps none: a question on it descends to the children.
-            Dictionary<int, int> sizes = [];
-            int[] emitterOf = new int[table.Count];
-            for (int node = 1; node < table.Count; node++)
-            {
-                int parent = table.Parent(node);
-                emitterOf[node] = parent == 0 ? node : emitterOf[parent];
-                System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(sizes, emitterOf[node], out _)++;
-            }
-
-            foreach ((int emitter, int size) in sizes)
-            {
-                if (size > mostNodes + 1)
-                {
-                    _givenUp.Add(emitter);
-                }
-            }
-
+            // An emitter whose summed tree passed the most nodes keeps none, given up as it passed them: a question on it
+            // descends to the children.
             return PathTrees.Write(table, shape.ByFields, shape.ListFields, shape.MeasureFields, shape.End, _givenUp);
         }
         finally
