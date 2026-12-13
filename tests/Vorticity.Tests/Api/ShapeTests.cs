@@ -102,7 +102,7 @@ public sealed class ShapeTests
         // answers late, a read held open so that lanes overlap.
         (TestDelay, "tests/Vorticity.Tests/Aggregation/DistinctCoreTests.cs", 1),
         (TestDelay, "tests/Vorticity.Tests/Dataset/DatasetCompactionLanesTests.cs", 1),
-        (TestDelay, "tests/Vorticity.Tests/Dataset/DatasetQuestionReadAheadTests.cs", 1),
+        (TestDelay, "tests/Vorticity.Tests/Dataset/InFlightStore.cs", 1),
         (TestDelay, "tests/Vorticity.Tests/Dataset/DatasetVacuumTests.cs", 1),
         (TestDelay, "tests/Vorticity.Tests/Dataset/StoreLatency.cs", 1),
         (TestDelay, "tests/Vorticity.Tests/IO/InMemoryRangeTransport.cs", 1),
