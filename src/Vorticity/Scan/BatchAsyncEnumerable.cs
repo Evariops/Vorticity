@@ -682,6 +682,22 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         return new LaneWindow(window, rowBytes * Math.Min(plan.MaxRows, FlatLayoutReader.WindowRows), inline, readsCopies: !file.Source.ReadsInPlace);
     }
 
+    /// <summary>
+    /// Resets <paramref name="lane"/>'s context after its batch failed, the failure the caller is to see: a failure of the
+    /// reset behind it, the release of what the batch held, is counted and let go rather than thrown in its stead.
+    /// </summary>
+    private static void ResetAfterFailure(Lane lane)
+    {
+        try
+        {
+            lane.Context.ResetBatch();
+        }
+        catch (Exception reset) when (reset is not OutOfMemoryException)
+        {
+            VortexTelemetry.LetGo(reset, "scan.reset_after_failure");
+        }
+    }
+
     /// <summary>A lane on a context of its own, bound to what outlives every batch of the scan.</summary>
     private Lane NewLane(VortexFile file, BlockMask? live, ScanCounters? metrics, bool keepEncodings)
     {
@@ -911,7 +927,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         catch
         {
             _segments.Abandon(lane.Sequence);
-            lane.Context.ResetBatch();
+            ResetAfterFailure(lane);
             throw;
         }
 
@@ -962,7 +978,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
             // the set registered and ready to retry, per ISegmentSource), so the next batch
             // registers on top of them and issues one coalesced read covering a superset of the
             // split it is actually reading.
-            lane.Context.ResetBatch();
+            ResetAfterFailure(lane);
             throw;
         }
 
@@ -1057,7 +1073,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
             }
             catch
             {
-                lane.Context.ResetBatch();
+                ResetAfterFailure(lane);
                 throw;
             }
 
@@ -1096,7 +1112,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         catch
         {
             _segments.Abandon(lane.Sequence);
-            lane.Context.ResetBatch();
+            ResetAfterFailure(lane);
             throw;
         }
     }
@@ -1956,7 +1972,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         }
         catch
         {
-            lane.Context.ResetBatch();
+            ResetAfterFailure(lane);
             throw;
         }
     }
@@ -2793,7 +2809,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         {
             lane.Running = false;
             Unbind(lane);
-            lane.Context.ResetBatch();
+            ResetAfterFailure(lane);
             CloseRaised(lane);
             ReturnLane(lane);
             throw;
@@ -3087,7 +3103,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         catch
         {
             Unbind(lane);
-            lane.Context.ResetBatch();
+            ResetAfterFailure(lane);
             throw;
         }
     }
@@ -3408,7 +3424,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         if (!reserve.TryRaise(batch))
         {
             Unbind(lane);
-            lane.Context.ResetBatch();
+            ResetAfterFailure(lane);
             VortexMemoryException refused = lane.Context.Account.Refused(batch);
             refused.ShortOfRoom = batch;
             throw refused;

@@ -141,6 +141,7 @@ so a listener that enables one only pays for that one:
 | `vortex.dataset.compactions`, by `vortex.trigger` and `vortex.outcome` | how often compaction runs, and how often a job is abandoned, the measure of competing compactions |
 | `vortex.dataset.compaction.bytes_read`, `vortex.dataset.compaction.bytes_written`, by `vortex.trigger` | what compaction reads and rewrites, abandoned jobs included, which is the write amplification of the datasets |
 | `vortex.dataset.vacuum.objects_deleted` | what vacuums deleted, a dry run's nothing |
+| `vortex.dataset.retired_held` | what reads of earlier versions keep open of what later commits replaced, which only grows under a read that never ended |
 
 A scan is one activity, `vortex.scan.typed` or `vortex.scan.tool`, tagged when it ends with its rows,
 batches, requests, bytes requested, and blocks decoded and pruned. A write is one activity,

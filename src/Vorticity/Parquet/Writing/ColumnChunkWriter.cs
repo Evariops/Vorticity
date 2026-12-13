@@ -1801,6 +1801,12 @@ internal sealed class ColumnChunkWriter : IDisposable
             int length = BinaryPrimitives.ReadInt32LittleEndian(body[at..]);
             lengths[i] = length;
             at += sizeof(int);
+            if ((uint)length > (uint)(body.Length - at))
+            {
+                // Held to the page's bytes, a value's length holds the vector copies below to the reservation.
+                throw new InvalidOperationException($"A PLAIN page's value {i} of {length} bytes runs past the page's {body.Length}.");
+            }
+
             if (length <= Vector128<byte>.Count && at + Vector128<byte>.Count <= body.Length)
             {
                 Unsafe.WriteUnaligned(ref Unsafe.Add(ref to, written), Unsafe.ReadUnaligned<Vector128<byte>>(ref Unsafe.Add(ref from, at)));
@@ -2197,6 +2203,31 @@ internal sealed class ColumnChunkWriter : IDisposable
         return mask;
     }
 
+    /// <summary>The rows <paramref name="mask"/>'s words set.</summary>
+    private static int SetBits(ReadOnlySpan<ulong> mask)
+    {
+        int set = 0;
+        foreach (ulong word in mask)
+        {
+            set += BitOperations.PopCount(word);
+        }
+
+        return set;
+    }
+
+    /// <summary>
+    /// Throws unless the source holds the rows it is read for and the destination the values they make: checked once a call,
+    /// since the copies after it read and write without a bound.
+    /// </summary>
+    private static void RequireRoom(long source, long read, long made, long room)
+    {
+        if (source < read || made > room)
+        {
+            throw new InvalidOperationException(
+                $"A page's values do not fit: {source} source units for {read} read, {made} values for room of {room}.");
+        }
+    }
+
     /// <summary>
     /// The values of <paramref name="source"/> whose rows the page's validity sets from
     /// <paramref name="first"/>, packed into <paramref name="destination"/>: by the core's
@@ -2206,6 +2237,7 @@ internal sealed class ColumnChunkWriter : IDisposable
     private void Compact(ReadOnlySpan<byte> source, int width, int first, int count, Span<byte> destination)
     {
         Span<ulong> mask = ValidWords(first, count);
+        RequireRoom(source.Length, (long)count * width, SetBits(mask), destination.Length / width);
         switch (width)
         {
             case 1:
@@ -2343,6 +2375,11 @@ internal sealed class ColumnChunkWriter : IDisposable
     private int Widen<T>(ReadOnlySpan<T> source, bool dense, int first, Span<int> into)
         where T : unmanaged, IBinaryInteger<T>
     {
+        if (dense && into.Length < source.Length)
+        {
+            RequireRoom(source.Length, source.Length, source.Length, into.Length);
+        }
+
         if (!dense && !Bmi1.X64.IsSupported)
         {
             // Without BMI1 a set bit's index and its clearing take more than a row's test: a row at a time.
@@ -2362,6 +2399,7 @@ internal sealed class ColumnChunkWriter : IDisposable
         {
             // The rows that hold one, each validity word's set bits walked.
             Span<ulong> mask = ValidWords(first, source.Length);
+            RequireRoom(source.Length, source.Length, SetBits(mask), into.Length);
             ref T value = ref MemoryMarshal.GetReference(source);
             ref int target = ref MemoryMarshal.GetReference(into);
             int at = 0;
@@ -2512,7 +2550,9 @@ internal sealed class ColumnChunkWriter : IDisposable
 
         int bytes = values * width;
         Span<byte> destination = target.GetSpan(bytes + Vector128<byte>.Count);
-        ref byte from = ref MemoryMarshal.GetReference(node.Values.Span[(start * stored)..]);
+        ReadOnlySpan<byte> rows = node.Values.Span[(start * stored)..];
+        RequireRoom(rows.Length, (long)count * stored, dense ? count : SetBits(ValidWords(first, count)), values);
+        ref byte from = ref MemoryMarshal.GetReference(rows);
         ref byte into = ref MemoryMarshal.GetReference(destination);
         Span<byte> wide = stackalloc byte[32];
         nuint at = 0;

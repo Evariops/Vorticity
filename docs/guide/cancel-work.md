@@ -41,7 +41,10 @@ is not an `IAsyncEnumerable<T>`, so the scan carries the token: call `WithCancel
 builder chain, like `With(options)`. `MoveNextAsync` checks it at each batch boundary and passes it to
 the reads underneath. The enumerator, which returns the scan's buffers, is disposed on the way out,
 cancelled or not. A loop written out by hand passes the token to `GetAsyncEnumerator(ct)` instead,
-which takes precedence.
+which takes precedence. Over an aggregation or a projection, that enumerator is a `ValueEnumerator<T>`,
+which `await foreach` walks without an interface: keep it in a `var`. Up to version 0.15 it was an
+`IAsyncEnumerator<T>`, and code that typed the variable so changes the type; `ToValuesAsync` still
+gives an `IAsyncEnumerable<T>` for the operators of `System.Linq`.
 
 Breaking out of an `await foreach` is the other clean way to stop. The enumerator is disposed, the
 scan stops, and nothing throws.
@@ -95,7 +98,7 @@ A cancelled move throws and leaves the cursor without a position. `IsValid` retu
 
 | call | what a cancellation leaves |
 |---|---|
-| `WriteAsync` | throws before taking anything when the token is already cancelled. `RowCount` still said 50 000 after a cancelled second write of 50 000 rows, and a builder keeps its rows. Cancelled while the rows are being written, the rows are taken |
+| `WriteAsync` | throws before taking anything when the token is already cancelled. `RowCount` still said 50 000 after a cancelled second write of 50 000 rows, and a builder keeps its rows. Cancelled while the rows are being written, the rows are taken. A table of several columns sends its rows a block at a time, several at once: cancelled, or failed, while blocks of a call are on their way, the writer gives its file up, and every later call throws `InvalidOperationException` |
 | `FlushAsync` | throws |
 | `CompleteAsync` | throws, and the writer is done: a second `CompleteAsync` throws `ObjectDisposedException` |
 
@@ -111,6 +114,12 @@ explicitly. A file whose tail was torn by a crash is a different case, covered i
   later call takes its own.
 * A scan is single-use, cancelled or not. Build another one to start again.
 * Cancelling does not dispose the file, the cursor or the writer. `await using` still does that.
+* A read of a local file that the system is making is not cancelled: the token stops the work
+  between reads. A cancelled question over a slow network mount waits for the reads it has in
+  flight, where an object store's requests, which the token cancels, end at once.
+* A writer that gave its file up is only disposed, which abandons the file: write it again with a new
+  writer. Up to version 0.15, it took the calls after the failure, and could complete a file without
+  the chunks the failure had let go.
 
 ## Run it
 

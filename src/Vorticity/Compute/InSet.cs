@@ -408,6 +408,10 @@ internal sealed class InSet : CandidateSet
     }
 
     /// <summary>The membership loop, with the width and the validity resolved.</summary>
+    /// <remarks>
+    /// Compiled fully optimized at once, without the tiers and their profile: tiered, beside the calls of the vector
+    /// dispatch, the probe of 64 doubles or longs ran 2 to 3 times slower in some processes.
+    /// </remarks>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Core<TValue>(ReadOnlySpan<byte> bytes, ValidityMask mask, Span<byte> destination)
         where TValue : unmanaged, IBinaryInteger<TValue>
@@ -436,7 +440,8 @@ internal sealed class InSet : CandidateSet
 
     /// <summary>
     /// The membership loop of a float set, each value widened to a double as the equality kernel
-    /// widens it. A NaN's bits are no key of the set, which holds no NaN, so it misses.
+    /// widens it. A NaN's bits are no key of the set, which holds no NaN, so it misses. Compiled fully optimized at once,
+    /// as <see cref="Core"/> is.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void FloatCore<TValue>(ReadOnlySpan<byte> bytes, ValidityMask mask, Span<byte> destination)

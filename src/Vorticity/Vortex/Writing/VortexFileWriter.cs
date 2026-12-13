@@ -33,7 +33,9 @@ namespace Vorticity;
 /// </summary>
 /// <remarks>
 /// A writer is used by one thread at a time. Disposing it without <see cref="CompleteAsync"/>
-/// abandons the file, as <see cref="Abandon"/> does.
+/// abandons the file, as <see cref="Abandon"/> does. A write that fails or is cancelled while blocks
+/// of it are in flight, as those of a table of several columns are, gives the file up: every later
+/// call throws <see cref="InvalidOperationException"/>, and only the disposal is left.
 /// </remarks>
 public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, IPieceWork
 {
@@ -634,6 +636,11 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     /// <summary>Whether the footer went out and the sink accepted it: the file is whole.</summary>
     private bool _finished;
     private bool _abandoned;
+
+    /// <summary>
+    /// Whether a write failed with blocks of it in flight, which let the chunks in emission go: the file can only be abandoned.
+    /// </summary>
+    private bool _givenUp;
 
     /// <summary>The file an append continues, which an abandon truncates back to <see cref="_appendOrigin"/>.</summary>
     private string? _appendedPath;
@@ -1875,24 +1882,26 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
                 {
                     _ = Stage(arena, tailNode, tail);
                 }
+
+                await LandAsync().ConfigureAwait(false);
+
+                // The chunks the lent blocks ended are emitted from the caller's buffers: out, before the caller takes them
+                // back, and the rows of them that wait for their chunk copied.
+                if (lent)
+                {
+                    await LandEmissionsAsync(cancellationToken).ConfigureAwait(false);
+                    OwnBorrowed();
+                }
             }
             catch
             {
-                // The blocks that flew land, whatever becomes of them, before the caller, failed, may reset its arena; what
-                // waits over its buffers is copied.
+                // The blocks that flew land and the chunks in emission end, whatever becomes of them, before the caller, failed,
+                // may reset its arena; what waits over its buffers is copied. The call's rows went in part, and the chunks in
+                // emission were let go with them: the writer gives its file up rather than complete it without them.
                 await SettleAsync().ConfigureAwait(false);
                 OwnBorrowed();
+                _givenUp = true;
                 throw;
-            }
-
-            await LandAsync().ConfigureAwait(false);
-
-            // The chunks the lent blocks ended are emitted from the caller's buffers: out, before the caller takes them back,
-            // and the rows of them that wait for their chunk copied.
-            if (lent)
-            {
-                await LandEmissionsAsync(cancellationToken).ConfigureAwait(false);
-                OwnBorrowed();
             }
         }
         finally

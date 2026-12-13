@@ -36,7 +36,7 @@ internal sealed class PathsBatch
     internal readonly int[] ListWords = new int[3];
     internal readonly int[] ElementWords = new int[3];
     internal readonly int[] ByWords = new int[3];
-    internal ScratchBlock<long> Values;
+    internal ScratchBlock<Int128> Values;
 
     internal ReadOnlySpan<ulong> ListWordsOf(int list) => ListValidity[list].AsSpan(0, ListWords[list]);
 
@@ -85,8 +85,15 @@ internal sealed class PathsBatch
 /// hashed, probed nor written.
 /// </para>
 /// <para>
-/// The table is counted in the writer's account. An account that refuses it, or a column the plan names that the file lacks
-/// or holds of another type, gives the region up: the file is written without it, as a builder given up leaves nothing.
+/// The table is counted in the writer's account. An account that refuses it, a column the plan names that the file lacks or
+/// holds of another type, or a row whose lists walked together are not of one length, gives the region up: the file is
+/// written without it, as a builder given up leaves nothing. An index the reader may do without never refuses a row.
+/// </para>
+/// <para>
+/// <see cref="Prepare"/> runs on the line's owner while <see cref="Feed(PathsBatch)"/> folds an earlier batch on a lane. A
+/// batch belongs to whoever holds it, the tree to the folds alone, which run one at a time: giving the region up stops the
+/// next preparation and lets each part go where its owner is, the tree in the fold that gave up, a batch when its fold ends,
+/// and the rest in <see cref="Release"/>, once the line is done.
 /// </para>
 /// </remarks>
 internal sealed class PathCountsBuilder
@@ -109,6 +116,9 @@ internal sealed class PathCountsBuilder
     private readonly List<PathsBatch> _batches = [];
     private PathStack? _stack;
 
+    // Written by a fold on a lane, read by the preparation on the line's owner.
+    private volatile string? _abandoned;
+
     private PathCountsBuilder(PathCountsPlan plan, int[] by, int[] lists, int[] measures, MemoryAccount account)
     {
         _plan = plan;
@@ -119,7 +129,7 @@ internal sealed class PathCountsBuilder
     }
 
     /// <summary>Why the region was given up; null while it lives.</summary>
-    internal string? Abandoned { get; private set; }
+    internal string? Abandoned => _abandoned;
 
     /// <summary>The list column the region is written on: its first list.</summary>
     internal int Field => _lists[0];
@@ -174,7 +184,7 @@ internal sealed class PathCountsBuilder
     /// </summary>
     internal PathsBatch? Prepare(CanonicalArena arena, ReadOnlySpan<int> fieldNodes, int rows)
     {
-        if (Abandoned is not null || rows == 0)
+        if (_abandoned is not null || rows == 0)
         {
             return null;
         }
@@ -195,17 +205,24 @@ internal sealed class PathCountsBuilder
             CanonicalKind kind = arena.RecordRef(canonical).Kind;
             if (kind is not (CanonicalKind.VarBinView or CanonicalKind.Primitive))
             {
-                throw new VortexSchemaException($"A path's emitter is named by text, binary or numbers; this column decodes to {kind}.");
+                _abandoned = $"its emitter is named by text, binary or numbers, and a column decodes to {kind}";
+                batch.Release();
+                lock (_spare)
+                {
+                    _spare.Push(batch);
+                }
+
+                return null;
             }
 
             batch.By[i] = canonical;
             batch.ByWords[i] = PathsBatch.Copy(ArenaWords.Validity(arena, canonical), ref batch.ByValidity[i]);
         }
 
-        // The measures, each widened to 64 bits once a batch, row by row, a null as nothing added.
+        // The measures, each widened to 128 bits once a batch, row by row, a null as nothing added.
         int width = _measures.Length;
         Scratch.Grow(ref batch.Values, Math.Max(1, rows * width));
-        Span<long> values = batch.Values.AsSpan(0, Math.Max(1, rows * width));
+        Span<Int128> values = batch.Values.AsSpan(0, Math.Max(1, rows * width));
         for (int m = 0; m < width; m++)
         {
             int node = fieldNodes[_measures[m]];
@@ -215,23 +232,35 @@ internal sealed class PathCountsBuilder
         return batch;
     }
 
-    /// <summary>Folds a batch <see cref="Prepare"/> made ready into its emitters' trees, then takes it back; one batch at a time, in the order the file holds them.</summary>
+    /// <summary>
+    /// Folds a batch <see cref="Prepare"/> made ready into its emitters' trees, then takes it back; one batch at a time, in the
+    /// order the file holds them. A region given up lets its tree go here, where nothing else reads it, and the batch's blocks.
+    /// </summary>
     internal void Feed(PathsBatch batch)
     {
         try
         {
-            if (Abandoned is null)
+            if (_abandoned is null)
             {
                 PrefixTable table = _table ??= new PrefixTable(_measures.Length, _account);
-                Fold(table, batch);
+                if (Fold(table, batch) is { } why)
+                {
+                    _abandoned = why;
+                }
             }
         }
         catch (VortexMemoryException)
         {
-            GiveUp("the writer's account refused its tree");
+            _abandoned = "the writer's account refused its tree";
         }
         finally
         {
+            if (_abandoned is not null)
+            {
+                ReleaseTree();
+                batch.Release();
+            }
+
             lock (_spare)
             {
                 _spare.Push(batch);
@@ -255,7 +284,8 @@ internal sealed class PathCountsBuilder
         }
     }
 
-    private void Fold(PrefixTable table, PathsBatch batch)
+    /// <summary>Folds the batch's rows into their emitters' trees: null, or why the region is given up.</summary>
+    private string? Fold(PrefixTable table, PathsBatch batch)
     {
         CanonicalArena arena = batch.Arena;
         int rows = batch.Rows;
@@ -268,7 +298,7 @@ internal sealed class PathCountsBuilder
         PrefixValues by2 = _by.Length > 2 ? new PrefixValues(arena, batch.By[2], batch.ByWordsOf(2)) : default;
 
         int width = _measures.Length;
-        ReadOnlySpan<long> values = batch.Values.AsSpan(0, Math.Max(1, rows * width));
+        ReadOnlySpan<Int128> values = batch.Values.AsSpan(0, Math.Max(1, rows * width));
         bool fromLast = _plan.End == ListEnd.Last;
 
         // The row folded last in the batch, its emitter, its lists and its path's levels, the emitter's node the first, which the
@@ -283,7 +313,7 @@ internal sealed class PathCountsBuilder
         int previousCount = 0;
         for (int r = 0; r < rows; r++)
         {
-            ReadOnlySpan<long> row = values.Slice(r * width, width);
+            ReadOnlySpan<Int128> row = values.Slice(r * width, width);
 
             // The emitter: its columns' values composed as a path's element is, a node at depth one; the last row's when its
             // values are the same, its tree's levels left open.
@@ -312,8 +342,8 @@ internal sealed class PathCountsBuilder
             (int start2, int count2) = lists > 2 ? third.Range(r) : (0, count);
             if (count1 != count || count2 != count)
             {
-                throw new VortexSchemaException(
-                    $"A path's lists are walked together, element by element: a row holds lists of {count}, {count1} and {count2} elements.");
+                stack.CloseTo(table, 0);
+                return $"its lists are walked together, element by element, and a row holds lists of {count}, {count1} and {count2} elements";
             }
 
             // The elements this row shares with the last one of its emitter: their levels stay open.
@@ -391,6 +421,7 @@ internal sealed class PathCountsBuilder
         }
 
         stack.CloseTo(table, 0);
+        return null;
     }
 
     /// <summary>Row <paramref name="row"/>'s emitter: its columns' values composed as a path's element is.</summary>
@@ -419,23 +450,12 @@ internal sealed class PathCountsBuilder
     private static int Size(in PrefixValues column, int row) =>
         PrefixTable.Composer.Size(column.Value(row, out ReadOnlySpan<byte> bytes) ? bytes.Length : 0);
 
-    private void GiveUp(string why)
-    {
-        Abandoned = why;
-        Release();
-    }
-
     /// <summary>The region's bytes: each emitter's tree whole, or its key alone for one that gave its tree up; null when the builder was given up or saw no row.</summary>
     internal byte[]? Finish()
     {
-        if (Abandoned is not null || _table is not { } table)
-        {
-            return null;
-        }
-
         try
         {
-            return PathTrees.Write(table, _by, _lists, _measures, _plan.End, _givenUp);
+            return _abandoned is null && _table is { } table ? PathTrees.Write(table, _by, _lists, _measures, _plan.End, _givenUp) : null;
         }
         finally
         {
@@ -443,13 +463,22 @@ internal sealed class PathCountsBuilder
         }
     }
 
-    /// <summary>Gives the tree's blocks back, and those of every batch made ready.</summary>
-    internal void Release()
+    /// <summary>The tree and what the folds keep beside it, given back: only by a fold, or once the line is done.</summary>
+    private void ReleaseTree()
     {
         _table?.Release();
         _table = null;
         _made = [];
         _givenUp = [];
+        Scratch.Return(ref _composed);
+        _stack?.Release();
+        _stack = null;
+    }
+
+    /// <summary>Gives the tree's blocks back, and those of every batch made ready: once no preparation nor fold runs.</summary>
+    internal void Release()
+    {
+        ReleaseTree();
         lock (_spare)
         {
             foreach (PathsBatch batch in _batches)
@@ -460,10 +489,6 @@ internal sealed class PathCountsBuilder
             _batches.Clear();
             _spare.Clear();
         }
-
-        Scratch.Return(ref _composed);
-        _stack?.Release();
-        _stack = null;
     }
 }
 
@@ -708,12 +733,21 @@ internal static class PathTrees
 /// folded into the rollup's, the emitter's own node at depth one. An emitter whose tree a child gave up, or whose tree passes
 /// the most nodes, keeps none; children whose paths are of other columns break the merge.
 /// </summary>
+/// <remarks>
+/// An emitter's summed tree only grows as children are folded into it: one that passes the most nodes is given up at once,
+/// and no child's tree of it is folded after, so that the table holds at most the most nodes and one child's tree an
+/// emitter, where it held the sum of every child's.
+/// </remarks>
 internal sealed class PathMerge(int mostNodes)
 {
     private PrefixTable? _table;
     private PathCounts? _shape;
     private readonly HashSet<int> _givenUp = [];
+    private readonly Dictionary<int, int> _sizes = [];
     private bool _broken;
+
+    /// <summary>The nodes the merge holds, the root and the emitters' own included: what it costs, for a test.</summary>
+    internal int Nodes => _table?.Count ?? 0;
 
     /// <summary>Adds a child's paths.</summary>
     internal void Add(PathCounts counts)
@@ -751,7 +785,14 @@ internal sealed class PathMerge(int mostNodes)
             }
             else if (!_givenUp.Contains(emitter))
             {
+                int before = table.Count;
                 PathTrees.Fold(table, emitter, counts, counts.TreeOf(e), identity);
+                ref int size = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(_sizes, emitter, out _);
+                size += table.Count - before;
+                if (size > mostNodes)
+                {
+                    _givenUp.Add(emitter);
+                }
             }
         }
     }
@@ -767,24 +808,8 @@ internal sealed class PathMerge(int mostNodes)
 
         try
         {
-            // An emitter whose summed tree passes the most nodes keeps none: a question on it descends to the children.
-            Dictionary<int, int> sizes = [];
-            int[] emitterOf = new int[table.Count];
-            for (int node = 1; node < table.Count; node++)
-            {
-                int parent = table.Parent(node);
-                emitterOf[node] = parent == 0 ? node : emitterOf[parent];
-                System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(sizes, emitterOf[node], out _)++;
-            }
-
-            foreach ((int emitter, int size) in sizes)
-            {
-                if (size > mostNodes + 1)
-                {
-                    _givenUp.Add(emitter);
-                }
-            }
-
+            // An emitter whose summed tree passed the most nodes keeps none, given up as it passed them: a question on it
+            // descends to the children.
             return PathTrees.Write(table, shape.ByFields, shape.ListFields, shape.MeasureFields, shape.End, _givenUp);
         }
         finally

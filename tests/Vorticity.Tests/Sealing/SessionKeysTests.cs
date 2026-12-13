@@ -51,6 +51,31 @@ public sealed class SessionKeysTests
         Assert.Equal(1, keys.Unwraps);
     }
 
+    /// <summary>
+    /// A key whose only waiter gave up arrives into the cache, and goes past the bound on the keys as any key lent does,
+    /// the oldest first: kept until the session closed, it held its place for good, and the next oldest went in its stead.
+    /// </summary>
+    [Fact]
+    public async Task AKeyNobodyWaitsForAnyMoreGoesPastTheBound()
+    {
+        FirstHeldBackKeyring keyring = new FirstHeldBackKeyring();
+        using SessionKeys keys = new SessionKeys(keyring);
+        using CancellationTokenSource gaveUp = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        ValueTask<DataKey> waiting = keys.UnwrapAsync("abandoned", Wrapped, ReadOnlyMemory<byte>.Empty, gaveUp.Token);
+        await gaveUp.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await waiting);
+        DataKey arrived = NewKey();
+        keyring.First.SetResult(arrived);
+
+        for (int i = 0; i < SessionKeys.MaxKeys; i++)
+        {
+            using DataKey lent = await keys.UnwrapAsync($"key {i}", Wrapped, ReadOnlyMemory<byte>.Empty, Ct);
+        }
+
+        Assert.Throws<ObjectDisposedException>(() => arrived.Retain());
+        Assert.Equal(SessionKeys.MaxKeys + 1, keys.Unwraps);
+    }
+
     /// <summary>A keyring that fails fails its waiter with its own failure, and the next open asks it again.</summary>
     [Fact]
     public async Task AKeyringThatFailsIsAskedAgainByTheNextOpen()
@@ -93,6 +118,25 @@ public sealed class SessionKeysTests
     private static ReadOnlyMemory<byte> Wrapped => new byte[] { 1, 2, 3 };
 
     private static DataKey NewKey() => new DataKey("key", new byte[32], new byte[] { 1, 2, 3 });
+
+    /// <summary>
+    /// A keyring whose first answer the test gives when it chooses, its waiter resumed in line, and which answers every other
+    /// at once with a key of its own.
+    /// </summary>
+    private sealed class FirstHeldBackKeyring : VortexKeyring
+    {
+        private int _asked;
+
+        internal TaskCompletionSource<DataKey> First { get; } = new TaskCompletionSource<DataKey>();
+
+        public override ValueTask<DataKey> GenerateAsync(ReadOnlyMemory<byte> context, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public override ValueTask<DataKey> UnwrapAsync(string keyId, ReadOnlyMemory<byte> wrappedKey, ReadOnlyMemory<byte> context, CancellationToken cancellationToken) =>
+            Interlocked.Increment(ref _asked) == 1
+                ? new ValueTask<DataKey>(First.Task)
+                : new ValueTask<DataKey>(new DataKey(keyId, new byte[32], wrappedKey.ToArray()));
+    }
 
     /// <summary>A keyring whose answer the test gives when it chooses.</summary>
     private sealed class HeldBackKeyring : VortexKeyring

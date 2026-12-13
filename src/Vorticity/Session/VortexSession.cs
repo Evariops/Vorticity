@@ -422,9 +422,10 @@ public sealed class VortexSession : IAsyncDisposable
     /// <exception cref="ObjectNotFoundException">The location names no object.</exception>
     /// <remarks>
     /// A local file's tail is read asynchronously where the system does not serve it at once, so the open
-    /// ends on a thread of the pool: its frame is one the process keeps, which any thread finds again.
+    /// may end on a thread of the pool. The frames below it are the process's; this one is the runtime's
+    /// own, so that a caller that cannot await, a console's entry or a test's setup, may block on the open
+    /// with <c>GetAwaiter().GetResult()</c> as before: an open allocates far more than its frame.
     /// </remarks>
-    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Execution.KeptAsyncMethodBuilder<>))]
     public async ValueTask<VortexFile> OpenAsync(string path, VortexOpenOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(path);

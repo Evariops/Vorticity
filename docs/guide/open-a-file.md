@@ -161,6 +161,11 @@ asked again its round trips.
 
 * A source handed to `OpenAsync` belongs to the file. Keep the bytes of a `MemorySegmentSource`
   alive until the file is disposed.
+* `session.OpenAsync(path)` may be blocked on, `GetAwaiter().GetResult()`, by a caller that cannot
+  await, such as a console's entry. The value tasks the library returns elsewhere, a scan's
+  enumerators or a store's reads, keep their frames for the process: they are awaited once, as a
+  `ValueTask` asks, and blocking on one before it ends throws `InvalidOperationException`. A caller
+  that must block on one takes `AsTask()` first.
 * Dispose the files before the session. Disposing a session while one of its files is open throws
   `InvalidOperationException`, naming the file.
 * Two files opened over the same path are two independent readers. Opened from a path in the same
@@ -171,6 +176,13 @@ asked again its round trips.
   mapped, which is up to 64 files by default. A process that deletes the files it has read should
   call `ReleaseMappedFiles()` on their session (`VortexSession.Default` for files opened with
   `VortexFile.OpenAsync(path)`), or create its session with `MappedFileCacheCount = 0`.
+* On macOS, a positional read of a local file waits on a thread of the pool: the system serves no
+  read without waiting, where Linux serves what its page cache holds on the caller's thread. What a
+  scan reads before its file is mapped, the tail and the structures its plan reads before it
+  decides, pays that hop, and so does every read of a session created with `MapFiles = false`. On
+  the benchmark machine, a filtered scan of 1 % of the rows took 13 % longer for it, and a rewrite
+  of a column of many distinct values 20 % longer. Up to version 0.15, those reads were made on the
+  caller's thread.
 * A mapped file must not be truncated during a scan. On Linux and macOS, if another process cuts a
   file short while a scan reads it through its mapping, the access to the missing pages faults and
   kills the process. A writer of this library cannot do that while the file is open. A service that

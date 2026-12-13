@@ -786,7 +786,12 @@ internal sealed class FilterEvaluator
             // question of one service's routes under 5xx (2026-11-08).
             Span<int> at = positions.AsSpan(0, open);
             int found = RowIndices.Except(states, decided, at);
-            System.Diagnostics.Debug.Assert(found == open, "The states hold as many open rows as counted.");
+            if (found != open)
+            {
+                // Short of the count, the places past those found are a pooled block's earlier bytes, which the evaluation
+                // below would take for rows.
+                throw new InvalidOperationException($"The filter's states hold {found} open rows of the {open} counted.");
+            }
 
             // Where each open row is in the batch: its place itself, or the batch row the selection had
             // there when this node already evaluates a selection.

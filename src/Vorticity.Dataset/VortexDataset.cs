@@ -207,6 +207,9 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
     /// <summary>The pages the handle keeps from one version to the next: those its walks read and those its commits wrote.</summary>
     internal int KeptPages => _pageCache.Count;
 
+    /// <summary>The open objects and pages the handle's commits retired that a read of an earlier version keeps (<see cref="ObjectCache.RetiredHeld"/>).</summary>
+    internal int RetiredHeld => _objects.RetiredHeld;
+
     /// <summary>
     /// Counts a read of <paramref name="version"/> under way, from before anything of it is read: a scan as it claims its
     /// sink, a cursor as it opens, a change of rows or a job as it begins. Until its <see cref="EndRead"/>, the open objects a

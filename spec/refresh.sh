@@ -10,7 +10,7 @@
 # "upstream changed" and starts meaning "upstream moved since you last looked".
 set -euo pipefail
 
-# Matches the vortex pin in tools/conformance-gen/Cargo.toml. Moving one means moving both.
+# The version that wrote the conformance corpus, which CorpusPinTests holds it to: moving one means moving both.
 PINNED_REF="0.95.0"
 
 ref="${1:-$PINNED_REF}"

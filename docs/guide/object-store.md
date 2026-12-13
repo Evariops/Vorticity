@@ -113,7 +113,7 @@ throws `TornCommitException`, naming its version, and `VortexDataset.RemoveTornC
 it. Run that repair only while no writer commits to the dataset, since it can take a commit being
 written for a torn one.
 
-`MemoryObjectStore` is a test double with hooks for exercising your own error paths. `Fails` refuses a chosen operation, `CrashesAfterPut` throws after a put has landed (so the object exists but its writer never learned it), and `TimeProvider` stamps the objects it creates. It answers every call at once. A test that wants a slow store wraps it in a store of its own, whose calls wait before they forward:
+`MemoryObjectStore` is a test double with hooks for exercising your own error paths. `Fails` refuses a chosen operation, `CrashesAfterPut` throws after a put has landed (so the object exists but its writer never learned it), and `TimeProvider` stamps the objects it creates. It answers every call at once. Up to version 0.15 it had a `Latency` that every call waited, on no clock a test could advance; it is gone. A test that wants a slow store wraps it in a store of its own, whose calls wait before they forward:
 
 ```csharp
 sealed class SlowStore(IObjectStore inner, TimeSpan latency) : IObjectStore
@@ -212,6 +212,9 @@ clouds that speak its API, Azure and Cloud Storage are in the `Vorticity.ObjectS
   concurrent creations, run many times over, are the check.
 * `ReadAsync` writes into the caller's memory until it returns, so that memory must stay alive and
   untouched until the read completes, even when the caller gives up on it.
+* The reads of `FileObjectStore` keep their frames for the process, as the library's own reads do:
+  await each value task once. Blocking on one before it ends throws `InvalidOperationException`; a
+  caller that must block takes `AsTask()` first.
 
 ## Run it
 

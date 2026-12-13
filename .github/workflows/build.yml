@@ -27,9 +27,10 @@ env:
 
 # The checks run side by side, each job on a Linux x64 runner of its own that builds what it needs:
 # a build takes under two minutes, and one runner for everything would run the suites one after
-# the other, twenty minutes on four vCPUs the tests keep busy. The
-# library's one OS-specific path, the file identity behind the mapping cache, answers that it
-# cannot tell where it has no binding.
+# the other, twenty minutes on four vCPUs the tests keep busy. The library's paths of its own by
+# platform are its reads of local files (overlapped reads through a completion port on Windows,
+# positional reads on macOS, reads that do not wait on Linux) and the file identity behind the
+# mapping cache: the tests of local files run again on a Windows runner and a macOS one.
 jobs:
   # Which of the jobs below a change can affect, from the paths it touches: a pull request that
   # edits only documentation, or a Rust tool CI never builds, runs none of them. The trigger itself
@@ -159,8 +160,12 @@ jobs:
     name: test ${{ matrix.name }}
     needs: changes
     if: needs.changes.outputs.test == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os || 'ubuntu-latest' }}
     timeout-minutes: 30
+    # Bash on every runner, Windows' included: the steps below are written for it.
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
@@ -202,6 +207,22 @@ jobs:
             projects: tests/Vorticity.Tests
             runs-alone: true
             build-args: -p:Measure=true
+          # The reads of local files, each platform's own code (OverlappedReads on Windows, a positional
+          # read on the pool on macOS), which no Linux runner reaches; the macOS runner is also Arm64.
+          - name: Vorticity's local files on Windows
+            key: io-windows
+            os: windows-latest
+            projects: tests/Vorticity.Tests
+            filters: >-
+              --filter-not-trait Category=RunsAlone
+              --filter-namespace Vorticity.Tests.IO*
+          - name: Vorticity's local files on macOS
+            key: io-macos
+            os: macos-latest
+            projects: tests/Vorticity.Tests
+            filters: >-
+              --filter-not-trait Category=RunsAlone
+              --filter-namespace Vorticity.Tests.IO*
           - name: the conformance corpus
             key: conformance
             projects: tests/Vorticity.Conformance
@@ -233,16 +254,17 @@ jobs:
       # from the clone VORTICITY_PARQUET_DATA names: without it they skip, and a reader that decrypts to
       # wrong rows or takes a page whose checksum is wrong passes. The files are kept from one run to
       # the next under their commit. A release run fetches them anew: nothing restored from a cache runs
-      # in a release run, which zizmor cannot see through the condition.
+      # in a release run, which zizmor cannot see through the condition. The runners of local files
+      # alone run no Parquet test.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 # zizmor: ignore[cache-poisoning]
         id: parquet-testing
-        if: ${{ github.event_name != 'release' && contains(matrix.projects, 'tests/Vorticity.Tests') }}
+        if: ${{ github.event_name != 'release' && !matrix.os && contains(matrix.projects, 'tests/Vorticity.Tests') }}
         with:
           path: ${{ runner.temp }}/parquet-testing
           key: parquet-testing-${{ env.PARQUET_TESTING_COMMIT }}
 
       - name: Fetch the Parquet test files
-        if: ${{ contains(matrix.projects, 'tests/Vorticity.Tests') && steps.parquet-testing.outputs.cache-hit != 'true' }}
+        if: ${{ !matrix.os && contains(matrix.projects, 'tests/Vorticity.Tests') && steps.parquet-testing.outputs.cache-hit != 'true' }}
         run: |
           git init --quiet "$RUNNER_TEMP/parquet-testing"
           git -C "$RUNNER_TEMP/parquet-testing" fetch --quiet --depth 1 https://github.com/apache/parquet-testing.git "$PARQUET_TESTING_COMMIT"
@@ -308,7 +330,10 @@ jobs:
       # every case skipped is held to tests/skips-allowed.txt, by its class or its method, which says why it may.
       - name: Check the skipped tests
         if: ${{ !cancelled() }}
-        run: python3 tests/skips-check.py "$RUNNER_TEMP/reports" tests/skips-allowed.txt
+        # Windows' runner names its interpreter python.
+        run: |
+          python=$(command -v python3 || command -v python)
+          "$python" tests/skips-check.py "$RUNNER_TEMP/reports" tests/skips-allowed.txt
 
       # Where the time goes, test by test, kept a fortnight: what the next split of the runners is
       # decided on.
@@ -539,9 +564,41 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      # Two commits: a pull request's merge commit and the base it merges into, whose pins the next
+      # step compares.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
+
+      # The corpus and the row vectors are what the reference wrote at the version the tool that
+      # writes each pins, and spec/ the schemas of the corpus's version (CorpusPinTests holds the
+      # two together). A pull request that moves a tool's pin writes its files again, or what is
+      # committed is no longer what the repository's tools write: a dependency bump alone fails here.
+      - name: Check that what the reference wrote moves with its pin
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          status=0
+          check() {
+            local tool=$1 pattern=$2 written=$3 declared=$4 before after
+            git show "HEAD^1:$tool" > "$RUNNER_TEMP/before.toml" 2>/dev/null || : > "$RUNNER_TEMP/before.toml"
+            before=$(grep -m1 -oE "$pattern" "$RUNNER_TEMP/before.toml" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)
+            after=$(grep -m1 -oE "$pattern" "$tool" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
+            if [ "$before" != "$after" ] && [ "$declared" != "$after" ]; then
+              echo "::error title=Written by another version::$tool moves vortex from ${before:-nothing} to $after, and $written still says $declared: run the tool again in this pull request."
+              status=1
+            else
+              echo "$tool: vortex ${before:-nothing} to $after, $written written by $declared"
+            fi
+          }
+          corpus=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["generator"]["vortex_version"])' \
+            tests/Vorticity.Conformance/corpus/manifest.json)
+          vectors=$(python3 -c 'import json, sys; print(json.loads(open(sys.argv[1]).readline())["vortex_version"])' \
+            tests/Vorticity.Conformance/row-vectors/vectors.jsonl)
+          check tools/conformance-gen/Cargo.toml '^vortex = "=[0-9.]+"' tests/Vorticity.Conformance/corpus/manifest.json "$corpus"
+          check tools/row-vectors/Cargo.toml '^vortex-row = .*tag = "[0-9.]+"' tests/Vorticity.Conformance/row-vectors/vectors.jsonl "$vectors"
+          exit $status
 
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
@@ -617,7 +674,7 @@ jobs:
         if: ${{ !cancelled() }}
         continue-on-error: true
         run: |
-          ./spec/refresh.sh
+          ./spec/refresh.sh develop
           if ! git diff --quiet -- spec/; then
             echo "::warning title=Upstream schema drift::spec/ differs from upstream develop"
             git diff -- spec/

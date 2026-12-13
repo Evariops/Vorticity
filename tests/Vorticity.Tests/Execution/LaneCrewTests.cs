@@ -163,6 +163,32 @@ public sealed class LaneCrewTests
     }
 
     /// <summary>
+    /// Two crews want the one lane, and the owner of the first takes its work back before the lane comes back: the lane
+    /// given back goes to the second, which still has work queued. Called alone, the first had nothing to wake, and the
+    /// second's work waited for a lane given back later, or for its owner.
+    /// </summary>
+    [Fact]
+    public async Task ALaneGivenBackPassesACrewWithNothingQueued()
+    {
+        LaneBudget budget = new LaneBudget(1);
+        Assert.True(budget.TryEnter(out long held));
+        LaneCrew first = new LaneCrew(budget, 1);
+        LaneCrew second = new LaneCrew(budget, 1);
+        Gated taken = new Gated(null);
+        taken.Offer(first);
+        Gated waiting = new Gated(null);
+        waiting.Offer(second);
+        await taken.RunOrWaitAsync(first);
+        Assert.True(taken.Started.IsSet, "the first crew's owner did not run its unit");
+        budget.Exit(held);
+        Assert.True(waiting.Started.Wait(TimeSpan.FromSeconds(10), Ct), "the lane given back did not reach the second crew");
+        await waiting.RunOrWaitAsync(second);
+        await first.EndAsync();
+        await second.EndAsync();
+        await AssertEveryLaneBackAsync(budget);
+    }
+
+    /// <summary>
     /// A loop runs under the context its owner had when it made the crew, whatever flow offers the work: what an activity or
     /// any async local is to a unit.
     /// </summary>

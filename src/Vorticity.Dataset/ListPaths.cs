@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 
 namespace Vorticity.Dataset;
 
@@ -19,6 +20,14 @@ namespace Vorticity.Dataset;
 /// <para>
 /// A list is a hierarchy only when the application says so: labels are a set, a stack is a path. The emitter's columns are
 /// those a question fixes, a service and a type of profile say, so that a tree holds one emitter's rows and no other's.
+/// </para>
+/// <para>
+/// The paths never refuse a row. An object that holds a row whose lists walked together differ in length, or whose trees
+/// its writer's memory refuses, keeps no paths of them, and is read as rows; the object itself is written as any other.
+/// </para>
+/// <para>
+/// Two declarations are equal when they name the same columns in the same order, from the same end, with the same most
+/// nodes.
 /// </para>
 /// </remarks>
 public sealed record ListPaths
@@ -72,6 +81,33 @@ public sealed record ListPaths
     }
 
     private readonly int _mostNodes = 1 << 14;
+
+    /// <summary>Whether <paramref name="other"/> declares the same paths: the same columns in the same order, the same end and most nodes.</summary>
+    /// <param name="other">The other declaration.</param>
+    /// <returns>True when both declare the same paths.</returns>
+    public bool Equals(ListPaths? other) =>
+        other is not null && End == other.End && MostNodes == other.MostNodes
+        && Lists.SequenceEqual(other.Lists, StringComparer.Ordinal) && By.SequenceEqual(other.By, StringComparer.Ordinal)
+        && Measures.SequenceEqual(other.Measures, StringComparer.Ordinal);
+
+    /// <summary>A hash of the columns, the end and the most nodes, the same for two equal declarations.</summary>
+    /// <returns>The hash.</returns>
+    public override int GetHashCode()
+    {
+        HashCode hash = new HashCode();
+        hash.Add(End);
+        hash.Add(MostNodes);
+        foreach (IReadOnlyList<string> names in (IReadOnlyList<string>[])[Lists, By, Measures])
+        {
+            hash.Add(names.Count);
+            foreach (string name in names)
+            {
+                hash.Add(name, StringComparer.Ordinal);
+            }
+        }
+
+        return hash.ToHashCode();
+    }
 
     /// <summary>The plan a writer builds the paths by.</summary>
     internal Writing.PathCountsPlan Plan() => new Writing.PathCountsPlan([.. By], [.. Lists], End, [.. Measures], MostNodes);

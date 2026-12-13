@@ -53,6 +53,7 @@ internal sealed class PendingObject : IAsyncDisposable
     // The chunks held and the segments the pipe streams through, counted under the object's account until it ends.
     private readonly WorkAccount _account;
     private readonly AccountMemoryPool _pool;
+    private bool _released;
     private readonly List<IMemoryOwner<byte>> _chunks = [];
 
     /// <summary>Appended to as the bytes go by, rather than computed from the buffer.</summary>
@@ -481,9 +482,18 @@ internal sealed class PendingObject : IAsyncDisposable
     private ReadOnlyMemory<byte> Held(int chunk) =>
         _chunks[chunk].Memory[..(chunk == _chunks.Count - 1 ? _used : SizeOf(chunk))];
 
-    /// <summary>Gives back what the object holds, once it ended: its chunks, its tail's copy, its pool and its account.</summary>
+    /// <summary>
+    /// Gives back what the object holds, once it ended: its chunks, its tail's copy, its pool and its account. A commit, a
+    /// discard and a dispose each call it, the first alone giving anything back.
+    /// </summary>
     private void Release()
     {
+        if (_released)
+        {
+            return;
+        }
+
+        _released = true;
         foreach (IMemoryOwner<byte> chunk in _chunks)
         {
             chunk.Dispose();

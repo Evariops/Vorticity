@@ -594,13 +594,20 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
                     int block = (int)(row / live.BlockRows);
                     if (!live.IsLive(block))
                     {
-                        // A landing past the slice, or past the file's rows, ends the slice.
+                        // A landing past the slice ends it. One past the file's rows short of the slice's end names rows the
+                        // file does not have, which a slice read row by row refuses below.
                         long past = PastDead(live, row, descending);
                         long skipped = descending ? row - past : past - row;
-                        if (skipped >= _left || (ulong)past >= (ulong)rowCount)
+                        if (skipped >= _left)
                         {
                             _left = 0;
                             return past;
+                        }
+
+                        if ((ulong)past >= (ulong)rowCount)
+                        {
+                            throw new VortexFormatException(
+                                $"The key source of '{_owner._path}' names {_left - skipped} rows past the end of a {rowCount}-row file.");
                         }
 
                         _left -= skipped;

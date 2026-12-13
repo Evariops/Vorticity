@@ -239,6 +239,22 @@ A class is deleted rather than demoted when another instrument measures the same
 estimator. Our own bytes read by both readers, for instance, are the four `rewritten` axes of
 `--ratio-check`.
 
+## Many clients at once
+
+```sh
+# The ratio gate's filtered scan of a 1 % band, from 32 clients at once for 10 seconds after a
+# warm-up of 10: the scans a second, and the bytes a scan allocates.
+dotnet run -c Release --project bench/Vorticity.Benchmarks -- --clients 32 10
+```
+
+A scan of a band suspends on its reads, and each suspension takes a frame its async methods keep for
+the process from a stack of the frame's type, under that stack's lock (`SpareSlots<T>`), and gives it
+back. One client never meets
+that lock; 32 meet it on every core. No gate runs this, so run it, at 1 and at the machine's cores,
+before and after a change to how frames are kept (`KeptAsyncMethodBuilder`, `SpareSlots`) or to what
+a scan of a band suspends on: a rate that falls with the clients where it held, or bytes a scan that
+grow, is what the change cost.
+
 ## The gates, and their ceilings
 
 ### `--ratio-check`

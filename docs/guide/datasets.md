@@ -432,7 +432,10 @@ not kept.
 Each region is checked against its checksum whenever it is read from the disk, and one that fails is
 read again from the store. One process owns a directory at a time, and the entries outlive it: the
 next session that opens the directory finds them. A second cache on the same directory, in the same
-process or another, throws `InvalidOperationException`. Processes of one machine share a root instead:
+process or another, throws `InvalidOperationException`. Any other refusal of the system, a disk full,
+no descriptor left, a directory that may not be written, throws its own `IOException`: up to version
+0.15 it was an `InvalidOperationException` too, which blamed another cache. Processes of one machine
+share a root instead:
 
 ```csharp
 options.SynopsisCache = SynopsisCache.OpenShared("/var/cache/vorticity", capacityBytes: 64L * 1024 * 1024 * 1024);
@@ -673,6 +676,11 @@ never lend its values to an unrelated column.
   where objects of an hour keep the default parts of 16 MiB.
 * `DatasetOptions.Session` is the session whose pool, cache and parallelism the dataset's scans use,
   and `DatasetOptions.TimeProvider` is the clock a commit reads its creation time from.
+* Dispose what reads a dataset, a scan's enumerator or a cursor. Until a read ends, the handle keeps
+  open for it the objects its later commits replaced, so that it never opens them again: a loop
+  written by hand without `await using`, its enumerator left undisposed, keeps them for as long as
+  the handle lives. `vortex.dataset.retired_held` ([observability.md](observability.md#the-memory))
+  counts what such reads keep, and one that only grows is a read that never ended.
 
 ## Run it
 

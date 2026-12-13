@@ -36,21 +36,21 @@ internal static class WorkBeside
         if (System.OperatingSystem.IsWindows())
         {
             _ = ThreadPool.UnsafeQueueNativeOverlapped(null); // expect: RS0030 "Execution.Lanes"
-            _ = ThreadPool.BindHandle(handle); // expect: RS0030 "Execution.Lanes"
+            _ = ThreadPool.BindHandle(handle); // expect: RS0030 "IO.OverlappedReads"
             _ = ThreadPool.BindHandle(System.IntPtr.Zero); // expect: RS0030 CS0618 "ThreadPool.BindHandle(nint)"
         }
     }
 
     internal static void PoolSize()
     {
-        _ = ThreadPool.SetMinThreads(1, 1); // expect: RS0030 "Execution.Lanes"
-        _ = ThreadPool.SetMaxThreads(1, 1); // expect: RS0030 "Execution.Lanes"
-        ThreadPool.GetMinThreads(out _, out _); // expect: RS0030 "Execution.Lanes"
-        ThreadPool.GetMaxThreads(out _, out _); // expect: RS0030 "Execution.Lanes"
-        ThreadPool.GetAvailableThreads(out _, out _); // expect: RS0030 "Execution.Lanes"
-        _ = ThreadPool.ThreadCount; // expect: RS0030 "Execution.Lanes"
-        _ = ThreadPool.PendingWorkItemCount; // expect: RS0030 "Execution.Lanes"
-        _ = ThreadPool.CompletedWorkItemCount; // expect: RS0030 "Execution.Lanes"
+        _ = ThreadPool.SetMinThreads(1, 1); // expect: RS0030 "VortexSessionOptions.MaxDegreeOfParallelism"
+        _ = ThreadPool.SetMaxThreads(1, 1); // expect: RS0030 "VortexSessionOptions.MaxDegreeOfParallelism"
+        ThreadPool.GetMinThreads(out _, out _); // expect: RS0030 "Execution.LaneBudget"
+        ThreadPool.GetMaxThreads(out _, out _); // expect: RS0030 "Execution.LaneBudget"
+        ThreadPool.GetAvailableThreads(out _, out _); // expect: RS0030 "Execution.LaneBudget"
+        _ = ThreadPool.ThreadCount; // expect: RS0030 "Execution.LaneBudget"
+        _ = ThreadPool.PendingWorkItemCount; // expect: RS0030 "Execution.LaneBudget"
+        _ = ThreadPool.CompletedWorkItemCount; // expect: RS0030 "Execution.LaneBudget"
     }
 
     internal static void Runs()

@@ -529,8 +529,6 @@ internal sealed class DistinctTable
             return;
         }
 
-        // The valid rows gathered and coded together through the paths of a column without nulls, which skip runs and
-        // compare few values at once, their codes then spread back to their rows and the null code to the others: every
         if (mask.AllInvalid)
         {
             for (int i = 0; i < count && !_abandoned; i++)
@@ -541,6 +539,8 @@ internal sealed class DistinctTable
             return;
         }
 
+        // The valid rows gathered and coded together through the paths of a column without nulls, which skip runs and
+        // compare few values at once, their codes then spread back to their rows and the null code to the others: every
         // row of a nullable column went one at a time. Codes are numbered as their values first come, so the rows up to the
         // first null, which numbers the null code, go as before.
         ReadOnlySpan<byte> bits = mask.Bits;

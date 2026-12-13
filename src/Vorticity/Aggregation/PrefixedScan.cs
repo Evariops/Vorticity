@@ -30,8 +30,8 @@ public enum ListEnd
 /// <remarks>
 /// <para>
 /// A group's aggregates read the rows through its prefix; <see cref="Group{TRecord, TKey}.Ending"/>'s, the rows whose lists end
-/// at it. The aggregates are counts of rows and sums of integer columns as a long, exact. Without an order the groups come in
-/// no promised order.
+/// at it. The aggregates are counts of rows and sums of integer columns, exact: a signed column's as a long, an unsigned one's
+/// as an unsigned long, as a group by sums them. Without an order the groups come in no promised order.
 /// </para>
 /// <para>
 /// The memory is a node per distinct prefix met, its element's bytes and its states: the paths of a tree, held under the

@@ -124,11 +124,20 @@ internal static class Canary
                 await BusiestAsync().ConfigureAwait(false));
         }
 
+        Dictionary<int, (string Name, long Ticks)>? before = ProcessorTicks();
+        long started = Stopwatch.GetTimestamp();
         (double? ratio, string? problem) = await TimeAsync(file).ConfigureAwait(false);
-        return new Reading(ratio, standard?.Standard, standard?.Tolerance ?? 0, problem, await BusiestAsync().ConfigureAwait(false));
+        (string Name, double Cores)? busiest = before is not null && ProcessorTicks() is { } after
+            ? Busiest(before, after, Stopwatch.GetElapsedTime(started))
+            : await BusiestAsync().ConfigureAwait(false);
+        return new Reading(ratio, standard?.Standard, standard?.Tolerance ?? 0, problem, busiest);
     }
 
-    /// <summary>The busiest process other than this one, by the share of a core `ps` gives it; null where `ps` gives nothing.</summary>
+    /// <summary>
+    /// The busiest process other than this one, by the share of a core `ps` gives it; null where `ps` gives nothing. On
+    /// macOS that share decays over the last minute; on Linux it is the process's whole life, which is why a reading there
+    /// counts what each process took while the canary ran instead (<see cref="ProcessorTicks"/>).
+    /// </summary>
     private static async Task<(string Name, double Cores)?> BusiestAsync()
     {
         if (OperatingSystem.IsWindows())
@@ -170,6 +179,85 @@ internal static class Canary
                 double.TryParse(parts[1], CultureInfo.InvariantCulture, out double percent) && percent / 100 > (busiest?.Cores ?? 0))
             {
                 busiest = (Path.GetFileName(parts[2]), percent / 100);
+            }
+        }
+
+        return busiest;
+    }
+
+    /// <summary>
+    /// The processor each process took so far, by its id, in the ticks of <c>/proc/&lt;pid&gt;/stat</c>, user and system time
+    /// together; null off Linux. A process that ends as it is read is left out.
+    /// </summary>
+    private static Dictionary<int, (string Name, long Ticks)>? ProcessorTicks()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return null;
+        }
+
+        Dictionary<int, (string Name, long Ticks)> ticks = [];
+        foreach (string directory in System.IO.Directory.EnumerateDirectories("/proc"))
+        {
+            if (!int.TryParse(Path.GetFileName(directory), CultureInfo.InvariantCulture, out int pid))
+            {
+                continue;
+            }
+
+            string stat;
+            try
+            {
+                stat = System.IO.File.ReadAllText(Path.Combine(directory, "stat"));
+            }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+            {
+                continue;
+            }
+
+            // pid (name) state ppid ...: the name may hold spaces and parentheses, so the fields count from its last ')'.
+            // utime and stime are the stat's 14th and 15th fields, the 12th and 13th after the name.
+            int open = stat.IndexOf('(', StringComparison.Ordinal);
+            int close = stat.LastIndexOf(')');
+            if (open < 0 || close < open)
+            {
+                continue;
+            }
+
+            string[] fields = stat[(close + 1)..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (fields.Length > 12 && long.TryParse(fields[11], CultureInfo.InvariantCulture, out long user) &&
+                long.TryParse(fields[12], CultureInfo.InvariantCulture, out long system))
+            {
+                ticks[pid] = (stat[(open + 1)..close], user + system);
+            }
+        }
+
+        return ticks;
+    }
+
+    /// <summary>
+    /// The busiest process other than this one over <paramref name="elapsed"/>, by the ticks it took between
+    /// <paramref name="before"/> and <paramref name="after"/>; one started between them counts from nothing. The canary's
+    /// own process ended before <paramref name="after"/> was read, so it is not counted.
+    /// </summary>
+    private static (string Name, double Cores)? Busiest(
+        Dictionary<int, (string Name, long Ticks)> before, Dictionary<int, (string Name, long Ticks)> after, TimeSpan elapsed)
+    {
+        // The kernel counts these ticks in USER_HZ, 100 a second on every architecture Linux gives userland a stat on.
+        const double TicksPerSecond = 100;
+        if (elapsed <= TimeSpan.Zero)
+        {
+            return null;
+        }
+
+        int self = Environment.ProcessId;
+        (string Name, double Cores)? busiest = null;
+        foreach ((int pid, (string name, long ticks)) in after)
+        {
+            long taken = ticks - (before.TryGetValue(pid, out var earlier) ? earlier.Ticks : 0);
+            double cores = taken / TicksPerSecond / elapsed.TotalSeconds;
+            if (pid != self && cores > (busiest?.Cores ?? 0))
+            {
+                busiest = (name, cores);
             }
         }
 
@@ -232,7 +320,17 @@ internal static class Canary
         start.ArgumentList.Add(Axis);
         start.ArgumentList.Add(RatioCheck.PassFlag);
 
-        using Process child = Process.Start(start) ?? throw new InvalidOperationException("Could not start the canary.");
+        Process child;
+        try
+        {
+            child = Process.Start(start) ?? throw new InvalidOperationException("the system started no process");
+        }
+        catch (Exception failure) when (failure is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            return (null, $"the kept binary did not start: {failure.Message}");
+        }
+
+        using Process started = child;
         Task<string> output = child.StandardOutput.ReadToEndAsync();
         Task<string> errors = child.StandardError.ReadToEndAsync();
         await child.WaitForExitAsync().ConfigureAwait(false);

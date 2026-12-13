@@ -733,7 +733,8 @@ internal static class TypedScalarReader
         }
     }
 
-    private static bool FitsSigned(long value, PType ptype) => ptype switch
+    /// <summary>Whether a column of <paramref name="ptype"/> can hold the signed <paramref name="value"/>.</summary>
+    internal static bool FitsSigned(long value, PType ptype) => ptype switch
     {
         PType.I8 => value >= sbyte.MinValue && value <= sbyte.MaxValue,
         PType.I16 => value >= short.MinValue && value <= short.MaxValue,
@@ -746,7 +747,8 @@ internal static class TypedScalarReader
         _ => false,
     };
 
-    private static bool FitsUnsigned(ulong value, PType ptype) => ptype switch
+    /// <summary>Whether a column of <paramref name="ptype"/> can hold the unsigned <paramref name="value"/>.</summary>
+    internal static bool FitsUnsigned(ulong value, PType ptype) => ptype switch
     {
         PType.U8 => value <= byte.MaxValue,
         PType.U16 => value <= ushort.MaxValue,

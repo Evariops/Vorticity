@@ -311,16 +311,28 @@ internal static class VariantEncoding
     }
 
     /// <summary>
-    /// Adds every key the objects of <paramref name="value"/> use to <paramref name="keys"/>, sorted by bytes and unique:
-    /// a key already there found by its bytes, and copied only where it is new.
+    /// Adds every key the objects of <paramref name="value"/> use to <paramref name="keys"/>, a set of <see cref="ByteKeys"/>:
+    /// a key already there found by its bytes, and copied only where it is new. <see cref="SortedKeys"/> gives them in
+    /// order, once all are in: a value read from a file may name its keys in any order, and as many as its bytes hold.
     /// </summary>
-    internal static void CollectKeys(ReadOnlySpan<byte> metadata, ReadOnlySpan<byte> value, List<byte[]> keys)
+    internal static void CollectKeys(ReadOnlySpan<byte> metadata, ReadOnlySpan<byte> value, HashSet<byte[]> keys)
     {
         int visits = value.Length;
-        CollectKeys(metadata, value, keys, ref visits, depth: 1);
+        CollectKeys(metadata, value, keys.GetAlternateLookup<ReadOnlySpan<byte>>(), ref visits, depth: 1);
     }
 
-    private static void CollectKeys(ReadOnlySpan<byte> metadata, ReadOnlySpan<byte> value, List<byte[]> keys, ref int visits, int depth)
+    /// <summary>Adds <paramref name="key"/> to the set <paramref name="keys"/>, a copy of it, where it is not there yet.</summary>
+    internal static void AddKey(HashSet<byte[]> keys, ReadOnlySpan<byte> key) => keys.GetAlternateLookup<ReadOnlySpan<byte>>().Add(key);
+
+    /// <summary>The keys of the set <paramref name="keys"/>, sorted by their bytes, as <see cref="FindKey"/> looks them up.</summary>
+    internal static List<byte[]> SortedKeys(HashSet<byte[]> keys)
+    {
+        List<byte[]> sorted = [.. keys];
+        sorted.Sort(KeyOrder);
+        return sorted;
+    }
+
+    private static void CollectKeys(ReadOnlySpan<byte> metadata, ReadOnlySpan<byte> value, HashSet<byte[]>.AlternateLookup<ReadOnlySpan<byte>> keys, ref int visits, int depth)
     {
         Enter(ref visits, depth);
         VariantKind kind = VariantScalar.KindOf(value);
@@ -335,20 +347,10 @@ internal static class VariantEncoding
         {
             if (kind == VariantKind.Object)
             {
-                AddKey(keys, dictionary[nested.IdAt(i)]);
+                keys.Add(dictionary[nested.IdAt(i)]);
             }
 
             CollectKeys(metadata, nested.ValueAt(i), keys, ref visits, depth + 1);
-        }
-    }
-
-    /// <summary>Adds <paramref name="key"/> to the sorted, unique <paramref name="keys"/> where it is not there yet.</summary>
-    internal static void AddKey(List<byte[]> keys, ReadOnlySpan<byte> key)
-    {
-        int at = FindKey(keys, key);
-        if (at < 0)
-        {
-            keys.Insert(~at, key.ToArray());
         }
     }
 
@@ -442,19 +444,10 @@ internal static class VariantEncoding
                     return Array(children);
                 }
 
-                // The new ids follow the keys' order, which is the order the fields are written in.
-                for (int i = 1; i < count; i++)
-                {
-                    (int Id, int Start, int Length) field = children[i];
-                    int j = i - 1;
-                    for (; j >= 0 && children[j].Id > field.Id; j--)
-                    {
-                        children[j + 1] = children[j];
-                    }
-
-                    children[j + 1] = field;
-                }
-
+                // The new ids follow the keys' order, which is the order the fields are written in. A value read from a file
+                // need not hold its fields in that order, and may hold as many as its bytes do: sorted in n log n, and, where
+                // two fields name one key, in the order they came, as each lies after the one before it.
+                children.Sort(static (left, right) => left.Id != right.Id ? left.Id.CompareTo(right.Id) : left.Start.CompareTo(right.Start));
                 return Object(children);
             }
             finally

@@ -26,6 +26,11 @@ namespace Vorticity.Indexes;
 /// each sum over them; its others' rows and sums. Rows are varints, sums zigzag varints of 128 bits. The region's checksum is
 /// the index directory's.
 /// </para>
+/// <para>
+/// A checksum proves the bytes are those a writer wrote, not that the writer was this library: every count is held to the
+/// bytes left, each thing it counts taking one byte at least, and a block to the bytes its nodes take at least, before
+/// anything is allocated by it, and whatever does not read throws <see cref="VortexFormatException"/>.
+/// </para>
 /// </remarks>
 internal sealed class PathCounts
 {
@@ -118,7 +123,7 @@ internal sealed class PathCounts
     /// <summary>Element <paramref name="element"/>'s bytes: for each list, its validity, its length and its bytes.</summary>
     internal ReadOnlySpan<byte> Element(int element) => _bytes.AsSpan(_elementStarts[element], _elementLengths[element]);
 
-    /// <summary>Emitter <paramref name="emitter"/>'s tree, read out of its block.</summary>
+    /// <summary>Emitter <paramref name="emitter"/>'s tree, read out of its block, whose length <see cref="From"/> held its nodes to.</summary>
     internal PathTree TreeOf(int emitter)
     {
         int nodes = _nodeCounts[emitter];
@@ -128,8 +133,8 @@ internal sealed class PathCounts
         int at = 0;
         for (int node = 0; node < nodes; node++)
         {
-            int parent = checked((int)Varint.Read64<Errors>(block, ref at)) - 1;
-            int element = checked((int)Varint.Read64<Errors>(block, ref at)) - 1;
+            int parent = Count(block, ref at) - 1;
+            int element = Count(block, ref at) - 1;
             if (parent >= node || (node > 0 && parent < 0) || element >= _elementStarts.Length || (node > 0 && element < 0))
             {
                 throw new VortexFormatException($"A path's node {node} names parent {parent} and element {element} in a tree of {nodes} nodes.");
@@ -137,13 +142,13 @@ internal sealed class PathCounts
 
             tree.Parent[node] = parent;
             tree.Element[node] = element;
-            tree.EndingRows[node] = checked((long)Varint.Read64<Errors>(block, ref at));
+            tree.EndingRows[node] = Rows(block, ref at);
             for (int m = 0; m < measures; m++)
             {
                 tree.EndingSums[(node * measures) + m] = ReadSum(block, ref at);
             }
 
-            tree.OtherRows[node] = checked((long)Varint.Read64<Errors>(block, ref at));
+            tree.OtherRows[node] = Rows(block, ref at);
             for (int m = 0; m < measures; m++)
             {
                 tree.OtherSums[(node * measures) + m] = ReadSum(block, ref at);
@@ -159,6 +164,7 @@ internal sealed class PathCounts
     }
 
     /// <summary>The region <paramref name="bytes"/> hold: its header, its elements and its emitters, the blocks read as asked.</summary>
+    /// <exception cref="VortexFormatException">The bytes are not a region of paths this library reads.</exception>
     internal static PathCounts From(ReadOnlySpan<byte> bytes)
     {
         int at = 0;
@@ -170,51 +176,61 @@ internal sealed class PathCounts
         int[] by = Fields(bytes, ref at);
         int[] lists = Fields(bytes, ref at);
         int[] measures = Fields(bytes, ref at);
-        ListEnd end = bytes[at++] switch
+        ListEnd end = Byte(bytes, ref at) switch
         {
             0 => ListEnd.First,
             1 => ListEnd.Last,
             byte other => throw new VortexFormatException($"A list's paths start from end {other}."),
         };
 
-        double share = BinaryPrimitives.ReadDoubleLittleEndian(bytes[at..]);
-        at += sizeof(double);
-        int elements = Count(bytes, ref at);
+        double share = BinaryPrimitives.ReadDoubleLittleEndian(Take(bytes, ref at, sizeof(double)));
+
+        // An element is its length and its bytes, one byte at least.
+        int elements = Count(bytes, ref at, least: 1);
         int[] elementStarts = new int[elements];
         int[] elementLengths = new int[elements];
         for (int e = 0; e < elements; e++)
         {
-            elementLengths[e] = Count(bytes, ref at);
+            elementLengths[e] = Count(bytes, ref at, least: 1);
             elementStarts[e] = at;
-            at = checked(at + elementLengths[e]);
+            at += elementLengths[e];
         }
 
-        int emitters = Count(bytes, ref at);
+        // An emitter is its key's length, whether it is complete, its nodes and its block's length, four bytes at least; a
+        // node is its parent, its element, two counts of rows and two sums a measure, a byte each at least.
+        int emitters = Count(bytes, ref at, least: 4);
         int[] keyStarts = new int[emitters];
         int[] keyLengths = new int[emitters];
         bool[] complete = new bool[emitters];
         int[] nodeCounts = new int[emitters];
         int[] blockLengths = new int[emitters];
+        long nodeBytes = 4 + (2L * measures.Length);
+        long blocks = 0;
         for (int e = 0; e < emitters; e++)
         {
-            keyLengths[e] = Count(bytes, ref at);
+            keyLengths[e] = Count(bytes, ref at, least: 1);
             keyStarts[e] = at;
-            at = checked(at + keyLengths[e]);
-            complete[e] = bytes[at++] != 0;
+            at += keyLengths[e];
+            complete[e] = Byte(bytes, ref at) != 0;
             nodeCounts[e] = Count(bytes, ref at);
-            blockLengths[e] = Count(bytes, ref at);
+            blockLengths[e] = Count(bytes, ref at, least: 1);
+            blocks += blockLengths[e];
+            if (nodeCounts[e] * nodeBytes > blockLengths[e])
+            {
+                throw new VortexFormatException($"A list's paths name {nodeCounts[e]} nodes of {measures.Length} measures in a block of {blockLengths[e]} bytes.");
+            }
+        }
+
+        if (blocks != bytes.Length - at)
+        {
+            throw new VortexFormatException($"A list's paths hold blocks of {blocks} bytes in the {bytes.Length - at} bytes past their emitters.");
         }
 
         int[] blockStarts = new int[emitters];
         for (int e = 0; e < emitters; e++)
         {
             blockStarts[e] = at;
-            at = checked(at + blockLengths[e]);
-        }
-
-        if (at != bytes.Length)
-        {
-            throw new VortexFormatException($"A list's paths end at {at} in a region of {bytes.Length} bytes.");
+            at += blockLengths[e];
         }
 
         return new PathCounts(
@@ -223,7 +239,7 @@ internal sealed class PathCounts
 
     private static int[] Fields(ReadOnlySpan<byte> bytes, ref int at)
     {
-        int count = Count(bytes, ref at);
+        int count = Count(bytes, ref at, least: 1);
         int[] fields = new int[count];
         for (int i = 0; i < count; i++)
         {
@@ -233,10 +249,40 @@ internal sealed class PathCounts
         return fields;
     }
 
+    /// <summary>A count of things that take <paramref name="least"/> bytes each, or a length of that many bytes: held to the bytes left.</summary>
+    private static int Count(ReadOnlySpan<byte> bytes, ref int at, int least)
+    {
+        int count = Count(bytes, ref at);
+        return count <= (bytes.Length - at) / least
+            ? count
+            : throw new VortexFormatException($"A list's paths count {count} things of {least} bytes at least at {at}, where {bytes.Length - at} bytes are left.");
+    }
+
     private static int Count(ReadOnlySpan<byte> bytes, ref int at)
     {
         ulong value = Varint.Read64<Errors>(bytes, ref at);
         return value <= int.MaxValue ? (int)value : throw new VortexFormatException($"A list's paths count {value} at {at}.");
+    }
+
+    private static long Rows(ReadOnlySpan<byte> bytes, ref int at)
+    {
+        ulong value = Varint.Read64<Errors>(bytes, ref at);
+        return value <= long.MaxValue ? (long)value : throw new VortexFormatException($"A list's paths count {value} rows at {at}.");
+    }
+
+    private static byte Byte(ReadOnlySpan<byte> bytes, ref int at) =>
+        at < bytes.Length ? bytes[at++] : throw new VortexFormatException($"A list's paths end at {at}, where a byte was due.");
+
+    private static ReadOnlySpan<byte> Take(ReadOnlySpan<byte> bytes, ref int at, int length)
+    {
+        if (length > bytes.Length - at)
+        {
+            throw new VortexFormatException($"A list's paths end at {bytes.Length}, where {length} bytes were due at {at}.");
+        }
+
+        ReadOnlySpan<byte> taken = bytes.Slice(at, length);
+        at += length;
+        return taken;
     }
 
     /// <summary>A sum: a zigzag varint of 128 bits.</summary>
@@ -252,6 +298,11 @@ internal sealed class PathCounts
             }
 
             byte b = bytes[at++];
+            if (shift == 126 && (b & 0x7C) != 0)
+            {
+                throw new VortexFormatException($"A list's paths hold a sum past 128 bits at {at}.");
+            }
+
             value |= (UInt128)(b & 0x7F) << shift;
             if ((b & 0x80) == 0)
             {

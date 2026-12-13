@@ -102,7 +102,7 @@ public sealed class ShapeTests
         // answers late, a read held open so that lanes overlap.
         (TestDelay, "tests/Vorticity.Tests/Aggregation/DistinctCoreTests.cs", 1),
         (TestDelay, "tests/Vorticity.Tests/Dataset/DatasetCompactionLanesTests.cs", 1),
-        (TestDelay, "tests/Vorticity.Tests/Dataset/DatasetQuestionReadAheadTests.cs", 1),
+        (TestDelay, "tests/Vorticity.Tests/Dataset/InFlightStore.cs", 1),
         (TestDelay, "tests/Vorticity.Tests/Dataset/DatasetVacuumTests.cs", 1),
         (TestDelay, "tests/Vorticity.Tests/Dataset/StoreLatency.cs", 1),
         (TestDelay, "tests/Vorticity.Tests/IO/InMemoryRangeTransport.cs", 1),
@@ -150,6 +150,7 @@ public sealed class ShapeTests
     private static readonly Regex TaskCollection = new Regex(@"\b(?:List|Queue|Stack)<\(?[^>;\n]*\bTask\b|\bTask(?:<[^;\n]*>)?\??\[\]", RegexOptions.CultureInvariant);
     private static readonly Regex TreatWarningsFalse = new Regex(@"<TreatWarningsAsErrors>\s*false\s*<", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex NoWarn = new Regex(@"<NoWarn>([^<]*)</NoWarn>", RegexOptions.CultureInvariant);
+    private static readonly Regex Discard = new Regex(@"\G_[ \t]*=[ \t]*@?[A-Za-z_][A-Za-z0-9_]*[ \t]*;", RegexOptions.CultureInvariant);
 
     [Fact]
     public void EveryShapeIsCountedAtWhatTheTreeStillHolds()
@@ -220,7 +221,10 @@ public sealed class ShapeTests
         Assert.True(moved.Count == 0, "Shapes moved; a count only goes down, lowered here as the code goes:\n" + string.Join('\n', moved));
     }
 
-    /// <summary>The catches of <paramref name="text"/> whose body holds nothing but blanks and comments.</summary>
+    /// <summary>
+    /// The catches of <paramref name="text"/> whose body holds nothing but blanks, comments and discards of a name
+    /// (<c>_ = failure;</c>): a discard quiets the compiler about the name, and the failure still goes nowhere.
+    /// </summary>
     internal static int EmptyCatches(string text)
     {
         int empty = 0;
@@ -243,6 +247,11 @@ public sealed class ShapeTests
             if (at < text.Length && text[at] == '{')
             {
                 int inside = PastBlanks(text, at + 1);
+                while (Discard.Match(text, inside) is { Success: true } discard && discard.Index == inside)
+                {
+                    inside = PastBlanks(text, inside + discard.Length);
+                }
+
                 if (inside < text.Length && text[inside] == '}')
                 {
                     empty++;
@@ -251,6 +260,18 @@ public sealed class ShapeTests
         }
 
         return empty;
+    }
+
+    [Theory]
+    [InlineData("try { Go(); }\ncatch { }", 1)]
+    [InlineData("try { Go(); }\ncatch (IOException failure) { _ = failure; }", 1)]
+    [InlineData("try { Go(); }\ncatch (IOException failure) when (Quiet)\n{\n    // gone\n    _ = failure;\n}", 1)]
+    [InlineData("try { Go(); }\ncatch (IOException failure) { _ = Count(failure); }", 0)]
+    [InlineData("try { Go(); }\ncatch (IOException failure) { _ = failure; throw; }", 0)]
+    [InlineData("try { Go(); }\ncatch (IOException failure) { Seen = failure; }", 0)]
+    public void ACatchThatOnlyDiscardsItsFailureIsEmpty(string text, int empty)
+    {
+        Assert.Equal(empty, EmptyCatches(text));
     }
 
     /// <summary>Whether a NoWarn list names a diagnostic past the project's experimental API.</summary>
@@ -346,7 +367,7 @@ public sealed class ShapeTests
         }
     }
 
-    private static string RepositoryRoot()
+    internal static string RepositoryRoot()
     {
         for (DirectoryInfo? directory = new DirectoryInfo(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
         {

@@ -572,6 +572,12 @@ internal static class ColumnData
         CanonicalNode list = arena.GetNode(node);
         ReadOnlySpan<byte> bytes = Values(arena, list.ElementsIndex);
         Span<Guid> into = Destination(destination, list.Length);
+        if (bytes.Length < (long)into.Length * 16)
+        {
+            // Checked once for the vectors below, which read without a bound.
+            throw new VortexFormatException($"A uuid column of {into.Length} rows holds {bytes.Length} bytes, short of 16 a row.");
+        }
+
         int i = 0;
         if (BitConverter.IsLittleEndian && Vector128.IsHardwareAccelerated)
         {

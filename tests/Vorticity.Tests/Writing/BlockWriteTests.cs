@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 using Vorticity.Arrays;
@@ -83,6 +84,123 @@ public sealed class BlockWriteTests
                 Assert.True(once.AsSpan().SequenceEqual(file), $"calls of {calls} rows, degree {degree}: {file.Length} bytes against {once.Length}");
             }
         }
+    }
+
+    /// <summary>
+    /// A sink that refuses a write, or whose write is cancelled, while the blocks of a call fly or the chunks they ended are
+    /// emitted: the call throws what failed it, at one lane and at four and wherever the failure falls among the call's
+    /// writes, and the writer gives its file up, so that a later write or completion throws rather than complete a file
+    /// without the chunks it let go. Each batch owns its bytes, its arena reset once its write returned or failed, and the
+    /// disposal, which abandons the file, ends.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AWriteThatFailsInFlightGivesItsFileUp(bool cancelled)
+    {
+        (DType schema, CanonicalArena arena, int root) = Build();
+        foreach (int degree in (int[])[1, 4])
+        {
+            int writes = (await WriteFailingAsync(schema, arena, root, degree, refused: int.MaxValue, cancelled)).Writes;
+            Assert.True(writes > 8, $"degree {degree}: {writes} writes of the sink while the rows were written");
+            foreach (int refused in (int[])[2, 3, writes / 4, writes / 2, writes - 1, writes])
+            {
+                (Exception? failed, _) = await WriteFailingAsync(schema, arena, root, degree, refused, cancelled);
+                string at = $"degree {degree}, write {refused} of {writes} refused";
+                Assert.True(failed is not null, $"{at}: no call failed");
+                Assert.True(cancelled ? failed is OperationCanceledException : failed is IOException, $"{at}: {failed}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// <paramref name="root"/>'s rows written in calls of three blocks at <paramref name="degree"/> to a sink that refuses its
+    /// <paramref name="refused"/>th write, or cancels it: the failure the calls threw, checked to have given the file up, and
+    /// the writes the sink took while the calls ran.
+    /// </summary>
+    private static async Task<(Exception? Failed, int Writes)> WriteFailingAsync(
+        DType schema, CanonicalArena arena, int root, int degree, int refused, bool cancelled)
+    {
+        using CancellationTokenSource cancel = new CancellationTokenSource();
+        await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = degree);
+        using MemoryStream stream = new MemoryStream();
+        FailingSink sink = new FailingSink(new StreamSegmentSink(stream, ownsStream: false), refused, cancelled ? cancel : null);
+        Exception? failed = null;
+        int writes;
+        await using (VortexFileWriter writer = VortexFileWriter.Create(sink, schema, Options, session))
+        {
+            CanonicalArena owned = new CanonicalArena();
+            int calls = 3 * Block;
+            for (int start = 0; start < Rows && failed is null; start += calls)
+            {
+                int count = Math.Min(calls, Rows - start);
+                int rows = owned.CopyFrom(owned, CanonicalSlice.SliceAcross(arena, owned, root, start, count));
+                using RecordBatch batch = new RecordBatch(owned, rows, start);
+                try
+                {
+                    await writer.WriteAsync(batch, cancel.Token);
+                }
+                catch (Exception failure) when (failure is IOException or OperationCanceledException)
+                {
+                    failed = failure;
+                }
+                finally
+                {
+                    owned.Reset();
+                }
+            }
+
+            writes = sink.Writes;
+            if (failed is null)
+            {
+                await writer.CompleteAsync();
+                return (null, writes);
+            }
+
+            int again = owned.CopyFrom(owned, CanonicalSlice.SliceAcross(arena, owned, root, 0, Block));
+            using (RecordBatch batch = new RecordBatch(owned, again, 0))
+            {
+                InvalidOperationException given = await Assert.ThrowsAsync<InvalidOperationException>(async () => await writer.WriteAsync(batch));
+                Assert.Contains("gave its file up", given.Message, StringComparison.Ordinal);
+            }
+
+            owned.Reset();
+            await Assert.ThrowsAsync<InvalidOperationException>(async () => await writer.CompleteAsync());
+        }
+
+        return (failed, writes);
+    }
+
+    /// <summary>
+    /// A sink that passes its writes through but one, which it refuses, or which it finds cancelled, its writer's token
+    /// cancelled as it comes: what a file whose disk fails, or whose write is cancelled as it goes out, meets.
+    /// </summary>
+    private sealed class FailingSink(StreamSegmentSink inner, int refused, CancellationTokenSource? cancel) : ISegmentSink
+    {
+        private int _writes;
+
+        /// <summary>The writes taken, the one refused among them.</summary>
+        internal int Writes => Volatile.Read(ref _writes);
+
+        public long Position => inner.Position;
+
+        public ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken)
+        {
+            if (Interlocked.Increment(ref _writes) != refused)
+            {
+                return inner.WriteAsync(data, cancellationToken);
+            }
+
+            if (cancel is null)
+            {
+                throw new IOException("the sink refused this write");
+            }
+
+            cancel.Cancel();
+            throw new OperationCanceledException(cancel.Token);
+        }
+
+        public ValueTask FlushAsync(CancellationToken cancellationToken) => inner.FlushAsync(cancellationToken);
     }
 
     /// <summary>The file of <paramref name="root"/>'s rows written in calls of <paramref name="calls"/> rows, each a batch that owns its bytes, its arena reset once its write returns.</summary>

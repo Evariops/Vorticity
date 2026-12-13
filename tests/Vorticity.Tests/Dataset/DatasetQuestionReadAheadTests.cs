@@ -192,61 +192,6 @@ public sealed partial class DatasetQuestionReadAheadTests
         return (store, await VortexDataset.OpenAsync(store, new DatasetOptions { Session = session }, Ct), rows);
     }
 
-    /// <summary>A store whose reads of data objects each take a few milliseconds, and which counts how many are in flight at once.</summary>
-    private sealed class InFlightStore(IObjectStore inner) : ForwardingStore(inner)
-    {
-        private int _inFlight;
-        private int _most;
-        private long _reads;
-
-        internal int MostInFlight => Volatile.Read(ref _most);
-
-        internal long DataReads => Interlocked.Read(ref _reads);
-
-        public override async ValueTask<ObjectRead> ReadAsync(string key, long offset, Memory<byte> destination, string? ifToken, CancellationToken cancellationToken)
-        {
-            if (!key.StartsWith("data/", StringComparison.Ordinal))
-            {
-                return await Inner.ReadAsync(key, offset, destination, ifToken, cancellationToken);
-            }
-
-            return await HeldAsync(() => Inner.ReadAsync(key, offset, destination, ifToken, cancellationToken));
-        }
-
-        public override async ValueTask<ObjectRead> ReadTailAsync(string key, Memory<byte> destination, CancellationToken cancellationToken)
-        {
-            if (!key.StartsWith("data/", StringComparison.Ordinal))
-            {
-                return await Inner.ReadTailAsync(key, destination, cancellationToken);
-            }
-
-            return await HeldAsync(() => Inner.ReadTailAsync(key, destination, cancellationToken));
-        }
-
-        private async ValueTask<ObjectRead> HeldAsync(Func<ValueTask<ObjectRead>> read)
-        {
-            Interlocked.Increment(ref _reads);
-            int now = Interlocked.Increment(ref _inFlight);
-            for (int most = Volatile.Read(ref _most); now > most; most = Volatile.Read(ref _most))
-            {
-                if (Interlocked.CompareExchange(ref _most, now, most) == most)
-                {
-                    break;
-                }
-            }
-
-            try
-            {
-                await Task.Delay(5);
-                return await read();
-            }
-            finally
-            {
-                Interlocked.Decrement(ref _inFlight);
-            }
-        }
-    }
-
     [VortexRecord]
     public partial record struct Row(int Day, string Service, long Sequence, double Measure);
 

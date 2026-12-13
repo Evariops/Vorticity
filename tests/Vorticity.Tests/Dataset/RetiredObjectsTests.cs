@@ -68,6 +68,37 @@ public sealed partial class RetiredObjectsTests
     }
 
     /// <summary>
+    /// A read begun before a merge and never ended, its enumerator taken a batch from and left undisposed, keeps the objects
+    /// the merge replaced for as long as it lasts, the reads after it ending all the same: the handle counts what it keeps,
+    /// and lets go of it once the enumerator is disposed at last.
+    /// </summary>
+    [Fact]
+    public async Task AnEnumeratorNotDisposedKeepsWhatTheCommitsAfterItRetired()
+    {
+        await using MemoryObjectStore store = new MemoryObjectStore();
+        await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Row.Schema, Options(), Ct);
+        List<Row> all = await AppendAsync(dataset, appends: 8);
+        Assert.Equal(all.Count, (await dataset.Scan<Row>().ToRecordsAsync(Ct).ToListAsync(Ct)).Count);
+
+        Scan<Row>.AsyncEnumerator left = dataset.Scan<Row>().GetAsyncEnumerator(Ct);
+        try
+        {
+            Assert.True(await left.MoveNextAsync());
+            CompactionResult? job = await dataset.CompactAsync(cancellationToken: Ct);
+            Assert.Equal(OperationOutcome.Applied, job?.Outcome);
+            Assert.Equal(all.Count, (await dataset.Scan<Row>().ToRecordsAsync(Ct).ToListAsync(Ct)).Count);
+            Assert.True(dataset.RetiredHeld > 0, $"{dataset.RetiredHeld} objects kept for the read left under way");
+        }
+        finally
+        {
+            await left.DisposeAsync();
+        }
+
+        Assert.Equal(0, dataset.RetiredHeld);
+        Assert.True(dataset.OpenObjects.Open <= 1, $"{dataset.OpenObjects.Open} objects open once the read ended");
+    }
+
+    /// <summary>
     /// Deletes one after another in one object write its deletion vector and its counts of deleted rows anew each time,
     /// out of its entry, and the handle keeps each as it writes them: those a later delete replaced leave its pages, where
     /// they stayed until the registry's next turn, two pages a delete.

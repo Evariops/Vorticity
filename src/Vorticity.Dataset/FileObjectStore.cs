@@ -27,6 +27,13 @@ namespace Vorticity.Dataset;
 /// claimed in place too, and a process that dies there leaves a short commit, which the dataset names
 /// with <see cref="TornCommitException"/> and <see cref="VortexDataset.RemoveTornCommitAsync"/> removes.
 /// </summary>
+/// <remarks>
+/// Its reads, <see cref="ReadAsync"/>, <see cref="ReadTailAsync"/> and <see cref="ReadIfPresentAsync"/>, are the system's
+/// asynchronous reads, and a read that suspends keeps its frame for the process, which the next read takes on any thread:
+/// a dataset reads its objects through them, many to a question. Their value tasks are awaited once, as a
+/// <see cref="ValueTask{TResult}"/> asks: blocking on one before it ends throws <see cref="InvalidOperationException"/>.
+/// A caller that must block takes <see cref="ValueTask{TResult}.AsTask"/> first.
+/// </remarks>
 public sealed class FileObjectStore : IObjectStore
 {
     /// <summary>How long a read waits for a put that still holds its object.</summary>
@@ -229,7 +236,8 @@ public sealed class FileObjectStore : IObjectStore
     /// <remarks>
     /// The file's presence is asked before it is opened, which tells an absent key without the exception an open throws; a
     /// file deleted between the two is caught as <see cref="ReadAsync"/>'s absence. A read that names the token of a file
-    /// held open reads it as <see cref="ReadAsync"/> does, whatever its path holds now.
+    /// held open reads it as <see cref="ReadAsync"/> does, whatever its path holds now. Its value task is the store's
+    /// reads' own kind, awaited once (see the remarks of the class).
     /// </remarks>
     [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
     public async ValueTask<ObjectRead?> ReadIfPresentAsync(

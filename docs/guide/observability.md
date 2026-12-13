@@ -86,7 +86,7 @@ a bucket or a token.
 
 The time to the first byte runs from the moment the request is handed to the HTTP client, so a request that waits for a new connection counts its TLS handshake. The connections themselves are the platform's: `System.Net.Http` reports the connections open (`http.client.open_connections`), how long a request waited for one (`http.client.request.time_in_queue`), and the requests and their durations, which OpenTelemetry collects as it does for any other client. A first byte that is slow only when the connections open grow is a handshake, not the service.
 
-The package Vorticity.Dataset adds seven instruments to the same meter, the first time a dataset
+The package Vorticity.Dataset adds nine instruments to the same meter, the first time a dataset
 commits, compacts, vacuums or reads:
 
 ```
@@ -97,6 +97,8 @@ instrument vortex.dataset.compaction.bytes_read (By): Bytes the compactions that
 instrument vortex.dataset.compaction.bytes_written (By): Bytes the compactions that ran to their commit wrote, by trigger.
 instrument vortex.dataset.vacuum.objects_deleted ({object}): Objects vacuums deleted.
 instrument vortex.dataset.layout.avoidable_bytes (By): Bytes the objects read as rows under a filter would have been spared by an order of the rows by the filter's column or variant key, by value (ComponentAdvice).
+instrument vortex.dataset.key_index.unreadable ({object}): Objects read without their key index, its pages not holding the keys its table names: a damaged index, which slows a read and changes no answer.
+instrument vortex.dataset.retired_held ({item}): Open objects and pages the commits of the dataset handles retired that a read of an earlier version still keeps: a count that only grows is a read that never ended, an enumerator of a scan never disposed.
 ```
 
 A commit is tagged with `vortex.operation` (`create`, `append`, `import`, `replace`, `delete`, `update`,
@@ -140,6 +142,7 @@ An out-of-memory is never let go, and a cancellation the work asked for is never
 | `vortex.site` | where |
 |---|---|
 | `scan.read_ahead`, `scan.split` | a scan's read ahead, or one of its splits, given up as the scan ends |
+| `scan.reset_after_failure` | the release of what a failed batch held, which failed behind the batch's own failure: the caller sees the batch's |
 | `source.read` | a read of a batch's segments still in flight when another read of the batch failed |
 | `parquet.read_ahead` | a Parquet reader's read ahead, given up as the reader ends |
 | `parquet.offset_index` | an offset index another writer wrote that the reader may not trust: its chunk is read whole |
@@ -157,6 +160,20 @@ An out-of-memory is never let go, and a cancellation the work asked for is never
 
 The stores add `vortex.store.uploads_left`, the uploads in parts a put gave up and could not abort, or may have started without learning it: their parts are billed until the bucket's lifecycle rule takes them.
 
+### The failures that end the process
+
+Two failures end the process with `Environment.FailFast` rather than with an exception: the upkeep
+of what no session owns, such as a synopsis cache's writes or memory given back to the system,
+throwing past what it handles, and a claim of a crew's work, which the writers and the reads of
+Parquet files run on their lanes, throwing against its contract. Both are bugs of the library, and
+either leaves state that nothing would release, a budget's turn held for good or a lane short.
+`AppDomain.UnhandledException` is not raised and nothing the host registered for the way out runs,
+so a host that flushes its logs as it ends does not get to. The runtime writes the message and the
+stack to the standard error, and on Windows to the event log; with crash dumps enabled
+(`DOTNET_DbgEnableMiniDump=1`), the dump is taken at the fault. Up to version 0.15, both ran on
+threads of the pool, where an exception ended the process too, but through
+`AppDomain.UnhandledException`.
+
 ### The memory
 
 The memory the library holds is on the same meter as gauges, read when a listener collects, one per sort of memory:
@@ -172,6 +189,7 @@ The memory the library holds is on the same meter as gauges, read when a listene
 | `vortex.memory.rest.part`, tagged by `part` | the parts of the rest: what the heap held past the work at the last full collection (`live`), what it grew by since (`uncertain`), what the collector keeps committed and free, which a collection gives back (`reclaimable`), the free space between the arrays of the pinned heap, which none does (`pinned_free`), what the work let go and no collection took yet (`pending`), and in a container what it uses past what the library knows (`container`) |
 | `vortex.memory.pinned` | the pinned memory the library holds: its slabs, which its blocks are cut from, and its blocks past the pool's classes |
 | `vortex.dataset.handles` | the dataset handles open |
+| `vortex.dataset.retired_held` | the open objects and pages the commits of the dataset handles replaced that a read of an earlier version still keeps: a count that only grows is a read that never ended, an enumerator of a scan or a cursor never disposed ([datasets.md](datasets.md#watch-out)) |
 
 Three counters go with them, counted since the process started:
 
@@ -200,7 +218,7 @@ activity vortex.write [Error]: vortex.rows=1, vortex.bytes=0, vortex.completed=F
 
 A scan over a dataset adds two tags when they apply. `vortex.lanes` is the most lanes a pass of the scan ran on at once: the lanes its admission granted and the session had free as it started, which questions beside it may have taken. `vortex.opens_in_flight` is the most of its objects being opened at once ahead of their readers. Over an object store, an object a scan opens at its turn costs it one request after another, so a scan slow over many new objects with few opens in flight waited for its objects one by one.
 
-A write that is abandoned, or disposed without `CompleteAsync`, ends its activity with `vortex.completed=False` and the status `Error`, described as `abandoned`. Activities are children of whatever activity is current when the scan or the writer starts, so a request's trace shows the scans it ran. A scan's own work runs under its activity: the reads it asks of its source, on your loop's flow or on its lanes beside it, are made with the scan's activity current, so that an object store's requests, or the spans your own source opens, are its children. Your loop's body keeps the activity it had, between the batches as after the scan. A write's helpers run under the write's activity the same way. What the scan's work sees is the execution context of the scan's first step, the scan's activity made current in it: an `AsyncLocal` your code sets after the scan began, a logging scope or a tenant your store client reads, is not seen by the reads the scan makes from then on. This holds for the scan's batches and records, its counts, its minimums and maximums and its variant paths. An aggregation, a group by or a sum makes its reads with your activity current, beside its scan's. `ExplainAsync(analyze: true)` reads statistics and zone maps without starting one, and `ExplainAsync()` reads nothing.
+A write that is abandoned, or disposed without `CompleteAsync`, ends its activity with `vortex.completed=False` and the status `Error`, described as `abandoned`. Activities are children of whatever activity is current when the scan or the writer starts, so a request's trace shows the scans it ran. A scan's own work runs under its activity: the reads it asks of its source, on your loop's flow or on its lanes beside it, are made with the scan's activity current, so that an object store's requests, or the spans your own source opens, are its children. Your loop's body keeps the activity it had, between the batches as after the scan. A write's helpers run under the write's activity the same way. What the scan's work sees is the execution context of the scan's first step, the scan's activity made current in it: an `AsyncLocal` your code sets after the scan began, a logging scope or a tenant your store client reads, is not seen by the reads the scan makes from then on. Without a listener that samples the scan's activity, or with the flow of the context suppressed as the scan began, nothing is set: the scan's work runs under your loop's context as it is at each step. This holds for the scan's batches and records, its counts, its minimums and maximums and its variant paths. An aggregation, a group by or a sum makes its reads with your activity current, beside its scan's. `ExplainAsync(analyze: true)` reads statistics and zone maps without starting one, and `ExplainAsync()` reads nothing.
 
 A dataset's commit, compaction and vacuum get one activity each, `vortex.dataset.commit` over all of
 a commit's attempts, `vortex.dataset.compaction`, whose passes and commit are its children, and

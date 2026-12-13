@@ -23,6 +23,22 @@ public sealed partial class LocationTests
     [VortexRecord]
     public partial record struct Reading(int Day, double Celsius);
 
+    /// <summary>A store whose reads each end on a thread of the pool, after their caller returned: every open over it suspends.</summary>
+    private sealed class YieldingReads(IObjectStore inner) : ForwardingStore(inner)
+    {
+        public override async ValueTask<ObjectRead> ReadAsync(string key, long offset, Memory<byte> destination, string? ifToken, CancellationToken cancellationToken)
+        {
+            await Task.Yield();
+            return await Inner.ReadAsync(key, offset, destination, ifToken, cancellationToken);
+        }
+
+        public override async ValueTask<ObjectRead> ReadTailAsync(string key, Memory<byte> destination, CancellationToken cancellationToken)
+        {
+            await Task.Yield();
+            return await Inner.ReadTailAsync(key, destination, cancellationToken);
+        }
+    }
+
     /// <summary>A file of <see cref="ReadingRows"/> readings, written once per run.</summary>
     internal static Task<string> ReadingsFileAsync() => Readings.Value;
 
@@ -150,6 +166,28 @@ public sealed partial class LocationTests
 
         await Assert.ThrowsAsync<ObjectNotFoundException>(async () => await session.OpenAsync("mem://lake/readings/none.vortex", cancellationToken: ct));
     }
+
+    /// <summary>
+    /// An open whose reads end on another thread may be blocked on, as it could before the frames below it were kept: a
+    /// console's entry or a test's setup that cannot await gets its file, every time.
+    /// </summary>
+    [Fact]
+    public async Task AnOpenThatSuspendsMayBeBlockedOn()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        MemoryObjectStore memory = new MemoryObjectStore();
+        await memory.PutIfAbsentAsync("readings/one.vortex", await System.IO.File.ReadAllBytesAsync(await ReadingsFileAsync(), ct), ct);
+        await using VortexSession session = VortexSession.Create(o => o.ObjectStores.Add("mem://lake", new YieldingReads(memory)));
+        for (int i = 0; i < 20; i++)
+        {
+            ValueTask<VortexFile> opening = session.OpenAsync("mem://lake/readings/one.vortex", cancellationToken: ct);
+            await using VortexFile file = Blocked(opening);
+            Assert.Equal(ReadingRows, file.RowCount);
+        }
+    }
+
+    /// <summary>The open's file, taken as a caller that cannot await takes it: blocking until it ends, which is what the test asks of it.</summary>
+    private static VortexFile Blocked(ValueTask<VortexFile> opening) => opening.GetAwaiter().GetResult();
 
     [Fact]
     public async Task ADatasetLivesUnderALocationAsUnderADirectory()

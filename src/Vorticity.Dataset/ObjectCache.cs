@@ -108,6 +108,7 @@ internal sealed class ObjectCache : IAsyncDisposable
                 if (older)
                 {
                     _retiredPages.Add((page, version));
+                    DatasetTelemetry.RetiredHeld(1);
                 }
                 else
                 {
@@ -499,6 +500,7 @@ internal sealed class ObjectCache : IAsyncDisposable
 
                 held.RetiredAt = version;
                 _retired.Add(held);
+                DatasetTelemetry.RetiredHeld(1);
             }
         }
 
@@ -616,6 +618,18 @@ internal sealed class ObjectCache : IAsyncDisposable
         }
     }
 
+    /// <summary>The views and pages the handle's commits retired that a read or a lease of an earlier version keeps.</summary>
+    internal int RetiredHeld
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _retired.Count + _retiredPages.Count;
+            }
+        }
+    }
+
     // The reads under way, by the version they read: a handful, those of the questions in flight.
     private readonly Dictionary<ulong, int> _reading = [];
 
@@ -628,6 +642,7 @@ internal sealed class ObjectCache : IAsyncDisposable
             if (held.Gone)
             {
                 _retired.RemoveAt(i);
+                DatasetTelemetry.RetiredHeld(-1);
                 continue;
             }
 
@@ -637,6 +652,7 @@ internal sealed class ObjectCache : IAsyncDisposable
                 Drop(held);
                 (closing ??= []).Add(held);
                 _retired.RemoveAt(i);
+                DatasetTelemetry.RetiredHeld(-1);
             }
         }
 
@@ -647,6 +663,7 @@ internal sealed class ObjectCache : IAsyncDisposable
             {
                 _pages!.Forget(page);
                 _retiredPages.RemoveAt(i);
+                DatasetTelemetry.RetiredHeld(-1);
             }
         }
     }
@@ -746,6 +763,11 @@ internal sealed class ObjectCache : IAsyncDisposable
             _idleNewest = null;
             _idleCount = 0;
             _heldBytes = 0;
+
+            // What the commits retired goes with the rest, whatever read was left under way.
+            DatasetTelemetry.RetiredHeld(-(_retired.Count + _retiredPages.Count));
+            _retired.Clear();
+            _retiredPages.Clear();
         }
 
         await CloseAsync(open).ConfigureAwait(false);

@@ -42,8 +42,13 @@ internal sealed class GranuleBytes
     /// <summary>The ranges of the region the last plan reads, sorted and merged.</summary>
     internal IReadOnlyList<(long Start, long End)> Ranges => _ranges;
 
-    // Where each buffer of the chunk being planned lies in its region (LayoutOf), kept from one chunk to the next.
+    // Where each buffer of the chunk being planned lies in its region (LayoutOf), kept from one chunk to the next, and how
+    // many of its entries are the chunk's: those past them are an earlier chunk's.
     private (long Start, long Length)[] _layoutRoom = [];
+    private int _layoutBuffers;
+
+    // The entries of the layout being planned that are the chunk's buffers.
+    private int _buffers;
 
     /// <summary>
     /// Where each buffer of the blob of tree <paramref name="tree"/> lies in its region, its first <paramref name="buffers"/>
@@ -54,6 +59,7 @@ internal sealed class GranuleBytes
     internal (long Start, long Length)[] LayoutOf(ReadOnlySpan<byte> tree, out int buffers, out long regionLength)
     {
         buffers = ArrayBlobReader.BufferLayout(tree, ref _layoutRoom, out regionLength);
+        _layoutBuffers = buffers;
         return _layoutRoom;
     }
 
@@ -129,6 +135,7 @@ internal sealed class GranuleBytes
     {
         _ranges.Clear();
         _layout = layout;
+        _buffers = ReferenceEquals(layout, _layoutRoom) ? _layoutBuffers : layout.Length;
         _geometry = geometry;
         _granuleRows = granuleRows;
         Bytes = 0;
@@ -412,6 +419,12 @@ internal sealed class GranuleBytes
     private void Buffer(in ArrayNode node, int local, long from, long to)
     {
         int global = node.Arena.GlobalBufferIndex(node.Record.FirstBuffer + local);
+        if ((uint)global >= (uint)_buffers)
+        {
+            // The layout's room is longer than the chunk's buffers: an entry past them is another chunk's.
+            throw new VortexFormatException($"A node of the chunk's tree names buffer {global} of a chunk of {_buffers}.");
+        }
+
         (long start, long length) = _layout[global];
         from = Math.Clamp(from, 0, length);
         to = Math.Clamp(to, from, length);

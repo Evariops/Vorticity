@@ -413,13 +413,15 @@ public readonly struct Variant : IEquatable<Variant>
     /// <returns>The variant.</returns>
     public static Variant Array(params ReadOnlySpan<Variant> elements)
     {
-        List<byte[]> keys = [];
+        HashSet<byte[]> found = new(ByteKeys.Instance);
         int bytes = 0;
         foreach (Variant element in elements)
         {
-            VariantEncoding.CollectKeys(element.MetadataSpan, element.ValueSpan, keys);
+            VariantEncoding.CollectKeys(element.MetadataSpan, element.ValueSpan, found);
             bytes += element.ValueSpan.Length;
         }
+
+        List<byte[]> keys = VariantEncoding.SortedKeys(found);
 
         VariantEncoding.Composer composer = new(2 * bytes);
         try
@@ -627,14 +629,16 @@ public readonly struct Variant : IEquatable<Variant>
             return new Variant(VariantEncoding.Metadata(own), VariantEncoding.Object(values));
         }
 
-        List<byte[]> keys = [];
+        HashSet<byte[]> found = new(ByteKeys.Instance);
         int bytes = 0;
         for (int i = 0; i < fields.Count; i++)
         {
-            VariantEncoding.AddKey(keys, fields[i].Key);
-            VariantEncoding.CollectKeys(fields[i].Value.MetadataSpan, fields[i].Value.ValueSpan, keys);
+            VariantEncoding.AddKey(found, fields[i].Key);
+            VariantEncoding.CollectKeys(fields[i].Value.MetadataSpan, fields[i].Value.ValueSpan, found);
             bytes += fields[i].Value.ValueSpan.Length;
         }
+
+        List<byte[]> keys = VariantEncoding.SortedKeys(found);
 
         // The fields are sorted by key, and so are the keys: their ids climb as they go.
         VariantEncoding.Composer composer = new(2 * bytes);
