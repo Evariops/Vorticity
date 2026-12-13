@@ -142,6 +142,7 @@ An out-of-memory is never let go, and a cancellation the work asked for is never
 | `vortex.site` | where |
 |---|---|
 | `scan.read_ahead`, `scan.split` | a scan's read ahead, or one of its splits, given up as the scan ends |
+| `scan.reset_after_failure` | the release of what a failed batch held, which failed behind the batch's own failure: the caller sees the batch's |
 | `source.read` | a read of a batch's segments still in flight when another read of the batch failed |
 | `parquet.read_ahead` | a Parquet reader's read ahead, given up as the reader ends |
 | `parquet.offset_index` | an offset index another writer wrote that the reader may not trust: its chunk is read whole |
@@ -164,13 +165,14 @@ The stores add `vortex.store.uploads_left`, the uploads in parts a put gave up a
 Two failures end the process with `Environment.FailFast` rather than with an exception: the upkeep
 of what no session owns, such as a synopsis cache's writes or memory given back to the system,
 throwing past what it handles, and a claim of a crew's work, which the writers and the reads of
-Parquet files run on their lanes, throwing against its contract. Both are bugs of the library, and either leaves state
-that nothing would release, a budget's turn held for good or a lane short. `AppDomain.UnhandledException`
-is not raised and nothing the host registered for the way out runs, so a host that flushes its logs
-as it ends does not get to. The runtime writes the message and the stack to the standard error, and
-on Windows to the event log; with crash dumps enabled (`DOTNET_DbgEnableMiniDump=1`), the dump is
-taken at the fault. Up to version 0.15, both ran on threads of the pool, where an exception ended the
-process too, but through `AppDomain.UnhandledException`.
+Parquet files run on their lanes, throwing against its contract. Both are bugs of the library, and
+either leaves state that nothing would release, a budget's turn held for good or a lane short.
+`AppDomain.UnhandledException` is not raised and nothing the host registered for the way out runs,
+so a host that flushes its logs as it ends does not get to. The runtime writes the message and the
+stack to the standard error, and on Windows to the event log; with crash dumps enabled
+(`DOTNET_DbgEnableMiniDump=1`), the dump is taken at the fault. Up to version 0.15, both ran on
+threads of the pool, where an exception ended the process too, but through
+`AppDomain.UnhandledException`.
 
 ### The memory
 
