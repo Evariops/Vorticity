@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.IO.Hashing;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
@@ -18,8 +19,20 @@ namespace Vorticity.Aggregating;
 /// <para>
 /// A node is found by its parent and its element's bytes: an open-addressing table over the hash of the parent's hash and the
 /// element's bytes, a hash that depends on the path alone, so that two tables of the same paths hash their nodes alike and a
-/// merge finds a node with no rehash of its path. The element's bytes, for each list of the key, a flag of its validity,
-/// its length in four bytes and its bytes, lie end to end in one block.
+/// merge finds a node with no rehash of its path, and an order breaks its ties by it alike in every run. The element's
+/// bytes, for each list of the key, a flag of its validity, its length in four bytes and its bytes, lie end to end in one
+/// block.
+/// </para>
+/// <para>
+/// A node is placed by the low bits of its hash. Paths can be built to share them, and so one run of the probe sequence: a
+/// node that would land <see cref="MaxProbes"/> slots past its own spreads the table, which places every node again by the
+/// high bits of its hash times an odd number drawn once a process, which such paths cannot have been built against. The
+/// hashes stay as they are. Until then every node sits closer than that to its own slot, so no lookup probes further: a
+/// growth places the nodes again in the order they came, and none lands further than it was.
+/// </para>
+/// <para>
+/// Nodes are numbered by 32-bit integers, and the slots, twice the nodes, double: a table holds 2^29 nodes at most, and
+/// 2 GB of their elements' bytes. Past either, it throws a <see cref="VortexUnsupportedException"/> that says so.
 /// </para>
 /// <para>
 /// Every array is a block of the pool under the question's memory, grown by doubling, given back by <see cref="Release"/>.
@@ -28,7 +41,17 @@ namespace Vorticity.Aggregating;
 internal sealed class PrefixTable
 {
     private const int FirstNodes = 1 << 10;
+
+    /// <summary>The nodes a table holds at most: twice as many slots, a power of two, are what an array of the pool holds.</summary>
+    internal const int MostNodes = 1 << 29;
+
     private const string What = "prefix groups";
+
+    /// <summary>How far past its own slot a node lands before the table spreads: linear probing at half load keeps its runs far shorter.</summary>
+    private const int MaxProbes = 128;
+
+    /// <summary>The odd number a path's hash is multiplied by to place its node once a table spreads, drawn once a process.</summary>
+    private static readonly ulong Odd = ((ulong)Random.Shared.NextInt64() << 1) | 1;
 
     private readonly QueryMemory? _memory;
     private readonly MemoryAccount? _account;
@@ -43,6 +66,10 @@ internal sealed class PrefixTable
     private Block<Int128> _sums;
     private Block<Int128> _endingSums;
     private Block<int> _slots;
+
+    // 0 until the table spreads, then Odd; and what a product is shifted by to keep the slots' bits.
+    private ulong _spread;
+    private int _shift;
     private Block<byte> _bytes;
     private int _used;
 
@@ -73,6 +100,7 @@ internal sealed class PrefixTable
         _endingSums = Rent<Int128>(Math.Max(1, FirstNodes * measures));
         _slots = Rent<int>(2 * FirstNodes);
         _slots.AsSpan().Clear();
+        _shift = 64 - BitOperations.Log2((uint)_slots.Length);
         _bytes = Rent<byte>(16 * FirstNodes);
         _count = 1;
         _parent[0] = -1;
@@ -96,7 +124,7 @@ internal sealed class PrefixTable
     {
         ulong hash = XxHash3.HashToUInt64(element, unchecked((long)_hash[parent]));
         int mask = _slots.Length - 1;
-        int slot = (int)(hash & (ulong)mask);
+        int slot = Home(hash, mask);
         while (true)
         {
             int at = _slots[slot];
@@ -179,12 +207,19 @@ internal sealed class PrefixTable
     {
         ulong hash = XxHash3.HashToUInt64(element, unchecked((long)_hash[parent]));
         int mask = _slots.Length - 1;
-        int slot = (int)(hash & (ulong)mask);
+        int home = Home(hash, mask);
+        int slot = home;
         while (true)
         {
             int at = _slots[slot];
             if (at == 0)
             {
+                if (((slot - home) & mask) >= MaxProbes && _spread == 0)
+                {
+                    SpreadNodes();
+                    return Child(parent, element);
+                }
+
                 return Add(parent, hash, element, slot);
             }
 
@@ -282,6 +317,57 @@ internal sealed class PrefixTable
         _count = 0;
     }
 
+    /// <summary>Whether a node landed <see cref="MaxProbes"/> slots past its own, and the table places its nodes by a hash of the process's.</summary>
+    internal bool Spread => _spread != 0;
+
+    /// <summary>The slot a node of path hash <paramref name="hash"/> starts its probe at, the slots <paramref name="mask"/> + 1.</summary>
+    private int Home(ulong hash, int mask) => _spread == 0 ? (int)hash & mask : (int)((hash * _spread) >> _shift);
+
+    /// <summary>Places every node again, by the high bits of its hash times <see cref="Odd"/>.</summary>
+    private void SpreadNodes()
+    {
+        _spread = Odd;
+        _slots.AsSpan().Clear();
+        Place();
+    }
+
+    /// <summary>Places every node but the root in the slots, cleared, in the order they came.</summary>
+    private void Place()
+    {
+        _shift = 64 - BitOperations.Log2((uint)_slots.Length);
+        int mask = _slots.Length - 1;
+        for (int node = 1; node < _count; node++)
+        {
+            int slot = Home(_hash[node], mask);
+            while (_slots[slot] != 0)
+            {
+                slot = (slot + 1) & mask;
+            }
+
+            _slots[slot] = node + 1;
+        }
+    }
+
+    /// <summary>The nodes a table of <paramref name="nodes"/> grows to, or a refusal past <see cref="MostNodes"/>.</summary>
+    internal static int NodesAfter(int nodes) => nodes < MostNodes ? 2 * nodes : throw TooMany();
+
+    /// <summary>
+    /// The bytes a block of <paramref name="length"/> bytes, <paramref name="used"/> of them used, grows to, to take
+    /// <paramref name="more"/>; a refusal past what an array of the pool holds.
+    /// </summary>
+    internal static int BytesAfter(int length, int used, int more)
+    {
+        long needed = (long)used + more;
+        return needed <= Array.MaxLength ? (int)Math.Min(Array.MaxLength, Math.Max(2L * length, needed)) : throw TooMany();
+    }
+
+    private static VortexUnsupportedException TooMany() => new VortexUnsupportedException(
+        "prefixes past 2^29 nodes or 2 GB of elements",
+        ComponentKind.Feature,
+        "The prefixes of a group by of lists, and the paths of a list a writer keeps, are numbered by 32-bit integers in one "
+        + "table: it holds 536,870,912 of them at most, and 2 GB of their elements' bytes. Group by fewer or shorter lists at "
+        + "once, or filter the rows first.");
+
     private int Add(int parent, ulong hash, ReadOnlySpan<byte> element, int slot)
     {
         if (_count == _parent.Length)
@@ -290,7 +376,7 @@ internal sealed class PrefixTable
             return Child(parent, element);
         }
 
-        if (_used + element.Length > _bytes.Length)
+        if (element.Length > _bytes.Length - _used)
         {
             GrowBytes(element.Length);
         }
@@ -312,7 +398,12 @@ internal sealed class PrefixTable
 
     private void GrowNodes()
     {
-        int capacity = 2 * _parent.Length;
+        int capacity = NodesAfter(_parent.Length);
+        if ((long)capacity * _measures > Array.MaxLength)
+        {
+            throw TooMany();
+        }
+
         _parent = Grown(_parent, capacity, _count);
         _hash = Grown(_hash, capacity, _count);
         _start = Grown(_start, capacity, _count);
@@ -326,23 +417,12 @@ internal sealed class PrefixTable
         Give(_slots);
         _slots = Rent<int>(2 * capacity);
         _slots.AsSpan().Clear();
-        int mask = _slots.Length - 1;
-        for (int node = 1; node < _count; node++)
-        {
-            int slot = (int)(_hash[node] & (ulong)mask);
-            while (_slots[slot] != 0)
-            {
-                slot = (slot + 1) & mask;
-            }
-
-            _slots[slot] = node + 1;
-        }
+        Place();
     }
 
     private void GrowBytes(int more)
     {
-        int capacity = (int)Math.Min(Array.MaxLength, Math.Max(2L * _bytes.Length, (long)_used + more));
-        _bytes = Grown(_bytes, capacity, _used);
+        _bytes = Grown(_bytes, BytesAfter(_bytes.Length, _used, more), _used);
     }
 
     private Block<T> Grown<T>(Block<T> block, int capacity, int used)
