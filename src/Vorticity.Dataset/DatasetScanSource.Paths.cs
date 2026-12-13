@@ -65,45 +65,78 @@ internal sealed partial class DatasetScanSource : IPathsCapability
         // The rollups that answer, of the highest rank first, none covering another's objects: each in place of every object
         // it covers, which the walk below passes over.
         List<RollupEntry> chosen = await RollupsAsync(question, schema, fixes, unkeyed, pruner, others, trees, counters, cancellationToken).ConfigureAwait(false);
-        await foreach (PositionedObject held in _version.WalkAsync(pruner, 0, long.MaxValue, null, cancellationToken).ConfigureAwait(false))
+
+        // The paths of the next objects read while those before are answered, as the sparse indexes of a pruned scan are: each
+        // object's two round trips cold, its directory then its region, waited one object after the other before. A covered
+        // object takes its turn with no read, so that the rows come in the walk's order. A failure calls off the reads still
+        // on their way, and awaits them.
+        Ahead<(PositionedObject Held, IReadOnlyList<ColumnSummary>? Summaries), Indexes.PathCounts?> reading =
+            new(DatasetScanBuilder.KeysAhead, "dataset.read_ahead", cancellationToken);
+        await using (reading.ConfigureAwait(false))
         {
+            await foreach (PositionedObject held in _version.WalkAsync(pruner, 0, long.MaxValue, null, cancellationToken).ConfigureAwait(false))
+            {
+                ObjectEntry entry = held.Entry;
+                IReadOnlyList<ColumnSummary>? summaries = null;
+                if (!Covered(chosen, held))
+                {
+                    if (entry.HasDeletions || entry.Contents is not { DirectoryRegion: not null } || !_version.Schema.Holds(entry))
+                    {
+                        continue;
+                    }
+
+                    summaries = held.Summaries(_version.Schema.Key).Columns;
+                    if (others is not null && !others.MustMatch(summaries, entry.PhysicalRows))
+                    {
+                        continue;
+                    }
+                }
+
+                if (!reading.HasRoom)
+                {
+                    Answer(await reading.NextAsync().ConfigureAwait(false));
+                }
+
+                reading.Begin((held, summaries), summaries is null ? default : _dataset.ReadPathCountsAsync(entry, question.Lists[0], reading.Token, counters));
+            }
+
+            while (reading.Count > 0)
+            {
+                Answer(await reading.NextAsync().ConfigureAwait(false));
+            }
+        }
+
+        return rows.Count == 0 ? null : new PathAnswer(trees, rows);
+
+        // The object's rows answered when it is covered, or when its paths name the emitter whole or not at all.
+        void Answer(((PositionedObject Held, IReadOnlyList<ColumnSummary>? Summaries) Turn, Indexes.PathCounts? Counts) read)
+        {
+            ((PositionedObject held, IReadOnlyList<ColumnSummary>? summaries), Indexes.PathCounts? counts) = read;
             ObjectEntry entry = held.Entry;
-            if (Covered(chosen, held))
+            if (summaries is not null)
             {
-                rows.Add(new RowRange(held.FirstRow, held.FirstRow + entry.PhysicalRows));
-                continue;
-            }
+                if (counts is null
+                    || !Answers(counts, question, out int[] measureOf) || !TryKey(counts, schema, fixes, out byte[]? key)
+                    || (unkeyed.Of(counts) is { } proven && !proven.MustMatch(summaries, entry.PhysicalRows)))
+                {
+                    return;
+                }
 
-            if (entry.HasDeletions || entry.Contents is not { DirectoryRegion: not null } || !_version.Schema.Holds(entry))
-            {
-                continue;
-            }
+                int emitter = key is null ? -1 : counts.Find(key);
+                if (emitter >= 0 && !counts.IsComplete(emitter))
+                {
+                    return;
+                }
 
-            IReadOnlyList<ColumnSummary> summaries = held.Summaries(_version.Schema.Key).Columns;
-            if ((others is not null && !others.MustMatch(summaries, entry.PhysicalRows))
-                || await _dataset.ReadPathCountsAsync(entry, question.Lists[0], cancellationToken, counters).ConfigureAwait(false) is not { } counts
-                || !Answers(counts, question, out int[] measureOf) || !TryKey(counts, schema, fixes, out byte[]? key)
-                || (unkeyed.Of(counts) is { } proven && !proven.MustMatch(summaries, entry.PhysicalRows)))
-            {
-                continue;
-            }
-
-            int emitter = key is null ? -1 : counts.Find(key);
-            if (emitter >= 0 && !counts.IsComplete(emitter))
-            {
-                continue;
-            }
-
-            // An emitter the object's paths do not name has no row in it: the object answers with nothing.
-            if (emitter >= 0)
-            {
-                trees.Add(new PathAnswered(counts, counts.TreeOf(emitter), measureOf));
+                // An emitter the object's paths do not name has no row in it: the object answers with nothing.
+                if (emitter >= 0)
+                {
+                    trees.Add(new PathAnswered(counts, counts.TreeOf(emitter), measureOf));
+                }
             }
 
             rows.Add(new RowRange(held.FirstRow, held.FirstRow + entry.PhysicalRows));
         }
-
-        return rows.Count == 0 ? null : new PathAnswer(trees, rows);
     }
 
     /// <summary>
@@ -122,31 +155,62 @@ internal sealed partial class DatasetScanSource : IPathsCapability
             return chosen;
         }
 
-        foreach (RollupEntry rollup in await _version.RollupsAsync(cancellationToken).ConfigureAwait(false))
+        // The paths of the next rollups read while those before are chosen, as the objects' are; but not those of one that a
+        // rollup read and not chosen yet overlaps, which waits until that one is: chosen, it passes over the one it overlaps,
+        // whose paths are then not read, as a rollup at a time read them.
+        RollupEntry[] rollups = await _version.RollupsAsync(cancellationToken).ConfigureAwait(false);
+        List<RollupEntry> pending = [];
+        Ahead<RollupEntry, Indexes.PathCounts?> reading = new(DatasetScanBuilder.KeysAhead, "dataset.read_ahead", cancellationToken);
+        await using (reading.ConfigureAwait(false))
         {
-            if (rollup.PathsOf(question.Lists[0]) is null || !pruner.MayMatch(rollup.Summaries.Columns, rollup.Rows) || Overlaps(chosen, rollup)
-                || (others is not null && !others.MustMatch(rollup.Summaries.Columns, rollup.Rows)))
+            int next = 0;
+            while (true)
             {
-                continue;
-            }
+                while (next < rollups.Length && reading.HasRoom)
+                {
+                    RollupEntry ahead = rollups[next];
+                    if (ahead.PathsOf(question.Lists[0]) is null || !pruner.MayMatch(ahead.Summaries.Columns, ahead.Rows) || Overlaps(chosen, ahead)
+                        || (others is not null && !others.MustMatch(ahead.Summaries.Columns, ahead.Rows)))
+                    {
+                        next++;
+                        continue;
+                    }
 
-            if (await _dataset.ReadRollupPathsAsync(rollup, question.Lists[0], counters, cancellationToken).ConfigureAwait(false) is not { } counts
-                || !Answers(counts, question, out int[] measureOf) || !TryKey(counts, schema, fixes, out byte[]? key)
-                || (unkeyed.Of(counts) is { } proven && !proven.MustMatch(rollup.Summaries.Columns, rollup.Rows)))
-            {
-                continue;
-            }
+                    if (Overlaps(pending, ahead))
+                    {
+                        break;
+                    }
 
-            int emitter = key is null ? -1 : counts.Find(key);
-            if (emitter >= 0 && !counts.IsComplete(emitter))
-            {
-                continue;
-            }
+                    next++;
+                    pending.Add(ahead);
+                    reading.Begin(ahead, _dataset.ReadRollupPathsAsync(ahead, question.Lists[0], counters, reading.Token));
+                }
 
-            chosen.Add(rollup);
-            if (emitter >= 0)
-            {
-                trees.Add(new PathAnswered(counts, counts.TreeOf(emitter), measureOf));
+                if (reading.Count == 0)
+                {
+                    break;
+                }
+
+                (RollupEntry rollup, Indexes.PathCounts? counts) = await reading.NextAsync().ConfigureAwait(false);
+                pending.RemoveAt(0);
+                if (counts is null
+                    || !Answers(counts, question, out int[] measureOf) || !TryKey(counts, schema, fixes, out byte[]? key)
+                    || (unkeyed.Of(counts) is { } proven && !proven.MustMatch(rollup.Summaries.Columns, rollup.Rows)))
+                {
+                    continue;
+                }
+
+                int emitter = key is null ? -1 : counts.Find(key);
+                if (emitter >= 0 && !counts.IsComplete(emitter))
+                {
+                    continue;
+                }
+
+                chosen.Add(rollup);
+                if (emitter >= 0)
+                {
+                    trees.Add(new PathAnswered(counts, counts.TreeOf(emitter), measureOf));
+                }
             }
         }
 

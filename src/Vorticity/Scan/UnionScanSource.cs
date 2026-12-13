@@ -110,15 +110,21 @@ internal sealed class UnionScanSource : ScanSource, IRowsCapability, IStatistics
     /// <summary>Its, when a member keeps trees of paths: the others give their rows beside them.</summary>
     internal override IPathsCapability? Paths => Array.Exists(_members, static member => member.Paths is not null) ? this : null;
 
-    /// <summary>Each member's trees, the rows they answer at the member's place in the whole.</summary>
+    /// <summary>
+    /// Each member's trees, the rows they answer at the member's place in the whole: the members asked side by side, as a
+    /// warm asks them, each reading its objects' paths over its own round trips.
+    /// </summary>
     public async ValueTask<PathAnswer?> AnswerPathsAsync(ScanSpec spec, PathQuestion question, ScanCounters counters, CancellationToken cancellationToken)
     {
+        PathAnswer?[] answers = await EachAsync<PathAnswer?>(
+            spec,
+            async (member, asked) => member.Paths is { } paths ? await paths.AnswerPathsAsync(asked, question, counters, cancellationToken).ConfigureAwait(false) : null,
+            null).ConfigureAwait(false);
         List<PathAnswered> trees = [];
         List<RowRange> rows = [];
         for (int m = 0; m < _members.Length; m++)
         {
-            if (_members[m].Paths is not { } paths || MemberSpec(m, spec) is not { } asked
-                || await paths.AnswerPathsAsync(asked, question, counters, cancellationToken).ConfigureAwait(false) is not { } answer)
+            if (answers[m] is not { } answer)
             {
                 continue;
             }
