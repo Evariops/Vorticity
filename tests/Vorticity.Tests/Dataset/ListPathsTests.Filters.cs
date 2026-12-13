@@ -327,6 +327,20 @@ public sealed partial class ListPathsTests
         Assert.Equal(written, await dataset.Scan<Paired>().CountAsync(Ct));
     }
 
+    /// <summary>Two declarations of the same columns are equal, whatever lists hold the names; one that differs in any part is not.</summary>
+    [Fact]
+    public void TwoDeclarationsOfTheSameColumnsAreEqual()
+    {
+        ListPaths declared = new ListPaths(["Stack"], ListEnd.Last, ["Service", "Type"]) { Measures = ["Value"], MostNodes = 100 };
+        ListPaths same = new ListPaths(new List<string> { "Stack" }, ListEnd.Last, new[] { "Service", "Type" }) { Measures = new List<string> { "Value" }, MostNodes = 100 };
+        Assert.Equal(declared, same);
+        Assert.Equal(declared.GetHashCode(), same.GetHashCode());
+        Assert.NotEqual(declared, same with { MostNodes = 101 });
+        Assert.NotEqual(declared, same with { Measures = [] });
+        Assert.NotEqual(declared, new ListPaths(["Stack"], ListEnd.First, ["Service", "Type"]) { Measures = ["Value"], MostNodes = 100 });
+        Assert.NotEqual(declared, new ListPaths(["Stack"], ListEnd.Last, ["Type", "Service"]) { Measures = ["Value"], MostNodes = 100 });
+    }
+
     private static Vorticity.Aggregation Flame(VortexDataset dataset, bool synopses, Func<Probe<Sample>, Predicate> filter) =>
         dataset.Scan<Sample>().With(new ScanOptions { UseSynopses = synopses }).Where(filter)
             .GroupByPrefixes(r => r.Stack, ListEnd.Last)
