@@ -116,10 +116,11 @@ The result's scan is a scan like any other. A `Where` filters its batches, a `Gr
 again (the daily totals from the hourly ones), `CountAsync` and the other single answers read it, and
 a writer writes it with `writer.WriteAsync(result)`, a batch at a time.
 
-Without an `OrderBy`, the order of the groups is not defined. On one lane they come in the order
-their keys were first met, and on several lanes part by part of the key space, cut the same way by
-every run of a query in one process. A group by on a key the statistics say is sorted delivers its
-groups in key order as they close ([queries.md](queries.md)). When your code relies on an order, ask
+Without an `OrderBy`, the order of the groups is not defined. It follows how the key is numbered,
+which depends on the key column's encoding, on whether a filter keeps only some rows, and on several
+lanes on how the key space is cut into parts: on one lane, a text key of 300 values comes in neither
+the order its values were first met nor their sorted order. A group by on a key the statistics say is
+sorted delivers its groups in key order as they close ([queries.md](queries.md)). When your code relies on an order, ask
 for it with `OrderBy`. A null key is a group of its own. Memory follows the number of groups, 8 000
 for this composite key, not the number of rows.
 
