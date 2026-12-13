@@ -81,6 +81,7 @@ public sealed partial class VortexFileWriter
     /// <summary>The writer's builder, over buffers from the library's pool counted for the writer; reusable, and cleared by each write.</summary>
     /// <returns>The builder; every call returns the same one.</returns>
     /// <exception cref="ObjectDisposedException">The file is completed or abandoned.</exception>
+    /// <exception cref="InvalidOperationException">A write before failed and gave the file up.</exception>
     public ColumnsBuilder Builder()
     {
         ThrowIfDone();
@@ -396,6 +397,7 @@ public sealed partial class VortexFileWriter
     /// <exception cref="VortexException">An index the policy marked required was not built; the file is not completed.</exception>
     /// <exception cref="VortexSchemaException">The builder's columns hold different row counts, or a list is left open.</exception>
     /// <exception cref="ObjectDisposedException">The file is already completed or abandoned.</exception>
+    /// <exception cref="InvalidOperationException">A write before failed and gave the file up.</exception>
     public async ValueTask<WriteReport> CompleteAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfDone();
@@ -824,7 +826,16 @@ public sealed partial class VortexFileWriter
         _scratch?.Reset();
     }
 
-    private void ThrowIfDone() => ObjectDisposedException.ThrowIf(_completed, this);
+    private void ThrowIfDone()
+    {
+        ObjectDisposedException.ThrowIf(_completed, this);
+        if (_givenUp)
+        {
+            throw new InvalidOperationException(
+                "A write failed or was cancelled while blocks of it were in flight, and the writer gave its file up: dispose the "
+                + "writer, which abandons the file, and write it again.");
+        }
+    }
 
     /// <summary>Whether the file was completed: its footer is with the sink.</summary>
     internal bool IsFinished => _finished;

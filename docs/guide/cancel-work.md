@@ -98,7 +98,7 @@ A cancelled move throws and leaves the cursor without a position. `IsValid` retu
 
 | call | what a cancellation leaves |
 |---|---|
-| `WriteAsync` | throws before taking anything when the token is already cancelled. `RowCount` still said 50 000 after a cancelled second write of 50 000 rows, and a builder keeps its rows. Cancelled while the rows are being written, the rows are taken |
+| `WriteAsync` | throws before taking anything when the token is already cancelled. `RowCount` still said 50 000 after a cancelled second write of 50 000 rows, and a builder keeps its rows. Cancelled while the rows are being written, the rows are taken. A table of several columns sends its rows a block at a time, several at once: cancelled, or failed, while blocks of a call are on their way, the writer gives its file up, and every later call throws `InvalidOperationException` |
 | `FlushAsync` | throws |
 | `CompleteAsync` | throws, and the writer is done: a second `CompleteAsync` throws `ObjectDisposedException` |
 
@@ -114,6 +114,9 @@ explicitly. A file whose tail was torn by a crash is a different case, covered i
   later call takes its own.
 * A scan is single-use, cancelled or not. Build another one to start again.
 * Cancelling does not dispose the file, the cursor or the writer. `await using` still does that.
+* A writer that gave its file up is only disposed, which abandons the file: write it again with a new
+  writer. Up to version 0.15, it took the calls after the failure, and could complete a file without
+  the chunks the failure had let go.
 
 ## Run it
 
