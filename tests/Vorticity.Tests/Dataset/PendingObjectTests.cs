@@ -1,6 +1,6 @@
 // A streamed object goes through a pipe to the store's put, which the writer fills while the put reads it. The library's
 // stores complete the pipe's reader whatever happens, which is what tells the writer that the put stopped; a store of a
-// third party may not, and the writer must hear of its failure all the same.
+// third party may not, and the writer must hear all the same that the put ended, failed or not.
 using System;
 using System.IO.Pipelines;
 using System.Threading;
@@ -37,6 +37,33 @@ public sealed class PendingObjectTests
         Exception thrown = await Assert.ThrowsAnyAsync<Exception>(() => writes.WaitAsync(Eventually.Patience, ct));
         Assert.IsNotType<TimeoutException>(thrown);
         Assert.Contains("refuses", thrown.ToString(), StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A put that returns without reading what it was given nor completing it, as a store of a third party may that finds the
+    /// object there already: the writer, past what the pipe holds, hears that the put stopped reading rather than waiting on
+    /// a pipe nobody empties.
+    /// </summary>
+    [Fact]
+    public async Task AWriteHearsOfAPutThatReturnedWithoutCompletingItsContent()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using MemoryObjectStore inner = new MemoryObjectStore();
+        await using ObjectSegmentSink sink = new ObjectSegmentSink(new ReturnsAtOnce(inner), "data/returned.vortex", streamedFrom: 1 << 10);
+        byte[] chunk = new byte[1 << 20];
+        Task writes = Task.Run(
+            async () =>
+            {
+                for (int i = 0; i < 16; i++)
+                {
+                    await sink.WriteAsync(chunk, ct);
+                }
+            },
+            ct);
+
+        Exception thrown = await Assert.ThrowsAnyAsync<Exception>(() => writes.WaitAsync(Eventually.Patience, ct));
+        Assert.IsType<ObjectStoreException>(thrown);
+        Assert.Contains("stopped reading", thrown.Message, StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -142,6 +169,13 @@ public sealed class PendingObjectTests
             await new TaskCompletionSource().Task.WaitAsync(cancellationToken);
             return PutOutcome.Created;
         }
+    }
+
+    /// <summary>A store whose streamed put returns at once, the object there already, its content neither read nor completed.</summary>
+    private sealed class ReturnsAtOnce(IObjectStore inner) : ForwardingStore(inner)
+    {
+        public override ValueTask<PutOutcome> PutAsync(string key, PipeReader content, long length, PutCondition condition, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(PutOutcome.Exists);
     }
 
     /// <summary>A store whose streamed put fails at once, its content neither read nor completed.</summary>
