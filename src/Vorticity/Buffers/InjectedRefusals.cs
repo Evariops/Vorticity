@@ -53,8 +53,12 @@ internal sealed class InjectedRefusals : IDisposable
         return armed;
     }
 
-    /// <summary>Whether this take is refused: never, unless the flow it runs in is armed and its draw falls.</summary>
-    internal static bool Refuse() => Volatile.Read(ref s_armed) > 0 && s_current.Value is { } armed && armed.Draw();
+    /// <summary>
+    /// Whether this take is refused: never, unless the flow it runs in is armed and its draw falls. Work the flow started
+    /// keeps its context once the flow disarmed, a timer's, a cached task's: disposed, the arming refuses it nothing.
+    /// </summary>
+    internal static bool Refuse() =>
+        Volatile.Read(ref s_armed) > 0 && s_current.Value is { } armed && !Volatile.Read(ref armed._disposed) && armed.Draw();
 
     public void Dispose()
     {
@@ -63,7 +67,7 @@ internal sealed class InjectedRefusals : IDisposable
             return;
         }
 
-        _disposed = true;
+        Volatile.Write(ref _disposed, true);
         s_current.Value = _outer;
         Interlocked.Decrement(ref s_armed);
     }
