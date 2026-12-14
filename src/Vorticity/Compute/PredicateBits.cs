@@ -39,7 +39,7 @@ internal ref struct PredicateBits
     internal bool Unknown { get; private set; }
 
     /// <summary>The words a bit a row takes over <paramref name="rows"/> rows.</summary>
-    internal static int WordsOf(int rows) => (rows + 63) >> 6;
+    internal static int WordsOf(int rows) => (int)(((uint)rows + 63) >> 6);
 
     /// <summary>Every row selected, or none, and every row known.</summary>
     internal void Fill(bool selected)

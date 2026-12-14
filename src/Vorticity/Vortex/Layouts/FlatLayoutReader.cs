@@ -403,6 +403,11 @@ internal sealed class FlatLayoutReader : LayoutReader
         long answerKey = ~ScanContext.SegmentKey(node.Segments[0]) ^ AnswerKey;
         if (!context.TryPeekRetained(answerKey, out CanonicalArena held, out int retained))
         {
+            if (!AnswerFits(context, total))
+            {
+                return -1;
+            }
+
             int words = Compute.PredicateBits.WordsOf(Math.Max(total, 1));
             Block<ulong> rented = Blocks.Rent<ulong>(2 * words);
             try
@@ -1123,7 +1128,7 @@ internal sealed class FlatLayoutReader : LayoutReader
         ArrayNode root = LoadRoot(in node, context);
         ArrayDecoder decoder =
             ArrayDecoderTable.Require(context, root.Encoding, root.EncodingSpecIndex);
-        if (!decoder.EvaluatesWithoutFullDecode)
+        if (!decoder.EvaluatesWithoutFullDecode || !AnswerFits(context, total))
         {
             return false;
         }
@@ -1187,7 +1192,7 @@ internal sealed class FlatLayoutReader : LayoutReader
     {
         ArrayDecoder decoder =
             ArrayDecoderTable.Require(context, root.Encoding, root.EncodingSpecIndex);
-        if (!decoder.EvaluatesWithoutFullDecode)
+        if (!decoder.EvaluatesWithoutFullDecode || !AnswerFits(context, total))
         {
             return -1;
         }
@@ -1247,13 +1252,20 @@ internal sealed class FlatLayoutReader : LayoutReader
     }
 
     /// <summary>
+    /// Whether an encoding may answer the pushed predicate over a node of <paramref name="rows"/> rows: its working memory, two
+    /// bitmaps and at most a state a row, under two bytes a row, held to the read's decompression ceiling as a decode of the
+    /// rows is. The count is the file's word: past the ceiling, the encoding is not asked, and the decode refuses the rows.
+    /// </summary>
+    private static bool AnswerFits(ScanContext context, int rows) => 2L * rows <= context.Decode.Options.MaxDecompressedBytes;
+
+    /// <summary>
     /// The encoding's answer to the pushed predicate over rows <c>[start, start + count)</c> of the node alone
     /// (<see cref="ArrayDecoder.TryEvaluateRange"/>), as <see cref="TryAnswer"/> turns one into the column; -1 when it declined.
     /// </summary>
     private static int RangeAnswer(in ArrayNode root, in LayoutNode node, ScanContext context, int total, int start, int count)
     {
         ArrayDecoder decoder = ArrayDecoderTable.Require(context, root.Encoding, root.EncodingSpecIndex);
-        if (!decoder.EvaluatesWithoutFullDecode)
+        if (!decoder.EvaluatesWithoutFullDecode || !AnswerFits(context, total))
         {
             return -1;
         }
