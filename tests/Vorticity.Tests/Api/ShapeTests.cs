@@ -157,6 +157,7 @@ public sealed class ShapeTests
     private static readonly Regex TreatWarningsFalse = new Regex(@"<TreatWarningsAsErrors>\s*false\s*<", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex NoWarn = new Regex(@"<NoWarn>([^<]*)</NoWarn>", RegexOptions.CultureInvariant);
     private static readonly Regex GiveLine = new Regex(@"^[ \t]*(?:[\w.]+\.)?(?:Return|ReturnBytes|Give)\((?:[\w.]+,[ \t]*)?(?<place>[\w.]+?)(?:\.Bytes)?\);[ \t]*\r?$", RegexOptions.Multiline | RegexOptions.CultureInvariant);
+    private static readonly Regex LeavesLine = new Regex(@"^[ \t]*(?:\}[ \t]*)?(?:(?:return|throw|break|continue|goto|else|catch|finally|case)\b|yield[ \t]+break\b|default[ \t]*:)", RegexOptions.CultureInvariant);
     private static readonly Regex Discard = new Regex(@"\G_[ \t]*=[ \t]*@?[A-Za-z_][A-Za-z0-9_]*[ \t]*;", RegexOptions.CultureInvariant);
 
     [Fact]
@@ -284,7 +285,10 @@ public sealed class ShapeTests
 
     /// <summary>
     /// The blocks of <paramref name="text"/> given back, then rented again into the place that named them within the few lines
-    /// after, before the block ends and with no line that empties the place (<c>= default</c>, <c>= null</c>) between.
+    /// after, with no line that empties the place (<c>= default</c>, <c>= null</c>) between. The search goes on past the end
+    /// of the block that gave it back, which the flow leaves for the lines after it, and stops at a line that leaves the flow
+    /// (<c>return</c>, <c>throw</c>, <c>break</c>, <c>continue</c>) or starts another branch (<c>else</c>, <c>catch</c>,
+    /// <c>finally</c>, <c>case</c>).
     /// </summary>
     internal static int GivenThenRentedIn(string text)
     {
@@ -297,7 +301,7 @@ public sealed class ShapeTests
             string[] after = text[(give.Index + give.Length)..].Split('\n', 10);
             foreach (string line in after[1..Math.Min(after.Length, 9)])
             {
-                if (emptied.IsMatch(line) || line.TrimStart().StartsWith('}'))
+                if (emptied.IsMatch(line) || LeavesLine.IsMatch(line))
                 {
                     break;
                 }
@@ -319,7 +323,10 @@ public sealed class ShapeTests
     [InlineData("_account.Return(_keys);\n_account.Return(_slots);\n_keys = default;\n_slots = Blocks.Allocate<uint>(32);", 1)]
     [InlineData("Blocks.Return(account, block);\nblock = default;\nblock = Rent<T>(account, length);", 0)]
     [InlineData("Block<int> slots = Rent<int>(2 * capacity);\nGive(_slots);\n_slots = slots;", 0)]
-    [InlineData("if (x)\n{\n    Blocks.Return(_moved);\n}\n_moved = Whole<byte>(size);", 0)]
+    [InlineData("if (x)\n{\n    Blocks.Return(_moved);\n}\n_moved = Whole<byte>(size);", 1)]
+    [InlineData("if (x)\n{\n    Blocks.Return(_moved);\n    return;\n}\n_moved = Whole<byte>(size);", 0)]
+    [InlineData("if (x)\n{\n    Give(_slots);\n}\nelse\n{\n    _slots = Rent<int>(4);\n}", 0)]
+    [InlineData("try\n{\n    Give(_slots);\n}\ncatch (OutOfMemoryException)\n{\n    _slots = Rent<int>(4);\n}", 0)]
     public void ABlockGivenBackThenRentedIntoItsPlaceIsFound(string text, int found)
     {
         Assert.Equal(found, GivenThenRentedIn(text));
