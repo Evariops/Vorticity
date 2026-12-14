@@ -65,6 +65,34 @@ public sealed class PendingObjectTests
         Assert.True(stored.AsSpan().SequenceEqual(data));
     }
 
+    /// <summary>
+    /// The copy a streamed object keeps of the file's tail spares a read of the object once put, and is given up past 16 MiB:
+    /// a budget that refuses it gives it up as well, and the object is written all the same, its tail read back once put.
+    /// </summary>
+    [Fact]
+    public async Task ATailCopyTheBudgetRefusesIsGivenUpAndTheObjectWritten()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using MemoryObjectStore store = new MemoryObjectStore();
+        QueryMemoryBudget budget = new QueryMemoryBudget(8 << 20, QueryMemoryBudget.Process) { Hard = true };
+        await using PendingObject pending = new PendingObject(store, "data/tail.vortex", budget, streamedFrom: 1 << 10, bound: -1);
+        await pending.WriteAsync(new byte[2 << 10], ct);
+        Assert.True(pending.IsStreamed);
+
+        // A tail of 12 MiB: under the 16 a copy may hold, past the 8 the budget grants.
+        pending.KeepTail();
+        byte[] tail = new byte[12 << 20];
+        new Random(9).NextBytes(tail);
+        await pending.WriteAsync(tail, ct);
+        Assert.Null(pending.Tail());
+        Assert.Equal(PutOutcome.Created, await pending.CommitAsync(ct));
+
+        byte[] stored = new byte[tail.Length];
+        ObjectRead read = await store.ReadAsync("data/tail.vortex", 2 << 10, stored, null, ct);
+        Assert.Equal(tail.Length, read.BytesRead);
+        Assert.True(stored.AsSpan().SequenceEqual(tail));
+    }
+
     /// <summary>A store whose streamed put fails at once, its content neither read nor completed.</summary>
     private sealed class LeavesItsContent(IObjectStore inner) : ForwardingStore(inner)
     {

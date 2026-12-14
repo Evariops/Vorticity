@@ -396,8 +396,20 @@ internal sealed class PendingObject : IAsyncDisposable
 
         if (_tail is null || _tailUsed + data.Length > _tail.Length)
         {
-            // Up to MostTailBytes an object written, counted in the object's account.
-            byte[] grown = Blocks.Rent<byte>(_account, Math.Max(_tailUsed + data.Length, Math.Max((_tail?.Length ?? 0) * 2, 64 << 10))).Array();
+            // Up to MostTailBytes an object written, counted in the object's account. The copy only spares a read of the
+            // object once put: refused, it is given up as past its bound, and the write goes on.
+            byte[] grown;
+            try
+            {
+                grown = Blocks.Rent<byte>(_account, Math.Max(_tailUsed + data.Length, Math.Max((_tail?.Length ?? 0) * 2, 64 << 10))).Array();
+            }
+            catch (VortexMemoryException)
+            {
+                ReleaseTail();
+                _tailFrom = -1;
+                return;
+            }
+
             _tail?.AsSpan(0, _tailUsed).CopyTo(grown);
             ReleaseTail();
             _tail = grown;
