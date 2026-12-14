@@ -15,8 +15,8 @@ Vorticity is also built for speed: it reads and writes Vortex [faster than Vorte
 The packages target .NET 11. The generator runs at build time only, and `PrivateAssets` keeps it out of whatever your project packs:
 
 ```xml
-<PackageReference Include="Vorticity" Version="0.11.1" />
-<PackageReference Include="Vorticity.Generators" Version="0.11.1" PrivateAssets="all" />
+<PackageReference Include="Vorticity" Version="0.16.0" />
+<PackageReference Include="Vorticity.Generators" Version="0.16.0" PrivateAssets="all" />
 ```
 
 A record declares the columns of a file. It is a schema rather than a row: each member is a column, in declaration order and under its own name.
@@ -117,7 +117,7 @@ double? mean = await file.Scan<Reading>().Where(r => r.Day >= 900).AverageAsync(
 
 ## Building from source
 
-`global.json` pins a .NET 11 release candidate SDK, so until .NET 11 ships, a machine with only .NET 10 is refused before anything builds. That SDK is all `dotnet build` and `dotnet test` need. A Rust toolchain is needed only to compare against the Rust reference: the cross-check, the bench's ratio gates and the corpus generator. [CONTRIBUTING.md](CONTRIBUTING.md) says what to run before a change is done.
+`global.json` pins the .NET 11 SDK, so a machine with only .NET 10 is refused before anything builds. That SDK is all `dotnet build` and `dotnet test` need. A Rust toolchain is needed only to compare against the Rust reference: the cross-check, the bench's ratio gates and the corpus generator. [CONTRIBUTING.md](CONTRIBUTING.md) says what to run before a change is done.
 
 ## Documentation
 

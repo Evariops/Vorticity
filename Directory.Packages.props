@@ -15,7 +15,7 @@
     <!-- The one runtime dependency from Microsoft, first-party: XxHash3-64 for the write path's
          distinct table and the Bloom filters, and the CRC-64/NVME and CRC-32C the object stores
          send, whose parameter sets arrived in 11.0. dotnet/runtime, MIT, not carried by the shared
-         framework. It follows the SDK in global.json, a release candidate of .NET 11 until it ships. -->
+         framework. It follows the release of .NET the SDK in global.json belongs to. -->
     <PackageVersion Include="System.IO.Hashing" Version="11.0.1" />
     <!-- Zstandard and the LZ4 block format in managed C#, Evariops's own, from their own
          repository (github.com/Evariops/ManagedCompressions), released together at one version.
