@@ -624,6 +624,13 @@ internal partial class CanonicalArena
 
     private readonly BlockPool _pool;
 
+    /// <summary>
+    /// Told of each arena the constructor for the tests makes, which the tests hold until the test that made it ends: an
+    /// arena's buffers are pointers the collector does not follow, and one a test dropped could be taken while the library
+    /// still read it. Null, and nothing is told, outside the tests.
+    /// </summary>
+    internal static Action<CanonicalArena>? Made;
+
     /// <summary>The pool the arena rents its blocks from: the library's, or a test's that observes its rents.</summary>
     internal BlockPool Pool => _pool;
 
@@ -642,6 +649,7 @@ internal partial class CanonicalArena
     public CanonicalArena(int initialCapacity = 64)
         : this(initialCapacity, MemoryAccount.Caller, MemoryAccount.Pool)
     {
+        Made?.Invoke(this);
     }
 
     /// <summary>Creates an arena whose blocks come from the library's pool, counted for <paramref name="account"/>.</summary>
