@@ -90,18 +90,28 @@ internal sealed class PrefixTable
         _memory = memory;
         _account = account;
         _measures = measures;
-        _parent = Rent<int>(FirstNodes);
-        _hash = Rent<ulong>(FirstNodes);
-        _start = Rent<int>(FirstNodes);
-        _length = Rent<int>(FirstNodes);
-        _rows = Rent<long>(FirstNodes);
-        _endingRows = Rent<long>(FirstNodes);
-        _sums = Rent<Int128>(Math.Max(1, FirstNodes * measures));
-        _endingSums = Rent<Int128>(Math.Max(1, FirstNodes * measures));
-        _slots = Rent<int>(2 * FirstNodes);
+        try
+        {
+            _parent = Rent<int>(FirstNodes);
+            _hash = Rent<ulong>(FirstNodes);
+            _start = Rent<int>(FirstNodes);
+            _length = Rent<int>(FirstNodes);
+            _rows = Rent<long>(FirstNodes);
+            _endingRows = Rent<long>(FirstNodes);
+            _sums = Rent<Int128>(Math.Max(1, FirstNodes * measures));
+            _endingSums = Rent<Int128>(Math.Max(1, FirstNodes * measures));
+            _slots = Rent<int>(2 * FirstNodes);
+            _bytes = Rent<byte>(16 * FirstNodes);
+        }
+        catch
+        {
+            // A table refused is no one's to release: the blocks it got go back with the refusal.
+            Release();
+            throw;
+        }
+
         _slots.AsSpan().Clear();
         _shift = 64 - BitOperations.Log2((uint)_slots.Length);
-        _bytes = Rent<byte>(16 * FirstNodes);
         _count = 1;
         _parent[0] = -1;
         _hash[0] = 0;
@@ -404,18 +414,51 @@ internal sealed class PrefixTable
             throw TooMany();
         }
 
-        _parent = Grown(_parent, capacity, _count);
-        _hash = Grown(_hash, capacity, _count);
-        _start = Grown(_start, capacity, _count);
-        _length = Grown(_length, capacity, _count);
-        _rows = Grown(_rows, capacity, _count);
-        _endingRows = Grown(_endingRows, capacity, _count);
-        _sums = Grown(_sums, Math.Max(1, capacity * _measures), _count * _measures);
-        _endingSums = Grown(_endingSums, Math.Max(1, capacity * _measures), _count * _measures);
+        // Every block rented before any is given back: a refusal leaves the table whole, each array as long as the others
+        // and none given back, so that its owner may go on with it or release it, and nothing goes back twice.
+        int sumsLength = Math.Max(1, capacity * _measures);
+        Block<int> parent = default, start = default, length = default, slots = default;
+        Block<ulong> hash = default;
+        Block<long> rows = default, endingRows = default;
+        Block<Int128> sums = default, endingSums = default;
+        try
+        {
+            parent = Rent<int>(capacity);
+            hash = Rent<ulong>(capacity);
+            start = Rent<int>(capacity);
+            length = Rent<int>(capacity);
+            rows = Rent<long>(capacity);
+            endingRows = Rent<long>(capacity);
+            sums = Rent<Int128>(sumsLength);
+            endingSums = Rent<Int128>(sumsLength);
 
-        // Half full at most: the slots twice the nodes, every node placed again.
+            // Half full at most: the slots twice the nodes, every node placed again.
+            slots = Rent<int>(2 * capacity);
+        }
+        catch
+        {
+            Give(parent);
+            Give(hash);
+            Give(start);
+            Give(length);
+            Give(rows);
+            Give(endingRows);
+            Give(sums);
+            Give(endingSums);
+            Give(slots);
+            throw;
+        }
+
+        _parent = Moved(_parent, parent, _count);
+        _hash = Moved(_hash, hash, _count);
+        _start = Moved(_start, start, _count);
+        _length = Moved(_length, length, _count);
+        _rows = Moved(_rows, rows, _count);
+        _endingRows = Moved(_endingRows, endingRows, _count);
+        _sums = Moved(_sums, sums, _count * _measures);
+        _endingSums = Moved(_endingSums, endingSums, _count * _measures);
         Give(_slots);
-        _slots = Rent<int>(2 * capacity);
+        _slots = slots;
         _slots.AsSpan().Clear();
         Place();
     }
@@ -426,12 +469,15 @@ internal sealed class PrefixTable
     }
 
     private Block<T> Grown<T>(Block<T> block, int capacity, int used)
+        where T : unmanaged => Moved(block, Rent<T>(capacity), used);
+
+    /// <summary><paramref name="into"/>, the first <paramref name="used"/> elements of <paramref name="block"/> copied in, and <paramref name="block"/> given back.</summary>
+    private Block<T> Moved<T>(Block<T> block, Block<T> into, int used)
         where T : unmanaged
     {
-        Block<T> grown = Rent<T>(capacity);
-        block.AsSpan(0, used).CopyTo(grown.AsSpan(0, used));
+        block.AsSpan(0, used).CopyTo(into.AsSpan(0, used));
         Give(block);
-        return grown;
+        return into;
     }
 
     /// <summary>
