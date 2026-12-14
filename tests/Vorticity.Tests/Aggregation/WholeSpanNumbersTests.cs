@@ -194,6 +194,10 @@ public sealed class WholeSpanNumbersTests
         int node = arena.AddPrimitive(Types.Primitive(ptype, Nullability.NonNullable), values.Length, Validity.NonNullable, ptype, buffer);
         Block<int> groups = Blocks.Allocate<int>(values.Length);
         keys.Assign(arena, [node], values.Length, [], groups, new GroupRanges());
+
+        // Reset once read: its buffers are pointers the collector does not follow, and dropped before, the arena could be
+        // taken while the keys read it, its blocks given to another arena.
+        arena.Reset();
         return groups.AsSpan().ToArray();
     }
 }

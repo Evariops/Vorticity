@@ -161,6 +161,10 @@ public sealed partial class DirectGroupKeysTests
         Block<int> block = Blocks.Allocate<int>(values.Length);
 
         Assert.False(keys.Assign(batch, [node], values.Length, [], block, new GroupRanges()));
+
+        // Reset once read: its buffers are pointers the collector does not follow, and dropped before, the arena could be
+        // taken while the keys read it, its blocks given to another arena.
+        batch.Reset();
         int[] rowGroups = block.AsSpan().ToArray();
         Assert.Equal(groups, rowGroups);
         Func<int, int> key = keys.Reader<int>(0);
