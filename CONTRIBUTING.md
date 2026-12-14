@@ -257,3 +257,14 @@ The registry asks for a token even for a public package. On a workstation, it is
 ```
 
 The user is your GitHub login, or `github.actor` in a workflow. Every restore then asks both registries for the Vorticity packages, so it needs the token even for a release: drop the `github` source once the project is back on a release.
+
+## Releasing
+
+Every merge to `main` updates a draft release on GitHub. [.github/release-drafter.yml](.github/release-drafter.yml) files its notes from the pull requests' titles and raises its version by the most one of them asks: the minor for a feature or, below 1.0, a breaking change, the patch otherwise. Publishing the draft creates the tag, and the release run of [build.yml](.github/workflows/build.yml) runs every check again on that tag before it pushes the packages to nuget.org, where a version cannot be taken back, only unlisted.
+
+The packages are built from the tag, so a last pull request brings what they carry up to the release before the draft is published:
+
+* the version in the quick start of `README.md` and of [getting-started.md](docs/guide/getting-started.md). `README.md` is the readme of every package, the page nuget.org shows for it.
+* the analyzer rules, when one was added, changed or removed since the last release: the entries of [AnalyzerReleases.Unshipped.md](src/Vorticity.Generators/AnalyzerReleases.Unshipped.md) move to [AnalyzerReleases.Shipped.md](src/Vorticity.Generators/AnalyzerReleases.Shipped.md), under `## Release <version>`. The build then holds a shipped rule to its category and its severity, and changing either asks for an entry of its own.
+
+The notes are edited last, once nothing more will be merged, since every merge writes the draft anew. A breaking change gets a paragraph at their head, taken from its pull request, that says what a caller has to change.
