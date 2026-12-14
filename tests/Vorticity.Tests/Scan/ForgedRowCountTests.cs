@@ -35,7 +35,7 @@ public sealed class ForgedRowCountTests
     };
 
     /// <summary>The rows of each block of the file of many blocks.</summary>
-    private const int BlockRows = 8192;
+    internal const int BlockRows = 8192;
 
     /// <summary>
     /// The count forged to 2^31 - 63 rows and past: a bitmap of the rows counted its words in 32 bits, and a filtered read
@@ -53,8 +53,9 @@ public sealed class ForgedRowCountTests
 
     /// <summary>
     /// The count of a file of many blocks forged to more blocks than a mask of them counts, and to as many as it counts
-    /// short of a word's worth: the blocks were narrowed to 32 bits checked, and their words counted in 32 bits signed, and
-    /// a filtered read threw an overflow where a file can only be read or refused as malformed.
+    /// short of a word's worth: a filtered read reads the file or refuses it as malformed, never with an overflow. Its zone
+    /// map, of ten zones, refuses the count when the file opens; the mask's own refusal is held by
+    /// <see cref="BlockMaskTests"/>.
     /// </summary>
     [Theory]
     [InlineData(2_147_483_585L * BlockRows)]
@@ -190,10 +191,11 @@ public sealed class ForgedRowCountTests
     }
 
     /// <summary>
-    /// A file of one column of 64-bit integers, <see cref="Rows"/> rows in blocks of <paramref name="blockRows"/>, one block
-    /// unless given, valued by <paramref name="value"/>.
+    /// A file of one column of 64-bit integers, <see cref="Rows"/> rows valued by <paramref name="value"/>, in one block
+    /// without a zone map, or in blocks of <paramref name="blockRows"/> with theirs. A zone map holds as many zones as its
+    /// rows make, so that a count forged over one zone is refused when the file opens, before the filter it is about.
     /// </summary>
-    internal static async Task<byte[]> WriteAsync(Func<int, long> value, int blockRows = 1 << 20)
+    internal static async Task<byte[]> WriteAsync(Func<int, long> value, int? blockRows = null)
     {
         DTypeArena types = new DTypeArena();
         DType i64 = types.Primitive(PType.I64, Nullability.NonNullable);
@@ -209,7 +211,12 @@ public sealed class ForgedRowCountTests
         int column = arena.AddPrimitive(i64, Rows, Validity.NonNullable, PType.I64, values);
         int root = arena.AddStruct(schema, Rows, Validity.NonNullable, [column]);
         using MemoryStream stream = new MemoryStream();
-        VortexWriteOptions options = new VortexWriteOptions { RowBlockSize = blockRows, DataBlockTargetBytes = 1L << 30 };
+        VortexWriteOptions options = new VortexWriteOptions
+        {
+            RowBlockSize = blockRows ?? 1 << 20,
+            DataBlockTargetBytes = 1L << 30,
+            Zones = blockRows is not null,
+        };
         await using (VortexFileWriter writer = VortexFileWriter.Create(new PipeSegmentSink(PipeWriter.Create(stream, new StreamPipeWriterOptions(leaveOpen: true))), schema, options))
         {
             using RecordBatch batch = new RecordBatch(arena, root, 0);

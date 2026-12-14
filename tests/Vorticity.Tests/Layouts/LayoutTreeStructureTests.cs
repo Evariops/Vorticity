@@ -331,6 +331,23 @@ public sealed class LayoutTreeStructureTests
         Assert.Equal(1, tree.Root.ChildCount);
     }
 
+    /// <summary>
+    /// A zone map holds as many zones as its zone length cuts the rows into: the blocks a scan masks are counted from the
+    /// rows, so a zone map of fewer or more zones is a file that does not agree with itself. The count is the zones
+    /// child's, read even where an aggregate leaves the child unresolved.
+    /// </summary>
+    [Theory]
+    [InlineData("vortex.min", 1)]
+    [InlineData("vortex.min", 3)]
+    [InlineData("vortex.bogus", 1)]
+    public void ZonedZoneCountMustBeWhatItsZoneLengthCutsTheRowsInto(string aggregate, int zones)
+    {
+        SyntheticLayout root = new SyntheticLayout("vortex.zoned", 8)
+            .WithMetadata(ZonedMetadataBytes(4, aggregate))
+            .With(SyntheticLayout.Flat(8, 0), SyntheticLayout.Flat((ulong)zones, 1));
+        AssertFormat(root, I64, segmentCount: 4, "zones");
+    }
+
     [Fact]
     public void ZonedDataChildRowCountMustMatch()
     {
@@ -376,6 +393,17 @@ public sealed class LayoutTreeStructureTests
             .WithMetadata([0, 0, 0])
             .With(SyntheticLayout.Flat(8, 0), SyntheticLayout.Flat(2, 1));
         AssertFormat(root, I64, segmentCount: 4, "at least 4 bytes");
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public void StatsZoneCountMustBeWhatItsZoneLengthCutsTheRowsInto(int zones)
+    {
+        SyntheticLayout root = new SyntheticLayout("vortex.stats", 8)
+            .WithMetadata([4, 0, 0, 0])
+            .With(SyntheticLayout.Flat(8, 0), SyntheticLayout.Flat((ulong)zones, 1));
+        AssertFormat(root, I64, segmentCount: 4, "zones");
     }
 
     [Fact]
