@@ -56,6 +56,7 @@ internal sealed class PrefixTable
     private readonly QueryMemory? _memory;
     private readonly MemoryAccount? _account;
     private readonly int _measures;
+    private readonly int _mostNodes;
     private int _count;
     private Block<int> _parent;
     private Block<ulong> _hash;
@@ -79,10 +80,15 @@ internal sealed class PrefixTable
     {
     }
 
-    /// <summary>An empty table of <paramref name="measures"/> measures, its blocks counted in <paramref name="account"/>, a writer's.</summary>
-    internal PrefixTable(int measures, MemoryAccount account)
+    /// <summary>
+    /// An empty table of <paramref name="measures"/> measures, its blocks counted in <paramref name="account"/>, a writer's,
+    /// that refuses to grow past <paramref name="mostNodes"/> nodes as it does past <see cref="MostNodes"/>: what a test of
+    /// that refusal sets lower.
+    /// </summary>
+    internal PrefixTable(int measures, MemoryAccount account, int mostNodes = MostNodes)
         : this(measures, null, account)
     {
+        _mostNodes = mostNodes;
     }
 
     private PrefixTable(int measures, QueryMemory? memory, MemoryAccount? account)
@@ -90,6 +96,7 @@ internal sealed class PrefixTable
         _memory = memory;
         _account = account;
         _measures = measures;
+        _mostNodes = MostNodes;
         try
         {
             _parent = Rent<int>(FirstNodes);
@@ -359,7 +366,9 @@ internal sealed class PrefixTable
     }
 
     /// <summary>The nodes a table of <paramref name="nodes"/> grows to, or a refusal past <see cref="MostNodes"/>.</summary>
-    internal static int NodesAfter(int nodes) => nodes < MostNodes ? 2 * nodes : throw TooMany();
+    internal static int NodesAfter(int nodes) => NodesAfter(nodes, MostNodes);
+
+    private static int NodesAfter(int nodes, int most) => nodes < most ? 2 * nodes : throw TooMany();
 
     /// <summary>
     /// The bytes a block of <paramref name="length"/> bytes, <paramref name="used"/> of them used, grows to, to take
@@ -408,7 +417,7 @@ internal sealed class PrefixTable
 
     private void GrowNodes()
     {
-        int capacity = NodesAfter(_parent.Length);
+        int capacity = NodesAfter(_parent.Length, _mostNodes);
         if ((long)capacity * _measures > Array.MaxLength)
         {
             throw TooMany();

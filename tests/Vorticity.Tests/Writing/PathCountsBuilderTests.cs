@@ -78,6 +78,56 @@ public sealed partial class PathCountsBuilderTests
         Assert.True(batches > 0, "The file gave no batch.");
     }
 
+    /// <summary>
+    /// A tree past what the table numbers, 2^29 nodes, here a bound of 1 024 the test sets: the region is given up, as for a
+    /// refusal of memory, and the batch folds without throwing, since an index the reader may do without refuses no row.
+    /// </summary>
+    [Fact]
+    public async Task ATreePastWhatTheTableNumbersGivesTheRegionUp()
+    {
+        Row[] rows = new Row[3_000];
+        for (int i = 0; i < rows.Length; i++)
+        {
+            rows[i] = new Row("api", ["main", $"f{i}"], i);
+        }
+
+        using MemoryStream stream = new MemoryStream();
+        await using (VortexFileWriter writer = VortexSession.Default.CreateWriter(PipeWriter.Create(stream, new StreamPipeWriterOptions(leaveOpen: true)), Row.Schema))
+        {
+            await writer.WriteAsync<Row>(rows, Ct);
+            await writer.CompleteAsync(Ct);
+        }
+
+        await using VortexFile file = await MemoryFiles.OpenAsync(stream.ToArray());
+        DType schema = VortexTypes.ToDType(Row.Schema, new DTypeArena());
+        PathCountsPlan plan = new PathCountsPlan([nameof(Row.Service)], [nameof(Row.Stack)], ListEnd.First, [nameof(Row.Value)], 1 << 14);
+        TestAccount account = new TestAccount();
+        PathCountsBuilder builder = PathCountsBuilder.For(plan, schema, account)!;
+        builder.MostTableNodes = 1_024;
+        try
+        {
+            await foreach (RecordBatch read in file.Scan<Row>().ToBatchesAsync(Ct))
+            {
+                using RecordBatch batch = read;
+                CanonicalNode root = batch.Arena.GetNode(batch.RootIndex);
+                int[] fields = [root.GetFieldIndex(0), root.GetFieldIndex(1), root.GetFieldIndex(2)];
+                if (builder.Prepare(batch.Arena, fields, batch.RowCount) is { } prepared)
+                {
+                    builder.Feed(prepared);
+                }
+            }
+
+            Assert.NotNull(builder.Abandoned);
+            Assert.Null(builder.Finish());
+        }
+        finally
+        {
+            builder.Release();
+        }
+
+        Assert.Equal(0, account.Held);
+    }
+
     /// <summary>An account that refuses every block it counts, as a writer's does past its budget.</summary>
     private sealed class Refusing : MemoryAccount
     {
