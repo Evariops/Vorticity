@@ -39,6 +39,32 @@ public sealed class PendingObjectTests
         Assert.Contains("refuses", thrown.ToString(), StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// One write far larger than the pipe holds goes to the store a chunk at a time, the writer waiting while the pipe is
+    /// full, so that the object counts a few mebibytes under its budget rather than the write's whole length, which the budget
+    /// would count past its ceiling rather than refuse.
+    /// </summary>
+    [Fact]
+    public async Task OneLargeWriteStreamsWithinWhatThePipeHolds()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using MemoryObjectStore store = new MemoryObjectStore();
+        QueryMemoryBudget budget = new QueryMemoryBudget(8 << 20, QueryMemoryBudget.Process);
+        await using PendingObject pending = new PendingObject(store, "data/large.vortex", budget, streamedFrom: 1 << 10, bound: -1);
+        byte[] data = new byte[32 << 20];
+        new Random(5).NextBytes(data);
+        await pending.WriteAsync(data, ct);
+        Assert.Equal(PutOutcome.Created, await pending.CommitAsync(ct));
+
+        // The pipe holds 4 MiB before the writer waits, and a chunk more at most: the write's 32 never at once.
+        Assert.True(budget.PeakBytes <= 6 << 20, $"{budget.PeakBytes >> 20} MiB counted at the peak of a write of 32 MiB.");
+
+        byte[] stored = new byte[data.Length];
+        ObjectRead read = await store.ReadAsync("data/large.vortex", 0, stored, null, ct);
+        Assert.Equal(data.Length, read.BytesRead);
+        Assert.True(stored.AsSpan().SequenceEqual(data));
+    }
+
     /// <summary>A store whose streamed put fails at once, its content neither read nor completed.</summary>
     private sealed class LeavesItsContent(IObjectStore inner) : ForwardingStore(inner)
     {

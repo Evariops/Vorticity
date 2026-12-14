@@ -419,25 +419,31 @@ internal sealed class PendingObject : IAsyncDisposable
     /// <summary>
     /// Writes to the pipe, its segments a chunk each, and hands what it holds on once a chunk is there: the put then takes
     /// the object a megabyte at a time and wakes once a megabyte, where a flush at every write of the writer, a padding or a
-    /// segment, woke it for each and sent them in 4 KiB segments, a write each to a file. It waits while the pipe is full; a
-    /// put that stopped reading says why, taken here: its failure is the write's.
+    /// segment, woke it for each and sent them in 4 KiB segments, a write each to a file. A write longer than a chunk goes in
+    /// a chunk at a time, so that the pipe holds what it holds before the writer waits, and a chunk more, whatever the write's
+    /// length. It waits while the pipe is full; a put that stopped reading says why, taken here: its failure is the write's.
     /// </summary>
     private async ValueTask SendAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken)
     {
-        _pipe!.Writer.Write(data.Span);
-        _unsent += data.Length;
-        if (_unsent < ChunkBytes)
+        while (!data.IsEmpty)
         {
-            return;
-        }
+            int taken = (int)Math.Min(data.Length, ChunkBytes - _unsent);
+            _pipe!.Writer.Write(data.Span[..taken]);
+            data = data[taken..];
+            _unsent += taken;
+            if (_unsent < ChunkBytes)
+            {
+                return;
+            }
 
-        _unsent = 0;
-        FlushResult flushed = await StoreAsync(_pipe.Writer.FlushAsync(cancellationToken)).ConfigureAwait(false);
-        if (flushed.IsCompleted)
-        {
-            // The put stopped reading, which only its failure does.
-            await _put.TakeAsync().ConfigureAwait(false);
-            throw new ObjectStoreException($"The put of '{_key}' stopped reading its content before its end.");
+            _unsent = 0;
+            FlushResult flushed = await StoreAsync(_pipe.Writer.FlushAsync(cancellationToken)).ConfigureAwait(false);
+            if (flushed.IsCompleted)
+            {
+                // The put stopped reading, which only its failure does.
+                await _put.TakeAsync().ConfigureAwait(false);
+                throw new ObjectStoreException($"The put of '{_key}' stopped reading its content before its end.");
+            }
         }
     }
 
