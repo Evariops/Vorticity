@@ -449,12 +449,22 @@ internal sealed class PendingObject : IAsyncDisposable
     {
         await Execution.Lanes.LeaveFromTask();
         PutCondition condition = SealedObjectStore.TryUid(_key, out _) ? PutCondition.None : PutCondition.IfAbsent;
-        if (_store is SealedObjectStore sealedStore)
+        try
         {
-            return await sealedStore.PutSealedAsync(_key, content, -1, condition, CancellationToken.None, Bound).ConfigureAwait(false);
-        }
+            if (_store is SealedObjectStore sealedStore)
+            {
+                return await sealedStore.PutSealedAsync(_key, content, -1, condition, CancellationToken.None, Bound).ConfigureAwait(false);
+            }
 
-        return (await _store.PutAsync(_key, content, -1, Bound, condition, CancellationToken.None).ConfigureAwait(false), -1);
+            return (await _store.PutAsync(_key, content, -1, Bound, condition, CancellationToken.None).ConfigureAwait(false), -1);
+        }
+        catch (Exception failed)
+        {
+            // The writer waits on the pipe until its reader completes: the stores here complete it whatever happens, and one
+            // of a third party that fails without doing so would leave the writer waiting for as long as it is not cancelled.
+            await content.CompleteAsync(failed).ConfigureAwait(false);
+            throw;
+        }
     }
 
     /// <summary>The bytes chunk <paramref name="chunk"/> takes of what is written: twice the one before, up to <see cref="ChunkBytes"/>.</summary>
