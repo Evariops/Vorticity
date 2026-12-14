@@ -200,7 +200,14 @@ public sealed class DatasetCompactionLoopTests
         Assert.True(Interlocked.Read(ref deleted) >= commits - left, $"{deleted} counted for {commits - left} commit objects deleted");
         Assert.True(inner.Count < objects - (commits - left), $"{inner.Count} objects left of {objects}");
 
-        // At rest, inside the period: a turn refreshes and plans, and lists nothing.
+        // At rest, inside the period: a turn refreshes and plans, and lists nothing. The first refresh after the clock's jump
+        // lists the commits, as a handle that has not known its version to be the latest for half a window must; when the
+        // jump fell between a turn's refresh and its vacuum, that refresh is the next turn's, and would come after the count
+        // is reset. It is made here instead, and two turns that ask for the version after it, a head each, let any turn
+        // that read the handle before it end first.
+        await dataset.RefreshAsync(ct);
+        store.Reset();
+        Assert.True(await Eventually.HoldsAsync(() => store.CountOf(ObjectOperation.Head) >= 2, ct), "the loop turned no more");
         store.Reset();
         await Task.Delay(100, ct);
         Assert.Equal(0, store.CountOf(ObjectOperation.List));
