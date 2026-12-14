@@ -192,7 +192,6 @@ internal static class DatasetVacuum
         // what a version's read brought once that version is marked: it holds what the reads in flight hold.
         HashSet<ulong> markedCommits = [.. retained];
         HashSet<string> markedData = new HashSet<string>(StringComparer.Ordinal);
-        HashSet<UInt128> markedUids = [];
         HashSet<PageReference> seen = [];
         HashSet<PageReference> fragmentsSeen = [];
         Dictionary<ulong, long> live = [];
@@ -301,9 +300,10 @@ internal static class DatasetVacuum
         // Where each body starts, as the walk learned it for the versions it read pages of, and read side by side, 32 at a
         // time, for the others: read in turn, one a version, they took a round trip each after the walk.
         List<(ulong Version, long Bytes, long Length)> judged = [];
+        HashSet<ulong> kept = [.. retained];
         foreach ((ulong version, long bytes) in live)
         {
-            if (!retained.Contains(version) && lengths.TryGetValue(version, out long length))
+            if (!kept.Contains(version) && lengths.TryGetValue(version, out long length))
             {
                 judged.Add((version, bytes, length));
             }
@@ -396,7 +396,6 @@ internal static class DatasetVacuum
                 {
                     ObjectEntry entry = ObjectEntry.FromBytes(leaf.Value);
                     markedData.Add(entry.Key);
-                    markedUids.Add(entry.Uid);
                     foreach (PageReference fragment in entry.Fragments)
                     {
                         markedCommits.Add(fragment.Version);
