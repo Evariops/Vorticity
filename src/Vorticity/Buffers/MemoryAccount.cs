@@ -122,7 +122,7 @@ internal class BudgetAccount : MemoryAccount
     internal override bool TryTake(long bytes, long reserved, bool kept)
     {
         long rest = bytes - reserved;
-        if (rest > 0 && !Budget.TryReserve(rest, kept) && !Budget.Force(rest, kept))
+        if (rest > 0 && (InjectedRefusals.Refuse() || (!Budget.TryReserve(rest, kept) && !Budget.Force(rest, kept))))
         {
             return false;
         }
