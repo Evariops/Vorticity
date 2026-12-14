@@ -81,6 +81,11 @@ most one chunk of one column. The default is `VortexLimits.DefaultMaxDecompresse
 bytes. It is a refusal, not a truncation, and it is the defence against a decompression bomb: a few
 bytes on disk that claim to expand to gigabytes.
 
+The same ceiling holds a filter answered on a column's encoding without decoding it, such as a
+comparison on a dictionary's entries. That answer needs about two bytes a row of the chunk, a count
+the file declares, so a chunk whose rows need more than the ceiling is not answered that way: its
+rows are decoded as a read without the filter decodes them, under the same ceiling.
+
 The right value is small. A chunk this library writes holds about a megabyte of its widest column
 ([blocks-and-chunks.md](blocks-and-chunks.md)), so an honest decode is a few megabytes at most. The
 first decode in the sample produces 131 072 bytes, which is why 4 096 is refused above and 1 MiB is

@@ -1254,7 +1254,8 @@ internal sealed class FlatLayoutReader : LayoutReader
     /// <summary>
     /// Whether an encoding may answer the pushed predicate over a node of <paramref name="rows"/> rows: its working memory, two
     /// bitmaps and at most a state a row, under two bytes a row, held to the read's decompression ceiling as a decode of the
-    /// rows is. The count is the file's word: past the ceiling, the encoding is not asked, and the decode refuses the rows.
+    /// rows is. The count is the file's word: past the ceiling, the encoding is not asked, and the rows are decoded as a read
+    /// without the filter decodes them, held to the same ceiling, which reads them or refuses them.
     /// </summary>
     private static bool AnswerFits(ScanContext context, int rows) => 2L * rows <= context.Decode.Options.MaxDecompressedBytes;
 

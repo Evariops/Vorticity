@@ -978,7 +978,9 @@ environment configures:
    authorization token or its file, which serves ECS tasks and EKS Pod Identity. A full URI is taken
    over HTTPS, or over HTTP on the loopback and the container hosts of ECS and EKS, `169.254.170.2`,
    `169.254.170.23` and `fd00:ec2::23`, as the SDKs restrict it, so that the token never leaves the
-   host.
+   host. A relative URI is appended to `http://169.254.170.2` and is taken only as a path starting
+   with `/`: `@elsewhere/` would name another host and `:8080` another port, and the chain refuses
+   either before any request rather than send the token there.
 5. The instance metadata service, version 2 only: a session token first, then the role's
    credentials.
 
@@ -1000,6 +1002,8 @@ identity that the later steps of the chain would find.
    `AZURE_AUTHORITY_HOST`, the file's token exchanged as a client assertion at the version 2 token
    endpoint for the scope `https://storage.azure.com/.default`. The file is read again at each
    exchange, as Microsoft's documentation asks, since Kubernetes rotates it in place.
+   `AZURE_AUTHORITY_HOST` must be an HTTPS URL, for this step and the first: both post a secret to
+   it, and any other scheme is refused before any request rather than send it in clear.
 3. The storage credentials Azure's tools read: a connection string in
    `AZURE_STORAGE_CONNECTION_STRING`, with an account key or a shared access signature, or
    `AZURE_STORAGE_KEY` with `AZURE_STORAGE_ACCOUNT`, or `AZURE_STORAGE_SAS_TOKEN`.
