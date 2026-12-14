@@ -32,6 +32,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Numerics;
 using System.Threading;
 using System.Threading.Tasks;
@@ -98,20 +99,34 @@ internal static class Program
             return 2;
         }
 
+        (string Name, byte[] Bytes)[] filterable = await FilterableSeeds().ConfigureAwait(false);
         Console.Out.WriteLine(
-            $"fuzzing {iterations} mutations of {seeds.Length} seed files, seed {seed}");
+            $"fuzzing {iterations} mutations of {seeds.Length} seed files and {filterable.Length} written here, seed {seed}");
 
         Random random = new Random(seed);
         Outcome totals = default;
 
         for (int i = 0; i < iterations; i++)
         {
-            string path = seeds[random.Next(seeds.Length)];
-            byte[] original = System.IO.File.ReadAllBytes(path);
+            // A mutation in four of a seed written here, whose columns a filter names: the corpus's seeds are mostly a
+            // single column at the root, which no filter names, so they never reach the predicates answered on encodings.
+            string name;
+            byte[] original;
+            if (random.Next(4) == 0)
+            {
+                (name, original) = filterable[random.Next(filterable.Length)];
+            }
+            else
+            {
+                string path = seeds[random.Next(seeds.Length)];
+                (name, original) = (Path.GetFileName(path), System.IO.File.ReadAllBytes(path));
+            }
+
             int kind = random.Next(Mutator.Kinds);
             (byte[] mutated, string what) = Mutator.Apply(original, random, kind);
 
-            (Finding? finding, Reach reach) = await Run(mutated).ConfigureAwait(false);
+            (Finding? finding, Reach reach, bool filtered) = await Run(mutated).ConfigureAwait(false);
+            totals.Filtered += filtered ? 1 : 0;
             switch (reach)
             {
                 case Reach.RejectedAtOpen: totals.RejectedAtOpen++; break;
@@ -123,7 +138,7 @@ internal static class Program
             if (finding is not null)
             {
                 Console.Error.WriteLine(
-                    $"FINDING seed={seed} iteration={i} file={Path.GetFileName(path)} " +
+                    $"FINDING seed={seed} iteration={i} file={name} " +
                     $"mutation=\"{what}\": {finding.Value.Kind} - {finding.Value.Detail}");
                 Save(mutated, seed, i);
                 totals.Findings++;
@@ -145,7 +160,8 @@ internal static class Program
         Console.Out.WriteLine(
             $"  reach: {totals.RejectedAtOpen} refused at open, " +
             $"{totals.RejectedWhileDecoding} refused while decoding, {totals.Read} read to the end, " +
-            $"{totals.ReadToTheBound} read to their first {RowsRead.ToString(CultureInfo.InvariantCulture)} rows");
+            $"{totals.ReadToTheBound} read to their first {RowsRead.ToString(CultureInfo.InvariantCulture)} rows, " +
+            $"{totals.Filtered} read again under a filter");
 
         // A campaign whose mutations all died in the postscript exercised the tail parser and
         // nothing else, and reporting "0 findings" for it would be misleading rather than merely
@@ -382,24 +398,42 @@ internal static class Program
         }
     }
 
-    /// <summary>Opens and fully scans <paramref name="bytes"/>, classifying whatever happens.</summary>
-    private static async Task<(Finding?, Reach)> Run(byte[] bytes)
+    /// <summary>
+    /// Opens and fully scans <paramref name="bytes"/>, then scans it again under a filter on its first column a filter
+    /// compares, whether the first read went through or was refused, classifying whatever happens: the second read reaches
+    /// the predicates answered on the encodings, which a read without a filter never takes, and a count the plain read
+    /// refuses for its values may be answered there without them.
+    /// </summary>
+    private static async Task<(Finding?, Reach, bool Filtered)> Run(byte[] bytes)
+    {
+        (Finding? finding, Reach reach, long? rows) = await Plain(bytes).ConfigureAwait(false);
+        if (finding is not null || reach == Reach.RejectedAtOpen)
+        {
+            return (finding, reach, false);
+        }
+
+        (finding, bool filtered) = await Filtering(bytes, rows).ConfigureAwait(false);
+        return (finding, reach, filtered);
+    }
+
+    /// <summary>Opens and fully scans <paramref name="bytes"/>: what happened, and the rows read when the read went to the end.</summary>
+    private static async Task<(Finding?, Reach, long? Rows)> Plain(byte[] bytes)
     {
         Stopwatch clock = Stopwatch.StartNew();
         Reach reach = Reach.RejectedAtOpen;
+        long rows = 0;
         try
         {
             // The file owns the source, and disposes it as well when the open fails.
             await using VortexFile file = await VortexSession.Default.OpenAsync(new MemorySegmentSource(bytes));
 
             reach = Reach.RejectedWhileDecoding;
-            long rows = 0;
             bool bounded = false;
             await foreach (BatchView batch in file.Scan())
             {
                 if (Touch(batch) is { } wrong)
                 {
-                    return (new Finding("WrongValue", wrong), reach);
+                    return (new Finding("WrongValue", wrong), reach, null);
                 }
 
                 rows += batch.RowCount;
@@ -412,30 +446,175 @@ internal static class Program
 
             reach = bounded ? Reach.ReadToTheBound : Reach.Read;
         }
-        catch (Exception refused) when (refused is VortexFormatException or VortexUnsupportedException)
-        {
-            // The expected answers for a mutated file: a mutation can also rename an encoding id. Refused in its time, it is
-            // no finding.
-            return (TookTooLong(clock), reach);
-        }
-        catch (ArgumentException)
-        {
-            // A caller-error exception from a FILE-driven path is a finding, because the file is
-            // not the caller. Reported rather than swallowed.
-            return (
-                new Finding("ArgumentException", "a file-driven path reported a caller error"), reach);
-        }
         catch (Exception error)
         {
-            return (new Finding(error.GetType().Name, error.Message), reach);
+            return (Classified(error, clock), reach, null);
         }
         finally
         {
             clock.Stop();
         }
 
-        return (TookTooLong(clock), reach);
+        return (TookTooLong(clock), reach, reach == Reach.Read ? rows : null);
     }
+
+    /// <summary>
+    /// Opens <paramref name="bytes"/> and scans it under a filter, when it has a column one compares: what happened, and
+    /// whether it was read so. A filter keeps some of the <paramref name="rows"/> the plain read gave, never more: a
+    /// statistic the mutation changed may prune more of them, so fewer is no finding.
+    /// </summary>
+    private static async Task<(Finding?, bool Filtered)> Filtering(byte[] bytes, long? rows)
+    {
+        Stopwatch clock = Stopwatch.StartNew();
+        bool filtered = false;
+        try
+        {
+            await using VortexFile file = await VortexSession.Default.OpenAsync(new MemorySegmentSource(bytes));
+            if (Filtered(file) is not { } scan)
+            {
+                return (null, false);
+            }
+
+            filtered = true;
+            long kept = 0;
+            await foreach (BatchView batch in scan)
+            {
+                kept += batch.RowCount;
+                if (kept >= RowsRead)
+                {
+                    break;
+                }
+            }
+
+            if (kept > rows)
+            {
+                return (new Finding("WrongValue", $"a filter kept {kept.ToString(CultureInfo.InvariantCulture)} rows of {rows.Value.ToString(CultureInfo.InvariantCulture)}"), filtered);
+            }
+        }
+        catch (Exception error)
+        {
+            return (Classified(error, clock), filtered);
+        }
+        finally
+        {
+            clock.Stop();
+        }
+
+        return (TookTooLong(clock), filtered);
+    }
+
+    /// <summary>
+    /// What an exception out of a read of a mutated file is: a refusal as malformed or unsupported, in its time, is the
+    /// expected answer, and a mutation can also rename an encoding id; anything else is a finding. A caller-error
+    /// exception from a file-driven path is one, because the file is not the caller.
+    /// </summary>
+    private static Finding? Classified(Exception error, Stopwatch clock) => error switch
+    {
+        VortexFormatException or VortexUnsupportedException => TookTooLong(clock),
+        ArgumentException => new Finding("ArgumentException", $"a file-driven path reported a caller error: {error.Message}"),
+        _ => new Finding(error.GetType().Name, error.Message),
+    };
+
+    /// <summary>
+    /// Files of a column of numbers and one of strings, written in shapes the writer encodes as a dictionary, as runs, as
+    /// a sparse array and as a constant, and one of strings alone: the encodings that answer a comparison on their own
+    /// values, under a struct whose fields a filter names.
+    /// </summary>
+    private static async Task<(string Name, byte[] Bytes)[]> FilterableSeeds()
+    {
+        const int Rows = 20_000;
+        string[] words = ["cart", "checkout", "search", "payment", "catalog"];
+        (string Name, Func<int, long> Value)[] shapes =
+        [
+            ("dictionary", i => ((i * 7919L) % 7) * 1_000_003L),
+            ("runs", i => (i / 500) % 7),
+            ("sparse", i => i % 4001 == 0 ? 3 : 0),
+            ("constant", _ => 3),
+        ];
+
+        List<(string, byte[])> written = [];
+        VortexSchema numbers = VortexSchema.Create([new VortexField("v", VortexType.Int64), new VortexField("s", VortexType.Utf8)]);
+        foreach ((string shape, Func<int, long> value) in shapes)
+        {
+            written.Add(($"written-{shape}", await WrittenAsync(numbers, builder =>
+            {
+                for (int i = 0; i < Rows; i++)
+                {
+                    builder.Column<long>(0).Append(value(i));
+                    builder.Column<string>(1).Append(words[i % words.Length]);
+                }
+            }).ConfigureAwait(false)));
+        }
+
+        VortexSchema text = VortexSchema.Create([new VortexField("s", VortexType.Utf8)]);
+        written.Add(("written-words", await WrittenAsync(text, builder =>
+        {
+            for (int i = 0; i < Rows; i++)
+            {
+                builder.Column<string>(0).Append(i % 3001 == 0 ? "a" : words[i / 4000 % words.Length]);
+            }
+        }).ConfigureAwait(false)));
+        return [.. written];
+    }
+
+    /// <summary>The bytes of a file of <paramref name="schema"/> whose rows <paramref name="fill"/> appends.</summary>
+    private static async Task<byte[]> WrittenAsync(VortexSchema schema, Action<ColumnsBuilder> fill)
+    {
+        using MemoryStream stream = new MemoryStream();
+        System.IO.Pipelines.PipeWriter sink = System.IO.Pipelines.PipeWriter.Create(stream, new System.IO.Pipelines.StreamPipeWriterOptions(leaveOpen: true));
+        await using (VortexFileWriter writer = VortexSession.Default.CreateWriter(sink, schema))
+        {
+            ColumnsBuilder builder = writer.Builder();
+            fill(builder);
+            await writer.WriteAsync(builder).ConfigureAwait(false);
+            await writer.CompleteAsync().ConfigureAwait(false);
+        }
+
+        await sink.CompleteAsync().ConfigureAwait(false);
+        return stream.ToArray();
+    }
+
+    /// <summary>
+    /// A scan of <paramref name="file"/> under a comparison of its first top-level column of numbers or strings, named
+    /// plainly, with a constant, or null when it has none the scan takes: the value 3, two low bits set, matches some rows
+    /// of most columns of numbers. A filter the scan refuses for its column's type is this program's choice, no finding.
+    /// </summary>
+    private static Scan? Filtered(VortexFile file)
+    {
+        VortexSchema schema = file.Schema;
+        for (int field = 0; field < schema.Count; field++)
+        {
+            (string name, VortexType type) = (schema[field].Name, schema[field].Type.NonNullable);
+            if (!PlainName(name))
+            {
+                continue;
+            }
+
+            string? text = type.Kind == VortexTypeKind.Primitive && type != VortexType.Bool ? $"{name} >= 3"
+                : type == VortexType.Utf8 ? $"{name} = 'a'"
+                : null;
+            if (text is null)
+            {
+                continue;
+            }
+
+            try
+            {
+                return file.Scan().Where(VortexExpr.Parse(text));
+            }
+            catch (VortexSchemaException)
+            {
+                // A column the constant does not compare with: the next one.
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>Whether <paramref name="name"/> reads as a column in a filter's text: letters, digits and underscores.</summary>
+    private static bool PlainName(string name) =>
+        name.Length > 0 && !char.IsAsciiDigit(name[0]) && name.All(c => char.IsAsciiLetterOrDigit(c) || c == '_')
+        && name.ToUpperInvariant() is not ("AND" or "OR" or "NOT" or "IN" or "IS" or "NULL" or "LIKE" or "STARTS" or "WITH" or "HAS" or "TOKEN" or "CONTAINS" or "TRUE" or "FALSE");
 
     /// <summary>
     /// Reads the validity and every value of each column, which forces its decode: a decoder that
@@ -650,5 +829,6 @@ internal static class Program
         internal int RejectedWhileDecoding;
         internal int Read;
         internal int ReadToTheBound;
+        internal int Filtered;
     }
 }
