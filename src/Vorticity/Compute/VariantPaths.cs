@@ -546,7 +546,9 @@ internal sealed class VariantFieldExpr : FieldExpr
                     ids = dictionary.Count;
                     if (ids > keyOfId.Length)
                     {
+                        // Emptied before the rent, which may fail: the block would be given back a second time.
                         Blocks.Return(keyOfId);
+                        keyOfId = default;
                         keyOfId = Blocks.Rent<int>(ids);
                     }
 

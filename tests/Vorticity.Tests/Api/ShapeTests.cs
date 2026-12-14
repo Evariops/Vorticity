@@ -50,6 +50,11 @@ public sealed class ShapeTests
         // goes through Ahead, a fan-out through Execution.Waits.ForAsync, which keep and drain them in one place.
         (KeptTasks, "src", 60),
 
+        // A block given back, then rented again into the place that named it, with nothing emptied in between: when the rent
+        // fails, the place still names bytes the pool lends again, and its owner gives them back a second time. Rent first,
+        // or empty the place before the rent.
+        (GivenThenRented, "src", 0),
+
         // The filter that counted a failure let go before the body ran, which the body does now (VortexTelemetry.LetGo).
         (LetsGo, "src", 0),
         (LetsGo, "tests", 0),
@@ -140,6 +145,7 @@ public sealed class ShapeTests
     private const string LetsGo = "VortexTelemetry.LetsGo";
     private const string TestDelay = "a delay in a test";
     private const string KeptTasks = "a collection of kept tasks";
+    private const string GivenThenRented = "a block given back then rented into the place that named it";
 
     private static readonly Regex CatchLine = new Regex(@"^[ \t]*(?:\}[ \t]*)?catch\b", RegexOptions.Multiline | RegexOptions.CultureInvariant);
     private static readonly Regex PragmaLine = new Regex(@"^[ \t]*#pragma[ \t]+warning[ \t]+disable\b", RegexOptions.Multiline | RegexOptions.CultureInvariant);
@@ -150,6 +156,7 @@ public sealed class ShapeTests
     private static readonly Regex TaskCollection = new Regex(@"\b(?:List|Queue|Stack)<\(?[^>;\n]*\bTask\b|\bTask(?:<[^;\n]*>)?\??\[\]", RegexOptions.CultureInvariant);
     private static readonly Regex TreatWarningsFalse = new Regex(@"<TreatWarningsAsErrors>\s*false\s*<", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex NoWarn = new Regex(@"<NoWarn>([^<]*)</NoWarn>", RegexOptions.CultureInvariant);
+    private static readonly Regex GiveLine = new Regex(@"^[ \t]*(?:[\w.]+\.)?(?:Return|ReturnBytes|Give)\((?:[\w.]+,[ \t]*)?(?<place>[\w.]+?)(?:\.Bytes)?\);[ \t]*\r?$", RegexOptions.Multiline | RegexOptions.CultureInvariant);
     private static readonly Regex Discard = new Regex(@"\G_[ \t]*=[ \t]*@?[A-Za-z_][A-Za-z0-9_]*[ \t]*;", RegexOptions.CultureInvariant);
 
     [Fact]
@@ -169,6 +176,7 @@ public sealed class ShapeTests
                 Add(found, SuppressMessage, area, SuppressAttribute.Count(text));
                 if (area == "src")
                 {
+                    Add(found, GivenThenRented, area, GivenThenRentedIn(text));
                     Add(sites, DroppedTask, relative, Dropped.Count(text));
                     Add(found, KeptTasks, area, TaskCollection.Count(text));
                 }
@@ -272,6 +280,49 @@ public sealed class ShapeTests
     public void ACatchThatOnlyDiscardsItsFailureIsEmpty(string text, int empty)
     {
         Assert.Equal(empty, EmptyCatches(text));
+    }
+
+    /// <summary>
+    /// The blocks of <paramref name="text"/> given back, then rented again into the place that named them within the few lines
+    /// after, before the block ends and with no line that empties the place (<c>= default</c>, <c>= null</c>) between.
+    /// </summary>
+    internal static int GivenThenRentedIn(string text)
+    {
+        int found = 0;
+        foreach (Match give in GiveLine.Matches(text))
+        {
+            string place = Regex.Escape(give.Groups["place"].Value);
+            Regex emptied = new Regex($@"^[ \t]*{place}[ \t]*=[ \t]*(?:default|null)\b", RegexOptions.CultureInvariant);
+            Regex rented = new Regex($@"^[ \t]*{place}[ \t]*=[^;]*\b(?:Rent\w*|Whole|Allocate)\b", RegexOptions.CultureInvariant);
+            string[] after = text[(give.Index + give.Length)..].Split('\n', 10);
+            foreach (string line in after[1..Math.Min(after.Length, 9)])
+            {
+                if (emptied.IsMatch(line) || line.TrimStart().StartsWith('}'))
+                {
+                    break;
+                }
+
+                if (rented.IsMatch(line))
+                {
+                    found++;
+                    break;
+                }
+            }
+        }
+
+        return found;
+    }
+
+    [Theory]
+    [InlineData("Give(_slots);\n_slots = Rent<int>(2 * capacity);", 1)]
+    [InlineData("Blocks.ReturnBytes(block.Bytes);\nblock = ScratchBlock<T>.Rent(length);", 1)]
+    [InlineData("_account.Return(_keys);\n_account.Return(_slots);\n_keys = default;\n_slots = Blocks.Allocate<uint>(32);", 1)]
+    [InlineData("Blocks.Return(account, block);\nblock = default;\nblock = Rent<T>(account, length);", 0)]
+    [InlineData("Block<int> slots = Rent<int>(2 * capacity);\nGive(_slots);\n_slots = slots;", 0)]
+    [InlineData("if (x)\n{\n    Blocks.Return(_moved);\n}\n_moved = Whole<byte>(size);", 0)]
+    public void ABlockGivenBackThenRentedIntoItsPlaceIsFound(string text, int found)
+    {
+        Assert.Equal(found, GivenThenRentedIn(text));
     }
 
     /// <summary>Whether a NoWarn list names a diagnostic past the project's experimental API.</summary>

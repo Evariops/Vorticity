@@ -1268,7 +1268,9 @@ internal static class VariantShredder
             ReadOnlySpan<byte> tree = work.Builder.Finish(written);
             if (Tree.Length < tree.Length)
             {
+                // Emptied before the rent, which may fail: the owner would give back a second time bytes the pool lends again.
                 Blocks.Return(Tree);
+                Tree = default;
                 Tree = Blocks.Rent<byte>(tree.Length);
             }
 

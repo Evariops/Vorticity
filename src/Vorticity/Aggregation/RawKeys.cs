@@ -253,6 +253,9 @@ internal sealed class RawKeys<TWord> : GroupKeys
         _account.Return(_keys);
         _account.Return(_slots);
         _keys = default;
+
+        // Emptied before the allocation, which may fail: the owner would give back a second time bytes the pool lends again.
+        _slots = default;
         _slots = Buffers.Blocks.Allocate<uint>(32);
         Count = 0;
         Scratch.Return(ref _low);

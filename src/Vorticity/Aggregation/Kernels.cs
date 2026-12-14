@@ -800,8 +800,12 @@ internal static class Scratch
     {
         if (block.Length < length)
         {
+            int capacity = Capacity(length, block.Length);
+
+            // Emptied before the rent, which may fail: the owner would give back a second time bytes the pool lends again.
             Blocks.ReturnBytes(block.Bytes);
-            block = ScratchBlock<T>.Rent(Capacity(length, block.Length));
+            block = default;
+            block = ScratchBlock<T>.Rent(capacity);
         }
     }
 
