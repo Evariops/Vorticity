@@ -138,6 +138,32 @@ public sealed class PrefixTableTests
         }
     }
 
+    /// <summary>
+    /// A growth holds at its peak little more than the table it makes: its arrays grow one at a time, each given back once
+    /// its successor holds its nodes. Every successor rented before any is given back would hold the old table and the new
+    /// one at once, half as much again as the new one alone, all of it counted to the query's budget.
+    /// </summary>
+    [Fact]
+    public void AGrowthHoldsLittleMoreThanTheTableItMakes()
+    {
+        RefusingAccount account = new RefusingAccount(int.MaxValue);
+        PrefixTable table = new PrefixTable(measures: 1, account);
+        try
+        {
+            // 65 536 paths and the root: the last growth took the table from 65 536 nodes to 131 072.
+            Assert.Equal(65_537, Grow(table, 65_536));
+            Assert.True(
+                account.Peak <= account.Held * 11 / 10,
+                $"The growth held {account.Peak:N0} bytes at its peak for a table of {account.Held:N0}.");
+        }
+        finally
+        {
+            table.Release();
+        }
+
+        Assert.Equal(0, account.Held);
+    }
+
     [Fact]
     public void ARefusalWhileATableIsMadeLeavesNothingCounted()
     {

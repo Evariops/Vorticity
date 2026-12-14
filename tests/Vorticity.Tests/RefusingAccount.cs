@@ -12,9 +12,13 @@ internal sealed class RefusingAccount(int refuseAt) : MemoryAccount
 {
     private int _takes;
     private long _held;
+    private long _peak;
 
     /// <summary>The bytes its blocks hold now.</summary>
     internal long Held => Interlocked.Read(ref _held);
+
+    /// <summary>The most bytes its blocks held at once.</summary>
+    internal long Peak => Interlocked.Read(ref _peak);
 
     /// <summary>Whether the take it refuses came.</summary>
     internal bool HasRefused => Volatile.Read(ref _takes) >= refuseAt;
@@ -26,7 +30,19 @@ internal sealed class RefusingAccount(int refuseAt) : MemoryAccount
             return false;
         }
 
-        Interlocked.Add(ref _held, bytes);
+        long held = Interlocked.Add(ref _held, bytes);
+        long peak = Interlocked.Read(ref _peak);
+        while (held > peak)
+        {
+            long seen = Interlocked.CompareExchange(ref _peak, held, peak);
+            if (seen == peak)
+            {
+                break;
+            }
+
+            peak = seen;
+        }
+
         return true;
     }
 

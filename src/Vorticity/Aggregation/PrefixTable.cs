@@ -423,53 +423,30 @@ internal sealed class PrefixTable
             throw TooMany();
         }
 
-        // Every block rented before any is given back: a refusal leaves the table whole, each array as long as the others
-        // and none given back, so that its owner may go on with it or release it, and nothing goes back twice.
+        // One array at a time, each rented before the one it replaces is given back, so that the growth holds the new table
+        // and one old array at most, not the old table whole beside the new. The parent's array goes last: its length is the
+        // table's room, so that a refusal on the way leaves a table whose every array holds its nodes, some already grown,
+        // which the next growth keeps, and nothing given back that the table still names.
         int sumsLength = Math.Max(1, capacity * _measures);
-        Block<int> parent = default, start = default, length = default, slots = default;
-        Block<ulong> hash = default;
-        Block<long> rows = default, endingRows = default;
-        Block<Int128> sums = default, endingSums = default;
-        try
-        {
-            parent = Rent<int>(capacity);
-            hash = Rent<ulong>(capacity);
-            start = Rent<int>(capacity);
-            length = Rent<int>(capacity);
-            rows = Rent<long>(capacity);
-            endingRows = Rent<long>(capacity);
-            sums = Rent<Int128>(sumsLength);
-            endingSums = Rent<Int128>(sumsLength);
+        _hash = _hash.Length >= capacity ? _hash : Grown(_hash, capacity, _count);
+        _start = _start.Length >= capacity ? _start : Grown(_start, capacity, _count);
+        _length = _length.Length >= capacity ? _length : Grown(_length, capacity, _count);
+        _rows = _rows.Length >= capacity ? _rows : Grown(_rows, capacity, _count);
+        _endingRows = _endingRows.Length >= capacity ? _endingRows : Grown(_endingRows, capacity, _count);
+        _sums = _sums.Length >= sumsLength ? _sums : Grown(_sums, sumsLength, _count * _measures);
+        _endingSums = _endingSums.Length >= sumsLength ? _endingSums : Grown(_endingSums, sumsLength, _count * _measures);
 
-            // Half full at most: the slots twice the nodes, every node placed again.
-            slots = Rent<int>(2 * capacity);
-        }
-        catch
+        // Half full at most: the slots twice the nodes, every node placed again.
+        if (_slots.Length < 2 * capacity)
         {
-            Give(parent);
-            Give(hash);
-            Give(start);
-            Give(length);
-            Give(rows);
-            Give(endingRows);
-            Give(sums);
-            Give(endingSums);
-            Give(slots);
-            throw;
+            Block<int> slots = Rent<int>(2 * capacity);
+            Give(_slots);
+            _slots = slots;
+            _slots.AsSpan().Clear();
+            Place();
         }
 
-        _parent = Moved(_parent, parent, _count);
-        _hash = Moved(_hash, hash, _count);
-        _start = Moved(_start, start, _count);
-        _length = Moved(_length, length, _count);
-        _rows = Moved(_rows, rows, _count);
-        _endingRows = Moved(_endingRows, endingRows, _count);
-        _sums = Moved(_sums, sums, _count * _measures);
-        _endingSums = Moved(_endingSums, endingSums, _count * _measures);
-        Give(_slots);
-        _slots = slots;
-        _slots.AsSpan().Clear();
-        Place();
+        _parent = Grown(_parent, capacity, _count);
     }
 
     private void GrowBytes(int more)
