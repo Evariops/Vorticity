@@ -190,6 +190,34 @@ public sealed class CredentialChainTests
         Assert.Empty(host.Requests);
     }
 
+    [Theory]
+    [InlineData("/v2/credentials/7f1c", true)]
+    [InlineData("@credentials.example/v2", false)]
+    [InlineData(".credentials.example/v2", false)]
+    [InlineData(":8080/v2/credentials", false)]
+    [InlineData("v2/credentials", false)]
+    public async Task ARelativeContainerUriIsTakenOnlyAsAPathOfTheContainerHost(string relative, bool taken)
+    {
+        // Appended to the container host, anything but a path would name another host, or another port, and the
+        // authorization token would go there: the URI is refused before any request.
+        FakeHost host = new FakeHost();
+        host.Env["AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"] = relative;
+        host.Env["AWS_CONTAINER_AUTHORIZATION_TOKEN"] = "container-token";
+        host.Answer = request => request.Uri == "http://169.254.170.2" + relative
+            ? Ok($"{{\"AccessKeyId\":\"ASIACONTAINER\",\"SecretAccessKey\":\"s\",\"Token\":\"t\",\"Expiration\":\"{host.Clock.Now.AddHours(6):O}\"}}")
+            : null;
+        AwsChain chain = new AwsChain(host.Build());
+        if (taken)
+        {
+            Assert.Equal("ASIACONTAINER", (await chain.GetAsync(TestContext.Current.CancellationToken))!.AccessKeyId);
+            return;
+        }
+
+        ObjectStoreException refused = await Assert.ThrowsAsync<ObjectStoreException>(async () => await chain.GetAsync(TestContext.Current.CancellationToken));
+        Assert.Contains("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", refused.Message, StringComparison.Ordinal);
+        Assert.Empty(host.Requests);
+    }
+
     [Fact]
     public async Task TheInstanceMetadataServiceIsAskedForASessionThenTheRoleThenItsKeys()
     {
@@ -282,6 +310,26 @@ public sealed class CredentialChainTests
         host.Files["/var/run/azure-token"] = "federated-2";
         host.Clock.Advance(TimeSpan.FromMinutes(56));
         Assert.Equal("t-federated-2", await RenewedAsync(async () => (await chain.GetAsync(ct)).Bearer!, "t-federated-2"));
+    }
+
+    [Theory]
+    [InlineData("http://login.example/")]
+    [InlineData("login.example")]
+    [InlineData("ftp://login.example/")]
+    public async Task AnAzureAuthorityHostIsTakenOnlyOverHttps(string authority)
+    {
+        // The client secret is posted to the authority: over anything but HTTPS it would travel in clear.
+        FakeHost host = new FakeHost();
+        host.Env["AZURE_CLIENT_ID"] = "client";
+        host.Env["AZURE_TENANT_ID"] = "tenant";
+        host.Env["AZURE_CLIENT_SECRET"] = "very-secret";
+        host.Env["AZURE_AUTHORITY_HOST"] = authority;
+        host.Answer = _ => Ok("{\"token_type\":\"Bearer\",\"expires_in\":3599,\"access_token\":\"entra-token\"}");
+        AzureChain chain = new AzureChain(host.Build());
+        ObjectStoreException refused = await Assert.ThrowsAsync<ObjectStoreException>(async () => await chain.GetAsync(TestContext.Current.CancellationToken));
+        Assert.Contains("AZURE_AUTHORITY_HOST", refused.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("very-secret", refused.Message, StringComparison.Ordinal);
+        Assert.Empty(host.Requests);
     }
 
     [Theory]

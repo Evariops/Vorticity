@@ -66,13 +66,22 @@ internal sealed class AzureChain : AzureAuthorizer
         }
     }
 
-    private AzureAuthorizer Resolve()
+    /// <summary>The authority a client's secret or federated token is posted to, refused unless it is HTTPS.</summary>
+    private string Authority()
     {
         string authority = (_host.Set("AZURE_AUTHORITY_HOST") ?? "https://login.microsoftonline.com/").TrimEnd('/') + "/";
+        return Uri.TryCreate(authority, UriKind.Absolute, out Uri? uri) && uri.Scheme == Uri.UriSchemeHttps
+            ? authority
+            : throw new ObjectStoreException($"AZURE_AUTHORITY_HOST is '{authority}', which is not HTTPS: the secret posted to it would travel in clear.");
+    }
+
+    private AzureAuthorizer Resolve()
+    {
         if (_host.Set("AZURE_CLIENT_ID") is { } client && _host.Set("AZURE_TENANT_ID") is { } tenant)
         {
             if (_host.Set("AZURE_CLIENT_SECRET") is { } secret)
             {
+                string authority = Authority();
                 _named = $"the client secret of {client}";
                 return Tokens(ct => ExchangeAsync(authority, tenant, [new("client_id", client), new("client_secret", secret)], ct));
             }
@@ -80,6 +89,7 @@ internal sealed class AzureChain : AzureAuthorizer
             if (_host.Set("AZURE_FEDERATED_TOKEN_FILE") is { } file)
             {
                 // The file is read again at each exchange: Kubernetes rotates it in place.
+                string authority = Authority();
                 _named = $"the workload identity of {client}";
                 return Tokens(ct => ExchangeAsync(
                     authority,

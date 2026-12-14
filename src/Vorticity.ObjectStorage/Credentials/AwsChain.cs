@@ -96,6 +96,13 @@ internal sealed class AwsChain : AwsKeySource
 
         if (_host.Set("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") is { } relative)
         {
+            // Appended to the host, anything but a path names another authority: '@elsewhere/' a host, ':8080' a port.
+            if (!relative.StartsWith('/'))
+            {
+                throw new ObjectStoreException(
+                    $"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI is '{relative}', which is no path starting with '/': appended to the container host, it would send its authorization token to another.");
+            }
+
             _named = "the container's credentials";
             return ct => ContainerAsync("http://169.254.170.2" + relative, ct);
         }
