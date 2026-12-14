@@ -472,14 +472,16 @@ internal sealed class HttpTransport : IAsyncDisposable
             {
                 int read = await ReadBodyAsync(response, bytes.AsMemory(length), cancellationToken).ConfigureAwait(false);
                 length += read;
-                if (length < bytes.Length)
-                {
-                    return (bytes, length);
-                }
 
+                // The pool hands an array longer than asked: the limit is the bytes read, whether they filled it or not.
                 if (length > limit)
                 {
                     throw new ObjectStoreException($"An answer past {limit} bytes is longer than this store reads.");
+                }
+
+                if (length < bytes.Length)
+                {
+                    return (bytes, length);
                 }
 
                 byte[] larger = VortexBytePool.Instance.Rent(Math.Min(bytes.Length * 2, limit + 1));
