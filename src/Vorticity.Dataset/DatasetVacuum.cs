@@ -168,6 +168,9 @@ internal static class DatasetVacuum
             }
         }
 
+        // The retention reads each commit's successor as the one before it in the list, newest first: the order of the
+        // contract's listing, which a deletion does not take on a store's word.
+        commits.Sort(static (a, b) => b.Version.CompareTo(a.Version));
         List<ulong> retained = [latest];
         for (int i = 1; i < commits.Count; i++)
         {

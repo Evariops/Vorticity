@@ -284,6 +284,62 @@ public sealed class DatasetVacuumTests
     }
 
     /// <summary>
+    /// The versions a vacuum retains are those the setting and the window name, counted from the latest, whatever order the
+    /// store lists the commits in: a store of a third party that lists them oldest first had it retain the oldest and delete
+    /// what the latest reads.
+    /// </summary>
+    [Fact]
+    public async Task AVacuumRetainsTheSameVersionsWhateverOrderTheCommitsAreListedIn()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Decoders.EnsureRegistered();
+        DTypeArena types = new DTypeArena();
+        DType schema = Schema(types);
+        ManualClock clock = new ManualClock(new DateTimeOffset(2026, 9, 18, 12, 0, 0, TimeSpan.Zero));
+        await using MemoryObjectStore inner = new MemoryObjectStore { TimeProvider = clock };
+        await using (VortexDataset written = await VortexDataset.CreateAsync(inner, schema, Options() with { RetainedVersions = 2 }, ct))
+        {
+            for (int i = 0; i < Objects; i++)
+            {
+                await written.AppendAsync(Of(types, schema, i * PerObject, PerObject), ct);
+            }
+        }
+
+        clock.Advance(TimeSpan.FromDays(30));
+        await using ListsOldestFirst store = new ListsOldestFirst(inner);
+        await using VortexDataset dataset = await VortexDataset.OpenAsync(store, cancellationToken: ct);
+        ulong latest = dataset.Version;
+        VacuumResult result = await dataset.VacuumAsync(new VacuumOptions { TimeProvider = clock }, ct);
+        Assert.Equal([latest, latest - 1, latest - 2], result.Retained);
+        Assert.DoesNotContain(CommitKey.For(latest), result.Deleted);
+
+        await using VortexDataset fresh = await VortexDataset.OpenAsync(inner, cancellationToken: ct);
+        Assert.Equal(Enumerable.Range(0, Objects * PerObject).Select(i => (long)i), (await KeysAsync(fresh.ScanBuilder())).Order());
+    }
+
+    /// <summary>
+    /// A store that lists a prefix's first object as its own store does, the newest commit, which is all an open reads of the
+    /// listing, and the others in the reverse order: the oldest commit next.
+    /// </summary>
+    private sealed class ListsOldestFirst(IObjectStore inner) : ForwardingStore(inner)
+    {
+        public override async IAsyncEnumerable<ObjectListing> ListAsync(
+            string prefix, string? startAfter, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            List<ObjectListing> listed = [];
+            await foreach (ObjectListing entry in Inner.ListAsync(prefix, startAfter, cancellationToken))
+            {
+                listed.Add(entry);
+            }
+
+            for (int i = 0; i < listed.Count; i++)
+            {
+                yield return listed[i == 0 ? 0 : listed.Count - i];
+            }
+        }
+    }
+
+    /// <summary>
     /// A vacuum reads each version it retains whole, in one request, and no page of theirs on its own: marked from the
     /// oldest, every page a version wrote lies in its own object, read already, and a later version names only pages an
     /// earlier one walked. The reads go side by side, so its round trips do not follow its versions. Marked from the latest,
