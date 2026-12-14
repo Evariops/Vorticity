@@ -1,0 +1,56 @@
+using System;
+using System.Buffers;
+using System.IO;
+using System.Runtime.Versioning;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
+using Vorticity.IO;
+using Xunit;
+using static Vorticity.Tests.IO.IoTestData;
+
+namespace Vorticity.Tests.IO;
+
+/// <summary>A Windows read that fails to start lets go of what it took: the destination it pinned is unpinned.</summary>
+public sealed class OverlappedReadsTests
+{
+    [Fact]
+    [SupportedOSPlatform("windows")]
+    public unsafe void AReadThatFailsToStartUnpinsItsDestination()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "the reads of overlapped structures are Windows'");
+        using TempFile file = new TempFile(Pattern(4_096));
+        using SafeFileHandle handle = System.IO.File.OpenHandle(file.Path_, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.Asynchronous);
+
+        // A handle bound, then let go: the structure the read asks of it is refused, after the destination was pinned.
+        ThreadPoolBoundHandle bound = OverlappedReads.Bind(handle, out bool skips);
+        bound.Dispose();
+        using OverlappedReads.Slot slot = new OverlappedReads.Slot();
+        using CountedPins destination = new CountedPins(4_096);
+        Assert.Throws<ObjectDisposedException>(() => slot.Start(handle, bound, skips, destination.Memory, 0));
+        Assert.Equal(destination.Pins, destination.Unpins);
+    }
+
+    /// <summary>Bytes whose pins are counted, and the pins given back.</summary>
+    private sealed unsafe class CountedPins(int length) : MemoryManager<byte>
+    {
+        private readonly byte[] _array = GC.AllocateArray<byte>(length, pinned: true);
+
+        internal int Pins { get; private set; }
+
+        internal int Unpins { get; private set; }
+
+        public override Span<byte> GetSpan() => _array;
+
+        public override MemoryHandle Pin(int elementIndex = 0)
+        {
+            Pins++;
+            return new MemoryHandle(System.Runtime.CompilerServices.Unsafe.AsPointer(ref _array[elementIndex]), default, this);
+        }
+
+        public override void Unpin() => Unpins++;
+
+        protected override void Dispose(bool disposing)
+        {
+        }
+    }
+}

@@ -120,7 +120,7 @@ internal static unsafe class OverlappedReads
     /// One read in flight: its overlapped structure, made once with the slot, and the signal its end closes. Disposed once no
     /// read is in flight, as the spares let it go or past those kept.
     /// </summary>
-    private sealed class Slot : IDisposable
+    internal sealed class Slot : IDisposable
     {
         private static readonly IOCompletionCallback Completed = OnCompleted;
 
@@ -138,9 +138,20 @@ internal static unsafe class OverlappedReads
         internal int Start(SafeFileHandle handle, ThreadPoolBoundHandle bound, bool skips, Memory<byte> destination, long offset)
         {
             Done.Reset();
-            _bound = bound;
             _pin = destination.Pin();
-            _native = bound.AllocateNativeOverlapped(_overlapped);
+            try
+            {
+                _native = bound.AllocateNativeOverlapped(_overlapped);
+            }
+            catch
+            {
+                // No structure, no read: the pin goes with the failure.
+                _pin.Dispose();
+                _pin = default;
+                throw;
+            }
+
+            _bound = bound;
             _native->OffsetLow = (int)offset;
             _native->OffsetHigh = (int)(offset >> 32);
 
