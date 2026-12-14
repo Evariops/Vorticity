@@ -39,10 +39,9 @@ internal sealed class BlockMask
 
         RowCount = rowCount;
         _blockRows = (uint)blockRows;
-        long blocks = (rowCount + blockRows - 1) / blockRows;
-        BlockCount = checked((int)blocks);
+        BlockCount = BlocksOf(rowCount, blockRows);
 
-        _bits = new ulong[(BlockCount + 63) / 64];
+        _bits = new ulong[PredicateBits.WordsOf(BlockCount)];
         _bits.AsSpan().Fill(ulong.MaxValue);
         _setTo = _bits.Length;
 
@@ -53,6 +52,19 @@ internal sealed class BlockMask
         {
             _bits[^1] = ulong.MaxValue >> (64 - tail);
         }
+    }
+
+    /// <summary>
+    /// The blocks of <paramref name="blockRows"/> rows that <paramref name="rowCount"/> rows make, the last perhaps short. The
+    /// rows are the file's word: a file that declares more blocks than a mask counts is malformed.
+    /// </summary>
+    /// <exception cref="VortexFormatException">The rows make more blocks than an <see cref="int"/> counts.</exception>
+    internal static int BlocksOf(long rowCount, long blockRows)
+    {
+        long blocks = (rowCount / blockRows) + (rowCount % blockRows == 0 ? 0 : 1);
+        return blocks <= int.MaxValue
+            ? (int)blocks
+            : throw new VortexFormatException($"A file of {rowCount} rows in blocks of {blockRows} makes {blocks} blocks, more than a scan counts.");
     }
 
     /// <summary>The rows the mask covers.</summary>

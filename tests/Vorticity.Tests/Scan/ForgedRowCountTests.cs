@@ -31,7 +31,11 @@ public sealed class ForgedRowCountTests
         ["dictionary"] = WriteAsync(i => ((i * 7919L) % 7) * 1_000_003L),
         ["runs"] = WriteAsync(i => (i / 5000) % 7),
         ["sparse"] = WriteAsync(i => i % 4001 == 0 ? 3 : 0),
+        ["blocks"] = WriteAsync(i => i % 4001 == 0 ? 3 : i, BlockRows),
     };
+
+    /// <summary>The rows of each block of the file of many blocks.</summary>
+    private const int BlockRows = 8192;
 
     /// <summary>
     /// The count forged to 2^31 - 63 rows and past: a bitmap of the rows counted its words in 32 bits, and a filtered read
@@ -44,6 +48,23 @@ public sealed class ForgedRowCountTests
     public async Task AFilteredReadOfACountPastWhatABitmapCountsReadsOrIsRefused(string shape, long forged)
     {
         byte[] bytes = Forged(await Written[shape], forged);
+        _ = await Refusals.ReadOrRefusedAsync<VortexFormatException>(() => ReadAsync(bytes, VortexOpenOptions.Default, filtered: true));
+    }
+
+    /// <summary>
+    /// The count of a file of many blocks forged to more blocks than a mask of them counts, and to as many as it counts
+    /// short of a word's worth: the blocks were narrowed to 32 bits checked, and their words counted in 32 bits signed, and
+    /// a filtered read threw an overflow where a file can only be read or refused as malformed.
+    /// </summary>
+    [Theory]
+    [InlineData(2_147_483_585L * BlockRows)]
+    [InlineData((int.MaxValue + 1L) * BlockRows)]
+    [InlineData(1L << 62)]
+    [InlineData(long.MaxValue)]
+    [InlineData(-1L)]
+    public async Task AFilteredReadOfMoreBlocksThanAMaskCountsReadsOrIsRefused(long forged)
+    {
+        byte[] bytes = Forged(await Written["blocks"], forged);
         _ = await Refusals.ReadOrRefusedAsync<VortexFormatException>(() => ReadAsync(bytes, VortexOpenOptions.Default, filtered: true));
     }
 
@@ -168,8 +189,11 @@ public sealed class ForgedRowCountTests
         return threes;
     }
 
-    /// <summary>A file of one column of 64-bit integers, <see cref="Rows"/> rows in one block, valued by <paramref name="value"/>.</summary>
-    internal static async Task<byte[]> WriteAsync(Func<int, long> value)
+    /// <summary>
+    /// A file of one column of 64-bit integers, <see cref="Rows"/> rows in blocks of <paramref name="blockRows"/>, one block
+    /// unless given, valued by <paramref name="value"/>.
+    /// </summary>
+    internal static async Task<byte[]> WriteAsync(Func<int, long> value, int blockRows = 1 << 20)
     {
         DTypeArena types = new DTypeArena();
         DType i64 = types.Primitive(PType.I64, Nullability.NonNullable);
@@ -185,7 +209,7 @@ public sealed class ForgedRowCountTests
         int column = arena.AddPrimitive(i64, Rows, Validity.NonNullable, PType.I64, values);
         int root = arena.AddStruct(schema, Rows, Validity.NonNullable, [column]);
         using MemoryStream stream = new MemoryStream();
-        VortexWriteOptions options = new VortexWriteOptions { RowBlockSize = 1 << 20, DataBlockTargetBytes = 1L << 30 };
+        VortexWriteOptions options = new VortexWriteOptions { RowBlockSize = blockRows, DataBlockTargetBytes = 1L << 30 };
         await using (VortexFileWriter writer = VortexFileWriter.Create(new PipeSegmentSink(PipeWriter.Create(stream, new StreamPipeWriterOptions(leaveOpen: true))), schema, options))
         {
             using RecordBatch batch = new RecordBatch(arena, root, 0);
