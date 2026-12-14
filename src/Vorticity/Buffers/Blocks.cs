@@ -73,6 +73,9 @@ internal static class Blocks
     /// <summary>Whether a block given back is filled with garbage first, in tests: a reader that kept a view of it reads garbage, and fails.</summary>
     internal static bool PoisonsGiven { get; set; }
 
+    /// <summary>The byte a block given back is filled with when <see cref="PoisonsGiven"/>.</summary>
+    private const byte Poison = 0xDB;
+
     /// <summary>A block of <paramref name="length"/> elements, holding whatever its last renter left.</summary>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="length"/> is negative, or its bytes would pass the longest array.</exception>
     internal static Block<T> Rent<T>(int length)
@@ -147,7 +150,14 @@ internal static class Blocks
 
         if (PoisonsGiven)
         {
-            bytes.AsSpan().Fill(0xDB);
+            // Bytes that are poison throughout were given back before and not written since: the pool may keep them still,
+            // and kept twice they would be lent to two renters at once. Only those are looked for in the class's stacks.
+            if (bytes.AsSpan().IndexOfAnyExcept(Poison) < 0 && s_classes[index].Keeps(bytes))
+            {
+                throw new InvalidOperationException($"A block of {length} bytes was given back twice: the pool keeps it already.");
+            }
+
+            bytes.AsSpan().Fill(Poison);
         }
 
         s_classes[index].Give(bytes);
@@ -561,6 +571,20 @@ internal static class Blocks
             (Volatile.Read(ref _stripes) ?? Made())[home].Give(bytes);
         }
 
+        /// <summary>Whether one of the class's stacks keeps <paramref name="bytes"/>, looked for under each stack's lock.</summary>
+        internal bool Keeps(byte[] bytes)
+        {
+            foreach (Stripe stripe in Volatile.Read(ref _stripes) ?? [])
+            {
+                if (stripe.Keeps(bytes))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         private Stripe[] Made()
         {
             Stripe[] made = new Stripe[s_mask + 1];
@@ -673,6 +697,14 @@ internal static class Blocks
                 }
 
                 _items[_count++] = bytes;
+            }
+        }
+
+        internal bool Keeps(byte[] bytes)
+        {
+            lock (_gate)
+            {
+                return Array.IndexOf(_items, bytes, 0, _count) >= 0;
             }
         }
 

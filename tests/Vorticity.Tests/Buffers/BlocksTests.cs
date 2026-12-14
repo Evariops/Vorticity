@@ -361,4 +361,30 @@ public sealed class BlocksKeptTests
         Blocks.Trim();
         Assert.Equal(0, Blocks.HeldBytes);
     }
+
+    /// <summary>
+    /// A block given back a second time while the pool still keeps it is refused, in tests where given blocks are
+    /// poisoned: kept, it would be lent to two renters at once, each writing over the other's rows.
+    /// </summary>
+    [Fact]
+    public void A_block_given_back_twice_is_refused_the_second_time()
+    {
+        Assert.True(Blocks.PoisonsGiven);
+        Block<long> block = Blocks.Rent<long>(3_000);
+        block.AsSpan().Fill(7);
+        Blocks.Return(block);
+
+        InvalidOperationException refused = Assert.Throws<InvalidOperationException>(() => Blocks.Return(block));
+        Assert.Contains("twice", refused.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A block rented and given back untouched is all poison when given back, and given back once: it is taken.</summary>
+    [Fact]
+    public void A_block_given_back_untouched_is_taken()
+    {
+        Block<long> first = Blocks.Rent<long>(3_000);
+        Blocks.Return(first);
+        Block<long> untouched = Blocks.Rent<long>(3_000);
+        Blocks.Return(untouched);
+    }
 }
