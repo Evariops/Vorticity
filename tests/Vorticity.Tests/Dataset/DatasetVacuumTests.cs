@@ -284,6 +284,103 @@ public sealed class DatasetVacuumTests
     }
 
     /// <summary>
+    /// Thousands of orphans go in requests of a thousand keys at most, as the partials under <c>learned/</c> do: the listing
+    /// is read as it comes and the deletes sent as they fill, rather than the whole listing held and sent in one request.
+    /// </summary>
+    [Fact]
+    public async Task ManyOrphansAreDeletedAThousandAtATime()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Decoders.EnsureRegistered();
+        DTypeArena types = new DTypeArena();
+        DType schema = Schema(types);
+        ManualClock clock = new ManualClock(new DateTimeOffset(2026, 9, 18, 12, 0, 0, TimeSpan.Zero));
+        await using MemoryObjectStore inner = new MemoryObjectStore { TimeProvider = clock };
+        await using (VortexDataset written = await VortexDataset.CreateAsync(inner, schema, Options(), ct))
+        {
+            await written.AppendAsync(Of(types, schema, 0, PerObject), ct);
+        }
+
+        const int Orphans = 2_500;
+        for (int i = 0; i < Orphans; i++)
+        {
+            await inner.PutIfAbsentAsync(CommitKey.ForData($"orphan-{i:D5}"), new byte[] { 1 }, ct);
+        }
+
+        clock.Advance(TimeSpan.FromHours(2));
+        await using DeletesInBatches store = new DeletesInBatches(inner);
+        await using VortexDataset dataset = await VortexDataset.OpenAsync(store, cancellationToken: ct);
+        VacuumResult result = await dataset.VacuumAsync(new VacuumOptions { TimeProvider = clock }, ct);
+        Assert.Equal(Orphans, result.Deleted.Count(key => key.Contains("orphan-", StringComparison.Ordinal)));
+        Assert.All(store.Batches, size => Assert.InRange(size, 1, 1_000));
+        Assert.Equal(PerObject, (await KeysAsync(dataset.ScanBuilder())).Count);
+    }
+
+    /// <summary>A store that notes the keys of each delete it is asked.</summary>
+    private sealed class DeletesInBatches(IObjectStore inner) : ForwardingStore(inner)
+    {
+        internal System.Collections.Concurrent.ConcurrentQueue<int> Batches { get; } = new();
+
+        public override ValueTask DeleteAsync(IReadOnlyList<string> keys, CancellationToken cancellationToken)
+        {
+            Batches.Enqueue(keys.Count);
+            return base.DeleteAsync(keys, cancellationToken);
+        }
+    }
+
+    /// <summary>
+    /// The versions a vacuum retains are those the setting and the window name, counted from the latest, whatever order the
+    /// store lists the commits in: a store of a third party that lists them oldest first had it take the oldest for the
+    /// latest, retain it alone and delete what the latest reads.
+    /// </summary>
+    [Fact]
+    public async Task AVacuumRetainsTheSameVersionsWhateverOrderTheCommitsAreListedIn()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Decoders.EnsureRegistered();
+        DTypeArena types = new DTypeArena();
+        DType schema = Schema(types);
+        ManualClock clock = new ManualClock(new DateTimeOffset(2026, 9, 18, 12, 0, 0, TimeSpan.Zero));
+        await using MemoryObjectStore inner = new MemoryObjectStore { TimeProvider = clock };
+        await using (VortexDataset written = await VortexDataset.CreateAsync(inner, schema, Options() with { RetainedVersions = 2 }, ct))
+        {
+            for (int i = 0; i < Objects; i++)
+            {
+                await written.AppendAsync(Of(types, schema, i * PerObject, PerObject), ct);
+            }
+        }
+
+        clock.Advance(TimeSpan.FromDays(30));
+        ulong latest = (ulong)Objects + 1;
+        await using ListsOldestFirst store = new ListsOldestFirst(inner);
+        VacuumResult result = await DatasetVacuum.RunAsync(store, new VacuumOptions { TimeProvider = clock }, cancellationToken: ct);
+        Assert.Equal([latest, latest - 1, latest - 2], result.Retained);
+        Assert.DoesNotContain(CommitKey.For(latest), result.Deleted);
+
+        await using VortexDataset fresh = await VortexDataset.OpenAsync(inner, cancellationToken: ct);
+        Assert.Equal(Enumerable.Range(0, Objects * PerObject).Select(i => (long)i), (await KeysAsync(fresh.ScanBuilder())).Order());
+    }
+
+    /// <summary>A store that lists a prefix's objects in the reverse of its own store's order: the oldest commit first.</summary>
+    private sealed class ListsOldestFirst(IObjectStore inner) : ForwardingStore(inner)
+    {
+        public override async IAsyncEnumerable<ObjectListing> ListAsync(
+            string prefix, string? startAfter, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            List<ObjectListing> listed = [];
+            await foreach (ObjectListing entry in Inner.ListAsync(prefix, startAfter, cancellationToken))
+            {
+                listed.Add(entry);
+            }
+
+            for (int i = listed.Count - 1; i >= 0; i--)
+            {
+                yield return listed[i];
+            }
+        }
+    }
+
+    /// <summary>
     /// A vacuum reads each version it retains whole, in one request, and no page of theirs on its own: marked from the
     /// oldest, every page a version wrote lies in its own object, read already, and a later version names only pages an
     /// earlier one walked. The reads go side by side, so its round trips do not follow its versions. Marked from the latest,
@@ -323,9 +420,9 @@ public sealed class DatasetVacuumTests
             ct);
         Assert.Equal(65, result.Retained.Length);
 
-        // The latest found by a listing, four listings to sweep, and one read a version.
-        Assert.Equal(5, store.CountOf(ObjectOperation.List));
-        Assert.Equal(result.Retained.Length + 5, store.Requests);
+        // Four listings, the commits' naming the latest, and one read a version.
+        Assert.Equal(4, store.CountOf(ObjectOperation.List));
+        Assert.Equal(result.Retained.Length + 4, store.Requests);
     }
 
     [Fact]

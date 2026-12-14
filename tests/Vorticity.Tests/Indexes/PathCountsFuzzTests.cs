@@ -141,6 +141,71 @@ public sealed partial class PathCountsFuzzTests
         Assert.Equal((Int128)5, tree.EndingSums[0]);
     }
 
+    /// <summary>
+    /// An emitter is found by a search of the keys in their order, so a region whose keys are not in strictly increasing
+    /// order would lose an emitter, its rows answered as none: it is refused instead. In order, each is found.
+    /// </summary>
+    [Theory]
+    [InlineData(new byte[] { 4, 9 }, true)]
+    [InlineData(new byte[] { 2, 4, 9 }, true)]
+    [InlineData(new byte[] { 9, 4 }, false)]
+    [InlineData(new byte[] { 2, 9, 4 }, false)]
+    [InlineData(new byte[] { 4, 4 }, false)]
+    public void ARegionWhoseEmittersAreOutOfOrderIsRefused(byte[] keys, bool ordered)
+    {
+        byte[] region = RegionOf(keys);
+        if (!ordered)
+        {
+            Assert.Throws<VortexFormatException>(() => PathCounts.From(region));
+            return;
+        }
+
+        PathCounts counts = PathCounts.From(region);
+        for (int e = 0; e < keys.Length; e++)
+        {
+            Assert.Equal(e, counts.Find([keys[e]]));
+        }
+
+        Assert.Equal(-1, counts.Find([5]));
+    }
+
+    /// <summary>The region of <see cref="TheForgedRegionReadsWhenNothingIsForged"/>, with an emitter of one node for each key of one byte.</summary>
+    private static byte[] RegionOf(byte[] keys)
+    {
+        List<byte> region = [PathCounts.Version];
+        foreach (ulong count in (ulong[])[1, 0, 1, 1, 1, 0])
+        {
+            PathCounts.WriteCount(region, count);
+        }
+
+        region.Add(1);
+        region.AddRange(BitConverter.GetBytes(0.0));
+        PathCounts.WriteCount(region, 1);
+        PathCounts.WriteCount(region, 1);
+        region.Add(7);
+        PathCounts.WriteCount(region, (ulong)keys.Length);
+        foreach (byte key in keys)
+        {
+            PathCounts.WriteCount(region, 1);
+            region.Add(key);
+            region.Add(1);
+            PathCounts.WriteCount(region, 1);
+            PathCounts.WriteCount(region, 6);
+        }
+
+        foreach (byte key in keys)
+        {
+            PathCounts.WriteCount(region, 0);
+            PathCounts.WriteCount(region, 0);
+            PathCounts.WriteCount(region, 1);
+            PathCounts.WriteSum(region, key);
+            PathCounts.WriteCount(region, 0);
+            PathCounts.WriteSum(region, 0);
+        }
+
+        return [.. region];
+    }
+
     /// <summary>Reads the region and every tree of it, and every key and element, as a question does.</summary>
     private static void ReadWhole(byte[] bytes)
     {

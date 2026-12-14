@@ -268,4 +268,6 @@ A file is untrusted input.
   hints](08-semantics.md#5-untrusted-hints-a-three-class-policy)). What memory safety depends on is
   validated unconditionally, and what only correctness depends on is covered by the threat model or
   by the opt-in `VortexOpenOptions.VerifyStatistics`.
-- Children's row counts are checked against their parents, never assumed.
+- Children's row counts are checked against their parents, never assumed, a zoned layout's zones
+  against those its zone length cuts the rows into. The legacy `vortex.stats` zone map is structural
+  only and never refused: when its zones do not agree with its rows, its zone length is dropped.

@@ -1875,7 +1875,9 @@ internal sealed class CorePart
     {
         if (Depth > 0 || _directory is null)
         {
+            // Emptied before the rent, which may fail: the owner would give back a second time bytes the pool lends again.
             Blocks.ReturnBytes(_directory);
+            _directory = null;
             _directory = Blocks.Rent<int>(1).Bytes;
         }
 

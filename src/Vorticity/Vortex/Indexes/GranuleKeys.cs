@@ -903,7 +903,9 @@ internal sealed class GranuleKeys : IDisposable
             int run = entry / RestartEvery;
             if (_buffer is null || _buffer.Length < longest)
             {
+                // Emptied before the rent, which may fail: a later rent would give back a second time bytes the pool lends again.
                 Blocks.ReturnBytes(_buffer);
+                _buffer = null;
                 _buffer = Blocks.Rent<byte>(Math.Max(longest, 64)).Array();
                 _keys = null;
             }

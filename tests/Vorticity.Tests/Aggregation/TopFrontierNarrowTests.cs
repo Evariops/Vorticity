@@ -55,6 +55,7 @@ public sealed class TopFrontierNarrowTests
                 (CanonicalArena first, int one) = Column(new[] { edge }, ptype);
                 Block<int> groups = Blocks.Allocate<int>(1);
                 keys.Assign(first, [one], 1, [], groups, new GroupRanges());
+                first.Reset();
                 ulong[] narrowed = new ulong[(Rows + 63) >> 6];
                 Assert.True(keys.Narrow(arena, [node], Rows, [], groups[0], descending, narrowed));
                 for (int row = 0; row < Rows; row++)
@@ -64,6 +65,8 @@ public sealed class TopFrontierNarrowTests
                 }
             }
         }
+
+        arena.Reset();
     }
 
     private static void Extremes<T>(PType ptype, VortexType type)
@@ -95,6 +98,8 @@ public sealed class TopFrontierNarrowTests
                 }
             }
         }
+
+        arena.Reset();
     }
 
     private static T[] Draw<T>(PType ptype)
@@ -110,6 +115,10 @@ public sealed class TopFrontierNarrowTests
         return values;
     }
 
+    /// <summary>
+    /// <paramref name="values"/> as a column of an arena of its own, which the caller resets once the reads are done: its
+    /// buffers are pointers the collector does not follow, and an arena it took mid-read would give its blocks to another.
+    /// </summary>
     private static (CanonicalArena Arena, int Node) Column<T>(T[] values, PType ptype)
         where T : unmanaged
     {

@@ -21,6 +21,31 @@ public sealed class BlockMaskTests
     /// <summary>65536 rows in 64 zones of 1024, over {monotone, banded, strs, nulls, nans}.</summary>
     private const string Zoned = "containers/zoned_many_zones_nulls";
 
+    /// <summary>The blocks a count of rows makes, up to the most a mask counts, by a division that cannot wrap.</summary>
+    [Theory]
+    [InlineData(1L, 1L, 1)]
+    [InlineData(8193L, 8192L, 2)]
+    [InlineData(2_147_483_585L * 8192, 8192L, 2_147_483_585)]
+    [InlineData(2_147_483_647L * 8192, 8192L, int.MaxValue)]
+    [InlineData(long.MaxValue, long.MaxValue, 1)]
+    public void AMaskCountsTheBlocksItsRowsMake(long rows, long blockRows, int blocks)
+    {
+        Assert.Equal(blocks, BlockMask.BlocksOf(rows, blockRows));
+    }
+
+    /// <summary>
+    /// The rows are the file's word: past the blocks a mask counts, the file is refused as malformed, not with an overflow,
+    /// and before any word of the mask is allocated.
+    /// </summary>
+    [Theory]
+    [InlineData((int.MaxValue + 1L) * 8192, 8192L)]
+    [InlineData(long.MaxValue, 8192L)]
+    [InlineData(long.MaxValue, 4_294_967_295L)]
+    public void AMaskOfMoreBlocksThanItCountsIsRefusedAsMalformed(long rows, long blockRows)
+    {
+        Assert.Throws<VortexFormatException>(() => new BlockMask(rows, blockRows));
+    }
+
     [Theory]
     [InlineData(65_536, 1024, 64)]
     [InlineData(65_537, 1024, 65)]

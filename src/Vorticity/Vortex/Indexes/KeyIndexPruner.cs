@@ -159,7 +159,7 @@ internal sealed class KeyIndexPruner
             return null;
         }
 
-        int blocks = checked((int)((file.RowCount + blockRows - 1) / blockRows));
+        int blocks = Compute.BlockMask.BlocksOf(file.RowCount, blockRows);
         Dictionary<string, Column> columns = new Dictionary<string, Column>(StringComparer.Ordinal);
         DTypeArena? classTypes = null;
         foreach (IndexEntry entry in directory.Entries)
@@ -1114,8 +1114,8 @@ internal sealed class KeyIndexPruner
             _u64 = KeyTypes.Primitives[(int)PType.U64];
             Runs = runs;
             _blocks = blocks;
-            _words = (blocks + 63) >> 6;
-            CoversAll = Covers(runs, (blocks + _unit - 1) / _unit);
+            _words = Compute.PredicateBits.WordsOf(blocks);
+            CoversAll = Covers(runs, (int)(((long)blocks + _unit - 1) / _unit));
         }
 
         /// <summary>The blocks of the file the places of <paramref name="run"/> span, the last unit's cut to the file.</summary>

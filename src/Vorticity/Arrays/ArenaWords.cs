@@ -76,7 +76,7 @@ internal static class ArenaWords
     /// <summary>Zero words for <paramref name="length"/> rows, from one array shared by every arena and never written.</summary>
     private static ReadOnlySpan<ulong> Zeros(int length)
     {
-        int words = (length + 63) >> 6;
+        int words = Compute.PredicateBits.WordsOf(length);
         ulong[] zeros = Volatile.Read(ref s_zeros);
         if (zeros.Length < words)
         {
@@ -133,7 +133,7 @@ internal static class ArenaWords
     /// <summary>The words of a bitmap, kept on node <paramref name="cacheOn"/> when it is not negative.</summary>
     private static ReadOnlySpan<ulong> Cached(CanonicalArena arena, int cacheOn, int length, ReadOnlySpan<byte> bits, int bitOffset, bool fill)
     {
-        int words = (length + 63) >> 6;
+        int words = Compute.PredicateBits.WordsOf(length);
         if (words == 0)
         {
             return default;

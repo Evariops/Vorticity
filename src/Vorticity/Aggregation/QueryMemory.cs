@@ -157,7 +157,7 @@ internal sealed class QueryMemory : IDisposable
             // What a block the pool kept holds past the question's own is in the heap already, and is not weighed against
             // the rest of the process's memory.
             QueryMemoryBudget budget = memory._budget.Root;
-            if (!budget.TryReserve(extra, kept) && !budget.Force(extra, kept))
+            if (InjectedRefusals.Refuse() || (!budget.TryReserve(extra, kept) && !budget.Force(extra, kept)))
             {
                 Interlocked.Add(ref _held, -bytes);
                 return false;
@@ -290,7 +290,7 @@ internal sealed class QueryMemory : IDisposable
             return true;
         }
 
-        if (!_budget.TryReserve(bytes))
+        if (InjectedRefusals.Refuse() || !_budget.TryReserve(bytes))
         {
             return false;
         }

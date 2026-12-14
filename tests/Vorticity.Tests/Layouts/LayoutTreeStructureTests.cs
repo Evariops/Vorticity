@@ -331,6 +331,23 @@ public sealed class LayoutTreeStructureTests
         Assert.Equal(1, tree.Root.ChildCount);
     }
 
+    /// <summary>
+    /// A zone map holds as many zones as its zone length cuts the rows into: the blocks a scan masks are counted from the
+    /// rows, so a zone map of fewer or more zones is a file that does not agree with itself. The count is the zones
+    /// child's, read even where an aggregate leaves the child unresolved.
+    /// </summary>
+    [Theory]
+    [InlineData("vortex.min", 1)]
+    [InlineData("vortex.min", 3)]
+    [InlineData("vortex.bogus", 1)]
+    public void ZonedZoneCountMustBeWhatItsZoneLengthCutsTheRowsInto(string aggregate, int zones)
+    {
+        SyntheticLayout root = new SyntheticLayout("vortex.zoned", 8)
+            .WithMetadata(ZonedMetadataBytes(4, aggregate))
+            .With(SyntheticLayout.Flat(8, 0), SyntheticLayout.Flat((ulong)zones, 1));
+        AssertFormat(root, I64, segmentCount: 4, "zones");
+    }
+
     [Fact]
     public void ZonedDataChildRowCountMustMatch()
     {
@@ -376,6 +393,29 @@ public sealed class LayoutTreeStructureTests
             .WithMetadata([0, 0, 0])
             .With(SyntheticLayout.Flat(8, 0), SyntheticLayout.Flat(2, 1));
         AssertFormat(root, I64, segmentCount: 4, "at least 4 bytes");
+    }
+
+    /// <summary>
+    /// The legacy zone map is structural only: one that does not agree with its rows is read all the same, its zone length
+    /// dropped, so that the scan blocks as it does a file without a zone map rather than by a length the file contradicts.
+    /// The forged legacy/stats_layout of the conformance tests, a zoned file under the legacy id, reads its metadata as a
+    /// zone length of 142 608 385 over 65 536 rows and 64 zones.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public void AStatsZoneMapThatDoesNotAgreeWithItsRowsIsReadWithoutItsZoneLength(int zones)
+    {
+        SyntheticLayout root = new SyntheticLayout("vortex.stats", 8)
+            .WithMetadata([4, 0, 0, 0])
+            .With(SyntheticLayout.Flat(8, 0), SyntheticLayout.Flat((ulong)zones, 1));
+
+        LayoutTree tree = Parse(root, I64, segmentCount: 4);
+        Assert.True(tree.Root.TryGetZoneMap(out ZoneMap map));
+        Assert.False(map.IsPruningAvailable);
+        Assert.Equal(zones, map.ZoneCount);
+        Assert.Equal(0, map.ZoneLength);
+        Assert.Equal(0, tree.FirstZoneLength);
     }
 
     [Fact]

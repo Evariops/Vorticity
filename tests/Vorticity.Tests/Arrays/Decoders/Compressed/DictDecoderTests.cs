@@ -359,11 +359,29 @@ public sealed class DictDecoderTests
     }
 
     /// <summary>
+    /// A dictionary that declares 2^31 - 63 entries and past, over the 64 its values hold. A take of a few rows narrows its
+    /// codes by a bitmap of the entries when that bitmap has few words for its rows; its words, counted in 32 bits, turned
+    /// negative and threw an argument error where a file can only be read or refused as malformed.
+    /// </summary>
+    [Theory]
+    [InlineData(2_147_483_585u)]
+    [InlineData((uint)int.MaxValue)]
+    public void ANarrowedTakeOfADictionaryDeclaringTwoBillionEntriesIsRefusedAsMalformed(uint declared)
+    {
+        (TestNode root, byte[][] buffers, _, _) = TextDictionary(64, rows: 200, nullableCodes: false, nullEntry: -1, declared);
+        using DecodeHarness harness = DecodeHarness.Load(root, buffers);
+
+        Assert.Throws<VortexFormatException>(
+            () => harness.DecodeRootSelected(harness.Types.Utf8(Nullability.NonNullable), 200, [3, 67]));
+    }
+
+    /// <summary>
     /// A dictionary of <paramref name="count"/> text entries under <c>vortex.varbin</c>, which
-    /// reaches an entry without decoding the others, and <paramref name="rows"/> codes over it.
+    /// reaches an entry without decoding the others, and <paramref name="rows"/> codes over it; its
+    /// metadata declares <paramref name="declared"/> entries, or <paramref name="count"/>.
     /// </summary>
     private static (TestNode Root, byte[][] Buffers, string[] Entries, byte[] Codes) TextDictionary(
-        int count, int rows, bool nullableCodes, int nullEntry)
+        int count, int rows, bool nullableCodes, int nullEntry, uint? declared = null)
     {
         string[] entries = [.. Enumerable.Range(0, count).Select(i => i % 3 == 0 ? $"entry-{i:D2}-longer-than-a-view" : $"e{i}")];
         byte[] heap = Encoding.UTF8.GetBytes(string.Concat(entries));
@@ -402,7 +420,7 @@ public sealed class DictDecoderTests
         }
 
         TestNode root = new TestNode("vortex.dict")
-            .WithMetadata(TestMetadata.Dict((uint)count, PType.U8, nullableCodes))
+            .WithMetadata(TestMetadata.Dict(declared ?? (uint)count, PType.U8, nullableCodes))
             .WithChild(codesNode)
             .WithChild(values);
         return (root, [.. buffers], entries, codes);

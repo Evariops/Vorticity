@@ -145,29 +145,33 @@ internal static class DatasetVacuum
     {
         DateTimeOffset now = options.TimeProvider.GetUtcNow();
 
-        (ulong latest, CommitObject? head) = await DatasetCommitter.LatestAsync(store, cancellationToken).ConfigureAwait(false);
-        if (head is null)
-        {
-            return new VacuumResult { Window = DefaultWindow };
-        }
-
-        RetentionSettings retention = head.Header.Retention;
-        TimeSpan window = WindowOf(retention);
-
-        // A commit newer than the one marked from is not this vacuum's to judge. The listing says each
-        // object's length, token and date, and on a store that reports them its lock, so no head is
-        // asked but for a lock the listing does not say, of an object about to be deleted.
+        // The commits as listed, the latest the newest of them: a commit written after the listing is not this vacuum's to
+        // judge. The listing says each object's length, token and date, and on a store that reports them its lock, so no
+        // head is asked but for a lock the listing does not say, of an object about to be deleted.
         List<(ulong Version, string Key, ObjectListing Listed)> commits = [];
         Dictionary<ulong, long> lengths = [];
         foreach (ObjectListing listed in await store.ListEntriesAsync(CommitKey.Prefix, cancellationToken).ConfigureAwait(false))
         {
-            if (CommitKey.TryParse(listed.Key, out ulong version) && version <= latest)
+            if (CommitKey.TryParse(listed.Key, out ulong version))
             {
                 commits.Add((version, listed.Key, listed));
                 lengths[version] = listed.Head.Length;
             }
         }
 
+        if (commits.Count == 0)
+        {
+            return new VacuumResult { Window = DefaultWindow };
+        }
+
+        // Newest first, the order of the contract's listing, which a deletion does not take on a store's word: the latest is
+        // the newest version listed, not the first listed, and the retention reads each commit's successor as the one before
+        // it in the list.
+        commits.Sort(static (a, b) => b.Version.CompareTo(a.Version));
+        ulong latest = commits[0].Version;
+        CommitObject head = await DatasetCommitter.OpenAsync(store, latest, cancellationToken).ConfigureAwait(false);
+        RetentionSettings retention = head.Header.Retention;
+        TimeSpan window = WindowOf(retention);
         List<ulong> retained = [latest];
         for (int i = 1; i < commits.Count; i++)
         {
@@ -189,7 +193,6 @@ internal static class DatasetVacuum
         // what a version's read brought once that version is marked: it holds what the reads in flight hold.
         HashSet<ulong> markedCommits = [.. retained];
         HashSet<string> markedData = new HashSet<string>(StringComparer.Ordinal);
-        HashSet<UInt128> markedUids = [];
         HashSet<PageReference> seen = [];
         HashSet<PageReference> fragmentsSeen = [];
         Dictionary<ulong, long> live = [];
@@ -262,13 +265,17 @@ internal static class DatasetVacuum
         }
 
         await DeleteAsync().ConfigureAwait(false);
+
+        // The data objects and rollups streamed, as the partials under learned/ are: a dataset holds as many as its rows
+        // call for, so neither is their listing held whole nor are their orphans sent in one request.
         foreach (string prefix in (string[])[CommitKey.DataPrefix, CommitKey.RollupPrefix])
         {
-            foreach (ObjectListing listed in await store.ListEntriesAsync(prefix, cancellationToken).ConfigureAwait(false))
+            await foreach (ObjectListing listed in store.ListAsync(prefix, null, cancellationToken).ConfigureAwait(false))
             {
                 if (!markedData.Contains(listed.Key) && await HeadToSweepAsync(listed).ConfigureAwait(false) is { } found)
                 {
                     Sweep(listed.Key, found);
+                    await DeleteFullAsync().ConfigureAwait(false);
                 }
             }
         }
@@ -294,9 +301,10 @@ internal static class DatasetVacuum
         // Where each body starts, as the walk learned it for the versions it read pages of, and read side by side, 32 at a
         // time, for the others: read in turn, one a version, they took a round trip each after the walk.
         List<(ulong Version, long Bytes, long Length)> judged = [];
+        HashSet<ulong> kept = [.. retained];
         foreach ((ulong version, long bytes) in live)
         {
-            if (!retained.Contains(version) && lengths.TryGetValue(version, out long length))
+            if (!kept.Contains(version) && lengths.TryGetValue(version, out long length))
             {
                 judged.Add((version, bytes, length));
             }
@@ -389,7 +397,6 @@ internal static class DatasetVacuum
                 {
                     ObjectEntry entry = ObjectEntry.FromBytes(leaf.Value);
                     markedData.Add(entry.Key);
-                    markedUids.Add(entry.Uid);
                     foreach (PageReference fragment in entry.Fragments)
                     {
                         markedCommits.Add(fragment.Version);
@@ -541,7 +548,7 @@ internal static class DatasetVacuum
             deleted.Add(key);
         }
 
-        // Commit objects in one batch, then data objects in another, so the commits go first as
+        // Commit objects in one batch, then data objects in batches of their own, so the commits go first as
         // the marking requires, and each kind costs the store a request per batch rather than per key.
         async ValueTask DeleteAsync()
         {
@@ -553,7 +560,7 @@ internal static class DatasetVacuum
             batch = [];
         }
 
-        // The batch deleted once it holds a request's worth, while the partials an earlier version learned are swept.
+        // The batch deleted once it holds a request's worth, while the streamed listings are swept.
         async ValueTask DeleteFullAsync()
         {
             if (batch.Count >= DeleteBatch)

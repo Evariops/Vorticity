@@ -18,6 +18,10 @@
 //     These are the only way to produce a STRUCTURALLY VALID file with, say, an out-of-range
 //     values_len, and they are the mutations a bounds-check-only fuzzer never reaches.
 //
+// And ROW COUNTS: a count of the tail rewritten to one past what a bitmap of rows counts, or large
+// beside the file's bytes, where a read that sizes its work by the count rather than by the bytes
+// it holds allocates what the file never paid for.
+//
 // Plus the one no seed can contain: an unknown protobuf field
 // injected into metadata, since the skip rule is load-bearing for read-forever and no reference
 // writer will ever emit one.
@@ -29,7 +33,7 @@ namespace Vorticity.Fuzz;
 internal static class Mutator
 {
     /// <summary>How many distinct mutation kinds there are.</summary>
-    internal const int Kinds = 6;
+    internal const int Kinds = 7;
 
     /// <summary>Applies one mutation to a copy of <paramref name="original"/>.</summary>
     /// <param name="original">The seed file.</param>
@@ -51,6 +55,7 @@ internal static class Mutator
             2 => Truncate(bytes, random),
             3 => Varint(bytes, random),
             4 => Extreme(bytes, random),
+            5 => RowCount(bytes, random),
             _ => BitFlip(bytes, random),
         };
     }
@@ -120,6 +125,51 @@ internal static class Mutator
         ulong value = extremes[random.Next(extremes.Length)];
         System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(at), value);
         return (bytes, $"extreme {value:X} at {at}");
+    }
+
+    /// <summary>
+    /// Rewrites a count of the tail everywhere the file holds it: a 64-bit word whose value a seed's row count could be,
+    /// from 2 to 2^24, made one near 2^31, where a count of rows no longer fits a bitmap's words counted in an <c>int</c>,
+    /// or a thousand times itself, large beside the bytes that hold its values.
+    /// </summary>
+    /// <remarks>
+    /// A layout's row count is a <c>u64</c> of its FlatBuffers table, in the tail, and the same count is the length of its
+    /// child and of the arrays the encoding names: rewritten in one place only, the file is refused for the mismatch before
+    /// a decoder is reached. Rewritten in every place, it is a file whose counts agree and whose values are too few.
+    /// </remarks>
+    private static (byte[], string) RowCount(byte[] bytes, Random random)
+    {
+        ReadOnlySpan<ulong> nearTheBound = [(1UL << 31) - 63, (1UL << 31) - 1, 1UL << 31, (1UL << 32) - 1];
+        int from = bytes.Length - Math.Min(bytes.Length, 8192);
+        int found = 0;
+        ulong was = 0;
+        for (int i = from; i + 8 <= bytes.Length; i++)
+        {
+            ulong value = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(i));
+            if (value is >= 2 and <= 1 << 24 && random.Next(++found) == 0)
+            {
+                was = value;
+            }
+        }
+
+        if (found == 0)
+        {
+            return Extreme(bytes, random);
+        }
+
+        ulong count = random.Next(2) == 0 ? nearTheBound[random.Next(nearTheBound.Length)] : was * 1_000;
+        int places = 0;
+        for (int i = 0; i + 8 <= bytes.Length; i++)
+        {
+            if (System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(i)) == was)
+            {
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(i), count);
+                places++;
+                i += 7;
+            }
+        }
+
+        return (bytes, $"count {was} made {count} in {places} places");
     }
 
     /// <summary>A plain bit flip, kept as the control: it should find almost nothing.</summary>

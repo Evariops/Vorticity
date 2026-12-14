@@ -354,7 +354,7 @@ internal sealed class DictDecoder : ArrayDecoder
     private static int Narrow(
         ReadOnlySpan<byte> codes, PType codesPType, in ValidityReader validity, int rows, int valuesLength, Span<int> scratch)
     {
-        int words = (valuesLength + 63) >> 6;
+        int words = Compute.PredicateBits.WordsOf(valuesLength);
         if (words <= rows * SeenWordsPerRow)
         {
             return NarrowBySeen(codes, codesPType, in validity, rows, valuesLength, words, scratch);

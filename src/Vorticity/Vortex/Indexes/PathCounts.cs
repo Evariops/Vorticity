@@ -211,6 +211,13 @@ internal sealed class PathCounts
             keyLengths[e] = Count(bytes, ref at, least: 1);
             keyStarts[e] = at;
             at += keyLengths[e];
+
+            // Found by a search of the keys in their order: one out of it would hide an emitter, its rows answered as none.
+            if (e > 0 && bytes.Slice(keyStarts[e - 1], keyLengths[e - 1]).SequenceCompareTo(bytes.Slice(keyStarts[e], keyLengths[e])) >= 0)
+            {
+                throw new VortexFormatException($"A list's paths hold emitter {e}'s key after one that does not sort before it.");
+            }
+
             complete[e] = Byte(bytes, ref at) != 0;
             nodeCounts[e] = Count(bytes, ref at);
             blockLengths[e] = Count(bytes, ref at, least: 1);

@@ -277,7 +277,7 @@ internal sealed class PrefixQuery : ResultQuery
             int count = Keep(table, memory, account, ref kept, cancellationToken);
             if (_order is not null)
             {
-                Order(table, kept.AsSpan(0, count), memory, cancellationToken);
+                Order(table, kept.AsSpan(0, count), memory, _orderAggregate, _order.Descending, _lists.Length, cancellationToken);
             }
 
             long from = Math.Min(_skip, count);
@@ -731,14 +731,19 @@ internal sealed class PrefixQuery : ResultQuery
     /// Puts <paramref name="nodes"/> in the order's: by the aggregate, ties broken by the prefixes themselves, element by
     /// element from the root, a prefix before those it starts, so that the order is the same however the lanes met them.
     /// </summary>
-    private void Order(PrefixTable table, Span<int> nodes, QueryMemory memory, CancellationToken cancellationToken)
+    internal static void Order(
+        PrefixTable table, Span<int> nodes, QueryMemory memory, PrefixAggregate aggregate, bool descending, int lists, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        Block<long> values = Blocks.Rent<long>(memory, table.Count, "order of prefix groups");
-        Block<int> depths = Blocks.Rent<int>(memory, table.Count, "order of prefix groups");
-        PathOrder order = new PathOrder(table, _lists.Length);
+        Block<long> values = default;
+        Block<int> depths = default;
+        PathOrder order = new PathOrder(table, lists);
         try
         {
+            // Within the try: when the budget refuses the second, the first goes back with the refusal.
+            values = Blocks.Rent<long>(memory, table.Count, "order of prefix groups");
+            depths = Blocks.Rent<int>(memory, table.Count, "order of prefix groups");
+
             // Each node's depth, a parent made before its children in every table, merged ones too.
             depths[0] = 0;
             for (int node = 1; node < table.Count; node++)
@@ -747,13 +752,13 @@ internal sealed class PrefixQuery : ResultQuery
             }
 
             // An unsigned sum's bits with the sign flipped, which orders as a long as the sum does as an unsigned one.
-            long flip = _orderAggregate.Unsigned ? long.MinValue : 0;
+            long flip = aggregate.Unsigned ? long.MinValue : 0;
             foreach (int node in nodes)
             {
-                values[node] = Value(table, node, _orderAggregate) ^ flip;
+                values[node] = Value(table, node, aggregate) ^ flip;
             }
 
-            nodes.Sort(new NodeOrder(table, values, depths, _order!.Descending, order));
+            nodes.Sort(new NodeOrder(table, values, depths, descending, order));
         }
         finally
         {

@@ -13,6 +13,8 @@
 // disturbing them, and a copy that survives `Reset` but not the next tenant is still broken.
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 using Vorticity.Arrays;
 using Vorticity.Arrays.Decoders.Canonical;
@@ -670,34 +672,65 @@ public sealed class CanonicalCopyTests
         }
     }
 
-    /// <summary>A copy that places nothing lies where any copy lies, and a concatenation of such copies copies them.</summary>
+    /// <summary>
+    /// A copy that places nothing lies where any copy lies, a block of its own, and a concatenation of such copies borrows
+    /// them only when two blocks happen to lie end to end, which the pool decides: the test stirs the pool's blocks of that
+    /// size between its rounds, so that both cases come, and checks each.
+    /// </summary>
     [Fact]
     public void CopiesThatPlaceNothingAreCopiedByTheirConcatenation()
     {
         DTypeArena types = new DTypeArena();
         DType i64 = types.Primitive(PType.I64, Nullability.NonNullable);
         DType schema = types.Struct(["a", "b"], [i64, i64], Nullability.NonNullable);
-        using ScanContext scan = new ScanContext(TestEncodings.Ids);
-        CanonicalArena keep = scan.Canonical;
-        CanonicalArena source = new CanonicalArena();
-
+        Random random = new Random(7);
         const int Rows = 1024;
-        int[] parts = new int[2];
-        for (int p = 0; p < 2; p++)
+        int apart = 0;
+        for (int round = 0; round < 400; round++)
         {
-            int a = Primitive(source, i64, Rows, i => i);
-            int b = Primitive(source, i64, Rows, i => -i);
-            parts[p] = keep.CopyFrom(source, source.AddStruct(schema, Rows, Validity.NonNullable, [a, b]));
-            source.Reset();
+            // Blocks of the copies' size rented and given back in another order, as the tests beside this one do.
+            List<BlockOwner> held = [];
+            for (int i = random.Next(0, 6); i > 0; i--)
+            {
+                held.Add(MemoryAccount.Kept.Rent(Rows * sizeof(long), 64));
+            }
+
+            while (held.Count > 0)
+            {
+                int at = random.Next(held.Count);
+                held[at].Dispose();
+                held.RemoveAt(at);
+            }
+
+            using ScanContext scan = new ScanContext(TestEncodings.Ids);
+            CanonicalArena keep = scan.Canonical;
+            CanonicalArena source = new CanonicalArena();
+            int[] parts = new int[2];
+            for (int p = 0; p < 2; p++)
+            {
+                int a = Primitive(source, i64, Rows, i => i);
+                int b = Primitive(source, i64, Rows, i => -i);
+                parts[p] = keep.CopyFrom(source, source.AddStruct(schema, Rows, Validity.NonNullable, [a, b]));
+                source.Reset();
+            }
+
+            CanonicalNode whole = keep.GetNode(CanonicalConcat.Concat(scan.Decode, schema, 2 * Rows, parts));
+            CanonicalNode leaf = keep.GetNode(whole.GetFieldIndex(0));
+            ReadOnlySpan<byte> first = keep.GetNode(keep.GetNode(parts[0]).GetFieldIndex(0)).Values.Span;
+            ReadOnlySpan<byte> second = keep.GetNode(keep.GetNode(parts[1]).GetFieldIndex(0)).Values.Span;
+            bool endToEnd = Unsafe.AreSame(
+                ref Unsafe.Add(ref MemoryMarshal.GetReference(first), first.Length),
+                ref MemoryMarshal.GetReference(second));
+            bool borrowed = Unsafe.AreSame(ref MemoryMarshal.GetReference(leaf.Values.Span), ref MemoryMarshal.GetReference(first));
+            Assert.Equal(endToEnd, borrowed);
+            apart += endToEnd ? 0 : 1;
+            for (int i = 0; i < 2 * Rows; i++)
+            {
+                Assert.Equal(i % Rows, ReadI64(leaf, i));
+            }
         }
 
-        CanonicalNode whole = keep.GetNode(CanonicalConcat.Concat(scan.Decode, schema, 2 * Rows, parts));
-        CanonicalNode leaf = keep.GetNode(whole.GetFieldIndex(0));
-        CanonicalNode firstLeaf = keep.GetNode(keep.GetNode(parts[0]).GetFieldIndex(0));
-        Assert.False(System.Runtime.CompilerServices.Unsafe.AreSame(
-            ref System.Runtime.InteropServices.MemoryMarshal.GetReference(leaf.Values.Span),
-            ref System.Runtime.InteropServices.MemoryMarshal.GetReference(firstLeaf.Values.Span)));
-        Assert.Equal(Rows - 1, ReadI64(leaf, (2 * Rows) - 1));
+        Assert.True(apart > 0, "The copies lay end to end in every round: none was copied.");
     }
 
     private static int Primitive(

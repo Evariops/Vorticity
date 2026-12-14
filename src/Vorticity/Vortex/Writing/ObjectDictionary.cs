@@ -661,9 +661,10 @@ internal sealed class ObjectDictionary
             _slots[slot] = ++_count;
             if (_count * 2 > _mask)
             {
-                int slots = _slots.Length * 2;
+                // Rented before the slots it replaces are given back: a rent that fails leaves the table as it was.
+                Block<int> slots = Blocks.RentCleared<int>(_slots.Length * 2);
                 Blocks.Return(_slots);
-                _slots = Blocks.RentCleared<int>(slots);
+                _slots = slots;
                 _mask = _slots.Length - 1;
                 for (int code = 0; code < _count; code++)
                 {

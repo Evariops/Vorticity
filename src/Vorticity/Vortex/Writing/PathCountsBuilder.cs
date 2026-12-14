@@ -85,9 +85,10 @@ internal sealed class PathsBatch
 /// hashed, probed nor written.
 /// </para>
 /// <para>
-/// The table is counted in the writer's account. An account that refuses it, a column the plan names that the file lacks or
-/// holds of another type, or a row whose lists walked together are not of one length, gives the region up: the file is
-/// written without it, as a builder given up leaves nothing. An index the reader may do without never refuses a row.
+/// The table is counted in the writer's account. An account that refuses it, trees past what the table numbers, a column the
+/// plan names that the file lacks or holds of another type, or a row whose lists walked together are not of one length, gives
+/// the region up: the file is written without it, as a builder given up leaves nothing. An index the reader may do without
+/// never refuses a row.
 /// </para>
 /// <para>
 /// <see cref="Prepare"/> runs on the line's owner while <see cref="Feed(PathsBatch)"/> folds an earlier batch on a lane. A
@@ -127,6 +128,9 @@ internal sealed class PathCountsBuilder
         _measures = measures;
         _account = account;
     }
+
+    /// <summary>The most nodes the builder's table holds, every emitter's tree together: a table's own bound, which a test sets lower.</summary>
+    internal int MostTableNodes { get; set; } = PrefixTable.MostNodes;
 
     /// <summary>Why the region was given up; null while it lives.</summary>
     internal string? Abandoned => _abandoned;
@@ -242,7 +246,7 @@ internal sealed class PathCountsBuilder
         {
             if (_abandoned is null)
             {
-                PrefixTable table = _table ??= new PrefixTable(_measures.Length, _account);
+                PrefixTable table = _table ??= new PrefixTable(_measures.Length, _account, MostTableNodes);
                 if (Fold(table, batch) is { } why)
                 {
                     _abandoned = why;
@@ -252,6 +256,11 @@ internal sealed class PathCountsBuilder
         catch (VortexMemoryException)
         {
             _abandoned = "the writer's account refused its tree";
+        }
+        catch (VortexUnsupportedException)
+        {
+            // The table numbers its nodes and its elements' bytes in 32 bits: past them, the index is given up, not the file.
+            _abandoned = "the trees passed what a prefix table numbers";
         }
         finally
         {

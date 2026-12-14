@@ -73,6 +73,9 @@ internal sealed class PendingObject : IAsyncDisposable
     private Pipe? _pipe;
     private Execution.Begun<(PutOutcome Outcome, long StoredLength)> _put;
 
+    /// <summary>What the put of a streamed object runs under: the commit's cancellation, once the commit awaits it.</summary>
+    private CancellationTokenSource? _stopPut;
+
     /// <summary>The bytes written into the pipe since its last flush, which its completion hands on.</summary>
     private long _unsent;
 
@@ -234,9 +237,15 @@ internal sealed class PendingObject : IAsyncDisposable
                 throw new InvalidOperationException($"The put of '{_key}' already failed, as its write said.");
             }
 
-            // The last bytes are in the pipe: its end completes the put.
+            // The last bytes are in the pipe: its end completes the put, which hears the commit's cancellation from now on, as
+            // the put of a held object does, rather than sending its end whatever the caller asks.
             await _pipe.Writer.CompleteAsync().ConfigureAwait(false);
-            (outcome, long stored) = await StoreAsync(_put.TakeAsync()).ConfigureAwait(false);
+            long stored;
+            using (cancellationToken.UnsafeRegister(static stop => ((CancellationTokenSource)stop!).Cancel(), _stopPut))
+            {
+                (outcome, stored) = await StoreAsync(_put.TakeAsync()).ConfigureAwait(false);
+            }
+
             StoredLength = stored >= 0 ? stored : _written;
         }
         else
@@ -326,6 +335,7 @@ internal sealed class PendingObject : IAsyncDisposable
         {
             _pipe = new Pipe(new PipeOptions(
                 pool: _pool, pauseWriterThreshold: PipeBytes, resumeWriterThreshold: PipeBytes / 2, minimumSegmentSize: ChunkBytes, useSynchronizationContext: false));
+            _stopPut = new CancellationTokenSource();
             _put.Keep(new ValueTask<(PutOutcome, long)>(PutStreamedAsync(_pipe.Reader)));
             long at = 0;
             for (int chunk = 0; chunk < _chunks.Count; chunk++)
@@ -396,8 +406,20 @@ internal sealed class PendingObject : IAsyncDisposable
 
         if (_tail is null || _tailUsed + data.Length > _tail.Length)
         {
-            // Up to MostTailBytes an object written, counted in the object's account.
-            byte[] grown = Blocks.Rent<byte>(_account, Math.Max(_tailUsed + data.Length, Math.Max((_tail?.Length ?? 0) * 2, 64 << 10))).Array();
+            // Up to MostTailBytes an object written, counted in the object's account. The copy only spares a read of the
+            // object once put: refused, it is given up as past its bound, and the write goes on.
+            byte[] grown;
+            try
+            {
+                grown = Blocks.Rent<byte>(_account, Math.Max(_tailUsed + data.Length, Math.Max((_tail?.Length ?? 0) * 2, 64 << 10))).Array();
+            }
+            catch (VortexMemoryException)
+            {
+                ReleaseTail();
+                _tailFrom = -1;
+                return;
+            }
+
             _tail?.AsSpan(0, _tailUsed).CopyTo(grown);
             ReleaseTail();
             _tail = grown;
@@ -419,25 +441,31 @@ internal sealed class PendingObject : IAsyncDisposable
     /// <summary>
     /// Writes to the pipe, its segments a chunk each, and hands what it holds on once a chunk is there: the put then takes
     /// the object a megabyte at a time and wakes once a megabyte, where a flush at every write of the writer, a padding or a
-    /// segment, woke it for each and sent them in 4 KiB segments, a write each to a file. It waits while the pipe is full; a
-    /// put that stopped reading says why, taken here: its failure is the write's.
+    /// segment, woke it for each and sent them in 4 KiB segments, a write each to a file. A write longer than a chunk goes in
+    /// a chunk at a time, so that the pipe holds what it holds before the writer waits, and a chunk more, whatever the write's
+    /// length. It waits while the pipe is full; a put that stopped reading says why, taken here: its failure is the write's.
     /// </summary>
     private async ValueTask SendAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken)
     {
-        _pipe!.Writer.Write(data.Span);
-        _unsent += data.Length;
-        if (_unsent < ChunkBytes)
+        while (!data.IsEmpty)
         {
-            return;
-        }
+            int taken = (int)Math.Min(data.Length, ChunkBytes - _unsent);
+            _pipe!.Writer.Write(data.Span[..taken]);
+            data = data[taken..];
+            _unsent += taken;
+            if (_unsent < ChunkBytes)
+            {
+                return;
+            }
 
-        _unsent = 0;
-        FlushResult flushed = await StoreAsync(_pipe.Writer.FlushAsync(cancellationToken)).ConfigureAwait(false);
-        if (flushed.IsCompleted)
-        {
-            // The put stopped reading, which only its failure does.
-            await _put.TakeAsync().ConfigureAwait(false);
-            throw new ObjectStoreException($"The put of '{_key}' stopped reading its content before its end.");
+            _unsent = 0;
+            FlushResult flushed = await StoreAsync(_pipe.Writer.FlushAsync(cancellationToken)).ConfigureAwait(false);
+            if (flushed.IsCompleted)
+            {
+                // The put stopped reading, which only its failure does.
+                await _put.TakeAsync().ConfigureAwait(false);
+                throw new ObjectStoreException($"The put of '{_key}' stopped reading its content before its end.");
+            }
         }
     }
 
@@ -449,12 +477,26 @@ internal sealed class PendingObject : IAsyncDisposable
     {
         await Execution.Lanes.LeaveFromTask();
         PutCondition condition = SealedObjectStore.TryUid(_key, out _) ? PutCondition.None : PutCondition.IfAbsent;
-        if (_store is SealedObjectStore sealedStore)
+
+        // The writer waits on the pipe until its reader completes: the stores here complete it whatever happens, and one of a
+        // third party that fails or returns without doing so would leave the writer waiting for as long as it is not
+        // cancelled. Completed again, a reader stays as it was.
+        (PutOutcome, long) put;
+        try
         {
-            return await sealedStore.PutSealedAsync(_key, content, -1, condition, CancellationToken.None, Bound).ConfigureAwait(false);
+            CancellationToken stop = _stopPut!.Token;
+            put = _store is SealedObjectStore sealedStore
+                ? await sealedStore.PutSealedAsync(_key, content, -1, condition, stop, Bound).ConfigureAwait(false)
+                : (await _store.PutAsync(_key, content, -1, Bound, condition, stop).ConfigureAwait(false), -1);
+        }
+        catch (Exception failed)
+        {
+            await content.CompleteAsync(failed).ConfigureAwait(false);
+            throw;
         }
 
-        return (await _store.PutAsync(_key, content, -1, Bound, condition, CancellationToken.None).ConfigureAwait(false), -1);
+        await content.CompleteAsync().ConfigureAwait(false);
+        return put;
     }
 
     /// <summary>The bytes chunk <paramref name="chunk"/> takes of what is written: twice the one before, up to <see cref="ChunkBytes"/>.</summary>
@@ -503,6 +545,7 @@ internal sealed class PendingObject : IAsyncDisposable
         ReleaseTail();
         _pool.Dispose();
         _account.Dispose();
+        _stopPut?.Dispose();
     }
 
     /// <summary>One chunk of the sequence <see cref="Bytes"/> hands the store.</summary>
