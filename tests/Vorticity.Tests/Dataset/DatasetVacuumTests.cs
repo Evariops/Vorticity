@@ -330,8 +330,8 @@ public sealed class DatasetVacuumTests
 
     /// <summary>
     /// The versions a vacuum retains are those the setting and the window name, counted from the latest, whatever order the
-    /// store lists the commits in: a store of a third party that lists them oldest first had it retain the oldest and delete
-    /// what the latest reads.
+    /// store lists the commits in: a store of a third party that lists them oldest first had it take the oldest for the
+    /// latest, retain it alone and delete what the latest reads.
     /// </summary>
     [Fact]
     public async Task AVacuumRetainsTheSameVersionsWhateverOrderTheCommitsAreListedIn()
@@ -351,10 +351,9 @@ public sealed class DatasetVacuumTests
         }
 
         clock.Advance(TimeSpan.FromDays(30));
+        ulong latest = (ulong)Objects + 1;
         await using ListsOldestFirst store = new ListsOldestFirst(inner);
-        await using VortexDataset dataset = await VortexDataset.OpenAsync(store, cancellationToken: ct);
-        ulong latest = dataset.Version;
-        VacuumResult result = await dataset.VacuumAsync(new VacuumOptions { TimeProvider = clock }, ct);
+        VacuumResult result = await DatasetVacuum.RunAsync(store, new VacuumOptions { TimeProvider = clock }, cancellationToken: ct);
         Assert.Equal([latest, latest - 1, latest - 2], result.Retained);
         Assert.DoesNotContain(CommitKey.For(latest), result.Deleted);
 
@@ -362,10 +361,7 @@ public sealed class DatasetVacuumTests
         Assert.Equal(Enumerable.Range(0, Objects * PerObject).Select(i => (long)i), (await KeysAsync(fresh.ScanBuilder())).Order());
     }
 
-    /// <summary>
-    /// A store that lists a prefix's first object as its own store does, the newest commit, which is all an open reads of the
-    /// listing, and the others in the reverse order: the oldest commit next.
-    /// </summary>
+    /// <summary>A store that lists a prefix's objects in the reverse of its own store's order: the oldest commit first.</summary>
     private sealed class ListsOldestFirst(IObjectStore inner) : ForwardingStore(inner)
     {
         public override async IAsyncEnumerable<ObjectListing> ListAsync(
@@ -377,9 +373,9 @@ public sealed class DatasetVacuumTests
                 listed.Add(entry);
             }
 
-            for (int i = 0; i < listed.Count; i++)
+            for (int i = listed.Count - 1; i >= 0; i--)
             {
-                yield return listed[i == 0 ? 0 : listed.Count - i];
+                yield return listed[i];
             }
         }
     }
@@ -424,9 +420,9 @@ public sealed class DatasetVacuumTests
             ct);
         Assert.Equal(65, result.Retained.Length);
 
-        // The latest found by a listing, four listings to sweep, and one read a version.
-        Assert.Equal(5, store.CountOf(ObjectOperation.List));
-        Assert.Equal(result.Retained.Length + 5, store.Requests);
+        // Four listings, the commits' naming the latest, and one read a version.
+        Assert.Equal(4, store.CountOf(ObjectOperation.List));
+        Assert.Equal(result.Retained.Length + 4, store.Requests);
     }
 
     [Fact]

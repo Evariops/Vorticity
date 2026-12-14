@@ -145,32 +145,33 @@ internal static class DatasetVacuum
     {
         DateTimeOffset now = options.TimeProvider.GetUtcNow();
 
-        (ulong latest, CommitObject? head) = await DatasetCommitter.LatestAsync(store, cancellationToken).ConfigureAwait(false);
-        if (head is null)
-        {
-            return new VacuumResult { Window = DefaultWindow };
-        }
-
-        RetentionSettings retention = head.Header.Retention;
-        TimeSpan window = WindowOf(retention);
-
-        // A commit newer than the one marked from is not this vacuum's to judge. The listing says each
-        // object's length, token and date, and on a store that reports them its lock, so no head is
-        // asked but for a lock the listing does not say, of an object about to be deleted.
+        // The commits as listed, the latest the newest of them: a commit written after the listing is not this vacuum's to
+        // judge. The listing says each object's length, token and date, and on a store that reports them its lock, so no
+        // head is asked but for a lock the listing does not say, of an object about to be deleted.
         List<(ulong Version, string Key, ObjectListing Listed)> commits = [];
         Dictionary<ulong, long> lengths = [];
         foreach (ObjectListing listed in await store.ListEntriesAsync(CommitKey.Prefix, cancellationToken).ConfigureAwait(false))
         {
-            if (CommitKey.TryParse(listed.Key, out ulong version) && version <= latest)
+            if (CommitKey.TryParse(listed.Key, out ulong version))
             {
                 commits.Add((version, listed.Key, listed));
                 lengths[version] = listed.Head.Length;
             }
         }
 
-        // The retention reads each commit's successor as the one before it in the list, newest first: the order of the
-        // contract's listing, which a deletion does not take on a store's word.
+        if (commits.Count == 0)
+        {
+            return new VacuumResult { Window = DefaultWindow };
+        }
+
+        // Newest first, the order of the contract's listing, which a deletion does not take on a store's word: the latest is
+        // the newest version listed, not the first listed, and the retention reads each commit's successor as the one before
+        // it in the list.
         commits.Sort(static (a, b) => b.Version.CompareTo(a.Version));
+        ulong latest = commits[0].Version;
+        CommitObject head = await DatasetCommitter.OpenAsync(store, latest, cancellationToken).ConfigureAwait(false);
+        RetentionSettings retention = head.Header.Retention;
+        TimeSpan window = WindowOf(retention);
         List<ulong> retained = [latest];
         for (int i = 1; i < commits.Count; i++)
         {
