@@ -395,15 +395,27 @@ public sealed class LayoutTreeStructureTests
         AssertFormat(root, I64, segmentCount: 4, "at least 4 bytes");
     }
 
+    /// <summary>
+    /// The legacy zone map is structural only: one that does not agree with its rows is read all the same, its zone length
+    /// dropped, so that the scan blocks as it does a file without a zone map rather than by a length the file contradicts.
+    /// The forged legacy/stats_layout of the conformance tests, a zoned file under the legacy id, reads its metadata as a
+    /// zone length of 142 608 385 over 65 536 rows and 64 zones.
+    /// </summary>
     [Theory]
     [InlineData(1)]
     [InlineData(3)]
-    public void StatsZoneCountMustBeWhatItsZoneLengthCutsTheRowsInto(int zones)
+    public void AStatsZoneMapThatDoesNotAgreeWithItsRowsIsReadWithoutItsZoneLength(int zones)
     {
         SyntheticLayout root = new SyntheticLayout("vortex.stats", 8)
             .WithMetadata([4, 0, 0, 0])
             .With(SyntheticLayout.Flat(8, 0), SyntheticLayout.Flat((ulong)zones, 1));
-        AssertFormat(root, I64, segmentCount: 4, "zones");
+
+        LayoutTree tree = Parse(root, I64, segmentCount: 4);
+        Assert.True(tree.Root.TryGetZoneMap(out ZoneMap map));
+        Assert.False(map.IsPruningAvailable);
+        Assert.Equal(zones, map.ZoneCount);
+        Assert.Equal(0, map.ZoneLength);
+        Assert.Equal(0, tree.FirstZoneLength);
     }
 
     [Fact]

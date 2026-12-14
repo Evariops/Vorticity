@@ -565,15 +565,22 @@ internal static class LayoutParser
         int zonesIndex = ParseNode(b, in zones, zonesType, depth + 1);
         b.ChildIndices[record.ChildStart + 1] = zonesIndex;
 
-        int zoneCount = CheckedZoneCount("vortex.stats", record.RowCount, zoneLength, (ulong)b.Records[zonesIndex].RowCount);
-
-        // Structural only: the legacy zone map never enables pruning.
-        record.ZoneMapIndex = b.AddZoneMap(new ZoneMap(false, zoneCount, zoneLength, null, 0, 0));
+        // Structural only: the legacy zone map never enables pruning, and a reader resolves the data child whatever the zone
+        // map says, so a zone map that does not agree with its rows is not refused. Its zone length is the scan's block when
+        // no zone map comes before it, and the blocks a scan masks are counted from the rows: a length that does not cut the
+        // rows into the zones the file holds is dropped, and the scan blocks as it does a file without a zone map. The forged
+        // legacy/stats_layout of the conformance tests, a zoned file under the legacy id, reads its metadata as a zone length
+        // of 142 608 385 over 65 536 rows and 64 zones.
+        ulong held = (ulong)b.Records[zonesIndex].RowCount;
+        int zoneCount = CheckedZoneCount("vortex.stats", record.RowCount, zoneLength: 0, held);
+        long cut = zoneLength == 0 ? 0 : (record.RowCount / zoneLength) + (record.RowCount % zoneLength == 0 ? 0 : 1);
+        uint agreed = (ulong)cut == held ? zoneLength : 0;
+        record.ZoneMapIndex = b.AddZoneMap(new ZoneMap(false, zoneCount, agreed, null, 0, 0));
     }
 
     /// <summary>
     /// The zones of a zone map of <paramref name="zoneLength"/> rows a zone over <paramref name="rows"/> rows, which must be
-    /// as many as the zone length cuts the rows into when it is not 0. The blocks a scan masks, a bit each, are counted from
+    /// as many as the zone length cuts the rows into when it is not 0, and which a zone map that never prunes passes as 0. The blocks a scan masks, a bit each, are counted from
     /// the rows, and the zone map is what the file holds of them: a file whose rows are forged and its zone map not would
     /// have a scan mask billions of blocks over a zone map of ten.
     /// </summary>
