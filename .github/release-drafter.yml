@@ -32,11 +32,15 @@ categories:
     when:
       conventional:
         type: feat
+  # A fix is a bug fix of the packages when it touches src/. One that does not, a dependency
+  # update of the Rust tools or a fix of the bench, files under its scope's category or under
+  # Maintenance.
   - title: '🐛 Bug fixes'
     exclusive: true
     when:
       conventional:
         type: fix
+      path: 'src/**'
   - title: '⚡ Performance'
     exclusive: true
     when:
@@ -63,8 +67,10 @@ categories:
     exclusive: true
     collapse-after: 5
     when:
-      conventional:
-        types: [refactor, test, chore, bench]
+      - conventional:
+          types: [refactor, test, chore, bench]
+      - conventional:
+          type: fix
   - title: 'Other changes'
 
 change-template: '- $TITLE (#$NUMBER)'
