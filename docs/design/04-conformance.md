@@ -29,7 +29,7 @@ anchored in the Rust reference, in both directions. Tests use xUnit v3 on Micros
 
 ## 3. The golden corpus
 
-`tools/conformance-gen`, a Rust crate pinned to `vortex = "=0.95.0"`, writes the corpus under `tests/Vorticity.Conformance/corpus`: 894 files, deterministic from a fixed seed, across the seven core editions from `core2025.05.0` to `core2026.08.3`. It was first written with 0.86.1 and regenerated with 0.90.0, 0.93.0, then 0.95.0, to the same array, layout, extension and aggregate ids. 0.93.0 added files no earlier release writes: the legacy `vortex.stats` zone map, which closes the last layout the corpus lacked, a footer carrying nested file statistics, and sixteen whose root is a nullable struct. The matrix is deliberate:
+`tools/conformance-gen`, a Rust crate that pins the vortex crates, writes the corpus under `tests/Vorticity.Conformance/corpus`: 894 files, deterministic from a fixed seed, across the seven core editions from `core2025.05.0` to `core2026.08.3`. It was first written with 0.86.1 and regenerated with 0.90.0, 0.93.0, then 0.95.0, to the same array, layout, extension and aggregate ids. 0.93.0 added files no earlier release writes: the legacy `vortex.stats` zone map, which closes the last layout the corpus lacked, a footer carrying nested file statistics, and sixteen whose root is a nullable struct. The matrix is deliberate:
 
 - every dtype × nullability × row counts of 0, 1, 1 023, 1 024, 1 025, 8 191, 8 192 and 8 193,
   because the block edges at 1 024 (FastLanes) and 8 192 (the default block) are where bugs live
@@ -115,7 +115,7 @@ format match ([06-row-encoding.md](06-row-encoding.md)):
 - Adversarial values are covered: `-0.0` and `+0.0`, NaN bit patterns, `i64::MIN`, empty against
   null against one-byte strings, strings of 31, 32, 33 and 64 bytes around the block size, prefix
   pairs, and nulls under nested structs with garbage in their children.
-- The bytes are checked against Rust. `tools/row-vectors` encodes generated tables with the reference `vortex-row` and records the bytes in `tests/Vorticity.Conformance/row-vectors`, and the tests compare every one. `vortex-row` is not published on crates.io, so that crate takes the Vortex repository at tag `0.95.0` as a git dependency, the only one in the repository, and its output is committed. The vectors name the row format `0.86.1`, whose bytes `0.95.0` still writes. Being order-compatible is not enough, since two encoders can each be consistent and still disagree, which would break any comparison across languages.
+- The bytes are checked against Rust. `tools/row-vectors` encodes generated tables with the reference `vortex-row` and records the bytes in `tests/Vorticity.Conformance/row-vectors`, and the tests compare every one. `vortex-row` is not published on crates.io, so that crate takes the Vortex repository at a tag as a git dependency, the only one in the repository, and its output is committed. The vectors committed were written at `0.95.0`, and the tag has been `0.97.0` since a dependency update moved it alone, as it moved the corpus generator's pin: both follow when the corpus is next written ([spec/README.md](../../spec/README.md)). The vectors name the row format `0.86.1`, whose bytes `0.95.0` still writes. Being order-compatible is not enough, since two encoders can each be consistent and still disagree, which would break any comparison across languages.
 
 ## 8. Read forever
 
