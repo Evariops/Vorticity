@@ -576,8 +576,8 @@ internal static class Program
 
     /// <summary>
     /// A scan of <paramref name="file"/> under a comparison of its first top-level column of numbers or strings, named
-    /// plainly, with a constant, or null when it has none the scan takes: the value 3, two low bits set, matches some rows
-    /// of most columns of numbers. A filter the scan refuses for its column's type is this program's choice, no finding.
+    /// plainly, with a constant, or null when it has none: the value 3, two low bits set, matches some rows
+    /// of most columns of numbers. Each comparison is one the column's type takes: a refusal of it is a finding.
     /// </summary>
     private static Scan? Filtered(VortexFile file)
     {
@@ -590,21 +590,12 @@ internal static class Program
                 continue;
             }
 
-            string? text = type.Kind == VortexTypeKind.Primitive && type != VortexType.Bool ? $"{name} >= 3"
+            string? text = type.Kind == VortexTypeKind.Primitive && type != VortexType.Bool && type != VortexType.Float16 ? $"{name} >= 3"
                 : type == VortexType.Utf8 ? $"{name} = 'a'"
                 : null;
-            if (text is null)
-            {
-                continue;
-            }
-
-            try
+            if (text is not null)
             {
                 return file.Scan().Where(VortexExpr.Parse(text));
-            }
-            catch (VortexSchemaException)
-            {
-                // A column the constant does not compare with: the next one.
             }
         }
 
