@@ -1,6 +1,5 @@
 using System;
 using System.Buffers;
-using System.IO;
 using System.Runtime.Versioning;
 using System.Threading;
 using Microsoft.Win32.SafeHandles;
@@ -19,7 +18,10 @@ public sealed class OverlappedReadsTests
     {
         Assert.SkipUnless(OperatingSystem.IsWindows(), "the reads of overlapped structures are Windows'");
         using TempFile file = new TempFile(Pattern(4_096));
-        using SafeFileHandle handle = System.IO.File.OpenHandle(file.Path_, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.Asynchronous);
+
+        // Opened as the library opens a file it reads through its completion port: File.OpenHandle binds an asynchronous handle
+        // to the pool's port as it opens it, and a handle bound already cannot be bound again.
+        using SafeFileHandle handle = NativeFile.OpenRead(file.Path_, out _);
 
         // A handle bound, then let go: the structure the read asks of it is refused, after the destination was pinned.
         ThreadPoolBoundHandle bound = OverlappedReads.Bind(handle, out bool skips);
