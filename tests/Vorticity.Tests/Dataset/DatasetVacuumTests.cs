@@ -284,6 +284,51 @@ public sealed class DatasetVacuumTests
     }
 
     /// <summary>
+    /// Thousands of orphans go in requests of a thousand keys at most, as the partials under <c>learned/</c> do: the listing
+    /// is read as it comes and the deletes sent as they fill, rather than the whole listing held and sent in one request.
+    /// </summary>
+    [Fact]
+    public async Task ManyOrphansAreDeletedAThousandAtATime()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Decoders.EnsureRegistered();
+        DTypeArena types = new DTypeArena();
+        DType schema = Schema(types);
+        ManualClock clock = new ManualClock(new DateTimeOffset(2026, 9, 18, 12, 0, 0, TimeSpan.Zero));
+        await using MemoryObjectStore inner = new MemoryObjectStore { TimeProvider = clock };
+        await using (VortexDataset written = await VortexDataset.CreateAsync(inner, schema, Options(), ct))
+        {
+            await written.AppendAsync(Of(types, schema, 0, PerObject), ct);
+        }
+
+        const int Orphans = 2_500;
+        for (int i = 0; i < Orphans; i++)
+        {
+            await inner.PutIfAbsentAsync(CommitKey.ForData($"orphan-{i:D5}"), new byte[] { 1 }, ct);
+        }
+
+        clock.Advance(TimeSpan.FromHours(2));
+        await using DeletesInBatches store = new DeletesInBatches(inner);
+        await using VortexDataset dataset = await VortexDataset.OpenAsync(store, cancellationToken: ct);
+        VacuumResult result = await dataset.VacuumAsync(new VacuumOptions { TimeProvider = clock }, ct);
+        Assert.Equal(Orphans, result.Deleted.Count(key => key.Contains("orphan-", StringComparison.Ordinal)));
+        Assert.All(store.Batches, size => Assert.InRange(size, 1, 1_000));
+        Assert.Equal(PerObject, (await KeysAsync(dataset.ScanBuilder())).Count);
+    }
+
+    /// <summary>A store that notes the keys of each delete it is asked.</summary>
+    private sealed class DeletesInBatches(IObjectStore inner) : ForwardingStore(inner)
+    {
+        internal System.Collections.Concurrent.ConcurrentQueue<int> Batches { get; } = new();
+
+        public override ValueTask DeleteAsync(IReadOnlyList<string> keys, CancellationToken cancellationToken)
+        {
+            Batches.Enqueue(keys.Count);
+            return base.DeleteAsync(keys, cancellationToken);
+        }
+    }
+
+    /// <summary>
     /// The versions a vacuum retains are those the setting and the window name, counted from the latest, whatever order the
     /// store lists the commits in: a store of a third party that lists them oldest first had it retain the oldest and delete
     /// what the latest reads.

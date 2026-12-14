@@ -265,13 +265,17 @@ internal static class DatasetVacuum
         }
 
         await DeleteAsync().ConfigureAwait(false);
+
+        // The data objects and rollups streamed, as the partials under learned/ are: a dataset holds as many as its rows
+        // call for, so neither is their listing held whole nor are their orphans sent in one request.
         foreach (string prefix in (string[])[CommitKey.DataPrefix, CommitKey.RollupPrefix])
         {
-            foreach (ObjectListing listed in await store.ListEntriesAsync(prefix, cancellationToken).ConfigureAwait(false))
+            await foreach (ObjectListing listed in store.ListAsync(prefix, null, cancellationToken).ConfigureAwait(false))
             {
                 if (!markedData.Contains(listed.Key) && await HeadToSweepAsync(listed).ConfigureAwait(false) is { } found)
                 {
                     Sweep(listed.Key, found);
+                    await DeleteFullAsync().ConfigureAwait(false);
                 }
             }
         }
@@ -544,7 +548,7 @@ internal static class DatasetVacuum
             deleted.Add(key);
         }
 
-        // Commit objects in one batch, then data objects in another, so the commits go first as
+        // Commit objects in one batch, then data objects in batches of their own, so the commits go first as
         // the marking requires, and each kind costs the store a request per batch rather than per key.
         async ValueTask DeleteAsync()
         {
@@ -556,7 +560,7 @@ internal static class DatasetVacuum
             batch = [];
         }
 
-        // The batch deleted once it holds a request's worth, while the partials an earlier version learned are swept.
+        // The batch deleted once it holds a request's worth, while the streamed listings are swept.
         async ValueTask DeleteFullAsync()
         {
             if (batch.Count >= DeleteBatch)
