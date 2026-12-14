@@ -73,6 +73,9 @@ internal sealed class PendingObject : IAsyncDisposable
     private Pipe? _pipe;
     private Execution.Begun<(PutOutcome Outcome, long StoredLength)> _put;
 
+    /// <summary>What the put of a streamed object runs under: the commit's cancellation, once the commit awaits it.</summary>
+    private CancellationTokenSource? _stopPut;
+
     /// <summary>The bytes written into the pipe since its last flush, which its completion hands on.</summary>
     private long _unsent;
 
@@ -234,9 +237,15 @@ internal sealed class PendingObject : IAsyncDisposable
                 throw new InvalidOperationException($"The put of '{_key}' already failed, as its write said.");
             }
 
-            // The last bytes are in the pipe: its end completes the put.
+            // The last bytes are in the pipe: its end completes the put, which hears the commit's cancellation from now on, as
+            // the put of a held object does, rather than sending its end whatever the caller asks.
             await _pipe.Writer.CompleteAsync().ConfigureAwait(false);
-            (outcome, long stored) = await StoreAsync(_put.TakeAsync()).ConfigureAwait(false);
+            long stored;
+            using (cancellationToken.UnsafeRegister(static stop => ((CancellationTokenSource)stop!).Cancel(), _stopPut))
+            {
+                (outcome, stored) = await StoreAsync(_put.TakeAsync()).ConfigureAwait(false);
+            }
+
             StoredLength = stored >= 0 ? stored : _written;
         }
         else
@@ -326,6 +335,7 @@ internal sealed class PendingObject : IAsyncDisposable
         {
             _pipe = new Pipe(new PipeOptions(
                 pool: _pool, pauseWriterThreshold: PipeBytes, resumeWriterThreshold: PipeBytes / 2, minimumSegmentSize: ChunkBytes, useSynchronizationContext: false));
+            _stopPut = new CancellationTokenSource();
             _put.Keep(new ValueTask<(PutOutcome, long)>(PutStreamedAsync(_pipe.Reader)));
             long at = 0;
             for (int chunk = 0; chunk < _chunks.Count; chunk++)
@@ -469,12 +479,13 @@ internal sealed class PendingObject : IAsyncDisposable
         PutCondition condition = SealedObjectStore.TryUid(_key, out _) ? PutCondition.None : PutCondition.IfAbsent;
         try
         {
+            CancellationToken stop = _stopPut!.Token;
             if (_store is SealedObjectStore sealedStore)
             {
-                return await sealedStore.PutSealedAsync(_key, content, -1, condition, CancellationToken.None, Bound).ConfigureAwait(false);
+                return await sealedStore.PutSealedAsync(_key, content, -1, condition, stop, Bound).ConfigureAwait(false);
             }
 
-            return (await _store.PutAsync(_key, content, -1, Bound, condition, CancellationToken.None).ConfigureAwait(false), -1);
+            return (await _store.PutAsync(_key, content, -1, Bound, condition, stop).ConfigureAwait(false), -1);
         }
         catch (Exception failed)
         {
@@ -531,6 +542,7 @@ internal sealed class PendingObject : IAsyncDisposable
         ReleaseTail();
         _pool.Dispose();
         _account.Dispose();
+        _stopPut?.Dispose();
     }
 
     /// <summary>One chunk of the sequence <see cref="Bytes"/> hands the store.</summary>

@@ -93,6 +93,57 @@ public sealed class PendingObjectTests
         Assert.True(stored.AsSpan().SequenceEqual(tail));
     }
 
+    /// <summary>
+    /// A commit cancelled while the store still sends the end of a streamed object: the put hears the cancellation, as the
+    /// put of a held object does, rather than the commit waiting for the send to end.
+    /// </summary>
+    [Fact]
+    public async Task ACommitCancelledWhileTheStoreSendsTheEndStopsThePut()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using MemoryObjectStore inner = new MemoryObjectStore();
+        SendsUntilCancelled store = new SendsUntilCancelled(inner);
+        await using PendingObject pending = new PendingObject(store, "data/slow.vortex", QueryMemoryBudget.Process, streamedFrom: 1 << 10, bound: -1);
+        await pending.WriteAsync(new byte[64 << 10], ct);
+
+        using CancellationTokenSource cancel = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        Task<PutOutcome> commit = pending.CommitAsync(cancel.Token).AsTask();
+        await store.ReadToTheEnd.Task.WaitAsync(ct);
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => commit.WaitAsync(Eventually.Patience, ct));
+        Assert.Null(await inner.HeadAsync("data/slow.vortex", ct));
+    }
+
+    /// <summary>A store whose streamed put reads its content to the end, then sends until it is cancelled.</summary>
+    private sealed class SendsUntilCancelled(IObjectStore inner) : ForwardingStore(inner)
+    {
+        internal TaskCompletionSource ReadToTheEnd { get; } = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async ValueTask<PutOutcome> PutAsync(string key, PipeReader content, long length, PutCondition condition, CancellationToken cancellationToken)
+        {
+            try
+            {
+                while (true)
+                {
+                    ReadResult read = await content.ReadAsync(CancellationToken.None);
+                    content.AdvanceTo(read.Buffer.End);
+                    if (read.IsCompleted)
+                    {
+                        break;
+                    }
+                }
+            }
+            finally
+            {
+                await content.CompleteAsync();
+            }
+
+            ReadToTheEnd.TrySetResult();
+            await new TaskCompletionSource().Task.WaitAsync(cancellationToken);
+            return PutOutcome.Created;
+        }
+    }
+
     /// <summary>A store whose streamed put fails at once, its content neither read nor completed.</summary>
     private sealed class LeavesItsContent(IObjectStore inner) : ForwardingStore(inner)
     {
