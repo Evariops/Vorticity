@@ -17,7 +17,8 @@ namespace Vorticity.Buffers;
 internal sealed class KeptObjects<T> : IHeldMemory
     where T : class
 {
-    private readonly T?[] _kept;
+    private T?[] _kept;
+    private readonly int _capacity;
     private readonly Lock _gate = new Lock();
     private readonly long _bytesEach;
     private readonly System.Action<T>? _release;
@@ -28,12 +29,15 @@ internal sealed class KeptObjects<T> : IHeldMemory
 
     /// <summary>
     /// A stack of at most <paramref name="capacity"/> objects of some <paramref name="bytesEach"/> bytes, registered as
-    /// <paramref name="holder"/>; <paramref name="release"/> gives back what one holds when it is let go, if anything.
+    /// <paramref name="holder"/>; <paramref name="release"/> gives back what one holds when it is let go, if anything. The
+    /// stack's array starts at sixteen and doubles as objects come back, so that a bound sized for bursts costs nothing
+    /// until one comes.
     /// </summary>
     internal KeptObjects(string holder, int capacity, long bytesEach, System.Action<T>? release = null)
     {
         Holder = holder;
-        _kept = new T?[capacity];
+        _capacity = capacity;
+        _kept = new T?[System.Math.Min(capacity, 16)];
         _bytesEach = bytesEach;
         _release = release;
         HeldMemory.Register(this);
@@ -85,7 +89,12 @@ internal sealed class KeptObjects<T> : IHeldMemory
         {
             if (_count == _kept.Length)
             {
-                return false;
+                if (_count == _capacity)
+                {
+                    return false;
+                }
+
+                System.Array.Resize(ref _kept, (int)System.Math.Min(2L * _kept.Length, _capacity));
             }
 
             _kept[_count++] = item;

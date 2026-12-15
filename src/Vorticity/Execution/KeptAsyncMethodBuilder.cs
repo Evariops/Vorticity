@@ -4,7 +4,7 @@ using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Threading.Tasks.Sources;
-using Vorticity.Writing;
+using Vorticity.Buffers;
 
 namespace Vorticity.Execution;
 
@@ -25,7 +25,7 @@ namespace Vorticity.Execution;
 /// <para>
 /// A method that does not suspend takes no frame, its result held in the builder. One that does keeps the execution
 /// context its caller had at each wait and resumes under it, as the runtime's frames do. The spares of a method are as
-/// many as its calls under way at once, the bound of <see cref="SpareSlots{T}"/>, and the registry of kept memory lets
+/// many as its calls under way at once, up to <see cref="KeptFrames{T}.Bound"/>, and the registry of kept memory lets
 /// them go as it does every spare.
 /// </para>
 /// <para>
@@ -369,7 +369,7 @@ internal sealed class KeptFrame<TResult, TStateMachine> : KeptFrame<TResult>, IT
 
     /// <summary>A frame of the method's spares, or a new one: each was reset as it was given back.</summary>
     internal static KeptFrame<TResult, TStateMachine> Take() =>
-        SpareSlots<KeptFrame<TResult, TStateMachine>>.Take() ?? new KeptFrame<TResult, TStateMachine>();
+        KeptFrames<KeptFrame<TResult, TStateMachine>>.Take() ?? new KeptFrame<TResult, TStateMachine>();
 
     /// <inheritdoc/>
     protected override void GiveBack()
@@ -377,7 +377,7 @@ internal sealed class KeptFrame<TResult, TStateMachine> : KeptFrame<TResult>, IT
         StateMachine = default!;
         Context = null;
         Reset();
-        _ = SpareSlots<KeptFrame<TResult, TStateMachine>>.Give(this);
+        _ = KeptFrames<KeptFrame<TResult, TStateMachine>>.Give(this);
     }
 
     private void MoveNext()
@@ -391,4 +391,27 @@ internal sealed class KeptFrame<TResult, TStateMachine> : KeptFrame<TResult>, IT
             StateMachine.MoveNext();
         }
     }
+}
+
+/// <summary>The frames a method keeps between its calls, one stack a method, as many as its calls under way at once.</summary>
+/// <typeparam name="T">The method's frame.</typeparam>
+/// <remarks>
+/// Bounded for the reads in flight rather than for the processors: a method that waits on a read has as many calls under
+/// way as the reads a session lets fly at once, 128 by default, where the writer's spares keep one a processor. Past that
+/// bound a frame went to the collector, and with its delegate weighed more than the runtime's own: with 32 kept, 128 and
+/// 256 calls at once took 138 and 161 bytes a call where the runtime's builder takes 112.
+/// </remarks>
+internal static class KeptFrames<T>
+    where T : class
+{
+    /// <summary>The frames a method keeps at most: twice the reads a session lets fly at once by default.</summary>
+    internal const int Bound = 256;
+
+    private static readonly KeptObjects<T> Kept = new KeptObjects<T>("async frames: " + typeof(T).Name, Bound, bytesEach: 0);
+
+    /// <summary>A frame given back earlier, or null when none is kept.</summary>
+    internal static T? Take() => Kept.Take();
+
+    /// <summary>Keeps <paramref name="frame"/> for a later call; false past the bound, and it is left to the collector.</summary>
+    internal static bool Give(T frame) => Kept.Give(frame);
 }
