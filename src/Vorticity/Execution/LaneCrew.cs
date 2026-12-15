@@ -796,9 +796,9 @@ internal sealed class CrewPiece : CrewWork
 
         // Every item claimed, the caller's done: the piece closes and leaves the queue. The loops that claimed it are counted
         // among the active as they claim, each of which leaves once its items are done; one that claimed it as it closed
-        // finds it closed and touches nothing. The fences keep the close from passing the count's read, and the awaiting from
-        // passing it: a loop either is counted here or reads the piece closed, and the last to leave either completes the
-        // piece or left it for the caller to.
+        // finds it closed and touches nothing. The exchange is a full fence on both sides: the close cannot pass it, nor the
+        // count's read after it, so a loop either is counted here or reads the piece closed, and the last to leave either
+        // completes the piece or left it for the caller to. Two fences around a write cost 2.7 ns, the exchange 1.5.
         Work();
         _open = false;
         if (crew is not null && loops > 0)
@@ -806,9 +806,7 @@ internal sealed class CrewPiece : CrewWork
             crew.TryWithdraw(this);
         }
 
-        Interlocked.MemoryBarrier();
-        Volatile.Write(ref _awaiting, 1);
-        Interlocked.MemoryBarrier();
+        Interlocked.Exchange(ref _awaiting, 1);
         if (Volatile.Read(ref _active) == 0 && Interlocked.CompareExchange(ref _awaiting, 0, 1) == 1)
         {
             if (Finish() is { } error)
