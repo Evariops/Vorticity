@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Threading;
@@ -315,15 +314,13 @@ internal static class Lanes
     /// Takes up to <paramref name="wanted"/> lanes of <paramref name="lanes"/> free now, for work handed to
     /// <see cref="RunOnAsync"/> once the caller knows how many it has: what each lane's entry was, as many as were free.
     /// </summary>
+    /// <remarks>One array of the lanes taken: a list grown as they came, then copied, took 880 bytes for 31 lanes.</remarks>
+    [SkipLocalsInit]
     internal static long[] Take(LaneBudget lanes, int wanted)
     {
-        List<long>? taken = null;
-        while ((taken?.Count ?? 0) < wanted && lanes.TryEnter(out long entered))
-        {
-            (taken ??= []).Add(entered);
-        }
-
-        return taken is null ? [] : [.. taken];
+        Span<long> entries = wanted <= 64 ? stackalloc long[64] : new long[wanted];
+        int taken = TakeInto(lanes, entries[..Math.Max(wanted, 0)]);
+        return taken == 0 ? [] : entries[..taken].ToArray();
     }
 
     /// <summary>
@@ -403,9 +400,10 @@ internal static class Lanes
     /// each on a lane of <paramref name="lanes"/> it takes as it starts, or on none without lanes; the first failure cancels
     /// the others and is thrown.
     /// </summary>
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder))]
     internal static async ValueTask SideBySideAsync(LaneBudget? lanes, int count, int workers, Func<int, CancellationToken, ValueTask> body, CancellationToken cancellationToken)
     {
-        int[] next = [-1];
+        int next = -1;
         using CancellationTokenSource failed = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         CancellationToken token = failed.Token;
         await RunAsync(
@@ -414,7 +412,7 @@ internal static class Lanes
             async _ =>
             {
                 int item;
-                while ((item = Interlocked.Increment(ref next[0])) < count)
+                while ((item = Interlocked.Increment(ref next)) < count)
                 {
                     token.ThrowIfCancellationRequested();
                     await body(item, token).ConfigureAwait(false);
