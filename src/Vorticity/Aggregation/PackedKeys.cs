@@ -292,6 +292,12 @@ internal sealed class PackedKeys<TKey> : GroupKeys
         {
             Block<int> first = _ids[0];
             Block<int> second = _ids[1];
+            if (selection.IsEmpty && Sse.IsSupported && _tags.Length >= PrefetchedSlots)
+            {
+                PairsAhead(first, second, rows, rowGroups);
+                return;
+            }
+
             while (cursor.Next(out int row))
             {
                 TKey key = Unsafe.BitCast<ulong, TKey>(((uint)first[row] | ((ulong)(uint)second[row] << 32)) * Odd);
@@ -309,8 +315,91 @@ internal sealed class PackedKeys<TKey> : GroupKeys
 
         using Scratch<int> idScratch = new(_parts.Length, stackalloc int[StackParts]);
         Span<int> ids = idScratch.Span;
+        if (selection.IsEmpty && Sse.IsSupported && _tags.Length >= PrefetchedSlots)
+        {
+            using Scratch<int> nextScratch = new(_parts.Length, stackalloc int[StackParts]);
+            TuplesAhead(rows, ids, nextScratch.Span, rowGroups);
+            return;
+        }
+
         while (cursor.Next(out int row))
         {
+            for (int p = 0; p < _parts.Length; p++)
+            {
+                ids[p] = _ids[p][row];
+            }
+
+            TKey key = Pack(ids);
+            if (lastGroup < 0 || !key.Equals(last))
+            {
+                last = key;
+                lastGroup = Lookup(key);
+            }
+
+            rowGroups[row] = lastGroup;
+        }
+    }
+
+    /// <summary>The slots past which a pair's slot is prefetched ahead of its row: its tag and its group, past a core's private cache.</summary>
+    private const int PrefetchedSlots = 1 << 18;
+
+    /// <summary>
+    /// <see cref="HashedRows"/> of two parts, every row selected, the tag and the group of the slot of the row
+    /// <see cref="AggregationPlan.ReadAhead"/> rows on prefetched as each row is looked up, on x64.
+    /// </summary>
+    private unsafe void PairsAhead(Block<int> first, Block<int> second, int rows, Block<int> rowGroups)
+    {
+        TKey last = default;
+        int lastGroup = -1;
+        int ahead = AggregationPlan.ReadAhead;
+        for (int row = 0; row < rows; row++)
+        {
+            if (row + ahead < rows)
+            {
+                // The table's slots as they are now: a lookup that grows them leaves the next rows' prefetches stale, which
+                // costs nothing.
+                ulong next = ((uint)first[row + ahead] | ((ulong)(uint)second[row + ahead] << 32)) * Odd;
+                Block<byte> tags = _tags;
+                int slot = (int)(Hash(Unsafe.BitCast<ulong, TKey>(next)) >> Shift(tags.Length));
+                Sse.Prefetch0(Unsafe.AsPointer(ref tags[slot]));
+                Sse.Prefetch0(Unsafe.AsPointer(ref _hashed[slot]));
+            }
+
+            TKey key = Unsafe.BitCast<ulong, TKey>(((uint)first[row] | ((ulong)(uint)second[row] << 32)) * Odd);
+            if (lastGroup < 0 || !key.Equals(last))
+            {
+                last = key;
+                lastGroup = Lookup(key);
+            }
+
+            rowGroups[row] = lastGroup;
+        }
+    }
+
+    /// <summary>
+    /// <see cref="HashedRows"/> of three parts or more, every row selected, as <see cref="PairsAhead"/>: the tuple of the row
+    /// <see cref="AggregationPlan.ReadAhead"/> rows on packed too, its slot prefetched.
+    /// </summary>
+    private unsafe void TuplesAhead(int rows, Span<int> ids, Span<int> next, Block<int> rowGroups)
+    {
+        TKey last = default;
+        int lastGroup = -1;
+        int ahead = AggregationPlan.ReadAhead;
+        for (int row = 0; row < rows; row++)
+        {
+            if (row + ahead < rows)
+            {
+                for (int p = 0; p < _parts.Length; p++)
+                {
+                    next[p] = _ids[p][row + ahead];
+                }
+
+                Block<byte> tags = _tags;
+                int slot = (int)(Hash(Pack(next)) >> Shift(tags.Length));
+                Sse.Prefetch0(Unsafe.AsPointer(ref tags[slot]));
+                Sse.Prefetch0(Unsafe.AsPointer(ref _hashed[slot]));
+            }
+
             for (int p = 0; p < _parts.Length; p++)
             {
                 ids[p] = _ids[p][row];
