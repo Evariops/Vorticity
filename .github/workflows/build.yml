@@ -223,6 +223,16 @@ jobs:
             filters: >-
               --filter-not-trait Category=RunsAlone
               --filter-namespace Vorticity.Tests.IO*
+          # The 128-bit kernels whose ARM64 path is not the x64 one by construction, tbl where x64 has pshufb and whose
+          # indices past a table read zero: a dictionary's answers looked up in tables of sixteen. The filters of
+          # different kinds narrow each other, so they run on a runner of their own.
+          - name: Vorticity's Arm64 table lookups on macOS
+            key: arm64-macos
+            os: macos-latest
+            projects: tests/Vorticity.Tests
+            filters: >-
+              --filter-not-trait Category=RunsAlone
+              --filter-class Vorticity.Tests.Compute.CodeAnswersTests
           - name: the conformance corpus
             key: conformance
             projects: tests/Vorticity.Conformance
