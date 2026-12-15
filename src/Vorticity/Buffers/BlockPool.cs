@@ -97,9 +97,6 @@ internal sealed class BlockPool : IHeldMemory
     /// <summary>Whether a block past <see cref="MaxPooledLength"/> was asked for since the pool last let go of what it did not use.</summary>
     private bool _outsizedAsked;
 
-    /// <summary>Bytes parked across every class.</summary>
-    private long _parkedBytes;
-
     /// <summary>Creates a pool.</summary>
     /// <param name="maxPooledLength">
     /// Requests above this length bypass the pool. Rounded up to a power of two; must be in
@@ -296,7 +293,6 @@ internal sealed class BlockPool : IHeldMemory
         int index = BucketIndexOf(capacity);
         if (_buckets[index].TryPop() is { } parked)
         {
-            Interlocked.Add(ref _parkedBytes, -capacity);
             parked.ResetForRent(length);
             return parked;
         }
@@ -350,7 +346,6 @@ internal sealed class BlockPool : IHeldMemory
         BlockOwner? parked = bucket.TryPop();
         if (parked is not null)
         {
-            Interlocked.Add(ref _parkedBytes, -capacity);
             parked.ResetForRent(length);
             return parked;
         }
@@ -438,7 +433,7 @@ internal sealed class BlockPool : IHeldMemory
             Arrange();
             for (int i = _buckets.Length - 1; i >= 0 && given < bytes; i--)
             {
-                given += LetGo(i, _buckets[i].TakeOwn(BlocksFor(bytes - given, MinBlockSize << i), s_letting));
+                given += LetGo(_buckets[i].TakeOwn(BlocksFor(bytes - given, MinBlockSize << i), s_letting));
             }
 
             if (given < bytes)
@@ -448,7 +443,7 @@ internal sealed class BlockPool : IHeldMemory
 
             for (int i = _buckets.Length - 1; i >= 0 && given < bytes; i--)
             {
-                given += LetGo(i, _buckets[i].TakeFirst(BlocksFor(bytes - given, MinBlockSize << i), s_letting));
+                given += LetGo(_buckets[i].TakeFirst(BlocksFor(bytes - given, MinBlockSize << i), s_letting));
             }
 
             // Held no longer than the census: a slab given back goes with its array.
@@ -476,7 +471,7 @@ internal sealed class BlockPool : IHeldMemory
                 Arrange();
                 for (int i = 0; i < _buckets.Length; i++)
                 {
-                    let += LetGo(i, _buckets[i].TakeFirst(_buckets[i].Unused(), s_letting));
+                    let += LetGo(_buckets[i].TakeFirst(_buckets[i].Unused(), s_letting));
                 }
 
                 s_slabs.Clear();
@@ -543,12 +538,12 @@ internal sealed class BlockPool : IHeldMemory
     }
 
     /// <summary>
-    /// Lets go of the <paramref name="count"/> blocks of class <paramref name="index"/> taken out into <see cref="s_letting"/>:
-    /// the bytes that leave the heap at the next collection, a slab's when its last piece goes, an array of its own's.
+    /// Lets go of the blocks a class took out into <see cref="s_letting"/>, <paramref name="taken"/> of them: the bytes that
+    /// leave the heap at the next collection, a slab's when its last piece goes, an array of its own's.
     /// </summary>
-    private long LetGo(int index, int count)
+    private static long LetGo(int taken)
     {
-        Interlocked.Add(ref _parkedBytes, -((long)count * (MinBlockSize << index)));
+        System.Diagnostics.Debug.Assert(taken == s_letting.Count);
         long given = 0;
         foreach (BlockOwner owner in s_letting)
         {
@@ -588,7 +583,7 @@ internal sealed class BlockPool : IHeldMemory
         {
             for (int i = 0; i < _buckets.Length; i++)
             {
-                given += LetGo(i, _buckets[i].TakeFreeing(s_letting));
+                given += LetGo(_buckets[i].TakeFreeing(s_letting));
             }
         }
 
@@ -606,13 +601,7 @@ internal sealed class BlockPool : IHeldMemory
             return Interlocked.CompareExchange(ref _outsized, owner, null) is null;
         }
 
-        if ((uint)index >= (uint)_buckets.Length || !_buckets[index].TryPush(owner))
-        {
-            return false;
-        }
-
-        Interlocked.Add(ref _parkedBytes, MinBlockSize << index);
-        return true;
+        return (uint)index < (uint)_buckets.Length && _buckets[index].TryPush(owner);
     }
 
     /// <summary>
@@ -629,8 +618,25 @@ internal sealed class BlockPool : IHeldMemory
             : MaxPerBucket == int.MaxValue ? long.MaxValue
             : (long)Math.Max(1, MaxPerBucket) * capacity;
 
-    /// <summary>The bytes parked across every class: what a bench tells apart from the blocks in use.</summary>
-    internal long ParkedBytes => Interlocked.Read(ref _parkedBytes);
+    /// <summary>The bytes parked across every class: what a bench tells apart from the blocks in use, and a budget weighs.</summary>
+    /// <remarks>
+    /// Summed from the classes' counts as it is read, a few times a second and at a rent under a hard budget, rather than
+    /// kept in a count that every rent and every return of a parked block wrote: one line every core wrote, which 32
+    /// threads renting blocks of twelve classes paid 1.9 µs a rent and return for.
+    /// </remarks>
+    internal long ParkedBytes
+    {
+        get
+        {
+            long parked = 0;
+            for (int i = 0; i < _buckets.Length; i++)
+            {
+                parked += (long)_buckets[i].Count * (MinBlockSize << i);
+            }
+
+            return parked;
+        }
+    }
 
     /// <summary>The bytes <see cref="Rent"/> allocates for a block of <paramref name="length"/> bytes: its size class, or the length itself past the largest.</summary>
     /// <param name="length">Length in bytes, non-negative.</param>
@@ -668,7 +674,6 @@ internal sealed class BlockPool : IHeldMemory
         long given = 0;
         while (freed < count && bucket.TryTake(aboveFloor) is { } owner)
         {
-            Interlocked.Add(ref _parkedBytes, -(MinBlockSize << index));
             given += owner.FreeParked();
             freed++;
         }
