@@ -100,6 +100,14 @@ internal static class CodeAnswers
             row = Gathered(answers, codes, (uint)limit, validity, validityOffset, allValid, destination);
         }
 
+        // Every row answered by vectors: the loops below are not called for none, which would profile them as loops that
+        // never turn. Called for nothing at every batch whose length is a multiple of the vectors', the runtime compiled
+        // them for that, and a dictionary past the tables later took 0.81 ns a row with nulls where they take 0.31.
+        if (row == rows)
+        {
+            return -1;
+        }
+
         if (limit == 0)
         {
             return Rows(answers, codes, limit, validity, validityOffset, allValid, destination, row, rows);
@@ -256,9 +264,15 @@ internal static class CodeAnswers
     /// <summary>
     /// Rows <c>[from, to)</c> of a column with nulls, without a branch on the validity: every row
     /// looks its code up, a code past the limit clamped to the first value, and the nulls are then
-    /// made unknown from their words. A clamped code is looked for again only when there was one,
-    /// and reported only when a valid row holds it.
+    /// made unknown from their words. A row whose code was clamped is looked for among the valid
+    /// rows only when there was one, and reported if it is there.
     /// </summary>
+    /// <remarks>
+    /// The clamp is a branch, which a code within the dictionary always takes the same way: as a select, the load of each
+    /// answer waited on the compare, 0.80 ns a row of 300 values against 0.45. And a null row's code past the dictionary
+    /// no longer answers every row a second time: the rows were looked up again one at a time, 2 ns a row where a valid
+    /// row's code was never past.
+    /// </remarks>
     /// <returns>-1, or the first valid row whose code is past the limit.</returns>
     private static int Clamped<T>(
         ReadOnlySpan<byte> answers, ReadOnlySpan<T> codes, ulong limit,
@@ -272,21 +286,42 @@ internal static class CodeAnswers
         for (int row = from; row < to; row++)
         {
             ulong code = ulong.CreateTruncating(Unsafe.Add(ref code0, row));
-            bool past = code >= limit;
-            outside |= past;
-            Unsafe.Add(ref into, row) = Unsafe.Add(ref answer0, past ? 0 : (nint)code);
+            if (code >= limit)
+            {
+                outside = true;
+                code = 0;
+            }
+
+            Unsafe.Add(ref into, row) = Unsafe.Add(ref answer0, (nint)code);
         }
 
-        if (outside)
+        if (outside && FirstValidPast(codes, limit, validity, validityOffset, from, to) >= 0)
         {
-            int bad = Rows(answers, codes, limit, validity, validityOffset, allValid: false, destination, from, to);
-            if (bad >= 0)
-            {
-                return bad;
-            }
+            // The rows before it answered as the contract has them, nulls unknown: the reader reports the row.
+            return Rows(answers, codes, limit, validity, validityOffset, allValid: false, destination, from, to);
         }
 
         ComparisonKernels.MarkUnknown(validity, validityOffset + from, destination[from..to]);
+        return -1;
+    }
+
+    /// <summary>The first valid row of <c>[from, to)</c> whose code is past the limit, or -1: the codes read, nothing written.</summary>
+    private static int FirstValidPast<T>(
+        ReadOnlySpan<T> codes, ulong limit, ReadOnlySpan<byte> validity, int validityOffset, int from, int to)
+        where T : unmanaged, IBinaryInteger<T>, IUnsignedNumber<T>
+    {
+        for (int row = from; row < to; row++)
+        {
+            if (ulong.CreateTruncating(codes[row]) >= limit)
+            {
+                int at = validityOffset + row;
+                if (((validity[at >> 3] >> (at & 7)) & 1) != 0)
+                {
+                    return row;
+                }
+            }
+        }
+
         return -1;
     }
 
