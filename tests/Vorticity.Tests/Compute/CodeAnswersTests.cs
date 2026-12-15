@@ -1,10 +1,12 @@
 // Answers spread over rows by their codes, against a row-at-a-time oracle.
 //
 // With AVX-512 VBMI a dictionary of up to 128 values is looked up 64 rows a permute, the codes
-// narrowed to bytes; past 128, or past the last whole block, rows go one at a time. So the cases
-// straddle both edges -- 64 and 128 values, 64-row blocks -- at every code width, signed and not,
-// with codes past the dictionary on valid rows (the first of which must be reported) and on null
-// rows (which must not be).
+// narrowed to bytes; without it, up to 256 values are looked up 32 or 16 rows a step in tables of
+// sixteen, one to sixteen of them; past those, or past the last whole block, rows go one at a time.
+// So the cases straddle every edge -- 16, 32, 64, 128 and 256 values, blocks of 16, 32 and 64 rows --
+// at every code width, signed and not, with codes past the dictionary on valid rows (the first of
+// which must be reported) and on null rows (which must not be), near the dictionary's end and far
+// past it.
 using System;
 using System.Buffers.Binary;
 
@@ -24,11 +26,18 @@ public sealed class CodeAnswersTests
     [Theory]
     [InlineData(1)]
     [InlineData(5)]
+    [InlineData(16)]
+    [InlineData(17)]
+    [InlineData(32)]
+    [InlineData(33)]
     [InlineData(63)]
     [InlineData(64)]
     [InlineData(65)]
     [InlineData(128)]
     [InlineData(129)]
+    [InlineData(200)]
+    [InlineData(256)]
+    [InlineData(257)]
     [InlineData(300)]
     public void EveryRowTakesTheAnswerItsCodeNames(int values)
     {
@@ -36,7 +45,7 @@ public sealed class CodeAnswersTests
         foreach (PType ptype in CodeTypes)
         {
             int reach = ptype is PType.I8 ? Math.Min(values, 128) : ptype is PType.U8 ? Math.Min(values, 256) : values;
-            foreach (int rows in new[] { 0, 1, 63, 64, 65, 200 })
+            foreach (int rows in new[] { 0, 1, 15, 16, 31, 32, 33, 63, 64, 65, 200 })
             {
                 foreach (int offset in new[] { -1, 0, 5 })
                 {
@@ -45,8 +54,8 @@ public sealed class CodeAnswersTests
                     bool[] valid = Valid(random, rows, offset);
                     for (int i = 0; i < rows; i++)
                     {
-                        // A null row's code may be anything, the dictionary's end included.
-                        long code = valid[i] ? random.Next(reach) : random.Next(-3, values + 3);
+                        // A null row's code may be anything: the dictionary's end, or far past it.
+                        long code = valid[i] ? random.Next(reach) : random.Next(4) == 0 ? random.NextInt64() : random.Next(-3, values + 3);
                         Write(ptype, codes, i, code);
                     }
 
@@ -76,6 +85,10 @@ public sealed class CodeAnswersTests
     [InlineData(PType.I16, 200, -32768)]
     [InlineData(PType.I32, 5, -1)]
     [InlineData(PType.I64, 300, long.MinValue)]
+    [InlineData(PType.U16, 20, 20)]
+    [InlineData(PType.U8, 129, 200)]
+    [InlineData(PType.U32, 250, 4096)]
+    [InlineData(PType.U64, 256, 256)]
     internal void TheFirstValidRowPastTheDictionaryIsReported(PType ptype, int values, long outside)
     {
         foreach (int rows in new[] { 70, 130, 200 })

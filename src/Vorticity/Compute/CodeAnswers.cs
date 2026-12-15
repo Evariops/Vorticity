@@ -20,8 +20,13 @@ namespace Vorticity.Compute;
 /// The work per row is one indirection through a table of a byte per value, which the scalar loop
 /// pays with a load, a bounds check and a store. With AVX-512 VBMI a dictionary of up to 128
 /// values is its table in one or two registers, and a byte permute looks up 64 rows at once
-/// (`vpermb`, or `vpermi2b` for the second 64): the codes are narrowed to bytes, their largest is
-/// held against the dictionary's length, and the nulls take unknown from their validity word.
+/// (`vpermb`, or `vpermi2b` for the second 64): the codes are narrowed to bytes, the largest of the
+/// valid rows' is held against the dictionary's length, and the nulls take unknown from their
+/// validity word.
+/// </para>
+/// <para>
+/// A null row's code may be anything: a writer that leaves it as it was, or a decoder that never
+/// wrote it. It is never held to the dictionary, and its lookup, whatever it finds, is thrown away.
 /// </para>
 /// <para>
 /// The codes are read unsigned at their own width. A negative signed code reads as one at or above
@@ -76,7 +81,9 @@ internal static class CodeAnswers
         int row = 0;
         if (answers.Length <= 128 && WordBytes.IsAccelerated && Avx512Vbmi.IsSupported)
         {
-            row = Permuted(answers, codes, limit, validity, validityOffset, allValid, destination, out int bad);
+            row = allValid
+                ? Permuted<T, AllValid>(answers, codes, limit, validity, validityOffset, destination, out int bad)
+                : Permuted<T, SomeNull>(answers, codes, limit, validity, validityOffset, destination, out bad);
             if (bad >= 0)
             {
                 return bad;
@@ -289,10 +296,11 @@ internal static class CodeAnswers
     /// such code is a null row's.
     /// </summary>
     /// <returns>The rows answered, a multiple of 64.</returns>
-    private static int Permuted<T>(
+    private static int Permuted<T, TValid>(
         ReadOnlySpan<byte> answers, ReadOnlySpan<T> codes, ulong limit,
-        ReadOnlySpan<byte> validity, int validityOffset, bool allValid, Span<byte> destination, out int bad)
+        ReadOnlySpan<byte> validity, int validityOffset, Span<byte> destination, out int bad)
         where T : unmanaged, IBinaryInteger<T>, IUnsignedNumber<T>
+        where TValid : struct, IValidity
     {
         // The table, the answers padded to two registers; a padding entry is never selected.
         Span<byte> table = stackalloc byte[128];
@@ -315,10 +323,12 @@ internal static class CodeAnswers
         bad = -1;
         for (; row <= rows - 64; row += 64)
         {
-            Vector512<byte> index = Narrowed(ref Unsafe.Add(ref from, row), out Vector512<T> greatest);
+            // A null row's code may be anything: it is left out of the greatest, and its lookup is thrown away.
+            ulong valid = TValid.All ? ulong.MaxValue : BitWords.Load(validity, validityOffset + row);
+            Vector512<byte> index = Narrowed<T, TValid>(ref Unsafe.Add(ref from, row), spread, valid, out Vector512<T> greatest);
             if (none || Vector512.GreaterThanAny(greatest, last))
             {
-                bad = Rows(answers, codes, limit, validity, validityOffset, allValid, destination, row, row + 64);
+                bad = Rows(answers, codes, limit, validity, validityOffset, TValid.All, destination, row, row + 64);
                 if (bad >= 0)
                 {
                     return row;
@@ -330,10 +340,9 @@ internal static class CodeAnswers
             Vector512<byte> verdicts = two
                 ? Avx512Vbmi.PermuteVar64x8x2(low, index, high)
                 : Avx512Vbmi.PermuteVar64x8(low, index);
-            if (!allValid)
+            if (!TValid.All)
             {
-                verdicts = Vector512.ConditionalSelect(
-                    spread.Clear(BitWords.Load(validity, validityOffset + row)), unknown, verdicts);
+                verdicts = Vector512.ConditionalSelect(spread.Clear(valid), unknown, verdicts);
             }
 
             verdicts.StoreUnsafe(ref into, (nuint)row);
@@ -342,15 +351,19 @@ internal static class CodeAnswers
         return row;
     }
 
-    /// <summary>Sixty-four codes as bytes, their low bits, and the largest of them at their own width.</summary>
+    /// <summary>
+    /// Sixty-four codes as bytes, their low bits, and the largest of those of the valid rows at their own width, the rows
+    /// <paramref name="valid"/> sets unless every row is valid.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector512<byte> Narrowed<T>(ref T at, out Vector512<T> greatest)
+    private static Vector512<byte> Narrowed<T, TValid>(ref T at, in WordBytes spread, ulong valid, out Vector512<T> greatest)
         where T : unmanaged, IBinaryInteger<T>, IUnsignedNumber<T>
+        where TValid : struct, IValidity
     {
         if (typeof(T) == typeof(byte))
         {
             Vector512<byte> bytes = Vector512.LoadUnsafe(ref Unsafe.As<T, byte>(ref at));
-            greatest = bytes.As<byte, T>();
+            greatest = (TValid.All ? bytes : bytes & spread.Lanes<byte>(valid, 0)).As<byte, T>();
             return bytes;
         }
 
@@ -359,7 +372,9 @@ internal static class CodeAnswers
             ref ushort first = ref Unsafe.As<T, ushort>(ref at);
             Vector512<ushort> a = Vector512.LoadUnsafe(ref first);
             Vector512<ushort> b = Vector512.LoadUnsafe(ref first, 32);
-            greatest = Vector512.Max(a, b).As<ushort, T>();
+            greatest = (TValid.All
+                ? Vector512.Max(a, b)
+                : Vector512.Max(a & spread.Lanes<ushort>(valid, 0), b & spread.Lanes<ushort>(valid, 1))).As<ushort, T>();
             return Vector512.Narrow(a, b);
         }
 
@@ -370,7 +385,11 @@ internal static class CodeAnswers
             Vector512<uint> b = Vector512.LoadUnsafe(ref first, 16);
             Vector512<uint> c = Vector512.LoadUnsafe(ref first, 32);
             Vector512<uint> d = Vector512.LoadUnsafe(ref first, 48);
-            greatest = Vector512.Max(Vector512.Max(a, b), Vector512.Max(c, d)).As<uint, T>();
+            greatest = (TValid.All
+                ? Vector512.Max(Vector512.Max(a, b), Vector512.Max(c, d))
+                : Vector512.Max(
+                    Vector512.Max(a & spread.Lanes<uint>(valid, 0), b & spread.Lanes<uint>(valid, 1)),
+                    Vector512.Max(c & spread.Lanes<uint>(valid, 2), d & spread.Lanes<uint>(valid, 3)))).As<uint, T>();
             return Vector512.Narrow(Vector512.Narrow(a, b), Vector512.Narrow(c, d));
         }
 
@@ -383,12 +402,37 @@ internal static class CodeAnswers
         Vector512<ulong> w5 = Vector512.LoadUnsafe(ref word, 40);
         Vector512<ulong> w6 = Vector512.LoadUnsafe(ref word, 48);
         Vector512<ulong> w7 = Vector512.LoadUnsafe(ref word, 56);
-        greatest = Vector512.Max(
-            Vector512.Max(Vector512.Max(w0, w1), Vector512.Max(w2, w3)),
-            Vector512.Max(Vector512.Max(w4, w5), Vector512.Max(w6, w7))).As<ulong, T>();
+        greatest = (TValid.All
+            ? Vector512.Max(
+                Vector512.Max(Vector512.Max(w0, w1), Vector512.Max(w2, w3)),
+                Vector512.Max(Vector512.Max(w4, w5), Vector512.Max(w6, w7)))
+            : Vector512.Max(
+                Vector512.Max(
+                    Vector512.Max(w0 & spread.Lanes<ulong>(valid, 0), w1 & spread.Lanes<ulong>(valid, 1)),
+                    Vector512.Max(w2 & spread.Lanes<ulong>(valid, 2), w3 & spread.Lanes<ulong>(valid, 3))),
+                Vector512.Max(
+                    Vector512.Max(w4 & spread.Lanes<ulong>(valid, 4), w5 & spread.Lanes<ulong>(valid, 5)),
+                    Vector512.Max(w6 & spread.Lanes<ulong>(valid, 6), w7 & spread.Lanes<ulong>(valid, 7))))).As<ulong, T>();
         return Vector512.Narrow(
             Vector512.Narrow(Vector512.Narrow(w0, w1), Vector512.Narrow(w2, w3)),
             Vector512.Narrow(Vector512.Narrow(w4, w5), Vector512.Narrow(w6, w7)));
+    }
+
+    /// <summary>Whether every row of a column is valid, as a type, so that the loops of a column without nulls test no bit.</summary>
+    private interface IValidity
+    {
+        /// <summary>Whether every row is valid.</summary>
+        static abstract bool All { get; }
+    }
+
+    private readonly struct AllValid : IValidity
+    {
+        public static bool All => true;
+    }
+
+    private readonly struct SomeNull : IValidity
+    {
+        public static bool All => false;
     }
 
     /// <summary>
