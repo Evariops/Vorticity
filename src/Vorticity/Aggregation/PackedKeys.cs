@@ -70,14 +70,15 @@ internal sealed class PackedKeys<TKey> : GroupKeys
     private readonly ScratchBlock<int>[] _ids;
     private readonly GroupRanges[] _partRanges;
     private readonly bool[] _ranged;
-    // The first blocks made at their size, as the first arrays were: given back, they join the pool.
-    private Block<TKey> _keys = Buffers.Blocks.Allocate<TKey>(16);
+    // The first blocks rented from the pool, which lanes and the parts of a merge make keys at every query from: allocated
+    // anew, three small arrays a key made.
+    private Block<TKey> _keys = Buffers.Blocks.Rent<TKey>(16);
 
     // The groups by open addressing, the slots a power of two at most half full: a slot's tag, zero
     // for none, its top bit set and seven bits of the word below those of its home; and its group
     // number, read only where the tags agree, as RawKeys finds its words.
-    private Block<byte> _tags = Buffers.Blocks.Allocate<byte>(32);
-    private Block<int> _hashed = Buffers.Blocks.Allocate<int>(32);
+    private Block<byte> _tags = Buffers.Blocks.RentCleared<byte>(32);
+    private Block<int> _hashed = Buffers.Blocks.Rent<int>(32);
 
     // The table of groups, -1 for a tuple not met yet, none once the parts outgrow it: each part's
     // number in its own bits, from bit _shifts[p], _bits[p] of them.
