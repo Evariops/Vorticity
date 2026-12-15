@@ -766,6 +766,7 @@ internal sealed class AlpRdPlan
     /// reorder anything, so its scatter is skipped, which is most of the sort for the data ALP-RD is
     /// for: values of a few magnitudes, whose leading bits agree.
     /// </remarks>
+    [SkipLocalsInit]
     private static Span<ushort> RadixSort(Span<ushort> keys, Span<ushort> scratch)
     {
         Span<int> offsets = stackalloc int[256];

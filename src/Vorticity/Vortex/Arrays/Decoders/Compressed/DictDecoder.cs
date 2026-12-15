@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using Vorticity.Arrays.Decoders.Canonical;
 using Vorticity.Arrays.Metadata;
 using Vorticity.Buffers;
@@ -414,6 +415,7 @@ internal sealed class DictDecoder : ArrayDecoder
     /// the rows and one over the words. The rows of a census's edge narrowed so a chunk's dictionary to the few entries a
     /// granule reads, and its sort and searches came to a tenth of a window's paths.
     /// </remarks>
+    [SkipLocalsInit]
     private static int NarrowBySeen(
         ReadOnlySpan<byte> codes, PType codesPType, in ValidityReader validity, int rows, int valuesLength, int words,
         Span<int> scratch)

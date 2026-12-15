@@ -277,6 +277,7 @@ internal static class FixedReader
     internal static ColumnEncoding EncodingOf(CanonicalArena arena, int node, StorageKind kind) =>
         kind == StorageKind.Uuid ? ColumnEncoding.Canonical : EncodedForms.EncodingOf(arena, node);
 
+    [SkipLocalsInit]
     private static void WidenDecimals(ReadOnlySpan<byte> bytes, DecimalStorageType storage, Span<Int256> into)
     {
         if (storage == DecimalStorageType.I128)
