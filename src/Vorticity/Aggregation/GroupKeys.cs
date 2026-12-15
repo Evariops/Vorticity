@@ -1371,6 +1371,7 @@ internal sealed class FixedKeys<TValue> : GroupKeys
     /// time one after the other, ten million keys in the order of the rows, made the first pass read
     /// every page for nothing, 14 % of the scan.
     /// </remarks>
+    [SkipLocalsInit]
     private void DirectTwoPasses(ReadOnlySpan<TValue> canonical, ReadOnlySpan<ulong> validity, int rows, Block<int> rowGroups)
     {
         long min = _directMin;
