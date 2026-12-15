@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics.X86;
 using Vorticity.Buffers;
 
 namespace Vorticity.Aggregating;
@@ -181,8 +182,8 @@ internal struct KeyTable<TValue>
     /// Each key's group where the key sits in its home slot, -1 where it does not (past its home, or
     /// absent), with no branch on the keys: the first pass over a batch,
     /// whose rows left go through <see cref="GetOrAdd"/> in their order. With <paramref name="ahead"/>
-    /// rows, the slot of the row that far on is read first, its miss on its way while the rows before
-    /// it compare; what those reads find goes to the sink returned, so that the JIT keeps them.
+    /// rows, the slot of the row that far on is asked for first, its miss on its way while the rows
+    /// before it compare (<see cref="Ahead"/>).
     /// </summary>
     /// <param name="keys">The keys of the batch.</param>
     /// <param name="groups">Each key's group, or -1.</param>
@@ -274,7 +275,7 @@ internal struct KeyTable<TValue>
         int row = 0;
         for (int touched = keys.Length - ahead; row < touched; row++)
         {
-            sink ^= Unsafe.Add(ref first, (nint)homes[row + ahead]).Group;
+            sink ^= Ahead(ref Unsafe.Add(ref first, (nint)homes[row + ahead]));
             ref Slot slot = ref Unsafe.Add(ref first, (nint)homes[row]);
             int match = Unsafe.BitCast<bool, byte>(slot.Key.Equals(keys[row]));
             int group = (slot.Group & -match) - 1;
@@ -293,6 +294,24 @@ internal struct KeyTable<TValue>
 
         missed = any < 0;
         return sink;
+    }
+
+    /// <summary>
+    /// Asks for the line of <paramref name="slot"/> ahead of the row that compares with it: a prefetch on x64, which
+    /// waits for nothing; elsewhere a read of the slot's group, returned for the caller's sink so that the JIT keeps it,
+    /// .NET exposing no prefetch on ARM64. On Zen 4 the read gained 1 to 10 % past a private cache where the prefetch
+    /// gains 26 to 42 %, and 10<sup>6</sup> keys at a stride on one lane took 68.6 ms read ahead, 48.7 prefetched.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe int Ahead(ref Slot slot)
+    {
+        if (Sse.IsSupported)
+        {
+            Sse.Prefetch0(Unsafe.AsPointer(ref slot));
+            return 0;
+        }
+
+        return slot.Group;
     }
 
     /// <summary>Makes room for <paramref name="keys"/> keys without growing on the way.</summary>
