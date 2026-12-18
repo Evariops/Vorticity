@@ -622,7 +622,7 @@ dependencies = [
  "anyhow",
  "arrow-array",
  "arrow-schema",
- "flatbuffers",
+ "flatbuffers 26.12.11",
  "futures-lite",
  "parquet",
  "parquet-variant-compute",
@@ -884,6 +884,16 @@ name = "flatbuffers"
 version = "25.12.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35f6839d7b3b98adde531effaf34f0c2badc6f4735d26fe74709d8e513a96ef3"
+dependencies = [
+ "bitflags",
+ "rustc_version",
+]
+
+[[package]]
+name = "flatbuffers"
+version = "26.12.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b0b29c95a6f9bbe80ede8bc6954f7d58185a9efa2b6de5d37f5fc4234c52a60"
 dependencies = [
  "bitflags",
  "rustc_version",
@@ -2414,7 +2424,7 @@ dependencies = [
  "enum-iterator",
  "fearless_simd",
  "fearless_simd_macros",
- "flatbuffers",
+ "flatbuffers 25.12.19",
  "futures",
  "half",
  "humansize",
@@ -2663,7 +2673,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "80911be2118bec77b02c12ce36104f2626ae7b5558636067044ec8c20c1b0531"
 dependencies = [
  "arrow-schema",
- "flatbuffers",
+ "flatbuffers 25.12.19",
  "jiff",
  "prost",
 ]
@@ -2718,7 +2728,7 @@ dependencies = [
  "async-channel",
  "async-trait",
  "bytes",
- "flatbuffers",
+ "flatbuffers 25.12.19",
  "futures",
  "itertools 0.14.0",
  "moka",
@@ -2841,7 +2851,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "550ddff26f142fa66d15ec8c3762b78e6586412d8e870c3d2c4401da0e7f0dee"
 dependencies = [
  "bytes",
- "flatbuffers",
+ "flatbuffers 25.12.19",
  "futures",
  "itertools 0.14.0",
  "pin-project-lite",
@@ -2885,7 +2895,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "bit-vec",
- "flatbuffers",
+ "flatbuffers 25.12.19",
  "futures",
  "itertools 0.14.0",
  "moka",
