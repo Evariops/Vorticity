@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics.X86;
 using Vorticity.Buffers;
 
 namespace Vorticity.Aggregating;
@@ -297,7 +298,7 @@ internal struct WideKeyTable<TValue>
         int row = 0;
         for (int touched = keys.Length - ahead; row < touched; row++)
         {
-            sink ^= Unsafe.Add(ref first, (nint)KeyTable<TValue>.SlotOf(hashes[row + ahead], length, multiplier)).Group;
+            sink ^= Ahead(ref Unsafe.Add(ref first, (nint)KeyTable<TValue>.SlotOf(hashes[row + ahead], length, multiplier)));
             int group = Found(ref first, ref firstKey, hashes[row], keys[row], length, multiplier);
             groups[row] = group;
             any |= group;
@@ -312,6 +313,23 @@ internal struct WideKeyTable<TValue>
 
         missed = any < 0;
         return sink;
+    }
+
+    /// <summary>
+    /// Asks for the line of <paramref name="slot"/> ahead of the row that compares with it, as
+    /// <see cref="KeyTable{TValue}.FindAtHome"/> does: a prefetch on x64, a read of its group elsewhere, returned for the
+    /// caller's sink.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe int Ahead(ref Slot slot)
+    {
+        if (Sse.IsSupported)
+        {
+            Sse.Prefetch0(Unsafe.AsPointer(ref slot));
+            return 0;
+        }
+
+        return slot.Group;
     }
 
     /// <summary>

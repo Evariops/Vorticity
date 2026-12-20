@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Numerics;
+using System.Runtime.Intrinsics.X86;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Arrays;
@@ -300,6 +301,15 @@ internal sealed class AggregationPlan
     /// bytes to compare: q10 ×1.015 at one lane.
     /// </summary>
     internal const int ReadAhead = 16;
+
+    /// <summary>
+    /// The bytes of a table past which it reads its slots ahead when its lane is the run's only one: on ARM64, where a slot
+    /// is read ahead, the cache of the lane's cluster, <see cref="GroupCore.AloneCacheBytes"/>; on x64, where it is
+    /// prefetched, the private cache of a core, a mebibyte on current ones. Measured on Zen 4 at one lane, keys at a stride
+    /// prefetched took ×0.90 for 10⁵ of them (a table of 2.7 MB) and ×1.13 for 10⁴ (0.3 MB); at 32 lanes, prefetched past
+    /// <see cref="GroupCore.LaneCacheBytes"/> as now, every table read ahead took ×1.01 to ×1.03.
+    /// </summary>
+    internal static long AloneReadAheadBytes => Sse.IsSupported ? 1L << 20 : GroupCore.AloneCacheBytes;
 
     /// <summary>The most groups the plan's last run held at once (<see cref="AggregationQuery.PeakGroups"/>).</summary>
     internal long PeakGroups { get; set; }
@@ -3865,9 +3875,8 @@ internal static class AggregationEngine
             long splitBytes = readsAhead ? source.Cost?.ReadAheadBytes(pass) ?? 0 : 0;
             (int lanes, int ahead) = await AdmitAsync(memory, asked, pass.Options.BatchRows, spilledRow, splitBytes, roundTrips, cancellationToken).ConfigureAwait(false);
 
-            // A lane's table reads its slots ahead once past its share of a cache: one lane alone has its
-            // cluster's to itself.
-            plan.ReadAheadBytes = lanes > 1 ? GroupCore.LaneCacheBytes : GroupCore.AloneCacheBytes;
+            // A lane's table reads its slots ahead once past its share of a cache: one lane alone has a cache of its own.
+            plan.ReadAheadBytes = lanes > 1 ? GroupCore.LaneCacheBytes : AggregationPlan.AloneReadAheadBytes;
 
             // The core holds the groups once a lane's cache fills: each lane's
             // partition is then its cache, which no table of groups sized on the source's rows fills.
