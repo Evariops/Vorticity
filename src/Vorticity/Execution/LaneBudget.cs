@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -22,30 +23,36 @@ namespace Vorticity.Execution;
 /// <para>
 /// A lane is a count, not a thread: whichever thread holds it computes on it, a thread of the pool, or a caller's. A lane
 /// given back goes to the work that waits for one first, else calls the crew that wanted one first, whose work waits in
-/// its queue (<see cref="Want"/>). The time the lanes were held says how much of the degree the session used, and the most
-/// held at once that the degree held.
+/// its queue (<see cref="Want"/>). The most lanes held at once says what the degree held; the time they were held, how
+/// much of it the session used, when it is asked for (<see cref="TimesHolds"/>).
+/// </para>
+/// <para>
+/// The count is taken and given back by a compare and swap, without a lock, and the lock of the waiters is taken only when
+/// one waits. A semaphore took its own lock at every take and every give: 32 threads taking a lane between stretches of
+/// 45 µs of work spent 0.67 µs a take and give, against 0.16 by a compare and swap. The counts every claim writes lie on
+/// lines of their own, apart from the one every take writes and from those every give reads.
 /// </para>
 /// </remarks>
 internal sealed class LaneBudget
 {
-    private readonly SemaphoreSlim _free;
+    // The waiters, oldest first, and what changes them: a lane given back while one waits goes to the oldest.
+    private readonly Lock _waitGate = new Lock();
+    private Waiter? _firstWaiter;
+    private Waiter? _lastWaiter;
+
     private readonly Lock _wantGate = new Lock();
     private LaneCrew? _firstWanting;
     private LaneCrew? _lastWanting;
-    private int _wanting;
-    private long _held;
-    private int _peak;
-    private int _waiting;
-    private long _woken;
-    private long _entriesRun;
-    private long _yields;
+
+    private HeldLine _taken;
+    private ReadLine _read;
+    private CountLine _counts;
 
     /// <param name="lanes">The lanes, at least one.</param>
     internal LaneBudget(int lanes)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(lanes);
         Lanes = lanes;
-        _free = new SemaphoreSlim(lanes, lanes);
     }
 
     /// <summary>
@@ -57,26 +64,43 @@ internal sealed class LaneBudget
     /// <summary>The lanes there are.</summary>
     internal int Lanes { get; }
 
+    /// <summary>
+    /// Whether the time the lanes are held is counted (<see cref="HeldTicks"/>), and the lanes taken
+    /// (<see cref="Taken"/>): two reads of the clock a lane, 33 of the 47 ns a take and a give cost alone, for a bench that
+    /// asks how much of the degree its work used and how often it took a lane.
+    /// </summary>
+    internal bool TimesHolds
+    {
+        get => Volatile.Read(ref _read.TimesHolds);
+        set => Volatile.Write(ref _read.TimesHolds, value);
+    }
+
+    /// <summary>The lanes taken while <see cref="TimesHolds"/>, by a take, a wait or a hand-over.</summary>
+    internal long Taken => Interlocked.Read(ref _counts.Taken);
+
     /// <summary>The loops of the crews woken since the budget was made: each a trip through the pool.</summary>
-    internal long HelpersWoken => Interlocked.Read(ref _woken);
+    internal long HelpersWoken => Interlocked.Read(ref _counts.Woken);
 
     /// <summary>The claims the crews' loops ran, a claim of a piece counted as one.</summary>
-    internal long EntriesRun => Interlocked.Read(ref _entriesRun);
+    internal long EntriesRun => Interlocked.Read(ref _counts.EntriesRun);
 
     /// <summary>The loops that gave their lane to work waiting for one, at a claim's end.</summary>
-    internal long Yields => Interlocked.Read(ref _yields);
+    internal long Yields => Interlocked.Read(ref _counts.Yields);
 
-    /// <summary>The time the lanes were held, every lane's added up, in <see cref="Stopwatch"/> ticks: the degree the session used.</summary>
-    internal long HeldTicks => Interlocked.Read(ref _held);
+    /// <summary>
+    /// The time the lanes were held while <see cref="TimesHolds"/>, every lane's added up, in <see cref="Stopwatch"/> ticks:
+    /// the degree the session used.
+    /// </summary>
+    internal long HeldTicks => Interlocked.Read(ref _counts.HeldTicks);
 
     /// <summary>The lanes held now.</summary>
-    internal int Held => Lanes - _free.CurrentCount;
+    internal int Held => Volatile.Read(ref _taken.Held);
 
     /// <summary>The most lanes held at once since the budget was made, or since <see cref="ResetPeak"/>, which never passes <see cref="Lanes"/>.</summary>
-    internal int PeakHeld => Volatile.Read(ref _peak);
+    internal int PeakHeld => Volatile.Read(ref _read.Peak);
 
     /// <summary>The works that hold no lane and wait for one (<see cref="EnterAsync"/>): the crews' loops give theirs at a claim's end.</summary>
-    internal int Waiting => Volatile.Read(ref _waiting);
+    internal int Waiting => Volatile.Read(ref _read.Waiting);
 
     /// <summary>
     /// Waits for a lane, and returns when it was taken, for <see cref="Exit"/>: completed at once, with no async state, when
@@ -85,29 +109,50 @@ internal sealed class LaneBudget
     internal ValueTask<long> EnterAsync(CancellationToken cancellationToken) =>
         TryEnter(out long entered) ? new ValueTask<long>(entered) : WaitAsync(cancellationToken);
 
-    private async ValueTask<long> WaitAsync(CancellationToken cancellationToken)
+    private ValueTask<long> WaitAsync(CancellationToken cancellationToken)
     {
-        Interlocked.Increment(ref _waiting);
-        try
+        cancellationToken.ThrowIfCancellationRequested();
+        Waiter waiter;
+        lock (_waitGate)
         {
-            await _free.WaitAsync(cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            Interlocked.Decrement(ref _waiting);
+            // Counted before the lanes are read again, under the lock the giver of a lane takes when it reads the count:
+            // either this read finds the lane given back, or the giver finds this waiter.
+            Interlocked.Increment(ref _read.Waiting);
+            if (TakeFree())
+            {
+                Interlocked.Decrement(ref _read.Waiting);
+                return new ValueTask<long>(Entered());
+            }
+
+            waiter = new Waiter(this);
+            if (_lastWaiter is { } last)
+            {
+                last.Next = waiter;
+                waiter.Previous = last;
+            }
+            else
+            {
+                _firstWaiter = waiter;
+            }
+
+            _lastWaiter = waiter;
         }
 
-        NotePeak();
-        return Stopwatch.GetTimestamp();
+        if (cancellationToken.CanBeCanceled)
+        {
+            waiter.Watch(cancellationToken);
+        }
+
+        return new ValueTask<long>(waiter.Task);
     }
 
-    /// <summary>Takes a lane if one is free, and says when, for <see cref="Exit"/>.</summary>
+    /// <summary>Takes a lane if one is free, and says when, for <see cref="Exit"/>: 0 unless <see cref="TimesHolds"/>.</summary>
     internal bool TryEnter(out long entered)
     {
-        if (TakeFree())
+        // A lane given back while work waits is that work's: none is taken past it.
+        if (Volatile.Read(ref _read.Waiting) == 0 && TakeFree())
         {
-            NotePeak();
-            entered = Stopwatch.GetTimestamp();
+            entered = Entered();
             return true;
         }
 
@@ -120,15 +165,32 @@ internal sealed class LaneBudget
     /// waits for one.
     /// </summary>
     /// <remarks>
-    /// A crew is called only while the lane is free: one the semaphore gave to a waiter, or another took meanwhile, would
-    /// call the first crew for nothing, which would find no lane and ask again behind the others. The lane taken meanwhile
-    /// calls it as it is given back.
+    /// A crew is called only while the lane is free: one a waiter took, or another took meanwhile, would call the first crew
+    /// for nothing, which would find no lane and ask again behind the others. The lane taken meanwhile calls it as it is
+    /// given back.
     /// </remarks>
     internal void Exit(long entered)
     {
-        Interlocked.Add(ref _held, Stopwatch.GetTimestamp() - entered);
-        _free.Release();
-        if (Volatile.Read(ref _wanting) > 0 && _free.CurrentCount > 0)
+        if (entered != 0)
+        {
+            Interlocked.Add(ref _counts.HeldTicks, Stopwatch.GetTimestamp() - entered);
+        }
+
+        // Handed over held to the work that waits first, if one does.
+        if (Volatile.Read(ref _read.Waiting) > 0 && HandOver())
+        {
+            return;
+        }
+
+        Interlocked.Decrement(ref _taken.Held);
+
+        // A waiter counted as the lane went: it read the lanes before they were one fewer, and the lane is its to take.
+        if (Volatile.Read(ref _read.Waiting) > 0)
+        {
+            WakeWaiters();
+        }
+
+        if (Volatile.Read(ref _read.Wanting) > 0 && Held < Lanes)
         {
             CallWanting();
         }
@@ -159,7 +221,7 @@ internal sealed class LaneBudget
             }
 
             _lastWanting = crew;
-            _wanting++;
+            Volatile.Write(ref _read.Wanting, _read.Wanting + 1);
         }
     }
 
@@ -198,18 +260,21 @@ internal sealed class LaneBudget
 
             crew.Wanting = false;
             crew.NextWanting = null;
-            _wanting--;
+            Volatile.Write(ref _read.Wanting, _read.Wanting - 1);
         }
     }
 
     /// <summary>A loop of a crew woken, for <see cref="HelpersWoken"/>.</summary>
-    internal void NoteWoken() => Interlocked.Increment(ref _woken);
+    internal void NoteWoken() => Interlocked.Increment(ref _counts.Woken);
 
     /// <summary>A claim a crew's loop ran, for <see cref="EntriesRun"/>.</summary>
-    internal void NoteEntryRun() => Interlocked.Increment(ref _entriesRun);
+    internal void NoteEntryRun() => Interlocked.Increment(ref _counts.EntriesRun);
 
     /// <summary>A loop gave its lane to a waiter at a claim's end, for <see cref="Yields"/>.</summary>
-    internal void NoteYield() => Interlocked.Increment(ref _yields);
+    internal void NoteYield() => Interlocked.Increment(ref _counts.Yields);
+
+    /// <summary>Starts <see cref="PeakHeld"/> again from the lanes held now, for a measure of one work: a bench's job.</summary>
+    internal void ResetPeak() => Volatile.Write(ref _read.Peak, Held);
 
     /// <summary>
     /// Calls the crew that wanted a lane first, which wakes a loop on the lane given back, or wants it again; past those that
@@ -236,29 +301,206 @@ internal sealed class LaneBudget
 
                 crew.Wanting = false;
                 crew.NextWanting = null;
-                _wanting--;
+                Volatile.Write(ref _read.Wanting, _read.Wanting - 1);
             }
 
-            if (crew.LaneFreed() || _free.CurrentCount == 0)
+            if (crew.LaneFreed() || Held >= Lanes)
             {
                 return;
             }
         }
     }
 
-    /// <summary>Takes a lane free now, without waiting: false when none is.</summary>
-    private bool TakeFree() => _free.Wait(0, CancellationToken.None);
-
-    /// <summary>Starts <see cref="PeakHeld"/> again from the lanes held now, for a measure of one work: a bench's job.</summary>
-    internal void ResetPeak() => Volatile.Write(ref _peak, Held);
-
-    /// <summary>Raises the peak to the lanes held now: once a lane taken, a compare and swap that rarely loops.</summary>
-    private void NotePeak()
+    /// <summary>Takes a lane free now, whoever waits: false when none is.</summary>
+    private bool TakeFree()
     {
-        int held = Held;
+        int held = Volatile.Read(ref _taken.Held);
+        while (held < Lanes)
+        {
+            int seen = Interlocked.CompareExchange(ref _taken.Held, held + 1, held);
+            if (seen == held)
+            {
+                NotePeak(held + 1);
+                return true;
+            }
+
+            held = seen;
+        }
+
+        return false;
+    }
+
+    /// <summary>Under the waiters' lock or not: the lane held now handed to the oldest waiter, which takes it held. False when none waits.</summary>
+    private bool HandOver()
+    {
+        Waiter? waiter;
+        lock (_waitGate)
+        {
+            waiter = Dequeue();
+        }
+
+        waiter?.Take(Entered());
+        return waiter is not null;
+    }
+
+    /// <summary>The lanes free now handed to the oldest waiters, one each.</summary>
+    private void WakeWaiters()
+    {
+        while (true)
+        {
+            Waiter? waiter;
+            lock (_waitGate)
+            {
+                if (_firstWaiter is null || !TakeFree())
+                {
+                    return;
+                }
+
+                waiter = Dequeue();
+            }
+
+            waiter!.Take(Entered());
+        }
+    }
+
+    /// <summary>Under the waiters' lock: the oldest waiter, taken off the queue and the count, or null.</summary>
+    private Waiter? Dequeue()
+    {
+        Waiter? waiter = _firstWaiter;
+        if (waiter is not null)
+        {
+            Unlink(waiter);
+        }
+
+        return waiter;
+    }
+
+    /// <summary>Under the waiters' lock: <paramref name="waiter"/> off the queue and the count.</summary>
+    private void Unlink(Waiter waiter)
+    {
+        if (waiter.Previous is { } previous)
+        {
+            previous.Next = waiter.Next;
+        }
+        else
+        {
+            _firstWaiter = waiter.Next;
+        }
+
+        if (waiter.Next is { } next)
+        {
+            next.Previous = waiter.Previous;
+        }
+        else
+        {
+            _lastWaiter = waiter.Previous;
+        }
+
+        waiter.Previous = null;
+        waiter.Next = null;
+        waiter.Queued = false;
+        Interlocked.Decrement(ref _read.Waiting);
+    }
+
+    /// <summary>When a lane taken now was taken, for <see cref="Exit"/>, and the take counted: 0 and nothing counted unless <see cref="TimesHolds"/>.</summary>
+    private long Entered()
+    {
+        if (!Volatile.Read(ref _read.TimesHolds))
+        {
+            return 0;
+        }
+
+        Interlocked.Increment(ref _counts.Taken);
+        return Stopwatch.GetTimestamp();
+    }
+
+    /// <summary>Raises the peak to <paramref name="held"/>: once a lane taken, a compare and swap that rarely loops.</summary>
+    private void NotePeak(int held)
+    {
         int peak;
-        while (held > (peak = Volatile.Read(ref _peak)) && Interlocked.CompareExchange(ref _peak, held, peak) != peak)
+        while (held > (peak = Volatile.Read(ref _read.Peak)) && Interlocked.CompareExchange(ref _read.Peak, held, peak) != peak)
         {
         }
+    }
+
+    /// <summary>A work that waits for a lane: completed with the lane held, or canceled while it still waits.</summary>
+    private sealed class Waiter(LaneBudget lanes) : TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously)
+    {
+        private CancellationTokenRegistration _cancel;
+
+        internal Waiter? Previous;
+        internal Waiter? Next;
+        internal bool Queued = true;
+
+        /// <summary>Cancels the wait when <paramref name="cancellationToken"/> is, if no lane came first.</summary>
+        internal void Watch(CancellationToken cancellationToken) =>
+            _cancel = cancellationToken.UnsafeRegister(static (state, token) => ((Waiter)state!).Cancel(token), this);
+
+        /// <summary>The lane, held, taken at <paramref name="entered"/>.</summary>
+        internal void Take(long entered)
+        {
+            _cancel.Dispose();
+            TrySetResult(entered);
+        }
+
+        private void Cancel(CancellationToken cancellationToken)
+        {
+            lock (lanes._waitGate)
+            {
+                if (!Queued)
+                {
+                    return;
+                }
+
+                lanes.Unlink(this);
+            }
+
+            TrySetCanceled(cancellationToken);
+        }
+    }
+
+    /// <summary>The count of lanes held, which every take and every give writes, on a line of its own.</summary>
+    [StructLayout(LayoutKind.Explicit, Size = 128)]
+    private struct HeldLine
+    {
+        [FieldOffset(64)]
+        internal int Held;
+    }
+
+    /// <summary>What every take or give reads and rarely writes, on a line of its own.</summary>
+    [StructLayout(LayoutKind.Explicit, Size = 128)]
+    private struct ReadLine
+    {
+        [FieldOffset(64)]
+        internal int Waiting;
+
+        [FieldOffset(68)]
+        internal int Wanting;
+
+        [FieldOffset(72)]
+        internal int Peak;
+
+        [FieldOffset(76)]
+        internal bool TimesHolds;
+    }
+
+    /// <summary>The counts the crews' loops write at each claim, and the time held, on a line of their own.</summary>
+    [StructLayout(LayoutKind.Explicit, Size = 128)]
+    private struct CountLine
+    {
+        [FieldOffset(64)]
+        internal long Woken;
+
+        [FieldOffset(72)]
+        internal long EntriesRun;
+
+        [FieldOffset(80)]
+        internal long Yields;
+
+        [FieldOffset(88)]
+        internal long HeldTicks;
+
+        [FieldOffset(96)]
+        internal long Taken;
     }
 }
