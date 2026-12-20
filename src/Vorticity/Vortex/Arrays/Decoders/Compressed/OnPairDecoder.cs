@@ -818,6 +818,7 @@ internal sealed class OnPairDecoder : ArrayDecoder
     /// output took three times as long a code as a node's that fits the first level. Gathered in
     /// a buffer that stays there, they land at once, and the copy out writes whole lines.
     /// </remarks>
+    [SkipLocalsInit]
     private static int Staged<TCode>(
         ReadOnlySpan<byte> codes,
         int codeStart,

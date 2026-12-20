@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using Vorticity.Buffers;
 
 namespace Vorticity.Writing;
@@ -42,6 +43,7 @@ internal sealed class HashSet64 : IDisposable
     internal void Add(ulong hash) => Insert(hash, KeyHash.Mix(hash));
 
     /// <summary>Adds every hash of <paramref name="hashes"/>, a batch's slots mixed before its probes.</summary>
+    [SkipLocalsInit]
     internal void AddRange(ReadOnlySpan<ulong> hashes)
     {
         Span<ulong> mixed = stackalloc ulong[Batch];
@@ -101,6 +103,7 @@ internal sealed class HashSet64 : IDisposable
     /// A cleared set keeps the slots it grew to, most of them empty, so the held hashes are packed
     /// a batch at a time, without a branch, and only those are mixed.
     /// </remarks>
+    [SkipLocalsInit]
     internal void AddAll(HashSet64 other)
     {
         ReadOnlySpan<ulong> held = other.Slots;

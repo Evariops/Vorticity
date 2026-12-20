@@ -411,6 +411,7 @@ internal sealed class FsstDecoder : ArrayDecoder
         return Core(context, in node, dtype, length, wanted, selective: true, start: 0, count: wanted.Length);
     }
 
+    [SkipLocalsInit]
     private static int Core(
         ArrayDecodeContext context, in ArrayNode node, DType dtype, int length,
         ReadOnlySpan<int> wanted, bool selective, int start, int count)

@@ -892,6 +892,7 @@ internal sealed class FsstSymbols
     /// table outright. Called once, after the last generation and before anything is compressed,
     /// because the reordering changes every code.
     /// </summary>
+    [SkipLocalsInit]
     private void OrderByLength()
     {
         // A table is 255 symbols at most, so its reordering fits the stack.

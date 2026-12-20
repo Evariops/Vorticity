@@ -741,6 +741,7 @@ internal sealed class RawKeys<TWord> : GroupKeys
     /// a time, with its nulls when the column takes them: one value a call took a sixth of a group by of 1.8M
     /// pairs. A null's bits are zero, the default a column without nulls takes.
     /// </summary>
+    [SkipLocalsInit]
     private void AppendValues<TValue>(int component, bool nullable, FixedStore leaf, ReadOnlySpan<int> groups)
         where TValue : unmanaged
     {
