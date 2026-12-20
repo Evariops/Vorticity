@@ -281,6 +281,13 @@ internal sealed class FixedSlot<TValue, TState, TOp, TResult> : RecordSlot<TStat
     };
 
     /// <summary>The window's rows folded and counted in one pass: every row selected, a column of values read whole, none null.</summary>
+    /// <remarks>
+    /// Compiled fully optimized at once, without the tiers and their profile. Tiered, its loop ran in the code the
+    /// runtime compiles for a loop already running, at every call: in 200 questions of one process the method was
+    /// never compiled again. With <see cref="FixedKeys{TValue}.Numbers"/> it kept a count and sum by 10³ keys at
+    /// 10 ms a question instead of 7, for the first ten to forty questions of a process.
+    /// </remarks>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool StepCounted<TCount>(in BatchInput input, ReadOnlySpan<int> groups, StateView<TCount> counts)
         where TCount : unmanaged, IBinaryInteger<TCount>
     {
