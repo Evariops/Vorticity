@@ -85,6 +85,8 @@ jobs:
           while IFS= read -r path; do
             [ -z "$path" ] && continue
             case "$path" in
+              # The pin of the row vectors: the cross-check job holds what that tool wrote to it.
+              tools/row-vectors/Cargo.toml) crosscheck=true ;;
               # Read by no build and no test: the documentation, the repository's own settings, and
               # the Rust tools CI never builds (tools/row-vectors and tools/vxbench-rs are run by
               # hand, their output committed).

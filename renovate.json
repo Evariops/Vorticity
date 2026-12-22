@@ -50,13 +50,14 @@
       "groupName": "vortex"
     },
     {
-      "description": "The Arrow variant crates of the corpus generator are pinned to the major the vortex crates take, so that its shredded columns are the reference's own: a major moves with vortex, by hand, never alone.",
+      "description": "The Arrow variant crates and flatbuffers are pinned in the corpus generator to the major the vortex crates take, so that its shredded columns are the reference's own and the footer's types are the ones it reads: a major moves with vortex, by hand, never alone.",
       "matchManagers": [
         "cargo"
       ],
       "matchDepNames": [
         "arrow-array",
         "arrow-schema",
+        "flatbuffers",
         "parquet-variant-compute"
       ],
       "matchUpdateTypes": [
