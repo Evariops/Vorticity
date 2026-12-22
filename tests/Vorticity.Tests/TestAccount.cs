@@ -11,6 +11,7 @@ namespace Vorticity.Tests;
 internal sealed class TestAccount : MemoryAccount
 {
     private long _held;
+    private long _most;
 
     /// <summary>The account the tests that need one and read none share.</summary>
     internal static TestAccount Shared { get; } = new TestAccount();
@@ -18,9 +19,17 @@ internal sealed class TestAccount : MemoryAccount
     /// <summary>The bytes its blocks hold now.</summary>
     internal long Held => Interlocked.Read(ref _held);
 
+    /// <summary>The most bytes its blocks held at once.</summary>
+    internal long Most => Interlocked.Read(ref _most);
+
     internal override bool TryTake(long bytes)
     {
-        Interlocked.Add(ref _held, bytes);
+        long held = Interlocked.Add(ref _held, bytes);
+        for (long most = Most; held > most; most = Most)
+        {
+            Interlocked.CompareExchange(ref _most, held, most);
+        }
+
         return true;
     }
 

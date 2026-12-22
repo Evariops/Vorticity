@@ -20,8 +20,12 @@ using Xunit;
 
 namespace Vorticity.Tests.Scan;
 
-public sealed class TerminalLanesTests
+public sealed partial class TerminalLanesTests
 {
+    /// <summary>A row of two texts of few values and a measure.</summary>
+    [VortexRecord]
+    public partial record struct Place(string City, string? Region, int Measure);
+
     /// <summary>Rows of the file: three windows of a chunk and a part of a fourth.</summary>
     private const int Rows = 400_000;
 
@@ -75,6 +79,59 @@ public sealed class TerminalLanesTests
         VortexExpr low = Expr.Lt(Expr.Field("measure"), Expr.Literal(FilterLiteral.From(0.5)));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
             async () => await file.ScanBuilder().Where(low).WithDegreeOfParallelism(4).CountAsync(cancelled.Token));
+    }
+
+    /// <summary>
+    /// A count of two conditions over columns of a dictionary, which no one encoding answers, judges each column's distinct
+    /// values and reads its codes: it never holds the sixteen bytes a row its texts take put back in their rows, on one lane
+    /// or on several, and an extreme under the same conditions is the rows'.
+    /// </summary>
+    [Fact]
+    public async Task ACountOverDictionariesNeverPutsTheirTextsBackInTheirRows()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Random random = new Random(144);
+        Place[] rows = new Place[Rows];
+        for (int row = 0; row < Rows; row++)
+        {
+            int region = random.Next(9);
+            rows[row] = new Place($"a city whose name is long enough {random.Next(300):D3}", region == 8 ? null : $"a region of the country {region}", random.Next());
+        }
+
+        string path = Path.Combine(Path.GetTempPath(), $"vorticity-terminal-{Guid.NewGuid():N}.vortex");
+        try
+        {
+            await using (VortexFileWriter writer = VortexSession.Default.CreateWriter<Place>(path))
+            {
+                await writer.WriteAsync<Place>(rows, ct);
+                await writer.CompleteAsync(ct);
+            }
+
+            await using VortexFile file = await VortexFile.OpenAsync(path, ct);
+            string city = rows[7].City;
+            string region = rows.First(r => r.Region is not null).Region!;
+            VortexExpr both = Expr.And(
+                Expr.Eq(Expr.Field("City"), Expr.Literal(FilterLiteral.From(city))),
+                Expr.Ne(Expr.Field("Region"), Expr.Literal(FilterLiteral.From(region))));
+            Place[] kept = [.. rows.Where(r => r.City == city && r.Region is not null && r.Region != region)];
+            Assert.NotEmpty(kept);
+            foreach (int degree in (int[])[1, 4])
+            {
+                TestAccount account = new TestAccount();
+                Assert.Equal(kept.Length, await file.ScanBuilder().Where(both).WithDegreeOfParallelism(degree).WithAccount(account).CountAsync(ct));
+
+                // The codes and the dictionaries of a chunk are 430 KB; the views of its texts beside them, 1.2 MB.
+                Assert.True(degree > 1 || account.Most < 600_000, $"{account.Most} bytes at once on one lane");
+                Assert.Equal(kept.Max(r => r.Measure), (await file.ScanBuilder().Where(both).WithDegreeOfParallelism(degree).MaxAsync("Measure", ct)).SignedValue);
+                Assert.Equal(
+                    FilterLiteral.From(kept.Select(r => r.Region!).Min(StringComparer.Ordinal)!),
+                    await file.ScanBuilder().Where(both).WithDegreeOfParallelism(degree).MinAsync("Region", ct));
+            }
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
     }
 
     /// <summary>A file of rising keys and pseudo-random measures, and its columns.</summary>
