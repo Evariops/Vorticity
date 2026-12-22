@@ -93,6 +93,28 @@ public sealed partial class DistinctValuesTests
         Assert.Equal(reserved, values.Footprint);
     }
 
+    // The values of a set come in the order of its slots, which is that of their hashes: taken into a set of few slots, they
+    // would fall in one run, each walking the ones before it. The slots are made for them first.
+    [Fact]
+    public void ASetTakesALargerOneIntoSlotsMadeForIt()
+    {
+        DistinctValues<long> few = new DistinctValues<long>();
+        DistinctValues<long> many = new DistinctValues<long>();
+        for (long i = 0; i < 20_000; i++)
+        {
+            many.Add(i * 7_919);
+            if (i < 32)
+            {
+                few.Add((i * 7_919) + (i % 2));
+            }
+        }
+
+        Assert.Equal(20_000 - 16, few.MergeAll(many));
+        Assert.Equal(20_000 + 16, few.Count);
+        Assert.True(few.Footprint >= DistinctValues<long>.FootprintOf(20_000));
+        Assert.False(few.Add(19_999 * 7_919L));
+    }
+
     [Fact]
     public void ASlotOfOneGroupReservesTheValuesItsFirstRowsForetell()
     {
