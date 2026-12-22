@@ -1012,6 +1012,7 @@ internal sealed class AggregationPartition
         _nodes = new int[columns.Length];
         _filterOf = plan.Filters.FilterOf;
         _masks = plan.Filters.Filters.Length > 0 ? new FilterMasks(plan.Filters) : null;
+        _gathers = _masks is null && plan.Chosen.Length == 0 && !plan.Ordered;
         _window = plan.FoldWindow is int window and > 0 ? window : int.MaxValue;
 
         // Under the query's memory, the records and a key of one fixed column grow from the lane's
@@ -1900,6 +1901,8 @@ internal sealed class AggregationPartition
         // The scratch of the folds, back to the pool, which the next query's lanes take theirs from:
         // dropped, each lane of a top on 32 lanes allocated its narrowed selection anew.
         Scratch.Return(ref _narrowed);
+        Scratch.Return(ref _keptRows);
+        Scratch.Return(ref _gatheredFrom);
         Scratch.Return(ref _componentOf);
         Scratch.Return(ref _componentRows);
         Scratch.Return(ref _followMap);
@@ -2640,6 +2643,12 @@ internal sealed class AggregationPartition
     // The batch's selection less the rows past the top's frontier.
     private ScratchBlock<ulong> _narrowed;
 
+    // The rows a filter kept of the batch folded, the nodes its columns were gathered from, and whether they are gathered: not
+    // for a slot that keeps a row by its place in the source, nor for one an aggregate's own filter reads the batch for.
+    private ScratchBlock<int> _keptRows;
+    private ScratchBlock<int> _gatheredFrom;
+    private readonly bool _gathers;
+
     /// <summary>Folds the settled blocks no batch came after: what the end of the rows leaves.</summary>
     internal void Finish()
     {
@@ -3073,6 +3082,13 @@ internal sealed class AggregationPartition
             }
         }
 
+        // The kernels of a batch without a selection take a vector of rows at a time, those of one with a selection a row at
+        // a time: the rows kept are gathered once, for every slot to read them side by side.
+        if (Keys is not null && !selection.IsEmpty && _gathers)
+        {
+            rows = Gathered(arena, rows, ref selection);
+        }
+
         _masks?.Evaluate(arena, root, rows, selection);
         if (Keys is null)
         {
@@ -3224,6 +3240,40 @@ internal sealed class AggregationPartition
 
             slot.StepRows(input, _rowGroups.AsSpan(0, rows));
         }
+    }
+
+    /// <summary>
+    /// The batch's columns over its selected rows alone, side by side; as they were when one has a form a gather
+    /// would have to spread.
+    /// </summary>
+    /// <returns>The rows to fold: those selected, <paramref name="selection"/> then empty, or the batch's.</returns>
+    private int Gathered(CanonicalArena arena, int rows, ref ReadOnlySpan<ulong> selection)
+    {
+        int columns = _columns.Length;
+        for (int c = 0; c < columns; c++)
+        {
+            if (arena.RecordRef(_nodes[c]).Kind is not (CanonicalKind.Primitive or CanonicalKind.Decimal or CanonicalKind.VarBinView
+                or CanonicalKind.Dictionary or CanonicalKind.Bool or CanonicalKind.Constant))
+            {
+                return rows;
+            }
+        }
+
+        Scratch.Grow(ref _keptRows, rows);
+        int kept = Compute.RowIndices.FromBits(System.Runtime.InteropServices.MemoryMarshal.AsBytes(selection), 0, default, 0, allValid: true, rows, _keptRows.AsSpan(0, rows));
+        ReadOnlySpan<int> indices = _keptRows.AsSpan(0, kept);
+        ReadOnlySpan<ulong> mask = Compute.MaskFilter.IsAccelerated && kept * 8L >= rows ? selection : default;
+        Scratch.Grow(ref _gatheredFrom, columns);
+        for (int c = 0; c < columns; c++)
+        {
+            int node = _nodes[c];
+            _gatheredFrom[c] = node;
+            int same = _gatheredFrom.AsSpan(0, c).IndexOf(node);
+            _nodes[c] = same >= 0 ? _nodes[same] : Compute.CanonicalFilter.Apply(arena, node, indices, mask);
+        }
+
+        selection = default;
+        return kept;
     }
 
     /// <summary>
