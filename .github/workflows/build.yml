@@ -138,7 +138,9 @@ jobs:
       # A pull request's commits since its base, a push's since the commit it moved the branch from,
       # and the whole history otherwise. The version matches the betterleaks rev in
       # .pre-commit-config.yaml. Since 1.10, betterleaks reads .betterleaks.toml only when --config
-      # names it, and without its allowlist it takes the constants of hash functions for secrets.
+      # names it, and without its filter it takes the constants of hash functions for secrets. A merge
+      # is read too, for what resolving its conflicts adds. Never -v here: since 2.0 it no longer
+      # prints the findings, which are printed anyway, but sends each to its provider to try it.
       - name: betterleaks over the commits the change brings
         env:
           EVENT: ${{ github.event_name }}
@@ -146,13 +148,13 @@ jobs:
           BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          go install github.com/betterleaks/betterleaks@v1.10.1
+          go install github.com/betterleaks/betterleaks/v2@v2.0.3
           case "$EVENT" in
             pull_request) range="$BASE..HEAD" ;;
             push) if [[ "$BEFORE" =~ ^0+$ ]]; then range=HEAD; else range="$BEFORE..HEAD"; fi ;;
             *) range=HEAD ;;
           esac
-          "$(go env GOPATH)/bin/betterleaks" git --no-banner --redact --verbose --config .betterleaks.toml --log-opts="$range" .
+          "$(go env GOPATH)/bin/betterleaks" git --no-banner --redact --config .betterleaks.toml --include=merges --revision="$range" .
 
       # The version matches the zizmor-pre-commit rev in .pre-commit-config.yaml.
       - name: zizmor, pedantic

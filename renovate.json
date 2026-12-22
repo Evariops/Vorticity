@@ -31,7 +31,7 @@
         "/^\\.github/workflows/build\\.yml$/"
       ],
       "matchStrings": [
-        "github\\.com/betterleaks/betterleaks@(?<currentValue>v\\d+\\.\\d+\\.\\d+)"
+        "github\\.com/betterleaks/betterleaks(?:/v\\d+)?@(?<currentValue>v\\d+\\.\\d+\\.\\d+)"
       ],
       "depNameTemplate": "github.com/betterleaks/betterleaks",
       "datasourceTemplate": "go"
