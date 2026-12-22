@@ -1,9 +1,19 @@
 # betterleaks' default rules, read by the hook and by CI, with what they mistake for secrets here.
 # Both name this file with --config: since 1.10, betterleaks no longer reads it on its own.
+
+# A finding this is true of is dropped, on top of what the default rules already drop. A key of the
+# file, it comes before the first table.
+# - The published constants of hash functions, which their authors call secrets: rapidhash's and XXH3's.
+# - The keys AWS signs the examples of its documentation with, and the continuation token of its
+#   example of a listing, by their exact values: another one in the same tests is still found.
+filter = '''
+matchesAny(finding.line, [`const (ulong|uint) Secret\d+ = 0x[0-9a-fA-F]+`])
+|| intersects(finding.secret, [
+  "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+  "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+  "1ueGcxLPRx1Tr/XYExHnhbYLgveDs2J/wm36Hy4vbOwM=",
+])
+'''
+
 [extend]
 useDefault = true
-
-[[allowlists]]
-description = "The published constants of hash functions, which their authors call secrets: rapidhash's and XXH3's."
-regexTarget = "line"
-regexes = ['''const (ulong|uint) Secret\d+ = 0x[0-9a-fA-F]+''']
