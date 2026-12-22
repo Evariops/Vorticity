@@ -263,13 +263,19 @@ internal sealed class ScanCounters
 
     /// <summary>
     /// Whether any column under <paramref name="node"/> holds values in canonical form: decoded so
-    /// by the reader, or expanded from a dictionary, a run-end or a constant form by whoever read it.
+    /// by the reader, or expanded from a dictionary, a run-end or a constant form by whoever read it. A
+    /// node of no row, what a split the filter keeps nothing of is delivered as, holds none.
     /// </summary>
     /// <param name="arena">The batch's arena.</param>
     /// <param name="node">A decoded node of the batch.</param>
     internal static bool Decoded(Arrays.CanonicalArena arena, int node)
     {
         ref readonly Arrays.CanonicalRecord record = ref arena.RecordRef(node);
+        if (record.Length == 0)
+        {
+            return false;
+        }
+
         switch (record.Kind)
         {
             case Arrays.CanonicalKind.Dictionary:
