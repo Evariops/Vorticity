@@ -41,6 +41,34 @@ internal sealed class JoinedKeys : GroupKeys
         return _parts[left].CompareKeys(_parts[right], a - _offsets[left], b - _offsets[right], component);
     }
 
+    /// <summary>Each part's keys, a run of its groups at a time: the groups of a sort's positions come in their parts' order.</summary>
+    internal override bool TryOrderKeys(ReadOnlySpan<int> groups, int component, Span<ulong> into)
+    {
+        Span<int> local = stackalloc int[256];
+        int start = 0;
+        while (start < groups.Length)
+        {
+            int part = JoinedParts.PartOf(_offsets, groups[start]);
+            int low = _offsets[part];
+            int high = part + 1 < _offsets.Length ? _offsets[part + 1] : Count;
+            int run = 0;
+            while (run < local.Length && start + run < groups.Length && groups[start + run] >= low && groups[start + run] < high)
+            {
+                local[run] = groups[start + run] - low;
+                run++;
+            }
+
+            if (!_parts[part].TryOrderKeys(local[..run], component, into.Slice(start, run)))
+            {
+                return false;
+            }
+
+            start += run;
+        }
+
+        return true;
+    }
+
     internal override Func<int, T> Reader<T>(int component)
     {
         Func<int, T>[] readers = new Func<int, T>[_parts.Length];
