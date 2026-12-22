@@ -79,8 +79,6 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
         _ => new FormAnswer(await CountAsync(spec, metrics, cancellationToken).ConfigureAwait(false), FilterLiteral.Null),
     };
 
-
-
     private protected virtual ValueTask<long> CountAsync(ScanSpec spec, ScanCounters metrics, CancellationToken cancellationToken) =>
         CountAsync(spec, metrics, part: null, cancellationToken);
 
@@ -88,7 +86,7 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
     private protected async ValueTask<long> CountAsync(ScanSpec spec, ScanCounters metrics, object? part, CancellationToken cancellationToken)
     {
         long count = 0;
-        await foreach (RecordBatch batch in SelectedAsync(spec, metrics, part).WithCancellation(cancellationToken).ConfigureAwait(false))
+        await foreach (RecordBatch batch in SelectedAsync(spec, Layouts.FieldMask.Empty, metrics, part).WithCancellation(cancellationToken).ConfigureAwait(false))
         {
             count += batch.SelectedRows;
         }
@@ -98,7 +96,7 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
 
     private protected virtual async ValueTask<bool> AnyAsync(ScanSpec spec, ScanCounters metrics, CancellationToken cancellationToken)
     {
-        await foreach (RecordBatch batch in SelectedAsync(spec, metrics).WithCancellation(cancellationToken).ConfigureAwait(false))
+        await foreach (RecordBatch batch in SelectedAsync(spec, Layouts.FieldMask.Empty, metrics).WithCancellation(cancellationToken).ConfigureAwait(false))
         {
             if (batch.SelectedRows > 0)
             {
@@ -115,7 +113,7 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
         ScratchBlock<int> rows = default;
         try
         {
-            await foreach (RecordBatch batch in SelectedAsync(spec, metrics).WithCancellation(cancellationToken).ConfigureAwait(false))
+            await foreach (RecordBatch batch in SelectedAsync(spec, Whole(spec, column), metrics).WithCancellation(cancellationToken).ConfigureAwait(false))
             {
                 CanonicalArena arena = batch.Arena;
                 int count = batch.RowCount;
@@ -212,8 +210,18 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
     /// or an extreme reads. Nothing past the count or the extreme sees them, so a source may keep its
     /// columns encoded, which a filter then answers once per distinct value.
     /// </summary>
-    private Batches SelectedAsync(ScanSpec spec, ScanCounters metrics, object? part = null) =>
-        new Batches(this, spec with { KeepEncodings = true, Options = spec.Options with { Compact = false } }, metrics, part);
+    /// <param name="spec">The scan, whose own projection names what a read of rows delivers, and nothing here.</param>
+    /// <param name="reads">The columns read beside the filter's: none for a count, its column for an extreme.</param>
+    /// <param name="metrics">The scan's counts.</param>
+    /// <param name="part">The part of the source's rows to read, or null for all of them.</param>
+    private Batches SelectedAsync(ScanSpec spec, Layouts.FieldMask? reads, ScanCounters metrics, object? part = null) =>
+        new Batches(this, spec with { Projection = reads, KeepEncodings = true, Options = spec.Options with { Compact = false } }, metrics, part);
+
+    /// <summary>The top-level column <paramref name="column"/> lies in, whole; what <paramref name="spec"/> projects when the source has none of its name.</summary>
+    private Layouts.FieldMask? Whole(ScanSpec spec, FieldExpr column) =>
+        VortexTypes.ToDType(Schema, new DTypeArena()).IndexOfField(column.SegmentsUtf8[0]) is int field and >= 0
+            ? Layouts.FieldMask.Single(field)
+            : spec.Projection;
 
     /// <summary>
     /// The columns a spec reads, ascending: those it projects, and the top-level column of every path
