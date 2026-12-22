@@ -40,7 +40,7 @@ internal sealed class VarBinViewDecoder : ArrayDecoder
     public override int Decode(ArrayDecodeContext context, in ArrayNode node, DType dtype, int length)
     {
         ArgumentNullException.ThrowIfNull(context);
-        return Core(context, in node, dtype, length, 0, length, ranged: false);
+        return Core(context, in node, dtype, length, 0, length, ranged: false, wanted: default, selective: false);
     }
 
     /// <inheritdoc/>
@@ -67,11 +67,27 @@ internal sealed class VarBinViewDecoder : ArrayDecoder
         ArrayDecodeContext context, in ArrayNode node, DType dtype, int length, int start, int count)
     {
         ArgumentNullException.ThrowIfNull(context);
-        return Core(context, in node, dtype, length, start, count, ranged: true);
+        return Core(context, in node, dtype, length, start, count, ranged: true, wanted: default, selective: false);
+    }
+
+    /// <inheritdoc/>
+    public override bool SelectsWithoutFullDecode => true;
+
+    /// <summary>
+    /// The wanted rows' views over the whole data buffers: a row is reached by its place, and the views gathered are the
+    /// only ones checked, where the whole node's would be for the few rows of a take.
+    /// </summary>
+    /// <inheritdoc/>
+    public override int DecodeSelected(
+        ArrayDecodeContext context, in ArrayNode node, DType dtype, int length, ReadOnlySpan<int> wanted)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        return Core(context, in node, dtype, length, 0, length, ranged: false, wanted, selective: true);
     }
 
     private static int Core(
-        ArrayDecodeContext context, in ArrayNode node, DType dtype, int length, int start, int count, bool ranged)
+        ArrayDecodeContext context, in ArrayNode node, DType dtype, int length, int start, int count, bool ranged,
+        ReadOnlySpan<int> wanted, bool selective)
     {
         EncodingMetadata.RequireEmpty(node.Metadata, Id);
         CanonicalSupport.RequireBinaryLike(dtype, Id);
@@ -93,6 +109,19 @@ internal sealed class VarBinViewDecoder : ArrayDecoder
         if (ranged)
         {
             views = views.Slice(start * CanonicalSupport.ViewSize, count * CanonicalSupport.ViewSize);
+        }
+
+        if (selective)
+        {
+            count = wanted.Length;
+            validity = Compute.CanonicalFilter.FilterValidity(context.Canonical, validity, wanted);
+            ReadOnlySpan<Vector128<byte>> all = MemoryMarshal.Cast<byte, Vector128<byte>>(views.Span);
+            views = context.Canonical.AllocateUninitialized(count * CanonicalSupport.ViewSize, CanonicalSupport.ViewSize, out Span<byte> raw);
+            Span<Vector128<byte>> kept = MemoryMarshal.Cast<byte, Vector128<byte>>(raw);
+            for (int i = 0; i < wanted.Length; i++)
+            {
+                kept[i] = all[wanted[i]];
+            }
         }
 
         Span<VortexBuffer> stack = stackalloc VortexBuffer[StackBuffers];
