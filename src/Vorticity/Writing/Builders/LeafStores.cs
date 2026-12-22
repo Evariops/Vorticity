@@ -160,6 +160,9 @@ internal sealed unsafe class FixedStore : ColumnStore
         Count += count;
     }
 
+    /// <summary>Zeroes <paramref name="count"/> values appended already, from <paramref name="row"/>: those of a list that turned out null.</summary>
+    internal void Zero(int row, int count) => new Span<byte>(_data + ((long)row * Width), count * Width).Clear();
+
     /// <summary>The bytes of <paramref name="count"/> values past the last, which the caller fills; the values count as appended.</summary>
     internal Span<byte> Reserve(int count)
     {
