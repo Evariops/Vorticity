@@ -37,10 +37,36 @@ public sealed class DatasetCountsTests
     {
         Random random = new Random(seed);
         Drawn[] columns = Draw(random);
+        int counted = await CheckAsync(columns, Rows(columns, random), $"seed {seed}");
+        Assert.True(counted >= 2, $"seed {seed}: {counted} columns counted");
+    }
+
+    /// <summary>A measure null over a whole object, the first or each of them, is counted as the object's rows count it: no value, and no sum.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(Hours)]
+    public async Task AMeasureNullOverAWholeObjectIsCountedAsItsRowsDo(int nullHours)
+    {
+        Random random = new Random(5);
+        Drawn[] columns = [new Drawn(Kind.Text, false, 5), new Drawn(Kind.Int64, true, 0), new Drawn(Kind.Float64, true, 0)];
         object?[][] rows = Rows(columns, random);
+        for (int row = 0; row < nullHours * RowsPerHour; row++)
+        {
+            rows[row][2] = null;
+            rows[row][3] = row % 2 == 0 && nullHours < Hours ? rows[row][3] : null;
+        }
+
+        Assert.Equal(Hours, await CheckAsync(columns, rows, $"{nullHours} hours of nulls"));
+    }
+
+    /// <summary>The counts of every object of a dataset of <paramref name="rows"/>, checked against its rows; how many columns were counted.</summary>
+    private static async Task<int> CheckAsync(Drawn[] columns, object?[][] rows, string label)
+    {
         await using MemoryObjectStore memory = new MemoryObjectStore();
         await using CountingObjectStore store = new CountingObjectStore(memory);
-        await using VortexDataset dataset = await WriteAsync(store, columns, rows);
+
+        // Every object's table in its entry, those of an object whose nulls leave it few bytes too.
+        await using VortexDataset dataset = await WriteAsync(store, columns, rows, Hourly(tableInFileBytes: 0));
 
         int counted = 0;
         await foreach (PositionedObject held in dataset.ScanBuilder().ObjectsAsync(Ct))
@@ -72,7 +98,7 @@ public sealed class DatasetCountsTests
                 int distinct = mine.Select(r => r[c + 1]).Where(v => v is not null).Distinct().Count();
                 long valid = mine.Count(r => r[c + 1] is not null);
                 bool expected = distinct * 4L <= valid && (!column.Number || distinct <= ColumnCountsBuilder.FewValues) && distinct > 0;
-                Assert.True(expected == counts[c + 1].Counts is not null, $"seed {seed}: column {c} ({column}) counted {counts[c + 1].Counts is not null}, {distinct} values in {valid} rows");
+                Assert.True(expected == counts[c + 1].Counts is not null, $"{label}: column {c} ({column}) counted {counts[c + 1].Counts is not null}, {distinct} values in {valid} rows");
                 if (counts[c + 1] is ({ } kept, var sketches))
                 {
                     Check(kept, sketches, c, columns, mine, distinct);
@@ -82,7 +108,7 @@ public sealed class DatasetCountsTests
             }
         }
 
-        Assert.True(counted >= 2, $"seed {seed}: {counted} columns counted");
+        return counted;
     }
 
     /// <summary>
@@ -436,11 +462,17 @@ public sealed class DatasetCountsTests
 
     /// <summary>A dataset of periods of an hour holding <paramref name="rows"/>, appended in parts of five minutes and compacted to the end.</summary>
     internal static Task<VortexDataset> WriteAsync(CountingObjectStore store, Drawn[] columns, object?[][] rows) =>
-        WriteAsync(store, columns, rows, new DatasetOptions
+        WriteAsync(store, columns, rows, Hourly());
+
+    private static DatasetOptions Hourly(long? tableInFileBytes = null)
+    {
+        DatasetOptions options = new DatasetOptions
         {
             Layout = new DatasetLayout { Partition = LayoutValue.Column("At").Truncate(CalendarUnit.Hour), SortKey = [LayoutValue.Column("At")], Organization = LayoutOrganization.Leveled }, ContentsObjectBytes = 0,
             SheetObjectBytes = 0,
-        });
+        };
+        return tableInFileBytes is { } bytes ? options with { TableInFileBytes = bytes } : options;
+    }
 
     /// <summary>
     /// A dataset of <paramref name="options"/> holding <paramref name="rows"/>, appended in parts of five minutes and compacted
