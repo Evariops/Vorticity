@@ -399,6 +399,36 @@ public sealed class KeyCursorTests
     }
 
     /// <summary>
+    /// A lookup, a cursor opened, sought and disposed, decodes its zone in a context the scans lend it: 6 KB of its own,
+    /// where a context made for it takes 20 more. The least of many, since a pool another test empties makes a context.
+    /// </summary>
+    [Fact]
+    public async Task ALookupDecodesInAContextTheScansLend()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ReleaseOnlyCeilings.Require();
+        Decoders.EnsureRegistered();
+        await using Written written = await Written.CreateAsync();
+        long least = long.MaxValue;
+        for (int lookup = 0; lookup < 200; lookup++)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            int thread = Environment.CurrentManagedThreadId;
+            await using (KeyCursor cursor = await written.File.Keys("strict_i64").OpenAsync(ct))
+            {
+                Assert.True(await cursor.SeekAsync(FilterLiteral.From(1_000L + (3L * lookup * 100)), SeekMode.Exact, ct));
+            }
+
+            if (Environment.CurrentManagedThreadId == thread)
+            {
+                least = Math.Min(least, GC.GetAllocatedBytesForCurrentThread() - before);
+            }
+        }
+
+        Assert.True(least < 12_000, $"a lookup allocated {least} bytes");
+    }
+
+    /// <summary>
     /// One step, taken synchronously: a step inside a loaded zone never suspends, which is the
     /// half of the zero-allocation claim the byte count cannot see.
     /// </summary>
