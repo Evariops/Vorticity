@@ -343,11 +343,20 @@ public sealed partial class Scan<TRecord>
     {
         Begin();
         RecordBinding binding = Binding;
+
+        // A dictionary's texts are made once each and shared by their rows, which the columns kept encoded let the copy do;
+        // a pick of rows is taken alone, where the columns' sink borrows its blocks whole: every row delivered is copied.
+        ScanSpec spec = Spec() with { KeepEncodings = true };
+        if (spec.Take is not null)
+        {
+            spec = spec with { Options = spec.Options with { Compact = true } };
+        }
+
         TRecord[] rows = [];
         RecordScratch scratch = new();
         try
         {
-            await foreach (RecordBatch batch in TracedAsync(_source.Rows.BatchesAsync(Spec(), _counters)).WithCancellation(cancellationToken).ConfigureAwait(false))
+            await foreach (RecordBatch batch in TracedAsync(_source.Rows.BatchesAsync(spec, _counters)).WithCancellation(cancellationToken).ConfigureAwait(false))
             {
                 int count = Fill(batch, binding, ref rows, scratch);
                 for (int i = 0; i < count; i++)
