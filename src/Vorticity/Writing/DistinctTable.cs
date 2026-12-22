@@ -139,8 +139,11 @@ internal sealed class DistinctTable
             ? null
             : new DistinctTable(Shape.Fixed, node.Kind, node.PType.ByteWidth()),
 
-        // The next batch of the same column may be an ordinary primitive, so a constant batch feeds
-        // the primitive table rather than getting a table of its own.
+        // The next batch of the same column may be an ordinary primitive, or views, so a constant batch
+        // feeds the primitive table, or the views', rather than getting a table of its own.
+        CanonicalKind.Constant when node.DType.Kind is DTypeKind.Utf8 or DTypeKind.Binary =>
+            new DistinctTable(Shape.Bytes, CanonicalKind.VarBinView, 0),
+        CanonicalKind.Constant when node.DType.Kind != DTypeKind.Primitive => null,
         CanonicalKind.Constant => node.DType.PType.ByteWidth() <= 2
             ? null
             : new DistinctTable(Shape.Fixed, CanonicalKind.Primitive, node.DType.PType.ByteWidth()),
@@ -234,7 +237,8 @@ internal sealed class DistinctTable
         }
 
         bool constant = node.Kind == CanonicalKind.Constant;
-        if ((constant ? CanonicalKind.Primitive : node.Kind) != _kind)
+        bool text = constant && node.DType.Kind is DTypeKind.Utf8 or DTypeKind.Binary;
+        if ((!constant ? node.Kind : text ? CanonicalKind.VarBinView : CanonicalKind.Primitive) != _kind)
         {
             // The schema is the file's and does not change between batches, so a node of another
             // kind is not a state this can be in; abandoning costs a pass rather than a wrong plan.
@@ -260,7 +264,15 @@ internal sealed class DistinctTable
         ValidityMask mask = ValidityMask.From(arena, node.Validity);
         if (constant)
         {
-            ProbeConstant(node, in mask, start, count);
+            if (text)
+            {
+                ProbeConstantBytes(node, in mask, start, count);
+            }
+            else
+            {
+                ProbeConstant(node, in mask, start, count);
+            }
+
             return;
         }
 
@@ -496,6 +508,58 @@ internal sealed class DistinctTable
 
             InsertFixed(key);
         }
+    }
+
+    /// <summary>
+    /// <see cref="ProbeConstant"/> for a text's: one probe, its code for every row that holds it. Hashed as a view of its
+    /// length is, inline to twelve bytes and out of line past them, for the rows of the chunk that come as views.
+    /// </summary>
+    private void ProbeConstantBytes(CanonicalNode node, in ValidityMask mask, int start, int count)
+    {
+        ReadOnlySpan<byte> element = node.ConstantElement;
+        if (element.Length > 12)
+        {
+            _namedData += (long)element.Length * count;
+        }
+
+        int code = -1;
+        for (int i = 0; i < count && !_abandoned; i++)
+        {
+            if (!mask.IsValid(start + i))
+            {
+                NullRow();
+            }
+            else if (code >= 0)
+            {
+                _codes[_rows++] = code;
+            }
+            else
+            {
+                InsertElement(element);
+                code = _abandoned ? -1 : _codes[_rows - 1];
+                if (code >= 0 && mask.AllValid)
+                {
+                    _codes.AsSpan(_rows, count - i - 1).Fill(code);
+                    _rows += count - i - 1;
+                    return;
+                }
+            }
+        }
+    }
+
+    private void InsertElement(ReadOnlySpan<byte> element)
+    {
+        if (element.Length > 12)
+        {
+            InsertBytes(element);
+            return;
+        }
+
+        Span<byte> view = stackalloc byte[ViewSize];
+        view.Clear();
+        BinaryPrimitives.WriteInt32LittleEndian(view, element.Length);
+        element.CopyTo(view[4..]);
+        InsertInline(BinaryPrimitives.ReadUInt64LittleEndian(view), BinaryPrimitives.ReadUInt64LittleEndian(view[8..]), element.Length, element);
     }
 
     private void ProbeBits(CanonicalNode node, in ValidityMask mask, int start, int count)
