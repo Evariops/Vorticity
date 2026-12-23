@@ -27,9 +27,10 @@ internal sealed class ObjectEntry : IEquatable<ObjectEntry>
 
     /// <summary>
     /// The entry's tagged fields, as it carries them, so that a field a later library adds is carried
-    /// through as it was read. Null when the entry has none.
+    /// through as it was read: a slice of the page it was read from, or bytes of its own.
+    /// <see cref="TableOfContents"/> and <see cref="LastKey"/> are slices of them. Empty when the entry has none.
     /// </summary>
-    private readonly byte[]? _fields;
+    private readonly ReadOnlyMemory<byte> _fields;
 
     /// <summary>The counts of the deleted rows as far as they are known (<see cref="DeletedCounts"/>); null when the entry has none.</summary>
     private readonly Negatives? _negatives;
@@ -64,7 +65,7 @@ internal sealed class ObjectEntry : IEquatable<ObjectEntry>
     /// </param>
     public ObjectEntry(
         string key, UInt128 uid, long rows, long bytes, UInt128 hash, IReadOnlyList<PageReference> fragments, ObjectSummaries summaries)
-        : this(key, uid, rows, bytes, hash, fragments, summaries, 0, PageReference.None, null, null, null)
+        : this(key, uid, rows, bytes, hash, fragments, summaries, 0, PageReference.None, null, default, null)
     {
     }
 
@@ -79,7 +80,7 @@ internal sealed class ObjectEntry : IEquatable<ObjectEntry>
         long deletedRows,
         PageReference vectorAt,
         Vector? vector,
-        byte[]? fields,
+        ReadOnlyMemory<byte> fields,
         Negatives? negatives)
     {
         ArgumentNullException.ThrowIfNull(key);
@@ -96,10 +97,7 @@ internal sealed class ObjectEntry : IEquatable<ObjectEntry>
         _vectorAt = vectorAt;
         _vector = vector;
         _fields = fields;
-        if (fields is not null)
-        {
-            ReadFields(fields);
-        }
+        ReadFields(fields);
 
         _negatives = negatives ?? (NegativesAt.Exists ? new Negatives() : null);
     }
@@ -280,7 +278,7 @@ internal sealed class ObjectEntry : IEquatable<ObjectEntry>
             || Fragments.Count != other.Fragments.Count
             || !Summaries.Equals(other.Summaries)
             || !SameDeletions(other)
-            || !_fields.AsSpan().SequenceEqual(other._fields))
+            || !_fields.Span.SequenceEqual(other._fields.Span))
         {
             return false;
         }
@@ -626,20 +624,20 @@ internal sealed class ObjectEntry : IEquatable<ObjectEntry>
 
     /// <summary>
     /// The tagged fields, in the order of their tags, those this library knows written
-    /// afresh and those it does not carried as they were read; null when there are none. The object's weights are the
-    /// entry's own unless <paramref name="openBytes"/> and <paramref name="decodedBytes"/> give them.
+    /// afresh and those it does not carried as they were read, in an array of their own; empty when there are none. The
+    /// object's weights are the entry's own unless <paramref name="openBytes"/> and <paramref name="decodedBytes"/> give them.
     /// </summary>
-    private byte[]? Fields(
+    private byte[] Fields(
         long footerBytes, long markedAt, ReadOnlySpan<byte> contents, ReadOnlySpan<byte> lastKey, PageReference negativesAt, long arrival,
         long openBytes = -1, long decodedBytes = -1)
     {
         openBytes = openBytes < 0 ? OpenBytes : openBytes;
         decodedBytes = decodedBytes < 0 ? DecodedBytes : decodedBytes;
-        ReadOnlySpan<byte> unknown = UnknownFields(_fields);
+        ReadOnlySpan<byte> unknown = UnknownFields(_fields.Span);
         if (footerBytes == 0 && markedAt == 0 && contents.IsEmpty && lastKey.IsEmpty && !negativesAt.Exists && arrival == 0
             && openBytes == 0 && decodedBytes == 0 && unknown.IsEmpty)
         {
-            return null;
+            return [];
         }
 
         ProtoWriter writer = new ProtoWriter();
@@ -698,17 +696,12 @@ internal sealed class ObjectEntry : IEquatable<ObjectEntry>
         }
     }
 
-    /// <summary>Reads the tagged fields this library knows.</summary>
-    private void ReadFields(byte[] fields)
+    /// <summary>Reads the tagged fields this library knows, the table of contents and the last key as slices of <paramref name="fields"/>.</summary>
+    private void ReadFields(ReadOnlyMemory<byte> fields)
     {
-        if (fields.Length == 0)
-        {
-            throw new CommitFormatException("An object entry's tagged fields are empty, which no writer writes.");
-        }
-
         try
         {
-            ProtoReader reader = new ProtoReader(fields);
+            ProtoReader reader = new ProtoReader(fields.Span);
             while (reader.TryReadTag(out int field, out ProtoWireType wire))
             {
                 switch (field, wire)
@@ -720,10 +713,12 @@ internal sealed class ObjectEntry : IEquatable<ObjectEntry>
                         MarkedAt = Count(reader.ReadVarint());
                         break;
                     case (FieldTag.Contents, ProtoWireType.LengthDelimited):
-                        TableOfContents = reader.ReadLengthDelimited().ToArray();
+                        int contents = reader.ReadLengthDelimited().Length;
+                        TableOfContents = fields.Slice(reader.Position - contents, contents);
                         break;
                     case (FieldTag.LastKey, ProtoWireType.LengthDelimited):
-                        LastKey = reader.ReadLengthDelimited().ToArray();
+                        int key = reader.ReadLengthDelimited().Length;
+                        LastKey = fields.Slice(reader.Position - key, key);
                         break;
                     case (FieldTag.Negatives, ProtoWireType.LengthDelimited):
                         NegativesAt = NegativesReference(reader.ReadLengthDelimited());
@@ -750,13 +745,8 @@ internal sealed class ObjectEntry : IEquatable<ObjectEntry>
     }
 
     /// <summary>The fields a later library wrote that this one does not know, as they were read, in their order.</summary>
-    private static ReadOnlySpan<byte> UnknownFields(byte[]? fields)
+    private static ReadOnlySpan<byte> UnknownFields(ReadOnlySpan<byte> fields)
     {
-        if (fields is null)
-        {
-            return default;
-        }
-
         ProtoReader reader = new ProtoReader(fields);
         int start = -1;
         while (true)
@@ -764,7 +754,7 @@ internal sealed class ObjectEntry : IEquatable<ObjectEntry>
             int at = reader.Position;
             if (!reader.TryReadTag(out int field, out ProtoWireType wire))
             {
-                return start < 0 ? default : fields.AsSpan(start);
+                return start < 0 ? default : fields[start..];
             }
 
             reader.SkipField(wire);
@@ -967,7 +957,7 @@ internal sealed class ObjectEntry : IEquatable<ObjectEntry>
             + 16 + TreePage.VarintBytes((ulong)Rows) + TreePage.VarintBytes((ulong)Bytes) + 16
             + TreePage.VarintBytes((ulong)Fragments.Count) + (Fragments.Count * PageReference.Bytes)
             + TreePage.VarintBytes((ulong)summaries.Length) + summaries.Length
-            + (_fields is null ? 0 : 1 + TreePage.VarintBytes((ulong)_fields.Length) + _fields.Length)
+            + (_fields.IsEmpty ? 0 : 1 + TreePage.VarintBytes((ulong)_fields.Length) + _fields.Length)
             + (outOfLine
                 ? TreePage.VarintBytes((ulong)DeletedRows) + 1 + PageReference.Bytes
                 : HasDeletions
@@ -994,11 +984,11 @@ internal sealed class ObjectEntry : IEquatable<ObjectEntry>
 
         // The tagged fields, when there are any: a zero where a count of deleted rows would stand,
         // which no count is, then their length and their bytes.
-        if (_fields is not null)
+        if (!_fields.IsEmpty)
         {
             at = Write(at, 0);
             at = Write(at, (ulong)_fields.Length);
-            _fields.CopyTo(at);
+            _fields.Span.CopyTo(at);
             at = at[_fields.Length..];
         }
 
@@ -1187,13 +1177,14 @@ internal sealed class ObjectEntry : IEquatable<ObjectEntry>
     }
 
     /// <summary>
-    /// Reads an entry written by <see cref="ToBytes"/>, holding the bytes of its deletion vector as
-    /// a slice of <paramref name="value"/>, which a page never changes, until they are asked for.
+    /// Reads an entry written by <see cref="ToBytes"/>, its table of contents, its last key and its deletion vector
+    /// slices of <paramref name="value"/>, which a page never changes: a table takes kilobytes, and the entries a page
+    /// holds live as long as it does (<see cref="EntryMemo"/>). One kept past that keeps its page.
     /// </summary>
     /// <exception cref="CommitFormatException">The bytes are not an entry.</exception>
     public static ObjectEntry FromBytes(ReadOnlyMemory<byte> value) => Parse(value.Span, value, copy: false);
 
-    /// <summary>Reads an entry written by <see cref="ToBytes"/>, copying the bytes of its deletion vector.</summary>
+    /// <summary>Reads an entry written by <see cref="ToBytes"/>, copying what it keeps of <paramref name="value"/>.</summary>
     /// <exception cref="CommitFormatException">The bytes are not an entry.</exception>
     public static ObjectEntry FromBytes(ReadOnlySpan<byte> value) => Parse(value, default, copy: true);
 
@@ -1213,8 +1204,8 @@ internal sealed class ObjectEntry : IEquatable<ObjectEntry>
     }
 
     /// <summary>
-    /// The entry <paramref name="value"/> holds, its vector's bytes a slice of
-    /// <paramref name="memory"/>, the same bytes, or with <paramref name="copy"/> a copy of them.
+    /// The entry <paramref name="value"/> holds, its tagged fields and its vector's bytes slices of
+    /// <paramref name="memory"/>, the same bytes, or with <paramref name="copy"/> copies of them.
     /// </summary>
     private static ObjectEntry Parse(ReadOnlySpan<byte> value, ReadOnlyMemory<byte> memory, bool copy)
     {
@@ -1253,7 +1244,8 @@ internal sealed class ObjectEntry : IEquatable<ObjectEntry>
 
         ObjectSummaries bounds = ObjectSummaries.FromBytes(value.Slice(at, summaries));
         at += summaries;
-        byte[]? fields = ReadFieldBytes(value, ref at);
+        Range tagged = FieldsAt(value, ref at);
+        ReadOnlyMemory<byte> fields = copy ? value[tagged].ToArray() : memory[tagged];
         if (at == value.Length)
         {
             return new ObjectEntry(key, uid, rows, bytes, hash, references, bounds, 0, PageReference.None, null, fields, null);
@@ -1293,14 +1285,14 @@ internal sealed class ObjectEntry : IEquatable<ObjectEntry>
     }
 
     /// <summary>
-    /// The tagged fields that start at <paramref name="at"/>, past the summaries, moved past; null
+    /// Where the tagged fields that start at <paramref name="at"/>, past the summaries, lie, moved past; empty
     /// when the entry has none. They start with a zero, which no count of deleted rows is.
     /// </summary>
-    private static byte[]? ReadFieldBytes(ReadOnlySpan<byte> value, ref int at)
+    private static Range FieldsAt(ReadOnlySpan<byte> value, ref int at)
     {
         if (at >= value.Length || value[at] != 0)
         {
-            return null;
+            return at..at;
         }
 
         at++;
@@ -1310,9 +1302,14 @@ internal sealed class ObjectEntry : IEquatable<ObjectEntry>
             throw new CommitFormatException("An object entry's tagged fields run past its bytes.");
         }
 
-        byte[] fields = value.Slice(at, length).ToArray();
+        if (length == 0)
+        {
+            throw new CommitFormatException("An object entry's tagged fields are empty, which no writer writes.");
+        }
+
+        int start = at;
         at += length;
-        return fields;
+        return start..at;
     }
 
     /// <summary>
