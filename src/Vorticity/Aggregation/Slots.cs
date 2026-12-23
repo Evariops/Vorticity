@@ -241,12 +241,12 @@ internal abstract class AggregateSlot
     }
 
     /// <summary>
-    /// Reserves, for a slot of group 0 alone (<see cref="Ungrouped"/>), what its first
-    /// <paramref name="rows"/> rows foretell for the <paramref name="expected"/> rows its partition
-    /// expects, as <paramref name="memory"/> grants it on each of <paramref name="lanes"/> lanes at once,
-    /// which foretell together. Nothing for a slot whose state does not grow with the values it meets.
+    /// Reserves, or chooses the form of, what its first <paramref name="rows"/> rows foretell for the
+    /// <paramref name="expected"/> rows its partition expects, in <paramref name="groups"/> groups by then, as
+    /// <paramref name="memory"/> grants it on each of <paramref name="lanes"/> lanes at once, which foretell together.
+    /// Nothing for a slot whose state does not grow with the values it meets.
     /// </summary>
-    internal virtual void Foretell(long rows, long expected, QueryMemory? memory, int lanes)
+    internal virtual void Foretell(long rows, long expected, long groups, QueryMemory? memory, int lanes)
     {
     }
 

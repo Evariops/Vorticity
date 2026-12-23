@@ -768,11 +768,13 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
     /// from <paramref name="expected"/> rows, reserved in the set: grown by doubling, it placed every value
     /// again at each step, and took new memory each time, a fifth of the distinct users of a scan of 20M
     /// visits at one lane, more than a quarter at fourteen. Values held as bits have their room already.
+    /// With a key, the form of the pairs (<see cref="DistinctPairs{TValue}.Foretell"/>).
     /// </summary>
-    internal override void Foretell(long rows, long expected, QueryMemory? memory, int lanes)
+    internal override void Foretell(long rows, long expected, long groups, QueryMemory? memory, int lanes)
     {
         if (_set is not { } set || Pairs == 0)
         {
+            _pairs.Foretell(rows, expected, groups, memory, lanes);
             return;
         }
 

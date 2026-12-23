@@ -54,6 +54,9 @@ internal sealed class DistinctPairs<TValue>
 
     private int _count;
 
+    // The pairs bits may weigh as much as, whatever those met: twice those the first rows foretold (Foretell); 0 before.
+    private long _foretold;
+
     // The blocks the last Keep moved the pairs out of, which the next moves them into (Keep).
     private Block<Pair> _sparePairs;
     private Block<int> _spareSlots;
@@ -89,8 +92,41 @@ internal sealed class DistinctPairs<TValue>
         _spareTags = default;
         _spareFirst = default;
         _count = 0;
+        _foretold = 0;
         _bits?.Release();
         _bits = null;
+    }
+
+    /// <summary>
+    /// Makes bits of the pairs that <paramref name="rows"/> rows gave, when those that <paramref name="expected"/> rows will
+    /// give, as a uniform column's would (<see cref="AggregationPartition.ForetoldValues"/>), in
+    /// <paramref name="groups"/> groups, are to weigh half of what those bits do at least, and <paramref name="memory"/>
+    /// grants the bits on each of <paramref name="lanes"/> lanes.
+    /// </summary>
+    /// <remarks>
+    /// Judged on the pairs met alone, a table gave way to bits once it weighed as much: a count of a million users by a
+    /// hundred values placed half a million pairs by their hashes first, and on four lanes every one of each lane's.
+    /// </remarks>
+    internal void Foretell(long rows, long expected, long groups, QueryMemory? memory, int lanes)
+    {
+        if (!_packs || _bits is not null || _count == 0 || groups > int.MaxValue)
+        {
+            return;
+        }
+
+        long pairs = AggregationPartition.ForetoldValues(rows, _count, expected);
+        (long least, long most) = Extremes();
+        long bytes = DistinctBits.BytesFor((int)Math.Max(groups, _groups), least, most);
+        if (bytes > BytesOf(2 * pairs) || (memory is not null && !memory.CanGrow(bytes * lanes)))
+        {
+            return;
+        }
+
+        _foretold = 2 * pairs;
+        if (!Pack())
+        {
+            _foretold = 0;
+        }
     }
 
     /// <summary>The pairs held.</summary>
@@ -107,7 +143,7 @@ internal sealed class DistinctPairs<TValue>
         {
             DistinctBits bits = _bits ?? new DistinctBits(_account);
             long bytes = bits.GrowthFor((int)Math.Min((long)_groups + groups, int.MaxValue), least, most);
-            return bytes <= BytesOf(Math.Max(bits.Count, more)) ? bytes : BytesOf(bits.Count + more);
+            return bytes <= BytesOf(Math.Max(Math.Max(bits.Count, _foretold), more)) ? bytes : BytesOf(bits.Count + more);
         }
 
         return GrowthFor(more);
@@ -228,7 +264,7 @@ internal sealed class DistinctPairs<TValue>
     private bool Covers(long least, long most, long pairs)
     {
         DistinctBits bits = _bits ?? new DistinctBits(_account);
-        if (bits.TryCover(_groups, least, most, BytesOf(pairs)))
+        if (bits.TryCover(_groups, least, most, BytesOf(Math.Max(pairs, _foretold))))
         {
             _bits = bits;
             return true;
@@ -277,7 +313,7 @@ internal sealed class DistinctPairs<TValue>
         ReadOnlySpan<Pair> pairs = _pairs.AsSpan(0, _count);
         (long least, long most) = Extremes();
         DistinctBits bits = new DistinctBits(_account);
-        if (!bits.TryCover(_groups, least, most, BytesOf(_count)))
+        if (!bits.TryCover(_groups, least, most, BytesOf(Math.Max(_count, _foretold))))
         {
             return false;
         }
