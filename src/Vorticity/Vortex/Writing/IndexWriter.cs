@@ -918,7 +918,7 @@ internal sealed class IndexWriter : IDisposable
         && old.Options.AsSpan().SequenceEqual(current.Options);
 
     /// <summary>Whether two entries index the same key of a variant column in the same class, or both a whole column.</summary>
-    private static bool SameKey(IndexEntry a, IndexEntry b)
+    internal static bool SameKey(IndexEntry a, IndexEntry b)
     {
         if (a.VariantClass != b.VariantClass || (a.VariantPath?.Count ?? 0) != (b.VariantPath?.Count ?? 0))
         {
