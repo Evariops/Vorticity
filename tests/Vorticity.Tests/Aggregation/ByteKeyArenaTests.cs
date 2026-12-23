@@ -43,6 +43,62 @@ public sealed class ByteKeyArenaTests
         }
     }
 
+    /// <summary>
+    /// The keys of a table found in another many at a time get the numbers one at a time gives them: into an empty table,
+    /// into one that holds half of them, and into one that took a seed; keys that share a whole hash, three by three, each
+    /// apart, and enough of them that both tables hold more than the caches do.
+    /// </summary>
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(20_000, false)]
+    [InlineData(20_000, true)]
+    public void KeysOfATableFoundManyAtATimeAreNumberedAsOneByOne(int held, bool seeded)
+    {
+        const int Keys = 40_000;
+        ByteKeyTable from = new ByteKeyTable();
+        byte[] key = new byte[60];
+        for (int k = 0; k < Keys; k++)
+        {
+            Fill(key, k);
+            Assert.Equal(k, from.GetOrAdd(key, Shared(k / 3), out _));
+        }
+
+        int[] entries = Enumerable.Range(0, Keys).Where(static k => k % 7 != 0).ToArray();
+        ByteKeyTable many = Holding();
+        ByteKeyTable single = Holding();
+        Assert.Equal(seeded, many.Reseeded);
+        int[] numbers = new int[entries.Length];
+        many.GetOrAddMany(from, entries, numbers);
+        Assert.Equal(entries.Select(k => single.GetOrAdd(from.KeyOf(k), from.SeedHashOf(k), out _)), numbers);
+        Assert.Equal(single.Count, many.Count);
+        for (int i = 0; i < entries.Length; i++)
+        {
+            Assert.True(many.KeyOf(numbers[i]).SequenceEqual(from.KeyOf(entries[i])));
+        }
+
+        ByteKeyTable Holding()
+        {
+            ByteKeyTable table = new ByteKeyTable();
+            byte[] held_ = new byte[60];
+            for (int k = 0; k < held; k++)
+            {
+                Fill(held_, 2 * k);
+                table.GetOrAdd(held_, Shared(2 * k / 3), out _);
+            }
+
+            // Keys of one hash, past what a probe walks: the table takes a seed of its own.
+            for (int k = 0; seeded && !table.Reseeded; k++)
+            {
+                Fill(held_, -2 - k);
+                table.GetOrAdd(held_, Shared(-1), out _);
+            }
+
+            return table;
+        }
+
+        static ulong Shared(int k) => MergeHash.Of(BitConverter.GetBytes(k), MergeHash.Seed);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

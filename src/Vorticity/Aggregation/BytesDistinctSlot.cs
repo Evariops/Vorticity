@@ -402,9 +402,17 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
         if (_one)
         {
             int before = _values.Count;
-            for (int number = 0; number < values.Count; number++)
+            Span<int> entries = stackalloc int[Chunk];
+            Span<int> known = stackalloc int[Chunk];
+            for (int start = 0; start < values.Count; start += Chunk)
             {
-                _values.GetOrAdd(values.KeyOf(number), values.SeedHashOf(number), out _);
+                int count = Math.Min(Chunk, values.Count - start);
+                for (int i = 0; i < count; i++)
+                {
+                    entries[i] = start + i;
+                }
+
+                _values.GetOrAddMany(values, entries[..count], known);
             }
 
             _counts[0] += _values.Count - before;
@@ -585,6 +593,7 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
                 part =>
                 {
                     ByteKeyTable table = new ByteKeyTable(tables);
+                    Span<int> known = stackalloc int[Chunk];
                     try
                     {
                         for (int p = 0; p < all.Length; p++)
@@ -592,12 +601,14 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
                             (int[] placed, int[] starts) = cuts[p];
                             ByteKeyTable lane = all[p]._values;
                             int[]? into = numbers?[p];
-                            foreach (int number in placed.AsSpan(starts[part]..starts[part + 1]))
+                            ReadOnlySpan<int> entries = placed.AsSpan(starts[part]..starts[part + 1]);
+                            for (int start = 0; start < entries.Length; start += Chunk)
                             {
-                                int known = table.GetOrAdd(lane.KeyOf(number), lane.SeedHashOf(number), out _);
-                                if (into is not null)
+                                ReadOnlySpan<int> chunk = entries.Slice(start, Math.Min(Chunk, entries.Length - start));
+                                table.GetOrAddMany(lane, chunk, known);
+                                for (int i = 0; into is not null && i < chunk.Length; i++)
                                 {
-                                    into[number] = known;
+                                    into[chunk[i]] = known[i];
                                 }
                             }
                         }

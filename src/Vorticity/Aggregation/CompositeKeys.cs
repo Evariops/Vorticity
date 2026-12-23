@@ -165,12 +165,8 @@ internal sealed class CompositeKeys : GroupKeys
     internal override void MergeInto(GroupKeys target, ReadOnlySpan<int> groups, Span<int> map)
     {
         CompositeKeys into = (CompositeKeys)target;
-        for (int i = 0; i < groups.Length; i++)
-        {
-            int g = groups[i];
-            map[i] = into.GroupOf(_table.KeyOf(g), HashOf(g));
-        }
-
+        into._table.GetOrAddMany(_table, groups, map);
+        into.Count = into._table.Count;
         MergeSeen(target);
     }
 

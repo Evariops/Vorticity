@@ -3143,13 +3143,17 @@ internal sealed class BytesKeys : GroupKeys
 
     internal override void MergeInto(GroupKeys target, ReadOnlySpan<int> groups, Span<int> map)
     {
+        // The null group in its turn, the keys before it and after it by their table's.
         BytesKeys into = (BytesKeys)target;
-        for (int i = 0; i < groups.Length; i++)
+        int nullAt = _null < 0 ? -1 : groups.IndexOf(_null);
+        if (nullAt >= 0)
         {
-            int g = groups[i];
-            map[i] = g == _null ? into.NullGroup() : into.Lookup(_table.KeyOf(g), HashOf(g));
+            into._table.GetOrAddMany(_table, groups[..nullAt], map);
+            map[nullAt] = into.NullGroup();
         }
 
+        into._table.GetOrAddMany(_table, groups[(nullAt + 1)..], map[(nullAt + 1)..]);
+        into.Count = into._table.Count;
         MergeSeen(target);
     }
 

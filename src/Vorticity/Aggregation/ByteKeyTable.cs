@@ -1,6 +1,10 @@
 using System;
 using System.IO.Hashing;
+using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using Vorticity.Buffers;
 
 namespace Vorticity.Aggregating;
@@ -197,17 +201,8 @@ internal sealed class ByteKeyTable
     /// <param name="numbers">Each row's number, or -1.</param>
     internal void FindAtHome(ReadOnlySpan<ulong> hashes, BytesBlock keys, int first, ReadOnlySpan<ulong> validity, Span<int> numbers)
     {
-        // The first pass keeps each candidate's place, its bits as an int, 0 for none.
-        Span<Slot> slots = _slots.AsSpan();
-        int mask = slots.Length - 1;
         numbers = numbers[..hashes.Length];
-        for (int i = 0; i < hashes.Length; i++)
-        {
-            ulong hash = hashes[i];
-            Slot slot = slots[(int)hash & mask];
-            numbers[i] = slot.Half == (uint)(hash >> 32) ? unchecked((int)slot.Place) : 0;
-        }
-
+        Places(hashes, numbers);
         for (int i = 0; i < numbers.Length; i++)
         {
             uint place = unchecked((uint)numbers[i]);
@@ -217,22 +212,76 @@ internal sealed class ByteKeyTable
     }
 
     /// <summary>
+    /// The place of the key each of <paramref name="hashes"/> may be, its bits as an int, in <paramref name="places"/>: that
+    /// of the first slot among its home and the three after it, read at once, that holds the half of its hash; 0 for none.
+    /// The keys are asked of the caches as their places are found, once the pages hold more than a private cache does.
+    /// </summary>
+    private void Places(ReadOnlySpan<ulong> hashes, Span<int> places)
+    {
+        Span<Slot> slots = _slots.AsSpan();
+        int mask = slots.Length - 1;
+        int last = slots.Length - Vector256<ulong>.Count;
+        bool fetched = Sse.IsSupported && _used > FetchedBytes;
+        for (int i = 0; i < hashes.Length; i++)
+        {
+            ulong hash = hashes[i];
+            uint half = (uint)(hash >> 32);
+            int home = (int)hash & mask;
+            uint place = 0;
+            if (Vector256.IsHardwareAccelerated)
+            {
+                home = Math.Min(home, last);
+                Vector256<uint> read = Vector256.LoadUnsafe(ref Unsafe.As<Slot, uint>(ref slots[home]));
+                uint held = Vector256.Equals(read, Vector256.Create(half)).ExtractMostSignificantBits() & Halves;
+                if (held != 0)
+                {
+                    place = slots[home + (BitOperations.TrailingZeroCount(held) >> 1)].Place;
+                }
+            }
+            else if (slots[home].Half == half)
+            {
+                place = slots[home].Place;
+            }
+
+            places[i] = unchecked((int)place);
+            if (fetched && place != 0)
+            {
+                Fetch(place);
+            }
+        }
+    }
+
+    /// <summary>Asks the caches for the key whose place is <paramref name="place"/>: its number, its length and its first hundred bytes at most.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private unsafe void Fetch(uint place)
+    {
+        long position = Position(place);
+        fixed (byte* page = &MemoryMarshal.GetArrayDataReference(_pages[position >> PageBits]!))
+        {
+            byte* key = page + (position & (PageBytes - 1));
+            Sse.Prefetch0(key);
+            Sse.Prefetch0(key + FetchedAhead);
+        }
+    }
+
+    /// <summary>The bytes past a key's start whose line is asked for with its first: most keys end before the two do.</summary>
+    private const int FetchedAhead = 48;
+
+    /// <summary>The words of four slots that hold a half of a hash, the others where a key lies.</summary>
+    private const uint Halves = 0b0101_0101;
+
+    /// <summary>The bytes of keys past which a chunk's candidates are asked of the caches before any is compared: a private cache's megabyte.</summary>
+    private const long FetchedBytes = 1 << 20;
+
+    /// <summary>
     /// <see cref="FindAtHome(ReadOnlySpan{ulong}, BytesBlock, int, ReadOnlySpan{ulong}, Span{int})"/> of the rows
     /// <paramref name="rows"/> of <paramref name="keys"/>, each a valid row, in place of rows that follow each other: what
     /// a filter leaves of a batch, gathered.
     /// </summary>
     internal void FindAtHome(ReadOnlySpan<ulong> hashes, BytesBlock keys, ReadOnlySpan<int> rows, Span<int> numbers)
     {
-        Span<Slot> slots = _slots.AsSpan();
-        int mask = slots.Length - 1;
         numbers = numbers[..hashes.Length];
-        for (int i = 0; i < hashes.Length; i++)
-        {
-            ulong hash = hashes[i];
-            Slot slot = slots[(int)hash & mask];
-            numbers[i] = slot.Half == (uint)(hash >> 32) ? unchecked((int)slot.Place) : 0;
-        }
-
+        Places(hashes, numbers);
         for (int i = 0; i < numbers.Length; i++)
         {
             uint place = unchecked((uint)numbers[i]);
@@ -270,6 +319,58 @@ internal sealed class ByteKeyTable
             }
         }
     }
+
+    /// <summary>
+    /// The number of each of the keys <paramref name="entries"/> of <paramref name="from"/>, none of them detached, into
+    /// <paramref name="numbers"/>, a key added when it is new, in the order they come: a merge's keys, found
+    /// <see cref="MergedKeys"/> at a time as a chunk's rows are, where each waited for its slot, its key and the other
+    /// table's, a miss each.
+    /// </summary>
+    [SkipLocalsInit]
+    internal void GetOrAddMany(ByteKeyTable from, ReadOnlySpan<int> entries, Span<int> numbers)
+    {
+        Span<ulong> hashes = stackalloc ulong[MergedKeys];
+        bool fetched = Sse.IsSupported && from._used > FetchedBytes;
+        for (int start = 0; start < entries.Length; start += MergedKeys)
+        {
+            ReadOnlySpan<int> chunk = entries.Slice(start, Math.Min(MergedKeys, entries.Length - start));
+            Span<int> found = numbers.Slice(start, chunk.Length);
+            for (int i = 0; i < chunk.Length; i++)
+            {
+                hashes[i] = from.SeedHashOf(chunk[i]);
+                if (fetched)
+                {
+                    from.Fetch(from._places[chunk[i]]);
+                }
+            }
+
+            if (_seed != 0)
+            {
+                found.Clear();
+            }
+            else
+            {
+                Places(hashes[..chunk.Length], found);
+            }
+
+            for (int i = 0; i < chunk.Length; i++)
+            {
+                uint place = unchecked((uint)found[i]);
+                found[i] = place != 0 && Stored(place).SequenceEqual(from.KeyOf(chunk[i])) ? NumberAt(place) : -1;
+            }
+
+            for (int i = 0; i < chunk.Length; i++)
+            {
+                if (found[i] < 0)
+                {
+                    found[i] = GetOrAdd(from.KeyOf(chunk[i]), hashes[i], out _);
+                }
+            }
+        }
+    }
+
+    /// <summary>The keys of another table found at a time, their hashes on the stack.</summary>
+    private const int MergedKeys = 256;
 
     /// <summary>
     /// A number no key finds: an entry without bytes that no lookup reaches, for a group with no key,
