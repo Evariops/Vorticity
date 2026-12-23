@@ -429,7 +429,8 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
     /// The groups of a result that spilled sorted in runs under its order:
     /// the groups held in memory, then each part spilled, through the operators before the order, built
     /// into the sort's rows — the order's results, the key's components that break their ties, then the
-    /// result's columns — and the first batch of their order.
+    /// result's columns — and the first batch of their order. Of each part, the sort is given the groups
+    /// the windows after the order can reach alone.
     /// </summary>
     private async ValueTask<bool> SortPartsAsync(int order, long skip, long reach)
     {
@@ -459,7 +460,8 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
         }
 
         VortexSchema schema = VortexSchema.Create([.. fields]);
-        _builder!.SortRows(order, schema, () => SortColumns(ordered, keys));
+        _builder!.SortRows(order, reach, schema, () => SortColumns(ordered, keys));
+        _query.Plan.LastSortedGroups = 0;
         _sort = new ExternalSort(_query.Session, schema, [.. chain], delivered, _outcome!.Memory, _batchRows);
         _sortSkip = skip;
         _sortReach = reach;
@@ -505,6 +507,7 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
             {
                 batch?.Dispose();
                 batch = RecordBatch.Over(slate.Arena, slate.Root, 0, batch);
+                _query.Plan.LastSortedGroups += batch.RowCount;
                 await _sort!.AddAsync(batch, _cancellationToken).ConfigureAwait(false);
             }
         }
@@ -978,16 +981,25 @@ internal static class GroupSelection
         }
 
         int chunks = (int)Math.Clamp(Math.Min(count / query.Plan.TopChunkGroups, count / (16 * keep)), 1, Math.Max(1, degree));
-        if (chunks == 1 || order.Keys.Length == 0 || outcome.Keys is not { } index)
+        return chunks > 1 && RanksApart(query, outcome, order) ? chunks : 1;
+    }
+
+    /// <summary>
+    /// Whether several rankings of groups by <paramref name="order"/> may run at once: each reads the results it orders by
+    /// into arrays of its own and breaks its ties on the groups' index, and none builds a column, which they would share.
+    /// </summary>
+    internal static bool RanksApart(AggregationQuery query, AggregationOutcome outcome, GroupOrder order)
+    {
+        if (order.Keys.Length == 0 || outcome.Keys is not { } index)
         {
-            return 1;
+            return false;
         }
 
         for (int k = 0; k < query.Keys.Length; k++)
         {
             if (!index.Orders(k))
             {
-                return 1;
+                return false;
             }
         }
 
@@ -995,11 +1007,11 @@ internal static class GroupSelection
         {
             if (!key.Field.Column(query.Keys).ReadsOrder)
             {
-                return 1;
+                return false;
             }
         }
 
-        return chunks;
+        return true;
     }
 
     /// <summary>

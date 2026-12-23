@@ -199,6 +199,9 @@ internal sealed class AggregationPlan
     /// <summary>The chunks the last run's top-k ranked on tasks of their own; one when it ranked its groups at once.</summary>
     internal int LastTopChunks { get; set; }
 
+    /// <summary>The groups the parts of the last run's spilled result gave to the sort of its order; zero when it sorted none in runs.</summary>
+    internal long LastSortedGroups { get; set; }
+
     /// <summary>What the plan's last run did, as the query's metrics say it (docs/design/16-queries.md §10); null before one.</summary>
     internal GroupMetrics? Metrics()
     {
