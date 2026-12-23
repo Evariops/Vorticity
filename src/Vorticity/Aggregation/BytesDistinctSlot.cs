@@ -281,6 +281,12 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
                     numbers[code] = 0;
                     _codesLeft--;
                 }
+
+                // The last code of the dictionary: the rows after can only name one looked up.
+                if (_codesLeft == 0)
+                {
+                    return;
+                }
             }
 
             return;
