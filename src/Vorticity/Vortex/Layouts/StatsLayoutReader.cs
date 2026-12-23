@@ -6,13 +6,13 @@ using Vorticity.IO;
 namespace Vorticity.Layouts;
 
 /// <summary>
-/// Reads a legacy <c>vortex.stats</c> layout, the ancestor of <c>vortex.zoned</c>, by resolving its
-/// data child.
+/// Reads a legacy <c>vortex.stats</c> layout, the ancestor of <c>vortex.zoned</c>: child 0 holds the
+/// column, row for row, and child 1 one row of statistics per zone. Only the data child is read.
 /// </summary>
 /// <remarks>
-/// Support is structural only: the layer reads correctly, its zone map never offers pruning, and
-/// its metadata is parsed best-effort. No current writer emits one, but the layout sits on the path
-/// to the data in older files, so skipping it would make every one of them unreadable.
+/// Vortex writes one from 0.93.0 under the editions before <c>vortex.zoned</c>, and this library never
+/// does. Its metadata is parsed best-effort and its zone map never offers pruning: a filter reads
+/// every zone, and is asked of the column's encoding there, as it is under a zoned layout.
 /// </remarks>
 internal sealed class StatsLayoutReader : LayoutReader
 {
@@ -46,7 +46,9 @@ internal sealed class StatsLayoutReader : LayoutReader
         ArgumentNullException.ThrowIfNull(context);
         CheckRange(in node, rows);
 
+        // The row range reaches the data child unchanged, and so do the predicate and the encoded delivery
+        // asked at this node: the child is the column itself.
         LayoutNode data = node.GetChild(0);
-        return ExecuteChild(in data, rows, in fields, context);
+        return ExecuteRowChild(in data, rows, in fields, context);
     }
 }
