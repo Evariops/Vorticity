@@ -27,11 +27,18 @@ internal static class TopRows
         QueryMemory memory = lease.Memory;
         string path = spec.OrderPath!;
         ScanSpec unordered = spec.Under(memory) with { OrderPath = null, Descending = false };
-        long[] places = await source.Rows.TopPositionsAsync(unordered, path, spec.Descending, keep, metrics, cancellationToken).ConfigureAwait(false)
-            ?? await PlacesAsync(source, unordered, path, spec.Descending, keep, metrics, cancellationToken).ConfigureAwait(false);
-        if (places.Length == 0)
+
+        // Rows asked for by their places are few already: read as they are asked for, all of them sorted.
+        if (spec.Take is null)
         {
-            yield break;
+            long[] places = await source.Rows.TopPositionsAsync(unordered, path, spec.Descending, keep, metrics, cancellationToken).ConfigureAwait(false)
+                ?? await PlacesAsync(source, unordered, path, spec.Descending, keep, metrics, cancellationToken).ConfigureAwait(false);
+            if (places.Length == 0)
+            {
+                yield break;
+            }
+
+            unordered = unordered with { Filter = null, MatchesNothing = false, Rows = null, Take = places };
         }
 
         // The rows at those places, the columns the projection reads and the order's: sorted back by the order, a tie in the
@@ -40,10 +47,6 @@ internal static class TopRows
         VortexSchema schema = mask.IsAll ? source.Schema : ToolPaths.Project(source.Schema, mask);
         ScanSpec take = unordered with
         {
-            Filter = null,
-            MatchesNothing = false,
-            Rows = null,
-            Take = places,
             Projection = mask,
             PositionsUnread = false,
             KeepEncodings = false,
@@ -131,6 +134,22 @@ internal static class TopRows
                 top.Add(batch.Arena, node, rows, batch.SelectionWords, batch.StartRow, cancellationToken);
             }
         }
+    }
+
+    /// <summary>
+    /// <paramref name="filter"/> with the rows past <paramref name="edge"/> left out: not below it descending, not above it
+    /// ascending, which keeps a NaN where the order puts it, after +∞. The filter itself before the top holds its rows, or
+    /// for a NaN edge, which no comparison orders.
+    /// </summary>
+    internal static VortexExpr? Bounded(VortexExpr? filter, string path, FilterLiteral? edge, bool descending)
+    {
+        if (edge is not { } bound || (bound.Kind == FilterLiteralKind.Float && double.IsNaN(bound.FloatValue)))
+        {
+            return filter;
+        }
+
+        VortexExpr past = Expr.Not(new ComparisonExpr(new ColumnFieldExpr(path), descending ? ComparisonOp.Less : ComparisonOp.Greater, bound));
+        return filter is null ? past : Expr.And(filter, past);
     }
 
     /// <summary>The type of the column at <paramref name="path"/>.</summary>

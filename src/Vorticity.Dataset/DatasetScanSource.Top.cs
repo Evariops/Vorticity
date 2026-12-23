@@ -227,23 +227,7 @@ internal sealed partial class DatasetScanSource
     /// </summary>
     private ValueTask FeedAsync(
         ScanSpec spec, RowRange rows, string path, FilterLiteral? edge, bool descending, TopKeep top, Lock? gate, ScanCounters metrics, CancellationToken cancellationToken) =>
-        TopRows.FeedAsync(this, spec with { Rows = rows, Filter = Bounded(spec.Filter, path, edge, descending) }, path, top, gate, metrics, cancellationToken);
-
-    /// <summary>
-    /// <paramref name="filter"/> with the rows past <paramref name="edge"/> left out: not below it descending, not above it
-    /// ascending, which keeps a NaN where the order puts it, after +∞. The filter itself before the top holds its rows, or
-    /// for a NaN edge, which no comparison orders.
-    /// </summary>
-    private static VortexExpr? Bounded(VortexExpr? filter, string path, FilterLiteral? edge, bool descending)
-    {
-        if (edge is not { } bound || (bound.Kind == FilterLiteralKind.Float && double.IsNaN(bound.FloatValue)))
-        {
-            return filter;
-        }
-
-        VortexExpr past = Expr.Not(new ComparisonExpr(new ColumnFieldExpr(path), descending ? ComparisonOp.Less : ComparisonOp.Greater, bound));
-        return filter is null ? past : Expr.And(filter, past);
-    }
+        TopRows.FeedAsync(this, spec with { Rows = rows, Filter = TopRows.Bounded(spec.Filter, path, edge, descending) }, path, top, gate, metrics, cancellationToken);
 
     /// <summary>The bound the summaries of <paramref name="held"/> give the column: its greatest value descending, its least ascending; null for none.</summary>
     private static FilterLiteral? BoundOf(in PositionedObject held, string path, bool descending)

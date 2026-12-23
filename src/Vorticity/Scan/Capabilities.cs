@@ -83,11 +83,13 @@ internal interface IRowsCapability
     bool OrdersOnAsking(FieldExpr column, bool stopsEarly) => false;
 
     /// <summary>
-    /// Whether a window of the rows in the order of <paramref name="column"/> reads cheaper late (spec G, 2): the column
-    /// read alone, the places of the window's rows kept, then the other columns at those places, rather than walked in the
-    /// order from a key source. A dataset on any column but the first of its sort key, in whose order its objects lie.
+    /// Whether a window of the best <paramref name="keep"/> rows in the order of <paramref name="column"/>, the largest first
+    /// when <paramref name="descending"/>, reads cheaper late (spec G, 2): the column read alone, the places of the window's
+    /// rows kept, then the other columns at those places, rather than walked in the order from a key source, or every row
+    /// sorted. A dataset on any column but the first of its sort key, in whose order its objects lie; a Parquet file on a
+    /// column it does not lie in, for a window well under its rows.
     /// </summary>
-    bool ReadsTopLate(FieldExpr column) => false;
+    bool ReadsTopLate(FieldExpr column, bool descending, long keep) => false;
 
     /// <summary>
     /// The places of the best <paramref name="keep"/> rows <paramref name="spec"/> keeps in the order of

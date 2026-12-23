@@ -327,7 +327,7 @@ internal sealed class ProjectedBatches : IAsyncEnumerator<RecordBatch>
             ScanSource source = _query.Host.Source;
 
             // A window of an order the source reads cheaper late: the places of its rows first, then those rows (spec G, 2).
-            _inner = _spec.OrderPath is { } order && _end != long.MaxValue && source.Rows.ReadsTopLate(new ColumnFieldExpr(order))
+            _inner = _spec.OrderPath is { } order && _end != long.MaxValue && source.Rows.ReadsTopLate(new ColumnFieldExpr(order), _spec.Descending, _end)
                 ? TopRows.BatchesAsync(source, _spec, _end, _query.Counters, _cancellationToken).GetAsyncEnumerator(_cancellationToken)
                 : source.Rows.BatchesAsync(_spec, _query.Counters).GetAsyncEnumerator(_cancellationToken);
         }

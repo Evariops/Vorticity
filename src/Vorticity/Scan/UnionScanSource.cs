@@ -600,7 +600,7 @@ internal sealed class UnionScanSource : ScanSource, IRowsCapability, IStatistics
     /// Any column: the members lie in no common order, so a window of the rows in a column's order reads the column and
     /// the filter first, keeps the places of its rows, then reads the other columns at those places (spec G, 2).
     /// </summary>
-    public bool ReadsTopLate(FieldExpr column) => true;
+    public bool ReadsTopLate(FieldExpr column, bool descending, long keep) => true;
 
     /// <summary>
     /// The places of the best <paramref name="keep"/> rows of the whole. Each member finds its own best
