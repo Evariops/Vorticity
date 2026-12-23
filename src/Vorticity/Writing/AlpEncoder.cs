@@ -774,6 +774,11 @@ internal readonly struct AlpPlan
     /// The search runs e downward and f up to e, and that order decides the tie-break: among pairs
     /// of equal estimated size the smaller `e - f` wins, because that is the one that scales least
     /// and therefore rounds least.
+    /// <para>
+    /// A pair is left at the first values whose cost alone rules it out (<see cref="EstimateSampleDouble"/>),
+    /// which changes no choice: most of the 171 pairs scale too much or too little for the values and show
+    /// it in the first few, so that the search over a sample of prices reads less than half of it a pair.
+    /// </para>
     /// </remarks>
     private static (int E, int F) BestExponentsDouble(
         ReadOnlySpan<double> values, ValidityMask mask, int rows)
@@ -782,14 +787,16 @@ internal readonly struct AlpPlan
         ReadOnlySpan<double> sample = taken[..Sample(values, mask, rows, taken)];
         int bestE = 0;
         int bestF = 0;
-        long best = EstimateSampleDouble(sample, 0, 0);
+        long best = EstimateSampleDouble(sample, 0, 0, long.MaxValue);
 
         for (int e = MaxExponentDouble - 1; e >= 0; e--)
         {
             for (int f = 0; f <= e; f++)
             {
-                long size = EstimateSampleDouble(sample, e, f);
-                if (size < best || (size == best && e - f < bestE - bestF))
+                // The dearest this pair may be and still be taken: as dear as the best where it scales less, cheaper otherwise.
+                long bar = e - f < bestE - bestF ? best : best - 1;
+                long size = EstimateSampleDouble(sample, e, f, bar);
+                if (size <= bar)
                 {
                     best = size;
                     bestE = e;
@@ -808,14 +815,16 @@ internal readonly struct AlpPlan
         ReadOnlySpan<float> sample = taken[..Sample(values, mask, rows, taken)];
         int bestE = 0;
         int bestF = 0;
-        long best = EstimateSampleSingle(sample, 0, 0);
+        long best = EstimateSampleSingle(sample, 0, 0, long.MaxValue);
 
         for (int e = MaxExponentSingle - 1; e >= 0; e--)
         {
             for (int f = 0; f <= e; f++)
             {
-                long size = EstimateSampleSingle(sample, e, f);
-                if (size < best || (size == best && e - f < bestE - bestF))
+                // The dearest this pair may be and still be taken: as dear as the best where it scales less, cheaper otherwise.
+                long bar = e - f < bestE - bestF ? best : best - 1;
+                long size = EstimateSampleSingle(sample, e, f, bar);
+                if (size <= bar)
                 {
                     best = size;
                     bestE = e;
@@ -827,7 +836,15 @@ internal readonly struct AlpPlan
         return (bestE, bestF);
     }
 
-    private static long EstimateSampleDouble(ReadOnlySpan<double> sample, int e, int f)
+    /// <summary>
+    /// The bytes <paramref name="sample"/> takes at <paramref name="e"/> and <paramref name="f"/>; or, once those of the
+    /// values read pass <paramref name="bar"/>, a size past it, the rest left unread.
+    /// </summary>
+    /// <remarks>
+    /// A value read only adds to the size: it is a patch more, or it widens the integers' range or leaves it as it is. So a
+    /// pair past the bar on a part of its sample is past it on the whole.
+    /// </remarks>
+    internal static long EstimateSampleDouble(ReadOnlySpan<double> sample, int e, int f, long bar)
     {
         if (sample.Length == 0)
         {
@@ -844,9 +861,9 @@ internal readonly struct AlpPlan
         int patches = 0;
         int i = 0;
 
-        // The search runs this for every pair of exponents, 171 of them, over the whole sample:
-        // with 512-bit vectors the sample is eight doubles a step, the same arithmetic per lane as
-        // the scalar row, the extremes kept under the lanes that come back and the others counted.
+        // With 512-bit vectors the sample is eight doubles a step, the same arithmetic per lane as the
+        // scalar row, the extremes kept under the lanes that come back and the others counted. The size
+        // is judged every other step, since taking the extremes out of the lanes costs about a step.
         if (Vector512.IsHardwareAccelerated)
         {
             Vector512<double> scaleV = Vector512.Create(scale);
@@ -866,33 +883,48 @@ internal readonly struct AlpPlan
                 patches += 8 - BitOperations.PopCount(same.ExtractMostSignificantBits());
                 lows = Vector512.Min(lows, Vector512.ConditionalSelect(same, integer, Vector512.Create(long.MaxValue)));
                 highs = Vector512.Max(highs, Vector512.ConditionalSelect(same, integer, Vector512.Create(long.MinValue)));
+                if ((i & 8) == 0)
+                {
+                    continue;
+                }
+
+                long read = SampleCost(sample.Length, patches, Least(lows), Most(highs), sizeof(double));
+                if (read > bar)
+                {
+                    return read;
+                }
             }
 
-            for (int lane = 0; lane < 8; lane++)
-            {
-                min = Math.Min(min, lows.GetElement(lane));
-                max = Math.Max(max, highs.GetElement(lane));
-            }
+            min = Least(lows);
+            max = Most(highs);
         }
 
-        foreach (double value in sample[i..])
+        long size = SampleCost(sample.Length, patches, min, max, sizeof(double));
+        while (i < sample.Length && size <= bar)
         {
-            long integer = ToInt64(FastRound(value * scale * inverse));
-            if (BitConverter.DoubleToInt64Bits(integer * back * backInverse)
-                != BitConverter.DoubleToInt64Bits(value))
+            foreach (double value in sample.Slice(i, Math.Min(SampleBlock, sample.Length - i)))
             {
-                patches++;
-                continue;
+                long integer = ToInt64(FastRound(value * scale * inverse));
+                if (BitConverter.DoubleToInt64Bits(integer * back * backInverse)
+                    != BitConverter.DoubleToInt64Bits(value))
+                {
+                    patches++;
+                    continue;
+                }
+
+                min = Math.Min(min, integer);
+                max = Math.Max(max, integer);
             }
 
-            min = Math.Min(min, integer);
-            max = Math.Max(max, integer);
+            i += SampleBlock;
+            size = SampleCost(sample.Length, patches, min, max, sizeof(double));
         }
 
-        return SampleCost(sample.Length, patches, min, max, sizeof(double));
+        return size;
     }
 
-    private static long EstimateSampleSingle(ReadOnlySpan<float> sample, int e, int f)
+    /// <inheritdoc cref="EstimateSampleDouble"/>
+    internal static long EstimateSampleSingle(ReadOnlySpan<float> sample, int e, int f, long bar)
     {
         if (sample.Length == 0)
         {
@@ -927,30 +959,83 @@ internal readonly struct AlpPlan
                 patches += 16 - BitOperations.PopCount(same.ExtractMostSignificantBits());
                 lows = Vector512.Min(lows, Vector512.ConditionalSelect(same, integer, Vector512.Create(int.MaxValue)));
                 highs = Vector512.Max(highs, Vector512.ConditionalSelect(same, integer, Vector512.Create(int.MinValue)));
+                long read = SampleCost(sample.Length, patches, Least(lows), Most(highs), sizeof(float));
+                if (read > bar)
+                {
+                    return read;
+                }
             }
 
-            for (int lane = 0; lane < 16; lane++)
-            {
-                min = Math.Min(min, lows.GetElement(lane));
-                max = Math.Max(max, highs.GetElement(lane));
-            }
+            min = Least(lows);
+            max = Most(highs);
         }
 
-        foreach (float value in sample[i..])
+        long size = SampleCost(sample.Length, patches, min, max, sizeof(float));
+        while (i < sample.Length && size <= bar)
         {
-            int integer = ToInt32(FastRound(value * scale * inverse));
-            if (BitConverter.SingleToInt32Bits(integer * back * backInverse)
-                != BitConverter.SingleToInt32Bits(value))
+            foreach (float value in sample.Slice(i, Math.Min(SampleBlock, sample.Length - i)))
             {
-                patches++;
-                continue;
+                int integer = ToInt32(FastRound(value * scale * inverse));
+                if (BitConverter.SingleToInt32Bits(integer * back * backInverse)
+                    != BitConverter.SingleToInt32Bits(value))
+                {
+                    patches++;
+                    continue;
+                }
+
+                min = Math.Min(min, integer);
+                max = Math.Max(max, integer);
             }
 
-            min = Math.Min(min, integer);
-            max = Math.Max(max, integer);
+            i += SampleBlock;
+            size = SampleCost(sample.Length, patches, min, max, sizeof(float));
         }
 
-        return SampleCost(sample.Length, patches, min, max, sizeof(float));
+        return size;
+    }
+
+    /// <summary>The least of the lanes, by halves.</summary>
+    private static long Least(Vector512<long> lanes)
+    {
+        Vector256<long> half = Vector256.Min(lanes.GetLower(), lanes.GetUpper());
+        Vector128<long> pair = Vector128.Min(half.GetLower(), half.GetUpper());
+        return Math.Min(pair.ToScalar(), pair.GetElement(1));
+    }
+
+    /// <summary>The greatest of the lanes, by halves.</summary>
+    private static long Most(Vector512<long> lanes)
+    {
+        Vector256<long> half = Vector256.Max(lanes.GetLower(), lanes.GetUpper());
+        Vector128<long> pair = Vector128.Max(half.GetLower(), half.GetUpper());
+        return Math.Max(pair.ToScalar(), pair.GetElement(1));
+    }
+
+    /// <summary>The least of the lanes, by halves.</summary>
+    private static int Least(Vector512<int> lanes)
+    {
+        Vector256<int> half = Vector256.Min(lanes.GetLower(), lanes.GetUpper());
+        return Least(Vector128.Min(half.GetLower(), half.GetUpper()));
+    }
+
+    /// <summary>The greatest of the lanes, by halves.</summary>
+    private static int Most(Vector512<int> lanes)
+    {
+        Vector256<int> half = Vector256.Max(lanes.GetLower(), lanes.GetUpper());
+        return Most(Vector128.Max(half.GetLower(), half.GetUpper()));
+    }
+
+    /// <summary>The least of the lanes, by halves.</summary>
+    private static int Least(Vector128<int> lanes)
+    {
+        Vector128<int> pair = Vector128.Min(lanes, Vector128.Shuffle(lanes, Vector128.Create(2, 3, 0, 1)));
+        return Math.Min(pair.ToScalar(), pair.GetElement(1));
+    }
+
+    /// <summary>The greatest of the lanes, by halves.</summary>
+    private static int Most(Vector128<int> lanes)
+    {
+        Vector128<int> pair = Vector128.Max(lanes, Vector128.Shuffle(lanes, Vector128.Create(2, 3, 0, 1)));
+        return Math.Max(pair.ToScalar(), pair.GetElement(1));
     }
 
     private static long SampleCost(int count, int patches, long min, long max, int floatWidth)
