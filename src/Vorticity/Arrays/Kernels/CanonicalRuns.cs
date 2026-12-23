@@ -629,11 +629,28 @@ internal static class CanonicalRuns
             Extent extent = extents[run.Source];
             for (int done = 0; done < run.Rows;)
             {
-                int first = run.Row - from.Shift + done;
+                int row = run.Row - from.Shift + done;
                 int taken = Math.Min(ListRows, run.Rows - done);
-                CanonicalSupport.ReadIntegers(offsetBytes[(first * offsetWidth)..], node.OffsetPType, 0, starts[..taken]);
-                CanonicalSupport.ReadIntegers(sizeBytes[(first * sizeWidth)..], node.SizePType, 0, lengths[..taken]);
+                CanonicalSupport.ReadIntegers(offsetBytes[(row * offsetWidth)..], node.OffsetPType, 0, starts[..taken]);
+                CanonicalSupport.ReadIntegers(sizeBytes[(row * sizeWidth)..], node.SizePType, 0, lengths[..taken]);
                 done += taken;
+
+                // Lists that lie end to end, as a decoded column's do: one run of their elements, their sizes as they are and
+                // their offsets moved by one distance.
+                if (EndToEnd(starts[..taken], lengths[..taken], named, offsets.Slice(position, taken), sizes.Slice(position, taken), out long first) is >= 0 and long all)
+                {
+                    position += taken;
+                    if (all > 0)
+                    {
+                        int start = checked((int)first);
+                        named += all;
+                        extent = new Extent(Math.Min(extent.First, start), Math.Max(extent.End, checked(start + (int)all)));
+                        AddRun(runs, ref count, run.Source, start, (int)all);
+                    }
+
+                    continue;
+                }
+
                 for (int j = 0; j < taken; j++, position++)
                 {
                     offsets[position] = (uint)named;
@@ -648,14 +665,7 @@ internal static class CanonicalRuns
                     int end = checked(start + size);
                     named += size;
                     extent = new Extent(Math.Min(extent.First, start), Math.Max(extent.End, end));
-                    if (count > 0 && runs[count - 1] is Run last && last.Source == run.Source && last.Row + last.Rows == start)
-                    {
-                        runs[count - 1] = last with { Rows = last.Rows + size };
-                    }
-                    else
-                    {
-                        runs[count++] = new Run(run.Source, start, size);
-                    }
+                    AddRun(runs, ref count, run.Source, start, size);
                 }
             }
 
@@ -663,6 +673,51 @@ internal static class CanonicalRuns
         }
 
         return count;
+    }
+
+    /// <summary>Adds the <paramref name="size"/> elements of <paramref name="source"/> from <paramref name="start"/> to the runs, the last one longer when they follow it.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void AddRun(Span<Run> runs, ref int count, int source, int start, int size)
+    {
+        if (count > 0 && runs[count - 1] is Run last && last.Source == source && last.Row + last.Rows == start)
+        {
+            runs[count - 1] = last with { Rows = last.Rows + size };
+        }
+        else
+        {
+            runs[count++] = new Run(source, start, size);
+        }
+    }
+
+    /// <summary>
+    /// The elements of lists of <paramref name="starts"/> and <paramref name="lengths"/>, the first of them in
+    /// <paramref name="first"/>, their offsets from <paramref name="named"/> on into <paramref name="offsets"/> and their
+    /// sizes into <paramref name="sizes"/>, when each starts where the one before ends, wherever an empty one stands; -1 when
+    /// one does not or holds more elements than a node may, what was written then meaning nothing.
+    /// </summary>
+    private static long EndToEnd(
+        ReadOnlySpan<long> starts, ReadOnlySpan<long> lengths, long named, Span<uint> offsets, Span<uint> sizes, out long first)
+    {
+        lengths = lengths[..starts.Length];
+        offsets = offsets[..starts.Length];
+        sizes = sizes[..starts.Length];
+        int some = lengths.IndexOfAnyExcept(0L);
+        first = some < 0 ? 0 : starts[some];
+        long all = 0;
+        long apart = 0;
+        for (int i = 0; i < starts.Length; i++)
+        {
+            long length = lengths[i];
+
+            // All ones for a list that holds elements, zero for an empty one, whose start says nothing.
+            long holds = -length >> 63;
+            apart |= ((starts[i] - first - all) & holds) | (length & ~(long)int.MaxValue);
+            offsets[i] = (uint)(named + all);
+            sizes[i] = (uint)length;
+            all += length;
+        }
+
+        return apart == 0 ? all : -1;
     }
 
     /// <summary>A column of lists of one size: the elements of the runs' rows, gathered by the same runs that many times as long.</summary>
