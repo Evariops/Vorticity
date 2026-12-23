@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Buffers;
@@ -54,6 +56,82 @@ public sealed class SegmentCacheTests
         finally
         {
             await reader.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// The segments the synopsis cache serves from files it maps are held by reference up to a number, the others left to
+    /// that cache, which serves them again without the store; those read from the store are held as any. A mapped one no scan
+    /// read since the timer's turn before goes at the next, below the floor, and its mapping with it once the disk's cache
+    /// closed.
+    /// </summary>
+    [Fact]
+    public async Task SegmentsServedByMappedFilesAreHeldUpToANumber()
+    {
+        byte[] content = Pattern(40_000);
+        string directory = Path.Combine(Path.GetTempPath(), $"vorticity-mapped-segments-{Guid.NewGuid():N}");
+        try
+        {
+            SegmentCache cache = new SegmentCache(1 << 20) { MostMapped = 3 };
+            await using VortexSession session = VortexSession.Create(options => options.SegmentCache = cache);
+            await using (SynopsisCache first = new SynopsisCache(directory, 1 << 20, 1 << 20))
+            {
+                await using ISegmentReader reader = Reader(first, new File.TestSegmentSource(content), session);
+                await ReadAsync(reader, content);
+                Assert.Equal((4_000, 0), (cache.HeldBytes, cache.Mapped));
+            }
+
+            // Closed, the reader took its segments out of the session's cache; opened again, the disk serves them mapped.
+            Assert.Equal(0, cache.HeldBytes);
+            List<SegmentOwner> mappings;
+            File.TestSegmentSource store = new File.TestSegmentSource(content) { Ranges = [] };
+            ISegmentReader again;
+            await using (SynopsisCache reopened = new SynopsisCache(directory, 1 << 20, 1 << 20))
+            {
+                again = Reader(reopened, store, session);
+                mappings = await ReadAsync(again, content);
+                Assert.All(mappings, static owner => Assert.IsType<MappedFileOwner>(owner));
+                Assert.Equal((3_000, 3), (cache.HeldBytes, cache.Mapped));
+                long hits = cache.Hits;
+                await ReadAsync(again, content);
+                Assert.Equal((hits + 3, 3), (cache.Hits, cache.Mapped));
+                Assert.Empty(store.Ranges);
+            }
+
+            Assert.Equal(3, mappings.Count(static owner => owner.RefCount > 0));
+            IHeldMemory held = cache;
+            held.LetGoUnused(collection: false);
+            Assert.Equal(3, cache.Mapped);
+            held.LetGoUnused(collection: false);
+            Assert.Equal((0, 0), (cache.HeldBytes, cache.Mapped));
+            Assert.All(mappings, static owner => Assert.Equal(0, owner.RefCount));
+            await again.DisposeAsync();
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+
+        static ISegmentReader Reader(SynopsisCache disk, ISegmentReader store, VortexSession session) =>
+            SessionReader.Wrap(SynopsisCacheReader.Over(store, disk, new UInt128(7, 11), contents: null), session);
+
+        static async Task<List<SegmentOwner>> ReadAsync(ISegmentReader reader, byte[] content)
+        {
+            using SegmentRequestSet set = new SegmentRequestSet();
+            for (int i = 0; i < 4; i++)
+            {
+                set.Add(Spec((ulong)(i * 1_024), 1_000));
+            }
+
+            await reader.ReadManyAsync(set, CancellationToken.None);
+            List<SegmentOwner> owners = [];
+            for (int i = 0; i < 4; i++)
+            {
+                Assert.True(set.GetBuffer(i).Span.SequenceEqual(content.AsSpan(i * 1_024, 1_000)));
+                owners.Add(set.GetOwner(i));
+            }
+
+            return owners;
         }
     }
 

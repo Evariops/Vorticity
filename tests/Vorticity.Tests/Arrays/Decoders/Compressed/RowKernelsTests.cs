@@ -118,6 +118,48 @@ public sealed class RowKernelsTests
         }
     }
 
+    /// <summary>
+    /// The first code past the dictionary, at every place of codes as long as each vector, a step of two and a block of
+    /// 1 024 are, one less and one more, and none where every code is inside. A later code past it does not hide the first,
+    /// a code is unsigned, and the codes on either side of the span, all past the dictionary, are not read.
+    /// </summary>
+    [Theory]
+    [InlineData(1u)]
+    [InlineData(37u)]
+    [InlineData(0x8000_0001u)]
+    [InlineData(uint.MaxValue)]
+    public void TheFirstCodeOutsideIsNamedAtEveryPlace(uint limit)
+    {
+        const int Guard = 40;
+        Random random = new Random(61);
+        foreach (int length in new[] { 0, 1, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 63, 64, 65, 1_023, 1_024, 1_025, 1_056, 2_048, 2_065 })
+        {
+            uint[] held = new uint[length + (2 * Guard)];
+            Array.Fill(held, uint.MaxValue);
+            Span<uint> codes = held.AsSpan(Guard, length);
+            for (int i = 0; i < length; i++)
+            {
+                codes[i] = i % 5 == 0 ? limit - 1 : (uint)random.NextInt64(limit);
+            }
+
+            Assert.Equal(-1, RowKernels.FirstCodeOutside(codes, limit));
+            Assert.Equal(length == 0 ? -1 : 0, RowKernels.FirstCodeOutside(codes, 0));
+            for (int bad = 0; bad < length; bad++)
+            {
+                uint inside = codes[bad];
+                codes[bad] = bad % 2 == 0 ? limit : uint.MaxValue;
+                Assert.Equal(bad, RowKernels.FirstCodeOutside(codes, limit));
+
+                int later = random.Next(bad, length);
+                uint after = codes[later];
+                codes[later] = uint.MaxValue;
+                Assert.Equal(bad, RowKernels.FirstCodeOutside(codes, limit));
+                codes[later] = after;
+                codes[bad] = inside;
+            }
+        }
+    }
+
     /// <remarks>
     /// The dictionary is a few dozen values, whose validity the gather expands to a byte each, or
     /// more than a quarter of the rows, whose validity it reads in the bitmap at each code.

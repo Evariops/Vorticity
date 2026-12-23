@@ -805,8 +805,9 @@ An open reads an object's last 64 KiB, and an object no larger comes whole with 
   into itself so the old object can go at the next vacuum, but neither the detection nor the repack
   is exposed in the public API yet.
 - Verification (`VerifyAsync`, offline) checks every object's length, content hash, rows and
-  identity, every fragment against its reference and its object, and every commit object whole. It
-  reads the pages from the store, not from a header's inlined copies, which is the only way to see a
+  identity, every fragment against its reference and its object, every rollup and partition index its
+  trees name, in the store at the length its entry says, and every commit object whole. It reads the
+  pages from the store, not from a header's inlined copies, which is the only way to see a
   torn stored page that a reader never reads. It reports every problem by name and throws none. Given
   an older version, it only walks the difference between the two trees, O(changed pages).
 - Indexing (`IndexAsync`, explicit) gives the dataset indexes, which every writer builds from then

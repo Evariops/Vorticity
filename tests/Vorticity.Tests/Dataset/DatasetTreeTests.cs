@@ -70,6 +70,32 @@ public sealed class DatasetTreeTests
         Assert.Null(await tree.FindAsync(Encoding.UTF8.GetBytes("k99999999"), store, ct));
     }
 
+    /// <summary>
+    /// The entry at or before a key, and the key after it, for keys held, between two held, before the first and past the
+    /// last, on trees of one page and of several levels: a list's own search says which they are. One page a level is read.
+    /// </summary>
+    [Theory]
+    [InlineData(5)]
+    [InlineData(2_000)]
+    public async Task TheEntryAtOrBeforeAKeyIsFoundDownOnePath(int count)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        MemoryPageStore store = new MemoryPageStore();
+        DatasetTree tree = DatasetTree.Build([.. Enumerable.Range(0, count).Select(i => Entry((2 * i) + 1))], Rule(), store);
+        for (int key = 0; key <= 2 * count; key++)
+        {
+            long reads = store.Reads;
+            (TreeEntry? found, ReadOnlyMemory<byte>? next) = await tree.AtMostAsync(Key(key), store, ct);
+            Assert.Equal(tree.Depth, store.Reads - reads);
+            int at = (key + 1) / 2;
+            Assert.Equal(at == 0 ? null : Key((2 * at) - 1).ToArray(), found?.Key.ToArray());
+            Assert.Equal(at == 0 ? null : Value((2 * at) - 1).ToArray(), found?.Value.ToArray());
+            Assert.Equal(at == count ? null : Key((2 * at) + 1).ToArray(), next?.ToArray());
+        }
+
+        Assert.Equal((null, null), await DatasetTree.Empty.AtMostAsync(Key(1), store, ct));
+    }
+
     [Fact]
     public async Task RelocatingAPageMovesItAndItsAncestorsAndChangesNoContent()
     {

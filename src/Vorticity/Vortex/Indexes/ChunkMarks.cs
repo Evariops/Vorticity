@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using Vorticity.Serialization;
 using Vorticity.Serialization.Protobuf;
 using Vorticity.Types;
@@ -192,6 +193,12 @@ internal sealed class ColumnMarks
     /// <summary>Each chunk's geometry, in the order of the column's chunks.</summary>
     internal ChunkGeometry[] Chunks { get; }
 
+    /// <summary>
+    /// The bytes the geometry holds in memory: the region's, which its trees are slices of, and its arrays', a start eight
+    /// bytes where the region gives it about two; 0 for one no region gave.
+    /// </summary>
+    internal long Bytes { get; private init; }
+
     /// <summary>The region's bytes.</summary>
     internal byte[] ToBytes()
     {
@@ -268,6 +275,7 @@ internal sealed class ColumnMarks
 
             ChunkGeometry[] chunks = new ChunkGeometry[(int)count];
             List<ChunkMark> marks = [];
+            long held = bytes.Length + (chunks.Length * (long)Unsafe.SizeOf<ChunkGeometry>());
             for (int i = 0; i < chunks.Length; i++)
             {
                 ReadOnlyMemory<byte> tree = Slice(bytes, ref reader);
@@ -296,12 +304,15 @@ internal sealed class ColumnMarks
                     }
 
                     marks.Add(new ChunkMark(buffer, starts));
+
+                    // The mark, then its starts behind their array's header.
+                    held += Unsafe.SizeOf<ChunkMark>() + 24 + (starts.Length * (long)sizeof(long));
                 }
 
                 chunks[i] = new ChunkGeometry(tree, markCount == 0 ? [] : [.. marks]);
             }
 
-            return reader.End ? new ColumnMarks((int)granuleRows, chunks) : null;
+            return reader.End ? new ColumnMarks((int)granuleRows, chunks) { Bytes = held } : null;
         }
         catch (Exception malformed) when (malformed is VortexFormatException or OverflowException)
         {

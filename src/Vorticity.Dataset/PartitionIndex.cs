@@ -248,6 +248,21 @@ internal sealed class PartitionIndex
             return lo - 1;
         }
 
+        /// <summary>Adds to <paramref name="into"/> the pages that may hold <paramref name="hashes"/>, whole hashes, ascending: each once, in their order.</summary>
+        internal void PagesOf(ReadOnlySpan<ulong> hashes, List<Page> into)
+        {
+            int last = -1;
+            foreach (ulong hash in hashes)
+            {
+                int at = PageOf(hash);
+                if (at > last)
+                {
+                    into.Add(pages[at]);
+                    last = at;
+                }
+            }
+        }
+
         /// <summary>
         /// Where each stride of the postings of <paramref name="page"/>, the bytes of <paramref name="at"/>, starts: the hash
         /// of the posting before its first, the page's first hash for the first. A lookup that holds them begins at the stride

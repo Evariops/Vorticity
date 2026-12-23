@@ -200,9 +200,10 @@ internal abstract class LayoutReader
     /// <param name="context">The scan context.</param>
     /// <returns>The child's canonical node index.</returns>
     /// <remarks>
-    /// For the two readers that re-partition or wrap a column without changing what it holds: a
-    /// chunked layout's children are ranges of its rows and a zoned layout's data child is the
-    /// column itself, so a predicate pushed at the parent is still about what the child produces.
+    /// For the readers that re-partition or wrap a column without changing what it holds: a chunked
+    /// layout's children are ranges of its rows, and the data child of a zoned layout or of a legacy
+    /// statistics layout is the column itself, so a predicate pushed at the parent is still about
+    /// what the child produces.
     /// </remarks>
     protected static int ExecuteRowChild(
         in LayoutNode child, RowRange rows, in FieldMask fields, ScanContext context) =>

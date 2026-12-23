@@ -35,6 +35,7 @@ Vorticity.Tests.Indexes.BloomKernelTests
 Vorticity.Tests.Layouts.WindowedChunkTests
 Vorticity.Tests.Scan.BlockPruningDecodeTests
 Vorticity.Tests.Writing.AlpEncoderTests
+Vorticity.Tests.Writing.AlpExponentSearchTests
 Vorticity.Tests.Writing.AlpRdEncoderTests
 Vorticity.Tests.Writing.BlockStatsTests
 Vorticity.Tests.Writing.DateTimePartsPlanTests

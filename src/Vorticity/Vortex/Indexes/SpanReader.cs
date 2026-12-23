@@ -400,7 +400,10 @@ internal sealed class SpanReader : IDisposable
         /// <summary>The chunk's tree, for granules.</summary>
         internal ReadOnlyMemory<byte> Tree { get; init; }
 
-        /// <summary>The chunk's region of buffers, in the batch's arena, zeroed, for granules.</summary>
+        /// <summary>
+        /// The chunk's region of buffers, in the batch's arena, for granules: the bytes past its ranges hold whatever the arena
+        /// gave them.
+        /// </summary>
         internal VortexBuffer Region { get; init; }
 
         /// <summary>
@@ -501,13 +504,14 @@ internal sealed class SpanReader : IDisposable
 
         ChunkGeometry geometry = marks.Chunks[chunk.Ordinal];
         (long Start, long Length)[] layout = granules.LayoutOf(geometry.Tree.Span, out _, out long regionLength);
-        if (regionLength > chunk.Length || regionLength <= 0)
+        // A region past what one buffer holds, of a chunk of up to 4 GiB, is read whole as the chunk.
+        if (regionLength <= 0 || regionLength > chunk.Length || regionLength > Array.MaxLength)
         {
             return null;
         }
 
-        VortexBuffer region = context.Canonical.Allocate(checked((int)regionLength), 1 << chunk.AlignmentExponent, out _);
-        context.Decode.LoadBlob(geometry.Tree.Span, region);
+        // The plan is made on the tree alone: a chunk it leaves to be read whole takes no region.
+        context.Decode.LoadLayout(geometry.Tree.Span);
         ArrayNode root = context.Nodes.Root;
         int start = (int)(from - chunk.FirstRow);
         int count = (int)(to - from);
@@ -518,6 +522,9 @@ internal sealed class SpanReader : IDisposable
             return null;
         }
 
+        // Its holes are not cleared: the plan holds every byte the decode of the span's rows reads, since it keeps only an
+        // encoding that decodes a range of its rows and follows it to each buffer, and the rest of the region is not read.
+        VortexBuffer region = context.Canonical.AllocateUninitialized((int)regionLength, 1 << chunk.AlignmentExponent, out _);
         (long Start, long End)[] ranges = [.. granules.Ranges];
         int[] slots = new int[ranges.Length];
         for (int r = 0; r < ranges.Length; r++)

@@ -57,20 +57,24 @@ internal static class StoreRows
 
             case FixedListStore list when list.Elements is FixedStore elements:
             {
+                // The elements whole, with their validity; then the null rows' zeroed, and the rows' validity taken at once.
                 int size = list.Size;
-                int width = elements.Width;
-                ReadOnlySpan<byte> values = ColumnData.Values(arena, EncodedForms.Canonical(arena, arena.GetNode(node).ElementsIndex));
-                for (int row = 0; row < rows; row++)
+                int first = list.Count;
+                int start = elements.Count;
+                int inner = EncodedForms.Canonical(arena, arena.GetNode(node).ElementsIndex);
+                AppendFixed(elements, arena, inner, checked(rows * size), ArenaWords.Validity(arena, inner));
+                list.Count += rows;
+                if (!valid.IsEmpty)
                 {
-                    if (!IsValid(valid, row))
+                    for (int row = 0; row < rows; row++)
                     {
-                        list.AppendNull();
+                        if (!IsValid(valid, row))
+                        {
+                            elements.Zero(start + (row * size), size);
+                        }
                     }
-                    else
-                    {
-                        elements.AppendBytes(values.Slice(row * size * width, size * width));
-                        list.Count++;
-                    }
+
+                    list.AppendedValidity(first, valid, rows);
                 }
 
                 return;

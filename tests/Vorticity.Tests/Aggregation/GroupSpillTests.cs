@@ -743,6 +743,46 @@ public sealed partial class GroupSpillTests
         }
     }
 
+    /// <summary>
+    /// A window past a filter and an order whose first column ties most groups: each part spilled gives the sort the groups
+    /// the window reaches alone, and the answer is the one of every group sorted, ties broken by the key across the parts.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task AWindowOnSpilledGroupsSortsTheGroupsItReachesAlone(int degree)
+    {
+        (string path, _) = await Fixture.Async;
+        NameTotal[] kept = [.. (await NameTotalsAsync()).Values.Where(t => t.Count > 1)];
+        NameTotal[] expected = [.. kept.OrderBy(t => t.Count).ThenBy(t => t.Name, StringComparer.Ordinal).Skip(25).Take(100)];
+        string scratch = TestScratch.Create("vorticity-group-spill-");
+        try
+        {
+            long result = await NamesPeakAsync(path);
+            QueryMemoryBudget budget = new QueryMemoryBudget(result / 10);
+            await using VortexSession session = Session(degree, budget, scratch);
+            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+            Vorticity.Aggregation ordered = file.Scan<Row>().GroupBy(r => r.Name)
+                .Where(g => g.Count() > 1).OrderBy(g => g.Count()).Skip(25).Take(100)
+                .Select(g => (g.Key, g.Count(), g.Sum(x => x.Value)));
+            List<NameTotal> read = [];
+            await foreach (NameTotal total in ordered.As<NameTotal>().ToRecordsAsync(Ct))
+            {
+                read.Add(total);
+            }
+
+            Assert.Equal(expected, read);
+            Assert.True(ordered.Plan.LastRun!.SpilledRuns > 0, "no run written");
+            Assert.InRange(ordered.Plan.LastSortedGroups, 125, kept.Length / 4);
+            Assert.Equal(0, budget.ReservedBytes);
+            Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
+        }
+        finally
+        {
+            Directory.Delete(scratch, recursive: true);
+        }
+    }
+
     [Theory]
     [InlineData(1)]
     [InlineData(14)]

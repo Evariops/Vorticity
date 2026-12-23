@@ -79,17 +79,17 @@ internal sealed class PartitionLocates
         filter switch
         {
             ComparisonExpr { Op: ComparisonOp.Equal } equal when Place(equal.Field, schema, columns) is int at =>
-                Add([equal.Value], schema.GetField(columns[at]), sought[at]),
-            InExpr set when Place(set.Field, schema, columns) is int at => Add(set.Literals, schema.GetField(columns[at]), sought[at]),
+                Add(CountsAnswer.ValuesOf([equal.Value], schema.GetField(columns[at])), sought[at]),
+            InExpr set when Place(set.Field, schema, columns) is int at => Add(CountsAnswer.ValuesOf(set, schema.GetField(columns[at])), sought[at]),
             StringMatchExpr { Op: StringMatchOp.StartsWith } prefix => Place(prefix.Field, schema, columns) is null,
             LogicalExpr logical => Seek(logical.Left, schema, columns, sought) && Seek(logical.Right, schema, columns, sought),
             _ => true,
         };
 
-    /// <summary>Adds the hashes of the bytes the column's sheet keeps <paramref name="literals"/> by; false when one cannot be told.</summary>
-    private static bool Add(FilterLiteral[] literals, DType dtype, List<ulong> into)
+    /// <summary>Adds the hashes of <paramref name="values"/>, the bytes the column's sheet keeps them by; false when one cannot be told, <paramref name="values"/> null.</summary>
+    private static bool Add(List<byte[]>? values, List<ulong> into)
     {
-        if (CountsAnswer.ValuesOf(literals, dtype) is not { } values)
+        if (values is null)
         {
             return false;
         }
@@ -194,8 +194,8 @@ internal sealed class PartitionLocates
 
     /// <summary>
     /// The index of <paramref name="partition"/>, its directory and where the values sought lie, by column and object rank:
-    /// the pages they lie in read once each, in one request a page, each against its checksum; null when the partition keeps
-    /// no index.
+    /// the pages they lie in read once each, those of every column together (<see cref="PartitionPostings.OpenedIndex.Seek"/>),
+    /// each against its checksum; null when the partition keeps no index.
     /// </summary>
     private async Task<Partition?> LoadAsync(byte[] partition, CancellationToken cancellationToken)
     {
@@ -210,11 +210,20 @@ internal sealed class PartitionLocates
         {
             PartitionIndex index = opened.Index;
             Column?[] columns = new Column?[_fields.Length];
+            PartitionIndex.Entry?[] entries = new PartitionIndex.Entry?[_fields.Length];
+            List<PartitionIndex.Page> pages = [];
+            for (int c = 0; c < entries.Length; c++)
+            {
+                entries[c] = index.Of(_version.Schema.Columns[_fields[c]].Name, PartitionIndex.EntryKind.Locate);
+                entries[c]?.PagesOf(_hashes[c], pages);
+            }
+
+            opened.Seek(pages);
             List<(int Rank, uint Block)> found = [];
             List<Spot> spots = [];
             for (int c = 0; c < columns.Length; c++)
             {
-                if (index.Of(_version.Schema.Columns[_fields[c]].Name, PartitionIndex.EntryKind.Locate) is not { } located)
+                if (entries[c] is not { } located)
                 {
                     continue;
                 }

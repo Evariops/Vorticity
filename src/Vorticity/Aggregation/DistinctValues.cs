@@ -144,6 +144,10 @@ internal sealed class DistinctValues<TValue>
     {
         long added = other._zero && !_zero ? 1 : 0;
         _zero |= other._zero;
+
+        // The other's slots come in the order of the hashes, which these slots take their homes from too: into fewer slots,
+        // its first values all fell in the first run, walked by each value after them.
+        Reserve(Math.Max(_count, other._count));
         foreach (TValue value in other._slots)
         {
             if (!IsFree(value) && Insert(value, HashOf(value)))

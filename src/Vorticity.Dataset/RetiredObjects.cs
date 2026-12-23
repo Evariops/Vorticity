@@ -20,8 +20,9 @@ namespace Vorticity.Dataset;
 /// little later than a vacuum's would, never sooner.
 /// </para>
 /// <para>
-/// A delete that fails leaves the objects noted, for the next turn or the vacuum. A store under a retention lock deletes
-/// nothing before its lock lets go, which the vacuum knows how to wait for: a handle on a locked store notes nothing.
+/// A delete that fails or is called off leaves the objects noted, for the next turn or the vacuum. A store under a
+/// retention lock deletes nothing before its lock lets go, which the vacuum knows how to wait for: a handle on a locked
+/// store notes nothing.
 /// </para>
 /// </remarks>
 internal sealed class RetiredObjects
@@ -30,7 +31,9 @@ internal sealed class RetiredObjects
     private const int DeleteBatch = 1_000;
 
     private readonly Lock _gate = new Lock();
-    private readonly Queue<(ulong Version, DateTimeOffset At, string[] Keys)> _noted = new();
+
+    // In the order the commits came, but for what a turn could not delete, which stands first: past the retention already.
+    private readonly List<(ulong Version, DateTimeOffset At, string[] Keys)> _noted = [];
     private int _deleting;
 
     /// <summary>The objects noted and not deleted yet.</summary>
@@ -69,7 +72,7 @@ internal sealed class RetiredObjects
 
         lock (_gate)
         {
-            _noted.Enqueue((version, at, keys));
+            _noted.Add((version, at, keys));
         }
     }
 
@@ -89,48 +92,82 @@ internal sealed class RetiredObjects
         try
         {
             TimeSpan window = DatasetVacuum.WindowOf(retention);
-            List<string> due = [];
+            List<(ulong Version, DateTimeOffset At, string[] Keys)> due;
             lock (_gate)
             {
-                // In the order the commits came: the first not due stops the turn, the later ones being younger.
-                while (_noted.TryPeek(out (ulong Version, DateTimeOffset At, string[] Keys) noted)
-                    && now - noted.At >= window
-                    && latest >= noted.Version
-                    && latest - noted.Version + 1 > (ulong)Math.Max(0, retention.Versions))
+                // The first not due stops the turn, the later ones being younger.
+                int count = 0;
+                while (count < _noted.Count
+                    && now - _noted[count].At >= window
+                    && latest >= _noted[count].Version
+                    && latest - _noted[count].Version + 1 > (ulong)Math.Max(0, retention.Versions))
                 {
-                    _noted.Dequeue();
-                    due.AddRange(noted.Keys);
+                    count++;
                 }
+
+                due = _noted.GetRange(0, count);
+                _noted.RemoveRange(0, count);
+            }
+
+            List<string> keys = [];
+            foreach ((_, _, string[] noted) in due)
+            {
+                keys.AddRange(noted);
             }
 
             int deleted = 0;
-            for (int from = 0; from < due.Count; from += DeleteBatch)
+            try
             {
-                List<string> batch = due.GetRange(from, Math.Min(DeleteBatch, due.Count - from));
-                try
+                while (deleted < keys.Count)
                 {
+                    List<string> batch = keys.GetRange(deleted, Math.Min(DeleteBatch, keys.Count - deleted));
                     await store.DeleteAsync(batch, cancellationToken).ConfigureAwait(false);
                     deleted += batch.Count;
                 }
-                catch (Exception failure) when (failure is not OperationCanceledException)
+            }
+            catch (Exception failure) when (failure is not OperationCanceledException)
+            {
+                LastFailure = failure;
+            }
+            finally
+            {
+                Interlocked.Add(ref _deleted, deleted);
+                if (deleted < keys.Count)
                 {
-                    // Left noted for the next turn; the vacuum takes them otherwise.
-                    LastFailure = failure;
+                    // Noted again before what is not due yet, so that the next turn takes them, whether the store refused the
+                    // batch or the turn was called off; the vacuum takes them otherwise. The batch that failed stands after
+                    // those never asked for: one the store always refuses does not keep the others from going.
+                    int failed = Math.Min(DeleteBatch, keys.Count - deleted);
                     lock (_gate)
                     {
-                        _noted.Enqueue((1, DateTimeOffset.MinValue, [.. due.GetRange(from, due.Count - from)]));
+                        _noted.InsertRange(0, [.. Slice(due, deleted + failed, keys.Count), .. Slice(due, deleted, deleted + failed)]);
                     }
-
-                    break;
                 }
             }
 
-            Interlocked.Add(ref _deleted, deleted);
             return deleted;
         }
         finally
         {
             Volatile.Write(ref _deleting, 0);
+        }
+    }
+
+    /// <summary>The keys <paramref name="from"/> to <paramref name="to"/> of <paramref name="notes"/> laid end to end, each under the commit that took it out.</summary>
+    private static IEnumerable<(ulong Version, DateTimeOffset At, string[] Keys)> Slice(
+        List<(ulong Version, DateTimeOffset At, string[] Keys)> notes, int from, int to)
+    {
+        int start = 0;
+        foreach ((ulong version, DateTimeOffset at, string[] keys) in notes)
+        {
+            int first = Math.Max(from - start, 0);
+            int last = Math.Min(to - start, keys.Length);
+            if (first < last)
+            {
+                yield return (version, at, keys[first..last]);
+            }
+
+            start += keys.Length;
         }
     }
 }

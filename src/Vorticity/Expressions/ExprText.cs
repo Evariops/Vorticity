@@ -932,12 +932,14 @@ internal static class ExprText
     /// The field the last predicate of <paramref name="text"/> names, for the hole that follows it: its
     /// column path, and when it is a path of a variant column its steps and its read, null when none is written.
     /// </summary>
-    internal static (string[] Names, VariantStep[] Steps, VariantRead? Read)? LastPath(string text)
+    /// <param name="text">The filter, up to the hole.</param>
+    /// <param name="parameters">What its <c>?N</c> stand for, the holes before this one; null for a text that has none.</param>
+    internal static (string[] Names, VariantStep[] Steps, VariantRead? Read)? LastPath(string text, IReadOnlyList<FilterLiteral>? parameters = null)
     {
         List<Token> tokens;
         try
         {
-            tokens = Tokenize(text, []);
+            tokens = Tokenize(text, parameters);
         }
         catch (FormatException)
         {
@@ -950,6 +952,12 @@ internal static class ExprText
             || (tokens[at].Kind == TokenKind.Symbol && tokens[at].Text is "(" or ",")))
         {
             at--;
+        }
+
+        // `has token` is passed as a pair, right before the hole: alone, `has` and `token` are names a column may bear.
+        if (at >= 1 && IsWord(tokens, at - 1, "has") && IsWord(tokens, at, "token"))
+        {
+            at -= 2;
         }
 
         while (at >= 0 && (tokens[at].Kind == TokenKind.Symbol && tokens[at].Text is "=" or "==" or "!=" or "<>" or "<" or "<=" or ">" or ">="

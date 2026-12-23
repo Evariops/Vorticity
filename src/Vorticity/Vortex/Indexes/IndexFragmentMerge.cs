@@ -6,12 +6,12 @@ namespace Vorticity.Indexes;
 /// <summary>
 /// Adds index fragments to the directory a file names, so that pruners and key sources read one
 /// directory however it was assembled. Where an entry goes is decided by its identity -- its kind,
-/// its column, its block length and its options byte for byte. The file's own entry of an identity
-/// already covers everything the file holds, so a fragment repeating it adds nothing; the same
-/// identity across fragments is one index over several block ranges and its runs join when their
-/// blocks are disjoint; an overlap is left out, since a key walk over both would meet the same keys
-/// twice. Nothing here fails the open: a fragment or an entry that does not fit is left out with
-/// its reason, and the scan runs without it.
+/// its column, the key of a variant column and the class it is read as, its block length and its
+/// options byte for byte. The file's own entry of an identity already covers everything the file
+/// holds, so a fragment repeating it adds nothing; the same identity across fragments is one index
+/// over several block ranges and its runs join when their blocks are disjoint; an overlap is left
+/// out, since a key walk over both would meet the same keys twice. Nothing here fails the open: a
+/// fragment or an entry that does not fit is left out with its reason, and the scan runs without it.
 /// </summary>
 internal static class IndexFragmentMerge
 {
@@ -97,6 +97,7 @@ internal static class IndexFragmentMerge
             if (string.Equals(entry.Kind, wanted.Kind, StringComparison.Ordinal)
                 && entry.BlockLength == wanted.BlockLength
                 && Same(entry.ColumnPath, wanted.ColumnPath)
+                && Writing.IndexWriter.SameKey(entry, wanted)
                 && entry.Options.AsSpan().SequenceEqual(wanted.Options))
             {
                 return i;

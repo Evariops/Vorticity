@@ -92,8 +92,11 @@ public sealed partial class VortexFileWriter
         int degree = Math.Max(1, Session.Options.MaxDegreeOfParallelism);
         int block = _blockRows > 0 ? _blockRows : VortexWriteOptions.Default.BlockRows;
 
-        // Whole blocks a part, as many parts as lanes at least for a long array, a block at least for a short one.
-        int per = Math.Max(block, (int)Math.Min(int.MaxValue, (records.Length / Math.Max(1, degree * 2) + block - 1) / block * block));
+        // Whole blocks a part, a block at least, and two parts a lane at most, the parts a writer holds open at once: a
+        // share rounded down left one part more, which waited for a place none of the others gives back before it is made.
+        long shares = 2L * degree;
+        long share = (records.Length + shares - 1) / shares;
+        int per = (int)Math.Min(int.MaxValue, Math.Max(block, (share + block - 1) / block * block));
         if (degree == 1 || records.Length <= per)
         {
             await WriteAsync(records.Span, cancellationToken).ConfigureAwait(false);

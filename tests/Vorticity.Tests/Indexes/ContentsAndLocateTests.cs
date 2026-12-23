@@ -1,9 +1,11 @@
 // An object's synopsis regions found by their column through the table made at the first lookup, as a scan of the list
 // finds them: the first of a column wins, a column with none and one past every listed column have none. And a value's
 // granules or-ed into a map from where the index keeps them, as a list or as a map of any length, against the granules
-// drawn: every value's, in maps of several sizes around the vectors' width.
+// drawn: every value's, in maps of several sizes around the vectors' width. And the values themselves, found one by one
+// and by a prefix, against a walk of them.
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Vorticity.Indexes;
 using Vorticity.Types.Variants;
 using Xunit;
@@ -150,6 +152,84 @@ public sealed class ContentsAndLocateTests
                 Assert.True(expected[v].Contains(g) == set, $"value {v}, granule {g} of {granuleCount}: {set}");
             }
         }
+    }
+
+    /// <summary>
+    /// Values that share all or part of the ones before them, the empty one and some that are the start of others among
+    /// them: each is found at its place, one beside them at none, and a prefix finds the range a walk of them does.
+    /// </summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(7)]
+    [InlineData(8)]
+    [InlineData(9)]
+    [InlineData(16)]
+    [InlineData(1_003)]
+    public void ValuesAndPrefixesAreFoundWhereAWalkFindsThem(int count)
+    {
+        Random random = new Random(count);
+        for (int round = 0; round < 20; round++)
+        {
+            SortedSet<byte[]> distinct = new SortedSet<byte[]>(Comparer<byte[]>.Create(static (a, b) => a.AsSpan().SequenceCompareTo(b)));
+            while (distinct.Count < count)
+            {
+                distinct.Add(Drawn(random));
+            }
+
+            byte[][] values = [.. distinct];
+            byte[] region = ColumnLocate.ToBytes(64, 16, new ArrayValues(values), [.. Enumerable.Range(0, count + 1)], new int[count], most: 4);
+            ColumnLocate locate = ColumnLocate.From(region) ?? throw new InvalidOperationException("The index does not read back.");
+            Assert.Equal(count, locate.Count);
+            int place = 0;
+            foreach (ReadOnlySpan<byte> value in locate.Values)
+            {
+                Assert.Equal(values[place++], value);
+            }
+
+            Assert.Equal(count, place);
+            for (int v = 0; v < count; v++)
+            {
+                Assert.Equal(v, locate.Find(values[v]));
+            }
+
+            for (int i = 0; i < 200; i++)
+            {
+                byte[] sought = Drawn(random);
+                Assert.Equal(Array.FindIndex(values, value => value.AsSpan().SequenceEqual(sought)), locate.Find(sought));
+                (int first, int end) = locate.Prefixed(sought);
+                Assert.Equal(values.Count(value => value.AsSpan().StartsWith(sought)), end - first);
+                Assert.All(values[first..end], value => Assert.True(value.AsSpan().StartsWith(sought)));
+            }
+        }
+
+        // Few letters and a long run of one of them, so that values share much and start one another.
+        static byte[] Drawn(Random random)
+        {
+            byte[] value = new byte[random.Next(12)];
+            for (int i = 0; i < value.Length; i++)
+            {
+                value[i] = random.Next(4) == 0 ? (byte)random.Next(256) : (byte)'a';
+            }
+
+            return value;
+        }
+    }
+
+    /// <summary>
+    /// An index whose values do not ascend, or that shares more with the value before than it says, reads as none: a search
+    /// goes by both.
+    /// </summary>
+    [Theory]
+    [InlineData((byte)1, (byte)'c', true)]
+    [InlineData((byte)1, (byte)'b', false)]
+    [InlineData((byte)1, (byte)'a', false)]
+    [InlineData((byte)3, (byte)'c', false)]
+    public void AnIndexOutOfOrderReadsAsNone(byte shared, byte next, bool reads)
+    {
+        // The version, 64 rows in granules of 16, two values: "ab", then one of `shared` bytes of it and another, each in granule 0.
+        byte[] region = [1, 64, 16, 2, 0, 2, (byte)'a', (byte)'b', 5, 0, shared, 1, next, 5, 0];
+        Assert.Equal(reads, ColumnLocate.From(region) is not null);
     }
 
     private static IndexSegment Region(int at) => new IndexSegment((ulong)at * 4096, 4096, 0);

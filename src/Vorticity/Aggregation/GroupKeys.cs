@@ -194,6 +194,18 @@ internal abstract class GroupKeys
     internal virtual bool NumberWhole(long groupBytes) => false;
 
     /// <summary>
+    /// For an index that numbers its groups by value as they come, between two batches: numbers its span
+    /// whole from then on, as <see cref="NumberWhole"/> does from the start. Each group's new number is in
+    /// <paramref name="numbers"/>, a block of the pool the caller gives back once it moved the groups'
+    /// states. False, nothing changed, for any other index.
+    /// </summary>
+    internal virtual bool TryNumberDense(out Block<int> numbers)
+    {
+        numbers = default;
+        return false;
+    }
+
+    /// <summary>
     /// The groups an index that numbered its span whole keeps once the rows are folded, the values no
     /// row met left out: the first <paramref name="count"/> of a block of the pool, which the caller
     /// gives back (<see cref="Blocks.Return{T}(Block{T})"/>); the default when it keeps them all. It
@@ -719,10 +731,14 @@ internal sealed class FixedKeys<TValue> : GroupKeys
     private readonly int[]? _mapSlots;
     private readonly long[]? _mapPages;
 
-    // A paged core's part numbered whole: a bit a number, set once an entry met its value, where a group's
-    // number is its group and needs no table; null before NumberWhole, and once the part's unmet values are
-    // dropped, when its keys are final.
+    // A span numbered whole with no table of groups, a paged core's part's (NumberWhole) or a lane's
+    // (TryNumberDense): a bit a number, set once a row or an entry met its value, where a value's number is its
+    // group; null before, and once the unmet values are dropped, when a part's keys are final.
     private Block<ulong> _metBits;
+
+    // The groups a lane's span numbered whole kept, in the order of their values, ahead of any other: the pages of
+    // the table of groups they had none of are made from them, each at the first value looked up in it (Page).
+    private int _ranked;
 
     // Every key a group of its own, no table looked up (Appending); the account a sub-table's blocks are rented under (ForTable).
     private readonly bool _appending;
@@ -1405,7 +1421,15 @@ internal sealed class FixedKeys<TValue> : GroupKeys
             }
 
             int missed = 0;
-            if (_unmet == 0)
+            if (!_metBits.IsDefault)
+            {
+                missed = Numbers(values, groups, min, span);
+                if (_unmet > 0)
+                {
+                    MeetBits(groups, validity, start);
+                }
+            }
+            else if (_unmet == 0)
             {
                 missed = Numbers(values, groups, min, span);
             }
@@ -1497,6 +1521,11 @@ internal sealed class FixedKeys<TValue> : GroupKeys
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private int Numbered(TValue value, ulong number)
     {
+        if (!_metBits.IsDefault)
+        {
+            return MeetBit(number);
+        }
+
         int at = (int)(number >> PageBits);
         byte[] slab = _pages![at];
         if (slab == Unmet)
@@ -1564,6 +1593,76 @@ internal sealed class FixedKeys<TValue> : GroupKeys
 
         Count = span;
         _unmet = span;
+        return true;
+    }
+
+    /// <summary>
+    /// Numbers the span whole once groups are made: each value its number, met when a group holds it, then
+    /// the null's group and the values past the bounds in the order they came. From then on a row's group is
+    /// its value less the least, and a bit set tells its value met: the table of groups, a miss of the cache
+    /// a row before the record's own, goes back to the pool, no key is appended, and no table of states
+    /// grows and is copied.
+    /// </summary>
+    internal override bool TryNumberDense(out Block<int> numbers)
+    {
+        numbers = default;
+        if (_pages is null || _mapSlots is not null || _sorted || _appending || _unmet >= 0 || !_metBits.IsDefault || _span >= int.MaxValue / 2)
+        {
+            return false;
+        }
+
+        int span = (int)_span;
+        int groups = Count;
+        numbers = Buffers.Blocks.Rent<int>(Math.Max(1, groups));
+        int next = span;
+        for (int g = 0; g < groups; g++)
+        {
+            numbers[g] = g != _null && DirectSlot(_keys[g], out ulong number) ? (int)number : next++;
+        }
+
+        // The pages first, which nothing reads any more, then room for one group past the span at least: a null's would
+        // double the array for itself.
+        ReleasePages();
+        Block<TValue> keys = _account.Rent<TValue>(Math.Max(next, span + 1), zeroed: false);
+        for (int number = 0; number < span; number++)
+        {
+            keys[number] = FromInteger(ValueOf((ulong)number));
+        }
+
+        // The groups past the span are in the index, unless the null's: placed again under their new numbers.
+        if (Compact)
+        {
+            _wide.Clear(0);
+        }
+        else
+        {
+            _index.Clear(0);
+        }
+
+        _ranked = 0;
+        _metBits = _account.Rent<ulong>((span + 63) >> 6, zeroed: true);
+        for (int g = 0; g < groups; g++)
+        {
+            int number = numbers[g];
+            if (number < span)
+            {
+                _metBits[number >> 6] |= 1UL << number;
+                continue;
+            }
+
+            keys[number] = _keys[g];
+            if (g != _null)
+            {
+                GetOrAdd(_keys[g], number);
+            }
+        }
+
+        _null = _null < 0 ? -1 : numbers[_null];
+        _account.Return(_keys);
+        _keys = keys;
+        Count = next;
+        _unmet = span - (groups - (next - span));
+        Renumbered();
         return true;
     }
 
@@ -1880,9 +1979,40 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         }
 
         int start = _slabUsed++ << PageBits;
-        SlabNumbers(_slab).Slice(start, 1 << PageBits).Fill(-1);
+        Span<int> numbers = SlabNumbers(_slab).Slice(start, 1 << PageBits);
+        numbers.Fill(-1);
+        if (_ranked > 0)
+        {
+            Rank(at, numbers);
+        }
+
         _pageStarts![at] = start;
         return _pages![at] = _slab;
+    }
+
+    /// <summary>Writes into <paramref name="numbers"/>, page <paramref name="at"/>, the groups of its values among those kept in order (<see cref="_ranked"/>).</summary>
+    private void Rank(int at, Span<int> numbers)
+    {
+        long first = (long)at << PageBits;
+        int low = 0;
+        int high = _ranked;
+        while (low < high)
+        {
+            int middle = (low + high) >>> 1;
+            if (Integer(_keys[middle]) - _directMin < first)
+            {
+                low = middle + 1;
+            }
+            else
+            {
+                high = middle;
+            }
+        }
+
+        for (; low < _ranked && Integer(_keys[low]) - _directMin - first is long number && number < numbers.Length; low++)
+        {
+            numbers[(int)number] = low;
+        }
     }
 
     internal override (int Set, int Bins, int Values)? Spread(CanonicalArena arena, ReadOnlySpan<int> nodes, int rows, ReadOnlySpan<ulong> selection, ulong least, Span<ulong> map)
@@ -2077,8 +2207,13 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         Scratch.Return(ref _values);
         _entries.Release();
         ReleaseCodes();
+        ReleasePages();
+        _ranked = 0;
+    }
 
-        // The slabs of the pages of a key numbered by value, each given once, by the page that starts it.
+    /// <summary>The slabs of the pages of a key numbered by value given back, each once, by the page that starts it: every page unmet.</summary>
+    private void ReleasePages()
+    {
         if (_pages is not null)
         {
             for (int at = 0; at < _pages.Length; at++)
@@ -2205,6 +2340,9 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         // The table of groups forgets every group's number, then learns the kept ones' new ones; a
         // value it holds is in no index. A span numbered whole is numbered as values come from then on.
         _unmet = -1;
+        _ranked = 0;
+        _account.Return(_metBits);
+        _metBits = default;
         for (int g = 0; g < Count; g++)
         {
             if (g == _null || !DirectSlot(_keys[g], out ulong number))
@@ -2245,8 +2383,15 @@ internal sealed class FixedKeys<TValue> : GroupKeys
 
             if (DirectSlot(_keys[i], out ulong number))
             {
+                // A span numbered whole with no table of groups had none of its pages.
                 int page = (int)(number >> PageBits);
-                SlabNumbers(_pages![page])[_pageStarts![page] + ((int)number & PageMask)] = i;
+                byte[] slab = _pages![page];
+                if (slab == Unmet)
+                {
+                    slab = Page(page);
+                }
+
+                SlabNumbers(slab)[_pageStarts![page] + ((int)number & PageMask)] = i;
             }
             else
             {
@@ -2273,9 +2418,11 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         _numbered = false;
         int span = (int)_span;
         int rank = 0;
-        if (!_metBits.IsDefault)
+        bool paged = _metBits.IsDefault;
+        if (!paged)
         {
-            // A paged core's part: no table of groups to follow the keep, its keys final from now on.
+            // No table of groups to follow the keep: a paged core's part's keys are final from now on, and a lane's
+            // pages are made from the kept groups, whose keys ascend, should a value be looked up again.
             while (rank < groups.Length && groups[rank] < span)
             {
                 rank++;
@@ -2283,9 +2430,10 @@ internal sealed class FixedKeys<TValue> : GroupKeys
 
             _account.Return(_metBits);
             _metBits = default;
+            _ranked = _mapSlots is null ? rank : 0;
         }
 
-        for (int at = 0; _mapSlots is null && at < _pages!.Length; at++)
+        for (int at = 0; paged && at < _pages!.Length; at++)
         {
             byte[] slab = _pages[at];
             if (slab == Unmet)
@@ -2531,7 +2679,7 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         }
     }
 
-    /// <summary>The group of a number in a paged core's part numbered whole: the number itself, its bit set, counted met the first time.</summary>
+    /// <summary>The group of a number in a span numbered whole with no table of groups: the number itself, its bit set, counted met the first time.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private int MeetBit(ulong number)
     {
@@ -2539,6 +2687,27 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         _unmet -= (int)((~word >> (int)number) & 1);
         word |= 1UL << (int)number;
         return (int)number;
+    }
+
+    /// <summary>Sets the bits of a chunk's groups, from row <paramref name="start"/>: a null's and a value's past the bounds are left to the lookup.</summary>
+    private void MeetBits(ReadOnlySpan<int> groups, ReadOnlySpan<ulong> validity, int start)
+    {
+        ref ulong bits = ref _metBits.GetReference();
+        int met = 0;
+        for (int i = 0; i < groups.Length; i++)
+        {
+            int number = groups[i];
+            if (number < 0 || !StorageValues.IsValid(validity, start + i))
+            {
+                continue;
+            }
+
+            ref ulong word = ref Unsafe.Add(ref bits, (nint)((uint)number >> 6));
+            met += (int)((~word >> number) & 1);
+            word |= 1UL << number;
+        }
+
+        _unmet -= met;
     }
 
     /// <summary>A value looked up in a paged core's part once its unmet values are dropped, which nothing does: its keys are final.</summary>

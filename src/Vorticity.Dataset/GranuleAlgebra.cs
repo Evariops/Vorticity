@@ -29,13 +29,13 @@ internal static class GranuleAlgebra
         filter switch
         {
             ComparisonExpr { Op: ComparisonOp.Equal } equal when Located(equal.Field, schema, locateOf, pathOf, granules) is (DType dtype, IValueGranules locate) =>
-                Values([equal.Value], dtype, locate),
+                Values(CountsAnswer.ValuesOf([equal.Value], dtype), locate),
             InExpr set when Located(set.Field, schema, locateOf, pathOf, granules) is (DType dtype, IValueGranules locate) =>
-                Values(set.Literals, dtype, locate),
+                Values(CountsAnswer.ValuesOf(set, dtype), locate),
             StringMatchExpr { Op: StringMatchOp.StartsWith } prefix when Located(prefix.Field, schema, locateOf, pathOf, granules) is (_, IValueGranules locate) =>
                 Prefixed(prefix.Pattern.BytesValue, locate),
             LogicalExpr { IsAnd: true } and => Both(May(and.Left, schema, locateOf, granules, pathOf), May(and.Right, schema, locateOf, granules, pathOf)),
-            LogicalExpr or => Either(May(or.Left, schema, locateOf, granules, pathOf), May(or.Right, schema, locateOf, granules, pathOf)),
+            LogicalExpr or => May(or.Left, schema, locateOf, granules, pathOf) is { } left ? Either(left, May(or.Right, schema, locateOf, granules, pathOf)) : null,
             _ => null,
         };
 
@@ -98,10 +98,10 @@ internal static class GranuleAlgebra
     private static readonly DType Texts = Writing.IndexWriter.ClassType(ClassTypes, PathClass.String);
     private static readonly DType Integers = Writing.IndexWriter.ClassType(ClassTypes, PathClass.Integer);
 
-    /// <summary>The granules of the values <paramref name="literals"/> of a column of <paramref name="dtype"/>; null when one cannot be told.</summary>
-    private static ulong[]? Values(FilterLiteral[] literals, DType dtype, IValueGranules locate)
+    /// <summary>The granules of <paramref name="values"/>, their bytes as the column stores them; null when one cannot be told, <paramref name="values"/> null.</summary>
+    private static ulong[]? Values(List<byte[]>? values, IValueGranules locate)
     {
-        if (CountsAnswer.ValuesOf(literals, dtype) is not { } values)
+        if (values is null)
         {
             return null;
         }
@@ -138,10 +138,10 @@ internal static class GranuleAlgebra
         return left;
     }
 
-    /// <summary>The granules in either, null for every one.</summary>
-    private static ulong[]? Either(ulong[]? left, ulong[]? right)
+    /// <summary>The granules in either, null for every one, which <paramref name="left"/> does not hold.</summary>
+    private static ulong[]? Either(ulong[] left, ulong[]? right)
     {
-        if (left is null || right is null)
+        if (right is null)
         {
             return null;
         }

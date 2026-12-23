@@ -40,6 +40,9 @@ internal sealed record PartitionIndexEntry(
         return key;
     }
 
+    /// <summary>Whether an object of tree key <paramref name="objectKey"/> lies in the index's partition, which leads its objects' keys.</summary>
+    internal bool Holds(ReadOnlySpan<byte> objectKey) => objectKey.StartsWith(Partition.Span);
+
     /// <summary>Whether the index answers for the object of uid <paramref name="uid"/>.</summary>
     internal bool Covers(UInt128 uid)
     {

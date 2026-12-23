@@ -247,6 +247,29 @@ public sealed class PartsContractTests
         }
     }
 
+    /// <summary>
+    /// Records past two whole blocks a lane are cut in as many parts as the writer holds open at once: a row more than
+    /// that made one part more, which waited for a place that none of the others would give back.
+    /// </summary>
+    [Theory]
+    [InlineData(2, 32_768)]
+    [InlineData(2, 32_769)]
+    [InlineData(3, 49_153)]
+    [InlineData(8, 131_073)]
+    public async Task RecordsARowPastTheBlocksOfTheLanesAreWritten(int lanes, int count)
+    {
+        Reading[] rows = Rows(count);
+        string path = await WriteAsync(rows, lanes, chunkRows: 0, records: true).WaitAsync(TimeSpan.FromSeconds(60), Ct);
+        try
+        {
+            Assert.Equal(rows, await RowsOfAsync(path));
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
     /// <summary>A dataset's writer takes records in memory on the lanes as a file's does: its rows are the ones a span gives.</summary>
     [Fact]
     public async Task ADatasetTakesRecordsOnTheLanesAsItTakesASpan()

@@ -212,10 +212,11 @@ public sealed partial class DatasetGranuleStatsTests
                 spanned.Add(row / sources.GranuleRows);
             }
 
-            for (int place = 0; place < sources.Values.Count; place++)
+            int place = 0;
+            foreach (ReadOnlySpan<byte> value in sources.Values)
             {
-                long holding = granulesOf[Encoding.UTF8.GetString(sources.Values[place])].Count;
-                Assert.Equal(holding > most, sources.IsEverywhere(place));
+                long holding = granulesOf[Encoding.UTF8.GetString(value)].Count;
+                Assert.Equal(holding > most, sources.IsEverywhere(place++));
             }
         }
 
@@ -334,14 +335,16 @@ public sealed partial class DatasetGranuleStatsTests
             }
         }
 
-        Assert.Equal(rowsOf.Count, locate.Values.Count);
+        Assert.Equal(rowsOf.Count, locate.Count);
         Assert.Equal(stored.Length, locate.Rows);
         int listed = 0;
         int everywhere = 0;
         ulong[] bits = new ulong[(locate.Granules + 63) / 64];
-        for (int place = 0; place < locate.Values.Count; place++)
+        int place = -1;
+        foreach (ReadOnlySpan<byte> value in locate.Values)
         {
-            List<int> held = rowsOf[Convert.ToHexString(locate.Values[place])];
+            place++;
+            List<int> held = rowsOf[Convert.ToHexString(value)];
             if (locate.IsEverywhere(place))
             {
                 everywhere++;

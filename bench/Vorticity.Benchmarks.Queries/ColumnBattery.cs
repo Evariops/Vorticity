@@ -238,7 +238,7 @@ internal static class ColumnBattery
 
             foreach (Vorticity.Indexes.ColumnLocate? locate in await dataset.ReadLocatesAsync(held.Entry, all, default))
             {
-                values += locate?.Values.Count ?? 0;
+                values += locate?.Count ?? 0;
             }
 
             blocks += objectGranules;

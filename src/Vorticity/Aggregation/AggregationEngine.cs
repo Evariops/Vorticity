@@ -199,6 +199,9 @@ internal sealed class AggregationPlan
     /// <summary>The chunks the last run's top-k ranked on tasks of their own; one when it ranked its groups at once.</summary>
     internal int LastTopChunks { get; set; }
 
+    /// <summary>The groups the parts of the last run's spilled result gave to the sort of its order; zero when it sorted none in runs.</summary>
+    internal long LastSortedGroups { get; set; }
+
     /// <summary>What the plan's last run did, as the query's metrics say it (docs/design/16-queries.md §10); null before one.</summary>
     internal GroupMetrics? Metrics()
     {
@@ -1012,6 +1015,7 @@ internal sealed class AggregationPartition
         _nodes = new int[columns.Length];
         _filterOf = plan.Filters.FilterOf;
         _masks = plan.Filters.Filters.Length > 0 ? new FilterMasks(plan.Filters) : null;
+        _gathers = _masks is null && plan.Chosen.Length == 0 && !plan.Ordered;
         _window = plan.FoldWindow is int window and > 0 ? window : int.MaxValue;
 
         // Under the query's memory, the records and a key of one fixed column grow from the lane's
@@ -1900,6 +1904,8 @@ internal sealed class AggregationPartition
         // The scratch of the folds, back to the pool, which the next query's lanes take theirs from:
         // dropped, each lane of a top on 32 lanes allocated its narrowed selection anew.
         Scratch.Return(ref _narrowed);
+        Scratch.Return(ref _keptRows);
+        Scratch.Return(ref _gatheredFrom);
         Scratch.Return(ref _componentOf);
         Scratch.Return(ref _componentRows);
         Scratch.Return(ref _followMap);
@@ -2584,6 +2590,92 @@ internal sealed class AggregationPartition
     private bool _wholeJudged;
 
     /// <summary>
+    /// The rows the partition will fold, every one of the source's, when it is a lane alone with no filter and may number
+    /// whole a span past the private cache (<see cref="NumberDense"/>); -1 for never.
+    /// </summary>
+    internal long DenseRows { get; init; } = -1;
+
+    // Whether the partition judged whether its key's span is dense enough to be numbered whole.
+    private bool _denseJudged;
+
+    /// <summary>Whether the first rows had the partition number whole a span past the private cache.</summary>
+    internal bool NumberedDense { get; private set; }
+
+    /// <summary>
+    /// The share of its key's span, one row in so many values, a lane alone judges its density by, <see cref="JudgedRows"/>
+    /// rows at least: were every value it will ever meet among them, the states of the span would be sixteen times theirs.
+    /// </summary>
+    private const int DenseJudgedShare = 16;
+
+    /// <summary>
+    /// The share of a span its rows must be expected to meet for it to be numbered whole: what as many uniform rows as
+    /// values meet, 63 %, and a little less, so that the states of the values never met stay fewer than the others'.
+    /// </summary>
+    private const double MetShare = 0.6;
+
+    /// <summary>
+    /// Numbers whole the span of a key numbered by value, once the first rows say that most of its values will be met: past
+    /// the private cache, a row otherwise misses it twice, for its number in the table of groups and for its record, and the
+    /// tables of keys and states double as groups come, each time copied. Judged on the values the rows met, not on the span
+    /// and the rows alone: ten thousand identifiers spread over ten million values would take the states of ten million.
+    /// </summary>
+    /// <remarks>
+    /// Only where <see cref="GroupKeys.NumberWhole"/> could: the groups' states in their records, no top, core nor component. Every row
+    /// is to be folded and one lane folds them, so that the values met by the first rows foretell those met by all. And the
+    /// query's memory could grant the tables three times: a lane turns to the core when twice what it holds is refused,
+    /// which these, made at their full length, must not bring closer.
+    /// </remarks>
+    private void NumberDense()
+    {
+        if (DenseRows < 0 || Top is not null || _core is not null || _componentKeys is not null || RecordBytes() is not (>= 0 and long bytes)
+            || Keys is not { NumberedByValue: true, ValueSpan: { } known } keys)
+        {
+            _denseJudged = true;
+            return;
+        }
+
+        if ((ulong)_rowsFolded < known.Span / DenseJudgedShare)
+        {
+            return;
+        }
+
+        _denseJudged = true;
+        double values = Math.Min(known.Span, EstimatedValues(_rowsFolded, keys.MetGroups));
+        double met = values * -double.ExpM1(-DenseRows / values);
+        if (met < known.Span * MetShare)
+        {
+            return;
+        }
+
+        if (Memory is { } memory && !memory.CanGrow((3 * ((long)known.Span + 1) * (bytes + keys.EntryBytes)) + QueryMemory.Chunk))
+        {
+            return;
+        }
+
+        int groups = keys.Count;
+        if (!keys.TryNumberDense(out Block<int> numbers))
+        {
+            return;
+        }
+
+        try
+        {
+            ReadOnlySpan<int> moved = numbers.AsSpan(0, groups);
+            Records?.Renumber(moved, keys.Count);
+            LastValueGroup = LastValueGroup < 0 ? -1 : moved[LastValueGroup];
+            NumberedDense = true;
+            foreach (AggregateSlot slot in Slots)
+            {
+                slot.EnsureGroups(keys.Count);
+            }
+        }
+        finally
+        {
+            Buffers.Blocks.Return(numbers);
+        }
+    }
+
+    /// <summary>
     /// The bytes of a group's record, or -1 when a slot keeps its states apart. The groups no row met are
     /// dropped by a keep, which moves the records within their array, but a set of values a group to
     /// arrays beside the old: a distinct count by a thousand values numbered whole, three in ten never
@@ -2639,6 +2731,12 @@ internal sealed class AggregationPartition
 
     // The batch's selection less the rows past the top's frontier.
     private ScratchBlock<ulong> _narrowed;
+
+    // The rows a filter kept of the batch folded, the nodes its columns were gathered from, and whether they are gathered: not
+    // for a slot that keeps a row by its place in the source, nor for one an aggregate's own filter reads the batch for.
+    private ScratchBlock<int> _keptRows;
+    private ScratchBlock<int> _gatheredFrom;
+    private readonly bool _gathers;
 
     /// <summary>Folds the settled blocks no batch came after: what the end of the rows leaves.</summary>
     internal void Finish()
@@ -3073,6 +3171,13 @@ internal sealed class AggregationPartition
             }
         }
 
+        // The kernels of a batch without a selection take a vector of rows at a time, those of one with a selection a row at
+        // a time: the rows kept are gathered once, for every slot to read them side by side.
+        if (Keys is not null && !selection.IsEmpty && _gathers)
+        {
+            rows = Gathered(arena, rows, ref selection);
+        }
+
         _masks?.Evaluate(arena, root, rows, selection);
         if (Keys is null)
         {
@@ -3102,6 +3207,12 @@ internal sealed class AggregationPartition
             {
                 Keys.NumberWhole(bytes);
             }
+        }
+
+        // A span past that cache, which a lane alone meets nearly whole, once its first rows say so.
+        if (!_denseJudged && _rowsFolded >= JudgedRows)
+        {
+            NumberDense();
         }
 
         if (_rowGroups.Length < rows)
@@ -3224,6 +3335,47 @@ internal sealed class AggregationPartition
 
             slot.StepRows(input, _rowGroups.AsSpan(0, rows));
         }
+    }
+
+    /// <summary>
+    /// The batch's columns over its selected rows alone, side by side; as they were when one has a form a gather
+    /// would have to spread.
+    /// </summary>
+    /// <returns>The rows to fold: those selected, <paramref name="selection"/> then empty, or the batch's.</returns>
+    private int Gathered(CanonicalArena arena, int rows, ref ReadOnlySpan<ulong> selection)
+    {
+        int columns = _columns.Length;
+        for (int c = 0; c < columns; c++)
+        {
+            if (arena.RecordRef(_nodes[c]).Kind is not (CanonicalKind.Primitive or CanonicalKind.Decimal or CanonicalKind.VarBinView
+                or CanonicalKind.Dictionary or CanonicalKind.Bool or CanonicalKind.Constant))
+            {
+                return rows;
+            }
+        }
+
+        Scratch.Grow(ref _keptRows, rows);
+        int kept = Compute.RowIndices.FromBits(System.Runtime.InteropServices.MemoryMarshal.AsBytes(selection), 0, default, 0, allValid: true, rows, _keptRows.AsSpan(0, rows));
+        if (kept == rows)
+        {
+            // Every row is kept: the columns are side by side as they are.
+            selection = default;
+            return rows;
+        }
+
+        ReadOnlySpan<int> indices = _keptRows.AsSpan(0, kept);
+        ReadOnlySpan<ulong> mask = Compute.MaskFilter.IsAccelerated && kept * 8L >= rows ? selection : default;
+        Scratch.Grow(ref _gatheredFrom, columns);
+        for (int c = 0; c < columns; c++)
+        {
+            int node = _nodes[c];
+            _gatheredFrom[c] = node;
+            int same = _gatheredFrom.AsSpan(0, c).IndexOf(node);
+            _nodes[c] = same >= 0 ? _nodes[same] : Compute.CanonicalFilter.Apply(arena, node, indices, mask);
+        }
+
+        selection = default;
+        return kept;
     }
 
     /// <summary>
@@ -3906,6 +4058,9 @@ internal static class AggregationEngine
                     Spill = spill,
                     Spilling = spilledRow > 0,
                     ExpectedRows = core is null && top is null ? source.Statistics?.RowBound ?? -1 : -1,
+                    DenseRows = plan.NumberWhole && core is null && pass is { Filter: null, Rows: null, Take: null, MatchesNothing: false }
+                        ? source.Statistics?.RowBound ?? -1
+                        : -1,
                 };
                 if (core is { Lean: true })
                 {

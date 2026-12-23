@@ -46,6 +46,9 @@ internal sealed class PrefixQuery : ResultQuery
     /// <summary>The groups a result's batch holds at most.</summary>
     private const int BatchGroups = 1 << 16;
 
+    /// <summary>The share of the nodes a window reaches at most, one in this many, for a heap of it to order them: past it, a sort of them all.</summary>
+    private const int HeapShare = 8;
+
     /// <summary>The lists a key holds at most.</summary>
     internal const int MostLists = 3;
 
@@ -275,13 +278,13 @@ internal sealed class PrefixQuery : ResultQuery
         try
         {
             int count = Keep(table, memory, account, ref kept, cancellationToken);
-            if (_order is not null)
-            {
-                Order(table, kept.AsSpan(0, count), memory, _orderAggregate, _order.Descending, _lists.Length, cancellationToken);
-            }
-
             long from = Math.Min(_skip, count);
             long until = _take == long.MaxValue ? count : Math.Min(count, from + _take);
+            if (_order is not null)
+            {
+                Order(table, kept.AsSpan(0, count), memory, _orderAggregate, _order.Descending, _lists.Length, until, cancellationToken);
+            }
+
             store = (StructStore)ColumnStores.Create(VortexTypes.ToDType(_schema, new DTypeArena()), account, _host.Source.Session.Options.Extensions);
             for (long first = from; first < until; first += BatchGroups)
             {
@@ -729,10 +732,11 @@ internal sealed class PrefixQuery : ResultQuery
 
     /// <summary>
     /// Puts <paramref name="nodes"/> in the order's: by the aggregate, ties broken by the prefixes themselves, element by
-    /// element from the root, a prefix before those it starts, so that the order is the same however the lanes met them.
+    /// element from the root, a prefix before those it starts, so that the order is the same however the lanes met them. The
+    /// first <paramref name="keep"/> alone are wanted, and alone in their place after it.
     /// </summary>
     internal static void Order(
-        PrefixTable table, Span<int> nodes, QueryMemory memory, PrefixAggregate aggregate, bool descending, int lists, CancellationToken cancellationToken)
+        PrefixTable table, Span<int> nodes, QueryMemory memory, PrefixAggregate aggregate, bool descending, int lists, long keep, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         Block<long> values = default;
@@ -758,7 +762,16 @@ internal sealed class PrefixQuery : ResultQuery
                 values[node] = Value(table, node, aggregate) ^ flip;
             }
 
-            nodes.Sort(new NodeOrder(table, values, depths, descending, order));
+            // A window of a few of the nodes is taken from a heap of them, which most nodes are compared with once.
+            NodeOrder nodeOrder = new NodeOrder(table, values, depths, descending, order);
+            if (keep <= nodes.Length / HeapShare)
+            {
+                _ = GroupSort.TopK(nodes, nodeOrder, (int)keep, memory, cancellationToken);
+            }
+            else
+            {
+                nodes.Sort(nodeOrder);
+            }
         }
         finally
         {

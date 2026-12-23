@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using Vorticity.Aggregating;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.Scanning;
@@ -207,6 +208,64 @@ public sealed partial class StoreRowsTests
             built.Reset();
             arena.Reset();
         }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ALengthFixedListsNullsAreItsElementsAndItsRows(bool nullRows)
+    {
+        const int Rows = 100;
+        const int Size = 3;
+        DTypeArena types = new DTypeArena();
+        DType element = types.Primitive(PType.I32, Nullability.Nullable);
+        DType dtype = types.FixedSizeList(element, Size, Nullability.Nullable);
+        CanonicalArena arena = new CanonicalArena();
+        VortexBuffer values = arena.Allocate(Rows * Size * sizeof(int), sizeof(int), out Span<byte> valueBytes);
+        Span<int> elements = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, int>(valueBytes);
+        for (int e = 0; e < elements.Length; e++)
+        {
+            elements[e] = e + 1;
+        }
+
+        int inner = arena.AddPrimitive(element, Rows * Size, Valid(arena, types, Rows * Size, static e => e % 4 != 1), PType.I32, values);
+        Validity valid = nullRows ? Valid(arena, types, Rows, static row => row % 5 != 2) : Validity.AllValid;
+        int node = arena.AddFixedSizeList(dtype, Rows, valid, inner, Size);
+
+        // Appended twice, the second time past the rows and the elements of the first.
+        ColumnStore store = ColumnStores.Create(dtype, TestAccount.Shared, VortexSession.Default.Options.Extensions);
+        StoreRows.Append(store, arena, node);
+        StoreRows.Append(store, arena, node);
+        CanonicalArena built = new CanonicalArena(16, TestAccount.Shared);
+        int index = store.Build(built, 2 * Rows);
+        CanonicalNode list = built.GetNode(index);
+        ReadOnlySpan<ulong> rowsHeld = ArenaWords.Validity(built, index);
+        ReadOnlySpan<ulong> elementsHeld = ArenaWords.Validity(built, list.ElementsIndex);
+        ReadOnlySpan<int> read = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, int>(built.GetNode(list.ElementsIndex).Values.Span);
+        for (int row = 0; row < 2 * Rows; row++)
+        {
+            bool held = !nullRows || row % Rows % 5 != 2;
+            Assert.Equal(held, StorageValues.IsValid(rowsHeld, row));
+            for (int k = 0; held && k < Size; k++)
+            {
+                int e = (row * Size) + k;
+                int from = e % (Rows * Size);
+                Assert.Equal(from % 4 != 1, StorageValues.IsValid(elementsHeld, e));
+                Assert.True(from % 4 == 1 || read[e] == from + 1);
+            }
+        }
+    }
+
+    private static Validity Valid(CanonicalArena arena, DTypeArena types, int count, Func<int, bool> valid)
+    {
+        VortexBuffer bits = arena.Allocate((count + 63) / 64 * 8, 8, out Span<byte> bytes);
+        bytes.Clear();
+        for (int i = 0; i < count; i++)
+        {
+            bytes[i >> 3] |= (byte)(valid(i) ? 1 << (i & 7) : 0);
+        }
+
+        return Validity.Bitmap(arena.AddBool(types.Bool(Nullability.NonNullable), count, Validity.NonNullable, bits, 0));
     }
 
     [Fact]

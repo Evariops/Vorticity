@@ -35,9 +35,10 @@ internal sealed class PartBuilder
     private DType _dtype;
     private bool _released;
 
-    // A result sorted in runs: the operators before its order alone, and
-    // the sort's columns, whose rows each part is built into.
+    // A result sorted in runs: the operators before its order alone, the groups of that order its windows
+    // reach, and the sort's columns, whose rows each part is built into.
     private int? _until;
+    private long _reach;
     private Func<ResultColumn[]>? _sortColumns;
 
     internal PartBuilder(AggregationQuery query, int batchRows)
@@ -50,13 +51,16 @@ internal sealed class PartBuilder
     /// <summary>
     /// Each part built into the rows of a sort of the result, of
     /// <paramref name="schema"/>, by <paramref name="columns"/>, after the operators before
-    /// <paramref name="order"/>, the order's own, alone. Asked before any part is built.
+    /// <paramref name="order"/>, the order's own, alone; of a part's groups, the first
+    /// <paramref name="reach"/> in the order at most, the ones its windows can keep. Asked before any
+    /// part is built.
     /// </summary>
-    internal void SortRows(int order, VortexSchema schema, Func<ResultColumn[]> columns)
+    internal void SortRows(int order, long reach, VortexSchema schema, Func<ResultColumn[]> columns)
     {
         lock (_gate)
         {
             _until = order;
+            _reach = reach;
             _sortColumns = columns;
             _dtype = VortexTypes.ToDType(schema, new DTypeArena());
             _columns.Clear();
@@ -73,16 +77,21 @@ internal sealed class PartBuilder
         // every group its operators keep.
         (Block<int> groups, int count) = await GroupSelection.ApplyAsync(_query, outcome, _spec, cancellationToken, windowed: false, until: _until).ConfigureAwait(false);
         PartResult result = new PartResult(outcome.Keys?.Count ?? 0);
+        bool topped = TryTop(outcome, groups, count, out Block<int> top, out int kept, cancellationToken);
+        if (topped)
+        {
+            (groups, count) = (top, kept);
+        }
+
         ResultColumn[]? columns;
         lock (_gate)
         {
             _columns.TryPop(out columns);
         }
 
-        columns ??= _sortColumns is { } sort ? sort() : _query.NewColumns();
-
         try
         {
+            columns ??= _sortColumns is { } sort ? sort() : _query.NewColumns();
             for (int from = 0; from < count; from += _batchRows)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -98,15 +107,58 @@ internal sealed class PartBuilder
         }
         finally
         {
-            lock (_gate)
+            if (columns is not null)
             {
-                _columns.Push(columns);
+                lock (_gate)
+                {
+                    _columns.Push(columns);
+                }
+            }
+
+            if (topped)
+            {
+                GroupSelection.LetGo(outcome.Memory, top, kept);
             }
 
             outcome.LetChosen();
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// The first groups of a part in the order its result is sorted in runs by, as many as the order's
+    /// windows reach: no other of the part is among the result's, whatever the other parts hold, its
+    /// ties broken by the key here as they are by the sort. The rows of the others are neither built,
+    /// nor sorted, nor written to a run. False, every group left to the sort, when the windows reach
+    /// more than half of the part's, which ranking them first would hardly spare; when the ranking would
+    /// build a column, which the workers building other parts would share; or when the query's memory does
+    /// not grant the ranking's scratch, less than the rows of the part it spares.
+    /// </summary>
+    private bool TryTop(AggregationOutcome outcome, Block<int> groups, int count, out Block<int> top, out int kept, CancellationToken cancellationToken)
+    {
+        top = default;
+        kept = 0;
+        if (_until is not { } at || _reach <= 0 || _reach > count / 2)
+        {
+            return false;
+        }
+
+        GroupOrder order = (GroupOrder)_query.Operators[at];
+        if (!GroupSelection.RanksApart(_query, outcome, order))
+        {
+            return false;
+        }
+
+        try
+        {
+            (top, kept) = GroupSelection.Order(_query, outcome, order, groups, count, _reach, cancellationToken);
+            return true;
+        }
+        catch (VortexMemoryException)
+        {
+            return false;
+        }
     }
 
     /// <summary>The stores of a part's batches back in the pool: delivered, or never to be.</summary>

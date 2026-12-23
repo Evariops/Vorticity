@@ -306,9 +306,13 @@ internal static class ToolPaths
     /// Before a path of a variant column, the column is the type the path is read as: its read, or
     /// for a path written without one, the type of <paramref name="hole"/>, as a literal's says.
     /// </remarks>
-    internal static VortexField ColumnBeforeHole(VortexSchema schema, string text, Type? hole = null)
+    /// <param name="schema">The schema that types the column.</param>
+    /// <param name="text">The filter, up to the hole.</param>
+    /// <param name="values">The values of the holes before this one, which the text's <c>?N</c> stand for.</param>
+    /// <param name="hole">The type of the value the hole holds.</param>
+    internal static VortexField ColumnBeforeHole(VortexSchema schema, string text, IReadOnlyList<FilterLiteral> values, Type? hole = null)
     {
-        (string[] segments, Compute.VariantStep[] steps, Compute.VariantRead? read) = ExprText.LastPath(text)
+        (string[] segments, Compute.VariantStep[] steps, Compute.VariantRead? read) = ExprText.LastPath(text, values)
             ?? throw new FormatException($"A hole follows '{text}', which names no column before it.");
         string display = string.Join('.', segments);
         VortexType type = TypeOf(schema, segments, display);

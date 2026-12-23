@@ -157,7 +157,7 @@ internal static class GranulesMicro
                 $"  {GeneratedRequest.Schema[column].Name,-12} {best[column],5:F1} ns a row, its end {ends[column],4:F1}; " +
                 $"{(double)held / granules,6:F1} B a granule{(parsed is null ? ", none" : parsed.HoldsValueLists ? $", values listed in {listed} granules" : string.Empty)}" +
                 $"{(parsed?.Measure is { } kind ? $", a measure of {kind}" : string.Empty)}; locate {lying / 1e3,7:F1} KB" +
-                $"{(built[column]?.Locate is { } placed && ColumnLocate.From(placed) is { } index ? $", {index.Values.Count:N0} values, {(double)lying / index.Values.Count:F1} B a value" : string.Empty)}"));
+                $"{(built[column]?.Locate is { } placed && ColumnLocate.From(placed) is { } index ? $", {index.Count:N0} values, {(double)lying / index.Count:F1} B a value" : string.Empty)}"));
         }
 
         Console.WriteLine(string.Create(

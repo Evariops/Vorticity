@@ -63,6 +63,12 @@ internal abstract class SegmentOwner : IDisposable
     /// <summary>Length in bytes of <see cref="Buffer"/>.</summary>
     public int Length => Buffer.Length;
 
+    /// <summary>
+    /// Whether the memory is a file's mapping, or a view of one: pages the system lends, by a mapping whose number it bounds
+    /// for the whole process, and a cache that holds them for itself.
+    /// </summary>
+    internal virtual bool IsMapping => false;
+
     /// <summary>The current reference count. Diagnostics and tests only.</summary>
     internal int RefCount => Volatile.Read(ref _refCount);
 

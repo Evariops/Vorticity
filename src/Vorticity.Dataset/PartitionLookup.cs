@@ -200,8 +200,8 @@ internal sealed class PartitionLookup
 
     /// <summary>
     /// The index of <paramref name="partition"/>, its directory and the postings of the values sought, by object rank: the
-    /// pages they lie in read once each, in one request a page, each against its checksum; null when the partition keeps no
-    /// index of the identifier.
+    /// pages they lie in read once each, together (<see cref="PartitionPostings.OpenedIndex.Seek"/>), each against its
+    /// checksum; null when the partition keeps no index of the identifier.
     /// </summary>
     private async Task<Partition?> LoadAsync(byte[] partition, CancellationToken cancellationToken)
     {
@@ -220,6 +220,9 @@ internal sealed class PartitionLookup
                 return null;
             }
 
+            List<PartitionIndex.Page> pages = [];
+            postings.PagesOf(_hashes, pages);
+            opened.Seek(pages);
             List<(int Rank, uint Block)> found = [];
             List<ulong>? placed = null;
             foreach (ulong hash in _hashes)

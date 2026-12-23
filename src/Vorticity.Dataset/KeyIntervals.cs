@@ -417,7 +417,7 @@ internal sealed class KeyIntervals
             columns[position] = Array.FindIndex(tuples.Fields, field => string.Equals(field.Path, names[position], StringComparison.Ordinal));
         }
 
-        List<byte[]> prefixes = new List<byte[]>(tuples.Count);
+        List<byte[]> prefixes = new List<byte[]>(Math.Min(tuples.Count, 2 * MostTuples));
         List<byte> prefix = [];
         for (int t = 0; t < tuples.Count; t++)
         {
@@ -439,19 +439,19 @@ internal sealed class KeyIntervals
             {
                 prefixes.Add([.. prefix]);
             }
-        }
 
-        prefixes.Sort(static (left, right) => left.AsSpan().SequenceCompareTo(right));
-        int distinct = 0;
-        for (int i = 0; i < prefixes.Count; i++)
-        {
-            if (distinct == 0 || !prefixes[i].AsSpan().SequenceEqual(prefixes[distinct - 1]))
+            // Past the most already, distinct, the tuples left would only add to them.
+            if (prefixes.Count == 2 * MostTuples)
             {
-                prefixes[distinct++] = prefixes[i];
+                Bounds.Distinct(prefixes);
+                if (prefixes.Count > MostTuples)
+                {
+                    return null;
+                }
             }
         }
 
-        prefixes.RemoveRange(distinct, prefixes.Count - distinct);
+        Bounds.Distinct(prefixes);
         return prefixes.Count <= MostTuples ? prefixes : null;
     }
 
@@ -540,18 +540,8 @@ internal sealed class KeyIntervals
                     encoded.Add(bytes);
                 }
 
-                encoded.Sort(static (left, right) => Order(left, right));
-                int distinct = 0;
-                for (int i = 0; i < encoded.Count; i++)
-                {
-                    if (distinct == 0 || Order(encoded[i], encoded[distinct - 1]) != 0)
-                    {
-                        encoded[distinct++] = encoded[i];
-                    }
-                }
-
-                encoded.RemoveRange(distinct, encoded.Count - distinct);
-                Points = Points is null ? encoded : encoded.FindAll(value => Points.Exists(known => Order(known, value) == 0));
+                Distinct(encoded);
+                Points = Points is { } others ? encoded.FindAll(value => others.BinarySearch(value, Ascending) >= 0) : encoded;
                 Filter();
                 return true;
             }
@@ -598,9 +588,12 @@ internal sealed class KeyIntervals
             return true;
         }
 
-        /// <summary>Whether <paramref name="value"/>, encoded as the component, is one the conjuncts allow.</summary>
+        /// <summary>
+        /// Whether <paramref name="value"/>, encoded as the component, is one the conjuncts allow: the points ascending, a
+        /// bisection, since a set of tuples asks it of each tuple against as many values.
+        /// </summary>
         internal bool Holds(byte[] value) =>
-            (Points is not { } points || points.Exists(known => Order(known, value) == 0))
+            (Points is not { } points || points.BinarySearch(value, Ascending) >= 0)
             && !(Low is { } low && Order(value, low) is var above && (above < 0 || (above == 0 && LowStrict)))
             && !(High is { } high && Order(value, high) is var below && (below > 0 || (below == 0 && HighStrict)));
 
@@ -667,6 +660,25 @@ internal sealed class KeyIntervals
             RowEncoder.WriteValue(value, type, field, bytes);
             return bytes;
         }
+
+        /// <summary>Sorts <paramref name="values"/>, encodings, and leaves each once.</summary>
+        internal static void Distinct(List<byte[]> values)
+        {
+            values.Sort(Ascending);
+            int distinct = 0;
+            for (int i = 0; i < values.Count; i++)
+            {
+                if (distinct == 0 || Order(values[i], values[distinct - 1]) != 0)
+                {
+                    values[distinct++] = values[i];
+                }
+            }
+
+            values.RemoveRange(distinct, values.Count - distinct);
+        }
+
+        /// <summary>The order of the encodings, their bytes'.</summary>
+        private static readonly Comparer<byte[]> Ascending = Comparer<byte[]>.Create(Order);
 
         private static int Order(byte[] left, byte[] right) => left.AsSpan().SequenceCompareTo(right);
     }

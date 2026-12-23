@@ -48,7 +48,7 @@ public sealed class ShapeTests
 
         // A collection of tasks a flow keeps to await later, each with its own loop and its own drain: a window of reads ahead
         // goes through Ahead, a fan-out through Execution.Waits.ForAsync, which keep and drain them in one place.
-        (KeptTasks, "src", 60),
+        (KeptTasks, "src", 59),
 
         // A block given back, then rented again into the place that named it, with nothing emptied in between: when the rent
         // fails, the place still names bytes the pool lends again, and its owner gives them back a second time. Rent first,

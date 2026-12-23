@@ -48,6 +48,9 @@ internal sealed class MeasureRows
     /// <summary>Whether each row of the batch holds a value, 1 or 0; null when every one does.</summary>
     internal byte[]? Valid;
 
+    /// <summary>Whether no row of the batch holds a value: the arrays are then as a batch before left them, perhaps shorter than this one.</summary>
+    internal bool NoValue;
+
     /// <summary>Whether each of the rows <c>[start, start + count)</c> holds a value; empty when every one does.</summary>
     internal ReadOnlySpan<byte> ValidOf(int start, int count) => Valid is { } valid ? valid.AsSpan(start, count) : default;
 }
@@ -281,7 +284,8 @@ internal sealed class CountsPlan
     {
         CanonicalNode node = arena.GetNode(nodeIndex);
         ValidityMask valid = ValidityMask.From(arena, node.Validity);
-        if (valid.AllInvalid)
+        held.NoValue = valid.AllInvalid;
+        if (held.NoValue)
         {
             Valid(held, rows).Clear();
             return true;
@@ -741,6 +745,11 @@ internal sealed class ColumnCountsBuilder : IndexBuilder
         for (int k = 0; k < _measures.Length; k++)
         {
             MeasureRows held = BatchRows.Measure(_measures[k]);
+            if (held.NoValue)
+            {
+                continue;
+            }
+
             ref long states = ref Unsafe.Add(ref words, _at[k]);
             switch (_kinds[k])
             {
@@ -961,6 +970,11 @@ internal sealed class ColumnCountsBuilder : IndexBuilder
         for (int k = 0; k < _measures.Length; k++)
         {
             MeasureRows held = BatchRows.Measure(_measures[k]);
+            if (held.NoValue)
+            {
+                continue;
+            }
+
             MeasureKind kind = _kinds[k];
             EntrySketches sketches = _sketches![k];
             ReadOnlySpan<byte> valid = held.ValidOf(start, count);

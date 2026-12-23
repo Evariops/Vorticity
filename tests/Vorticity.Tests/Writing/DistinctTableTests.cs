@@ -170,4 +170,64 @@ public sealed class DistinctTableTests
             }
         }
     }
+
+    /// <summary>
+    /// A batch of one text, which a decoder gives as a constant, feeds the table of the views around it: its rows take the
+    /// code the same text took as views, short enough to lie in its view or not, and no code of their own twice.
+    /// </summary>
+    [Theory]
+    [InlineData("svc-30")]
+    [InlineData("a service of more than twelve bytes")]
+    public void AConstantTextTakesTheCodeItsViewsTake(string text)
+    {
+        const int Rows = 300;
+        CanonicalArena arena = new CanonicalArena();
+        DType utf8 = new DTypeArena().Utf8(Nullability.NonNullable);
+        int constant = arena.AddConstant(utf8, Rows, Validity.NonNullable, System.Text.Encoding.UTF8.GetBytes(text));
+
+        DistinctTable first = DistinctTable.For(arena.GetNode(constant))!;
+        first.Probe(arena, arena.GetNode(constant), 0, Rows);
+        Assert.False(first.Abandoned);
+        Assert.Equal(Rows, first.Codes.Length);
+        Assert.Equal(-1, first.Codes.IndexOfAnyExcept(first.Codes[0]));
+
+        // The same text and another as views, then the constant again.
+        int views = Views(arena, utf8, text, Rows);
+        int other = Views(arena, utf8, text + "!", Rows);
+        first.Probe(arena, arena.GetNode(other), 0, Rows);
+        first.Probe(arena, arena.GetNode(views), 0, Rows);
+        first.Probe(arena, arena.GetNode(constant), 0, Rows);
+        int code = first.Codes[0];
+        Assert.Equal(-1, first.Codes[..Rows].IndexOfAnyExcept(code));
+        Assert.Equal(-1, first.Codes[Rows..(2 * Rows)].IndexOf(code));
+        Assert.Equal(-1, first.Codes[(2 * Rows)..].IndexOfAnyExcept(code));
+    }
+
+    /// <summary>A constant of a type the table holds in no shape, a boolean, is offered none.</summary>
+    [Fact]
+    public void AConstantBooleanIsOfferedNoTable()
+    {
+        CanonicalArena arena = new CanonicalArena();
+        int node = arena.AddConstant(new DTypeArena().Bool(Nullability.NonNullable), 64, Validity.NonNullable, new byte[] { 1 });
+        Assert.Null(DistinctTable.For(arena.GetNode(node)));
+    }
+
+    /// <summary><paramref name="rows"/> rows of <paramref name="text"/>, as views.</summary>
+    private static int Views(CanonicalArena arena, DType utf8, string text, int rows)
+    {
+        byte[] value = System.Text.Encoding.UTF8.GetBytes(text);
+        VortexBuffer data = arena.Allocate(value.Length, 1, out Span<byte> bytes);
+        value.CopyTo(bytes);
+        VortexBuffer views = arena.Allocate(rows * 16, 16, out Span<byte> into);
+        Span<byte> view = stackalloc byte[16];
+        view.Clear();
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(view, value.Length);
+        value.AsSpan(0, value.Length <= 12 ? value.Length : 4).CopyTo(view[4..]);
+        for (int row = 0; row < rows; row++)
+        {
+            view.CopyTo(into[(row * 16)..]);
+        }
+
+        return arena.AddVarBinView(utf8, rows, Validity.NonNullable, views, [data]);
+    }
 }

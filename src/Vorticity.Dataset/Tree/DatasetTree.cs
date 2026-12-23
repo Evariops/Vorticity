@@ -253,6 +253,56 @@ internal sealed record DatasetTree(PageReference Root, int Depth, long Entries, 
     }
 
     /// <summary>
+    /// The last entry whose key is at most <paramref name="key"/>, null when none is, and the key of the
+    /// entry after it, null when there is none: every key from this one up to that one finds the same
+    /// entry. One path down.
+    /// </summary>
+    public async ValueTask<(TreeEntry? Entry, ReadOnlyMemory<byte>? Next)> AtMostAsync(
+        ReadOnlyMemory<byte> key, IPageSource source, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        if (IsEmpty)
+        {
+            return (null, null);
+        }
+
+        // Each page is read where it lies, up to the entry the search stops at; the child after the one
+        // entered starts at the key after, unless a page below holds one.
+        PageReference reference = Root;
+        ReadOnlyMemory<byte>? next = null;
+        for (int level = Depth; level > 1; level--)
+        {
+            TreePage.InternalReader children = new TreePage.InternalReader(
+                await source.ReadPageAsync(reference, cancellationToken).ConfigureAwait(false));
+            for (int child = 0; children.TryRead(out InternalEntry entry); child++)
+            {
+                if (child > 0 && TreePage.Compare(entry.MinKey.Span, key.Span) > 0)
+                {
+                    next = entry.MinKey;
+                    break;
+                }
+
+                reference = entry.Child;
+            }
+        }
+
+        TreePage.LeafReader leaf = new TreePage.LeafReader(
+            await source.ReadPageAsync(reference, cancellationToken).ConfigureAwait(false));
+        TreeEntry? last = null;
+        while (leaf.TryRead(out TreeEntry entry))
+        {
+            if (TreePage.Compare(entry.Key.Span, key.Span) > 0)
+            {
+                return (last, entry.Key);
+            }
+
+            last = entry;
+        }
+
+        return (last, next);
+    }
+
+    /// <summary>
     /// The first entry whose key is past <paramref name="key"/>, or with <paramref name="wrap"/> the
     /// first of all when none is; null when the tree is empty, or nothing is past the key and the
     /// search does not wrap. One path down: a page's entry bounds the keys of its subtree, so the
