@@ -115,7 +115,16 @@ internal static class DatasetVerifier
         }
 
         await run.CheckEntriesAsync().ConfigureAwait(false);
-        await run.CheckRollupsAsync(targetLevels.Rollups).ConfigureAwait(false);
+        await run.CheckNamedAsync(targetLevels.Rollups, "rollup", static leaf =>
+        {
+            RollupEntry rollup = RollupEntry.FromBytes(leaf.Key.Span, leaf.Value.Span);
+            return (rollup.Key, rollup.Bytes);
+        }).ConfigureAwait(false);
+        await run.CheckNamedAsync(targetLevels.PartitionIndexes, "partition index", static leaf =>
+        {
+            PartitionIndexEntry index = PartitionIndexEntry.FromBytes(leaf.Key.Span, leaf.Value.Span);
+            return (index.ObjectKey, index.Bytes);
+        }).ConfigureAwait(false);
         await run.CheckCommitsAsync(version).ConfigureAwait(false);
         return new DatasetVerification
         {
@@ -307,17 +316,20 @@ internal static class DatasetVerifier
         }
 
         /// <summary>
-        /// The tree of rollups, every page of it, and each rollup's object: in the store, of the length its entry says. A
-        /// rollup's regions are checksummed, which its readers check as they read them.
+        /// The tree of rollups or of partition indexes, every page of it, and the object each entry names: in the store, of the
+        /// length its entry says. Their regions are checksummed, which their readers check as they read them.
         /// </summary>
-        internal async ValueTask CheckRollupsAsync(DatasetTree rollups)
+        /// <param name="tree">The tree.</param>
+        /// <param name="kind">What its entries name, for a problem to say.</param>
+        /// <param name="named">The object an entry of a leaf names, and the length it says.</param>
+        internal async ValueTask CheckNamedAsync(DatasetTree tree, string kind, Func<TreeEntry, (string Key, long Bytes)> named)
         {
-            if (rollups.IsEmpty)
+            if (tree.IsEmpty)
             {
                 return;
             }
 
-            List<(PageReference Reference, int Height)> pages = [(rollups.Root, rollups.Depth)];
+            List<(PageReference Reference, int Height)> pages = [(tree.Root, tree.Depth)];
             while (pages.Count > 0)
             {
                 (PageReference reference, int height) = pages[^1];
@@ -339,16 +351,16 @@ internal static class DatasetVerifier
 
                 foreach (TreeEntry leaf in TreePage.ReadLeaf(page))
                 {
-                    RollupEntry rollup = RollupEntry.FromBytes(leaf.Key.Span, leaf.Value.Span);
+                    (string key, long bytes) = named(leaf);
                     Objects++;
-                    ObjectHead? head = await store.HeadAsync(rollup.Key, cancellationToken).ConfigureAwait(false);
+                    ObjectHead? head = await store.HeadAsync(key, cancellationToken).ConfigureAwait(false);
                     if (head is not { } found)
                     {
-                        Problems.Add($"the rollup '{rollup.Key}' is not in the store");
+                        Problems.Add($"the {kind} '{key}' is not in the store");
                     }
-                    else if (found.Length != rollup.Bytes)
+                    else if (found.Length != bytes)
                     {
-                        Problems.Add(Invariant($"the rollup '{rollup.Key}' holds {found.Length} bytes, and its entry says {rollup.Bytes}"));
+                        Problems.Add(Invariant($"the {kind} '{key}' holds {found.Length} bytes, and its entry says {bytes}"));
                     }
                 }
             }
