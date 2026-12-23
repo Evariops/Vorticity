@@ -270,6 +270,21 @@ internal sealed class DistinctPairs<TValue>
     /// <summary>The value of pair <paramref name="number"/>.</summary>
     internal TValue ValueAt(int number) => _pairs[number].Value;
 
+    /// <summary>The last pair <paramref name="group"/> met, -1 for a group with none: where a walk of its chain starts (<see cref="Before"/>).</summary>
+    internal int LastOf(int group) => group < _first.Length ? _first[group] - 1 : -1;
+
+    /// <summary>The pair the group of pair <paramref name="number"/> met before it, -1 for its first.</summary>
+    internal int Before(int number) => _pairs[number].Next - 1;
+
+    /// <summary>
+    /// Puts <paramref name="value"/> in place of the value of pair <paramref name="number"/>, whose slot stays the old
+    /// value's: once every value is put, the pairs are read by their numbers, or found again past <see cref="PlaceAgain"/>.
+    /// </summary>
+    internal void SetValueAt(int number, TValue value) => _pairs[number].Value = value;
+
+    /// <summary>Every pair placed again, under the values put in place of theirs (<see cref="SetValueAt"/>).</summary>
+    internal void PlaceAgain() => Rehash(_tags.Length);
+
     /// <summary>
     /// Each pair's part, into <paramref name="partOf"/>, of <see cref="Count"/> entries: the top bits past
     /// <paramref name="shift"/> of its hash under its group's target <c>map[g]</c>, so that the same pair in every lane falls

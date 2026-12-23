@@ -180,6 +180,9 @@ internal sealed class ByteKeyTable
     /// <summary>The hash key <paramref name="index"/> was placed by: under <see cref="MergeHash.Seed"/> until the table is <see cref="Reseeded"/>.</summary>
     internal ulong HashOf(int index) => _hashes[index];
 
+    /// <summary>The hash of key <paramref name="index"/> under <see cref="MergeHash.Seed"/>: the one it was placed by, unless the table took a seed of its own.</summary>
+    internal ulong SeedHashOf(int index) => _seed != 0 ? MergeHash.Of(KeyOf(index), MergeHash.Seed) : _hashes[index];
+
     /// <summary>
     /// The first half of a chunk's lookups: each key's number where its home
     /// slot holds it, -1 where it does not (past its home, new, or null). Every row's slot is read before
@@ -234,6 +237,37 @@ internal sealed class ByteKeyTable
         {
             uint place = unchecked((uint)numbers[i]);
             numbers[i] = place != 0 && Stored(place).SequenceEqual(keys[rows[i]]) ? NumberAt(place) : -1;
+        }
+    }
+
+    /// <summary>
+    /// The number of each of the rows <paramref name="rows"/> of <paramref name="keys"/>, each a valid row, into
+    /// <paramref name="numbers"/>, a key added when it is new: those their home slot holds found side by side
+    /// (<see cref="FindAtHome(ReadOnlySpan{ulong}, BytesBlock, ReadOnlySpan{int}, Span{int})"/>), the others after, in the
+    /// order they come.
+    /// </summary>
+    /// <param name="hashes">Each row's hash under <see cref="MergeHash.Seed"/>.</param>
+    /// <param name="keys">The column's keys.</param>
+    /// <param name="rows">The rows to number.</param>
+    /// <param name="numbers">Each row's number, in the order of <paramref name="rows"/>.</param>
+    internal void GetOrAddMany(ReadOnlySpan<ulong> hashes, BytesBlock keys, ReadOnlySpan<int> rows, Span<int> numbers)
+    {
+        numbers = numbers[..rows.Length];
+        if (_seed != 0)
+        {
+            numbers.Fill(-1);
+        }
+        else
+        {
+            FindAtHome(hashes, keys, rows, numbers);
+        }
+
+        for (int i = 0; i < numbers.Length; i++)
+        {
+            if (numbers[i] < 0)
+            {
+                numbers[i] = GetOrAdd(keys[rows[i]], hashes[i], out _);
+            }
         }
     }
 

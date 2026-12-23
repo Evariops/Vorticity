@@ -685,6 +685,86 @@ internal static class PairedParts
     }
 
     /// <summary>
+    /// The distinct pairs of every lane counted by group into <paramref name="counts"/>, by parts side by side: each lane's
+    /// pairs placed by part (<see cref="CutAsync"/>), then each part's, from every lane, made distinct. Group <c>g</c> of
+    /// <c>all[p]</c> is group <c>maps[p][g]</c>.
+    /// </summary>
+    /// <remarks>
+    /// With many more groups than parts, a part owns its groups whole, every lane's pairs of them, and counts them where the
+    /// slot keeps them: no count of every group a part, a gigabyte at a million groups and 128 parts, nor a sum of them all.
+    /// The parts' tables grow under one account of the query's memory, each block reserved as it is taken and given back as
+    /// it is let go: they were built uncounted, and asked of the budget once released, after their peak.
+    /// </remarks>
+    internal static async Task CountAsync<TValue>(
+        DistinctPairs<TValue>[] all, int[][] maps, int groups, int parts, Execution.Spread degree, QueryMemory? memory, Block<long> counts,
+        CancellationToken cancellationToken)
+        where TValue : unmanaged, IEquatable<TValue>
+    {
+        int shift = 64 - BitOperations.Log2((uint)parts);
+        ((int[] Placed, int[] Starts)[] cuts, bool byGroup, long cut) = await CutAsync(
+            Array.ConvertAll(all, static lane => lane.Count),
+            (p, group, partOf) => all[p].PartsOf(maps[p], shift, parts, group, partOf),
+            groups,
+            parts,
+            degree,
+            memory,
+            cancellationToken).ConfigureAwait(false);
+        TableArrays tables = TableArrays.OfParts(memory);
+        Block<long>[] own = new Block<long>[byGroup ? 0 : parts];
+        try
+        {
+            counts.AsSpan(0, groups).Clear();
+            await SideBySide.RunAsync(
+                parts,
+                part =>
+                {
+                    Block<long> count = byGroup ? counts : own[part] = tables.Rent<long>(groups, zeroed: true);
+                    DistinctPairs<TValue> distinct = new DistinctPairs<TValue>();
+                    distinct.Govern(tables);
+                    try
+                    {
+                        for (int p = 0; p < all.Length; p++)
+                        {
+                            (int[] placed, int[] starts) = cuts[p];
+                            int[] map = maps[p];
+                            DistinctPairs<TValue> lane = all[p];
+                            for (int i = starts[part]; i < starts[part + 1]; i++)
+                            {
+                                int group = map[lane.GroupAt(placed[i])];
+                                if (distinct.AddCounted(group, lane.ValueAt(placed[i])))
+                                {
+                                    count[group]++;
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        distinct.Release();
+                    }
+                },
+                degree,
+                cancellationToken).ConfigureAwait(false);
+            foreach (Block<long> count in own)
+            {
+                for (int group = 0; group < groups; group++)
+                {
+                    counts[group] += count[group];
+                }
+            }
+        }
+        finally
+        {
+            foreach (Block<long> count in own)
+            {
+                tables.Return(count);
+            }
+
+            memory?.LetGo(cut);
+        }
+    }
+
+    /// <summary>
     /// Whether every lane's pairs, as <paramref name="starts"/> place them in <paramref name="parts"/> parts, leave one part
     /// more than twice the average part's: cut by group, a group that holds a large share of the pairs puts them all in
     /// its part, which one worker makes distinct, its table held whole, while the others are idle. Cut by the pairs' hash
