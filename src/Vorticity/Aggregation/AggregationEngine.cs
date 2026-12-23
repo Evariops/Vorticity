@@ -948,6 +948,16 @@ internal sealed class AggregationPartition
     private const long WindowedBytes = 1024 * 1024;
 
     /// <summary>
+    /// The bytes of records past which a window's records are asked of the caches before its rows are folded
+    /// (<see cref="GroupRecords.Fetch"/>), those of more than <see cref="FoldedWords"/> words: 4 MiB, past the private cache of
+    /// current cores. A float mean by a million values, 32 bytes a group, took 211 ms on one lane and 126 so.
+    /// </summary>
+    private const long FetchedBytes = 4L * 1024 * 1024;
+
+    /// <summary>The words of a record whose fold, a load and a store or two, already leaves the core many rows' misses in flight.</summary>
+    private const int FoldedWords = 2;
+
+    /// <summary>
     /// The bytes of records past which a state of more than 16 bytes no longer carries the count in its
     /// pass: the count then folds first, alone, and the heavy pass finds its records in cache. Carried,
     /// the heavy pass reaches each record first, a miss to memory at the head of a long chain, and holds
@@ -3262,6 +3272,7 @@ internal sealed class AggregationPartition
             long recordBytes = Records is { } records ? (long)groups * records.Layout.Stride * sizeof(ulong) : 0;
             int window = recordBytes > WindowedBytes ? _window : rows;
             (int count, int carrier) = CountCarrier(recordBytes > CarriedBytes);
+            bool fetched = recordBytes > FetchedBytes && selection.IsEmpty && Records!.Layout.Stride > FoldedWords;
             for (int start = 0; start < rows; start += window)
             {
                 int end = Math.Min(rows, start + window);
@@ -3276,6 +3287,10 @@ internal sealed class AggregationPartition
                 if (first >= 0)
                 {
                     Slots[first].StepRows(Input(number, arena, first, rows, selection).Window(start, end), rowGroups);
+                }
+                else if (fetched)
+                {
+                    Records!.Fetch(rowGroups[start..end]);
                 }
 
                 // A slot and its twin, the same aggregate over another column, fold in one pass when they can.

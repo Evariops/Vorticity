@@ -2,6 +2,7 @@ using System;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics.X86;
 using Vorticity.Buffers;
 
 namespace Vorticity.Aggregating;
@@ -192,6 +193,33 @@ internal sealed class GroupRecords
         if (!viewed)
         {
             _account.Return(held);
+        }
+    }
+
+    /// <summary>
+    /// Asks the caches for the records of <paramref name="groups"/>, which a pass over them reads next: as many misses in
+    /// flight as the core holds, where a pass that folds a value into a state of several words waits on a few rows' at once.
+    /// </summary>
+    internal unsafe void Fetch(ReadOnlySpan<int> groups)
+    {
+        if (!Sse.IsSupported)
+        {
+            return;
+        }
+
+        nint stride = _layout.Stride * sizeof(ulong);
+        fixed (ulong* words = _words)
+        {
+            byte* records = (byte*)(words + _base);
+            foreach (int group in groups)
+            {
+                byte* record = records + (group * stride);
+                Sse.Prefetch0(record);
+                for (nint line = Line; line < stride; line += Line)
+                {
+                    Sse.Prefetch0(record + line);
+                }
+            }
         }
     }
 
