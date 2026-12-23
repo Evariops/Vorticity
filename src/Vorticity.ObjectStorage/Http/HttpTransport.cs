@@ -31,8 +31,8 @@ namespace Vorticity.ObjectStorage.Http;
 /// </para>
 /// <para>
 /// The handler is the platform's: it opens connections as it does for any client, under a deadline of
-/// their own, closes rather than drains a body abandoned before its end, follows no redirect and keeps
-/// no cookie.
+/// their own, reads to its end the short body of an answer whose status said all, closes rather than
+/// drains a longer one abandoned before its end, follows no redirect and keeps no cookie.
 /// </para>
 /// </remarks>
 internal sealed class HttpTransport : IAsyncDisposable
@@ -511,9 +511,21 @@ internal sealed class HttpTransport : IAsyncDisposable
     }
 
     /// <summary>
+    /// What is left of a body at most for its connection to be read to the end of it, and used again, once the answer is
+    /// done with: the message beside a refusal, or beside the 404 of a key no object is under, a few hundred bytes that often
+    /// arrive after the headers. A connection closed for them costs the next request a new one, two or three round trips
+    /// where it is TLS. An announced length says more is left before anything is read, and closes the connection at once; a
+    /// body in chunks announces none, and is read this far, within <see cref="DrainTimeout"/>.
+    /// </summary>
+    private const int DrainBytes = 64 << 10;
+
+    /// <summary>How long a connection waits at most for the rest of a body nobody reads: the caller has its answer, and only the connection waits.</summary>
+    private static readonly TimeSpan DrainTimeout = TimeSpan.FromSeconds(1);
+
+    /// <summary>
     /// The platform's handler, set for object stores: its pool follows the service's name resolution,
     /// a connection that takes too long to open is given up, and a body abandoned is closed rather than
-    /// drained. Which address a new connection takes is the platform's choice.
+    /// drained past <see cref="DrainBytes"/>. Which address a new connection takes is the platform's choice.
     /// </summary>
     private static SocketsHttpHandler CreateHandler(StoreTransportOptions options) => new SocketsHttpHandler
     {
@@ -524,8 +536,8 @@ internal sealed class HttpTransport : IAsyncDisposable
         UseCookies = false,
         AutomaticDecompression = DecompressionMethods.None,
         AllowAutoRedirect = false,
-        MaxResponseDrainSize = 0,
-        ResponseDrainTimeout = TimeSpan.Zero,
+        MaxResponseDrainSize = DrainBytes,
+        ResponseDrainTimeout = DrainTimeout,
         Expect100ContinueTimeout = TimeSpan.FromSeconds(1),
         UseProxy = true,
         Proxy = options.Proxy,

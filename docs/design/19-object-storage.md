@@ -328,7 +328,7 @@ batch is the platform's constant per request and nothing else.
 | turned off | cookies, automatic decompression and redirects, since S3 answers a request sent to the wrong region with a redirect that names the right one, and the store signs the request again for it |
 | proxies | the environment's (`HTTPS_PROXY`, `NO_PROXY`), as the platform reads them, or one given in the options |
 | large puts | `Expect: 100-continue` on a put larger than a part, so a request refused on its headers, a denied one or a bad signature, costs no body |
-| draining | none (`MaxResponseDrainSize` of 0): a body abandoned before its end, a stalled read, closes its connection instead of being read to the end for nothing |
+| draining | 64 KiB (`MaxResponseDrainSize`), within a second (`ResponseDrainTimeout`): the message beside a 404 or a 412, which nobody reads, is read to its end after the caller has its answer, and the connection serves the next request. A longer body abandoned before its end closes its connection instead of being read for nothing |
 | tracing | the platform's metrics and traces stay on. The trace header it adds is outside every service's signature, and a store can turn its propagation off |
 
 ### 6.3 A request
