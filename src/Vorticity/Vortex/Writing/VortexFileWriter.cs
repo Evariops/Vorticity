@@ -2854,26 +2854,23 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         // Runs still in a merge's inputs: each column gathered run after run from the inputs' batches, in one pass. Which
         // variant columns' rows are taken from what the inputs took of them is decided first: it decides what is gathered
         // of their values.
-        if (!_mayShareChildren)
+        bool[]? held = RunsHeld(staging);
+        if (GatheredByRuns(staging, held) is >= 0 and int assembled)
         {
-            bool[]? held = RunsHeld(staging);
-            if (GatheredByRuns(staging, held) is >= 0 and int assembled)
-            {
-                TakeRuns(staging, assembled, held);
-                staging.Gathers = false;
-                staging.Parts.Clear();
-                Ledger?.Release(staging, ref staging.FirstRun);
-                return assembled;
-            }
-
-            if (held is not null)
-            {
-                Array.Clear(held);
-            }
+            TakeRuns(staging, assembled, held);
+            staging.Gathers = false;
+            staging.Parts.Clear();
+            Ledger?.Release(staging, ref staging.FirstRun);
+            return assembled;
         }
 
-        // A schema the gather by runs does not take, a decimal's: a window of each batch, gathered where they lie, then
-        // copied once. Each window copied first, then the windows concatenated and their rows gathered, paid the copy of
+        if (held is not null)
+        {
+            Array.Clear(held);
+        }
+
+        // A form the gather by runs does not take, lists that share their elements: a window of each batch, gathered where
+        // they lie, then copied once. Each window copied first, then the windows concatenated and their rows gathered, paid the copy of
         // every node of the schema for each of a block's eighty windows of metric records, half of its assembly's 630 µs
         // (2026-11-18).
         if (!_mayShareChildren && Windowed(staging))

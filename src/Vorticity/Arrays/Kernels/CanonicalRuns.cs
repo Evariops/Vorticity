@@ -6,6 +6,7 @@ using Vorticity.Arrays.Decoders.Compressed;
 using Vorticity.Buffers;
 using Vorticity.Layouts;
 using Vorticity.Types;
+using Vorticity.Types.Numerics;
 
 namespace Vorticity.Arrays.Decoders.Canonical;
 
@@ -43,6 +44,9 @@ internal static class CanonicalRuns
     private const int StackSources = 64;
     private const int StackFields = 32;
 
+    /// <summary>The rows of a list whose offsets and sizes are read at once, widened.</summary>
+    private const int ListRows = 64;
+
     /// <summary>A node rows are taken from: its arena, the node, and the rows the runs span of it, which a column it holds encoded is decoded over.</summary>
     internal interface ISource
     {
@@ -63,9 +67,8 @@ internal static class CanonicalRuns
     internal readonly record struct Run(int Source, int Row, int Rows);
 
     /// <summary>
-    /// Whether <see cref="Gather"/> takes nodes of <paramref name="dtype"/>: booleans, numbers, texts, structs, variants and
-    /// extensions of those. A list shares its elements between rows and a decimal may widen from one source to the next,
-    /// which the gather by slices handles.
+    /// Whether <see cref="Gather"/> takes nodes of <paramref name="dtype"/>: booleans, numbers, decimals, texts, structs,
+    /// variants, and lists, maps and extensions of those.
     /// </summary>
     internal static bool Takes(DType dtype)
     {
@@ -77,7 +80,15 @@ internal static class CanonicalRuns
             case DTypeKind.Utf8:
             case DTypeKind.Binary:
             case DTypeKind.Variant:
+            case DTypeKind.Decimal:
                 return true;
+
+            case DTypeKind.List:
+            case DTypeKind.FixedSizeList:
+                return Takes(dtype.ElementType);
+
+            case DTypeKind.Map:
+                return Takes(dtype.KeyType) && Takes(dtype.ValueType);
 
             case DTypeKind.Struct:
                 for (int field = 0; field < dtype.FieldCount; field++)
@@ -146,11 +157,21 @@ internal static class CanonicalRuns
     /// </summary>
     private readonly record struct At(int Node, int Shift, bool Local);
 
-    /// <summary>A gather under way: where it gathers into, its sources, its runs and their rows.</summary>
+    /// <summary>The rows <see cref="First"/> to <see cref="End"/> of a node.</summary>
+    private readonly record struct Extent(int First, int End);
+
+    /// <summary>
+    /// A gather under way: where it gathers into, its sources, its runs and their rows. The elements of a list are gathered
+    /// by a pass of their own, whose runs name elements and whose <paramref name="extents"/> are the elements its runs span
+    /// of each source, in place of the rows the source gives.
+    /// </summary>
     private readonly ref struct Pass<TSource>(
-        ArrayDecodeContext context, ReadOnlySpan<TSource> sources, ReadOnlySpan<Run> runs, int rows, ReadOnlySpan<bool> shredded)
+        ArrayDecodeContext context, ReadOnlySpan<TSource> sources, ReadOnlySpan<Run> runs, int rows, ReadOnlySpan<bool> shredded,
+        ReadOnlySpan<Extent> extents = default)
         where TSource : struct, ISource
     {
+        private readonly ReadOnlySpan<Extent> _extents = extents;
+
         internal readonly ArrayDecodeContext Context = context;
         internal readonly CanonicalArena Into = context.Canonical;
         internal readonly ReadOnlySpan<TSource> Sources = sources;
@@ -169,10 +190,13 @@ internal static class CanonicalRuns
         /// <summary>The column of source <paramref name="source"/>, held encoded, decoded over the rows the runs span of the source.</summary>
         internal At Decoded(int source, At at)
         {
-            TSource from = Sources[source];
-            int slice = CanonicalSlice.SliceAcross(at.Local ? Into : from.Arena, Into, at.Node, from.First - at.Shift, from.End - from.First);
-            return new At(Into.DecodedTree(slice), from.First, true);
+            Extent span = ExtentOf(source);
+            int slice = CanonicalSlice.SliceAcross(ArenaOf(source, at.Local), Into, at.Node, span.First - at.Shift, span.End - span.First);
+            return new At(Into.DecodedTree(slice), span.First, true);
         }
+
+        /// <summary>The rows the runs span of source <paramref name="source"/>.</summary>
+        internal Extent ExtentOf(int source) => _extents.IsEmpty ? new Extent(Sources[source].First, Sources[source].End) : _extents[source];
     }
 
     private static int Node<TSource>(in Pass<TSource> pass, DType dtype, Span<At> at, int depth, bool shredded = false)
@@ -221,8 +245,14 @@ internal static class CanonicalRuns
                 return Bool(in pass, dtype, at);
             case CanonicalKind.Primitive:
                 return Primitive(in pass, dtype, at);
+            case CanonicalKind.Decimal:
+                return Decimals(in pass, dtype, at);
             case CanonicalKind.VarBinView:
                 return Views(in pass, dtype, at);
+            case CanonicalKind.ListView:
+                return Lists(in pass, dtype, at, depth);
+            case CanonicalKind.FixedSizeList:
+                return FixedSizeLists(in pass, dtype, at, depth);
             case CanonicalKind.Struct:
                 return Struct(in pass, dtype, at, depth, shredded);
             case CanonicalKind.Extension:
@@ -252,6 +282,7 @@ internal static class CanonicalRuns
         {
             DTypeKind.Utf8 or DTypeKind.Binary => Views(in pass, dtype, at),
             DTypeKind.Primitive => Primitive(in pass, dtype, at),
+            DTypeKind.Decimal => Decimals(in pass, dtype, at),
             _ => -1,
         };
     }
@@ -388,29 +419,302 @@ internal static class CanonicalRuns
 
             // Uninitialized: the runs tile the rows, each writing its own.
             VortexBuffer values = pass.Into.AllocateUninitialized(bytes, Align, out Span<byte> writable);
-            int offset = 0;
-            foreach (Run run in pass.Runs)
-            {
-                ref readonly FixedSource from = ref sources[run.Source];
-                int count = run.Rows * width;
-                if (from.Constant)
-                {
-                    RowKernels.Tile(writable.Slice(offset, count), from.Values.Span);
-                }
-                else
-                {
-                    from.Values.Span.Slice((run.Row - from.Shift) * width, count).CopyTo(writable[offset..]);
-                }
-
-                offset += count;
-            }
-
+            Copy(pass.Runs, sources, width, writable);
             CanonicalArena.Materialized(bytes);
             return pass.Into.AddPrimitive(dtype, pass.Rows, validity, ptype, values);
         }
         finally
         {
             scratch.Dispose();
+        }
+    }
+
+    /// <summary>The values of <paramref name="width"/> bytes the runs take of <paramref name="sources"/>, end to end in <paramref name="into"/>.</summary>
+    private static void Copy(ReadOnlySpan<Run> runs, ReadOnlySpan<FixedSource> sources, int width, Span<byte> into)
+    {
+        int offset = 0;
+        foreach (Run run in runs)
+        {
+            ref readonly FixedSource from = ref sources[run.Source];
+            int count = run.Rows * width;
+            if (from.Constant)
+            {
+                RowKernels.Tile(into.Slice(offset, count), from.Values.Span);
+            }
+            else
+            {
+                from.Values.Span.Slice((run.Row - from.Shift) * width, count).CopyTo(into[offset..]);
+            }
+
+            offset += count;
+        }
+    }
+
+    /// <summary>
+    /// A column of decimals, of the widest storage a source holds it in: the values of a narrower source are extended by
+    /// their sign, a run at a time.
+    /// </summary>
+    private static int Decimals<TSource>(in Pass<TSource> pass, DType dtype, ReadOnlySpan<At> at)
+        where TSource : struct, ISource
+    {
+        Span<FixedSource> stack = stackalloc FixedSource[StackSources];
+        Span<int> widthStack = stackalloc int[StackSources];
+        Scratch<FixedSource> scratch = new Scratch<FixedSource>(at.Length, stack);
+        Scratch<int> scratchWidths = new Scratch<int>(at.Length, widthStack);
+        try
+        {
+            Span<FixedSource> sources = scratch.Span;
+            Span<int> widths = scratchWidths.Span;
+            int width = 0;
+            bool alike = true;
+            for (int s = 0; s < at.Length; s++)
+            {
+                CanonicalNode node = pass.NodeOf(s, at[s]);
+                ref readonly CanonicalRecord record = ref node.Arena.RecordRef(node.Index);
+                bool constant = record.Kind == CanonicalKind.Constant;
+                widths[s] = DecimalStorage.ByteWidth(node.Storage);
+                sources[s] = new FixedSource { Values = constant ? record.BufferA.Slice(0, (int)record.FixedSize) : record.BufferA, Shift = at[s].Shift, Constant = constant };
+                alike &= s == 0 || widths[s] == width;
+                width = Math.Max(width, widths[s]);
+            }
+
+            Validity validity = ValidityOf(in pass, dtype, at);
+            DecimalStorageType storage = DecimalStorage.FromByteWidth(width);
+            int bytes = ArrayDecodeContext.CheckedMultiply(pass.Rows, width, "gathered decimals");
+            if (bytes == 0)
+            {
+                return pass.Into.AddDecimal(dtype, pass.Rows, validity, storage, dtype.Precision, dtype.Scale, VortexBuffer.Empty);
+            }
+
+            // Uninitialized: the runs tile the rows, each writing its own.
+            VortexBuffer values = pass.Into.AllocateUninitialized(bytes, Align, out Span<byte> writable);
+            if (alike)
+            {
+                Copy(pass.Runs, sources, width, writable);
+            }
+            else
+            {
+                int offset = 0;
+                foreach (Run run in pass.Runs)
+                {
+                    ref readonly FixedSource from = ref sources[run.Source];
+                    int held = widths[run.Source];
+                    ReadOnlySpan<byte> taken = from.Values.Span;
+                    for (int j = 0; j < run.Rows; j++)
+                    {
+                        ReadOnlySpan<byte> element = from.Constant ? taken : taken.Slice((run.Row - from.Shift + j) * held, held);
+                        Span<byte> target = writable.Slice(offset, width);
+                        element.CopyTo(target);
+                        target[held..].Fill((element[^1] & 0x80) != 0 ? (byte)0xFF : (byte)0x00);
+                        offset += width;
+                    }
+                }
+            }
+
+            CanonicalArena.Materialized(bytes);
+            return pass.Into.AddDecimal(dtype, pass.Rows, validity, storage, dtype.Precision, dtype.Scale, values);
+        }
+        finally
+        {
+            scratchWidths.Dispose();
+            scratch.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// A column of lists or of maps: the elements the runs' rows name gathered by runs of their own, row after row, and the
+    /// rows' offsets counting on over them. Lists that lie end to end in their source are one run of its elements; an empty
+    /// row and a null one name none, and stand where the next row starts.
+    /// </summary>
+    /// <returns>
+    /// The node, or -1 when the rows name more elements than their sources hold between the first and the last of them: some
+    /// are shared, and copied a row at a time they could take any room.
+    /// </returns>
+    private static int Lists<TSource>(in Pass<TSource> pass, DType dtype, ReadOnlySpan<At> at, int depth)
+        where TSource : struct, ISource
+    {
+        int rows = pass.Rows;
+        Span<Extent> extentStack = stackalloc Extent[StackSources];
+        Span<At> childStack = stackalloc At[StackSources];
+        Span<Run> runStack = stackalloc Run[StackSources];
+        Scratch<Extent> extentScratch = new Scratch<Extent>(at.Length, extentStack);
+        Scratch<At> children = new Scratch<At>(at.Length, childStack);
+        Scratch<Run> runScratch = new Scratch<Run>(rows, runStack);
+        try
+        {
+            Span<Extent> extents = extentScratch.Span;
+            Span<At> child = children.Span;
+            for (int s = 0; s < at.Length; s++)
+            {
+                CanonicalNode node = pass.NodeOf(s, at[s]);
+                if (node.Kind != CanonicalKind.ListView)
+                {
+                    return -1;
+                }
+
+                extents[s] = new Extent(int.MaxValue, 0);
+                child[s] = new At(node.ElementsIndex, 0, at[s].Local);
+            }
+
+            Validity validity = ValidityOf(in pass, dtype, at);
+            int bytes = ArrayDecodeContext.CheckedMultiply(rows, sizeof(uint), "gathered list offsets");
+            VortexBuffer offsets = VortexBuffer.Empty;
+            VortexBuffer sizes = VortexBuffer.Empty;
+            Span<byte> offsetBytes = default;
+            Span<byte> sizeBytes = default;
+            if (bytes > 0)
+            {
+                offsets = pass.Into.AllocateUninitialized(bytes, Align, out offsetBytes);
+                sizes = pass.Into.AllocateUninitialized(bytes, Align, out sizeBytes);
+            }
+
+            Span<Run> runs = runScratch.Span;
+            int count = Elements(in pass, at, extents, runs, MemoryMarshal.Cast<byte, uint>(offsetBytes), MemoryMarshal.Cast<byte, uint>(sizeBytes), out long named);
+            long spanned = 0;
+            for (int s = 0; s < extents.Length; s++)
+            {
+                if (extents[s].End == 0)
+                {
+                    extents[s] = default;
+                }
+
+                spanned += extents[s].End - extents[s].First;
+            }
+
+            if (named > spanned || named > int.MaxValue)
+            {
+                return -1;
+            }
+
+            // The dtype of the elements is the child's: a map's are structs of a key and a value its own dtype does not name.
+            DType element = pass.NodeOf(0, child[0]).DType;
+            int elements = Node(new Pass<TSource>(pass.Context, pass.Sources, runs[..count], (int)named, default, extents), element, child, depth + 1);
+            if (elements < 0)
+            {
+                return -1;
+            }
+
+            CanonicalArena.Materialized(2L * bytes);
+            return pass.Into.AddListView(dtype, rows, validity, elements, offsets, PType.U32, sizes, PType.U32);
+        }
+        finally
+        {
+            runScratch.Dispose();
+            children.Dispose();
+            extentScratch.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// The runs of elements the rows of a pass over lists name, into <paramref name="runs"/>, and how many they are; the
+    /// elements they span of each source, into <paramref name="extents"/>; and each row's offset over them and size.
+    /// </summary>
+    private static int Elements<TSource>(
+        in Pass<TSource> pass, ReadOnlySpan<At> at, Span<Extent> extents, Span<Run> runs, Span<uint> offsets, Span<uint> sizes, out long named)
+        where TSource : struct, ISource
+    {
+        Span<long> starts = stackalloc long[ListRows];
+        Span<long> lengths = stackalloc long[ListRows];
+        int count = 0;
+        int position = 0;
+        named = 0;
+        foreach (Run run in pass.Runs)
+        {
+            At from = at[run.Source];
+            CanonicalNode node = pass.NodeOf(run.Source, from);
+            ReadOnlySpan<byte> offsetBytes = node.Offsets.Span;
+            ReadOnlySpan<byte> sizeBytes = node.Sizes.Span;
+            int offsetWidth = node.OffsetPType.ByteWidth();
+            int sizeWidth = node.SizePType.ByteWidth();
+            Extent extent = extents[run.Source];
+            for (int done = 0; done < run.Rows;)
+            {
+                int first = run.Row - from.Shift + done;
+                int taken = Math.Min(ListRows, run.Rows - done);
+                CanonicalSupport.ReadIntegers(offsetBytes[(first * offsetWidth)..], node.OffsetPType, 0, starts[..taken]);
+                CanonicalSupport.ReadIntegers(sizeBytes[(first * sizeWidth)..], node.SizePType, 0, lengths[..taken]);
+                done += taken;
+                for (int j = 0; j < taken; j++, position++)
+                {
+                    offsets[position] = (uint)named;
+                    int size = (int)Math.Max(lengths[j], 0);
+                    sizes[position] = (uint)size;
+                    if (size == 0)
+                    {
+                        continue;
+                    }
+
+                    int start = checked((int)starts[j]);
+                    int end = checked(start + size);
+                    named += size;
+                    extent = new Extent(Math.Min(extent.First, start), Math.Max(extent.End, end));
+                    if (count > 0 && runs[count - 1] is Run last && last.Source == run.Source && last.Row + last.Rows == start)
+                    {
+                        runs[count - 1] = last with { Rows = last.Rows + size };
+                    }
+                    else
+                    {
+                        runs[count++] = new Run(run.Source, start, size);
+                    }
+                }
+            }
+
+            extents[run.Source] = extent;
+        }
+
+        return count;
+    }
+
+    /// <summary>A column of lists of one size: the elements of the runs' rows, gathered by the same runs that many times as long.</summary>
+    private static int FixedSizeLists<TSource>(in Pass<TSource> pass, DType dtype, ReadOnlySpan<At> at, int depth)
+        where TSource : struct, ISource
+    {
+        int size = checked((int)dtype.FixedSize);
+        Span<Extent> extentStack = stackalloc Extent[StackSources];
+        Span<At> childStack = stackalloc At[StackSources];
+        Span<Run> runStack = stackalloc Run[StackSources];
+        Scratch<Extent> extentScratch = new Scratch<Extent>(at.Length, extentStack);
+        Scratch<At> children = new Scratch<At>(at.Length, childStack);
+        Scratch<Run> runScratch = new Scratch<Run>(pass.Runs.Length, runStack);
+        try
+        {
+            Span<Extent> extents = extentScratch.Span;
+            Span<At> child = children.Span;
+            for (int s = 0; s < at.Length; s++)
+            {
+                CanonicalNode node = pass.NodeOf(s, at[s]);
+                if (node.Kind != CanonicalKind.FixedSizeList)
+                {
+                    return -1;
+                }
+
+                if (node.FixedSize != dtype.FixedSize)
+                {
+                    ArraysThrow.Format($"Source {s} holds {node.FixedSize} elements per row where the dtype says {dtype.FixedSize}.");
+                }
+
+                Extent span = pass.ExtentOf(s);
+                extents[s] = new Extent(checked(span.First * size), checked(span.End * size));
+                child[s] = new At(node.ElementsIndex, checked(at[s].Shift * size), at[s].Local);
+            }
+
+            Span<Run> runs = runScratch.Span;
+            for (int r = 0; r < runs.Length; r++)
+            {
+                Run run = pass.Runs[r];
+                runs[r] = new Run(run.Source, run.Row * size, run.Rows * size);
+            }
+
+            Validity validity = ValidityOf(in pass, dtype, at);
+            int count = FixedSizeListDecoder.ElementCount(pass.Rows, dtype.FixedSize);
+            int elements = Node(new Pass<TSource>(pass.Context, pass.Sources, runs, count, default, extents), dtype.ElementType, child, depth + 1);
+            return elements < 0 ? -1 : pass.Into.AddFixedSizeList(dtype, pass.Rows, validity, elements, dtype.FixedSize);
+        }
+        finally
+        {
+            runScratch.Dispose();
+            children.Dispose();
+            extentScratch.Dispose();
         }
     }
 
