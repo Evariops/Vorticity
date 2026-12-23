@@ -390,6 +390,7 @@ internal readonly struct BitPackPlan
     /// column with nulls: a null row counts at width zero through its index rather than through a
     /// branch, four rows per step into four histograms of each.
     /// </summary>
+    [SkipLocalsInit]
     private static void MaskedWidths<T>(
         ReadOnlySpan<T> values, ReadOnlySpan<byte> bits, int bitOffset, T reference, int elementBits,
         Span<int> frames, Span<int> zigzags)
@@ -469,6 +470,7 @@ internal readonly struct BitPackPlan
     /// The framed and the zigzag widths of an all-valid column, four rows per step into four
     /// histograms of each, as <see cref="FramedWidths"/> takes the framed ones alone.
     /// </summary>
+    [SkipLocalsInit]
     private static void BothWidths<T>(
         ReadOnlySpan<T> values, T reference, int elementBits, Span<int> frames, Span<int> zigzags)
         where T : unmanaged, IBinaryInteger<T>, IUnsignedNumber<T>

@@ -2692,6 +2692,7 @@ internal static class BlockStatsPass
     /// value itself.
     /// </para>
     /// </remarks>
+    [SkipLocalsInit]
     internal static void CountLaneWidths<T>(
         ReadOnlySpan<T> values, ReadOnlySpan<byte> bits, int firstBit, bool masked, bool zigzag, Span<int> widths,
         ulong reference = 0)

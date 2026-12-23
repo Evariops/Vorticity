@@ -756,6 +756,7 @@ internal static class GroupSort
     /// A million groups by their count, their ties by their key, took 226 ms through comparisons, nearly every one a tie
     /// of counts broken by the keys' index through two calls; four passes over them here.
     /// </remarks>
+    [SkipLocalsInit]
     internal static bool TrySortByKeys(Block<int> positions, int count, ColumnOrder[] orders, QueryMemory? memory, CancellationToken cancellationToken)
     {
         if (count < 2)

@@ -1371,6 +1371,7 @@ internal sealed class FixedKeys<TValue> : GroupKeys
     /// time one after the other, ten million keys in the order of the rows, made the first pass read
     /// every page for nothing, 14 % of the scan.
     /// </remarks>
+    [SkipLocalsInit]
     private void DirectTwoPasses(ReadOnlySpan<TValue> canonical, ReadOnlySpan<ulong> validity, int rows, Block<int> rowGroups)
     {
         long min = _directMin;
@@ -1634,6 +1635,12 @@ internal sealed class FixedKeys<TValue> : GroupKeys
 
     /// <summary>The first pass of a chunk once every value of a span numbered whole is met: a row's group is its number, -1 past the bounds.</summary>
     /// <returns>The groups or-ed together: negative when a row is left for the lookup.</returns>
+    /// <remarks>
+    /// Compiled fully optimized at once, without the tiers and their profile. Called once a batch, tiered, it stayed
+    /// in its first, unoptimized code for the first ten to forty questions of a process, a tenth of the time of a
+    /// count and sum by 10³ keys.
+    /// </remarks>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static int Numbers(ReadOnlySpan<TValue> values, Span<int> groups, long min, ulong span)
     {
         int left = 0;

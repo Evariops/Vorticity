@@ -85,6 +85,8 @@ jobs:
           while IFS= read -r path; do
             [ -z "$path" ] && continue
             case "$path" in
+              # The pin of the row vectors: the cross-check job holds what that tool wrote to it.
+              tools/row-vectors/Cargo.toml) crosscheck=true ;;
               # Read by no build and no test: the documentation, the repository's own settings, and
               # the Rust tools CI never builds (tools/row-vectors and tools/vxbench-rs are run by
               # hand, their output committed).
@@ -136,7 +138,9 @@ jobs:
       # A pull request's commits since its base, a push's since the commit it moved the branch from,
       # and the whole history otherwise. The version matches the betterleaks rev in
       # .pre-commit-config.yaml. Since 1.10, betterleaks reads .betterleaks.toml only when --config
-      # names it, and without its allowlist it takes the constants of hash functions for secrets.
+      # names it, and without its filter it takes the constants of hash functions for secrets. A merge
+      # is read too, for what resolving its conflicts adds. Never -v here: since 2.0 it no longer
+      # prints the findings, which are printed anyway, but sends each to its provider to try it.
       - name: betterleaks over the commits the change brings
         env:
           EVENT: ${{ github.event_name }}
@@ -144,13 +148,13 @@ jobs:
           BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          go install github.com/betterleaks/betterleaks@v1.10.1
+          go install github.com/betterleaks/betterleaks/v2@v2.0.3
           case "$EVENT" in
             pull_request) range="$BASE..HEAD" ;;
             push) if [[ "$BEFORE" =~ ^0+$ ]]; then range=HEAD; else range="$BEFORE..HEAD"; fi ;;
             *) range=HEAD ;;
           esac
-          "$(go env GOPATH)/bin/betterleaks" git --no-banner --redact --verbose --config .betterleaks.toml --log-opts="$range" .
+          "$(go env GOPATH)/bin/betterleaks" git --no-banner --redact --config .betterleaks.toml --include=merges --revision="$range" .
 
       # The version matches the zizmor-pre-commit rev in .pre-commit-config.yaml.
       - name: zizmor, pedantic
@@ -223,6 +227,16 @@ jobs:
             filters: >-
               --filter-not-trait Category=RunsAlone
               --filter-namespace Vorticity.Tests.IO*
+          # The 128-bit kernels whose ARM64 path is not the x64 one by construction, tbl where x64 has pshufb and whose
+          # indices past a table read zero: a dictionary's answers looked up in tables of sixteen. The filters of
+          # different kinds narrow each other, so they run on a runner of their own.
+          - name: Vorticity's Arm64 table lookups on macOS
+            key: arm64-macos
+            os: macos-latest
+            projects: tests/Vorticity.Tests
+            filters: >-
+              --filter-not-trait Category=RunsAlone
+              --filter-class Vorticity.Tests.Compute.CodeAnswersTests
           - name: the conformance corpus
             key: conformance
             projects: tests/Vorticity.Conformance

@@ -575,6 +575,7 @@ internal sealed class StringBounds
     /// Folds <paramref name="whole"/>, a value read whole, into the bounds: a constant's, which every valid row of its range
     /// holds, so that a block whose rows came as a constant has the bounds the same rows have as views.
     /// </summary>
+    [SkipLocalsInit]
     internal void FoldValue(ReadOnlySpan<byte> whole)
     {
         // On the stack under a kibibyte, a block of the pool past it: the limit is the caller's option, which has no cap.

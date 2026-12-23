@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
@@ -486,6 +487,7 @@ public readonly struct Variant : IEquatable<Variant>
     /// array, whose keys join the object's dictionary.
     /// </summary>
     /// <exception cref="ArgumentException">A key repeats, or is null.</exception>
+    [SkipLocalsInit]
     private static Variant? ScalarObject(ReadOnlySpan<(string Key, Variant Value)> fields)
     {
         int count = fields.Length;

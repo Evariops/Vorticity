@@ -120,7 +120,7 @@ the row encoding, which a project acknowledges once before it builds.
 | [errors.md](errors.md) | the exceptions the library raises, what each one means, and which ones are your fault |
 | [limits.md](limits.md) | the caps that protect a reader from a hostile file, and the options for input you do not trust |
 | [observability.md](observability.md) | metrics, activities, event counters and per-scan statistics, and what each number tells you |
-| [native-aot.md](native-aot.md) | publish an application that uses the library ahead of time |
+| [native-aot.md](native-aot.md) | publish an application that uses the library ahead of time, and what the first question of a process costs on each runtime |
 | [how-it-works.md](how-it-works.md) | the shape of the library in two pages, and where to read further |
 | [benchmarks.md](benchmarks.md) | every figure the bench publishes: Vorticity against the Rust implementation, and each kernel against its baseline |
 | [benchmarks-x64.md](benchmarks-x64.md) | the same measurements on an x64 machine, a Zen 4 processor under Windows, against a Rust built there |
