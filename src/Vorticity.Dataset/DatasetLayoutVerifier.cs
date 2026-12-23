@@ -5,7 +5,9 @@ using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Indexes;
 using Vorticity.IO;
+using Vorticity.Layouts;
 using Vorticity.RowEncoding;
+using Vorticity.Scanning;
 using Vorticity.Types;
 using Vorticity.Writing;
 
@@ -30,8 +32,8 @@ namespace Vorticity.Dataset;
 /// its object dictionaries lie in the order of their type.</item>
 /// </list>
 /// I6 is I1 for the objects merges write; the bytes they hold past <see cref="DatasetLayout.ObjectBytes"/>, a key's rows,
-/// are not counted here. Each object's key columns are decoded once; an object's rows are read whole, as the store's
-/// checks hash it whole.
+/// are not counted here. Each object's key columns are decoded once, in every row, and no other column is read: what the
+/// others hold no invariant asks, and the store's checks hash every byte of the object.
 /// </remarks>
 internal static class DatasetLayoutVerifier
 {
@@ -70,6 +72,23 @@ internal static class DatasetLayoutVerifier
 
         CheckLevels(placed, plan.Organization, problems);
         return problems;
+    }
+
+    /// <summary>The columns of the layout's partition and of its key's components.</summary>
+    private static FieldMask KeyColumns(LayoutPlan plan)
+    {
+        SortedSet<int> fields = [];
+        foreach (LayoutColumn component in plan.Components)
+        {
+            fields.Add(component.Field);
+        }
+
+        if (plan.Partition is { } leading)
+        {
+            fields.Add(leading.Field);
+        }
+
+        return FieldMasks.Of([.. fields]);
     }
 
     /// <summary>
@@ -118,7 +137,14 @@ internal static class DatasetLayoutVerifier
         ObjectLease lease = await dataset.RentAsync(entry, cancellationToken).ConfigureAwait(false);
         await using (lease.ConfigureAwait(false))
         {
-            await foreach (RecordBatch batch in lease.File.Scan().ToBatchesAsync(cancellationToken).ConfigureAwait(false))
+            // A file of the dataset's own columns is read in those of the key, one of an older schema whole.
+            ScanBuilder rowsOf = lease.File.ScanBuilder();
+            if (dataset.Snapshot.Schema.ColumnsOf(lease.File.DType, entry.Key) is null)
+            {
+                rowsOf = rowsOf.ProjectMask(KeyColumns(plan));
+            }
+
+            await foreach (RecordBatch batch in rowsOf.ExecuteAsync().WithCancellation(cancellationToken).ConfigureAwait(false))
             {
                 using (batch)
                 {
