@@ -132,6 +132,94 @@ public sealed class FilterOwnPassTests
     }
 
     /// <summary>
+    /// A scan that marks the rows kept rather than gathering them, as an aggregation asks, reads the projection of a split
+    /// only where the filter keeps a row of it: whether the column's encoding answered the filter or its own columns did.
+    /// </summary>
+    [Theory]
+    [InlineData("none", false, 1)]
+    [InlineData("none&", true, 1)]
+    [InlineData("none&", true, 4)]
+    public async Task ASplitDeliveredWholeDecodesNothingMoreWhereTheFilterKeepsNothing(string filter, bool decodesColumn, int degree)
+    {
+        Decoders.EnsureRegistered();
+        string path = Write();
+        try
+        {
+            ScanCounters metrics = new ScanCounters();
+            long rows = 0;
+            await using (VortexFile file = await VortexFile.OpenAsync(path, CancellationToken.None))
+            {
+                await foreach (RecordBatch batch in file.ScanBuilder().Where(Filter(filter)).Project("c0", "c2").WithCompaction(false)
+                    .WithDegreeOfParallelism(degree).WithMetrics(metrics).ExecuteAsync().WithCancellation(CancellationToken.None))
+                {
+                    rows += batch.SelectedRows;
+                }
+            }
+
+            Assert.Equal(0, rows);
+            Assert.Equal((decodesColumn ? Rows : 0) + (Rows / 8_192), metrics.ValuesDecoded);
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
+    /// <summary>A scan that marks the rows kept delivers the values of a scan that gathers them, whatever share the filter keeps.</summary>
+    [Theory]
+    [InlineData("sparse", "c0,c2")]
+    [InlineData("sparse&", "c0,c2")]
+    [InlineData("half&", "c1,c3")]
+    [InlineData("half&", "c1")]
+    [InlineData("every&", "c0,c1")]
+    public async Task ASplitDeliveredWholeMarksTheRowsTheFilterKeeps(string filter, string projection)
+    {
+        Decoders.EnsureRegistered();
+        string path = Write();
+        try
+        {
+            string[] columns = projection.Split(',');
+            List<long> got = [];
+            await using (VortexFile file = await VortexFile.OpenAsync(path, CancellationToken.None))
+            {
+                await foreach (RecordBatch batch in file.ScanBuilder().Where(Filter(filter)).Project(columns).WithCompaction(false).ExecuteAsync()
+                    .WithCancellation(CancellationToken.None))
+                {
+                    ReadOnlySpan<ulong> selection = batch.SelectionWords;
+                    for (int row = 0; row < batch.RowCount; row++)
+                    {
+                        if (selection.IsEmpty || ((selection[row >> 6] >> (row & 63)) & 1) != 0)
+                        {
+                            foreach (string column in columns)
+                            {
+                                got.Add(batch.Column(Encoding.UTF8.GetBytes(column)).AsPrimitive<long>().Values[row]);
+                            }
+                        }
+                    }
+                }
+            }
+
+            List<long> expected = [];
+            for (long row = 0; row < Rows; row++)
+            {
+                if (Keeps(filter, Value(1, row)))
+                {
+                    foreach (string column in columns)
+                    {
+                        expected.Add(Value(column[1] - '0', row));
+                    }
+                }
+            }
+
+            Assert.Equal(expected, got);
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
+    /// <summary>
     /// On four lanes, a filter the zone maps cannot answer keeps what one lane keeps and decodes what
     /// one lane decodes: the filter's column once for its window, whatever the lanes' first splits
     /// ask of its encoding, and the projection a zone at a time on each lane.
