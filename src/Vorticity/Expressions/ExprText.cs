@@ -954,6 +954,12 @@ internal static class ExprText
             at--;
         }
 
+        // `has token` is passed as a pair, right before the hole: alone, `has` and `token` are names a column may bear.
+        if (at >= 1 && IsWord(tokens, at - 1, "has") && IsWord(tokens, at, "token"))
+        {
+            at -= 2;
+        }
+
         while (at >= 0 && (tokens[at].Kind == TokenKind.Symbol && tokens[at].Text is "=" or "==" or "!=" or "<>" or "<" or "<=" or ">" or ">="
             || (tokens[at].Kind == TokenKind.Name && IsKeyword(tokens[at].Text))))
         {

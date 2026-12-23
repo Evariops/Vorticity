@@ -65,6 +65,49 @@ public sealed partial class FilterTextTests
         Assert.Throws<VortexSchemaException>(() => file.Scan().Where($"message = {"two"} and id = {"2"}"));
     }
 
+    /// <summary>A hole after <c>has token</c> is a value of the column before it, whatever the file calls its other columns.</summary>
+    [Fact]
+    public async Task AHoleAfterHasTokenIsAValueOfTheColumnBeforeIt()
+    {
+        string word = "timeout";
+        await using VortexFile plain = await WrittenAsync<Line>([new Line(1, "read timeout"), new Line(2, "timeouts"), new Line(3, "a timeout, twice")]);
+        Assert.Equal(2, await plain.Scan().Where($"message has token {word}").CountAsync(Ct));
+        Assert.Equal(1, await plain.Scan().Where($"id > {1L} and message HAS TOKEN {word}").CountAsync(Ct));
+        Assert.Equal(1, await plain.Scan().Where($"not (message has token {word})").CountAsync(Ct));
+        Assert.Throws<VortexSchemaException>(() => plain.Scan().Where($"id has token {word}"));
+        Assert.Throws<FormatException>(() => plain.Scan().Where($"has token {word}"));
+
+        // A column of integers named token does not take the word, and is not asked to.
+        await using VortexFile beside = await WrittenAsync<NumberedLine>([new NumberedLine("read timeout", 7, 1), new NumberedLine("timeouts", 8, 2)]);
+        Assert.Equal(1, await beside.Scan().Where($"message has token {word}").CountAsync(Ct));
+        Assert.Equal(1, await beside.Scan().Where($"message has token {word} and token = {7}").CountAsync(Ct));
+        Assert.Equal(1, await beside.Scan().Where($"has = {2} and token = {8}").CountAsync(Ct));
+    }
+
+    /// <summary>A column named token is a column before every operator, and prints without quotes.</summary>
+    [Fact]
+    public async Task AColumnNamedTokenTakesTheHoleOfEveryOperator()
+    {
+        await using VortexFile numbers = await WrittenAsync<NumberedLine>([new NumberedLine("a", 7, 1), new NumberedLine("b", 8, 2), new NumberedLine("c", 9, 3)]);
+        Assert.Equal(1, await numbers.Scan().Where($"token = {8}").CountAsync(Ct));
+        Assert.Equal(2, await numbers.Scan().Where($"token != {8}").CountAsync(Ct));
+        Assert.Equal(1, await numbers.Scan().Where($"token < {8}").CountAsync(Ct));
+        Assert.Equal(2, await numbers.Scan().Where($"token <= {8}").CountAsync(Ct));
+        Assert.Equal(1, await numbers.Scan().Where($"token > {8}").CountAsync(Ct));
+        Assert.Equal(2, await numbers.Scan().Where($"token >= {8}").CountAsync(Ct));
+        Assert.Equal(2, await numbers.Scan().Where($"token in ({7}, {9})").CountAsync(Ct));
+        Assert.Equal(1, await numbers.Scan().Where($"token not in ({7}, {9})").CountAsync(Ct));
+
+        await using VortexFile texts = await WrittenAsync<TokenLine>([new TokenLine("read timeout"), new TokenLine("timeouts"), new TokenLine("write")]);
+        Assert.Equal(1, await texts.Scan().Where($"token has token {"timeout"}").CountAsync(Ct));
+        Assert.Equal(2, await texts.Scan().Where($"token contains {"timeout"}").CountAsync(Ct));
+        Assert.Equal(1, await texts.Scan().Where($"token starts with {"timeout"}").CountAsync(Ct));
+        Assert.Equal(1, await texts.Scan().Where($"token like {"%out"}").CountAsync(Ct));
+
+        Assert.Equal("token has token 'timeout'", VortexExpr.Parse("token has token 'timeout'").ToString());
+        Assert.Equal("has = 1", VortexExpr.Parse("has = 1").ToString());
+    }
+
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     private static async Task<VortexFile> WrittenAsync<TRow>(TRow[] rows)
@@ -82,4 +125,11 @@ public sealed partial class FilterTextTests
 
     [VortexRecord]
     public partial record struct Line([VortexColumn("id")] long Id, [VortexColumn("message")] string Message);
+
+    [VortexRecord]
+    public partial record struct NumberedLine(
+        [VortexColumn("message")] string Message, [VortexColumn("token")] int Token, [VortexColumn("has")] int Has);
+
+    [VortexRecord]
+    public partial record struct TokenLine([VortexColumn("token")] string Token);
 }
