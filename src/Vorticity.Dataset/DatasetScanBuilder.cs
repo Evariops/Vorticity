@@ -259,8 +259,9 @@ internal sealed partial class DatasetScanBuilder
 
     /// <summary>
     /// Delivers the rows in the key order of a column, across every object the scan reads, equal
-    /// keys in the dataset's order. A batch holds a run of one object's rows, so objects whose keys
-    /// interleave give batches as short as one row.
+    /// keys in the dataset's order. A batch holds a run of one object's rows, or the short runs of
+    /// several whose keys interleave, gathered: its <see cref="RecordBatch.StartRow"/> then speaks of its
+    /// first run alone, as a batch of a file's read in key order says nothing of its other rows' places.
     /// </summary>
     /// <remarks>
     /// On the sort key an object is opened only once it could hold the next row, so a consumer

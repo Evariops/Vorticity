@@ -73,6 +73,17 @@ public sealed class RowKeys : IEncodedKeys
         return elements.AsSpan(start, size);
     }
 
+    /// <summary>The first bytes of the key of row <paramref name="index"/>, to compare it by before its bytes.</summary>
+    internal KeyLead Lead(int index)
+    {
+        if ((uint)index >= (uint)_rowCount)
+        {
+            ThrowRow(index);
+        }
+
+        return KeyLead.Of(Live(), Unsafe.Add(ref _offsets.GetReference(), index), Unsafe.Add(ref _sizes.GetReference(), index));
+    }
+
     [DoesNotReturn]
     private void ThrowRow(int index) =>
         throw new ArgumentOutOfRangeException(nameof(index), index, $"A row of the {_rowCount} keys encoded.");

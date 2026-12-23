@@ -41,6 +41,9 @@ internal sealed class KeyOrderedMerge : IMergedRuns
     private readonly List<MergeInput> _open = [];
     private bool _started;
     private bool _pending;
+
+    // The lead of the bound of the next object to open.
+    private KeyLead _bound;
     private MergeInput? _emitting;
     private int _count;
 
@@ -230,13 +233,13 @@ internal sealed class KeyOrderedMerge : IMergedRuns
         if (!_started)
         {
             _started = true;
-            _pending = await _objects.MoveNextAsync().ConfigureAwait(false);
+            await NextObjectAsync().ConfigureAwait(false);
         }
 
         while (MayHoldNext())
         {
             MergeObject next = _objects.Current;
-            _pending = await _objects.MoveNextAsync().ConfigureAwait(false);
+            await NextObjectAsync().ConfigureAwait(false);
 
             // Inputs done still wait for their windows, which a writer reads: the caller has its writers let go of them when
             // the input to open does not hold beside them, and they go first.
@@ -264,7 +267,44 @@ internal sealed class KeyOrderedMerge : IMergedRuns
             return false;
         }
 
+        Emit(Choose());
+        return true;
+    }
+
+    /// <summary>
+    /// Moves to the next run when that reads nothing, and says whether it did: false when the run is the last of its input's
+    /// batch, or when an object not opened yet may hold the next key, which <see cref="MoveNextAsync"/> then moves to. The
+    /// inputs' batches the runs before lay in stay where they are until it does.
+    /// </summary>
+    internal bool TryStep()
+    {
+        MergeInput input = Emitting();
+        if (_count >= input.Remaining)
+        {
+            return false;
+        }
+
+        input.Skip(_count);
+        LeaveRun();
+        if (Heaped)
+        {
+            SiftDown(0);
+        }
+
         (MergeInput chosen, int count) = Choose();
+        if (count == 0)
+        {
+            return false;
+        }
+
+        Emit((chosen, count));
+        return true;
+    }
+
+    /// <summary>Makes the first <paramref name="run"/> rows of an input the run the merge is on.</summary>
+    private void Emit((MergeInput Input, int Count) run)
+    {
+        (MergeInput chosen, int count) = run;
         _emitting = chosen;
         _count = count;
         // The merge's own count: a range of a piece counts into one of its own, added to the piece's once the range is written,
@@ -276,7 +316,16 @@ internal sealed class KeyOrderedMerge : IMergedRuns
         // The run's window is cut when a caller asks for it (Current): a writer that takes the run where it lies
         // (CurrentRun) needs none.
         _current = null;
-        return true;
+    }
+
+    /// <summary>Forgets the run the merge was on, and the window cut for it.</summary>
+    private void LeaveRun()
+    {
+        _emitting = null;
+        _count = 0;
+        _current = null;
+        _window?.Dispose();
+        _windows?.Reset();
     }
 
     /// <inheritdoc/>
@@ -570,11 +619,7 @@ internal sealed class KeyOrderedMerge : IMergedRuns
         }
 
         int count = _count;
-        _emitting = null;
-        _count = 0;
-        _current = null;
-        _window?.Dispose();
-        _windows?.Reset();
+        LeaveRun();
 
         // Over the heap, the run's input is its top: it sinks to its new key, or leaves. Kept while it takes its next batch:
         // a merge ended there, short of room, knows every other input's next key and not this one's (Stopped).
@@ -622,6 +667,13 @@ internal sealed class KeyOrderedMerge : IMergedRuns
     /// <summary>Whether the open inputs are ordered as a heap, which they are past <see cref="LinearOpen"/>.</summary>
     private bool Heaped => _open.Count > LinearOpen;
 
+    /// <summary>Moves to the next object to open, and reads the lead of its bound.</summary>
+    private async ValueTask NextObjectAsync()
+    {
+        _pending = await _objects.MoveNextAsync().ConfigureAwait(false);
+        _bound = _pending ? KeyLead.Of(_objects.Current.Bound.Span) : default;
+    }
+
     /// <summary>Whether the next unopened object could hold a key at or below every open input's.</summary>
     private bool MayHoldNext()
     {
@@ -635,19 +687,19 @@ internal sealed class KeyOrderedMerge : IMergedRuns
             return true;
         }
 
-        ReadOnlySpan<byte> smallest = _open[0].Key;
+        MergeInput smallest = _open[0];
         if (!Heaped)
         {
             for (int i = 1; i < _open.Count; i++)
             {
-                if (_open[i].Key.SequenceCompareTo(smallest) < 0)
+                if (_open[i].Before(smallest))
                 {
-                    smallest = _open[i].Key;
+                    smallest = _open[i];
                 }
             }
         }
 
-        return _objects.Current.Bound.Span.SequenceCompareTo(smallest) <= 0;
+        return !smallest.IsBelow(_bound, _objects.Current.Bound.Span);
     }
 
     private async ValueTask OpenAsync(MergeObject next)
@@ -699,94 +751,75 @@ internal sealed class KeyOrderedMerge : IMergedRuns
     /// </remarks>
     internal Func<ObjectEntry, ValueTask>? LetGo { get; init; }
 
-    /// <summary>The input holding the smallest key, and how many of its rows go before any other's.</summary>
+    /// <summary>
+    /// The input holding the smallest key, and how many of its rows go before any other's: none when the next object to open
+    /// may hold a key at or below it, which is then opened first (<see cref="MayHoldNext"/>).
+    /// </summary>
     private (MergeInput Chosen, int Count) Choose()
     {
-        // The run ends at the smallest key another input holds, including it only when that input
-        // ranks after the chosen one -- which is the same as asking whether the lowest rank among
-        // the inputs sharing that key ranks after it.
+        // The run ends at the smallest key another input holds, including it only when that input ranks after the chosen one:
+        // the input that comes next after the chosen one, by key then by rank, holds that key and the lowest rank among its
+        // holders.
         MergeInput chosen = _open[0];
-        ReadOnlySpan<byte> limit = default;
-        long limitRank = 0;
-        bool bounded = false;
+        MergeInput? next = null;
         if (Heaped)
         {
-            // The chosen input is the top, and the smallest key another holds is the smaller of
-            // the top's children, with the lowest rank among its holders: the heap orders ties by
-            // rank.
-            MergeInput left = _open[1];
-            limit = left.Key;
-            limitRank = left.Rank;
-            bounded = true;
-            MergeInput right = _open[2];
-            ReadOnlySpan<byte> rightKey = right.Key;
-            if (Before(rightKey, right.Rank, limit, limitRank))
+            next = _open[1];
+            if (_open[2].Before(next))
             {
-                limit = rightKey;
-                limitRank = right.Rank;
+                next = _open[2];
             }
         }
         else
         {
-            // One pass, keeping each key in a local: fetching a key costs more than comparing two,
-            // and choosing then bounding separately would read every key three times over.
-            ReadOnlySpan<byte> chosenKey = chosen.Key;
             for (int i = 1; i < _open.Count; i++)
             {
                 MergeInput input = _open[i];
-                ReadOnlySpan<byte> key = input.Key;
-                int order = key.SequenceCompareTo(chosenKey);
-                if (order < 0 || (order == 0 && input.Rank < chosen.Rank))
+                if (input.Before(chosen))
                 {
-                    // The input it displaces becomes one of the others, and bounds the run like them.
-                    Tighten(ref limit, ref limitRank, ref bounded, chosenKey, chosen.Rank);
+                    next = chosen;
                     chosen = input;
-                    chosenKey = key;
                 }
-                else
+                else if (next is null || input.Before(next))
                 {
-                    Tighten(ref limit, ref limitRank, ref bounded, key, input.Rank);
+                    next = input;
                 }
             }
         }
 
+        ReadOnlySpan<byte> limit = default;
+        KeyLead limitLead = default;
+        long limitRank = 0;
+        if (next is not null)
+        {
+            limit = next.Key;
+            limitLead = next.Lead;
+            limitRank = next.Rank;
+        }
+
         if (_pending)
         {
+            ReadOnlySpan<byte> bound = _objects.Current.Bound.Span;
+            if (!chosen.IsBelow(_bound, bound))
+            {
+                return (chosen, 0);
+            }
+
             // A bound carries no rank, and a run stops strictly before it when ranks are asked for:
             // the lowest rank there is says exactly that, and nothing when they are not.
-            Tighten(ref limit, ref limitRank, ref bounded, _objects.Current.Bound.Span, long.MinValue);
+            if (next is null || !next.IsBelow(_bound, bound))
+            {
+                limit = bound;
+                limitLead = _bound;
+                limitRank = long.MinValue;
+            }
         }
-
-        bool inclusive = !_rankedTies || limitRank > chosen.Rank;
-
-        int count = bounded ? chosen.RunUpTo(limit, inclusive) : chosen.Remaining;
-        if (count <= 0)
+        else if (next is null)
         {
-            throw new InvalidOperationException(
-                $"The merge chose '{chosen.Object}' and could emit none of its rows.");
+            return (chosen, chosen.Remaining);
         }
 
-        return (chosen, count);
-    }
-
-    /// <summary>
-    /// Lowers the run's limit to <paramref name="key"/> when it is the smaller one, keeping the
-    /// lowest rank among the holders of the limit.
-    /// </summary>
-    private static void Tighten(
-        ref ReadOnlySpan<byte> limit, ref long limitRank, ref bool bounded, ReadOnlySpan<byte> key, long rank)
-    {
-        int order = bounded ? key.SequenceCompareTo(limit) : -1;
-        if (order < 0)
-        {
-            limit = key;
-            limitRank = rank;
-            bounded = true;
-        }
-        else if (order == 0 && rank < limitRank)
-        {
-            limitRank = rank;
-        }
+        return (chosen, chosen.RunUpTo(limitLead, limit, inclusive: !_rankedTies || limitRank > chosen.Rank));
     }
 
     private MergeInput Emitting() =>
@@ -811,13 +844,12 @@ internal sealed class KeyOrderedMerge : IMergedRuns
             return;
         }
 
-        ReadOnlySpan<byte> key = input.Key;
         int at = _open.Count - 1;
         while (at > 0)
         {
             int parent = (at - 1) >> 1;
             MergeInput above = _open[parent];
-            if (!Before(key, input.Rank, above.Key, above.Rank))
+            if (!input.Before(above))
             {
                 break;
             }
@@ -842,9 +874,7 @@ internal sealed class KeyOrderedMerge : IMergedRuns
 
     private void SiftDown(int at)
     {
-        // Each key is read once a level: reading one costs more than comparing two.
         MergeInput input = _open[at];
-        ReadOnlySpan<byte> key = input.Key;
         int count = _open.Count;
         while (true)
         {
@@ -855,20 +885,17 @@ internal sealed class KeyOrderedMerge : IMergedRuns
             }
 
             MergeInput smaller = _open[child];
-            ReadOnlySpan<byte> smallerKey = smaller.Key;
             if (child + 1 < count)
             {
                 MergeInput right = _open[child + 1];
-                ReadOnlySpan<byte> rightKey = right.Key;
-                if (Before(rightKey, right.Rank, smallerKey, smaller.Rank))
+                if (right.Before(smaller))
                 {
                     child++;
                     smaller = right;
-                    smallerKey = rightKey;
                 }
             }
 
-            if (!Before(smallerKey, smaller.Rank, key, input.Rank))
+            if (!smaller.Before(input))
             {
                 break;
             }
@@ -878,13 +905,6 @@ internal sealed class KeyOrderedMerge : IMergedRuns
         }
 
         _open[at] = input;
-    }
-
-    /// <summary>Whether a row of key <paramref name="left"/> comes before one of key <paramref name="right"/>: by key, a tie to the lower rank.</summary>
-    private static bool Before(ReadOnlySpan<byte> left, long leftRank, ReadOnlySpan<byte> right, long rightRank)
-    {
-        int order = left.SequenceCompareTo(right);
-        return order < 0 || (order == 0 && leftRank < rightRank);
     }
 
     /// <summary>
@@ -905,6 +925,9 @@ internal sealed class KeyOrderedMerge : IMergedRuns
         private Window? _window;
         private int _row;
         private int _first;
+
+        // The lead of the key of its current row, read as it comes to it.
+        private KeyLead _lead;
 
         // Kept apart from the batch, which is handed out whole when a run is all of it: a consumer
         // may dispose what it was given, and stepping past it must not read it again.
@@ -976,6 +999,28 @@ internal sealed class KeyOrderedMerge : IMergedRuns
         /// <summary>Its current key, row-encoded.</summary>
         internal ReadOnlySpan<byte> Key => _window!.Keys!.Row(_row);
 
+        /// <summary>The lead of its current key.</summary>
+        internal KeyLead Lead => _lead;
+
+        /// <summary>Whether its current row comes before <paramref name="other"/>'s: by key, a tie to the lower rank.</summary>
+        internal bool Before(MergeInput other)
+        {
+            int order = KeyLead.Compare(in _lead, in other._lead);
+            if (order == 0)
+            {
+                order = Key.SequenceCompareTo(other.Key);
+            }
+
+            return order < 0 || (order == 0 && Rank < other.Rank);
+        }
+
+        /// <summary>Whether its current key lies below <paramref name="bound"/>, whose lead is <paramref name="lead"/>.</summary>
+        internal bool IsBelow(in KeyLead lead, ReadOnlySpan<byte> bound)
+        {
+            int order = KeyLead.Compare(in _lead, in lead);
+            return order < 0 || (order == 0 && Key.SequenceCompareTo(bound) < 0);
+        }
+
         internal ReadOnlySpan<byte> KeyAt(int row) => _window!.Keys!.Row(row);
 
         internal ValueTask StartAsync(IAsyncEnumerable<RecordBatch> batches, CancellationToken cancellationToken)
@@ -985,28 +1030,35 @@ internal sealed class KeyOrderedMerge : IMergedRuns
         }
 
         /// <summary>
-        /// How many rows from here on lie below <paramref name="limit"/>, or at it when
-        /// <paramref name="inclusive"/>.
+        /// How many rows from here on lie below <paramref name="limit"/>, or at it when <paramref name="inclusive"/>: the current
+        /// one, which does, and those after it that do.
         /// </summary>
         /// <remarks>
-        /// The batch's last row first: objects whose keys do not interleave, a level's, give runs of whole batches, each one
-        /// comparison where a comparison a row took a key-ordered read of 2M rows over 256 such objects 7.3 ns a row. Else
-        /// by gallop, doubling past the run's start, then by halves: a run of n rows in about 2 log n comparisons.
+        /// The row after it first, which ends the run of objects whose keys interleave a row at a time. Then the batch's last:
+        /// objects whose keys do not interleave, a level's, give runs of whole batches, each a comparison or two where one a row
+        /// took a key-ordered read of 2M rows over 256 such objects 7.3 ns a row. Else by gallop, doubling past the run's start,
+        /// then by halves: a run of n rows in about 2 log n comparisons.
         /// </remarks>
-        internal int RunUpTo(ReadOnlySpan<byte> limit, bool inclusive)
+        internal int RunUpTo(in KeyLead lead, ReadOnlySpan<byte> limit, bool inclusive)
         {
             RowKeys keys = _window!.Keys!;
-            if (Within(keys.Row(_rows - 1), limit, inclusive))
+            int low = _row + 1;
+            if (low >= _rows || !Within(keys, low, in lead, limit, inclusive))
+            {
+                return 1;
+            }
+
+            low++;
+            if (Within(keys, _rows - 1, in lead, limit, inclusive))
             {
                 return _rows - _row;
             }
 
             // The rows in [_row, low) lie within the limit, the one at high past it.
-            int low = _row;
             int high = _rows - 1;
             for (int step = 1; low + step < high; step <<= 1)
             {
-                if (!Within(keys.Row(low + step - 1), limit, inclusive))
+                if (!Within(keys, low + step - 1, in lead, limit, inclusive))
                 {
                     high = low + step - 1;
                     break;
@@ -1018,7 +1070,7 @@ internal sealed class KeyOrderedMerge : IMergedRuns
             while (low < high)
             {
                 int middle = low + ((high - low) >> 1);
-                if (Within(keys.Row(middle), limit, inclusive))
+                if (Within(keys, middle, in lead, limit, inclusive))
                 {
                     low = middle + 1;
                 }
@@ -1030,11 +1082,27 @@ internal sealed class KeyOrderedMerge : IMergedRuns
 
             return low - _row;
 
-            static bool Within(ReadOnlySpan<byte> key, ReadOnlySpan<byte> limit, bool inclusive)
+            static bool Within(RowKeys keys, int row, in KeyLead lead, ReadOnlySpan<byte> limit, bool inclusive)
             {
-                int order = key.SequenceCompareTo(limit);
+                KeyLead key = keys.Lead(row);
+                int order = KeyLead.Compare(in key, in lead);
+                if (order == 0)
+                {
+                    order = keys.Row(row).SequenceCompareTo(limit);
+                }
+
                 return order < 0 || (order == 0 && inclusive);
             }
+        }
+
+        /// <summary>Its object's file.</summary>
+        internal VortexFile File => _lease.File;
+
+        /// <summary>Steps over the <paramref name="count"/> rows just emitted, short of its batch's last.</summary>
+        internal void Skip(int count)
+        {
+            _row += count;
+            _lead = _window!.Keys!.Lead(_row);
         }
 
         /// <summary>
@@ -1043,9 +1111,13 @@ internal sealed class KeyOrderedMerge : IMergedRuns
         /// </summary>
         internal async ValueTask<bool> AdvanceAsync(int count)
         {
-            _row += count;
-            if (_row >= _rows)
+            if (count < Remaining)
             {
+                Skip(count);
+            }
+            else
+            {
+                _row += count;
                 await NextAsync().ConfigureAwait(false);
             }
 
@@ -1129,6 +1201,7 @@ internal sealed class KeyOrderedMerge : IMergedRuns
 
                 _window = window;
                 _row = from;
+                _lead = keys.Lead(from);
                 _first = from;
                 _rows = to;
                 return;
@@ -1218,6 +1291,12 @@ internal sealed class KeyOrderedMerge : IMergedRuns
         /// <summary>The bytes a row of the batch names on average; negative until counted.</summary>
         internal double Bytes = -1;
 
+        /// <summary>The batch as a read shows it, some of its columns (<see cref="MergedBatches"/>); null until a run of it is taken, or for all.</summary>
+        internal RecordBatch? Shown;
+
+        /// <summary>Its place among the batches the runs of a read's batch lie in (<see cref="MergedBatches"/>); -1 for none.</summary>
+        internal int Gathered = -1;
+
         /// <summary>The bytes a row of the batch names on average, counted at the first run a writer keeps of it.</summary>
         internal double RowBytes() => Bytes >= 0 ? Bytes : Bytes = BytesPerRow(Batch!);
 
@@ -1235,6 +1314,8 @@ internal sealed class KeyOrderedMerge : IMergedRuns
             Copy = null;
             CitedUpTo = 0;
             Bytes = -1;
+            Shown = null;
+            Gathered = -1;
         }
     }
 
