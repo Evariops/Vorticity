@@ -361,7 +361,7 @@ public sealed partial class Scan<TRecord>
         {
             await foreach (RecordBatch batch in TracedAsync(_source.Rows.BatchesAsync(spec, _counters)).WithCancellation(cancellationToken).ConfigureAwait(false))
             {
-                int count = Fill(batch, binding, ref rows, scratch);
+                int count = SelectedRecords.Fill(batch, binding, ref rows, projected: true, scratch);
                 for (int i = 0; i < count; i++)
                 {
                     yield return rows[i];
@@ -563,36 +563,6 @@ public sealed partial class Scan<TRecord>
 
     private RecordBatch Own(RecordBatch borrowed) =>
         RecordBatch.Own(borrowed.Arena, borrowed.RootIndex, borrowed.StartRow, Schema, _source.Session, borrowed.SelectionWords, borrowed.SelectedRows, Buffers.MemoryAccount.Caller);
-
-    /// <remarks>
-    /// The rows lie in an array the enumeration owns, made at its first batch and made again only for a longer one: a
-    /// record may hold references, which no block of the pool holds, and the collector takes the array when the
-    /// enumeration ends.
-    /// </remarks>
-    private static int Fill(RecordBatch batch, RecordBinding binding, ref TRecord[] rows, RecordScratch scratch)
-    {
-        int count = batch.RowCount;
-        if (rows.Length < count)
-        {
-            rows = new TRecord[count];
-        }
-
-        Columns<TRecord> columns = new Columns<TRecord>(batch, batch.Arena, batch.RootIndex, binding, batch.StartRow, batch.SelectionWords, batch.SelectedRows, projected: true, scratch);
-        TRecord.ReadRows(columns, rows.AsSpan(0, count));
-        if (batch.SelectionWords.IsEmpty)
-        {
-            return count;
-        }
-
-        // A batch delivered whole under a selection yields only its selected rows, in order.
-        int kept = 0;
-        foreach (int row in columns.Selection)
-        {
-            rows[kept++] = rows[row];
-        }
-
-        return kept;
-    }
 
     /// <summary>Enumerates the batches of a scan as borrowed <see cref="Columns{TRecord}"/>.</summary>
     public sealed class AsyncEnumerator : IAsyncDisposable

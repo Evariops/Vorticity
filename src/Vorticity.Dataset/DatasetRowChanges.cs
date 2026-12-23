@@ -920,7 +920,7 @@ internal sealed class ChangedRecords<TRecord> : ChangedRows
 
     internal override async ValueTask TakeAsync(RecordBatch batch, CancellationToken cancellationToken)
     {
-        int count = Fill(batch);
+        int count = SelectedRecords.Fill(batch, _binding, ref _rows, projected: false, scratch: null);
         for (int i = 0; i < count; i++)
         {
             _rows[i] = _update(_rows[i]);
@@ -950,34 +950,6 @@ internal sealed class ChangedRecords<TRecord> : ChangedRows
             _writer = null;
             await writer.AbandonAsync().ConfigureAwait(false);
         }
-    }
-
-    /// <summary>The selected rows of a batch as records, in order, at the front of the buffer.</summary>
-    private int Fill(RecordBatch batch)
-    {
-        int count = batch.RowCount;
-        if (_rows.Length < count)
-        {
-            // An array of the update's own, made at its first batch and again for a longer one: a record may hold
-            // references, which no block of the pool holds.
-            _rows = new TRecord[count];
-        }
-
-        Columns<TRecord> columns = new Columns<TRecord>(
-            batch, batch.Arena, batch.RootIndex, _binding, batch.StartRow, batch.SelectionWords, batch.SelectedRows, projected: false);
-        TRecord.ReadRows(columns, _rows.AsSpan(0, count));
-        if (batch.SelectionWords.IsEmpty)
-        {
-            return count;
-        }
-
-        int kept = 0;
-        foreach (int row in columns.Selection)
-        {
-            _rows[kept++] = _rows[row];
-        }
-
-        return kept;
     }
 
     /// <summary>Lets the records go to the collector, with the array they lie in.</summary>
