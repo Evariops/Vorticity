@@ -79,20 +79,30 @@ public sealed partial class DatasetGranuleReadsTests
 
     /// <summary>
     /// The same day, its sequence an identifier, its postings placed at units of granules (the default) or at granules, in
-    /// the index of its partition once consolidated: each needle finds its row in six dependent steps at most, the partition's
-    /// index, its page, the object's directories, the identifier over the place, then a granule of each other column, under
-    /// 1.3 MB a needle at units and 1 MiB at granules; the units' index weighs no more than the granules' (C6).
+    /// the index of its partition once consolidated: each needle finds its row in six round trips at most, under 1.3 MB at
+    /// units and 1 MiB at granules; the units' index weighs no more than the granules' (C6). The first needle of a handle
+    /// reads the object's sheet, then the index's directory, which the handle keeps; every needle reads its page of the index,
+    /// the object's directories side by side, at units the identifier over the place, then its granule of each other column
+    /// side by side.
     /// </summary>
     [Fact]
     public async Task ANeedleReadsItsPartitionsIndexThenItsGranules()
     {
-        long[] sought = [17, 299_999, 300_000, 512_345, 599_999];
+        // The reads of each round trip, a needle after another on one handle.
+        (long Sequence, int[] AtUnits, int[] AtGranules)[] needles =
+        [
+            (17, [1, 1, 1, 4, 1, 5], [1, 1, 1, 2, 5]),
+            (299_999, [1, 4, 1, 6], [1, 2, 6]),
+            (300_000, [1, 4, 1, 3], [1, 2, 3]),
+            (512_345, [1, 4, 1, 5], [1, 2, 5]),
+            (599_999, [1, 4, 1, 5], [1, 2, 5]),
+        ];
         Dictionary<IdentifierLocation, long> indexBytes = [];
         foreach (IdentifierLocation location in (IdentifierLocation[])[IdentifierLocation.Chunk, IdentifierLocation.Granule])
         {
             await using MemoryObjectStore memory = new MemoryObjectStore();
-            await using SlowStore slow = memory.WithLatency(TimeSpan.Zero);
-            await using CountingObjectStore store = new CountingObjectStore(slow);
+            await using RoundStore rounds = new RoundStore(memory);
+            await using CountingObjectStore store = new CountingObjectStore(rounds);
             (VortexDataset dataset, Row[] rows) = await DayAsync(store, identifiers: [nameof(Row.Sequence)], location);
             await using (dataset)
             {
@@ -101,16 +111,15 @@ public sealed partial class DatasetGranuleReadsTests
                 Assert.NotNull(index);
                 indexBytes[location] = index.Bytes;
 
-                // A store that answers in 5 ms, so that the reads in flight together count one step.
-                slow.Latency = TimeSpan.FromMilliseconds(5);
-
-                foreach (long seq in sought)
+                foreach ((long seq, int[] atUnits, int[] atGranules) in needles)
                 {
+                    // The reads held in rounds, which a busy machine cannot part: one more round trip fails, as one more read does.
+                    int[] trips = location == IdentifierLocation.Chunk ? atUnits : atGranules;
                     store.Reset();
-                    List<Row> found = await dataset.Scan<Row>().Where(r => r.Sequence == seq).ToRecordsAsync(Ct).ToListAsync(Ct);
-                    Console.WriteLine($"NEEDLE {location} {seq}: {store.CountOf(ObjectOperation.Read)} reads, {store.BytesRead} bytes, {store.DependentSteps} dependent steps");
+                    List<Row> found = await rounds.RoundsAsync(
+                        async () => await dataset.Scan<Row>().Where(r => r.Sequence == seq).ToRecordsAsync(Ct).ToListAsync(Ct), trips, Ct);
+                    Console.WriteLine($"NEEDLE {location} {seq}: {store.CountOf(ObjectOperation.Read)} reads, {store.BytesRead} bytes, {trips.Length} round trips");
                     Assert.Equal([rows[seq]], found);
-                    Assert.InRange(store.DependentSteps, 1, 6);
                     Assert.True(store.BytesRead < (location == IdentifierLocation.Granule ? 1 << 20 : 5 << 19), $"{location} {seq}: {store.BytesRead} bytes");
                 }
             }
@@ -180,16 +189,16 @@ public sealed partial class DatasetGranuleReadsTests
     /// <summary>
     /// The same rows partitioned by the hour, seven partitions each consolidated with its index, the sequences drawn at random
     /// as a request's ids are, so that no object's bounds pass over a needle: on one lane, it asks the index of every
-    /// partition before it awaits any, and waits on six round trips at most, as over one, where each partition's index read
-    /// in turn cost two, its directory then its page, sixteen in all; the rows of a request over a month waited on 63 (T4 of
-    /// S2), on 4 once read side by side.
+    /// partition before it awaits any, and waits on six round trips, as over one, where each partition's index read in turn
+    /// cost two, its directory then its page, sixteen in all; the rows of a request over a month waited on 63 (T4 of S2), on
+    /// 4 once read side by side.
     /// </summary>
     [Fact]
     public async Task ANeedleReadsThePartitionsIndexesSideBySide()
     {
         await using MemoryObjectStore memory = new MemoryObjectStore();
-        await using SlowStore slow = memory.WithLatency(TimeSpan.Zero);
-        await using CountingObjectStore store = new CountingObjectStore(slow);
+        await using RoundStore rounds = new RoundStore(memory);
+        await using CountingObjectStore store = new CountingObjectStore(rounds);
         (VortexDataset dataset, Row[] rows) = await DayAsync(store, identifiers: [nameof(Row.Sequence)], IdentifierLocation.Chunk, CalendarUnit.Hour, shuffled: true);
         await dataset.DisposeAsync();
 
@@ -207,25 +216,18 @@ public sealed partial class DatasetGranuleReadsTests
             }
         }
 
-        // A store that answers in 20 ms, so that the reads in flight together count one step, and those one after another one each.
-        slow.Latency = TimeSpan.FromMilliseconds(20);
-        List<Row> found;
-        Row sought = rows[512_345];
-        try
-        {
-            store.Reset();
-            found = await cold.Scan<Row>().Where(r => r.Sequence == sought.Sequence).ToRecordsAsync(Ct).ToListAsync(Ct);
-        }
-        finally
-        {
-            slow.Latency = TimeSpan.Zero;
-        }
-
-        Console.WriteLine($"NEEDLE OVER {indexed} INDEXED PARTITIONS OF {partitions.Count}: {store.CountOf(ObjectOperation.Read)} reads, {store.DependentSteps} dependent steps");
         Assert.Equal(7, partitions.Count);
         Assert.Equal(7, indexed);
+
+        // The reads held in rounds: the seven objects' sheets, the seven indexes' directories, the six pages past them, an index
+        // small enough lying whole in its directory's read, then the one object that holds the needle, its directories, the
+        // identifier over the place and its granule of each other column.
+        Row sought = rows[512_345];
+        store.Reset();
+        List<Row> found = await rounds.RoundsAsync(
+            async () => await cold.Scan<Row>().Where(r => r.Sequence == sought.Sequence).ToRecordsAsync(Ct).ToListAsync(Ct), [7, 7, 6, 4, 1, 4], Ct);
+        Console.WriteLine($"NEEDLE OVER {indexed} INDEXED PARTITIONS OF {partitions.Count}: {store.CountOf(ObjectOperation.Read)} reads");
         Assert.Equal([sought], found);
-        Assert.InRange(store.DependentSteps, 1, 6);
     }
 
     /// <summary>
@@ -240,33 +242,26 @@ public sealed partial class DatasetGranuleReadsTests
     public async Task ATopReadsTheGranulesWhoseBoundsReachItsFloor()
     {
         await using MemoryObjectStore memory = new MemoryObjectStore();
-        await using SlowStore slow = memory.WithLatency(TimeSpan.Zero);
-        await using CountingObjectStore store = new CountingObjectStore(slow);
+        await using RoundStore rounds = new RoundStore(memory);
+        await using CountingObjectStore store = new CountingObjectStore(rounds);
         (VortexDataset dataset, Row[] rows) = await DayAsync(store, identifiers: null, IdentifierLocation.Granule, CalendarUnit.Hour, shuffled: true);
         await dataset.DisposeAsync();
         await using VortexSession session = VortexSession.Create(static options => options.MaxDegreeOfParallelism = 1);
         await using VortexDataset cold = await VortexDataset.OpenAsync(store, new DatasetOptions { Session = session }, Ct);
         int objects = await cold.ScanBuilder().ObjectsAsync(Ct).CountAsync(Ct);
 
-        slow.Latency = TimeSpan.FromMilliseconds(20);
-        List<long> top;
+        Assert.Equal(7, objects);
+
+        // The reads held in rounds: the seven objects' granules' statistics, the opens of the four objects a granule of which
+        // reaches the floor, those granules, then the rows at the places kept.
         Projection<long> asked = cold.Scan<Row>().OrderByDescending(r => r.Sequence).Select(r => r.Sequence).Take(10);
-        try
-        {
-            store.Reset();
-            top = await asked.ToListAsync(Ct);
-        }
-        finally
-        {
-            slow.Latency = TimeSpan.Zero;
-        }
+        store.Reset();
+        List<long> top = await rounds.RoundsAsync(async () => await asked.ToListAsync(Ct), [7, 4, 9, 4], Ct);
 
         long granules = rows.Length / 8192;
-        Console.WriteLine($"TOP OVER {objects} OBJECTS: {store.CountOf(ObjectOperation.Read)} reads, {store.BytesRead} bytes, {store.DependentSteps} dependent steps, {asked.Metrics.BlocksDecoded} blocks decoded of {granules} granules");
-        Assert.Equal(7, objects);
+        Console.WriteLine($"TOP OVER {objects} OBJECTS: {store.CountOf(ObjectOperation.Read)} reads, {store.BytesRead} bytes, {asked.Metrics.BlocksDecoded} blocks decoded of {granules} granules");
         Assert.Equal(rows.Select(static r => r.Sequence).OrderDescending().Take(10), top);
         Assert.True(asked.Metrics.BlocksDecoded <= granules / 3, $"{asked.Metrics.BlocksDecoded} blocks decoded of {granules} granules");
-        Assert.InRange(store.DependentSteps, 1, 5);
     }
 
     /// <summary>
