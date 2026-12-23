@@ -1041,10 +1041,8 @@ internal static class DatasetCommitter
         // The rollups the batch puts, by their tree keys; and whether it changes the schema, which takes every rollup away.
         Dictionary<byte[], RollupEntry> rollups = new Dictionary<byte[], RollupEntry>(Buffers.ByteKeys.Instance);
 
-        // The partition indexes the batch changes, by their tree keys; and the tree's own, read once a replacement takes away
-        // an object one may cover.
+        // The partition indexes the batch changes, by their tree keys.
         Dictionary<byte[], PartitionIndexEntry> indexes = new Dictionary<byte[], PartitionIndexEntry>(Buffers.ByteKeys.Instance);
-        List<PartitionIndexEntry>? heldIndexes = null;
         bool reschemed = false;
         List<OperationOutcome> outcomes = new List<OperationOutcome>(operations.Count);
         List<ObjectEntry> superseded = [];
@@ -1162,7 +1160,7 @@ internal static class DatasetCommitter
 
                     // The inputs an index of their partition covers leave its coverage; a new index covers the outputs and
                     // what the one before still covers of what it names, this version its writer.
-                    await UncoverAsync(replace, currents, replace.PartitionIndex?.Entry.TreeKey).ConfigureAwait(false);
+                    await UncoverAsync(replace, currents).ConfigureAwait(false);
                     if (replace.PartitionIndex is { } put)
                     {
                         HashSet<UInt128> produced = [];
@@ -1525,49 +1523,77 @@ internal static class DatasetCommitter
 
         // Takes the replacement's inputs above level 0 out of the coverage of the index of their partition, but of the
         // partition whose index the replacement brings: their uids name objects gone, and the objects that replace them,
-        // a purge's, keep their own postings. The tree's indexes are read once, and only when it holds any.
-        async ValueTask UncoverAsync(DatasetOperation.ReplaceObjects replace, ObjectEntry?[] currents, byte[]? except)
+        // a purge's, keep their own postings. An index covers no object of level 0, so a merge of small objects reads none.
+        async ValueTask UncoverAsync(DatasetOperation.ReplaceObjects replace, ObjectEntry?[] currents)
         {
-            if (levels.PartitionIndexes.IsEmpty && indexes.Count == 0)
+            if (levels.PartitionIndexes.IsEmpty)
             {
                 return;
             }
 
-            if (heldIndexes is null)
-            {
-                heldIndexes = [];
-                await foreach (TreeEntry entry in levels.PartitionIndexes.EnumerateAsync(pages, cancellationToken).ConfigureAwait(false))
-                {
-                    heldIndexes.Add(PartitionIndexEntry.FromBytes(entry.Key.Span, entry.Value.Span));
-                }
-            }
-
+            List<(ReadOnlyMemory<byte> Key, UInt128 Uid)> gone = [];
             for (int i = 0; i < replace.Inputs.Count; i++)
             {
                 (int level, ReadOnlyMemory<byte> input) = replace.Inputs[i];
-                if (level == 0 || currents[i] is not { } gone)
+                if (level > 0 && currents[i] is { } current && replace.PartitionIndex?.Entry.Holds(input.Span) != true)
+                {
+                    gone.Add((input, current.Uid));
+                }
+            }
+
+            // In the order of their keys, which a partition leads: the inputs of one follow one another whatever their
+            // levels, and one path down the tree answers for them all, as for those between two indexes, which none covers.
+            // Only the indexes the tree holds are looked for: one an earlier operation of the commit brought to a partition
+            // that had none covers outputs of that operation, which no other can name.
+            gone.Sort(static (x, y) => TreePage.Compare(x.Key.Span, y.Key.Span));
+            int next;
+            for (int first = 0; first < gone.Count; first = next)
+            {
+                (TreeEntry? found, ReadOnlyMemory<byte>? past) = await levels.PartitionIndexes
+                    .AtMostAsync(PartitionIndexEntry.TreeKeyOf(gone[first].Key.Span), pages, cancellationToken).ConfigureAwait(false);
+                PartitionIndexEntry? held = found is { } entry ? PartitionIndexEntry.FromBytes(entry.Key.Span, entry.Value.Span) : null;
+                held = held?.Holds(gone[first].Key.Span) == true ? held : null;
+                next = first + 1;
+                while (next < gone.Count && (held is not null
+                    ? held.Holds(gone[next].Key.Span)
+                    : past is not { } after || TreePage.Compare(PartitionIndexEntry.TreeKeyOf(gone[next].Key.Span), after.Span) < 0))
+                {
+                    next++;
+                }
+
+                if (held is null)
                 {
                     continue;
                 }
 
-                foreach (PartitionIndexEntry held in heldIndexes)
+                HashSet<UInt128> uids = new HashSet<UInt128>(next - first);
+                for (int i = first; i < next; i++)
                 {
-                    PartitionIndexEntry index = indexes.GetValueOrDefault(held.TreeKey, held);
-                    if (input.Span.StartsWith(index.Partition.Span)
-                        && index.Covers(gone.Uid)
-                        && (except is null || !except.AsSpan().SequenceEqual(index.TreeKey)))
-                    {
-                        List<UInt128> covered = [.. index.Covered];
-                        covered.Remove(gone.Uid);
-                        PutIndex(index with { Covered = covered });
+                    uids.Add(gone[i].Uid);
+                }
 
-                        // An index that covers nothing any more, its partition expired or rewritten, goes: its object with it.
-                        if (covered.Count == 0)
-                        {
-                            byte[] key = index.TreeKey;
-                            Batch(PartitionIndexTree)[key] = TreeChange.Remove(key);
-                        }
+                PartitionIndexEntry index = indexes.GetValueOrDefault(held.TreeKey, held);
+                List<UInt128> covered = new List<UInt128>(index.Covered.Count);
+                foreach (UInt128 uid in index.Covered)
+                {
+                    if (!uids.Contains(uid))
+                    {
+                        covered.Add(uid);
                     }
+                }
+
+                if (covered.Count == index.Covered.Count)
+                {
+                    continue;
+                }
+
+                PutIndex(index with { Covered = covered });
+
+                // An index that covers nothing any more, its partition expired or rewritten, goes: its object with it.
+                if (covered.Count == 0)
+                {
+                    byte[] key = index.TreeKey;
+                    Batch(PartitionIndexTree)[key] = TreeChange.Remove(key);
                 }
             }
         }
