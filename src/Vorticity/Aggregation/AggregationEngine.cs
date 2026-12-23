@@ -2590,6 +2590,92 @@ internal sealed class AggregationPartition
     private bool _wholeJudged;
 
     /// <summary>
+    /// The rows the partition will fold, every one of the source's, when it is a lane alone with no filter and may number
+    /// whole a span past the private cache (<see cref="NumberDense"/>); -1 for never.
+    /// </summary>
+    internal long DenseRows { get; init; } = -1;
+
+    // Whether the partition judged whether its key's span is dense enough to be numbered whole.
+    private bool _denseJudged;
+
+    /// <summary>Whether the first rows had the partition number whole a span past the private cache.</summary>
+    internal bool NumberedDense { get; private set; }
+
+    /// <summary>
+    /// The share of its key's span, one row in so many values, a lane alone judges its density by, <see cref="JudgedRows"/>
+    /// rows at least: were every value it will ever meet among them, the states of the span would be sixteen times theirs.
+    /// </summary>
+    private const int DenseJudgedShare = 16;
+
+    /// <summary>
+    /// The share of a span its rows must be expected to meet for it to be numbered whole: what as many uniform rows as
+    /// values meet, 63 %, and a little less, so that the states of the values never met stay fewer than the others'.
+    /// </summary>
+    private const double MetShare = 0.6;
+
+    /// <summary>
+    /// Numbers whole the span of a key numbered by value, once the first rows say that most of its values will be met: past
+    /// the private cache, a row otherwise misses it twice, for its number in the table of groups and for its record, and the
+    /// tables of keys and states double as groups come, each time copied. Judged on the values the rows met, not on the span
+    /// and the rows alone: ten thousand identifiers spread over ten million values would take the states of ten million.
+    /// </summary>
+    /// <remarks>
+    /// Only where <see cref="GroupKeys.NumberWhole"/> could: the groups' states in their records, no top, core nor component. Every row
+    /// is to be folded and one lane folds them, so that the values met by the first rows foretell those met by all. And the
+    /// query's memory could grant the tables three times: a lane turns to the core when twice what it holds is refused,
+    /// which these, made at their full length, must not bring closer.
+    /// </remarks>
+    private void NumberDense()
+    {
+        if (DenseRows < 0 || Top is not null || _core is not null || _componentKeys is not null || RecordBytes() is not (>= 0 and long bytes)
+            || Keys is not { NumberedByValue: true, ValueSpan: { } known } keys)
+        {
+            _denseJudged = true;
+            return;
+        }
+
+        if ((ulong)_rowsFolded < known.Span / DenseJudgedShare)
+        {
+            return;
+        }
+
+        _denseJudged = true;
+        double values = Math.Min(known.Span, EstimatedValues(_rowsFolded, keys.MetGroups));
+        double met = values * -double.ExpM1(-DenseRows / values);
+        if (met < known.Span * MetShare)
+        {
+            return;
+        }
+
+        if (Memory is { } memory && !memory.CanGrow((3 * ((long)known.Span + 1) * (bytes + keys.EntryBytes)) + QueryMemory.Chunk))
+        {
+            return;
+        }
+
+        int groups = keys.Count;
+        if (!keys.TryNumberDense(out Block<int> numbers))
+        {
+            return;
+        }
+
+        try
+        {
+            ReadOnlySpan<int> moved = numbers.AsSpan(0, groups);
+            Records?.Renumber(moved, keys.Count);
+            LastValueGroup = LastValueGroup < 0 ? -1 : moved[LastValueGroup];
+            NumberedDense = true;
+            foreach (AggregateSlot slot in Slots)
+            {
+                slot.EnsureGroups(keys.Count);
+            }
+        }
+        finally
+        {
+            Buffers.Blocks.Return(numbers);
+        }
+    }
+
+    /// <summary>
     /// The bytes of a group's record, or -1 when a slot keeps its states apart. The groups no row met are
     /// dropped by a keep, which moves the records within their array, but a set of values a group to
     /// arrays beside the old: a distinct count by a thousand values numbered whole, three in ten never
@@ -3121,6 +3207,12 @@ internal sealed class AggregationPartition
             {
                 Keys.NumberWhole(bytes);
             }
+        }
+
+        // A span past that cache, which a lane alone meets nearly whole, once its first rows say so.
+        if (!_denseJudged && _rowsFolded >= JudgedRows)
+        {
+            NumberDense();
         }
 
         if (_rowGroups.Length < rows)
@@ -3959,6 +4051,9 @@ internal static class AggregationEngine
                     Spill = spill,
                     Spilling = spilledRow > 0,
                     ExpectedRows = core is null && top is null ? source.Statistics?.RowBound ?? -1 : -1,
+                    DenseRows = plan.NumberWhole && core is null && pass is { Filter: null, Rows: null, Take: null, MatchesNothing: false }
+                        ? source.Statistics?.RowBound ?? -1
+                        : -1,
                 };
                 if (core is { Lean: true })
                 {

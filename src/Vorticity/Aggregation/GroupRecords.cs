@@ -166,6 +166,35 @@ internal sealed class GroupRecords
         _groups = groups.Length;
     }
 
+    /// <summary>
+    /// Makes the records of <paramref name="groups"/> groups, each a copy of the seeds, and moves record <c>g</c> of those
+    /// made to group <c>numbers[g]</c>: a key numbered whole (<see cref="GroupKeys.TryNumberDense"/>).
+    /// </summary>
+    internal void Renumber(ReadOnlySpan<int> numbers, int groups)
+    {
+        Block<ulong> held = _words;
+        int start = _base;
+        bool viewed = _viewed;
+        _words = default;
+        _base = 0;
+        _capacity = 0;
+        _groups = 0;
+        Reserve(groups);
+        EnsureGroups(groups);
+        int stride = _layout.Stride;
+        ReadOnlySpan<ulong> from = held.AsSpan(start);
+        Span<ulong> into = _words.AsSpan(_base);
+        for (int g = 0; g < numbers.Length; g++)
+        {
+            from.Slice(g * stride, stride).CopyTo(into.Slice(numbers[g] * stride, stride));
+        }
+
+        if (!viewed)
+        {
+            _account.Return(held);
+        }
+    }
+
     /// <summary>The states at byte <paramref name="offset"/> of the records, until they next grow.</summary>
     internal StateView<TState> View<TState>(int offset) => new StateView<TState>(_words.AsSpan(_base), _layout.Stride, offset);
 

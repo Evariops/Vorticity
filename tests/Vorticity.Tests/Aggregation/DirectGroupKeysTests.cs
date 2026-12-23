@@ -79,6 +79,84 @@ public sealed partial class DirectGroupKeysTests
         Assert.False(wide.NumberWhole(groupBytes: 16));
     }
 
+    // A span numbered whole between two batches: each group's new number is its value's, a null's and a value past the
+    // bounds after the span, still found there; the values no row met are dropped, and a key numbered so twice is not.
+    [Fact]
+    public void ASpanNumberedWholeOnceGroupsAreMadeMovesThemToTheirNumbers()
+    {
+        FixedKeys<int> keys = new FixedKeys<int>(Shape(VortexType.Int32), sorted: false, new KeyBounds(-5, 5));
+        AssertGroupedAs(keys, [3, -5, 9, 0], [0, 1, 2, 3]);
+        Assert.Equal(4, keys.NullGroup());
+
+        Assert.True(keys.TryNumberDense(out Block<int> numbers));
+        Assert.Equal([8, 0, 11, 5, 12], numbers.AsSpan(0, 5).ToArray());
+        Blocks.Return(numbers);
+        Assert.Equal((13, 5), (keys.Count, keys.MetGroups));
+        Assert.Equal(12, keys.NullGroup());
+        AssertGroupedAs(keys, [9, 3, 1, -5, 20, 0], [11, 8, 6, 0, 13, 5]);
+        Assert.False(keys.TryNumberDense(out _));
+
+        Block<int> met = keys.Met(out int count);
+        Assert.Equal([0, 5, 6, 8, 11, 12, 13], met.AsSpan(0, count).ToArray());
+        keys.Keep(met.AsSpan(0, count));
+        Blocks.Return(met);
+        AssertGroupedAs(keys, [20, 9, 1, 3, 2], [6, 4, 2, 3, 7]);
+        Assert.Equal(5, keys.NullGroup());
+    }
+
+    // 400 000 rows over a span of 300 000 values, past the private cache, a null in seventeen among them: a lane alone numbers
+    // the span whole once its first rows say it is dense, and answers as one that never does, on states of each kind a record
+    // holds. Not under a filter, which its first rows do not foretell, nor on twenty thousand values spread over the span.
+    [Fact]
+    public async Task ADenseSpanIsNumberedWholeOnceItsFirstRowsSaySo()
+    {
+        Random random = new Random(97);
+        int[] few = [.. Enumerable.Range(0, 20_000).Select(_ => random.Next(300_000))];
+        (few[0], few[1]) = (0, 299_999);
+        DenseReading[] rows = new DenseReading[400_000];
+        for (int i = 0; i < rows.Length; i++)
+        {
+            rows[i] = new DenseReading(random.Next(17) == 0 ? null : random.Next(300_000), few[i % few.Length], random.Next(-1_000, 1_000), random.NextDouble());
+        }
+
+        string path = await WriteAsync(rows);
+        try
+        {
+            await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = 1);
+            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+            foreach (bool filtered in (bool[])[false, true])
+            {
+                List<DenseTotal>[] answers = new List<DenseTotal>[2];
+                for (int whole = 0; whole < 2; whole++)
+                {
+                    Scan<DenseReading> scan = filtered ? file.Scan<DenseReading>().Where(r => r.Value > 0) : file.Scan<DenseReading>();
+                    Vorticity.Aggregation grouped = scan.GroupBy(r => r.Dense)
+                        .Select(g => (g.Key, g.Count(), g.Sum(r => r.Value), g.Min(r => r.Value), g.Max(r => r.Price), g.Average(r => r.Value)));
+                    grouped.Plan.NumberWhole = whole == 1;
+                    AggregationPartition[] lanes = [];
+                    grouped.Plan.Watch = partitions => lanes = partitions;
+                    answers[whole] = [.. (await ListAsync(grouped.As<DenseTotal>())).OrderBy(t => t.Dense ?? -1)];
+                    Assert.Equal(whole == 1 && !filtered, lanes.Single().NumberedDense);
+                }
+
+                Assert.Equal(answers[0], answers[1]);
+                Assert.Equal(
+                    rows.Where(r => !filtered || r.Value > 0).GroupBy(r => r.Dense).Select(g => (g.Key, (long)g.Count(), g.Sum(r => r.Value))).OrderBy(t => t.Key ?? -1),
+                    answers[1].Select(t => (t.Dense, t.Count, t.Sum)));
+            }
+
+            Vorticity.Aggregation sparse = file.Scan<DenseReading>().GroupBy(r => r.Few).Select(g => (g.Key, g.Count(), g.Sum(r => r.Value)));
+            AggregationPartition[] watched = [];
+            sparse.Plan.Watch = partitions => watched = partitions;
+            Assert.Equal(few.Distinct().Count(), (await ListAsync(sparse.As<Total>())).Count);
+            Assert.False(watched.Single().NumberedDense);
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
     // A span numbered whole whose rows meet one value in three, a null in thirteen among them, under a filter
     // and not: the groups .NET makes at every degree, as numbering values as they come makes them.
     [Theory]
@@ -204,14 +282,15 @@ public sealed partial class DirectGroupKeysTests
         return rows;
     }
 
-    private static async Task<string> WriteAsync(Reading[] rows)
+    private static async Task<string> WriteAsync<T>(T[] rows)
+        where T : IVortexRecord<T>
     {
         string directory = Path.Combine(AppContext.BaseDirectory, "direct-keys");
         Directory.CreateDirectory(directory);
         string path = Path.Combine(directory, $"readings-{Environment.ProcessId}-{Guid.NewGuid():N}.vortex");
-        await using (VortexFileWriter writer = VortexSession.Default.CreateWriter<Reading>(path))
+        await using (VortexFileWriter writer = VortexSession.Default.CreateWriter<T>(path))
         {
-            await writer.WriteAsync<Reading>(rows, Ct);
+            await writer.WriteAsync<T>(rows, Ct);
             await writer.CompleteAsync(Ct);
         }
 
@@ -220,6 +299,12 @@ public sealed partial class DirectGroupKeysTests
 
     [VortexRecord]
     public partial record struct Reading(int Small, short? Maybe, uint Unsigned, long Value, int? Sparse);
+
+    [VortexRecord]
+    public partial record struct DenseReading(int? Dense, int Few, long Value, double Price);
+
+    [VortexRecord]
+    public partial record struct DenseTotal(int? Dense, long Count, long Sum, long Least, double Most, double? Mean);
 
     [VortexRecord]
     public partial record struct SparseTotal(int? Sparse, long Count, long Sum);
