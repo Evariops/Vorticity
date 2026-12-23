@@ -31,5 +31,7 @@ internal sealed class SliceSegmentOwner : SegmentOwner
         Buffer = slice;
     }
 
+    internal override bool IsMapping => _parent.IsMapping;
+
     protected override void FreeCore() => _parent.Release();
 }

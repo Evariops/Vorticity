@@ -61,6 +61,8 @@ internal sealed unsafe class MappedFileOwner : SegmentOwner
         }
     }
 
+    internal override bool IsMapping => true;
+
     /// <summary>Unmaps a mapping made with mmap whose owner was dropped without its last release.</summary>
     ~MappedFileOwner()
     {

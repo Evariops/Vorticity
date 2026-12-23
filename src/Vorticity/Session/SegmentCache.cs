@@ -32,6 +32,13 @@ namespace Vorticity;
 /// question reads (dictionaries, zone maps) are not written by each lane at each split.
 /// </para>
 /// <para>
+/// A segment served by a file's mapping is kept by a reference to the mapping, <see cref="MostMapped"/> of them at most:
+/// the system bounds the mappings of a process, 65,530 on Linux by default, and the heap maps its own. The
+/// <see cref="SynopsisCache"/> that maps the files of its regions bounds them too, but closing one unmaps nothing while a
+/// segment here holds it. Past the bound a region is left to that cache, which serves it again with no copy and no request;
+/// one no scan read since the timer's turn before is let go whatever the floor, the memory being the system's.
+/// </para>
+/// <para>
 /// What it holds is memory kept: the registry of kept memory takes back what it holds above its floor, the oldest
 /// segments first, when a reservation needs the room, and at each turn of its slow timer the segments no scan read
 /// since the turn before.
@@ -67,6 +74,7 @@ public sealed class SegmentCache : IHeldMemory
     private Entry? _oldest;
     private long _size;
     private int _count;
+    private int _mapped;
 
     // Hits and misses, counted by processor in lines of their own: one shared count was written by every lane at each split.
     private readonly StripedCounts _counts = new StripedCounts();
@@ -97,6 +105,15 @@ public sealed class SegmentCache : IHeldMemory
 
     /// <summary>The budget in bytes: <see cref="long.MaxValue"/> for the process's cache, which has none.</summary>
     public long CapacityBytes { get; }
+
+    /// <summary>
+    /// The segments of files' mappings held at most, but for a few that scans add at once; each may be a mapping of its own:
+    /// with as many the <see cref="SynopsisCache"/> holds itself, an eighth of what Linux grants a process.
+    /// </summary>
+    internal int MostMapped { get; init; } = 4_096;
+
+    /// <summary>The segments of files' mappings held now.</summary>
+    internal int Mapped => Volatile.Read(ref _mapped);
 
     /// <summary>Whether the reads of the flow under way keep nothing new in a cache (<see cref="Pass"/>).</summary>
     internal static bool Passing => s_passing.Value;
@@ -140,6 +157,7 @@ public sealed class SegmentCache : IHeldMemory
             _tables.Clear();
             _sources.Clear();
             _count = 0;
+            _mapped = 0;
             Interlocked.Exchange(ref _size, 0);
         }
 
@@ -247,18 +265,21 @@ public sealed class SegmentCache : IHeldMemory
     /// Keeps the segment <paramref name="buffer"/>, evicting the least recently used to make room: a
     /// reference to <paramref name="owner"/> when the segment is all it holds, and a copy when the
     /// segment is a view of a larger block, which the budget would count at the segment's length
-    /// while the block stayed whole.
+    /// while the block stayed whole. A segment of a file's mapping past <see cref="MostMapped"/> is left
+    /// to who mapped it.
     /// </summary>
     internal void Add(object source, long offset, SegmentOwner owner, VortexBuffer buffer)
     {
         int length = buffer.Length;
-        if (length > CapacityBytes || length == 0)
+        bool view = owner.Buffer.Length > length;
+        bool mapped = !view && owner.IsMapping;
+        if (length > CapacityBytes || length == 0 || (mapped && Mapped >= MostMapped))
         {
             return;
         }
 
         // The cache's own copy: memory it keeps, given back in the order the caches let go of theirs.
-        BlockOwner? copy = owner.Buffer.Length > length ? Copy(buffer, MemoryAccount.Kept) : null;
+        BlockOwner? copy = view ? Copy(buffer, MemoryAccount.Kept) : null;
         List<SegmentOwner>? evicted = null;
         lock (_gate)
         {
@@ -292,7 +313,7 @@ public sealed class SegmentCache : IHeldMemory
                 SegmentOwner handle = copy is null ? new SliceSegmentOwner(owner, buffer) : new SliceSegmentOwner(copy, copy.Buffer);
                 copy?.Release();
                 copy = null;
-                Entry entry = new Entry(source, place, table, handle) { Turn = _turn };
+                Entry entry = new Entry(source, place, table, handle) { Turn = _turn, Mapped = mapped };
                 table.Entries[place] = entry;
                 LinkNewest(entry);
                 if (_sources.TryGetValue(source, out Entry? head))
@@ -303,6 +324,7 @@ public sealed class SegmentCache : IHeldMemory
 
                 _sources[source] = entry;
                 _count++;
+                _mapped += mapped ? 1 : 0;
                 Interlocked.Add(ref _size, length);
             }
         }
@@ -366,7 +388,8 @@ public sealed class SegmentCache : IHeldMemory
 
     /// <summary>
     /// Lets go of up to <paramref name="bytes"/> of the segments held above the floor, the oldest first, only those no scan
-    /// read since the timer's turn before when <paramref name="stale"/>, which then starts a turn: the bytes let go.
+    /// read since the timer's turn before when <paramref name="stale"/>, which then starts a turn and lets go of those of
+    /// files' mappings below the floor too: the bytes let go.
     /// </summary>
     private long LetGo(long bytes, bool stale)
     {
@@ -376,10 +399,10 @@ public sealed class SegmentCache : IHeldMemory
         lock (_gate)
         {
             Entry? entry = _oldest;
-            while (entry is not null && given < bytes && _size > floor)
+            while (entry is not null && given < bytes && (_size > floor || (stale && _mapped > 0)))
             {
                 Entry? newer = entry.Newer;
-                if (!stale || entry.Turn != _turn)
+                if ((!stale || entry.Turn != _turn) && (_size > floor || entry.Mapped))
                 {
                     Unlink(entry);
                     Drop(entry);
@@ -433,6 +456,7 @@ public sealed class SegmentCache : IHeldMemory
         }
 
         _count--;
+        _mapped -= entry.Mapped ? 1 : 0;
         Interlocked.Add(ref _size, -entry.Length);
     }
 
@@ -538,6 +562,9 @@ public sealed class SegmentCache : IHeldMemory
         internal SegmentOwner Handle { get; } = handle;
 
         internal int Length => Place.Length;
+
+        /// <summary>Whether its block is a file's mapping.</summary>
+        internal bool Mapped { get; init; }
 
         internal Entry? Newer { get; set; }
 
