@@ -73,6 +73,46 @@ public sealed partial class GatheredRowsTests
         }
     }
 
+    /// <summary>
+    /// A filter that keeps every row without its zones proving it, a text its rows all hold: the batches fold as they are,
+    /// nothing gathered, into the groups of the rows with no filter.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task ABatchWhoseEveryRowIsKeptGroupsAsItIs(int degree)
+    {
+        Reading[] rows = Readings();
+        string path = Path.Combine(Path.GetTempPath(), $"gathered-rows-{Guid.NewGuid():N}.vortex");
+        try
+        {
+            await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = degree);
+            await using (VortexFileWriter writer = session.CreateWriter<Reading>(path))
+            {
+                await writer.WriteAsync<Reading>(rows, Ct);
+                await writer.CompleteAsync(Ct);
+            }
+
+            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+            Scan<Reading> Kept() => file.Scan<Reading>().Where(r => r.Id.Contains("reading"));
+
+            List<ByBoth> byCode = await Kept().GroupBy(r => r.Code).Select(g => (g.Key, g.Max(r => r.Name), g.Count(), g.Sum(r => r.Value))).As<ByBoth>().ToRecordsAsync(Ct).ToListAsync(Ct);
+            Assert.Equal(
+                rows.GroupBy(r => r.Code)
+                    .Select(g => new ByBoth(g.Key, g.Select(r => r.Name).OfType<string>().Max(StringComparer.Ordinal), g.Count(), g.Sum(r => r.Value ?? 0)))
+                    .OrderBy(g => g.Code ?? int.MinValue),
+                byCode.OrderBy(g => g.Code ?? int.MinValue));
+            List<ByText> byName = await Kept().GroupBy(r => r.Name).Select(g => (g.Key, g.Count(), g.Sum(r => r.Price))).As<ByText>().ToRecordsAsync(Ct).ToListAsync(Ct);
+            Assert.Equal(
+                rows.GroupBy(r => r.Name).Select(g => new ByText(g.Key, g.Count(), g.Sum(r => r.Price))).OrderBy(g => g.Text, StringComparer.Ordinal),
+                byName.OrderBy(g => g.Text, StringComparer.Ordinal));
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
     // Prices in quarters, whose sums are exact in every order.
     private static Reading[] Readings()
     {

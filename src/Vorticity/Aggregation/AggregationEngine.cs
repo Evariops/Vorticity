@@ -3356,6 +3356,13 @@ internal sealed class AggregationPartition
 
         Scratch.Grow(ref _keptRows, rows);
         int kept = Compute.RowIndices.FromBits(System.Runtime.InteropServices.MemoryMarshal.AsBytes(selection), 0, default, 0, allValid: true, rows, _keptRows.AsSpan(0, rows));
+        if (kept == rows)
+        {
+            // Every row is kept: the columns are side by side as they are.
+            selection = default;
+            return rows;
+        }
+
         ReadOnlySpan<int> indices = _keptRows.AsSpan(0, kept);
         ReadOnlySpan<ulong> mask = Compute.MaskFilter.IsAccelerated && kept * 8L >= rows ? selection : default;
         Scratch.Grow(ref _gatheredFrom, columns);
