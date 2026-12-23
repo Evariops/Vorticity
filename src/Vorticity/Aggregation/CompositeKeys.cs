@@ -185,6 +185,10 @@ internal sealed class CompositeKeys : GroupKeys
 
     internal override GroupKeys ForSpill(TableArrays? account) => new CompositeKeys(_parts, account);
 
+    internal override void Reserve(int groups) => _table.Reserve(groups, groups);
+
+    internal override void ReserveAllNew(int groups) => _table.Reserve(groups, groups / 2);
+
     internal override long GrowthFor(int more) => _table.GrowthFor(more);
 
     internal override void Hashes(Span<ulong> hashes)

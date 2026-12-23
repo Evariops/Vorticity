@@ -110,6 +110,20 @@ internal sealed class ByteKeyTable
         return past <= 0 ? bytes : bytes + (((past + PageBytes - 1) >> PageBits) << PageBits);
     }
 
+    /// <summary>
+    /// Room for <paramref name="keys"/> keys at once: the slots, which place every key again as they double, and where
+    /// <paramref name="held"/> of them lie, which are copied in their order. Their bytes take their pages as they come.
+    /// </summary>
+    internal void Reserve(int keys, int held)
+    {
+        Grow(held);
+        int slots = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(32, 2 * keys));
+        if (_slots.Length < slots)
+        {
+            Rehash(NewSlots(slots));
+        }
+    }
+
     /// <summary>Whether a key landed far enough from its own slot for the table to take a seed.</summary>
     internal bool Reseeded => _seed != 0;
 

@@ -44,6 +44,41 @@ public sealed class ByteKeyArenaTests
     }
 
     /// <summary>
+    /// A table that reserved room for its keys takes them with no array of theirs grown, its pages alone added, those it held
+    /// before found under their numbers: nothing is placed again on the way.
+    /// </summary>
+    [Fact]
+    public void ATableThatReservedItsKeysGrowsByTheirBytesAlone()
+    {
+        const int Keys = 100_000;
+        ByteKeyTable table = new ByteKeyTable();
+        byte[] key = new byte[24];
+        long reserved = 0;
+        for (int k = 0; k < Keys; k++)
+        {
+            if (k == 5_000)
+            {
+                table.Reserve(Keys, Keys);
+                reserved = table.Footprint;
+            }
+
+            Fill(key, k);
+            Assert.Equal(k, table.GetOrAdd(key, out bool added));
+            Assert.True(added);
+        }
+
+        // An entry is its number, a byte of length and its bytes; the first page grows to a whole one, the others come whole.
+        long pages = (((long)Keys * 32 / ByteKeyTable.PageBytes) + 1) * ByteKeyTable.PageBytes;
+        Assert.InRange(table.Footprint - reserved, 1, pages);
+        for (int k = 0; k < Keys; k += 7)
+        {
+            Fill(key, k);
+            Assert.Equal(k, table.GetOrAdd(key, out bool added));
+            Assert.False(added);
+        }
+    }
+
+    /// <summary>
     /// The keys of a table found in another many at a time get the numbers one at a time gives them: into an empty table,
     /// into one that holds half of them, and into one that took a seed; keys that share a whole hash, three by three, each
     /// apart, and enough of them that both tables hold more than the caches do.

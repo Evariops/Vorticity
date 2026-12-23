@@ -496,7 +496,7 @@ internal sealed class ShortTextKeys : GroupKeys
     internal override void ReserveAllNew(int groups)
     {
         _words?.ReserveAllNew(groups);
-        _bytes?.Reserve(groups);
+        _bytes?.ReserveAllNew(groups);
     }
 
     internal override void Keep(ReadOnlySpan<int> groups) => Keep(groups, carry: false);

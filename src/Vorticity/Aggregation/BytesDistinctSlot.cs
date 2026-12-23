@@ -58,6 +58,20 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
         _pairs.Govern(account);
     }
 
+    /// <summary>
+    /// Room for the values that <paramref name="expected"/> rows will meet, as a uniform column's: grown by doubling, their
+    /// table placed every one again at each step.
+    /// </summary>
+    internal override void Foretell(long rows, long expected, long groups, QueryMemory? memory, int lanes)
+    {
+        long values = AggregationPartition.ForetoldValues(rows, _values.Count, expected);
+        if (values >= 2L * _values.Count && values <= int.MaxValue / 4
+            && (memory is null || memory.CanGrow(_values.GrowthFor((int)values - _values.Count) * lanes)))
+        {
+            _values.Reserve((int)values, (int)values);
+        }
+    }
+
     /// <summary>The values, the pairs and the counts, back to the account.</summary>
     internal override void Release()
     {
@@ -596,6 +610,14 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
                     Span<int> known = stackalloc int[Chunk];
                     try
                     {
+                        // Room for the values of the lane that holds most of the part, which are all apart.
+                        int most = 0;
+                        foreach ((_, int[] starts) in cuts)
+                        {
+                            most = Math.Max(most, starts[part + 1] - starts[part]);
+                        }
+
+                        table.Reserve(most, most);
                         for (int p = 0; p < all.Length; p++)
                         {
                             (int[] placed, int[] starts) = cuts[p];
