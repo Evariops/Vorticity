@@ -1163,6 +1163,11 @@ internal sealed class PackedKeys<TKey> : GroupKeys
     internal override int CompareKeys(int a, int b, int component) =>
         _parts[component].CompareKeys(Id(_keys[a], component), Id(_keys[b], component), 0);
 
+    internal override bool Texts(int component) => _parts[component].Texts(0);
+
+    internal override ReadOnlySpan<byte> TextOf(int group, int component, Span<byte> buffer) =>
+        _parts[component].TextOf(Id(_keys[group], component), 0, buffer);
+
     /// <summary>The group of a word, added when it is new.</summary>
     private int Lookup(TKey key)
     {

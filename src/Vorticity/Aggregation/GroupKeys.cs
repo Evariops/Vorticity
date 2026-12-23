@@ -499,6 +499,17 @@ internal abstract class GroupKeys
     /// </summary>
     internal virtual bool TryOrderKeys(ReadOnlySpan<int> groups, int component, Span<ulong> into) => false;
 
+    /// <summary>
+    /// Whether component <paramref name="component"/> of the keys is a text or bytes that <see cref="TextOf"/> reads, which
+    /// <see cref="CompareKeys(int, int, int)"/> orders bytewise.
+    /// </summary>
+    internal virtual bool Texts(int component) => false;
+
+    /// <summary>The bytes of component <paramref name="component"/> of <paramref name="group"/>'s key, not a null, in <paramref name="buffer"/> when they lie in no memory of their own.</summary>
+    /// <exception cref="NotSupportedException">The component is no text read here (<see cref="Texts"/>).</exception>
+    internal virtual ReadOnlySpan<byte> TextOf(int group, int component, Span<byte> buffer) =>
+        throw new NotSupportedException("These keys hold no text of this component.");
+
     /// <summary>Forgets the groups the codes of the last dictionary were given: they were numbered again.</summary>
     private protected void Renumbered() => _codeOrigin = default;
 
@@ -3130,6 +3141,10 @@ internal sealed class BytesKeys : GroupKeys
     internal override bool Orders(int component) => true;
 
     internal override int CompareKeys(int a, int b, int component) => Compare(a, b);
+
+    internal override bool Texts(int component) => true;
+
+    internal override ReadOnlySpan<byte> TextOf(int group, int component, Span<byte> buffer) => _table.KeyOf(group);
 
     internal override void Keep(ReadOnlySpan<int> groups)
     {
