@@ -433,6 +433,27 @@ internal sealed class InExpr : VortexExpr
 
     private System.Runtime.CompilerServices.StrongBox<Compute.CandidateSet?>?[]? _sets;
 
+    /// <summary>
+    /// The candidates' bytes as a column whose keys are <paramref name="layout"/> stores them, as <paramref name="encode"/>
+    /// gives them, kept with the expression for the layout last asked: a question asks them of every object whose index says
+    /// where its values lie. Shared by the lanes, and changed by none; null when a candidate has none.
+    /// </summary>
+    internal List<byte[]>? StoredFor(Indexes.KeyLayout layout, Func<FilterLiteral[], Indexes.KeyLayout, List<byte[]>?> encode)
+    {
+        if (System.Threading.Volatile.Read(ref _stored) is { } held && held.Layout == layout)
+        {
+            return held.Values;
+        }
+
+        Stored made = new Stored(layout, encode(Literals, layout));
+        System.Threading.Volatile.Write(ref _stored, made);
+        return made.Values;
+    }
+
+    private Stored? _stored;
+
+    private sealed record Stored(Indexes.KeyLayout Layout, List<byte[]>? Values);
+
     /// <inheritdoc/>
     internal override ExprKind Kind => ExprKind.In;
 

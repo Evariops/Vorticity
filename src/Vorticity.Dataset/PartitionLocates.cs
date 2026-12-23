@@ -79,17 +79,17 @@ internal sealed class PartitionLocates
         filter switch
         {
             ComparisonExpr { Op: ComparisonOp.Equal } equal when Place(equal.Field, schema, columns) is int at =>
-                Add([equal.Value], schema.GetField(columns[at]), sought[at]),
-            InExpr set when Place(set.Field, schema, columns) is int at => Add(set.Literals, schema.GetField(columns[at]), sought[at]),
+                Add(CountsAnswer.ValuesOf([equal.Value], schema.GetField(columns[at])), sought[at]),
+            InExpr set when Place(set.Field, schema, columns) is int at => Add(CountsAnswer.ValuesOf(set, schema.GetField(columns[at])), sought[at]),
             StringMatchExpr { Op: StringMatchOp.StartsWith } prefix => Place(prefix.Field, schema, columns) is null,
             LogicalExpr logical => Seek(logical.Left, schema, columns, sought) && Seek(logical.Right, schema, columns, sought),
             _ => true,
         };
 
-    /// <summary>Adds the hashes of the bytes the column's sheet keeps <paramref name="literals"/> by; false when one cannot be told.</summary>
-    private static bool Add(FilterLiteral[] literals, DType dtype, List<ulong> into)
+    /// <summary>Adds the hashes of <paramref name="values"/>, the bytes the column's sheet keeps them by; false when one cannot be told, <paramref name="values"/> null.</summary>
+    private static bool Add(List<byte[]>? values, List<ulong> into)
     {
-        if (CountsAnswer.ValuesOf(literals, dtype) is not { } values)
+        if (values is null)
         {
             return false;
         }

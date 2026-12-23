@@ -175,7 +175,7 @@ internal sealed class CountsAnswer
                     && ValuesOf(literals!, schema.GetField(field)) is { } wanted)
                 {
                     column = field;
-                    values = values is null ? wanted : values.FindAll(value => wanted.Exists(other => value.AsSpan().SequenceEqual(other)));
+                    values = values is null ? wanted : values.FindAll(new HashSet<byte[]>(wanted, ByteKeys.Instance).Contains);
                     continue;
                 }
 
@@ -803,15 +803,22 @@ internal sealed class CountsAnswer
         return least?.Field;
     }
 
-    /// <summary>The bytes of each of <paramref name="literals"/> as a column of <paramref name="dtype"/> stores them, each once; null for one it cannot hold so.</summary>
-    internal static List<byte[]>? ValuesOf(FilterLiteral[] literals, DType dtype)
-    {
-        if (!KeyLayout.TryOf(dtype, out KeyLayout layout))
-        {
-            return null;
-        }
+    /// <summary>
+    /// The bytes of each of <paramref name="literals"/> as a column of <paramref name="dtype"/> stores them, each once, in the
+    /// order they first come, which the entries of the counts that answer follow; null for one it cannot hold so.
+    /// </summary>
+    internal static List<byte[]>? ValuesOf(FilterLiteral[] literals, DType dtype) =>
+        KeyLayout.TryOf(dtype, out KeyLayout layout) ? ValuesOf(literals, layout) : null;
 
-        List<byte[]> values = [];
+    /// <summary><see cref="ValuesOf(FilterLiteral[], DType)"/> of the values of <paramref name="set"/>, encoded once and kept with it.</summary>
+    internal static List<byte[]>? ValuesOf(InExpr set, DType dtype) =>
+        KeyLayout.TryOf(dtype, out KeyLayout layout) ? set.StoredFor(layout, ValuesOf) : null;
+
+    private static List<byte[]>? ValuesOf(FilterLiteral[] literals, KeyLayout layout)
+    {
+        // One literal gives no value twice, a zero's two encodings being of other bytes; those of more are told apart by hash.
+        List<byte[]> values = new List<byte[]>(literals.Length);
+        HashSet<byte[]>? held = literals.Length > 1 ? new HashSet<byte[]>(literals.Length, ByteKeys.Instance) : null;
         Span<byte> scratch = stackalloc byte[sizeof(ulong)];
         Span<byte> zero = stackalloc byte[sizeof(ulong)];
         foreach (FilterLiteral literal in literals)
@@ -821,26 +828,22 @@ internal sealed class CountsAnswer
                 return null;
             }
 
-            Add(values, key);
+            Add(key);
             if (hasOtherZero)
             {
-                Add(values, zero[..layout.Width]);
+                Add(zero[..layout.Width]);
             }
         }
 
         return values;
 
-        static void Add(List<byte[]> values, ReadOnlySpan<byte> value)
+        void Add(ReadOnlySpan<byte> value)
         {
-            foreach (byte[] held in values)
+            byte[] bytes = value.ToArray();
+            if (held is null || held.Add(bytes))
             {
-                if (value.SequenceEqual(held))
-                {
-                    return;
-                }
+                values.Add(bytes);
             }
-
-            values.Add(value.ToArray());
         }
     }
 }
