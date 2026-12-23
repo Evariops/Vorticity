@@ -251,10 +251,8 @@ internal sealed class TerminalScan
             return await LanesAsync(plan, live, zones, blockRows, stopAtFirst, cancellationToken).ConfigureAwait(false);
         }
 
-        using LentContext lent = new LentContext(ScanContexts.Shared.Rent(_file, Account));
+        using LentContext lent = new LentContext(Rent(live));
         ScanContext context = lent.Context;
-        context.LiveBlocks = live;
-        context.Metrics = _metrics;
         // The count reads a chunk by its granules as the batches would: those of the rows it counts that hold a live block.
         context.Granules = _granules is { } geometry ? new Indexes.GranulePlans(geometry, _file, _take, live, _rows, context.GranuleScratch) : null;
 
@@ -425,9 +423,7 @@ internal sealed class TerminalScan
                 Block<byte> states = default;
                 try
                 {
-                    context = ScanContexts.Shared.Rent(_file, Account);
-                    context.LiveBlocks = live;
-                    context.Metrics = _metrics;
+                    context = Rent(live);
                     context.Granules = _granules is { } geometry ? new Indexes.GranulePlans(geometry, _file, _take, live, _rows, context.GranuleScratch) : null;
                     context.VariantKeys = keys;
                     Lane lane = new Lane();
@@ -936,6 +932,20 @@ internal sealed class TerminalScan
         }
     }
 
+    /// <summary>
+    /// A context to decode splits in, over the blocks <paramref name="live"/> holds. No column leaves the terminal, so each
+    /// stays as it is encoded, and a filter judges a dictionary's distinct values once: a count of two conditions over texts
+    /// of a thousand values takes a third of the time it does on the texts put back a row each.
+    /// </summary>
+    private ScanContext Rent(BlockMask? live)
+    {
+        ScanContext context = ScanContexts.Shared.Rent(_file, Account);
+        context.KeepEncodings = true;
+        context.LiveBlocks = live;
+        context.Metrics = _metrics;
+        return context;
+    }
+
     /// <summary>How many rows of <paramref name="range"/> the count leaves out.</summary>
     private long ExcludedIn(RowRange range) =>
         _excluded is null || range.IsEmpty ? 0 : _excluded.ExcludedBefore(range.End) - _excluded.ExcludedBefore(range.Start);
@@ -1110,11 +1120,9 @@ internal sealed class TerminalScan
         // readers a mask of exactly its split, so that the restricted decode materializes the split
         // and not the chunk around it: on a single-chunk file, one block instead of the whole
         // column, which is the point of deciding from the bounds at all.
-        using LentContext lent = new LentContext(ScanContexts.Shared.Rent(_file, Account));
-        ScanContext context = lent.Context;
         BlockMask scope = new BlockMask(_tree.Root.RowCount, SplitPlan.NaturalBatchRows(_tree));
-        context.LiveBlocks = scope;
-        context.Metrics = _metrics;
+        using LentContext lent = new LentContext(Rent(scope));
+        ScanContext context = lent.Context;
         using ScanSegments held = new ScanSegments(1);
         Decodes decodes = new Decodes(plan, held, live?.BlockRows ?? scope.BlockRows, live);
         int capacity = (int)Math.Min(plan.MaxRows, int.MaxValue);
