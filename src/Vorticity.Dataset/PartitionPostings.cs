@@ -110,7 +110,7 @@ internal sealed class PartitionPostings : IDisposable
         }
 
         int pairs = 0;
-        for (int place = 0; place < locate.Values.Count; place++)
+        for (int place = 0; place < locate.Count; place++)
         {
             pairs += locate.IsEverywhere(place) ? 1 : locate.GranulesOf(place);
         }
@@ -122,9 +122,11 @@ internal sealed class PartitionPostings : IDisposable
             Span<Pair> laid = MemoryMarshal.Cast<byte, Pair>(run.AsSpan(0, pairs * pairBytes));
             ulong[] granules = new ulong[(locate.Granules + 63) / 64];
             int at = 0;
-            for (int place = 0; place < locate.Values.Count; place++)
+            int place = -1;
+            foreach (ReadOnlySpan<byte> value in locate.Values)
             {
-                ulong hash = System.IO.Hashing.XxHash3.HashToUInt64(locate.Values[place]);
+                place++;
+                ulong hash = System.IO.Hashing.XxHash3.HashToUInt64(value);
                 if (locate.IsEverywhere(place))
                 {
                     laid[at++] = new Pair(hash, PartitionIndex.Everywhere);

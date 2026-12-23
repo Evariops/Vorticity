@@ -1,6 +1,6 @@
 // What a handle's memory counts of what it parsed of an object's regions, against what the parse allocated: where the values
-// of a column or of a shredded key lie, whose values share prefixes in the region and stand whole in memory, and a column's
-// geometry, whose starts take about two bytes in the region and eight in memory.
+// of a column or of a shredded key lie, whose region is kept as it is beside where its values start and one in eight whole,
+// and a column's geometry, whose starts take about two bytes in the region and eight in memory.
 using System;
 using System.Collections.Immutable;
 using System.Linq;
@@ -26,8 +26,8 @@ public sealed partial class SynopsisWeightTests
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     /// <summary>
-    /// The index of 5 000 values that share a long prefix weighs its region and what reading it allocated, several times the
-    /// region, each value whole in an array of its own.
+    /// The index of 5 000 values that share a long prefix weighs its region and what reading it allocated, less than twenty
+    /// bytes a value where their bytes are 45.
     /// </summary>
     [Fact]
     public void ALocateWeighsWhatItHolds()
@@ -43,7 +43,7 @@ public sealed partial class SynopsisWeightTests
         long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
         Assert.NotNull(locate);
         Assert.InRange(locate.Bytes, region.Length + allocated - Aside, region.Length + allocated);
-        Assert.True(locate.Bytes > 8 * region.Length, $"{locate.Bytes} bytes held of a region of {region.Length}");
+        Assert.True(locate.Bytes < 20 * Count, $"{locate.Bytes} bytes held of a region of {region.Length}");
     }
 
     /// <summary>The geometry of 40 chunks of 400 granules weighs its region and what reading it allocated, its starts among it.</summary>
@@ -117,13 +117,13 @@ public sealed partial class SynopsisWeightTests
         long before = Held(dataset);
 
         ColumnLocate endpoints = (await dataset.ReadLocatesAsync(held.Entry, [2], Ct))[0]!;
-        Assert.Equal(40 * 50, endpoints.Values.Count);
+        Assert.Equal(40 * 50, endpoints.Count);
         Assert.Equal(endpoints.Bytes, Held(dataset) - before);
-        Assert.True(endpoints.Bytes > 4L * contents.LocateOf(2)!.Value.Length, $"{endpoints.Bytes} bytes held of a region of {contents.LocateOf(2)!.Value.Length}");
+        Assert.InRange(endpoints.Bytes, contents.LocateOf(2)!.Value.Length + 1, 20L * endpoints.Count);
 
         before = Held(dataset);
         ColumnLocate routes = (await dataset.ReadPathLocatesAsync(held.Entry, [(3, "route", PathClass.String)], Ct))[0]!;
-        Assert.Equal(40 * 30, routes.Values.Count);
+        Assert.Equal(40 * 30, routes.Count);
         Assert.Equal(routes.Bytes, Held(dataset) - before);
 
         before = Held(dataset);
