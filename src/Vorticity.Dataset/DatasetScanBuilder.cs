@@ -758,8 +758,9 @@ internal sealed partial class DatasetScanBuilder
     /// the opener reserved (<see cref="ObjectOpener"/>). The consumer takes over the lease of the object it opens (<see cref="RentAsync"/>);
     /// one it leaves is given back once it asks for the next, and an open that failed is the consumer's failure only once
     /// it reaches that object. A question over 1 712 small objects of level 0 waited for each, 37 seconds at 20 ms a
-    /// request; side by side, it waits for few. Over a store whose profile prices a request at no latency, or a scan that
-    /// reads keys of variant columns through the memo of level 0, the walk as it is.
+    /// request; side by side, it waits for few. An object rented through the memo of level 0 (<see cref="ThroughMemo"/>) is
+    /// passed on as it is too; over a version of those alone, or a store whose profile prices a request at no latency, the
+    /// walk as it is.
     /// </summary>
     private async IAsyncEnumerable<PositionedObject> OpenedAheadAsync(
         IAsyncEnumerable<PositionedObject> walk, bool counts, KeyRange? range, [EnumeratorCancellation] CancellationToken cancellationToken, bool whole = false)
@@ -777,7 +778,7 @@ internal sealed partial class DatasetScanBuilder
             yield return objects.Current;
 
             // The objects opened ahead reserve in the question's memory, in one of their own for a scan of no question.
-            ObjectOpener? opener = _variantKeys is { Count: > 0 } ? null : ObjectOpener.Start(_dataset, _version, _memory, _counters, cancellationToken);
+            ObjectOpener? opener = MayOpenAhead ? ObjectOpener.Start(_dataset, _version, _memory, _counters, cancellationToken) : null;
             _opener = opener;
             Queue<PositionedObject> waiting = new Queue<PositionedObject>();
             bool more = true;
@@ -830,11 +831,11 @@ internal sealed partial class DatasetScanBuilder
     }
 
     /// <summary>
-    /// Whether the consumer of a walk opens <paramref name="held"/>: a scan of rows every object it covers rows of, a count
-    /// those its entries do not settle over <paramref name="range"/> (<see cref="Settled"/>).
+    /// Whether the consumer of a walk opens <paramref name="held"/>, and not through the memo of level 0: a scan of rows every
+    /// object it covers rows of, a count those its entries do not settle over <paramref name="range"/> (<see cref="Settled"/>).
     /// </summary>
     private bool OpensAhead(in PositionedObject held, bool counts, KeyRange? range) =>
-        Covered(held) > 0 && (!counts || !Settled(held, range));
+        !ThroughMemo(held, _variantKeys) && Covered(held) > 0 && (!counts || !Settled(held, range));
 
     /// <summary>
     /// The opener of this scan's objects ahead of their turn, while its walk runs (<see cref="OpenedAheadAsync"/>) or its states

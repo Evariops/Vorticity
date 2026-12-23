@@ -307,7 +307,7 @@ internal sealed partial class DatasetScanBuilder
         // after the reads of the one before; the parts that read their rows take over their leases. A scan of one unit, a
         // lane's piece, opens nothing ahead: its question's opener did. Eight at most were opened ahead and left in the
         // handle's cache, one round trip of eight opens for every eight objects.
-        ObjectOpener? opener = units.Count > 1 && _opener is null && _variantKeys is not { Count: > 0 }
+        ObjectOpener? opener = units.Count > 1 && _opener is null && MayOpenAhead
             ? ObjectOpener.Start(_dataset, _version, _memory, _counters, stopped.Token)
             : null;
         _opener ??= opener;
@@ -345,7 +345,8 @@ internal sealed partial class DatasetScanBuilder
                 for (; opener is not null && openSeen < units.Count && openSeen < o + opener.Most && (openSeen <= o || opener.HasRoom); openSeen++)
                 {
                     Planned next = units[openSeen];
-                    if (next.Run is null && next.Chosen.Path is AnswerPath.Rows or AnswerPath.Zones && !_version.HoldsOpen(next.Held.Entry))
+                    if (next.Run is null && next.Chosen.Path is AnswerPath.Rows or AnswerPath.Zones && !ThroughMemo(next.Held, _variantKeys)
+                        && !_version.HoldsOpen(next.Held.Entry))
                     {
                         opener.Open(next.Held.Entry, rows: next.Chosen.Path is AnswerPath.Rows);
                     }

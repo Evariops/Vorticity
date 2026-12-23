@@ -74,8 +74,8 @@ internal sealed partial class DatasetScanBuilder
             await _dataset.LevelZero.ForgetMovedAsync(_version, cancellationToken).ConfigureAwait(false);
         }
 
-        ObjectLease lease = held.Level == 0 && _variantKeys is { Count: > 0 } keys
-            ? await _dataset.LevelZero.RentAsync(_dataset, _version, held.Entry, keys, cancellationToken).ConfigureAwait(false)
+        ObjectLease lease = ThroughMemo(held, _variantKeys)
+            ? await _dataset.LevelZero.RentAsync(_dataset, _version, held.Entry, _variantKeys!, cancellationToken).ConfigureAwait(false)
             : (opened ?? _opener?.TakeAsync(held.Entry) ?? _question?.Opener?.TakeAsync(held.Entry)) is { } ahead
 
             // The open was started by an opener of this scan or its question, before the scan came to it (ObjectOpener).
@@ -92,6 +92,16 @@ internal sealed partial class DatasetScanBuilder
 
         return lease.HeldBy(Reads);
     }
+
+    /// <summary>
+    /// Whether a scan that reads the keys <paramref name="keys"/> of variant columns, null for none, rents
+    /// <paramref name="held"/> through the memo of level 0 (<see cref="LevelZeroMemo"/>), which opens the object itself where
+    /// it holds no copy: an object no opener opens ahead, whose lease nothing would take.
+    /// </summary>
+    internal static bool ThroughMemo(in PositionedObject held, IReadOnlyDictionary<string, string[]>? keys) => held.Level == 0 && keys is { Count: > 0 };
+
+    /// <summary>Whether objects of the version may be opened ahead of the scan: none is where it rents them all through the memo of level 0.</summary>
+    private bool MayOpenAhead => _variantKeys is not { Count: > 0 } || _version.Levels.Count > 1;
 
     private bool _memoChecked;
 

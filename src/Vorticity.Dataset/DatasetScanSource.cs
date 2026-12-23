@@ -88,7 +88,7 @@ internal sealed partial class DatasetScanSource
     private Indexes.QuestionReads? _reads;
 
     // The object each piece of the question's last cut opens, by the piece's first row (PiecesAsync); null for none.
-    private Dictionary<long, ObjectEntry>? _pieceOpens;
+    private Dictionary<long, PositionedObject>? _pieceOpens;
 
     // The opener of the pieces' objects while a pass's lanes read them (OpenAhead); null otherwise.
     private ObjectOpener? _opener;
@@ -102,8 +102,9 @@ internal sealed partial class DatasetScanSource
     /// <summary>
     /// Opens ahead the objects of the pieces <paramref name="order"/> names, in that order, under <paramref name="pass"/>'s
     /// memory and as many at once as the session reads at once (<see cref="ObjectOpener"/>): those the pieces of the last cut
-    /// open (<see cref="PiecesAsync"/>), each object once. Null when they are fewer than two, the store costs no round trip,
-    /// the memory grants nothing, or another pass's opener runs.
+    /// open (<see cref="PiecesAsync"/>), each object once, but those the pass's lanes rent through the memo of level 0
+    /// (<see cref="DatasetScanBuilder.ThroughMemo"/>). Null when they are fewer than two, the store costs no round trip, the
+    /// memory grants nothing, or another pass's opener runs.
     /// </summary>
     public IAsyncDisposable? OpenAhead(ScanSpec pass, IReadOnlyList<RowRange> order, ScanCounters metrics, CancellationToken cancellationToken)
     {
@@ -116,9 +117,9 @@ internal sealed partial class DatasetScanSource
         HashSet<string> seen = new HashSet<string>(System.StringComparer.Ordinal);
         foreach (RowRange piece in order)
         {
-            if (opens.TryGetValue(piece.Start, out ObjectEntry? entry) && seen.Add(entry.Key))
+            if (opens.TryGetValue(piece.Start, out PositionedObject held) && !DatasetScanBuilder.ThroughMemo(held, pass.VariantKeys) && seen.Add(held.Entry.Key))
             {
-                planned.Add((entry, true));
+                planned.Add((held.Entry, true));
             }
         }
 
@@ -687,10 +688,10 @@ internal sealed partial class DatasetScanSource
         List<RowRange> pieces = [];
 
         // The object each piece opens, by the piece's first row, for the opens ahead of the lanes (OpenAhead): none for an
-        // object its counts answer whole, one a lookup reads by its identifier's index, or one read through the memo of level
-        // 0; none at all over a store whose profile prices a request at no latency.
-        Dictionary<long, ObjectEntry>? opens = _dataset.Profile.Store.Latency > System.TimeSpan.Zero && spec.VariantKeys is not { Count: > 0 } && objects.Count > 1
-            ? new Dictionary<long, ObjectEntry>(objects.Count)
+        // object its counts or its granules' statistics answer whole, which no lane would take, or one a lookup reads by its
+        // identifier's index; none at all over a store whose profile prices a request at no latency.
+        Dictionary<long, PositionedObject>? opens = _dataset.Profile.Store.Latency > System.TimeSpan.Zero && objects.Count > 1
+            ? new Dictionary<long, PositionedObject>(objects.Count)
             : null;
         for (int o = 0; o < objects.Count; o++)
         {
@@ -705,11 +706,11 @@ internal sealed partial class DatasetScanSource
             }
 
             PositionedObject held = objects[o].Held;
-            if (opens is not null && answered?.Contains(held.FirstRow) != true && !(lookingUp && planner.LooksUp(held)))
+            if (opens is not null && Weight(held, objects[o].Rows) > 0 && !(lookingUp && planner.LooksUp(held)))
             {
                 for (int p = first; p < pieces.Count; p++)
                 {
-                    opens[pieces[p].Start] = held.Entry;
+                    opens[pieces[p].Start] = held;
                 }
             }
         }
