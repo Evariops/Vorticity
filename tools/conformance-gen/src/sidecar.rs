@@ -40,6 +40,7 @@ use vortex::layout::Layout;
 use vortex::layout::LayoutRef;
 use vortex::layout::layouts::flat::Flat;
 use vortex::layout::layouts::zoned::Zoned;
+use vortex::layout::session::LayoutSessionExt;
 use vortex::scalar::DecimalValue;
 use vortex::scalar::PValue;
 use vortex::scalar::Scalar;
@@ -196,7 +197,7 @@ pub async fn write_sidecar(
         .collect();
     writeln_json(
         &mut out,
-        &json!({ "kind": "layout", "tree": layout_json(file.footer().layout(), "", &tree_json)? }),
+        &json!({ "kind": "layout", "tree": layout_json(session, file.footer().layout(), "", &tree_json)? }),
     )?;
 
     write_metadata_segments(&mut out, identity.metadata_segments)?;
@@ -476,7 +477,9 @@ pub fn value_json(dtype: &DType, value: Option<&ScalarValue>) -> VortexResult<Va
         (DType::Primitive(_, _), ScalarValue::Primitive(p)) => primitive_json(p),
         (DType::Decimal(_, _), ScalarValue::Decimal(d)) => decimal_json(d),
         (DType::Utf8(_), ScalarValue::Utf8(s)) => utf8_json(s.as_str()),
-        (DType::Binary(_), ScalarValue::Binary(b)) => bytes_json(b.as_slice()),
+        (DType::Binary(_) | DType::FixedSizeBinary(..), ScalarValue::Binary(b)) => {
+            bytes_json(b.as_slice())
+        }
         (DType::List(elem, _), ScalarValue::Tuple(children)) => Value::Array(
             children
                 .iter()
@@ -636,6 +639,11 @@ pub fn dtype_json(dtype: &DType) -> Value {
         }),
         DType::Utf8(n) => json!({ "kind": "utf8", "nullable": nullable(*n) }),
         DType::Binary(n) => json!({ "kind": "binary", "nullable": nullable(*n) }),
+        DType::FixedSizeBinary(size, n) => json!({
+            "kind": "fixed_size_binary",
+            "size": size,
+            "nullable": nullable(*n),
+        }),
         DType::List(elem, n) => json!({
             "kind": "list",
             "element": dtype_json(elem),
@@ -695,7 +703,23 @@ pub fn dtype_json(dtype: &DType) -> Value {
 // Layout tree
 // -------------------------------------------------------------------------------------------
 
+/// The names of a layout's children, in slot order.
+///
+/// The crate numbers the zone tables of a `vortex.zoned` layout from `zones_0`. A file's layout has
+/// one, which the sidecar names `zones`, as the crate itself names that of a legacy `vortex.stats`.
+fn child_names(layout: &LayoutRef) -> Vec<String> {
+    let zoned = layout.is::<Zoned>();
+    layout
+        .child_names()
+        .map(|name| match name.as_ref() {
+            "zones_0" if zoned => "zones".to_string(),
+            name => name.to_string(),
+        })
+        .collect()
+}
+
 fn layout_json(
+    session: &VortexSession,
     layout: &LayoutRef,
     name: &str,
     trees: &BTreeMap<u32, Value>,
@@ -703,8 +727,8 @@ fn layout_json(
     let children: Vec<Value> = layout
         .children()?
         .iter()
-        .zip(layout.child_names())
-        .map(|(child, child_name)| layout_json(child, &child_name, trees))
+        .zip(child_names(layout))
+        .map(|(child, child_name)| layout_json(session, child, &child_name, trees))
         .collect::<VortexResult<Vec<_>>>()?;
     let segment_ids: Vec<u32> = layout.segment_ids().iter().map(|s| **s).collect();
     // The array tree belongs to the `vortex.flat` leaf that owns the segment holding it.
@@ -721,7 +745,9 @@ fn layout_json(
     obj.insert("dtype_display".into(), json!(layout.dtype().to_string()));
     obj.insert("row_count".into(), json!(layout.row_count()));
     obj.insert("segment_ids".into(), json!(segment_ids));
-    obj.insert("metadata_bytes".into(), json!(layout.metadata().len()));
+    // A layout holds its metadata decoded; the encoding registered for its id writes it again.
+    let metadata = session.layout_serialize(layout.as_ref())?.metadata;
+    obj.insert("metadata_bytes".into(), json!(metadata.len()));
     if let Some(tree) = array_tree {
         obj.insert("array_tree".into(), tree);
     }
@@ -842,25 +868,30 @@ async fn write_zone_maps(
         let Some(zoned) = layout.as_opt::<Zoned>() else {
             continue;
         };
-        nmaps += 1;
-        nzones_total += zoned.nzones();
+        let [zone_map] = zoned.zone_maps() else {
+            return Err(vortex_err!(
+                "a zoned layout read from a file holds {} zone maps",
+                zoned.zone_maps().len()
+            ));
+        };
 
-        // Children are (data, zones) in slot order; the zone table is the auxiliary one.
-        let children = layout.children()?;
-        let names: Vec<String> = layout.child_names().map(|n| n.to_string()).collect();
-        let zones_layout = names
-            .iter()
-            .position(|n| n == "zones")
-            .and_then(|idx| children.get(idx));
+        // Children are (data, zones) in slot order; the zone table is the auxiliary one, a row a
+        // zone.
+        let zones_layout = layout
+            .slot(1)?
+            .ok_or_else(|| vortex_err!("a zoned layout has no zone table"))?;
+        let nzones = usize::try_from(zones_layout.row_count())
+            .map_err(|e| vortex_err!("zone count does not fit: {e}"))?;
+        nmaps += 1;
+        nzones_total += nzones;
 
         let mut distinct_zones = false;
-        let zones = match zones_layout.and_then(|l| l.as_opt::<Flat>()) {
+        let zones = match zones_layout.as_opt::<Flat>() {
             Some(flat) => {
                 let serialized = flat_serialized_array(file, flat).await?;
                 let decoded = serialized.decode(
                     flat.dtype(),
-                    usize::try_from(flat.row_count())
-                        .map_err(|e| vortex_err!("zone row count does not fit: {e}"))?,
+                    nzones,
                     flat.array_ctx(),
                     session,
                 )?;
@@ -875,7 +906,7 @@ async fn write_zone_maps(
                 // more; the manifest counts the ones that can.
                 let distinct: std::collections::BTreeSet<String> =
                     rows.iter().map(|r| r.to_string()).collect();
-                distinct_zones = zoned.nzones() > 1 && distinct.len() == zoned.nzones();
+                distinct_zones = nzones > 1 && distinct.len() == nzones;
                 json!({
                     "dtype": dtype_json(&zone_dtype),
                     "distinct_zones": distinct_zones,
@@ -899,8 +930,8 @@ async fn write_zone_maps(
                 "kind": "zone_map",
                 "layout_dtype": dtype_json(layout.dtype()),
                 "layout_dtype_display": layout.dtype().to_string(),
-                "zone_len": zoned.zone_len(),
-                "nzones": zoned.nzones(),
+                "zone_len": zone_map.zone_len(),
+                "nzones": nzones,
                 "aggregates": specs,
                 // Precision per aggregate, derived from the aggregate kind. Without it the zone
                 // map — which is the actual pruning input — cannot say which of its values is a
