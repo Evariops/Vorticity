@@ -92,6 +92,14 @@ internal sealed class ColumnFixture : IDisposable
     internal Validity BitmapValidity(ReadOnlySpan<bool> valid, int bitOffset = 0) =>
         Validity.Bitmap(BoolNode(valid, bitOffset));
 
+    /// <summary>A u8 primitive node.</summary>
+    internal int UInt8Node(ReadOnlySpan<byte> values, Validity validity, Nullability nullability = Nullability.NonNullable) =>
+        Arena.AddPrimitive(Types.Primitive(PType.U8, nullability), values.Length, validity, PType.U8, Bytes(values));
+
+    /// <summary>A u16 primitive node.</summary>
+    internal int UInt16Node(ReadOnlySpan<ushort> values, Validity validity, Nullability nullability = Nullability.NonNullable) =>
+        Arena.AddPrimitive(Types.Primitive(PType.U16, nullability), values.Length, validity, PType.U16, Bytes(System.Runtime.InteropServices.MemoryMarshal.AsBytes(values)));
+
     /// <summary>An i32 primitive node.</summary>
     internal int Int32Node(ReadOnlySpan<int> values, Validity validity, Nullability nullability = Nullability.NonNullable) =>
         Arena.AddPrimitive(
