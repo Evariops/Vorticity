@@ -194,8 +194,8 @@ internal sealed class PartitionLocates
 
     /// <summary>
     /// The index of <paramref name="partition"/>, its directory and where the values sought lie, by column and object rank:
-    /// the pages they lie in read once each, in one request a page, each against its checksum; null when the partition keeps
-    /// no index.
+    /// the pages they lie in read once each, those of every column together (<see cref="PartitionPostings.OpenedIndex.Seek"/>),
+    /// each against its checksum; null when the partition keeps no index.
     /// </summary>
     private async Task<Partition?> LoadAsync(byte[] partition, CancellationToken cancellationToken)
     {
@@ -210,11 +210,20 @@ internal sealed class PartitionLocates
         {
             PartitionIndex index = opened.Index;
             Column?[] columns = new Column?[_fields.Length];
+            PartitionIndex.Entry?[] entries = new PartitionIndex.Entry?[_fields.Length];
+            List<PartitionIndex.Page> pages = [];
+            for (int c = 0; c < entries.Length; c++)
+            {
+                entries[c] = index.Of(_version.Schema.Columns[_fields[c]].Name, PartitionIndex.EntryKind.Locate);
+                entries[c]?.PagesOf(_hashes[c], pages);
+            }
+
+            opened.Seek(pages);
             List<(int Rank, uint Block)> found = [];
             List<Spot> spots = [];
             for (int c = 0; c < columns.Length; c++)
             {
-                if (index.Of(_version.Schema.Columns[_fields[c]].Name, PartitionIndex.EntryKind.Locate) is not { } located)
+                if (entries[c] is not { } located)
                 {
                     continue;
                 }

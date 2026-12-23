@@ -446,8 +446,8 @@ internal sealed class PartitionPostings : IDisposable
 
     /// <summary>
     /// An index of a partition as a lookup opened it (<see cref="OpenAsync(ISegmentReader, CancellationToken)"/>): its
-    /// directory, and the object's last bytes, which serve the pages lying in them; a page before them is read in one
-    /// request.
+    /// directory, and the object's last bytes, which serve the pages lying in them; the pages before them are read together
+    /// with those sought after them (<see cref="Seek"/>).
     /// </summary>
     /// <param name="reader">The index object, for the pages its last bytes do not hold; null until one is read, when <paramref name="owned"/> opens it.</param>
     /// <param name="owned">The store and the entry of the index object, whose reader the index opens and disposes; null for a reader the caller's.</param>
@@ -461,11 +461,22 @@ internal sealed class PartitionPostings : IDisposable
         long start, PartitionIndexCache.Held? held = null)
         : IAsyncDisposable
     {
+        /// <summary>
+        /// The bytes of pages read together at most, but for a page that alone is longer: some 32 pages, a request each where
+        /// they lie apart. More are read in turns, so that a lookup of thousands of values holds no more than these of an
+        /// index, with the gaps its store reads across.
+        /// </summary>
+        internal const int ReadTogetherBytes = 2 << 20;
+
         private ISegmentReader? _reader = reader;
 
-        // The page loaded last: read before the last bytes, or what the cache holds of it; where it starts, -1 for none, its
-        // length, and whether its bytes hold its checksum.
-        private Buffers.SegmentOwner? _read;
+        // The pages sought, in the order they are loaded; those read together last, let go as the next are read.
+        private List<PartitionIndex.Page>? _sought;
+        private SegmentRequestSet? _pages;
+
+        // The page loaded last: its slot among the pages read together, -1 for one in the last bytes or the cache, or what the
+        // cache holds of it; where it starts, -1 for none, its length, and whether its bytes hold its checksum.
+        private int _slot = -1;
         private PartitionIndexCache.KnownPage? _known;
         private long _offset = -1;
         private int _length;
@@ -476,28 +487,31 @@ internal sealed class PartitionPostings : IDisposable
 
         /// <summary>The bytes of the page loaded last (<see cref="LoadAsync"/>).</summary>
         internal ReadOnlySpan<byte> Page =>
-            _read is { } read ? read.Buffer.Span : _known?.Bytes is { } kept ? kept : Last.Slice((int)(_offset - start), _length);
+            _slot >= 0 ? _pages!.GetBuffer(_slot).Span : _known?.Bytes is { } kept ? kept : Last.Slice((int)(_offset - start), _length);
 
         private ReadOnlySpan<byte> Last => last is not null ? last.Buffer.Span : tail;
 
         /// <summary>
+        /// Says that <paramref name="pages"/> are loaded next, in this order: the first that takes a request is read with
+        /// those after it that do (<see cref="ReadTogetherBytes"/>), one round trip for them all where each one's own wait cost
+        /// one.
+        /// </summary>
+        internal void Seek(List<PartitionIndex.Page> pages) => _sought = pages;
+
+        /// <summary>
         /// Loads <paramref name="page"/>, unless it is the one loaded: from the object's last bytes when it lies in them, from
-        /// the handle's cache when it kept it, in one request otherwise. Whether its bytes hold its checksum, which a page the
-        /// cache holds was checked against once, when kept.
+        /// the handle's cache when it kept it, by a read with those sought after it otherwise. Whether its bytes hold its
+        /// checksum, which a page the cache holds was checked against once, when kept.
         /// </summary>
         internal async ValueTask<bool> LoadAsync(PartitionIndex.Page page, CancellationToken cancellationToken)
         {
             if (page.Offset != _offset)
             {
-                _read?.Dispose();
-                (_read, _known, _offset, _checked) = (null, held?.Page(page.Offset), -1, false);
-                if ((page.Offset < start || page.Offset + page.Length > start + Last.Length) && _known?.Bytes is null)
+                (_slot, _known, _offset, _checked) = (-1, held?.Page(page.Offset), -1, false);
+                if (!InLast(page) && _known?.Bytes is null)
                 {
                     _known = null;
-                    _reader ??= await SealedObjectStore.OpenDataAsync(
-                        owned!.Value.Store, owned.Value.Entry.ObjectKey, owned.Value.Entry.Uid, owned.Value.Entry.Bytes, cancellationToken).ConfigureAwait(false);
-                    _read = await _reader.ReadAsync(
-                        new Serialization.Schemas.SegmentSpec((ulong)page.Offset, (uint)page.Length, 0, 0, 0), cancellationToken).ConfigureAwait(false);
+                    _slot = await ReadAsync(page, cancellationToken).ConfigureAwait(false);
                 }
 
                 (_offset, _length) = (page.Offset, page.Length);
@@ -512,13 +526,51 @@ internal sealed class PartitionPostings : IDisposable
                         return false;
                     }
 
-                    _known = held?.Keep(page.Offset, _read is null ? default : _read.Buffer.Span);
+                    _known = held?.Keep(page.Offset, _slot < 0 ? default : Page);
                 }
 
                 _checked = true;
             }
 
             return true;
+        }
+
+        /// <summary>Whether <paramref name="page"/> lies in the object's last bytes.</summary>
+        private bool InLast(in PartitionIndex.Page page) => page.Offset >= start && page.Offset + page.Length <= start + Last.Length;
+
+        /// <summary>
+        /// The slot of <paramref name="page"/> among the pages read together: those read last, or read now with the pages sought
+        /// after it that neither the last bytes nor the cache hold, up to <see cref="ReadTogetherBytes"/>.
+        /// </summary>
+        private async ValueTask<int> ReadAsync(PartitionIndex.Page page, CancellationToken cancellationToken)
+        {
+            if (_pages is { IsPopulated: true } && _pages.IndexOf((ulong)page.Offset, (uint)page.Length) is >= 0 and int known)
+            {
+                return known;
+            }
+
+            _reader ??= await SealedObjectStore.OpenDataAsync(
+                owned!.Value.Store, owned.Value.Entry.ObjectKey, owned.Value.Entry.Uid, owned.Value.Entry.Bytes, cancellationToken).ConfigureAwait(false);
+            _pages ??= new SegmentRequestSet(4);
+            _pages.Release();
+            int slot = _pages.Add(SpecOf(page));
+            long bytes = page.Length;
+            int at = _sought?.IndexOf(page) ?? -1;
+            for (int i = at + 1; at >= 0 && i < _sought!.Count && bytes + _sought[i].Length <= ReadTogetherBytes; i++)
+            {
+                PartitionIndex.Page next = _sought[i];
+                if (!InLast(next) && held?.Page(next.Offset)?.Bytes is null)
+                {
+                    _pages.Add(SpecOf(next));
+                    bytes += next.Length;
+                }
+            }
+
+            await _reader.ReadManyAsync(_pages, cancellationToken).ConfigureAwait(false);
+            return slot;
+
+            static Serialization.Schemas.SegmentSpec SpecOf(PartitionIndex.Page page) =>
+                new Serialization.Schemas.SegmentSpec((ulong)page.Offset, (uint)page.Length, 0, 0, 0);
         }
 
         /// <summary>
@@ -545,7 +597,7 @@ internal sealed class PartitionPostings : IDisposable
 
         public async ValueTask DisposeAsync()
         {
-            _read?.Dispose();
+            _pages?.Release();
             last?.Dispose();
             if (owned is not null && _reader is not null)
             {
