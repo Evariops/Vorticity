@@ -402,32 +402,33 @@ internal sealed class UnionScanSource : ScanSource, IRowsCapability, IStatistics
     /// </summary>
     private async ValueTask<T[]> EachAsync<T>(ScanSpec spec, Func<ScanSource, ScanSpec, ValueTask<T>> ask, T absent)
     {
-        T[] answers = new T[_members.Length];
         if (_members.Length == 1)
         {
-            answers[0] = MemberSpec(0, spec) is { } only ? await ask(_members[0], only).ConfigureAwait(false) : absent;
-            return answers;
+            return [MemberSpec(0, spec) is { } only ? await ask(_members[0], only).ConfigureAwait(false) : absent];
         }
 
-        Task<T>?[] asked = new Task<T>?[_members.Length];
+        return await AnswersAsync(m => MemberSpec(m, spec) is { } own ? ask(_members[m], own) : ValueTask.FromResult(absent)).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// What <paramref name="ask"/> gives for each member, by its place, the members asked side by side. Every member is
+    /// awaited, whatever one of them threw, and the first failure is thrown then: none reads on once the question has ended.
+    /// </summary>
+    private async ValueTask<T[]> AnswersAsync<T>(Func<int, ValueTask<T>> ask)
+    {
+        Task<T>[] asked = new Task<T>[_members.Length];
         for (int m = 0; m < asked.Length; m++)
         {
-            asked[m] = MemberSpec(m, spec) is { } own ? ask(_members[m], own).AsTask() : null;
+            asked[m] = ask(m).AsTask();
         }
 
-        // Every member is awaited, whatever one of them threw: none reads on once the question has ended.
+        T[] answers = new T[asked.Length];
         Exception? failed = null;
         for (int m = 0; m < asked.Length; m++)
         {
-            if (asked[m] is not { } task)
-            {
-                answers[m] = absent;
-                continue;
-            }
-
             try
             {
-                answers[m] = await task.ConfigureAwait(false);
+                answers[m] = await asked[m].ConfigureAwait(false);
             }
             catch (Exception exception)
             {
@@ -769,33 +770,26 @@ internal sealed class UnionScanSource : ScanSource, IRowsCapability, IStatistics
     /// <summary><see cref="Bounds"/>, once each member read what its scan reads first anyway, the members side by side.</summary>
     public async ValueTask<KeyBounds?> BoundsAsync(ColumnShape key, CancellationToken cancellationToken)
     {
-        Task<KeyBounds?>?[] asked = new Task<KeyBounds?>?[_members.Length];
-        for (int m = 0; m < asked.Length; m++)
-        {
-            asked[m] = _starts[m + 1] == _starts[m] ? null
-                : _members[m].Statistics is { } known ? known.BoundsAsync(key, cancellationToken).AsTask()
-                : Task.FromResult<KeyBounds?>(null);
-        }
-
+        KeyBounds?[] answers = await AnswersAsync(m => _starts[m + 1] > _starts[m] && _members[m].Statistics is { } known
+            ? known.BoundsAsync(key, cancellationToken)
+            : ValueTask.FromResult<KeyBounds?>(null)).ConfigureAwait(false);
         KeyBounds? bounds = null;
-        bool unknown = false;
-        foreach (Task<KeyBounds?>? task in asked)
+        for (int m = 0; m < answers.Length; m++)
         {
-            if (task is null)
+            if (_starts[m + 1] == _starts[m])
             {
                 continue;
             }
 
-            if (await task.ConfigureAwait(false) is not { } own)
+            if (answers[m] is not { } own)
             {
-                unknown = true;
-                continue;
+                return null;
             }
 
             bounds = bounds is { } held ? new KeyBounds(Math.Min(held.Min, own.Min), Math.Max(held.Max, own.Max)) : own;
         }
 
-        return unknown ? null : bounds;
+        return bounds;
     }
 
     /// <summary>Whether a member would take states in place of some of its rows: the others give theirs as rows, in the same pass.</summary>
