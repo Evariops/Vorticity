@@ -5,6 +5,7 @@
 // otherwise. A filter keeps the true rows, its negation the false ones.
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Text;
@@ -194,15 +195,90 @@ public sealed partial class DatasetTupleInTests
         }
     }
 
+    /// <summary>
+    /// 65 536 triples, each of a service, a code and a sequence of its own, beside a set of every other sequence: the
+    /// intervals are the triples the set keeps, each value found among its column's by bisection. A walk of them for each
+    /// triple would compare eight billion.
+    /// </summary>
+    [Fact]
+    public async Task ManyTuplesAreJudgedByBisection()
+    {
+        DatasetSchema schema = await KeyedSchemaAsync();
+        FilterLiteral[] values = new FilterLiteral[3 * KeyIntervals.MostTuples];
+        FilterLiteral[] others = new FilterLiteral[KeyIntervals.MostTuples];
+        for (int t = 0; t < others.Length; t++)
+        {
+            values[3 * t] = FilterLiteral.From($"svc-{t:D6}");
+            values[(3 * t) + 1] = FilterLiteral.From((long)t);
+            values[(3 * t) + 2] = FilterLiteral.From((long)t);
+            others[t] = FilterLiteral.From(2L * t);
+        }
+
+        VortexExpr filter = Expr.And(TupleInExpr.Of(KeyFields(), values), Expr.In(Expr.Field(nameof(Call.Sequence)), others));
+        Stopwatch clock = Stopwatch.StartNew();
+        KeyIntervals intervals = KeyPruning.Of(schema, filter)!.Intervals;
+        clock.Stop();
+
+        Assert.Equal(KeyIntervals.MostTuples / 2, intervals.Count);
+        Assert.True(intervals.Exact, "the intervals are not exact");
+        Assert.True(clock.ElapsedMilliseconds < 10_000, $"the intervals of {others.Length} tuples took {clock.ElapsedMilliseconds} ms");
+    }
+
+    /// <summary>
+    /// The most tuples counts distinct ones: 300 triples said 600 times each are 300 intervals. Past it the columns' sets
+    /// bound the key instead, known once twice as many triples are encoded: of 512 000 distinct ones the others are not, 28 MB
+    /// of keys where all of them take 233.
+    /// </summary>
+    [Fact]
+    public async Task TheMostTuplesCountsDistinctOnesAndStopsTheEncoding()
+    {
+        DatasetSchema schema = await KeyedSchemaAsync();
+        VortexExpr repeated = TupleInExpr.Of(KeyFields(), Triples(180_000, static t => (t % 300, t % 300 % 7, t % 300)));
+        Assert.Equal(300, KeyPruning.Of(schema, repeated)!.Intervals.Count);
+
+        VortexExpr distinct = TupleInExpr.Of(KeyFields(), Triples(512_000, static t => (t % 80, t / 80 % 80, t / 6_400)));
+        KeyPruning pruning = KeyPruning.Of(schema, distinct)!;
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        int intervals = pruning.Intervals.Count;
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Equal(80, intervals);
+        Assert.True(allocated < 64_000_000, $"{allocated} bytes allocated");
+
+        static FilterLiteral[] Triples(int count, Func<int, (int Service, int Code, int Sequence)> at)
+        {
+            FilterLiteral[] values = new FilterLiteral[3 * count];
+            for (int t = 0; t < count; t++)
+            {
+                (int service, int code, int sequence) = at(t);
+                values[3 * t] = FilterLiteral.From($"svc-{service:D3}");
+                values[(3 * t) + 1] = FilterLiteral.From((long)code);
+                values[(3 * t) + 2] = FilterLiteral.From((long)sequence);
+            }
+
+            return values;
+        }
+    }
+
+    /// <summary>The key's columns, as a tuple names them.</summary>
+    private static FieldExpr[] KeyFields() => [new ColumnFieldExpr(nameof(Call.Service)), new ColumnFieldExpr(nameof(Call.Code)), new ColumnFieldExpr(nameof(Call.Sequence))];
+
+    /// <summary>The schema of an empty dataset under the key <c>(Service, Code, Sequence)</c>.</summary>
+    private static async Task<DatasetSchema> KeyedSchemaAsync()
+    {
+        await using VortexDataset dataset = await VortexDataset.CreateAsync(new MemoryObjectStore(), Call.Schema, new DatasetOptions { Layout = KeyedLayout() }, Ct);
+        return dataset.Snapshot.Schema;
+    }
+
+    private static DatasetLayout KeyedLayout() =>
+        new DatasetLayout { SortKey = [LayoutValue.Column(nameof(Call.Service)), LayoutValue.Column(nameof(Call.Code)), LayoutValue.Column(nameof(Call.Sequence))] };
+
     /// <summary>The calls of six appends, each sorted by the service and the code when <paramref name="keyed"/>.</summary>
     private static async Task<(VortexDataset Dataset, List<Call> All)> DatasetAsync(Random random, bool keyed)
     {
         MemoryObjectStore store = new MemoryObjectStore();
         VortexDataset dataset = await VortexDataset.CreateAsync(store, Call.Schema, new DatasetOptions
         {
-            Layout = keyed
-                ? new DatasetLayout { SortKey = [LayoutValue.Column(nameof(Call.Service)), LayoutValue.Column(nameof(Call.Code)), LayoutValue.Column(nameof(Call.Sequence))] }
-                : null,
+            Layout = keyed ? KeyedLayout() : null,
             Write = new VortexWriteOptions { BlockRows = keyed ? 64 : 1_024 },
 
             // The tables of these small objects stay in their entries, where the tests read their sparse indexes.
