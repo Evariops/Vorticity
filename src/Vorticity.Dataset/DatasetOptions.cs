@@ -249,9 +249,9 @@ public sealed record DatasetOptions
 
     /// <summary>
     /// The smallest object whose deleted rows are marked in its entry rather than rewritten out of
-    /// it; 1 MiB by default, below which a rewrite costs a few milliseconds and keeps reads plain.
+    /// it; 64 KiB by default, below which a rewrite costs a few milliseconds and keeps reads plain.
     /// </summary>
-    internal long MarkedObjectBytes { get; init; } = 1L << 20;
+    internal long MarkedObjectBytes { get; init; } = 64L << 10;
 
     /// <summary>
     /// The rows a lane's range of an object takes at least, when a pass on several lanes cuts the object: 2^20 by

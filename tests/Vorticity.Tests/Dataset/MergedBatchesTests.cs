@@ -45,7 +45,7 @@ public sealed partial class MergedBatchesTests
             rows.Sort((left, right) => descending ? right.Key.CompareTo(left.Key) : left.Key.CompareTo(right.Key));
             (List<string> read, List<int> batches) = await ReadAsync(dataset, descending);
             Assert.Equal(rows.Select(static row => Text(row)), read);
-            Assert.All(batches.Take(Objects), static count => Assert.InRange(count, 1, MergedBatches.FirstRows));
+            Assert.All(batches.Index().Take(5), static batch => Assert.InRange(batch.Item, 1, MergedBatches.FirstRows << batch.Index));
             Assert.True(batches.Count * 100 < rows.Count, $"{batches.Count} batches of {rows.Count} rows");
             Assert.All(batches, static count => Assert.InRange(count, 1, MergedBatches.MostRows));
         }

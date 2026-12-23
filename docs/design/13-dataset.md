@@ -884,9 +884,12 @@ whole change, so a reader sees all of it or none of it.
 ### When a delete rewrites instead
 
 An object is rewritten without the rows, rather than marked, when the marks would cost its reads more
-than they save the write. That happens under `MarkedObjectBytes` (a mebibyte), where a rewrite is a
-few requests and leaves the object exact, when the rows marked in it would pass an eighth of its rows
-(`MarkedShare`), since every read of it steps over them, and when its vector would pass its bound. The
+than they save the write. That happens under `MarkedObjectBytes` (64 KiB), where a rewrite is a few
+requests and a few milliseconds and leaves the object exact, when the rows marked in it would pass an
+eighth of its rows (`MarkedShare`), since every read of it steps over them, and when its vector would
+pass its bound. An object of a mebibyte takes some 25 ms of one core to write again: a delete of a
+thousand rows spread over 163 of them took 4.0 s and wrote 147 MB, for objects the next compactions
+merge, where marking them takes 70 ms and costs a scan of every column until then a half more. The
 bound grows with the object: a thousandth of its bytes (`MarkedVectorShare`), and never under 1 KiB
 (`MarkedVectorBytes`), a few hundred runs. A rewrite costs the object's bytes read and written, and a
 vector costs its own bytes at each open of the object and each delete that grows it, so a vector of a

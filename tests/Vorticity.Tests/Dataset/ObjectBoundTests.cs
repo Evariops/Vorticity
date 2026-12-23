@@ -88,7 +88,7 @@ public sealed partial class ObjectBoundTests
     [Fact]
     public async Task ADeleteThatRewritesAnObjectStartsAgainUnderABoundTwiceAsLargeWithoutAnAttempt()
     {
-        // An object under a mebibyte is rewritten by a delete rather than marked: its kept rows announce
+        // The delete rewrites the object, which these options never mark: its kept rows announce
         // what it weighs, here a quarter of it, run past it and start again under twice as much. Running
         // past a bound is none of another writer's doing, so it takes no attempt.
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -127,6 +127,7 @@ public sealed partial class ObjectBoundTests
             Layout = new DatasetLayout { SortKey = [LayoutValue.Column(nameof(Measured.Key))] },
             StreamedObjectBytes = StreamedFrom,
             BoundOutPerIn = outPerIn,
+            MarkedObjectBytes = long.MaxValue,
         }, ct);
         Random random = new Random(0xB0_0D);
         for (int append = 0; append < Appends; append++)
