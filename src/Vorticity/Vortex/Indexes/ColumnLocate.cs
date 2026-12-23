@@ -55,6 +55,25 @@ internal sealed class ColumnLocate : IValueGranules
     /// <summary>The values, in the order of their bytes.</summary>
     internal IReadOnlyList<byte[]> Values => _values;
 
+    /// <summary>
+    /// The bytes the index holds in memory: the region's, each value whole in an array of its own, where the region shares
+    /// the prefix of the one before, and a reference and three numbers a value.
+    /// </summary>
+    internal long Bytes
+    {
+        get
+        {
+            long bytes = _bytes.Length + (_values.Length * (IntPtr.Size + (3L * sizeof(int))));
+            foreach (byte[] value in _values)
+            {
+                // The array's header, and its bytes up to the next multiple of eight.
+                bytes += 24 + ((value.Length + 7) & ~7);
+            }
+
+            return bytes;
+        }
+    }
+
     /// <summary>The place of <paramref name="value"/> among <see cref="Values"/>; -1 when the column holds no such value.</summary>
     internal int Find(ReadOnlySpan<byte> value)
     {

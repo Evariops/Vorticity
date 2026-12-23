@@ -3922,7 +3922,7 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
         }
 
         object?[] read = new object?[fields.Count];
-        await ReadSynopsesAsync(entry, contents, regions, read, static (_, bytes) => (Indexes.ColumnLocate.From(bytes.ToArray())!, bytes.Length), cancellationToken)
+        await ReadSynopsesAsync(entry, contents, regions, read, Locate, cancellationToken)
             .ConfigureAwait(false);
         for (int i = 0; i < fields.Count; i++)
         {
@@ -3955,7 +3955,7 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
         }
 
         object?[] read = new object?[fields.Count];
-        await ReadSynopsesAsync(entry, contents, regions, read, static (_, bytes) => (Indexes.ColumnMarks.From(bytes.ToArray())!, bytes.Length), cancellationToken, opened)
+        await ReadSynopsesAsync(entry, contents, regions, read, Marks, cancellationToken, opened)
             .ConfigureAwait(false);
         for (int i = 0; i < fields.Count; i++)
         {
@@ -4181,7 +4181,7 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
             regions[i] = contents.PathLocateOf(paths[i].Field, paths[i].Key, paths[i].Class);
         }
 
-        await ReadSynopsesAsync(entry, contents, regions, read, static (_, bytes) => (Indexes.ColumnLocate.From(bytes.ToArray())!, bytes.Length), cancellationToken)
+        await ReadSynopsesAsync(entry, contents, regions, read, Locate, cancellationToken)
             .ConfigureAwait(false);
         for (int i = 0; i < paths.Count; i++)
         {
@@ -4293,6 +4293,23 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
 
         Indexes.ColumnSketches sketches = Indexes.ColumnSketches.From(bytes);
         return (sketches, sketches.Bytes);
+    }
+
+    /// <summary>
+    /// Where a column's or a key's values lie, and the bytes it holds in memory, or its region's for one this library does
+    /// not read.
+    /// </summary>
+    private static (object Synopsis, long Bytes) Locate(int position, ReadOnlySpan<byte> bytes)
+    {
+        Indexes.ColumnLocate? locate = Indexes.ColumnLocate.From(bytes.ToArray());
+        return (locate!, locate?.Bytes ?? bytes.Length);
+    }
+
+    /// <summary>A column's geometry, and the bytes it holds in memory, or its region's for one this library does not read.</summary>
+    private static (object Synopsis, long Bytes) Marks(int position, ReadOnlySpan<byte> bytes)
+    {
+        Indexes.ColumnMarks? marks = Indexes.ColumnMarks.From(bytes.ToArray());
+        return (marks!, marks?.Bytes ?? bytes.Length);
     }
 
     /// <summary>
