@@ -32,7 +32,10 @@ internal enum LeafForm : byte
     /// <summary>BYTE_ARRAY: views over the page.</summary>
     Binary,
 
-    /// <summary>BYTE_ARRAY annotated as text: views over the page, validated as UTF-8.</summary>
+    /// <summary>
+    /// BYTE_ARRAY annotated as text: views over the page. The delta encodings' values are checked as UTF-8; a plain page's and
+    /// a dictionary's are not, and are delivered as the file holds them.
+    /// </summary>
     Utf8,
 
     /// <summary>A DECIMAL on FIXED_LEN_BYTE_ARRAY or BYTE_ARRAY: big-endian bytes reversed and sign-extended.</summary>

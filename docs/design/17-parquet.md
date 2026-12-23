@@ -192,7 +192,7 @@ physical type ([LogicalTypes.md][lt], *Unsupported Logical Types*).
 | FLOAT, DOUBLE | `f32`, `f64` | a view |
 | FIXED_LEN_BYTE_ARRAY(2) with `FLOAT16` | `f16` | a view: the same little-endian bytes |
 | BYTE_ARRAY | `Binary` | views over the page |
-| BYTE_ARRAY with `STRING`, `ENUM`, `JSON` | `Utf8` | views over the page, validated |
+| BYTE_ARRAY with `STRING`, `ENUM`, `JSON` | `Utf8` | views over the page, the delta encodings' alone validated (§5.5) |
 | BYTE_ARRAY with `BSON` | `Binary` | views over the page |
 | FIXED_LEN_BYTE_ARRAY(n) | `FixedSizeList<u8, n>` | a view; binds as `ReadOnlyMemory<byte>` |
 | FIXED_LEN_BYTE_ARRAY(16) with `UUID` | `vortex.uuid` | a view: both are the big-endian bytes |
@@ -413,9 +413,11 @@ page, and the core copies an unaligned one once, on its first read. Every page t
 uncompressed starts its values on a 64-byte boundary of the file (§6.5), so on its files `Values` is
 the mapping itself.
 
-**Text.** `STRING`, `ENUM` and `JSON` values are validated as UTF-8 when decoded: a dictionary's
-values once per chunk, a delta-length or delta heap once whole plus a check that no value starts
-inside a sequence, plain values one by one.
+**Text.** `STRING`, `ENUM` and `JSON` values are validated as UTF-8 in the delta encodings alone: a
+delta-length or delta heap once whole, plus a check that no value starts inside a sequence, and a page
+that fails is refused. The values of a PLAIN page and of a dictionary are not: their views are cut over
+the page's bytes with no look at them, and bytes that are not UTF-8 are delivered as the file holds
+them.
 
 ### 5.6 Levels and nesting
 
@@ -803,7 +805,7 @@ again with hardware intrinsics disabled and compares bit for bit
 | big-endian decimals | DECIMAL on fixed and variable byte arrays | in 16 bytes, a value a register: a byte shuffle that reverses its bytes and repeats its first, whose sign a comparison spreads over the bytes past it; in 4 or 8, and a length-prefixed value in 16, a big-endian load and an arithmetic shift. A page with no null widens into its slots, nothing copied after: a column of four million decimal(28, 4) values reads in 3.24 ms, against 43.3 a byte at a time |
 | checked narrowing | `INT(8)`, `INT(16)` | the core's kernels: the page's extremes against the annotation's range, two accumulators a register, then truncation by vector narrowing: four million values in 0.62 ms against 2.2 |
 | dictionary gather | materializing a dictionary column | gathers of 4 and 8 bytes, views by pairs of 8; codes 8 bits wide or narrower unpacked a byte each, through which a dictionary of up to 128 bytes of values is permuted in registers, 64 bytes of output an instruction (`VPERMI2B`): ClickBench's first file, mostly such columns, scans in 127 ms on one lane against 146 through codes of four bytes |
-| UTF-8 | text | `System.Text.Unicode.Utf8.IsValid` |
+| UTF-8 | text of the delta encodings (§5.5) | `System.Text.Unicode.Utf8.IsValid` |
 | GZIP | the codec's decoding | members and their trailers checked as zlib checks them; DEFLATE's symbols read from tables of their next bits, 2^11 entries for the literals and lengths and 2^8 for the distances, a longer codeword through a subtable, each entry the bits it takes with its extra bits and its value; the bits in a 64-bit word refilled with no branch while the input holds 16 bytes, up to three literals a refill, matches copied 16 bytes at a time while the output holds 290: the taxi trips' pages decode at 0.67 GB/s against the base class library's 0.59, their scan on one lane in 155 ms against 171, with no allocation per page |
 | SNAPPY | the codec | Snappy's elements read from a table of their tag while the input holds 64 bytes past it and the output 80, a literal of up to 60 bytes and a copy of up to 64 stored whole in 16-byte vectors, a short offset's pattern doubled into a word, the next tag found from the tag alone: ClickBench's `Title` column, a third of its bytes, reads in 26 ms against 40; the encoder by a hash table, greedy |
 | checksums, hashes | CRC32, XXH64, the split-block filter | `System.IO.Hashing`; the core's `SplitBlockBloom` |

@@ -1718,7 +1718,7 @@ internal sealed partial class ColumnChunkReader : IDisposable
             Views?.Dispose();
         }
 
-        /// <summary>Cuts the values past the page's levels into views, as many as its bytes hold, up to its value count; nothing where the levels run past the page, which the read then says.</summary>
+        /// <summary>Cuts the values past the page's levels into views, as many as its bytes hold, up to its value count, a text's not checked as UTF-8; nothing where the levels run past the page, which the read then says.</summary>
         private void Cut(ReadOnlySpan<byte> body, Span<byte> views)
         {
             int start = values;
@@ -2070,7 +2070,11 @@ internal sealed partial class ColumnChunkReader : IDisposable
         page.Values = values;
     }
 
-    /// <summary>A PLAIN BYTE_ARRAY page cut into views over its own bytes, a null row's view empty.</summary>
+    /// <summary>A PLAIN BYTE_ARRAY page, or a dictionary's, cut into views over its own bytes, a null row's view empty.</summary>
+    /// <remarks>
+    /// A text column's values are not checked as UTF-8, here or where a lane cut them ahead: the views deliver them as the
+    /// page holds them. Those of the delta encodings are checked (<see cref="CutViews"/>).
+    /// </remarks>
     private void Views(Page page, VortexBuffer values, BlockOwner? owner, int valid)
     {
         int rows = page.Rows;
@@ -2676,7 +2680,10 @@ internal sealed partial class ColumnChunkReader : IDisposable
         }
     }
 
-    /// <summary>Views over <paramref name="heap"/> cut by <paramref name="lengths"/>, a text column's checked as UTF-8, spread over the page's rows.</summary>
+    /// <summary>
+    /// Views over <paramref name="heap"/>, a delta encoding's values, cut by <paramref name="lengths"/>, a text column's checked
+    /// as UTF-8, spread over the page's rows.
+    /// </summary>
     private void CutViews(Page page, ReadOnlySpan<int> lengths, VortexBuffer heap, int valid)
     {
         int rows = page.Rows;
