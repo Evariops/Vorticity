@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Arrays;
+using Vorticity.Buffers;
 using Vorticity.Compute;
 using Vorticity.Expressions;
 using Vorticity.File;
@@ -395,7 +396,11 @@ internal sealed class SortedColumnSource : ISortedEntries
 
     public ValueTask DisposeAsync()
     {
-        _context?.Dispose();
+        if (_context is not null)
+        {
+            ScanContexts.Shared.Return(_context);
+        }
+
         _context = null;
         if (_ownsHeld)
         {
@@ -644,6 +649,21 @@ internal sealed class SortedColumnSource : ISortedEntries
             ? value
             : FilterLiteral.Null;
 
+    /// <summary>
+    /// A context the scans' pool lends, given back as the source is disposed: a lookup decodes one zone, and a context made
+    /// for it was three quarters of what it allocated.
+    /// </summary>
+    private ScanContext Lent()
+    {
+        ScanContext context = ScanContexts.Shared.Rent(_file, MemoryAccount.Kept);
+        if (_retained is not null)
+        {
+            context.ShareRetained(_retained);
+        }
+
+        return context;
+    }
+
     /// <summary>Decodes the zone holding <paramref name="row"/>, unless it already is.</summary>
     private async ValueTask EnsureLoadedAsync(long row, CancellationToken cancellationToken)
     {
@@ -658,11 +678,7 @@ internal sealed class SortedColumnSource : ISortedEntries
 
         if (_context is null)
         {
-            _context = new ScanContext(_file);
-            if (_retained is not null)
-            {
-                _context.ShareRetained(_retained);
-            }
+            _context = Lent();
         }
 
         _context.ResetBatch();
