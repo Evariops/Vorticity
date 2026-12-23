@@ -997,34 +997,114 @@ internal static class RowKernels
                 valuesAllValid, outputBits),
         };
 
+    /// <summary>
+    /// Codes <see cref="FirstCodeOutside"/> judges at once, by their largest: 4 KB of them, which the first-level cache
+    /// still holds when a block that fails is read again to name its row.
+    /// </summary>
+    private const int CodeBlock = 1_024;
+
     /// <summary>The first code at or above <paramref name="limit"/>, or -1.</summary>
     /// <param name="codes">Codes already 32 bits wide, a negative signed one reading as a large one.</param>
     /// <param name="limit">Rows in the dictionary.</param>
+    /// <remarks>
+    /// A block is compared once, its largest code against the bound: every code of a sound file is below it, so that a
+    /// comparison and a branch a vector would each say the same thing. The codes of a block that fails are read one by
+    /// one, which names the row.
+    /// </remarks>
     internal static int FirstCodeOutside(ReadOnlySpan<uint> codes, uint limit)
     {
         int row = 0;
-        if (Vector128.IsHardwareAccelerated)
+        while (row < codes.Length)
         {
-            ref uint source = ref MemoryMarshal.GetReference(codes);
-            Vector128<uint> bound = Vector128.Create(limit);
-            for (; row + Vector128<uint>.Count <= codes.Length; row += Vector128<uint>.Count)
+            ReadOnlySpan<uint> block = codes.Slice(row, Math.Min(CodeBlock, codes.Length - row));
+            if (LargestCode(block) >= limit)
             {
-                if (Vector128.GreaterThanOrEqualAny(Vector128.LoadUnsafe(ref source, (nuint)row), bound))
+                int at = 0;
+                while (block[at] < limit)
                 {
-                    break;
+                    at++;
                 }
-            }
-        }
 
-        for (; row < codes.Length; row++)
-        {
-            if (codes[row] >= limit)
-            {
-                return row;
+                return row + at;
             }
+
+            row += block.Length;
         }
 
         return -1;
+    }
+
+    /// <summary>
+    /// The largest of <paramref name="codes"/>, which are not empty, two of the widest vectors a step; the codes past the
+    /// last whole step are read by vectors that overlap it.
+    /// </summary>
+    private static uint LargestCode(ReadOnlySpan<uint> codes)
+    {
+        ref uint source = ref MemoryMarshal.GetReference(codes);
+        int row = 0;
+        if (Vector512.IsHardwareAccelerated && codes.Length >= 32)
+        {
+            Vector512<uint> even = Vector512<uint>.Zero;
+            Vector512<uint> odd = Vector512<uint>.Zero;
+            for (; row + 32 <= codes.Length; row += 32)
+            {
+                even = Vector512.Max(even, Vector512.LoadUnsafe(ref source, (nuint)row));
+                odd = Vector512.Max(odd, Vector512.LoadUnsafe(ref source, (nuint)(row + 16)));
+            }
+
+            even = Vector512.Max(even, Vector512.LoadUnsafe(ref source, (nuint)(codes.Length - 32)));
+            odd = Vector512.Max(odd, Vector512.LoadUnsafe(ref source, (nuint)(codes.Length - 16)));
+            Vector512<uint> both = Vector512.Max(even, odd);
+            return LargestLane(Vector256.Max(both.GetLower(), both.GetUpper()));
+        }
+
+        if (Vector256.IsHardwareAccelerated && codes.Length >= 16)
+        {
+            Vector256<uint> even = Vector256<uint>.Zero;
+            Vector256<uint> odd = Vector256<uint>.Zero;
+            for (; row + 16 <= codes.Length; row += 16)
+            {
+                even = Vector256.Max(even, Vector256.LoadUnsafe(ref source, (nuint)row));
+                odd = Vector256.Max(odd, Vector256.LoadUnsafe(ref source, (nuint)(row + 8)));
+            }
+
+            even = Vector256.Max(even, Vector256.LoadUnsafe(ref source, (nuint)(codes.Length - 16)));
+            odd = Vector256.Max(odd, Vector256.LoadUnsafe(ref source, (nuint)(codes.Length - 8)));
+            return LargestLane(Vector256.Max(even, odd));
+        }
+
+        if (Vector128.IsHardwareAccelerated && codes.Length >= 8)
+        {
+            Vector128<uint> even = Vector128<uint>.Zero;
+            Vector128<uint> odd = Vector128<uint>.Zero;
+            for (; row + 8 <= codes.Length; row += 8)
+            {
+                even = Vector128.Max(even, Vector128.LoadUnsafe(ref source, (nuint)row));
+                odd = Vector128.Max(odd, Vector128.LoadUnsafe(ref source, (nuint)(row + 4)));
+            }
+
+            even = Vector128.Max(even, Vector128.LoadUnsafe(ref source, (nuint)(codes.Length - 8)));
+            odd = Vector128.Max(odd, Vector128.LoadUnsafe(ref source, (nuint)(codes.Length - 4)));
+            return LargestLane(Vector128.Max(even, odd));
+        }
+
+        uint largest = 0;
+        for (; row < codes.Length; row++)
+        {
+            largest = Math.Max(largest, codes[row]);
+        }
+
+        return largest;
+    }
+
+    /// <summary>The largest lane of <paramref name="lanes"/>.</summary>
+    private static uint LargestLane(Vector256<uint> lanes) => LargestLane(Vector128.Max(lanes.GetLower(), lanes.GetUpper()));
+
+    /// <summary>The largest lane of <paramref name="lanes"/>.</summary>
+    private static uint LargestLane(Vector128<uint> lanes)
+    {
+        Vector128<uint> halves = Vector128.Max(lanes, Vector128.Shuffle(lanes, Vector128.Create(2u, 3, 0, 1)));
+        return Vector128.Max(halves, Vector128.Shuffle(halves, Vector128.Create(1u, 0, 3, 2))).ToScalar();
     }
 
     private static int WidenTyped<TCode>(
