@@ -1,4 +1,4 @@
-{"vortex_version":"0.86.1"}
+{"vortex_version":"0.86.1","written_by":"0.98.0"}
 {"case":"i8_asc","fields":[{"descending":false,"nulls_first":true}],"rows":["0100","017f","0180","0181","01ff"]}
 {"case":"i8_desc","fields":[{"descending":true,"nulls_first":true}],"rows":["01ff","0180","017f","017e","0100"]}
 {"case":"i16_asc","fields":[{"descending":false,"nulls_first":true}],"rows":["010000","017fff","018000","018001","01ffff"]}

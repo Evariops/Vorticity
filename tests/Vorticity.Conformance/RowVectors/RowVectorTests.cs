@@ -23,9 +23,10 @@ namespace Vorticity.Conformance.RowVectors;
 public sealed class RowVectorTests
 {
     /// <summary>
-    /// The Vortex release the checked-in vectors were produced by. The format is experimental
-    /// upstream, so a version bump is a REGENERATION - this constant makes that a loud failure
-    /// rather than a silent re-baseline.
+    /// The Vortex release whose row format the checked-in vectors pin. The format is experimental
+    /// upstream, so a version bump is a REGENERATION, and this constant makes one that changes the
+    /// bytes a loud failure rather than a silent re-baseline. The release that wrote the file is
+    /// its first line's <c>written_by</c>, which CI holds to the tool's pin.
     /// </summary>
     private const string ExpectedVortexVersion = "0.86.1";
 

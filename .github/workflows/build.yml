@@ -589,6 +589,8 @@ jobs:
       # writes each pins, and spec/ the schemas of the corpus's version (CorpusPinTests holds the
       # two together). A pull request that moves a tool's pin writes its files again, or what is
       # committed is no longer what the repository's tools write: a dependency bump alone fails here.
+      # The vectors state two versions, and the one read here is the version that wrote them: their
+      # vortex_version names the row format, which moves only when the bytes do.
       - name: Check that what the reference wrote moves with its pin
         if: github.event_name == 'pull_request'
         run: |
@@ -608,7 +610,7 @@ jobs:
           }
           corpus=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["generator"]["vortex_version"])' \
             tests/Vorticity.Conformance/corpus/manifest.json)
-          vectors=$(python3 -c 'import json, sys; print(json.loads(open(sys.argv[1]).readline())["vortex_version"])' \
+          vectors=$(python3 -c 'import json, sys; print(json.loads(open(sys.argv[1]).readline())["written_by"])' \
             tests/Vorticity.Conformance/row-vectors/vectors.jsonl)
           check tools/conformance-gen/Cargo.toml '^vortex = "=[0-9.]+"' tests/Vorticity.Conformance/corpus/manifest.json "$corpus"
           check tools/row-vectors/Cargo.toml '^vortex-row = .*tag = "[0-9.]+"' tests/Vorticity.Conformance/row-vectors/vectors.jsonl "$vectors"

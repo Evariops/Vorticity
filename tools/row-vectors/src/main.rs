@@ -47,17 +47,25 @@ use vortex_row::convert_columns;
 use vortex_session::VortexSession;
 
 /// The Vortex release whose row format these vectors pin, as `RowEncoder.VortexVersion` names it:
-/// 0.86.1, whose bytes vortex-row 0.95.0 still writes, byte for byte. It moves when a regeneration
-/// changes the bytes, never on a pin bump alone. A mismatch on the C# side is a loud failure rather
-/// than a silent re-baseline.
+/// 0.86.1, whose bytes the pinned vortex-row still writes, byte for byte. It moves when a
+/// regeneration changes the bytes, never on a pin bump alone. A mismatch on the C# side is a loud
+/// failure rather than a silent re-baseline.
 const VORTEX_VERSION: &str = "0.86.1";
+
+/// The Vortex release that wrote the file, which moves with the pin at every regeneration: CI reads
+/// it, and fails a pull request that moves the pin without running this tool again.
+const WRITTEN_BY: &str = env!("VORTEX_ROW_TAG");
 
 fn main() -> VortexResult<()> {
     let path = env::args().nth(1).unwrap_or_else(|| "vectors.jsonl".to_string());
     let file = File::create(&path).expect("cannot create the output file");
     let mut out = BufWriter::new(file);
 
-    writeln!(out, "{{\"vortex_version\":\"{VORTEX_VERSION}\"}}").unwrap();
+    writeln!(
+        out,
+        "{{\"vortex_version\":\"{VORTEX_VERSION}\",\"written_by\":\"{WRITTEN_BY}\"}}"
+    )
+    .unwrap();
 
     let asc = RowSortField::new(false, true);
     let asc_nulls_last = RowSortField::new(false, false);
