@@ -898,6 +898,90 @@ internal readonly struct AlpPlan
             min = Least(lows);
             max = Most(highs);
         }
+        else if (Vector256.IsHardwareAccelerated)
+        {
+            // Four doubles a step, converted by the bits below 2⁵¹ as LanesDouble256 converts them, since AVX2 has no
+            // conversion between doubles and 64-bit integers and makes one a lane at a time.
+            Vector256<double> scaleV = Vector256.Create(scale);
+            Vector256<double> inverseV = Vector256.Create(inverse);
+            Vector256<double> backV = Vector256.Create(back);
+            Vector256<double> backInverseV = Vector256.Create(backInverse);
+            Vector256<double> sweet = Vector256.Create((double)((1UL << 52) + (1UL << 51)));
+            Vector256<double> reach = Vector256.Create((double)(1UL << 51));
+            Vector256<long> lows = Vector256.Create(long.MaxValue);
+            Vector256<long> highs = Vector256.Create(long.MinValue);
+            ref double from = ref MemoryMarshal.GetReference(sample);
+            for (; i <= sample.Length - 4; i += 4)
+            {
+                Vector256<double> value = Vector256.LoadUnsafe(ref from, (nuint)i);
+                Vector256<double> scaled = (value * scaleV) * inverseV;
+                Vector256<double> rounded = scaled + sweet;
+                Vector256<double> whole = rounded - sweet;
+                Vector256<long> integer;
+                if (Vector256.LessThanAll(Vector256.Abs(scaled), reach))
+                {
+                    // A double this close to zero holds its integer exactly, so that the way back starts from it.
+                    integer = rounded.AsInt64() - sweet.AsInt64();
+                }
+                else
+                {
+                    integer = Vector256.ConvertToInt64(whole);
+                    whole = Vector256.ConvertToDouble(integer);
+                }
+
+                Vector256<long> same = Vector256.Equals(((whole * backV) * backInverseV).AsInt64(), value.AsInt64());
+                patches += 4 - BitOperations.PopCount(same.ExtractMostSignificantBits());
+                lows = Vector256.Min(lows, Vector256.ConditionalSelect(same, integer, Vector256.Create(long.MaxValue)));
+                highs = Vector256.Max(highs, Vector256.ConditionalSelect(same, integer, Vector256.Create(long.MinValue)));
+                if ((i & 4) == 0)
+                {
+                    continue;
+                }
+
+                long read = SampleCost(sample.Length, patches, Least(lows), Most(highs), sizeof(double));
+                if (read > bar)
+                {
+                    return read;
+                }
+            }
+
+            min = Least(lows);
+            max = Most(highs);
+        }
+        else if (Vector128.IsHardwareAccelerated)
+        {
+            Vector128<double> scaleV = Vector128.Create(scale);
+            Vector128<double> inverseV = Vector128.Create(inverse);
+            Vector128<double> backV = Vector128.Create(back);
+            Vector128<double> backInverseV = Vector128.Create(backInverse);
+            Vector128<double> sweet = Vector128.Create((double)((1UL << 52) + (1UL << 51)));
+            Vector128<long> lows = Vector128.Create(long.MaxValue);
+            Vector128<long> highs = Vector128.Create(long.MinValue);
+            ref double from = ref MemoryMarshal.GetReference(sample);
+            for (; i <= sample.Length - 2; i += 2)
+            {
+                Vector128<double> value = Vector128.LoadUnsafe(ref from, (nuint)i);
+                Vector128<long> integer = Vector128.ConvertToInt64((((value * scaleV) * inverseV) + sweet) - sweet);
+                Vector128<double> decoded = (Vector128.ConvertToDouble(integer) * backV) * backInverseV;
+                Vector128<long> same = Vector128.Equals(decoded.AsInt64(), value.AsInt64());
+                patches += 2 - BitOperations.PopCount(same.ExtractMostSignificantBits());
+                lows = Vector128.Min(lows, Vector128.ConditionalSelect(same, integer, Vector128.Create(long.MaxValue)));
+                highs = Vector128.Max(highs, Vector128.ConditionalSelect(same, integer, Vector128.Create(long.MinValue)));
+                if ((i & 6) != 6)
+                {
+                    continue;
+                }
+
+                long read = SampleCost(sample.Length, patches, Least(lows), Most(highs), sizeof(double));
+                if (read > bar)
+                {
+                    return read;
+                }
+            }
+
+            min = Least(lows);
+            max = Most(highs);
+        }
 
         long size = SampleCost(sample.Length, patches, min, max, sizeof(double));
         while (i < sample.Length && size <= bar)
@@ -969,6 +1053,40 @@ internal readonly struct AlpPlan
             min = Least(lows);
             max = Most(highs);
         }
+        else if (Vector128.IsHardwareAccelerated)
+        {
+            Vector128<float> scaleV = Vector128.Create(scale);
+            Vector128<float> inverseV = Vector128.Create(inverse);
+            Vector128<float> backV = Vector128.Create(back);
+            Vector128<float> backInverseV = Vector128.Create(backInverse);
+            Vector128<float> sweet = Vector128.Create((float)((1 << 23) + (1 << 22)));
+            Vector128<int> lows = Vector128.Create(int.MaxValue);
+            Vector128<int> highs = Vector128.Create(int.MinValue);
+            ref float from = ref MemoryMarshal.GetReference(sample);
+            for (; i <= sample.Length - 4; i += 4)
+            {
+                Vector128<float> value = Vector128.LoadUnsafe(ref from, (nuint)i);
+                Vector128<int> integer = Vector128.ConvertToInt32((((value * scaleV) * inverseV) + sweet) - sweet);
+                Vector128<float> decoded = (Vector128.ConvertToSingle(integer) * backV) * backInverseV;
+                Vector128<int> same = Vector128.Equals(decoded.AsInt32(), value.AsInt32());
+                patches += 4 - BitOperations.PopCount(same.ExtractMostSignificantBits());
+                lows = Vector128.Min(lows, Vector128.ConditionalSelect(same, integer, Vector128.Create(int.MaxValue)));
+                highs = Vector128.Max(highs, Vector128.ConditionalSelect(same, integer, Vector128.Create(int.MinValue)));
+                if ((i & 4) == 0)
+                {
+                    continue;
+                }
+
+                long read = SampleCost(sample.Length, patches, Least(lows), Most(highs), sizeof(float));
+                if (read > bar)
+                {
+                    return read;
+                }
+            }
+
+            min = Least(lows);
+            max = Most(highs);
+        }
 
         long size = SampleCost(sample.Length, patches, min, max, sizeof(float));
         while (i < sample.Length && size <= bar)
@@ -995,20 +1113,22 @@ internal readonly struct AlpPlan
     }
 
     /// <summary>The least of the lanes, by halves.</summary>
-    private static long Least(Vector512<long> lanes)
-    {
-        Vector256<long> half = Vector256.Min(lanes.GetLower(), lanes.GetUpper());
-        Vector128<long> pair = Vector128.Min(half.GetLower(), half.GetUpper());
-        return Math.Min(pair.ToScalar(), pair.GetElement(1));
-    }
+    private static long Least(Vector512<long> lanes) => Least(Vector256.Min(lanes.GetLower(), lanes.GetUpper()));
+
+    /// <summary>The least of the lanes, by halves.</summary>
+    private static long Least(Vector256<long> lanes) => Least(Vector128.Min(lanes.GetLower(), lanes.GetUpper()));
+
+    /// <summary>The least of the lanes.</summary>
+    private static long Least(Vector128<long> lanes) => Math.Min(lanes.ToScalar(), lanes.GetElement(1));
 
     /// <summary>The greatest of the lanes, by halves.</summary>
-    private static long Most(Vector512<long> lanes)
-    {
-        Vector256<long> half = Vector256.Max(lanes.GetLower(), lanes.GetUpper());
-        Vector128<long> pair = Vector128.Max(half.GetLower(), half.GetUpper());
-        return Math.Max(pair.ToScalar(), pair.GetElement(1));
-    }
+    private static long Most(Vector512<long> lanes) => Most(Vector256.Max(lanes.GetLower(), lanes.GetUpper()));
+
+    /// <summary>The greatest of the lanes, by halves.</summary>
+    private static long Most(Vector256<long> lanes) => Most(Vector128.Max(lanes.GetLower(), lanes.GetUpper()));
+
+    /// <summary>The greatest of the lanes.</summary>
+    private static long Most(Vector128<long> lanes) => Math.Max(lanes.ToScalar(), lanes.GetElement(1));
 
     /// <summary>The least of the lanes, by halves.</summary>
     private static int Least(Vector512<int> lanes)
