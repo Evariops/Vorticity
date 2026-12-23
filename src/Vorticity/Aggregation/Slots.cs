@@ -685,9 +685,11 @@ internal static class PairedParts
     }
 
     /// <summary>
-    /// The distinct pairs of every lane counted by group into <paramref name="counts"/>, by parts side by side: each lane's
-    /// pairs placed by part (<see cref="CutAsync"/>), then each part's, from every lane, made distinct. Group <c>g</c> of
-    /// <c>all[p]</c> is group <c>maps[p][g]</c>.
+    /// The distinct pairs of every lane counted by group into <paramref name="counts"/>, by parts side by side: groups a
+    /// part, each one's values as bits, when the bits of every group weigh less than the pairs (<see cref="JoinedAsync"/>,
+    /// <see cref="TogetherAsync"/>); or each lane's pairs placed by part (<see cref="CutAsync"/>), then each part's, from every lane, made distinct. Group
+    /// <c>g</c> of <c>all[p]</c> is group <c>maps[p][g]</c>, and value <c>v</c>, an integer, is value <c>numbers[p][v]</c>
+    /// below <paramref name="values"/> when <paramref name="numbers"/> is given.
     /// </summary>
     /// <remarks>
     /// With many more groups than parts, a part owns its groups whole, every lane's pairs of them, and counts them where the
@@ -696,13 +698,45 @@ internal static class PairedParts
     /// it is let go: they were built uncounted, and asked of the budget once released, after their peak.
     /// </remarks>
     internal static async Task CountAsync<TValue>(
-        DistinctPairs<TValue>[] all, int[][] maps, int groups, int parts, Execution.Spread degree, QueryMemory? memory, Block<long> counts,
-        CancellationToken cancellationToken)
+        DistinctPairs<TValue>[] all, int[][]? numbers, int values, int[][] maps, int groups, int parts, Execution.Spread degree, QueryMemory? memory,
+        Block<long> counts, CancellationToken cancellationToken)
         where TValue : unmanaged, IEquatable<TValue>
     {
+        long pairs = 0;
+        foreach (DistinctPairs<TValue> lane in all)
+        {
+            pairs += lane.Count;
+        }
+
+        if (IntegerValues.Are<TValue>() && pairs > 0)
+        {
+            long least = 0;
+            long most = values - 1;
+            if (numbers is null)
+            {
+                (long Least, long Most)[] spans = new (long, long)[all.Length];
+                await SideBySide.RunAsync(all.Length, p => spans[p] = all[p].Extremes(), degree, cancellationToken).ConfigureAwait(false);
+                (least, most) = spans[0];
+                foreach ((long low, long high) in spans)
+                {
+                    least = Math.Min(least, low);
+                    most = Math.Max(most, high);
+                }
+            }
+
+            if (DistinctBits.BytesFor(groups, least, most) <= DistinctPairs<TValue>.BytesOf(pairs))
+            {
+                await (numbers is null && Array.TrueForAll(all, static lane => lane.Bits is not null || lane.Count == 0)
+                    ? JoinedAsync(all, least, most, maps, groups, parts, degree, memory, counts, cancellationToken)
+                    : TogetherAsync(all, numbers, least, most, maps, groups, parts, degree, memory, counts, cancellationToken)).ConfigureAwait(false);
+                return;
+            }
+        }
+
+        await SideBySide.RunAsync(all.Length, p => all[p].Unpack(numbers?[p]), degree, cancellationToken).ConfigureAwait(false);
         int shift = 64 - BitOperations.Log2((uint)parts);
         ((int[] Placed, int[] Starts)[] cuts, bool byGroup, long cut) = await CutAsync(
-            Array.ConvertAll(all, static lane => lane.Count),
+            Array.ConvertAll(all, static lane => (int)lane.Count),
             (p, group, partOf) => all[p].PartsOf(maps[p], shift, parts, group, partOf),
             groups,
             parts,
@@ -719,7 +753,7 @@ internal static class PairedParts
                 part =>
                 {
                     Block<long> count = byGroup ? counts : own[part] = tables.Rent<long>(groups, zeroed: true);
-                    DistinctPairs<TValue> distinct = new DistinctPairs<TValue>();
+                    DistinctPairs<TValue> distinct = new DistinctPairs<TValue>(packs: false);
                     distinct.Govern(tables);
                     try
                     {
@@ -761,6 +795,128 @@ internal static class PairedParts
             }
 
             memory?.LetGo(cut);
+        }
+    }
+
+    /// <summary>
+    /// <see cref="CountAsync"/> of lanes that all hold their pairs as bits, a group at a time: its words from every lane,
+    /// from <paramref name="least"/> to <paramref name="most"/>, joined and counted.
+    /// </summary>
+    private static async Task JoinedAsync<TValue>(
+        DistinctPairs<TValue>[] all, long least, long most, int[][] maps, int groups, int parts, Execution.Spread degree, QueryMemory? memory,
+        Block<long> counts, CancellationToken cancellationToken)
+        where TValue : unmanaged, IEquatable<TValue>
+    {
+        // The group of each lane that is each group here, -1 for none: held before it is made.
+        long held = (long)all.Length * groups * sizeof(int);
+        memory?.Hold(held, "groups of a distinct count's lanes");
+        try
+        {
+            int[][] rows = new int[all.Length][];
+            await SideBySide.RunAsync(
+                all.Length,
+                p =>
+                {
+                    int[] from = rows[p] = GC.AllocateUninitializedArray<int>(groups);
+                    from.AsSpan().Fill(-1);
+                    int[] map = maps[p];
+                    for (int g = 0; g < map.Length; g++)
+                    {
+                        from[map[g]] = g;
+                    }
+                },
+                degree,
+                cancellationToken).ConfigureAwait(false);
+            DistinctBits[] lanes = Array.ConvertAll(all, static lane => lane.Bits ?? new DistinctBits(TableArrays.Uncounted));
+            long low = least & ~63L;
+            long words = (((most | 63) + 1) - low) >> 6;
+            int pieces = Math.Min(parts, groups);
+            await SideBySide.RunAsync(
+                pieces,
+                piece =>
+                {
+                    Span<int> from = stackalloc int[lanes.Length];
+                    int end = (int)((long)groups * (piece + 1) / pieces);
+                    for (int group = (int)((long)groups * piece / pieces); group < end; group++)
+                    {
+                        for (int p = 0; p < from.Length; p++)
+                        {
+                            from[p] = rows[p][group];
+                        }
+
+                        counts[group] = DistinctBits.CountOfAny(lanes, from, low, words);
+                    }
+                },
+                degree,
+                cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            memory?.LetGo(held);
+        }
+    }
+
+    /// <summary>
+    /// <see cref="CountAsync"/> through one row of bits a group, from <paramref name="least"/> to <paramref name="most"/>,
+    /// that every lane sets at once, each its own pairs in the order they lie; then the bits of each group counted.
+    /// </summary>
+    private static async Task TogetherAsync<TValue>(
+        DistinctPairs<TValue>[] all, int[][]? numbers, long least, long most, int[][] maps, int groups, int parts, Execution.Spread degree, QueryMemory? memory,
+        Block<long> counts, CancellationToken cancellationToken)
+        where TValue : unmanaged, IEquatable<TValue>
+    {
+        TableArrays tables = TableArrays.OfParts(memory);
+        long low = least & ~63L;
+        int stride = (int)((((most | 63) + 1) - low) >> 6);
+        Block<ulong> words = tables.Rent<ulong>(checked(groups * stride), zeroed: true);
+        try
+        {
+            await SideBySide.RunAsync(
+                all.Length,
+                p =>
+                {
+                    Span<ulong> bits = words.AsSpan();
+                    int[] map = maps[p];
+                    int[]? number = numbers?[p];
+                    DistinctPairs<TValue>.Walk walk = all[p].All();
+                    while (walk.Next(out int group, out TValue value))
+                    {
+                        long offset = number is null ? IntegerValues.AsLong(value) - low : number[(int)IntegerValues.AsLong(value)];
+                        ref ulong word = ref bits[(map[group] * stride) + (int)(offset >> 6)];
+                        ulong bit = 1UL << (int)offset;
+
+                        // A bit another lane set is read alone: the line stays shared between the cores.
+                        if ((Volatile.Read(ref word) & bit) == 0)
+                        {
+                            Interlocked.Or(ref word, bit);
+                        }
+                    }
+                },
+                degree,
+                cancellationToken).ConfigureAwait(false);
+            int pieces = Math.Min(parts, groups);
+            await SideBySide.RunAsync(
+                pieces,
+                piece =>
+                {
+                    int end = (int)((long)groups * (piece + 1) / pieces);
+                    for (int group = (int)((long)groups * piece / pieces); group < end; group++)
+                    {
+                        long count = 0;
+                        foreach (ulong word in words.AsSpan(group * stride, stride))
+                        {
+                            count += BitOperations.PopCount(word);
+                        }
+
+                        counts[group] = count;
+                    }
+                },
+                degree,
+                cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            tables.Return(words);
         }
     }
 

@@ -118,12 +118,12 @@ public sealed partial class DistinctValuesTests
     [Fact]
     public void ASlotOfOneGroupReservesTheValuesItsFirstRowsForetell()
     {
-        // 65 536 rows of a column of a million values: about 63 500 distinct, which foretell 865 000
-        // over two million rows. The set takes them at once, and grows no more.
+        // 65 536 rows of a column of a million values, too far apart for a bit each: about 63 500 distinct, which foretell
+        // 865 000 over two million rows. The set takes them at once, and grows no more.
         long[] column = new long[2_000_000];
         for (int row = 0; row < column.Length; row++)
         {
-            column[row] = (long)((((ulong)row * 0x9E37_79B9_7F4A_7C15UL) >> 20) % 1_000_000);
+            column[row] = (long)((((ulong)row * 0x9E37_79B9_7F4A_7C15UL) >> 20) % 1_000_000) * 7_919;
         }
 
         CanonicalArena arena = new CanonicalArena();

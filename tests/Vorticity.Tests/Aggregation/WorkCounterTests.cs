@@ -41,7 +41,7 @@ public sealed partial class WorkCounterTests
         "count by a text and an int: result 200000, rows 200000, lanes 1, lane groups 196058, arrays 96 of 16256640 B, copied 2882240 B, blocks 0/0/0, merge 0 parts 0 entries, peak 11671504 B",
         "count by a name, each once then all again: result 200000, rows 200000, lanes 1, lane groups 100000, arrays 71 of 11901980 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, peak 7947288 B",
         "least and greatest text by 10^3 values: result 56000, rows 200000, lanes 1, lane groups 1000, arrays 22 of 172032 B, copied 0 B, blocks 0/0/13, merge 0 parts 0 entries, peak 1310720 B",
-        "distinct users by day: result 299552, rows 300000, lanes 1, lane groups 1, arrays 371 of 2940988 B, copied 0 B, blocks 4/0/0, merge 0 parts 0 entries, peak 2621440 B",
+        "distinct users by day: result 299552, rows 300000, lanes 1, lane groups 1, arrays 370 of 2940732 B, copied 0 B, blocks 4/0/0, merge 0 parts 0 entries, peak 2621440 B",
     ];
 
     [Fact]

@@ -11,7 +11,7 @@ namespace Vorticity.Aggregating;
 
 /// <summary>
 /// The distinct non-null text or binary values of each group: every value once in a table that numbers it, whatever the
-/// groups that hold it, and the (group, number) pairs in another (<see cref="DistinctPairs{TValue}"/>). A slot of one group
+/// groups that hold it, and the (group, number) pairs apart (<see cref="DistinctPairs{TValue}"/>). A slot of one group
 /// alone, a count over the whole scan, holds the table of values only, its count their number.
 /// </summary>
 /// <remarks>
@@ -39,7 +39,6 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
     private Block<long> _counts;
     private int _groups;
     private MaskCache _rows;
-    private SeenPairs _met;
     private CodeSet _distinct;
 
     // The number of each code of the dictionary read last, -1 for one not looked up yet, the codes left to look up, and
@@ -68,7 +67,6 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
         _counts = default;
         _groups = 0;
         _rows.Release();
-        _met.Release();
         _distinct.Release();
         Scratch.Return(ref _codes);
         _codesOf = default;
@@ -221,18 +219,17 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
 
             if (groups.IsEmpty)
             {
-                for (int i = 0; i < count; i++)
-                {
-                    Take(group, numbers[i]);
-                }
-
+                _counts[group] += _pairs.AddMany(group, numbers[..count]);
                 continue;
             }
 
+            // The rows' groups in place of the rows, read already.
             for (int i = 0; i < count; i++)
             {
-                Take(groups[gathered[i]], numbers[i]);
+                gathered[i] = groups[gathered[i]];
             }
+
+            _pairs.AddMany(gathered[..count], numbers[..count], _counts);
         }
     }
 
@@ -305,31 +302,40 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
         }
     }
 
-    /// <summary>
-    /// The rows of a dictionary block, each its group's value through its code: a pair of a group and a code met again in the
-    /// batch since it was last looked at is passed over (<see cref="SeenPairs"/>).
-    /// </summary>
+    /// <summary>The rows of a dictionary block, each its group's value through its code.</summary>
+    [SkipLocalsInit]
     private void Coded(in BatchInput input, ReadOnlySpan<int> groups)
     {
         CanonicalArena arena = input.Arena;
         int entries = EncodedForms.Dictionary(arena, input.Node, out ReadOnlySpan<uint> codes);
         BytesBlock dictionary = BytesBlock.Canonical(arena, entries, out ReadOnlySpan<ulong> valid);
-        Span<int> numbers = Codes(arena, entries, dictionary.Length);
+        Span<int> known = Codes(arena, entries, dictionary.Length);
         RowCursor rows = new RowCursor(_rows.And(input, input.Selection, ArenaWords.Validity(arena, input.Node)), input.Start, input.End);
-        Span<ulong> met = _met.Of(input);
-        while (rows.Next(out int row))
+        Span<int> of = stackalloc int[Chunk];
+        Span<int> numbers = stackalloc int[Chunk];
+        bool more = true;
+        while (more)
         {
-            uint code = codes[row];
-            int group = groups[row];
-            ulong pair = ((ulong)(uint)group << 32) | code;
-            ref ulong slot = ref met[(int)((pair * 0x9E37_79B9_7F4A_7C15UL) >> (64 - SeenPairs.Bits))];
-            if (slot == pair || !StorageValues.IsValid(valid, (int)code))
+            int count = 0;
+            while (count < Chunk && (more = rows.Next(out int row)))
             {
-                continue;
+                int code = (int)codes[row];
+                int number = known[code];
+                if (number < 0)
+                {
+                    if (!StorageValues.IsValid(valid, code))
+                    {
+                        continue;
+                    }
+
+                    number = LookUp(known, dictionary, code);
+                }
+
+                of[count] = groups[row];
+                numbers[count++] = number;
             }
 
-            slot = pair;
-            Take(group, Look(numbers, dictionary, (int)code));
+            _pairs.AddMany(of[..count], numbers[..count], _counts);
         }
     }
 
@@ -416,20 +422,22 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
             if (from.Length == source._groups && Numbers.AreUpto(from))
             {
                 // Every group of the other: its pairs in the order they lie, each to its group's target.
-                for (int pair = 0; pair < pairs.Count; pair++)
+                DistinctPairs<int>.Walk all = pairs.All();
+                while (all.Next(out int group, out int number))
                 {
-                    Take(into[pairs.GroupAt(pair)], NumberOf(values, numbers, pairs.ValueAt(pair)));
+                    Take(into[group], NumberOf(values, numbers, number));
                 }
 
                 return;
             }
 
-            // Some of them, a part of a parallel merge: their chains alone.
+            // Some of them, a part of a parallel merge: their own pairs alone.
             for (int i = 0; i < from.Length; i++)
             {
-                for (int pair = pairs.LastOf(from[i]); pair >= 0; pair = pairs.Before(pair))
+                DistinctPairs<int>.Walk walk = pairs.Of(from[i]);
+                while (walk.Next(out _, out int number))
                 {
-                    Take(into[i], NumberOf(values, numbers, pairs.ValueAt(pair)));
+                    Take(into[i], NumberOf(values, numbers, number));
                 }
             }
         }
@@ -450,19 +458,19 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
 
     internal override bool SpillsStates => true;
 
-    /// <summary>The counts and chains of the groups, the values and the pairs, a new value and a new pair a row at most.</summary>
+    /// <summary>The counts of the groups, the values and the pairs, a new value and a new pair a row at most.</summary>
     internal override long GrowthFor(int more) => GrowthFor(more, more, more);
 
-    /// <summary>The counts and chains of the new groups, and every value and pair of the other's, which may all be new where their groups are not.</summary>
+    /// <summary>The counts of the new groups, and every value and pair of the other's, which may all be new where their groups are not.</summary>
     internal override long GrowthFor(AggregateSlot from, int groups)
     {
         BytesDistinctSlot source = (BytesDistinctSlot)from;
-        return GrowthFor(groups, source._values.Count, source._pairs.Count);
+        return GrowthFor(groups, source._values.Count, (int)Math.Min(source._pairs.Count, int.MaxValue));
     }
 
     private long GrowthFor(int groups, int values, int pairs) =>
         _values.GrowthFor(values)
-        + (_one ? 0 : _pairs.GrowthFor(pairs) + TableGrowth.Of(_groups, groups, _counts.Length, _counts.Length, sizeof(long) + sizeof(int)));
+        + (_one ? 0 : _pairs.GrowthFor(groups, pairs, 0, (long)_values.Count + values) + TableGrowth.Of(_groups, groups, _counts.Length, _counts.Length, sizeof(long)));
 
     /// <summary>Each group's values, their number first, each after its length.</summary>
     internal override void WriteStates(ReadOnlySpan<int> groups, SpillBuffer buffer)
@@ -481,9 +489,10 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
             }
             else
             {
-                for (int pair = _pairs.LastOf(group); pair >= 0; pair = _pairs.Before(pair))
+                DistinctPairs<int>.Walk walk = _pairs.Of(group);
+                while (walk.Next(out _, out int number))
                 {
-                    buffer.WriteBytes(_values.KeyOf(_pairs.ValueAt(pair)));
+                    buffer.WriteBytes(_values.KeyOf(number));
                     written++;
                 }
             }
@@ -616,20 +625,37 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
 
             // A value's number among all: its part's values after those of the parts before.
             int[] first = new int[parts];
-            for (int part = 1; part < parts; part++)
+            int values = 0;
+            for (int part = 0; part < parts; part++)
             {
-                first[part] = checked(first[part - 1] + distinct[part - 1]);
+                first[part] = values;
+                values = checked(values + distinct[part]);
             }
 
-            await SideBySide.RunAsync(all.Length, p => all[p].Renumber(numbers[p], cuts[p].Placed, cuts[p].Starts, first), degree, cancellationToken).ConfigureAwait(false);
+            await SideBySide.RunAsync(
+                all.Length,
+                p =>
+                {
+                    (int[] placed, int[] starts) = cuts[p];
+                    for (int part = 1; part < parts; part++)
+                    {
+                        foreach (int number in placed.AsSpan(starts[part]..starts[part + 1]))
+                        {
+                            numbers[p][number] += first[part];
+                        }
+                    }
+                },
+                degree,
+                cancellationToken).ConfigureAwait(false);
+            EnsureGroups(groups);
+            await PairedParts.CountAsync(
+                Array.ConvertAll(all, static lane => lane._pairs), numbers, values, maps, groups, parts, degree, memory, _counts, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
             memory?.LetGo(held + cut);
         }
 
-        EnsureGroups(groups);
-        await PairedParts.CountAsync(Array.ConvertAll(all, static lane => lane._pairs), maps, groups, parts, degree, memory, _counts, cancellationToken).ConfigureAwait(false);
         _values.Clear();
         _pairs.Clear();
     }
@@ -651,26 +677,6 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
         }
 
         return starts;
-    }
-
-    /// <summary>
-    /// The pairs under the numbers their values have among every lane's: those <paramref name="numbers"/> gives them in
-    /// their parts, past the first number of each. The pairs are read by their numbers from then on, the values no more.
-    /// </summary>
-    private void Renumber(int[] numbers, int[] placed, int[] starts, int[] first)
-    {
-        for (int part = 0; part < first.Length; part++)
-        {
-            foreach (int number in placed.AsSpan(starts[part]..starts[part + 1]))
-            {
-                numbers[number] += first[part];
-            }
-        }
-
-        for (int pair = 0; pair < _pairs.Count; pair++)
-        {
-            _pairs.SetValueAt(pair, numbers[_pairs.ValueAt(pair)]);
-        }
     }
 
     /// <summary>The table of values, the pairs, and the counts.</summary>
@@ -725,9 +731,10 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
             Span<int> numbers = given.AsSpan(0, held);
             Span<int> kept = given.AsSpan(held, held);
             numbers.Clear();
-            for (int pair = 0; pair < _pairs.Count; pair++)
+            DistinctPairs<int>.Walk walk = _pairs.All();
+            while (walk.Next(out _, out int value))
             {
-                numbers[_pairs.ValueAt(pair)] = 1;
+                numbers[value] = 1;
             }
 
             int count = 0;
@@ -741,12 +748,7 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
             }
 
             _values.Retain(kept[..count]);
-            for (int pair = 0; pair < _pairs.Count; pair++)
-            {
-                _pairs.SetValueAt(pair, numbers[_pairs.ValueAt(pair)]);
-            }
-
-            _pairs.PlaceAgain();
+            _pairs.Renumber(numbers);
             _codesOf = default;
         }
         finally
