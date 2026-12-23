@@ -1,11 +1,15 @@
 using System;
+using System.IO;
+using System.IO.Pipelines;
+using System.Threading;
+using System.Threading.Tasks;
 using Vorticity.Expressions;
 using Xunit;
 
 namespace Vorticity.Tests.Expressions;
 
 /// <summary>The text of a filter: what it prints is what the grammar reads back, and what the lexer refuses.</summary>
-public sealed class FilterTextTests
+public sealed partial class FilterTextTests
 {
     /// <summary>A whole-word match prints as the grammar reads it, and reads back as itself.</summary>
     [Fact]
@@ -49,4 +53,33 @@ public sealed class FilterTextTests
         Assert.Equal(FilterLiteralKind.Float, comparison.Value.Kind);
         Assert.Equal(18446744073709551616d, comparison.Value.FloatValue);
     }
+
+    /// <summary>An interpolated filter takes as many holes as it is written with, each checked against the column before it.</summary>
+    [Fact]
+    public async Task AFilterTakesSeveralHoles()
+    {
+        await using VortexFile file = await WrittenAsync<Line>([new Line(1, "one"), new Line(2, "two"), new Line(3, "three"), new Line(4, "two")]);
+        Assert.Equal(1, await file.Scan().Where($"id > {2L} and message = {"two"}").CountAsync(Ct));
+        Assert.Equal(3, await file.Scan().Where($"id in ({1L}, {3L}, {4L})").CountAsync(Ct));
+        Assert.Equal(1, await file.Scan().Where($"id >= {2L} and id <= {3L} and message != {"two"}").CountAsync(Ct));
+        Assert.Throws<VortexSchemaException>(() => file.Scan().Where($"message = {"two"} and id = {"2"}"));
+    }
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private static async Task<VortexFile> WrittenAsync<TRow>(TRow[] rows)
+        where TRow : IVortexRecord<TRow>
+    {
+        using MemoryStream stream = new MemoryStream();
+        await using (VortexFileWriter writer = VortexSession.Default.CreateWriter(PipeWriter.Create(stream, new StreamPipeWriterOptions(leaveOpen: true)), TRow.Schema))
+        {
+            await writer.WriteAsync<TRow>(rows, Ct);
+            await writer.CompleteAsync(Ct);
+        }
+
+        return await MemoryFiles.OpenAsync(stream.ToArray());
+    }
+
+    [VortexRecord]
+    public partial record struct Line([VortexColumn("id")] long Id, [VortexColumn("message")] string Message);
 }
