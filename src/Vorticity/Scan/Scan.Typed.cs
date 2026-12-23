@@ -306,13 +306,16 @@ public sealed partial class Scan<TRecord>
     /// <summary>Enumerates the batches as borrowed columns: <c>await foreach (var (day, celsius, city) in scan)</c>.</summary>
     /// <param name="cancellationToken">Cancels the scan at a batch boundary.</param>
     /// <returns>The enumerator; <c>Current</c> is valid until the next <c>MoveNextAsync</c>.</returns>
-    public AsyncEnumerator GetAsyncEnumerator(CancellationToken cancellationToken = default)
+    public AsyncEnumerator GetAsyncEnumerator(CancellationToken cancellationToken = default) => Enumerate(null, cancellationToken);
+
+    /// <summary>The batches, those of a source that can handed over to <paramref name="handover"/>'s consumer when it is one.</summary>
+    internal AsyncEnumerator Enumerate(BatchHandover? handover, CancellationToken cancellationToken)
     {
         Begin();
         RecordBinding binding = Binding;
 
         // The one sink whose consumer can read a column encoded: Column<T>.Encoding and its views.
-        ScanSpec spec = Spec() with { KeepEncodings = true };
+        ScanSpec spec = Spec() with { KeepEncodings = true, Handover = handover };
         CancellationToken token = cancellationToken.CanBeCanceled ? cancellationToken : _cancellation;
         return new AsyncEnumerator(this, TracedAsync(_source.Rows.BatchesAsync(spec, _counters)).GetAsyncEnumerator(token), binding);
     }
@@ -604,6 +607,9 @@ public sealed partial class Scan<TRecord>
             _inner = inner;
             _binding = binding;
         }
+
+        /// <summary>The current batch itself, for the consumer it is handed over to.</summary>
+        internal RecordBatch Batch => _inner.Current;
 
         /// <summary>The current batch's columns, valid until the next <see cref="MoveNextAsync"/>.</summary>
         public Columns<TRecord> Current

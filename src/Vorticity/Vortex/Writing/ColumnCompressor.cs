@@ -1505,11 +1505,11 @@ internal static class ColumnCompressor
     /// <param name="alp">What it priced, which the trial takes rather than encode the column again; null when ALP did not pay.</param>
     private static ColumnPlan Trials(
         CanonicalArena arena, int nodeIndex, CanonicalNode node, VortexEdition target, long budget,
-        bool gatesOff, ColumnWriter? owner, ArrayBlobWriter.Workspace? workspace, bool alpPriced = false, AlpPlan? alp = null)
+        bool gatesOff, IValuesMemory? owner, ArrayBlobWriter.Workspace? workspace, bool alpPriced = false, AlpPlan? alp = null)
     {
         // Values zstd took the chunk before go to zstd alone, when it prices them; every candidate
         // is tried again one chunk in eight, and on every chunk of a size-first write.
-        ColumnWriter? remembers = gatesOff && workspace is not { SizeFirst: true } ? owner : null;
+        IValuesMemory? remembers = gatesOff && workspace is not { SizeFirst: true } ? owner : null;
         ColumnPlan plan = Candidates(arena, nodeIndex, node, target, budget, gatesOff, remembers is { ValuesHeldByZstd: true }, workspace, out bool everyCandidate, alpPriced, alp);
         remembers?.NoteValues(plan.Scheme, everyCandidate);
         return plan;

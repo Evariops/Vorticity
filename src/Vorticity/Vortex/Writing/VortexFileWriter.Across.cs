@@ -55,8 +55,8 @@ public sealed partial class VortexFileWriter
     /// <remarks>
     /// The chunk's columns were compressed side by side here, the next chunk's first block waiting for the slowest: an
     /// emission compresses its chunk on a free lane while the blocks after it go through, and lands at a point of the rows'
-    /// own order, the column's chunk after next for a column that gathers, the next for one chunked with the file, so that
-    /// the file is the same bytes at any degree.
+    /// own order, the column's chunk after next for a column that gathers, the <see cref="ChunkDepth"/>-th for one chunked
+    /// with the file, so that the file is the same bytes at any degree.
     /// </remarks>
     [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder))]
     private async ValueTask EmitApartAsync(CanonicalArena arena, int rootIndex, long rows, int blocks, CancellationToken cancellationToken)
@@ -126,8 +126,8 @@ public sealed partial class VortexFileWriter
                     continue;
                 }
 
-                // A column chunked with the file: its chunk before lands, and this one leaves.
-                await LandEmissionsAsync(field, cancellationToken).ConfigureAwait(false);
+                // A column chunked with the file: the oldest of its chunks in emission lands, and this one leaves.
+                await LandEmissionsAsync(field, cancellationToken, keep: ChunkDepth - 1).ConfigureAwait(false);
                 await RoomAsync(0).ConfigureAwait(false);
                 StartEmission(DetachChunk(field, arena, node, checked((int)rows), firstBlock, blocks));
             }
@@ -135,7 +135,7 @@ public sealed partial class VortexFileWriter
             // A writer whose indexes are judged against their columns' bytes as the chunk closes, the payloads the chunk
             // closed written after the verdict, writes the chunk of its columns chunked with the file before it closes: its
             // columns compressed at once on the lanes, the verdict reading what it read when they were compressed here.
-            if (_indexes is { AsksNothing: false })
+            if (_indexes is { WeighsColumns: true })
             {
                 for (int field = 0; field < _fieldCount; field++)
                 {

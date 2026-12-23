@@ -143,11 +143,15 @@ public sealed partial class Scan
     /// <summary>Enumerates the batches as borrowed views.</summary>
     /// <param name="cancellationToken">Cancels at a batch boundary.</param>
     /// <returns>The enumerator.</returns>
-    public AsyncEnumerator GetAsyncEnumerator(CancellationToken cancellationToken = default)
+    public AsyncEnumerator GetAsyncEnumerator(CancellationToken cancellationToken = default) => Enumerate(null, cancellationToken);
+
+    /// <summary>The batches, those of a source that can handed over to <paramref name="handover"/>'s consumer when it is one.</summary>
+    internal AsyncEnumerator Enumerate(BatchHandover? handover, CancellationToken cancellationToken)
     {
         Begin();
         CancellationToken token = cancellationToken.CanBeCanceled ? cancellationToken : _cancellation;
-        return new AsyncEnumerator(this, TracedAsync(_source.Rows.BatchesAsync(Spec(), _counters)).GetAsyncEnumerator(token), Schema, _source.Session);
+        ScanSpec spec = handover is null ? Spec() : Spec() with { Handover = handover };
+        return new AsyncEnumerator(this, TracedAsync(_source.Rows.BatchesAsync(spec, _counters)).GetAsyncEnumerator(token), Schema, _source.Session);
     }
 
     /// <summary>The batches, each owned by the caller, who disposes it.</summary>
@@ -299,6 +303,9 @@ public sealed partial class Scan
             _schema = schema;
             _session = session;
         }
+
+        /// <summary>The current batch itself, for the consumer it is handed over to.</summary>
+        internal RecordBatch Batch => _inner.Current;
 
         /// <summary>The current batch, valid until the next <see cref="MoveNextAsync"/>.</summary>
         public BatchView Current

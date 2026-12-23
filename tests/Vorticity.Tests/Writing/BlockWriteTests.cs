@@ -114,7 +114,7 @@ public sealed class BlockWriteTests
     }
 
     /// <summary>
-    /// <paramref name="root"/>'s rows written in calls of three blocks at <paramref name="degree"/> to a sink that refuses its
+    /// <paramref name="root"/>'s rows written six times over in calls of three blocks at <paramref name="degree"/> to a sink that refuses its
     /// <paramref name="refused"/>th write, or cancels it: the failure the calls threw, checked to have given the file up, and
     /// the writes the sink took while the calls ran.
     /// </summary>
@@ -131,11 +131,14 @@ public sealed class BlockWriteTests
         {
             CanonicalArena owned = new CanonicalArena();
             int calls = 3 * Block;
-            for (int start = 0; start < Rows && failed is null; start += calls)
+
+            // Several times over: the last eight chunks of each column are written as the file is completed.
+            for (int from = 0; from < 6 * Rows && failed is null; from += calls)
             {
+                int start = from % Rows;
                 int count = Math.Min(calls, Rows - start);
                 int rows = owned.CopyFrom(owned, CanonicalSlice.SliceAcross(arena, owned, root, start, count));
-                using RecordBatch batch = new RecordBatch(owned, rows, start);
+                using RecordBatch batch = new RecordBatch(owned, rows, from);
                 try
                 {
                     await writer.WriteAsync(batch, cancel.Token);

@@ -65,6 +65,12 @@ internal sealed record ScanSpec
     /// <summary>This spec, of the question whose memory is <paramref name="memory"/>: its scans' blocks counted in its account.</summary>
     internal ScanSpec Under(Aggregating.QueryMemory memory) => this with { Memory = memory, Account = memory.Account };
 
+    /// <summary>
+    /// The consumer that takes the scan's batches over past its next step, a writer of its rows; null for one done with each
+    /// at the next. Heeded by a file's rows in the file's order, whose consumer finds the others not handed over.
+    /// </summary>
+    internal BatchHandover? Handover { get; init; }
+
     /// <summary>Whether the decoders may deliver dictionary and run-end columns in their encoded form, for a consumer that reads it.</summary>
     internal bool KeepEncodings { get; init; }
 
@@ -428,6 +434,10 @@ internal sealed class FileScanSource : ScanSource, IRowsCapability, IStatisticsC
         else if (spec.Backward)
         {
             builder.InReverse();
+        }
+        else if (spec.Handover is { } handover)
+        {
+            builder.WithHandover(handover);
         }
 
         ScanOptions options = spec.Options;

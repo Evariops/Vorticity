@@ -1885,21 +1885,30 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
 
                 await LandAsync().ConfigureAwait(false);
 
-                // The chunks the lent blocks ended are emitted from the caller's buffers: out, before the caller takes them
-                // back, and the rows of them that wait for their chunk copied.
+                // The chunks the lent blocks ended are emitted from the caller's buffers: compressed, though not written
+                // before their place in the file, as the caller takes them back, unless the writer keeps the batch they lie
+                // in; and the rows of them that wait for their chunk copied.
                 if (lent)
                 {
-                    await LandEmissionsAsync(cancellationToken).ConfigureAwait(false);
+                    if (_lent is null)
+                    {
+                        await EmissionsEndAsync().ConfigureAwait(false);
+                    }
+
                     OwnBorrowed();
                 }
             }
             catch
             {
                 // The blocks that flew land and the chunks in emission end, whatever becomes of them, before the caller, failed,
-                // may reset its arena; what waits over its buffers is copied. The call's rows went in part, and the chunks in
-                // emission were let go with them: the writer gives its file up rather than complete it without them.
+                // may reset its arena; what waits, over its buffers or not, is let go. The call's rows went in part, and the
+                // chunks in emission were let go with them: the writer gives its file up rather than complete it without them.
                 await SettleAsync().ConfigureAwait(false);
-                OwnBorrowed();
+                if (_transit is not null)
+                {
+                    ResetTransit();
+                }
+
                 _givenUp = true;
                 throw;
             }
