@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using Vorticity.Expressions;
 using Vorticity.Parquet;
 using Vorticity.Parquet.Metadata;
+using Vorticity.Scanning;
 using Xunit;
 
 namespace Vorticity.Tests.Parquet;
@@ -106,6 +107,52 @@ public sealed class PageCountTests : IDisposable
         Assert.Equal(expected.Dictionaries, file.Counters.Dictionaries);
         Assert.Equal(expected.Compressed, file.Counters.Decompressions);
         Assert.Equal(0, file.Counters.Gathers);
+    }
+
+    /// <summary>
+    /// A count or a proof of a row reads the columns its filter reads and no other, an extreme the column
+    /// it is the extreme of beside them, and a count of chosen rows no column: the answers of the rows read whole.
+    /// </summary>
+    [Fact]
+    public async Task ACountReadsTheColumnsOfItsFilterAlone()
+    {
+        const int Id = 0;
+        const int Value = 1;
+        const int Label = 2;
+        const int Labels = 50;
+        string path = await WriteAsync(new ParquetWriteOptions { Compression = ParquetCompression.Zstd, RowGroupRows = GroupRows });
+        await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = 1);
+        await using ParquetFile file = await ParquetFile.OpenAsync(path, ParquetOpenOptions.Default, session, Ct);
+        VortexExpr filter = Expr.Eq(Expr.Field("label"), Expr.Literal(FilterLiteral.From("label-7")));
+        VortexExpr both = Expr.And(filter, Expr.IsNotNull(Expr.Field("value")));
+        long labelled = await RowsAsync(file.Scan().Where(filter));
+        Assert.InRange(labelled, Rows / Labels / 2, Rows / Labels * 2);
+
+        file.Counters.Reset();
+        Assert.Equal(labelled, await file.Scan().Where(filter).CountAsync(Ct));
+        Assert.Equal(PagesOf(Label), file.Counters.Pages);
+
+        long labelledValues = await RowsAsync(file.Scan().Where(both));
+        file.Counters.Reset();
+        Assert.Equal(labelledValues, await file.Scan().Where(both).CountAsync(Ct));
+        Assert.Equal(PagesOf(Label, Value), file.Counters.Pages);
+
+        file.Counters.Reset();
+        Assert.True(await file.Scan().Where(filter).AnyAsync(Ct));
+        Assert.InRange(file.Counters.Pages, 1, PagesOf(Label));
+
+        file.Counters.Reset();
+        long[] chosen = [3, 70_000, 199_999];
+        Assert.Equal(chosen.Length, await file.Scan().Rows(chosen).CountAsync(Ct));
+        Assert.Equal(0, file.Counters.Pages);
+
+        file.Counters.Reset();
+        ScanSpec spec = new() { Filter = filter };
+        FilterLiteral greatest = (await file.Source.Rows.AnswerAsync(spec, new ExtremeShape(new ColumnFieldExpr("id"), Min: false), new ScanCounters(), Ct)).Value;
+        Assert.Equal(PagesOf(Label, Id), file.Counters.Pages);
+        Assert.Equal(1, await file.Scan().Where(Expr.And(filter, Expr.Ge(Expr.Field("id"), Expr.Literal(greatest)))).CountAsync(Ct));
+
+        long PagesOf(params int[] columns) => Walk(file, path, (group, column, first, end) => columns.Contains(column)).Pages;
     }
 
     /// <summary>
