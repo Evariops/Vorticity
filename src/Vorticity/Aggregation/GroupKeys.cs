@@ -206,6 +206,29 @@ internal abstract class GroupKeys
     }
 
     /// <summary>
+    /// Whether the index numbers its span whole for a lane (<see cref="TryNumberDense"/>) and still holds the values no row
+    /// met: what two lanes of one span merge number by number, with no lookup (<see cref="TakeMet"/>).
+    /// </summary>
+    internal virtual bool HoldsSpan => false;
+
+    /// <summary>
+    /// The numbers of the span from 64 × <paramref name="from"/> to 64 × <paramref name="to"/> that a row of
+    /// <paramref name="other"/>, which numbers the same span whole, met: written in <paramref name="numbers"/>, which holds as
+    /// many, and met here too from then on. How many they are. Lanes that take runs of words apart do so side by side, and
+    /// <see cref="TakeRest"/> ends it.
+    /// </summary>
+    internal virtual int TakeMet(GroupKeys other, int from, int to, Span<int> numbers) =>
+        throw new NotSupportedException("Only keys that number one span whole are merged by their numbers.");
+
+    /// <summary>
+    /// The groups of <paramref name="other"/> past the span, a null's and the values past the bounds, merged as
+    /// <see cref="MergeInto(GroupKeys, ReadOnlySpan{int}, Span{int})"/> merges them: <paramref name="groups"/> theirs, and
+    /// <paramref name="into"/> this index's. Once every run of the span is taken (<see cref="TakeMet"/>).
+    /// </summary>
+    internal virtual void TakeRest(GroupKeys other, out int[] groups, out int[] into) =>
+        throw new NotSupportedException("Only keys that number one span whole are merged by their numbers.");
+
+    /// <summary>
     /// The groups an index that numbered its span whole keeps once the rows are folded, the values no
     /// row met left out: the first <paramref name="count"/> of a block of the pool, which the caller
     /// gives back (<see cref="Blocks.Return{T}(Block{T})"/>); the default when it keeps them all. It
@@ -2102,6 +2125,45 @@ internal sealed class FixedKeys<TValue> : GroupKeys
 
     internal override (long Least, ulong Span)? ValueSpan => _pages is null || _mapSlots is not null ? null : (_directMin, _span);
 
+    internal override bool HoldsSpan => _unmet >= 0 && !_metBits.IsDefault && _mapSlots is null;
+
+    internal override int TakeMet(GroupKeys other, int from, int to, Span<int> numbers)
+    {
+        Span<ulong> mine = _metBits;
+        ReadOnlySpan<ulong> theirs = ((FixedKeys<TValue>)other)._metBits;
+        int count = 0;
+        for (int w = from; w < Math.Min(to, theirs.Length); w++)
+        {
+            mine[w] |= theirs[w];
+            for (ulong word = theirs[w]; word != 0; word &= word - 1)
+            {
+                numbers[count++] = (w << 6) + BitOperations.TrailingZeroCount(word);
+            }
+        }
+
+        return count;
+    }
+
+    internal override void TakeRest(GroupKeys other, out int[] groups, out int[] into)
+    {
+        int span = (int)_span;
+        int met = 0;
+        foreach (ulong word in _metBits)
+        {
+            met += BitOperations.PopCount(word);
+        }
+
+        _unmet = span - met;
+        groups = new int[other.Count - span];
+        into = new int[groups.Length];
+        for (int i = 0; i < groups.Length; i++)
+        {
+            groups[i] = span + i;
+        }
+
+        other.MergeInto(this, groups, into);
+    }
+
     /// <summary>The bits of a number below its part's in a merge by value: the span cut into 2^<paramref name="partBits"/> runs of a power of two each.</summary>
     private int ValuePartShift(int partBits) => Math.Max(0, 64 - System.Numerics.BitOperations.LeadingZeroCount(_span - 1) - partBits);
 
@@ -2422,10 +2484,12 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         if (!paged)
         {
             // No table of groups to follow the keep: a paged core's part's keys are final from now on, and a lane's
-            // pages are made from the kept groups, whose keys ascend, should a value be looked up again.
-            while (rank < groups.Length && groups[rank] < span)
+            // pages are made from the kept groups, whose keys ascend, should a value be looked up again. The groups past
+            // the span are the last ones, few.
+            rank = groups.Length;
+            while (rank > 0 && groups[rank - 1] >= span)
             {
-                rank++;
+                rank--;
             }
 
             _account.Return(_metBits);

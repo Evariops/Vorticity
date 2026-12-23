@@ -76,7 +76,7 @@ internal sealed class PartBuilder
         // The result's window is the reader's, over every part: each part's chosen rows are read for
         // every group its operators keep.
         (Block<int> groups, int count) = await GroupSelection.ApplyAsync(_query, outcome, _spec, cancellationToken, windowed: false, until: _until).ConfigureAwait(false);
-        PartResult result = new PartResult(outcome.Keys?.Count ?? 0);
+        PartResult result = new PartResult(outcome.Count);
         bool topped = TryTop(outcome, groups, count, out Block<int> top, out int kept, cancellationToken);
         if (topped)
         {

@@ -804,12 +804,16 @@ internal static class GroupSort
                     continue;
                 }
 
-                // The bytes the keys differ in: a pass for each, the others the same for every key.
+                // The bytes the keys differ in: a pass for each, the others the same for every key. None when the positions are
+                // in the order of these keys already, groups numbered by value, which a stable sort leaves as they are.
                 ulong first = keyed[0];
                 ulong differ = 0;
-                foreach (ulong key in keyed)
+                if (!Ascend(keyed, from, present < count ? order : null))
                 {
-                    differ |= key ^ first;
+                    foreach (ulong key in keyed)
+                    {
+                        differ |= key ^ first;
+                    }
                 }
 
                 int digits = 0;
@@ -878,6 +882,33 @@ internal static class GroupSort
             Blocks.Return(memory, keys);
             Blocks.Return(memory, spare);
         }
+    }
+
+    /// <summary>
+    /// Whether the keys of <paramref name="positions"/>, one after the other, never fall, the nulls of
+    /// <paramref name="nulls"/>, an order that holds some, left out: told at the first that does.
+    /// </summary>
+    private static bool Ascend(ReadOnlySpan<ulong> keys, Block<int> positions, ColumnOrder? nulls)
+    {
+        ulong last = 0;
+        for (int i = 0; i < keys.Length; i++)
+        {
+            int position = positions[i];
+            ulong key = keys[position];
+            if (nulls is not null && !nulls.Present(position))
+            {
+                continue;
+            }
+
+            if (key < last)
+            {
+                return false;
+            }
+
+            last = key;
+        }
+
+        return true;
     }
 
     private static void Merge(Block<int> from, int start, int middle, int end, Block<int> into, ChainOrder order)

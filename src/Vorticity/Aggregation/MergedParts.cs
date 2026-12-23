@@ -47,6 +47,17 @@ internal abstract class PartSource
     /// <exception cref="VortexMemoryException">The budget does not grant the part's table.</exception>
     internal abstract ValueTask<(GroupKeys Keys, AggregateSlot[] Slots, long Reserved, long Measured)> MergeAsync(int part, CancellationToken cancellationToken);
 
+    /// <summary>
+    /// The groups of the part <paramref name="part"/>, merged into <paramref name="keys"/>, in the order they are
+    /// delivered: every one the keys hold, by default. The first <paramref name="count"/> of a block of the pool the
+    /// caller gives back.
+    /// </summary>
+    internal virtual Block<int> Order(int part, GroupKeys keys, out int count)
+    {
+        count = keys.Count;
+        return AggregationEngine.LentOrder(count);
+    }
+
     /// <summary>What every part reads let go, once: every part is merged, or none will be.</summary>
     internal abstract void Release();
 
@@ -283,6 +294,146 @@ internal sealed class PartMerge : PartSource
 }
 
 /// <summary>
+/// The merge of lanes whose keys number one span of values whole (<see cref="GroupKeys.HoldsSpan"/>), a run of the span a
+/// part: a group is its value's number in every lane, so that a part adds the records of the others' to the first lane's of
+/// the same numbers, and is delivered from there. No key is hashed, looked up nor placed, no table is made for a part, and
+/// the values no row met are left where they are, out of the part's order.
+/// </summary>
+/// <remarks>
+/// A count of 2M rows by a key of a million values, at four lanes: each lane numbered the values it met as they came, the
+/// merge looked up the groups of every lane, 1.6 million, and the query took as long as on one lane.
+/// </remarks>
+internal sealed class SpanMerge : PartSource
+{
+    /// <summary>The words of a part, 64 numbers each: 65 536 groups at most, a few batches of the result.</summary>
+    internal const int PartWords = 1024;
+
+    /// <summary>The words merged at a time from every lane: 8 192 groups, whose records stay in a private cache from one lane to the next.</summary>
+    internal const int MergedWords = 128;
+
+    private readonly AggregationPartition[] _lanes;
+    private readonly AggregationPlan _plan;
+    private readonly AggregateSlot?[] _settled;
+    private readonly ScanSource _source;
+    private readonly int _span;
+    private readonly int _words;
+    private int _merged;
+    private int _toBuild;
+    private int _firstGone;
+
+    /// <summary>The merge of <paramref name="lanes"/>, two or more or one alone, into the first of them; their nulls' groups and those past the span now, before a part reads its table.</summary>
+    internal SpanMerge(AggregationPartition[] lanes, AggregationPlan plan, AggregateSlot?[] settled, ScanSource source)
+    {
+        _lanes = lanes;
+        _plan = plan;
+        _settled = settled;
+        _source = source;
+        _span = (int)lanes[0].Keys!.ValueSpan!.Value.Span;
+        _words = (_span + 63) >> 6;
+        Parts = (_words + PartWords - 1) / PartWords;
+        _toBuild = Parts;
+        for (int lane = 1; lane < lanes.Length; lane++)
+        {
+            lanes[0].MergePastSpan(lanes[lane]);
+        }
+    }
+
+    internal override int Parts { get; }
+
+    /// <summary>Whether <paramref name="tables"/> all number one span whole.</summary>
+    internal static bool Takes(AggregationPartition[] tables)
+    {
+        (long, ulong)? span = tables[0].Keys?.ValueSpan;
+        foreach (AggregationPartition table in tables)
+        {
+            if (!table.HoldsSpan || table.Keys!.ValueSpan != span)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    internal (GroupKeys Keys, AggregateSlot[] Slots) Empty() => (_lanes[0].Keys!.Fresh(), AggregationPartition.NewSlots(_plan, _settled, _source));
+
+    internal override ValueTask<(GroupKeys Keys, AggregateSlot[] Slots, long Reserved, long Measured)> MergeAsync(int part, CancellationToken cancellationToken)
+    {
+        AggregationPartition first = _lanes[0];
+        MergeRun(_lanes, part * PartWords, Math.Min(_words, (part + 1) * PartWords));
+        Interlocked.Increment(ref _merged);
+        return new ValueTask<(GroupKeys, AggregateSlot[], long, long)>((first.Keys!, first.Slots, 0, 0));
+    }
+
+    /// <summary>The groups of the numbers 64 × <paramref name="from"/> to 64 × <paramref name="to"/> of <paramref name="lanes"/>, merged into the first's.</summary>
+    internal static void MergeRun(AggregationPartition[] lanes, int from, int to)
+    {
+        if (lanes.Length == 1)
+        {
+            return;
+        }
+
+        Block<int> numbers = Blocks.Rent<int>(MergedWords << 6);
+        for (int at = from; at < to; at += MergedWords)
+        {
+            for (int lane = 1; lane < lanes.Length; lane++)
+            {
+                lanes[0].MergeSpan(lanes[lane], at, Math.Min(to, at + MergedWords), numbers);
+            }
+        }
+
+        Blocks.Return(numbers);
+    }
+
+    /// <summary>The numbers of the part's run some row met; after the last run's, the groups past the span.</summary>
+    internal override Block<int> Order(int part, GroupKeys keys, out int count)
+    {
+        int from = part * PartWords;
+        int to = Math.Min(_words, from + PartWords);
+        int past = part == Parts - 1 ? keys.Count - _span : 0;
+        Block<int> order = Blocks.Rent<int>(((to - from) << 6) + past);
+        count = keys.TakeMet(keys, from, to, order);
+        for (int group = keys.Count - past; group < keys.Count; group++)
+        {
+            order[count++] = group;
+        }
+
+        return order;
+    }
+
+    /// <summary>The first lane's table is every part's: it goes once the last is built.</summary>
+    internal override void LetPartGo(GroupKeys keys, AggregateSlot[] slots)
+    {
+        if (Interlocked.Decrement(ref _toBuild) == 0)
+        {
+            LetFirstGo();
+        }
+    }
+
+    /// <summary>The other lanes' tables let go; the first's too when parts are left that none will merge, the parts merged being built.</summary>
+    internal override void Release()
+    {
+        for (int lane = 1; lane < _lanes.Length; lane++)
+        {
+            _lanes[lane].LetGo();
+        }
+
+        if (Volatile.Read(ref _merged) < Parts)
+        {
+            LetFirstGo();
+        }
+    }
+
+    private void LetFirstGo()
+    {
+        if (Interlocked.Exchange(ref _firstGone, 1) == 0)
+        {
+            _lanes[0].LetGo();
+        }
+    }
+}
+
+/// <summary>
 /// The parts of a merge in parts delivered one at a time, as a core's are: each part merged and built into its batches by the worker that took it, while the others
 /// merge, then let go, its batches handed to the result; and by the result's reader, which merges and
 /// builds the next part no worker took rather than wait for one. The lanes' tables go once the last
@@ -454,9 +605,14 @@ internal sealed class MergedParts : ResultParts
     private async ValueTask<Built> BuildAsync(int part, CancellationToken cancellationToken)
     {
         (GroupKeys keys, AggregateSlot[] slots, long reserved, long measured) = await _merge.MergeAsync(part, cancellationToken).ConfigureAwait(false);
+
+        // The part's order rented from the pool, which counts nothing, as the order the part made did
+        // not; given back once the part is built.
+        Block<int> order = _merge.Order(part, keys, out int count);
+
         // The groups the reader counts as it takes each part (GroupBatches); the last part merged reads
         // every part's, each added before its part counted as merged.
-        Interlocked.Add(ref _groups, keys.Count);
+        Interlocked.Add(ref _groups, count);
         if (Interlocked.Increment(ref _merged) == _merge.Parts)
         {
             if (_plan.LastRun is { } run)
@@ -469,11 +625,6 @@ internal sealed class MergedParts : ResultParts
         }
 
         Built built = new Built(reserved, measured);
-
-        // The part's order rented from the pool, which counts nothing, as the order the part made did
-        // not; given back once the part is built.
-        int count = keys.Count;
-        Block<int> order = AggregationEngine.LentOrder(count);
         try
         {
             AggregationOutcome outcome = new AggregationOutcome(_plan, slots, keys, AggregationEngine.Shuffled(order, count), count) { Memory = _memory };

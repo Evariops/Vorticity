@@ -1525,7 +1525,7 @@ internal sealed class AggregationPartition
         Finish();
         ActiveTicks += Stopwatch.GetTimestamp() - started;
         Ranges++;
-        GroupsAtEnd = Keys?.Count ?? 1;
+        GroupsAtEnd = Keys?.MetGroups ?? 1;
         if (TurnOnNew && !_judged && Ranges == 1 && _rowsFolded > 0 && Pressure is { } pressure && Keys is { NumberedByValue: false } keys)
         {
             _judged = true;
@@ -2600,8 +2600,8 @@ internal sealed class AggregationPartition
     private bool _wholeJudged;
 
     /// <summary>
-    /// The rows the partition will fold, every one of the source's, when it is a lane alone with no filter and may number
-    /// whole a span past the private cache (<see cref="NumberDense"/>); -1 for never.
+    /// The rows the partition folds with the other lanes', every one of the source's, when no filter leaves any out and it may
+    /// number whole a span past the private cache (<see cref="NumberDense"/>); -1 for never.
     /// </summary>
     internal long DenseRows { get; init; } = -1;
 
@@ -2624,6 +2624,12 @@ internal sealed class AggregationPartition
     private const double MetShare = 0.6;
 
     /// <summary>
+    /// The groups a row the lanes' spans numbered whole may hold among them: past it, going over every lane's span to merge
+    /// them outweighs the rows each lane folds, and their tables, a span a lane, what the lanes would hold of their own rows.
+    /// </summary>
+    private const int DenseGroupsPerRow = 4;
+
+    /// <summary>
     /// Numbers whole the span of a key numbered by value, once the first rows say that most of its values will be met: past
     /// the private cache, a row otherwise misses it twice, for its number in the table of groups and for its record, and the
     /// tables of keys and states double as groups come, each time copied. Judged on the values the rows met, not on the span
@@ -2631,14 +2637,15 @@ internal sealed class AggregationPartition
     /// </summary>
     /// <remarks>
     /// Only where <see cref="GroupKeys.NumberWhole"/> could: the groups' states in their records, no top, core nor component. Every row
-    /// is to be folded and one lane folds them, so that the values met by the first rows foretell those met by all. And the
-    /// query's memory could grant the tables three times: a lane turns to the core when twice what it holds is refused,
-    /// which these, made at their full length, must not bring closer.
+    /// is to be folded, so that the values met by the first rows foretell those met by all. And the query's memory could
+    /// grant the tables of every lane three times: a lane turns to the core when twice what it holds is refused, which
+    /// these, made at their full length, must not bring closer. Lanes that did so are merged number by number
+    /// (<see cref="AggregationEngine.MergeSpansAsync"/>).
     /// </remarks>
     private void NumberDense()
     {
         if (DenseRows < 0 || Top is not null || _core is not null || _componentKeys is not null || RecordBytes() is not (>= 0 and long bytes)
-            || Keys is not { NumberedByValue: true, ValueSpan: { } known } keys)
+            || Keys is not { NumberedByValue: true, ValueSpan: { } known } keys || (Lanes > 1 && known.Span * (ulong)Lanes > (ulong)DenseRows * DenseGroupsPerRow))
         {
             _denseJudged = true;
             return;
@@ -2657,7 +2664,7 @@ internal sealed class AggregationPartition
             return;
         }
 
-        if (Memory is { } memory && !memory.CanGrow((3 * ((long)known.Span + 1) * (bytes + keys.EntryBytes)) + QueryMemory.Chunk))
+        if (Memory is { } memory && !memory.CanGrow((3 * Math.Max(1, Lanes) * ((long)known.Span + 1) * (bytes + keys.EntryBytes)) + QueryMemory.Chunk))
         {
             return;
         }
@@ -2716,6 +2723,43 @@ internal sealed class AggregationPartition
             Keep(met.AsSpan(0, count));
             GroupsAtEnd = count;
             Buffers.Blocks.Return(met);
+        }
+    }
+
+    /// <summary>Whether the partition's key still numbers its span whole, the values no row met among its groups (<see cref="GroupKeys.HoldsSpan"/>).</summary>
+    internal bool HoldsSpan => Keys is { HoldsSpan: true };
+
+    /// <summary>
+    /// The groups of numbers 64 × <paramref name="from"/> to 64 × <paramref name="to"/> of <paramref name="other"/>, whose key
+    /// numbers the same span whole, merged into this partition's of the same numbers, <paramref name="numbers"/> holding as
+    /// many: the states of a record each, which lanes that take runs apart write side by side.
+    /// </summary>
+    internal void MergeSpan(AggregationPartition other, int from, int to, Span<int> numbers)
+    {
+        ReadOnlySpan<int> met = numbers[..Keys!.TakeMet(other.Keys!, from, to, numbers)];
+        MergeStates(other, met, met);
+    }
+
+    /// <summary>The groups of <paramref name="other"/> past the span both number whole, once every run of it is merged (<see cref="MergeSpan"/>).</summary>
+    internal void MergePastSpan(AggregationPartition other)
+    {
+        Keys!.TakeRest(other.Keys!, out int[] groups, out int[] into);
+        foreach (AggregateSlot slot in Slots)
+        {
+            slot.EnsureGroups(Keys.Count);
+        }
+
+        MergeStates(other, groups, into);
+    }
+
+    private void MergeStates(AggregationPartition other, ReadOnlySpan<int> from, ReadOnlySpan<int> into)
+    {
+        for (int i = 0; i < Slots.Length; i++)
+        {
+            if (_inputs[i] != Settled)
+            {
+                Slots[i].MergeFrom(other.Slots[i], from, into);
+            }
         }
     }
 
@@ -4091,7 +4135,11 @@ internal static class AggregationEngine
                 plan.Watch?.Invoke(partitions);
                 await RunPartitionAsync(source, readsAhead ? pass with { ReadAhead = ahead } : pass, metrics, only, cancellationToken)
                     .ConfigureAwait(false);
-                only.DropUnmet();
+                if (!parted || builder is null || !only.HoldsSpan)
+                {
+                    only.DropUnmet();
+                }
+
                 only.FoldsNoMore();
                 if (splitBytes > 0)
                 {
@@ -4118,6 +4166,9 @@ internal static class AggregationEngine
                         Spill = spill,
                         Spilling = spilledRow > 0,
                         Lanes = lanes,
+                        DenseRows = plan.NumberWhole && plan.MergeInParts is null && core is null && pass is { Filter: null, Rows: null, Take: null, MatchesNothing: false }
+                            ? source.Statistics?.RowBound ?? -1
+                            : -1,
                     };
                     if (core is { Lean: true })
                     {
@@ -4151,6 +4202,25 @@ internal static class AggregationEngine
             // The lanes that retired under pressure left their groups in a table of their own, merged with
             // the lanes' at the end.
             AggregationPartition[] tables = spill?.Retirement.Retired is { } retired ? [.. partitions, retired] : partitions;
+            if (parted && builder is not null && pressure is not { Turned: true } && SpanMerge.Takes(tables))
+            {
+                // Every lane numbers the key's span whole: merged a run of the span at a time, each run built into its
+                // batches by whoever merged it.
+                pressure?.Settle();
+                spill?.Dispose();
+                plan.LastKeyBlocks = KeyBlocks(tables);
+                SpanMerge spans = new SpanMerge(tables, plan, settled, source);
+                AggregationRun run = Gathered(partitions, Stopwatch.GetTimestamp() - merging, tables.Length > 1 ? spans.Parts : 0, 0);
+                plan.LastRun = run with { MergeEntries = tables.Length > 1 ? Entries(run) : 0 };
+                plan.LastGroups = 0;
+                (GroupKeys none, AggregateSlot[] noSlots) = spans.Empty();
+                memory.LetGo(partitions.Length * Working(pass.Options.BatchRows));
+                MergedParts runs = new MergedParts(
+                    spans, builder, Math.Min(lanes - 1, spans.Parts), source.Session.Lanes, plan, memory, cut: 0, merging, cancellationToken);
+                return Counted(new AggregationOutcome(plan, noSlots, none, default) { Parts = runs }, memory, All);
+            }
+
+            AggregationPartition[] merged = await MergeSpansAsync(tables, lanes, source, pressure, cancellationToken).ConfigureAwait(false);
 
             // A lane wrote its table to the scratch, the core unable to hold the groups: every lane's goes
             // there too, and the result comes back from the runs part by part.
@@ -4167,10 +4237,9 @@ internal static class AggregationEngine
             // of them, each let go once merged, which takes no more than the largest's growth. Then, if
             // lanes turned, the largest empties its table into the core with the memory the others gave
             // back, and the core ends the query; else the largest holds the result.
-            AggregationPartition[] merged = tables;
-            if (pressure is not null && tables.Length > 1 && (pressure.Turned || !memory.CanGrow(2 * MergeAhead(tables))))
+            if (pressure is not null && merged.Length > 1 && (pressure.Turned || !memory.CanGrow(2 * MergeAhead(merged))))
             {
-                AggregationPartition? largest = MergeUnturned(tables);
+                AggregationPartition? largest = MergeUnturned(merged);
                 if (pressure.Made is { Engaged: true } pressed && largest is not null)
                 {
                     await largest.TurnAtEndAsync(pressed, cancellationToken).ConfigureAwait(false);
@@ -4755,6 +4824,8 @@ internal static class AggregationEngine
         {
             if (partition.Core is null && partition.Keys is { } keys && (!ended || partition.HasEnded))
             {
+                // A lane whose key numbers its span whole still holds the values no row met, which are no groups.
+                partition.DropUnmet();
                 partition.Trim();
                 if (largest is null || keys.Count > largest.Keys!.Count)
                 {
@@ -4776,6 +4847,60 @@ internal static class AggregationEngine
         }
 
         return largest;
+    }
+
+    /// <summary>The groups of a run's lanes before their merge, together.</summary>
+    private static long Entries(AggregationRun run)
+    {
+        long entries = 0;
+        foreach (AggregationRun.Lane lane in run.Lanes)
+        {
+            entries += lane.Groups;
+        }
+
+        return entries;
+    }
+
+    /// <summary>
+    /// The lanes whose keys number one span whole merged into the first of them, for a result read whole: number by number,
+    /// the lanes taking runs of the span side by side, as <see cref="SpanMerge"/> merges them for one delivered by parts. The
+    /// first then drops the values no row met, its groups in the order of their values. Every table is a table of the groups
+    /// met after, whether two of them held a span or not.
+    /// </summary>
+    /// <returns>The tables left to merge: <paramref name="tables"/>, less those merged here.</returns>
+    private static async ValueTask<AggregationPartition[]> MergeSpansAsync(
+        AggregationPartition[] tables, int degree, ScanSource source, CorePressure? pressure, CancellationToken cancellationToken)
+    {
+        AggregationPartition[] whole = Array.FindAll(tables, static table => table.HoldsSpan);
+        if (whole.Length == 0)
+        {
+            return tables;
+        }
+
+        AggregationPartition first = whole[0];
+        if (whole.Length > 1 && pressure is not { Turned: true } && SpanMerge.Takes(whole) && first.Keys!.ValueSpan is { } span)
+        {
+            int words = (int)((span.Span + 63) >> 6);
+            AggregationPartition[] spans = whole;
+            await Execution.Lanes.ForAsync(
+                source.Session.Lanes, (words + SpanMerge.PartWords - 1) / SpanMerge.PartWords, degree,
+                run => SpanMerge.MergeRun(spans, run * SpanMerge.PartWords, Math.Min(words, (run + 1) * SpanMerge.PartWords)),
+                cancellationToken).ConfigureAwait(false);
+            foreach (AggregationPartition other in whole.AsSpan(1))
+            {
+                first.MergePastSpan(other);
+            }
+
+            tables = Array.FindAll(tables, table => ReferenceEquals(table, first) || !table.HoldsSpan);
+            whole = [first];
+        }
+
+        foreach (AggregationPartition table in whole)
+        {
+            table.DropUnmet();
+        }
+
+        return tables;
     }
 
     /// <summary>The parts a parallel merge cuts the key space into, at most.</summary>
@@ -5668,7 +5793,14 @@ internal static class AggregationEngine
                 }
 
                 pool?.Finished(shared);
-                partition.DropUnmet();
+
+                // The lanes that number one span whole are merged number by number, the values no row met among them
+                // (MergeSpansAsync); any other drops them now.
+                if (!partition.HoldsSpan || partition.Retiring)
+                {
+                    partition.DropUnmet();
+                }
+
                 if (partition.Retiring)
                 {
                     await partition.RetireAsync(token).ConfigureAwait(false);

@@ -1095,6 +1095,13 @@ Each part is merged from every lane into a table of its own, sized from the entr
 finished parts had, by a task the query's workers take from a queue, never a thread blocked on
 another, and the parts are read as one without a copy.
 
+An integer key whose statistics bound a span its rows will mostly meet is numbered by its value less
+the least, on each lane once its first rows say so, when no filter leaves rows out, every state lies
+in the groups' records, and the lanes' spans together hold at most four groups a row. A group then has
+one number in every lane: the merge adds the records of the others to the first lane's of the same
+numbers, a run of 65 536 of them at a time, taken from the same queue, and no key is hashed nor looked
+up. A run is built into its batches from the first lane's table, the numbers no row met left out.
+
 With no order or window over the groups, the parts are delivered the way a core's are
 ([memory](#95-memory)): each is built into its batches by the worker that merged it and its table let
 go once built, the reader merging and building the next part rather than waiting, and the lanes'

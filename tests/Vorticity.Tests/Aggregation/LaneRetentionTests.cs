@@ -101,6 +101,49 @@ public sealed partial class LaneRetentionTests
         return tables.Count(table => table.IsAlive);
     }
 
+    // Lanes that number one span whole, the merge left to choose: the first's table is every part's, and goes with the last
+    // part built, the others' once the last is merged.
+    [Fact]
+    public async Task NoLaneTableOutlivesTheMergeOfASpan()
+    {
+        string path = await WriteAsync(60_000);
+        try
+        {
+            await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = 4);
+            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+            Vorticity.Aggregation byKey = file.Scan<Row>().GroupBy(r => r.Key).Select(g => (g.Key, g.Count(), g.Sum(x => x.Value)));
+            List<WeakReference> tables = [];
+            AggregationPartition[] lanes = [];
+            byKey.Plan.Watch = partitions =>
+            {
+                lanes = partitions;
+                foreach (AggregationPartition partition in partitions.AsSpan(1))
+                {
+                    tables.Add(new WeakReference(partition.Keys));
+                    tables.AddRange(partition.Slots.Select(slot => new WeakReference(slot)));
+                }
+            };
+
+            long rows = 0;
+            await foreach (Columns<KeyTotal> batch in byKey.As<KeyTotal>().WithCancellation(Ct))
+            {
+                foreach (long count in batch.Column<long>(1).Values)
+                {
+                    rows += count;
+                }
+            }
+
+            Assert.Equal(Rows, rows);
+            Assert.Equal(4, lanes.Length);
+            Assert.All(lanes, lane => Assert.Null(lane.Keys));
+            Assert.Equal(0, Alive(tables));
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     private static async Task<string> WriteAsync(int keys)
