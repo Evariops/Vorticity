@@ -216,22 +216,22 @@ internal sealed class OnPairPlan
         private const int Capacity = 1 << DictionaryBits;
 
         /// <summary>Slots of the token table, four to a token so that a probe almost always ends on its first.</summary>
-        private const int TokenSlots = Capacity * 4;
+        private const int TokenSlots = 1 << TokenBits;
+
+        /// <inheritdoc cref="TokenSlots"/>
+        private const int TokenBits = DictionaryBits + 2;
 
         /// <summary>Slots of the pair table: the reference's cap of eight pairs a token, at half load.</summary>
         private const int PairSlots = Capacity * 16;
 
-        // The token table: each token's bytes as two little-endian words masked to its length, the
-        // length (zero for an empty slot) and the code.
-        private readonly ulong[] _low = new ulong[TokenSlots];
-        private readonly ulong[] _high = new ulong[TokenSlots];
-        private readonly byte[] _length = new byte[TokenSlots];
-        private readonly ushort[] _code = new ushort[TokenSlots];
+        /// <summary>The bits that index the lengths four bytes open (<see cref="_fourLengths"/>): four entries a token.</summary>
+        private const int FourBits = DictionaryBits + 2;
 
-        // The eight-byte prefixes of the tokens longer than eight bytes, which a probe for those
-        // lengths is spared when the input does not start with one.
-        private readonly ulong[] _prefix = new ulong[TokenSlots];
-        private readonly bool[] _prefixUsed = new bool[TokenSlots];
+        /// <summary>The bits that index the lengths eight bytes open (<see cref="_eightLengths"/>), which few tokens reach: two entries a token.</summary>
+        private const int EightBits = DictionaryBits + 1;
+
+        // The token table: open addressing over a token's bytes.
+        private readonly Token[] _slots = new Token[TokenSlots];
 
         // The pair counts: a pair of codes, and how often the scan met it, saturating at 255.
         private readonly uint[] _pairKey = new uint[PairSlots];
@@ -244,16 +244,24 @@ internal sealed class OnPairPlan
 
         private int _tokens;
         private int _pairs;
-        private int _longTokens;
-        private uint _presentLengths;
         private int _paddedBytes;
 
-        // The lengths of the tokens of two bytes or more that each pair of bytes opens, a bit a length; and the pairs set,
-        // a token's first two bytes each, which are all a clearing wipes: the table's 256 KB cleared whole at each column
-        // and each sort cost a short column more than its tokens.
-        private readonly uint[] _pairLengths = new uint[1 << 16];
-        private readonly ushort[] _pairsSet = new ushort[Capacity];
-        private int _setPairs;
+        // The lengths of the tokens that two bytes open, a bit a length, the bit of a length its less one; then those of the
+        // tokens of four bytes or more by a hash of their first four, of eight or more by their first eight, and of twelve or
+        // more by their first twelve. A match probes the lengths all four leave: 1.2 of them in lines of log text, where the
+        // first three left 1.8, the long tokens that open on the same words parting only past their eighth byte.
+        private readonly ushort[] _pairLengths = new ushort[1 << 16];
+        private readonly ushort[] _fourLengths = new ushort[1 << FourBits];
+        private readonly ushort[] _eightLengths = new ushort[1 << EightBits];
+        private readonly ushort[] _twelveLengths = new ushort[1 << EightBits];
+
+        // The slots taken, a token each, which are all a clearing visits: the tables cleared whole, over half a megabyte, at each
+        // column and each sort cost a short column more than its tokens.
+        private readonly ushort[] _taken = new ushort[Capacity];
+        private int _takenCount;
+
+        // The sorted order's keys: each token's first eight bytes, the first the highest.
+        private readonly ulong[] _keys = new ulong[Capacity];
 
         /// <summary>The tokens the dictionary holds.</summary>
         internal int Tokens => _tokens;
@@ -276,34 +284,28 @@ internal sealed class OnPairPlan
         /// </remarks>
         internal void Recycle() => SpareSlots<Trainer>.Give(this);
 
-        /// <summary>Clears the pairs' lengths: the pairs set alone, or the whole table when they were more than a list holds.</summary>
-        private void ClearPairLengths()
+        /// <summary>Empties the matcher: each token's slot, and the lengths its first bytes open.</summary>
+        private void ClearMatcher()
         {
-            if (_setPairs > _pairsSet.Length)
+            foreach (ushort slot in _taken.AsSpan(0, _takenCount))
             {
-                Array.Clear(_pairLengths);
-            }
-            else
-            {
-                foreach (ushort pair in _pairsSet.AsSpan(0, _setPairs))
-                {
-                    _pairLengths[pair] = 0;
-                }
+                ref Token token = ref _slots[slot];
+                _pairLengths[(ushort)token.Low] = 0;
+                _fourLengths[FourSlot((uint)token.Low)] = 0;
+                _eightLengths[EightSlot(token.Low)] = 0;
+                _twelveLengths[TwelveSlot(token.Low, (uint)token.High)] = 0;
+                token = default;
             }
 
-            _setPairs = 0;
+            _takenCount = 0;
         }
 
         private void Reset()
         {
-            Array.Clear(_length);
-            Array.Clear(_prefixUsed);
             Array.Clear(_pairCount);
-            ClearPairLengths();
+            ClearMatcher();
             _pairs = 0;
             _tokens = 0;
-            _longTokens = 0;
-            _presentLengths = 0;
             _offsets[0] = 0;
             for (int b = 0; b < 256; b++)
             {
@@ -331,13 +333,14 @@ internal sealed class OnPairPlan
                 Sort();
 
                 // The sample again, under the sorted dictionary: what the column's codes are scaled from.
+                Matcher matcher = new Matcher(this);
                 int sampled = 0;
                 sampleCodes = 0;
                 for (int i = 0; i < selected && sampled <= budget; i++)
                 {
                     int row = order[i];
                     sampled += lengths[row];
-                    sampleCodes += CountCodes(heap, starts[row], lengths[row]);
+                    sampleCodes += CountCodes(in matcher, ref Unsafe.Add(ref heap.GetReference(), starts[row]), lengths[row]);
                 }
 
                 return sampled;
@@ -349,33 +352,131 @@ internal sealed class OnPairPlan
         }
 
         /// <summary>
-        /// Encodes every row, returning the codes written, or -1 once they pass
-        /// <paramref name="budget"/>.
+        /// Encodes every row, returning the codes written, or -1 once they pass <paramref name="budget"/>.
         /// </summary>
+        /// <remarks>
+        /// A match is a chain of loads, each at an address the one before gave, and where the next match begins is its last
+        /// answer: one row after another, the processor waits on one chain. The rows are cut in two halves encoded a match
+        /// each in turn, two chains it follows at once, the second's codes then closed up behind the first's.
+        /// </remarks>
         internal int Parse(Block<byte> heap, ReadOnlySpan<int> starts, ReadOnlySpan<int> lengths, Span<ushort> codes, Span<int> offsets, long budget)
         {
-            int count = 0;
-            offsets[0] = 0;
-            for (int row = 0; row < starts.Length; row++)
+            int rows = starts.Length;
+            int total = rows == 0 ? 0 : starts[rows - 1] + lengths[rows - 1];
+            if (total > codes.Length || heap.Length < total + MaxTokenSize)
             {
-                int at = starts[row];
-                int end = at + lengths[row];
-                while (at < end)
-                {
-                    int match = Longest(heap, at, end - at, out ushort code);
-                    codes[count++] = code;
-                    at += match;
-                }
-
-                if (count > budget)
-                {
-                    return -1;
-                }
-
-                offsets[row + 1] = count;
+                throw new ArgumentException("The codes, or the heap's slack, cannot hold the rows'.", nameof(codes));
             }
 
-            return count;
+            lengths = lengths[..rows];
+            offsets = offsets[..(rows + 1)];
+            offsets[0] = 0;
+
+            // The half of the bytes, at a row: where each half's bytes begin, its codes do, one a byte at most.
+            int middle = Middle(starts, total);
+            int from = middle < rows ? starts[middle] : total;
+            Cursor first = new Cursor(0, middle, 0, 0);
+            Cursor second = new Cursor(middle, rows, from, from);
+            Matcher matcher = new Matcher(this);
+            ref byte bytes = ref heap.GetReference();
+            ref ushort into = ref MemoryMarshal.GetReference(codes);
+            bool both = Settle(ref first, lengths, offsets) & Settle(ref second, lengths, offsets);
+            while (both)
+            {
+                int match = Longest(in matcher, ref Unsafe.Add(ref bytes, first.At), first.Left, out ushort code);
+                int other = Longest(in matcher, ref Unsafe.Add(ref bytes, second.At), second.Left, out ushort otherCode);
+                Unsafe.Add(ref into, first.Into++) = code;
+                Unsafe.Add(ref into, second.Into++) = otherCode;
+                first.At += match;
+                second.At += other;
+                first.Left -= match;
+                second.Left -= other;
+                if (first.Left == 0 || second.Left == 0)
+                {
+                    both = Settle(ref first, lengths, offsets) & Settle(ref second, lengths, offsets)
+                        && first.Into + (long)(second.Into - from) <= budget;
+                }
+            }
+
+            ref Cursor last = ref first.Left > 0 ? ref first : ref second;
+            while (last.Left > 0 && first.Into + (long)(second.Into - from) <= budget)
+            {
+                do
+                {
+                    int match = Longest(in matcher, ref Unsafe.Add(ref bytes, last.At), last.Left, out ushort code);
+                    Unsafe.Add(ref into, last.Into++) = code;
+                    last.At += match;
+                    last.Left -= match;
+                }
+                while (last.Left > 0);
+                Settle(ref last, lengths, offsets);
+            }
+
+            int behind = second.Into - from;
+            if (first.Into + (long)behind > budget)
+            {
+                return -1;
+            }
+
+            codes.Slice(from, behind).CopyTo(codes[first.Into..]);
+            int shift = from - first.Into;
+            foreach (ref int offset in offsets[(middle + 1)..])
+            {
+                offset -= shift;
+            }
+
+            return first.Into + behind;
+        }
+
+        /// <summary>The first row at or past half of <paramref name="total"/> bytes.</summary>
+        private static int Middle(ReadOnlySpan<int> starts, int total)
+        {
+            int low = 0;
+            int high = starts.Length;
+            while (low < high)
+            {
+                int at = (low + high) >>> 1;
+                if (starts[at] < total / 2)
+                {
+                    low = at + 1;
+                }
+                else
+                {
+                    high = at;
+                }
+            }
+
+            return low;
+        }
+
+        /// <summary>
+        /// Where a run of rows <see cref="Parse"/> encodes is: the row it is in, the run's end, the byte its next match begins at,
+        /// where its next code goes, and the row's bytes left.
+        /// </summary>
+        private struct Cursor(int row, int end, int at, int into)
+        {
+            internal int Row = row - 1;
+            internal readonly int End = end;
+            internal int At = at;
+            internal int Into = into;
+            internal int Left;
+        }
+
+        /// <summary>
+        /// Moves <paramref name="cursor"/>, its row encoded, to its run's next row that holds a byte, noting where each row it
+        /// leaves ends; false past the last. The rows lie end to end: the next begins where the last ended.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool Settle(ref Cursor cursor, ReadOnlySpan<int> lengths, Span<int> offsets)
+        {
+            while (cursor.Left == 0 && cursor.Row < cursor.End)
+            {
+                offsets[cursor.Row + 1] = cursor.Into;
+                cursor.Row++;
+                cursor.Left = cursor.Row < cursor.End ? lengths[cursor.Row] : 0;
+            }
+
+            return cursor.Left > 0;
         }
 
         /// <summary>The sorted dictionary's blocks, handed to the plan.</summary>
@@ -438,9 +539,10 @@ internal sealed class OnPairPlan
         private void Discover(Block<byte> heap, ReadOnlySpan<int> starts, ReadOnlySpan<int> lengths, ReadOnlySpan<int> order, long budget)
         {
             Threshold bar = new Threshold(Capacity - 256, budget);
-            for (int i = 0; i < order.Length; i++)
+            ref byte bytes = ref heap.GetReference();
+            Matcher matcher = new Matcher(this);
+            foreach (int row in order)
             {
-                int row = order[i];
                 int at = starts[row];
                 int end = at + lengths[row];
                 if (at == end)
@@ -448,7 +550,7 @@ internal sealed class OnPairPlan
                     continue;
                 }
 
-                int previousLength = Longest(heap, at, end - at, out ushort previous);
+                int previousLength = Longest(in matcher, ref Unsafe.Add(ref bytes, at), end - at, out ushort previous);
                 bar.Scanned(previousLength);
                 if (bar.Exhausted)
                 {
@@ -458,7 +560,7 @@ internal sealed class OnPairPlan
                 int position = at + previousLength;
                 while (position < end)
                 {
-                    int currentLength = Longest(heap, position, end - position, out ushort current);
+                    int currentLength = Longest(in matcher, ref Unsafe.Add(ref bytes, position), end - position, out ushort current);
                     bar.Scanned(currentLength);
                     if (bar.Exhausted)
                     {
@@ -514,12 +616,35 @@ internal sealed class OnPairPlan
         {
             int tokens = _tokens;
             Span<int> order = _order.AsSpan(0, tokens);
+            Span<ulong> keys = _keys.AsSpan(0, tokens);
             for (int i = 0; i < tokens; i++)
             {
+                // A token is read past its end, which the dictionary's own slack keeps in bounds, and the bytes past it cleared.
+                int from = _offsets[i];
+                int length = _offsets[i + 1] - from;
+                ulong first = BinaryPrimitives.ReadUInt64BigEndian(_bytes.AsSpan(from));
+                keys[i] = length >= sizeof(ulong) ? first : first & (ulong.MaxValue << (8 * (sizeof(ulong) - length)));
                 order[i] = i;
             }
 
-            order.Sort(new ByBytes(_bytes, _offsets));
+            // By their first eight bytes as one number, then, among tokens that share them, by their bytes whole: a comparison of
+            // two spans for each step of the sort was a twentieth of a text column's writing.
+            keys.Sort(order);
+            for (int i = 0; i < tokens;)
+            {
+                int end = i + 1;
+                while (end < tokens && keys[end] == keys[i])
+                {
+                    end++;
+                }
+
+                if (end - i > 1)
+                {
+                    order[i..end].Sort(new ByBytes(_bytes, _offsets));
+                }
+
+                i = end;
+            }
 
             // Laid out afresh in sorted order; the old layout is read through a copy.
             int used = _offsets[tokens];
@@ -529,11 +654,7 @@ internal sealed class OnPairPlan
             {
                 _bytes.AsSpan(0, used).CopyTo(old);
                 _offsets.AsSpan(0, tokens + 1).CopyTo(oldOffsets);
-                Array.Clear(_length);
-                Array.Clear(_prefixUsed);
-                ClearPairLengths();
-                _longTokens = 0;
-                _presentLengths = 0;
+                ClearMatcher();
                 int at = 0;
                 for (int i = 0; i < tokens; i++)
                 {
@@ -562,13 +683,14 @@ internal sealed class OnPairPlan
         }
 
         /// <summary>The codes a row takes under the current dictionary, without writing them.</summary>
-        private int CountCodes(Block<byte> heap, int at, int length)
+        private static int CountCodes(in Matcher matcher, ref byte at, int left)
         {
-            int end = at + length;
             int count = 0;
-            while (at < end)
+            while (left > 0)
             {
-                at += Longest(heap, at, end - at, out _);
+                int match = Longest(in matcher, ref at, left, out _);
+                at = ref Unsafe.Add(ref at, match);
+                left -= match;
                 count++;
             }
 
@@ -577,49 +699,83 @@ internal sealed class OnPairPlan
 
         // -------------------------------------------------------------------- the token table
 
-        /// <summary>
-        /// The longest token the <paramref name="remaining"/> bytes at <paramref name="at"/> begin
-        /// with, and its code. Every single byte is a token, so there always is one.
-        /// </summary>
-        /// <remarks>
-        /// Sixteen bytes are read whatever remains, which the heap's slack keeps in bounds, and each
-        /// probe masks them to the length it asks about, so the bytes past the row never count.
-        /// </remarks>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private int Longest(Block<byte> heap, int at, int remaining, out ushort code)
+        /// <summary>A token as the matcher holds it: its bytes as two little-endian words, zero past its length, its length, zero for an empty slot, and its code.</summary>
+        private struct Token
         {
-            ref byte start = ref Unsafe.Add(ref heap.GetReference(), at);
-            ulong low = Unsafe.ReadUnaligned<ulong>(ref start);
-            ulong high = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref start, 8));
-            int window = Math.Min(remaining, MaxTokenSize);
-
-            // Only the lengths of the tokens these two bytes open, past the single byte: a probe a length the dictionary
-            // holds anywhere, sixteen at most, came to most of a row's encoding.
-            uint lengths = _presentLengths & ((2u << window) - 1) & _pairLengths[(ushort)low];
-
-            // The long tokens only when one starts with these eight bytes.
-            if (window > 8 && _longTokens > 0 && !HasPrefix(low))
-            {
-                lengths &= 0x1FF;
-            }
-
-            while (lengths > 1)
-            {
-                int length = 31 - BitOperations.LeadingZeroCount(lengths);
-                lengths &= ~(1u << length);
-                ulong l = length >= 8 ? low : low & ((1UL << (length * 8)) - 1);
-                ulong h = length > 8 ? high & Mask(length - 8) : 0;
-                if (Find(l, h, length, out code))
-                {
-                    return length;
-                }
-            }
-
-            // Every single byte is a token.
-            return Find(low & 0xFF, 0, 1, out code) ? 1 : throw new InvalidOperationException("OnPair's dictionary lost a single byte.");
+            internal ulong Low;
+            internal ulong High;
+            internal ushort Length;
+            internal ushort Code;
         }
 
-        private static ulong Mask(int bytes) => bytes >= 8 ? ulong.MaxValue : (1UL << (bytes * 8)) - 1;
+        /// <summary>Where the matcher's tables begin, for a loop to read them without going through the trainer at each match.</summary>
+        private readonly ref struct Matcher(Trainer trainer)
+        {
+            internal readonly ref ushort Pairs = ref MemoryMarshal.GetArrayDataReference(trainer._pairLengths);
+            internal readonly ref ushort Fours = ref MemoryMarshal.GetArrayDataReference(trainer._fourLengths);
+            internal readonly ref ushort Eights = ref MemoryMarshal.GetArrayDataReference(trainer._eightLengths);
+            internal readonly ref ushort Twelves = ref MemoryMarshal.GetArrayDataReference(trainer._twelveLengths);
+            internal readonly ref Token Slots = ref MemoryMarshal.GetArrayDataReference(trainer._slots);
+        }
+
+        /// <summary>The bits of the lengths a token of <c>i + 1</c> bytes keeps of its first word, then of its second.</summary>
+        private static ReadOnlySpan<ulong> Masks =>
+        [
+            0xFF, 0xFFFF, 0xFF_FFFF, 0xFFFF_FFFF, 0xFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF, 0xFF_FFFF_FFFF_FFFF, ulong.MaxValue,
+            ulong.MaxValue, ulong.MaxValue, ulong.MaxValue, ulong.MaxValue, ulong.MaxValue, ulong.MaxValue, ulong.MaxValue, ulong.MaxValue,
+            0, 0, 0, 0, 0, 0, 0, 0,
+            0xFF, 0xFFFF, 0xFF_FFFF, 0xFFFF_FFFF, 0xFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF, 0xFF_FFFF_FFFF_FFFF, ulong.MaxValue,
+        ];
+
+        /// <summary>
+        /// The longest token the <paramref name="remaining"/> bytes at <paramref name="start"/>, one at least, begin with, and its
+        /// code. Every single byte is a token, so there always is one.
+        /// </summary>
+        /// <remarks>
+        /// Sixteen bytes are read whatever remains, which the heap's slack keeps in bounds, and each probe masks them to the
+        /// length it asks about, so the bytes past the row never count: a length past what remains is not asked about.
+        /// </remarks>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static int Longest(in Matcher matcher, ref byte start, int remaining, out ushort code)
+        {
+            ulong low = Unsafe.ReadUnaligned<ulong>(ref start);
+            ulong high = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref start, 8));
+
+            // The lengths of the tokens these two bytes open; of those past three bytes, the ones these four do; past seven, the
+            // ones these eight do; past eleven, the ones these twelve do. All read whatever the others left: whether a match
+            // takes them falls as its bytes do, and a branch guessed wrong costs more than the loads.
+            uint lengths = Unsafe.Add(ref matcher.Pairs, (nint)(ushort)low);
+            lengths &= 0b111u | Unsafe.Add(ref matcher.Fours, FourSlot((uint)low));
+            lengths &= 0b111_1111u | Unsafe.Add(ref matcher.Eights, EightSlot(low));
+            lengths &= 0b111_1111_1111u | Unsafe.Add(ref matcher.Twelves, TwelveSlot(low, (uint)high));
+            lengths = (lengths | 1) & ((1u << Math.Min(remaining, MaxTokenSize)) - 1);
+            ref ulong masks = ref MemoryMarshal.GetReference(Masks);
+            while (true)
+            {
+                int less = BitOperations.Log2(lengths);
+                ulong l = low & Unsafe.Add(ref masks, less);
+                ulong h = high & Unsafe.Add(ref masks, less + MaxTokenSize);
+                int slot = Slot(l, h);
+                while (true)
+                {
+                    ref Token token = ref Unsafe.Add(ref matcher.Slots, slot);
+                    if (token.Length == less + 1 && token.Low == l && token.High == h)
+                    {
+                        code = token.Code;
+                        return less + 1;
+                    }
+
+                    if (token.Length == 0)
+                    {
+                        break;
+                    }
+
+                    slot = (slot + 1) & (TokenSlots - 1);
+                }
+
+                lengths ^= 1u << less;
+            }
+        }
 
         private static (ulong Low, ulong High) Words(ReadOnlySpan<byte> token)
         {
@@ -629,104 +785,64 @@ internal sealed class OnPairPlan
             return (BinaryPrimitives.ReadUInt64LittleEndian(buffer), BinaryPrimitives.ReadUInt64LittleEndian(buffer[8..]));
         }
 
+        /// <summary>
+        /// A token's home: the high bits of a product of each of its words, which every one of its bytes reaches. Low bits would
+        /// not do: a word's last two bytes reach none below the forty-eighth, and the tokens that differ there alone, a frequent
+        /// word's endings, would fall on one home.
+        /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static int Slot(ulong low, ulong high, int length, int slots)
-        {
-            ulong hash = (low * 0x9E37_79B9_7F4A_7C15UL) ^ (high * 0xC2B2_AE3D_27D4_EB4FUL) ^ ((ulong)length * 0x1656_67B1_9E37_79F9UL);
-            return (int)((hash ^ (hash >> 32)) & (uint)(slots - 1));
-        }
+        private static int Slot(ulong low, ulong high) =>
+            (int)(((low * 0x9E37_79B9_7F4A_7C15UL) ^ (high * 0xC2B2_AE3D_27D4_EB4FUL)) >> (64 - TokenBits));
 
+        /// <summary>Where four bytes' lengths are: the high bits of a product, which every one of the bytes reaches.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private bool Find(ulong low, ulong high, int length, out ushort code)
-        {
-            int slot = Slot(low, high, length, TokenSlots);
-            while (true)
-            {
-                byte stored = _length[slot];
-                if (stored == 0)
-                {
-                    code = 0;
-                    return false;
-                }
+        private static nint FourSlot(uint four) => (nint)((four * 0x9E37_79B1u) >> (32 - FourBits));
 
-                if (stored == length && _low[slot] == low && _high[slot] == high)
-                {
-                    code = _code[slot];
-                    return true;
-                }
+        /// <summary>Where eight bytes' lengths are.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static nint EightSlot(ulong eight) => (nint)((eight * 0x9E37_79B9_7F4A_7C15UL) >> (64 - EightBits));
 
-                slot = (slot + 1) & (TokenSlots - 1);
-            }
-        }
+        /// <summary>Where twelve bytes' lengths are.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static nint TwelveSlot(ulong eight, uint four) =>
+            (nint)(((eight * 0x9E37_79B9_7F4A_7C15UL) ^ (four * 0xC2B2_AE3D_27D4_EB4FUL)) >> (64 - EightBits));
 
         /// <summary>Makes a token matchable, a token of the same bytes already there taking the new code.</summary>
         private void Insert(ulong low, ulong high, int length, ushort code)
         {
-            int slot = Slot(low, high, length, TokenSlots);
-            while (_length[slot] != 0 && !(_length[slot] == length && _low[slot] == low && _high[slot] == high))
+            int slot = Slot(low, high);
+            while (_slots[slot] is { Length: not 0 } taken && !(taken.Length == length && taken.Low == low && taken.High == high))
             {
                 slot = (slot + 1) & (TokenSlots - 1);
             }
 
-            _low[slot] = low;
-            _high[slot] = high;
-            _length[slot] = (byte)length;
-            _code[slot] = code;
-            _presentLengths |= 1u << length;
-            if (length >= 2)
+            if (_slots[slot].Length == 0)
             {
-                ref uint lengths = ref _pairLengths[(ushort)low];
-                if (lengths == 0 && _setPairs < _pairsSet.Length)
-                {
-                    _pairsSet[_setPairs++] = (ushort)low;
-                }
-                else if (lengths == 0)
-                {
-                    // More pairs than a list holds: the next clearing wipes the whole table.
-                    _setPairs = int.MaxValue;
-                }
-
-                lengths |= 1u << length;
+                _taken[_takenCount++] = (ushort)slot;
             }
 
-            if (length > 8)
+            _slots[slot] = new Token { Low = low, High = high, Length = (ushort)length, Code = code };
+            if (length == 1)
             {
-                AddPrefix(low);
-                _longTokens++;
-            }
-        }
-
-        private bool HasPrefix(ulong prefix)
-        {
-            int slot = Slot(prefix, 0, 0, TokenSlots);
-            while (_prefixUsed[slot])
-            {
-                if (_prefix[slot] == prefix)
-                {
-                    return true;
-                }
-
-                slot = (slot + 1) & (TokenSlots - 1);
+                return;
             }
 
-            return false;
-        }
-
-        private void AddPrefix(ulong prefix)
-        {
-            int slot = Slot(prefix, 0, 0, TokenSlots);
-            while (_prefixUsed[slot])
+            ushort bit = (ushort)(1 << (length - 1));
+            _pairLengths[(ushort)low] |= bit;
+            if (length >= sizeof(uint))
             {
-                if (_prefix[slot] == prefix)
-                {
-                    return;
-                }
-
-                slot = (slot + 1) & (TokenSlots - 1);
+                _fourLengths[FourSlot((uint)low)] |= bit;
             }
 
-            _prefix[slot] = prefix;
-            _prefixUsed[slot] = true;
+            if (length >= sizeof(ulong))
+            {
+                _eightLengths[EightSlot(low)] |= bit;
+            }
+
+            if (length >= sizeof(ulong) + sizeof(uint))
+            {
+                _twelveLengths[TwelveSlot(low, (uint)high)] |= bit;
+            }
         }
 
         // -------------------------------------------------------------------- the pair counts
