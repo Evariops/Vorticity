@@ -83,6 +83,20 @@ internal sealed class ArrayDecodeContext
     }
 
     /// <summary>
+    /// Loads the tree of an array blob none of whose bytes are read yet, each of its buffers bound to nothing: enough to ask
+    /// whether it decodes a range of its rows (<see cref="DecodesRange(in ArrayNode)"/>, which reads no buffer) and to plan
+    /// which bytes to read, and nothing decodes from it.
+    /// </summary>
+    /// <param name="arrayTree">The blob's <c>Array</c> FlatBuffer.</param>
+    /// <exception cref="VortexFormatException">The tree is malformed.</exception>
+    internal void LoadLayout(ReadOnlySpan<byte> arrayTree)
+    {
+        _scan.ForgetBlob();
+        ArrayBlobReader.LoadLayout(_scan.Nodes, arrayTree, _scan.ArrayEncodings);
+        _scan.NoteArrayTree();
+    }
+
+    /// <summary>
     /// Decodes an array node at the top of a traversal - the root of a blob, or a chunk of one.
     /// Resets the depth budget, so it is not the way to reach a child.
     /// </summary>
