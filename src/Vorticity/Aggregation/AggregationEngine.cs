@@ -246,6 +246,9 @@ internal sealed class AggregationPlan
         };
     }
 
+    /// <summary>The pairs of distinct counts the lanes of the last run laid for the merge to count (<see cref="LaidPairs{TValue}"/>), one met twice counted twice.</summary>
+    internal long LastLaidPairs { get; set; }
+
     /// <summary>Called with the lanes' partitions once made, before the pass: what a test watches their tables by. Null but in tests.</summary>
     internal Action<AggregationPartition[]>? Watch { get; set; }
 
@@ -497,6 +500,12 @@ internal sealed class AggregationPlan
     /// the tests compare them with.
     /// </summary>
     internal bool NumberWhole { get; set; } = true;
+
+    /// <summary>
+    /// Whether a lane lays the pairs of a distinct count that its first rows foretell nearly all new, counted once the last
+    /// row is read (<see cref="LaidPairs{TValue}"/>): false for a table of them, the switch the tests compare them with.
+    /// </summary>
+    internal bool LaysPairs { get; set; } = true;
 
     /// <summary>
     /// Whether the core pages a key numbered by value over a span no wider than the rows
@@ -1837,6 +1846,27 @@ internal sealed class AggregationPartition
         }
     }
 
+    /// <summary>
+    /// Whether nothing reads the partition's states before the merge that ends its pass: a slot may leave to it what it would
+    /// do at each row (<see cref="AggregateSlot.Foretell"/>). Never with a top or the core, which read them as the rows go.
+    /// </summary>
+    internal bool LaysPairs { get; init; }
+
+    /// <summary>The pairs the partition's slots left the merge to count (<see cref="IPairedSlot.Laid"/>).</summary>
+    internal long LaidPairs
+    {
+        get
+        {
+            long pairs = 0;
+            foreach (AggregateSlot slot in Slots)
+            {
+                pairs += slot is IPairedSlot { Laid: true } paired ? paired.Pairs : 0;
+            }
+
+            return pairs;
+        }
+    }
+
     // Whether the slots were told of the rows to come (ForetellSlots).
     private bool _slotsForetold;
 
@@ -1857,7 +1887,7 @@ internal sealed class AggregationPartition
         {
             if (_inputs[i] != Settled)
             {
-                Slots[i].Foretell(_rowsFolded, ExpectedRows, groups, Memory, Lanes);
+                Slots[i].Foretell(_rowsFolded, ExpectedRows, groups, Memory, Lanes, LaysPairs && _core is null);
             }
         }
     }
@@ -4213,6 +4243,7 @@ internal static class AggregationEngine
                 {
                     Top = top,
                     NumbersWhole = plan.NumberWhole,
+                    LaysPairs = plan.LaysPairs && core is null && top is null,
                     Core = core?.Lane(),
                     Pressure = pressure,
                     Spill = spill,
@@ -4258,6 +4289,7 @@ internal static class AggregationEngine
                     {
                         Top = top is { FirstMet: true } ? null : top,
                         NumbersWhole = plan.NumberWhole,
+                        LaysPairs = plan.LaysPairs && core is null && top is null,
                         Core = core?.Lane(),
                         Pressure = pressure,
                         TurnOnNew = pressure is not null && plan.CoreOnNew && lanes >= (plan.CoreLanes ?? GroupCore.DefaultLanes)
@@ -5043,7 +5075,24 @@ internal static class AggregationEngine
         }
 
         long serial = entries - (biggest.Keys?.Count ?? 0);
-        bool inParts = plan.MergeInParts ?? (parts > 1 && 2 * entries < Math.Min(degree, parts) * serial);
+
+        // Pairs laid as their rows gave them have few groups for their number, and are counted by parts of their values once
+        // the groups are numbered alike: those go in series, or their pairs are made each lane's table first.
+        plan.LastLaidPairs = 0;
+        foreach (AggregationPartition partition in partitions)
+        {
+            plan.LastLaidPairs += partition.LaidPairs;
+        }
+
+        bool laid = plan.LastLaidPairs > 0;
+        bool inParts = plan.MergeInParts ?? (!laid && parts > 1 && 2 * entries < Math.Min(degree, parts) * serial);
+        if (laid && inParts)
+        {
+            laid = false;
+            await Execution.Lanes.ForAsync(
+                source.Session.Lanes, partitions.Length, degree, partition => Array.ForEach(partitions[partition].Slots, static slot => slot.Settle()), cancellationToken)
+                .ConfigureAwait(false);
+        }
 
         // The pass done, a lane's table grows no more but by a merge into it: the room it kept for a
         // doubling goes back to the budget, for the merge's own.
@@ -5076,7 +5125,7 @@ internal static class AggregationEngine
             // The keys and the states in series, into the largest; a distinct count's pairs, when they
             // are many, apart, by parts of the pairs taken side by side.
             int[]? numbers = null;
-            bool[]? apart = partitions.Length > 1 && degree > 1 ? Paired(partitions, inputs) : null;
+            bool[]? apart = laid || (partitions.Length > 1 && degree > 1) ? Paired(partitions, inputs) : null;
             int[][]? maps = apart is null ? null : new int[partitions.Length][];
             for (int p = 0; p < partitions.Length; p++)
             {
@@ -5199,7 +5248,7 @@ internal static class AggregationEngine
     /// <summary>The pairs past which a distinct count's merge in series goes by parts instead: below, handing the parts out costs more than the pairs.</summary>
     private const long PairedPairs = 1 << 16;
 
-    /// <summary>Which slots of the partitions hold pairs enough to merge apart, by parts of their pairs; null when none does.</summary>
+    /// <summary>Which slots of the partitions hold pairs enough to merge apart, by parts of their pairs, or pairs laid, however few; null when none does.</summary>
     private static bool[]? Paired(AggregationPartition[] partitions, int[] inputs)
     {
         AggregateSlot[] first = partitions[0].Slots;
@@ -5212,12 +5261,15 @@ internal static class AggregationEngine
             }
 
             long pairs = 0;
+            bool laid = false;
             foreach (AggregationPartition partition in partitions)
             {
-                pairs += ((IPairedSlot)partition.Slots[s]).Pairs;
+                IPairedSlot slot = (IPairedSlot)partition.Slots[s];
+                pairs += slot.Pairs;
+                laid |= slot.Laid;
             }
 
-            if (pairs >= PairedPairs)
+            if (laid || pairs >= PairedPairs)
             {
                 apart ??= new bool[first.Length];
                 apart[s] = true;

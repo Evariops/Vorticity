@@ -59,7 +59,7 @@ public sealed class DistinctBitsTests
                 counts[of[i]] += pairs.Add(of[i], values[i]) ? 1 : 0;
             }
 
-            counts[groups - 1] += pairs.AddMany(groups - 1, values.AsSpan(600));
+            pairs.AddMany(groups - 1, values.AsSpan(600), counts);
             for (int i = 0; i < values.Length; i++)
             {
                 expected.Add((i < 600 ? of[i] : groups - 1, values[i]));
