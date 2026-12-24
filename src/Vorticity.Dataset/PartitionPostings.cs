@@ -201,10 +201,11 @@ internal sealed class PartitionPostings : IDisposable
         IReadOnlySet<UInt128> consumed,
         CancellationToken cancellationToken)
     {
-        // The objects of the previous index it covers still, each to its new rank; then the outputs.
+        // The objects of the previous index it covers still, each to its new rank; then the outputs. One whose every object
+        // the job took says nothing of the new index, and is not read.
         ISegmentReader? before = null;
         PartitionIndex? old = null;
-        if (previous is not null)
+        if (previous is not null && !consumed.IsSupersetOf(previous.Covered))
         {
             before = await SealedObjectStore.OpenDataAsync(dataset.Store, previous.ObjectKey, previous.Uid, previous.Bytes, cancellationToken).ConfigureAwait(false);
             old = await ReadAsync(before, cancellationToken).ConfigureAwait(false);

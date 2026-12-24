@@ -2393,6 +2393,7 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
     {
         List<CompactionResult> results = [];
         JobStopped? stopped = null;
+        bool pieces = false;
         while (true)
         {
             // A partition whose level 0 the jobs' budget does not hold at once is merged by size class first, a pass at a
@@ -2433,29 +2434,20 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
 
             // A job the jobs' budget refuses sends the loop back to its plan, which takes fewer inputs since: a consolidation
             // then no longer fits, and its partition is merged by size class first.
-            JobStopped? now = null;
+            JobStopped? now;
             if (merges.Count == 0)
             {
-                // A consolidation too large for one commit ran its first piece: the loop plans the next, until none is left.
-                bool pieces = false;
+                List<CompactionJob> consolidations = [];
                 foreach (CompactionJob job in plan.Jobs)
                 {
-                    if (job.Trigger != CompactionTrigger.Consolidation)
+                    if (job.Trigger == CompactionTrigger.Consolidation)
                     {
-                        continue;
+                        consolidations.Add(job);
                     }
-
-                    JobRun run = await DatasetCompactor.RunAsync(this, job, cancellationToken).ConfigureAwait(false);
-                    if (run.Stopped is { } ended)
-                    {
-                        now = ended;
-                        break;
-                    }
-
-                    results.Add(run.Compacted!);
-                    pieces |= run.Compacted!.Piece && run.Compacted.Outcome == OperationOutcome.Applied;
                 }
 
+                // A consolidation too large for one commit ran its first piece: the loop plans the next, until none is left.
+                now = await RunAsync(consolidations).ConfigureAwait(false);
                 if (now is null && !pieces)
                 {
                     return results;
@@ -2463,17 +2455,7 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
             }
             else
             {
-                foreach (CompactionJob merge in merges)
-                {
-                    JobRun run = await DatasetCompactor.RunAsync(this, merge, cancellationToken).ConfigureAwait(false);
-                    if (run.Stopped is { } ended)
-                    {
-                        now = ended;
-                        break;
-                    }
-
-                    results.Add(run.Compacted!);
-                }
+                now = await RunAsync(merges).ConfigureAwait(false);
             }
 
             if (now is not null)
@@ -2483,6 +2465,27 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
                 StoppedShort(stopped, now);
                 stopped = now;
             }
+        }
+
+        // The jobs of a turn, a partition each, side by side: the first that ended short of room, none when each committed.
+        async ValueTask<JobStopped?> RunAsync(List<CompactionJob> jobs)
+        {
+            pieces = false;
+            JobStopped? first = null;
+            JobRun?[] runs = new JobRun?[jobs.Count];
+            await DatasetCompactor.RunTogetherAsync(this, jobs, runs, cancellationToken).ConfigureAwait(false);
+            foreach (JobRun? run in runs)
+            {
+                if (run is { Compacted: { } compacted })
+                {
+                    results.Add(compacted);
+                    pieces |= compacted.Piece && compacted.Outcome == OperationOutcome.Applied;
+                }
+
+                first ??= run?.Stopped;
+            }
+
+            return first;
         }
     }
 
@@ -2804,16 +2807,18 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
         {
             // A tier merge is cut to the budget, its fan-out at least, rather than left to another driver.
             CompactionPlan plan = await CompactionPolicy.PlanAsync(this, null, tiered ? int.MaxValue : 1, cancellationToken, inputBytes: budget).ConfigureAwait(false);
+            List<CompactionJob> due = [];
             foreach (CompactionJob job in plan.Jobs)
             {
-                if (job.Trigger is CompactionTrigger.LevelZeroCeiling or CompactionTrigger.Tier && job.Bytes <= budget
-                    && (await DatasetCompactor.RunAsync(this, job, cancellationToken).ConfigureAwait(false)).Stopped is not null)
+                if (job.Trigger is CompactionTrigger.LevelZeroCeiling or CompactionTrigger.Tier && job.Bytes <= budget)
                 {
-                    // Ended short of room with nothing to commit: not a failure, the next commit plans a merge by what this
-                    // one read of its inputs.
-                    break;
+                    due.Add(job);
                 }
             }
+
+            // A partition each, side by side. One that ended short of room with nothing to commit is no failure: the next
+            // commit plans a merge by what this one read of its inputs.
+            await DatasetCompactor.RunTogetherAsync(this, due, new JobRun?[due.Count], cancellationToken).ConfigureAwait(false);
         }
         catch (Exception failed) when (failed is not OutOfMemoryException)
         {

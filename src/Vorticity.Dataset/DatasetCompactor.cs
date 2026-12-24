@@ -257,8 +257,16 @@ internal static partial class DatasetCompactor
     /// </exception>
     /// <exception cref="DatasetIntegrityException">The outputs do not hold the inputs' rows.</exception>
     /// <returns>The job's result, or, for a job that ended short of room with nothing it may commit, how it stopped.</returns>
-    public static async ValueTask<JobRun> RunAsync(
-        VortexDataset dataset, CompactionJob job, CancellationToken cancellationToken = default)
+    public static ValueTask<JobRun> RunAsync(
+        VortexDataset dataset, CompactionJob job, CancellationToken cancellationToken = default) =>
+        RunAsync(dataset, job, null, cancellationToken);
+
+    /// <summary>
+    /// As <see cref="RunAsync(VortexDataset, CompactionJob, CancellationToken)"/>, its replacement committed by
+    /// <paramref name="commits"/> with those of the jobs it runs beside (<see cref="RunTogetherAsync"/>); null for none.
+    /// </summary>
+    private static async ValueTask<JobRun> RunAsync(
+        VortexDataset dataset, CompactionJob job, JobCommits? commits, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(dataset);
         ArgumentNullException.ThrowIfNull(job);
@@ -282,7 +290,7 @@ internal static partial class DatasetCompactor
         {
             run = job.Trigger == CompactionTrigger.Fragments
                 ? new JobRun(await BundleAsync(dataset, job, cancellationToken).ConfigureAwait(false), null)
-                : await RewriteAsync(dataset, job, cancellationToken).ConfigureAwait(false);
+                : await RewriteAsync(dataset, job, commits, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception failure)
         {
@@ -311,7 +319,7 @@ internal static partial class DatasetCompactor
     /// and its next plan counts them at that.
     /// </summary>
     private static async ValueTask<JobRun> RewriteAsync(
-        VortexDataset dataset, CompactionJob job, CancellationToken cancellationToken)
+        VortexDataset dataset, CompactionJob job, JobCommits? commits, CancellationToken cancellationToken)
     {
         // What the job holds at least, reserved before it reads anything, while it holds nothing: when another job, a table's
         // of the same process, holds the memory, it waits for it, and runs at its width, where a block refused at its start
@@ -349,7 +357,7 @@ internal static partial class DatasetCompactor
         memory.Lane = lane;
         try
         {
-            return new JobRun(await RewriteUnderAsync(dataset, job, memory, cancellationToken).ConfigureAwait(false), null);
+            return new JobRun(await RewriteUnderAsync(dataset, job, memory, commits, cancellationToken).ConfigureAwait(false), null);
         }
         catch (Exception failure) when (failure is ReserveExhaustedException or VortexMemoryException && !cancellationToken.IsCancellationRequested)
         {
@@ -427,12 +435,15 @@ internal static partial class DatasetCompactor
         return learned;
     }
 
-    /// <summary>The job's rows read, merged or concatenated, written, and its replacement committed, under <paramref name="memory"/>.</summary>
+    /// <summary>
+    /// The job's rows read, merged or concatenated, written, and its replacement committed, under <paramref name="memory"/>:
+    /// by <paramref name="commits"/> with those of the jobs it runs beside, alone when it runs beside none.
+    /// </summary>
     private static async ValueTask<CompactionResult> RewriteUnderAsync(
-        VortexDataset dataset, CompactionJob job, JobMemory memory, CancellationToken cancellationToken)
+        VortexDataset dataset, CompactionJob job, JobMemory memory, JobCommits? commits, CancellationToken cancellationToken)
     {
         DateTimeOffset started = dataset.Options.TimeProvider.GetUtcNow();
-        if (job.Moves && await MoveAsync(dataset, job, cancellationToken).ConfigureAwait(false) is { } moved)
+        if (job.Moves && await MoveAsync(dataset, job, commits, cancellationToken).ConfigureAwait(false) is { } moved)
         {
             return moved;
         }
@@ -469,8 +480,9 @@ internal static partial class DatasetCompactor
             Check(schema);
         }
 
-        // Every input open before the passes, side by side, and held until the job ends.
-        InputLeases opened = await InputLeases.OpenAsync(dataset, job, memory, cancellationToken).ConfigureAwait(false);
+        // Every input open before the passes, side by side, and held until the job ends: what computes meanwhile is the lanes'.
+        InputLeases opened = await memory.Lane!
+            .AsideAsync(InputLeases.OpenAsync(dataset, job, memory, cancellationToken)).ConfigureAwait(false);
         await using System.Runtime.CompilerServices.ConfiguredAsyncDisposable openedScope = opened.ConfigureAwait(false);
 
         // The key the reads seek by, whose first column's summaries bound a level's ranges and the late rows.
@@ -721,7 +733,7 @@ internal static partial class DatasetCompactor
             await dataset.DeleteUnnamedAsync(written, cancellationToken).ConfigureAwait(false);
 
             dataset.ConsolidateWhole(CompactionPolicy.PartitionOf(dataset, whole));
-            return await RewriteUnderAsync(dataset, whole, memory, cancellationToken).ConfigureAwait(false);
+            return await RewriteUnderAsync(dataset, whole, memory, commits, cancellationToken).ConfigureAwait(false);
         }
 
         // A piece writes what it took of its inputs, which is what the merge emitted of each.
@@ -817,7 +829,8 @@ internal static partial class DatasetCompactor
             firstPut ??= dataset.Options.TimeProvider.GetUtcNow();
             generation ??= dataset.KeyGeneration;
             using Activity? indexing = DatasetTelemetry.StartCompactionPass("index");
-            partitionIndex = await PartitionIndexAsync(dataset, schema, ran, streams, postings, cancellationToken).ConfigureAwait(false);
+            partitionIndex = await memory.Lane!
+                .AsideAsync(PartitionIndexAsync(dataset, schema, ran, streams, postings, cancellationToken)).ConfigureAwait(false);
         }
 
         DatasetOperation.ReplaceObjects replacement = new DatasetOperation.ReplaceObjects(consumed, produced)
@@ -834,8 +847,11 @@ internal static partial class DatasetCompactor
 
         // A commit lost throws away what the job wrote: it rebases for as long as the job took to write it, and leaves the
         // job abandoned rather than failed when every attempt lost, for the next plan to take its inputs up again.
-        CommitResult commit = await dataset
-            .CommitJobAsync([replacement], dataset.Options.TimeProvider.GetUtcNow() - started, cancellationToken).ConfigureAwait(false);
+        TimeSpan patience = dataset.Options.TimeProvider.GetUtcNow() - started;
+        CommitResult commit = await memory.Lane!
+            .AsideAsync(commits is null
+                ? dataset.CommitJobAsync([replacement], patience, cancellationToken)
+                : commits.CommitAsync(replacement, patience)).ConfigureAwait(false);
 
         // Once the commit is made, and never before: the inputs it took out go when no retained version reads them, and
         // the outputs of a replacement it did not apply, which no version names, go now.
@@ -1095,7 +1111,8 @@ internal static partial class DatasetCompactor
     /// into the part of the level above that their bounds cover. An index fragment attached to an object
     /// in between goes up with it, since the object is not rewritten to fold it.
     /// </remarks>
-    private static async ValueTask<CompactionResult?> MoveAsync(VortexDataset dataset, CompactionJob job, CancellationToken cancellationToken)
+    private static async ValueTask<CompactionResult?> MoveAsync(
+        VortexDataset dataset, CompactionJob job, JobCommits? commits, CancellationToken cancellationToken)
     {
         // The objects opened a wave at a time side by side, each only to read the schema it holds: one at a time, a job that
         // moves a run of many objects paid a round trip each.
@@ -1124,7 +1141,9 @@ internal static partial class DatasetCompactor
             Pointer = job.Stop.IsEmpty ? null : (job.FromLevel, job.Stop),
             Range = job.Range,
         };
-        CommitResult commit = await dataset.CommitAsync([move], CommitKind.Compaction, cancellationToken).ConfigureAwait(false);
+        CommitResult commit = commits is null
+            ? await dataset.CommitAsync([move], CommitKind.Compaction, cancellationToken).ConfigureAwait(false)
+            : await commits.CommitAsync(move, TimeSpan.Zero).ConfigureAwait(false);
         return new CompactionResult
         {
             Version = commit.Version,

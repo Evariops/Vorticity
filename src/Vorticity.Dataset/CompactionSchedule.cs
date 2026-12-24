@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -85,7 +86,8 @@ public sealed record CompactionSchedule
 
 /// <summary>
 /// The background driver: plans, runs the job due for this loop, paces what it wrote, and sleeps
-/// when nothing is due, until it is cancelled. A job is the one <see cref="VortexDataset.CompactAsync"/>
+/// when nothing is due, until it is cancelled. Under tiers, it runs the jobs due of several partitions
+/// side by side, as many as the jobs' budget holds. A job is the one <see cref="VortexDataset.CompactAsync"/>
 /// runs, so the loop is safe against every writer and every other loop: what it saves is the waste
 /// of two loops running one job, one of which a commit abandons.
 /// </summary>
@@ -111,8 +113,9 @@ internal static class CompactionLoop
         {
             cancellationToken.ThrowIfCancellationRequested();
             await dataset.RefreshAsync(cancellationToken).ConfigureAwait(false);
+            int most = Together(schedule, dataset) ? Math.Max(DatasetCompactor.JobsTogether, schedule.Loop + 1) : schedule.Loop + 1;
             CompactionPlan plan = await CompactionPolicy.PlanAsync(
-                    dataset, schedule.Compaction, schedule.Loop + 1, cancellationToken, loops: schedule.Loops, loop: schedule.Loop)
+                    dataset, schedule.Compaction, most, cancellationToken, loops: schedule.Loops, loop: schedule.Loop)
                 .ConfigureAwait(false);
             if (Choose(schedule, plan) is not { } job)
             {
@@ -131,8 +134,29 @@ internal static class CompactionLoop
             }
 
             long started = clock.GetTimestamp();
-            JobRun run = await DatasetCompactor.RunAsync(dataset, job, cancellationToken).ConfigureAwait(false);
-            if (run.Stopped is { } now)
+            IReadOnlyList<CompactionJob> jobs = Together(schedule, dataset) ? DatasetCompactor.HeldTogether(dataset, plan.Jobs) : [job];
+            JobRun?[] runs = new JobRun?[jobs.Count];
+            JobStopped? now = null;
+            long written = 0;
+            try
+            {
+                await DatasetCompactor.RunTogetherAsync(dataset, jobs, runs, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                // Those that committed are reported whatever became of another, whose failure ends the loop.
+                foreach (JobRun? run in runs)
+                {
+                    now ??= run?.Stopped;
+                    if (run is { Compacted: { } result })
+                    {
+                        schedule.Progress?.Report(result);
+                        written += result.BytesOut;
+                    }
+                }
+            }
+
+            if (now is not null)
             {
                 // Ended short of room with nothing it may commit: the next plan counts its inputs at what their files said,
                 // and a job that ends so again with nothing learned fails the loop.
@@ -141,10 +165,8 @@ internal static class CompactionLoop
                 continue;
             }
 
-            CompactionResult result = run.Compacted!;
             stopped = null;
-            schedule.Progress?.Report(result);
-            TimeSpan pause = schedule.PauseAfter(result.BytesOut, clock.GetElapsedTime(started));
+            TimeSpan pause = schedule.PauseAfter(written, clock.GetElapsedTime(started));
             if (pause > TimeSpan.Zero)
             {
                 await Task.Delay(pause, clock, cancellationToken).ConfigureAwait(false);
@@ -180,6 +202,16 @@ internal static class CompactionLoop
         TimeSpan every = schedule.VacuumEvery ?? (DatasetVacuum.WindowOf(dataset.Snapshot.Header.Retention) / 2);
         return now + (every * (0.75 + (0.5 * Random.Shared.NextDouble())));
     }
+
+    /// <summary>
+    /// Whether the loop runs several jobs of a plan side by side: each is of a partition of its own in a dataset organized in
+    /// tiers, and of this loop's partitions when several loops share it. A loop that paces what it writes runs one job, then
+    /// waits.
+    /// </summary>
+    private static bool Together(CompactionSchedule schedule, VortexDataset dataset) =>
+        schedule.BytesPerSecond == 0
+        && dataset.Snapshot.Header.Layout?.Organized == LayoutOrganization.Tiered
+        && (dataset.Snapshot.Schema.Keyed || dataset.Snapshot.Schema.Partitioned);
 
     /// <summary>
     /// The job this loop runs from the plan: the first of a plan of its own partitions, the one ranked at its index of one

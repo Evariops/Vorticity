@@ -96,21 +96,26 @@ internal static partial class DatasetCompactor
         }
 
         byte[] partition = schema.Partitioned ? PartitionOf(schema, job.Inputs[0]) : [];
+        foreach (CompactionInput input in job.Inputs)
+        {
+            if (input.Entry.HasNegatives || input.Entry.Contents is not { KeyIndex: not null })
+            {
+                return null;
+            }
+        }
+
+        if (schema.Partitioned && !OfPartition(job, partition))
+        {
+            return null;
+        }
+
         GranuleKeys?[] indexes = new GranuleKeys?[job.Inputs.Count];
         try
         {
-            for (int i = 0; i < indexes.Length; i++)
+            await ReadKeyIndexesAsync(dataset, job, indexes, cancellationToken).ConfigureAwait(false);
+            if (Array.IndexOf(indexes, null) >= 0)
             {
-                CompactionInput input = job.Inputs[i];
-                if (input.Entry.HasNegatives
-                    || (schema.Partitioned && !VortexDataset.OrderOf(input.Key).Span.StartsWith(partition))
-                    || input.Entry.Contents is not { KeyIndex: not null } contents
-                    || await dataset.KeyIndexAsync(input.Entry, contents, cancellationToken).ConfigureAwait(false) is not { } keys)
-                {
-                    return null;
-                }
-
-                indexes[i] = keys;
+                return null;
             }
 
             int[] widths = schema.Tree is { } tree ? tree.Widths[(schema.Partitioned ? 1 : 0)..].ToArray() : [];
