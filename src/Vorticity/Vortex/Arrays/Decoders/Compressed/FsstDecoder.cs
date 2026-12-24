@@ -396,11 +396,9 @@ internal sealed class FsstDecoder : ArrayDecoder
     /// for a full scan and the wrong one for a take; the general rule that a variable-length
     /// encoding cannot reach a row without the rows before it does not hold for this one.
     ///
-    /// What is not pushed down is <c>codes_offsets</c> itself, deliberately: row <c>i</c> needs
-    /// offsets <c>i</c> and <c>i + 1</c>, so the wanted set for that child is the selection unioned
-    /// with itself shifted by one, and building that union costs more than it saves. The child is
-    /// one integer decode, while what this method exists to avoid is the kernel over the whole
-    /// split, the heap allocation that sizes with it, and a view built for every row in it.
+    /// A take of a few of the rows (<see cref="SparseRows"/>) reads of <c>codes_offsets</c> the offsets its
+    /// rows need alone, each row's and the next (<see cref="OffsetPairs"/>); a denser one reads them whole, which
+    /// costs less than naming most of them.
     /// </remarks>
     /// <inheritdoc/>
     public override int DecodeSelected(
@@ -461,11 +459,23 @@ internal sealed class FsstDecoder : ArrayDecoder
         CanonicalSupport.RequireIntegerPType(offsetsPType, Id + " codes_offsets");
         int offsetCount = ArrayDecodeContext.CheckedLength((ulong)length + 1, Id + " codes_offsets");
         DType offsetsType = context.Types.Primitive(offsetsPType, Nullability.NonNullable);
-        int offsetsIndex = ranged
-            ? context.DecodeChildRange(in node, 1, offsetsType, offsetCount, start, count + 1)
-            : context.DecodeChild(in node, 1, offsetsType, offsetCount);
-        CanonicalNode codesOffsets = CanonicalSupport.RequirePrimitiveChild(
-            context, offsetsIndex, offsetsPType, ranged ? count + 1 : offsetCount, Id + " codes_offsets");
+        bool sparse = selective && (long)wanted.Length * SparseRows < length;
+        Span<int> pairsStack = stackalloc int[StackRows];
+        using Scratch<int> pairs = new Scratch<int>(sparse ? wanted.Length : 0, pairsStack);
+        CanonicalNode codesOffsets;
+        if (sparse)
+        {
+            codesOffsets = OffsetPairs.Decode(
+                context, in node, 1, offsetsType, offsetCount, wanted, pairs.Span, first: false, Id + " codes_offsets");
+        }
+        else
+        {
+            int offsetsIndex = ranged
+                ? context.DecodeChildRange(in node, 1, offsetsType, offsetCount, start, count + 1)
+                : context.DecodeChild(in node, 1, offsetsType, offsetCount);
+            codesOffsets = CanonicalSupport.RequirePrimitiveChild(
+                context, offsetsIndex, offsetsPType, ranged ? count + 1 : offsetCount, Id + " codes_offsets");
+        }
 
         Validity validity = ranged
             ? context.DecodeValidityRange(in node, 2, dtype.Nullability, length, start, count)
@@ -487,7 +497,7 @@ internal sealed class FsstDecoder : ArrayDecoder
         if (selective)
         {
             DecodeRows(table, codesOffsets, offsetsPType, codes, uncompressedLengths,
-                lengthsPType, wanted, destination, ref escapeBits);
+                lengthsPType, wanted, sparse ? pairs.Span : wanted, destination, ref escapeBits);
         }
         else
         {
@@ -549,6 +559,7 @@ internal sealed class FsstDecoder : ArrayDecoder
     /// The offsets are read at their type, resolved once, and each row's decoded size is kept and
     /// checked against its declared length once the rows are decoded, the lengths at their type
     /// too: read through a switch, the two offsets and the length cost a row three dispatches.
+    /// Row <c>wanted[k]</c>'s offsets are those at <paramref name="at"/><c>[k]</c> and after it.
     /// </para>
     /// </remarks>
     private static void DecodeRows(
@@ -559,6 +570,7 @@ internal sealed class FsstDecoder : ArrayDecoder
         CanonicalNode lengths,
         PType lengthsPType,
         ReadOnlySpan<int> wanted,
+        ReadOnlySpan<int> at,
         Span<byte> destination,
         ref uint escapeBits)
     {
@@ -569,28 +581,28 @@ internal sealed class FsstDecoder : ArrayDecoder
         switch (offsetsPType)
         {
             case PType.U8:
-                DecodeRows<byte>(table, rawOffsets, stream, wanted, destination, sizes.Span, ref escapeBits);
+                DecodeRows<byte>(table, rawOffsets, stream, wanted, at, destination, sizes.Span, ref escapeBits);
                 break;
             case PType.U16:
-                DecodeRows<ushort>(table, rawOffsets, stream, wanted, destination, sizes.Span, ref escapeBits);
+                DecodeRows<ushort>(table, rawOffsets, stream, wanted, at, destination, sizes.Span, ref escapeBits);
                 break;
             case PType.U32:
-                DecodeRows<uint>(table, rawOffsets, stream, wanted, destination, sizes.Span, ref escapeBits);
+                DecodeRows<uint>(table, rawOffsets, stream, wanted, at, destination, sizes.Span, ref escapeBits);
                 break;
             case PType.U64:
-                DecodeRows<ulong>(table, rawOffsets, stream, wanted, destination, sizes.Span, ref escapeBits);
+                DecodeRows<ulong>(table, rawOffsets, stream, wanted, at, destination, sizes.Span, ref escapeBits);
                 break;
             case PType.I8:
-                DecodeRows<sbyte>(table, rawOffsets, stream, wanted, destination, sizes.Span, ref escapeBits);
+                DecodeRows<sbyte>(table, rawOffsets, stream, wanted, at, destination, sizes.Span, ref escapeBits);
                 break;
             case PType.I16:
-                DecodeRows<short>(table, rawOffsets, stream, wanted, destination, sizes.Span, ref escapeBits);
+                DecodeRows<short>(table, rawOffsets, stream, wanted, at, destination, sizes.Span, ref escapeBits);
                 break;
             case PType.I32:
-                DecodeRows<int>(table, rawOffsets, stream, wanted, destination, sizes.Span, ref escapeBits);
+                DecodeRows<int>(table, rawOffsets, stream, wanted, at, destination, sizes.Span, ref escapeBits);
                 break;
             default:
-                DecodeRows<long>(table, rawOffsets, stream, wanted, destination, sizes.Span, ref escapeBits);
+                DecodeRows<long>(table, rawOffsets, stream, wanted, at, destination, sizes.Span, ref escapeBits);
                 break;
         }
 
@@ -624,6 +636,11 @@ internal sealed class FsstDecoder : ArrayDecoder
         }
     }
 
+    /// <summary>
+    /// A take of fewer than one row in this many of the node's reads the offsets of its rows alone.
+    /// </summary>
+    private const int SparseRows = 256;
+
     /// <summary>Rows of a selection whose decoded sizes are kept on the stack.</summary>
     private const int StackRows = 256;
 
@@ -633,6 +650,7 @@ internal sealed class FsstDecoder : ArrayDecoder
         ReadOnlySpan<byte> rawOffsets,
         ReadOnlySpan<byte> stream,
         ReadOnlySpan<int> wanted,
+        ReadOnlySpan<int> at,
         Span<byte> destination,
         Span<int> sizes,
         ref uint escapeBits)
@@ -642,12 +660,12 @@ internal sealed class FsstDecoder : ArrayDecoder
         int written = 0;
         for (int k = 0; k < wanted.Length; k++)
         {
-            int row = wanted[k];
-            long start = long.CreateSaturating(typed[row]);
-            long end = long.CreateSaturating(typed[row + 1]);
+            int lies = at[k];
+            long start = long.CreateSaturating(typed[lies]);
+            long end = long.CreateSaturating(typed[lies + 1]);
             if (start < 0 || end < start || end > stream.Length)
             {
-                BadRow(row, start, end, stream.Length);
+                BadRow(wanted[k], start, end, stream.Length);
             }
 
             int got = table.Decode(
