@@ -225,10 +225,11 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
     private long _tellAt;
     private bool _forgets;
 
-    // The lanes' path: the scan as one stream reads it; the ranges after the first rows, null once judged; those of the first
-    // rows its filter kept; whether their values wait for the judgement to be told; the index a lane starts with; the lanes, and how many were admitted.
+    // The lanes' path: the scan as one stream reads it; the ranges after the first rows, null once judged; how many the first
+    // rows are, and those of them its filter kept; whether their values wait for the judgement to be told; the index a lane starts with; the lanes, and how many were admitted.
     private ScanSpec? _spec;
     private RowRange[]? _rest;
+    private long _firstRows;
     private long _read;
     private bool _untold;
     private Func<AggregationPartition>? _index;
@@ -365,7 +366,13 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
             Options = projection.Host.Spec().Options with { Compact = false },
         };
 
+        // The core reads the structures itself: for a key it may take, they wait for the lanes to be worth it.
         bool core = CoreTakes(projection);
+        if (!core && Cuts(source, spec))
+        {
+            spec = await AnalyzedAsync(source, spec).ConfigureAwait(false);
+        }
+
         RowRange[]? ranges = await RangesAsync(source, spec, core).ConfigureAwait(false);
         if (core && ranges is null)
         {
@@ -399,6 +406,7 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
             // those the core may take are told once it is known not to.
             _index = () => new AggregationPartition(plan, [], columns, inputs, sorted: false, facts: facts, memory: _memory);
             _rest = ranges[1..];
+            _firstRows = ranges[0].Length;
             _untold = core;
             spec = spec with { Rows = ranges[0] };
         }
@@ -415,16 +423,16 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
     /// </summary>
     private async ValueTask<RowRange[]?> RangesAsync(ScanSource source, ScanSpec spec, bool core)
     {
-        long least = _query.Plan.DistinctLanesFrom;
-        int degree = Degree(source, spec);
-        if (degree <= 1 || _streaming >= 0 || spec.Take is not null || spec.MatchesNothing || source.Statistics?.RowBound is long bound and >= 0 && bound < least
-            || source.Cost?.ReadsRoundTrips == true)
+        if (!Cuts(source, spec))
         {
             return null;
         }
 
+        long least = _query.Plan.DistinctLanesFrom;
+        int degree = Degree(source, spec);
         RowRange[]? cuts = AggregationEngine.StreamingRanges(source, spec, degree)
             ?? (source is not FileScanSource && source.Tasks is { } tasks ? await tasks.PiecesAsync(spec, degree, _cancellationToken).ConfigureAwait(false) : null);
+        cuts = Alive(cuts, spec.Analysis?.Live);
         if (cuts is null)
         {
             return null;
@@ -472,6 +480,71 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
         return ranges.Count > 1 ? [.. ranges] : null;
     }
 
+    /// <summary>
+    /// <paramref name="spec"/> with the blocks a file's structures leave its filter, read once for the ranges and for all that
+    /// read them.
+    /// </summary>
+    private async ValueTask<ScanSpec> AnalyzedAsync(ScanSource source, ScanSpec spec)
+    {
+        if (spec.Analysis is not null || spec.Filter is not { } filter || !spec.Options.UseStatistics || source is not FileScanSource file)
+        {
+            return spec;
+        }
+
+        BlockMask? live = await ZonePruningPlan
+            .RefineAsync(
+                file.File, file.File.LayoutTree, FunctionFieldExpr.Ranges(filter), _cancellationToken, steps: null, _query.Projection.Counters, spec.Options.UseIndexes)
+            .ConfigureAwait(false);
+        return spec with { Analysis = new ScanAnalysis(live) };
+    }
+
+    /// <summary>Whether the rows of <paramref name="spec"/> may be cut in ranges, before anything is read of them.</summary>
+    private bool Cuts(ScanSource source, ScanSpec spec) =>
+        Degree(source, spec) > 1 && _streaming < 0 && spec.Take is null && !spec.MatchesNothing
+        && !(source.Statistics?.RowBound is long bound and >= 0 && bound < _query.Plan.DistinctLanesFrom)
+        && source.Cost?.ReadsRoundTrips != true;
+
+    /// <summary>
+    /// The cuts from the first block the zones left alive to the last: rows the filter prunes whole before them would be taken
+    /// for the first rows, and show it to keep none.
+    /// </summary>
+    private static RowRange[]? Alive(RowRange[]? cuts, BlockMask? live)
+    {
+        if (cuts is null || live is null)
+        {
+            return cuts;
+        }
+
+        int first = 0;
+        while (first < live.BlockCount && !live.IsLive(first))
+        {
+            first++;
+        }
+
+        int last = live.BlockCount - 1;
+        while (last > first && !live.IsLive(last))
+        {
+            last--;
+        }
+
+        if (first == live.BlockCount)
+        {
+            return null;
+        }
+
+        RowRange alive = new RowRange(live.BlockRange(first).Start, live.BlockRange(last).End);
+        List<RowRange> left = [];
+        foreach (RowRange cut in cuts)
+        {
+            if (cut.Intersect(alive) is { IsEmpty: false } rows)
+            {
+                left.Add(rows);
+            }
+        }
+
+        return left.Count > 0 ? [.. left] : null;
+    }
+
     private static int Degree(ScanSource source, ScanSpec spec) =>
         spec.Options.DegreeOfParallelism > 0 ? spec.Options.DegreeOfParallelism : source.Session.Options.MaxDegreeOfParallelism;
 
@@ -506,15 +579,7 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
 
         if (lanes > 1)
         {
-            // The structures of the source are read once for all the ranges.
-            if (spec.Filter is { } filter && spec.Options.UseStatistics && source is FileScanSource file)
-            {
-                BlockMask? live = await ZonePruningPlan
-                    .RefineAsync(file.File, file.File.LayoutTree, FunctionFieldExpr.Ranges(filter), _cancellationToken, steps: null, projection.Counters, spec.Options.UseIndexes)
-                    .ConfigureAwait(false);
-                spec = spec with { Analysis = new ScanAnalysis(live) };
-            }
-
+            spec = await AnalyzedAsync(source, spec).ConfigureAwait(false);
             try
             {
                 _admitted = AggregationEngine.Admit(_memory!, lanes, spec.Options.BatchRows);
@@ -547,7 +612,7 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
         }
 
         // The filter keeps as many of the rows to come as it kept of the first.
-        double rows = rest.Length * Math.Min(1, (double)read / rest.Start);
+        double rows = rest.Length * Math.Min(1, (double)read / _firstRows);
         if (end != long.MaxValue)
         {
             rows = Math.Min(rows, DistinctLanes.RowsBefore(DistinctLanes.Values(read, met), end) - read);

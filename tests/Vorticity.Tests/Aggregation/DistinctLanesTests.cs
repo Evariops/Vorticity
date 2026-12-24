@@ -89,6 +89,29 @@ public sealed partial class DistinctLanesTests
         Assert.Equal(urls.Skip(skip), await tail.ToListAsync(Ct));
     }
 
+    /// <summary>
+    /// Rows that start past the file's first, asked for or left by a filter whose first zones hold none: the filter is judged
+    /// by the first rows read, not by those before them, and the lanes are taken as over a whole file.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RowsThatStartPastTheFirstTakeTheLanes(bool parquet)
+    {
+        Row[] rows = Rows();
+        await using Files files = await Files.WriteAsync(rows, parquet, degree: 4);
+        await SameAsync(rows[40_000..].Select(r => r.City), files.Scan().Rows(new RowRange(40_000, Count)).Select(r => r.City).Distinct(), lanes: true);
+        await SameAsync(rows[90_001..].Select(r => r.City), files.Scan().Rows(new RowRange(90_001, Count)).Select(r => r.City).Distinct(), lanes: true);
+
+        // The row groups a Parquet file leaves out are rows of its first range, which show nothing: the reader's thread reads on.
+        await SameAsync(rows[50_000..].Select(r => r.City), files.Scan().Where(r => r.Id >= 50_000).Select(r => r.City).Distinct(), lanes: !parquet);
+        await SameAsync(rows[50_000..90_000].Select(r => r.City), files.Scan().Where(r => r.Id >= 50_000 && r.Id < 90_000).Select(r => r.City).Distinct(), lanes: !parquet);
+
+        // No row left, and too few: read by the reader's thread.
+        await SameAsync([], files.Scan().Where(r => r.Id >= Count).Select(r => r.City).Distinct(), lanes: false);
+        await SameAsync(rows[(Count - 3_000)..].Select(r => r.City), files.Scan().Where(r => r.Id >= Count - 3_000).Select(r => r.City).Distinct(), lanes: false);
+    }
+
     /// <summary>A new value a row spares the reader nothing: read on its thread, or by the core when the key is one it takes.</summary>
     [Fact]
     public async Task AColumnOfNewValuesTakesNoLanes()
