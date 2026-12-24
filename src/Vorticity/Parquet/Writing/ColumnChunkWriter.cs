@@ -268,6 +268,9 @@ internal sealed class ColumnChunkWriter : IDisposable
     /// <summary>Where the rows a value first occurs at are gathered for the dictionary, made at the first.</summary>
     private CanonicalArena? _gathered;
 
+    /// <summary>Where a nested column's values that do not lie back to back are gathered to be staged, made at the first.</summary>
+    private CanonicalArena? _laid;
+
     /// <summary>The pages compressing on the lanes, or compressed, in the chunk's order, not yet stored into it.</summary>
     private readonly Queue<PendingPage> _pending = new();
 
@@ -1054,7 +1057,17 @@ internal sealed class ColumnChunkWriter : IDisposable
                 }
                 else
                 {
-                    StageDense(arena, CanonicalFilter.Apply(arena, shredder.Leaf, shredder.ValueRows), 0, values);
+                    // Gathered in an arena of the column's own, over the batch's buffers: the columns of a block stage side
+                    // by side, and the batch's arena is read by all of them, written by none.
+                    CanonicalArena laid = _laid ??= new CanonicalArena(4, _account);
+                    try
+                    {
+                        StageDense(laid, CanonicalFilter.Apply(laid, laid.ReferenceFrom(arena, shredder.Leaf), shredder.ValueRows), 0, values);
+                    }
+                    finally
+                    {
+                        laid.ResetKeepingBlocks();
+                    }
                 }
             }
 
@@ -1225,6 +1238,7 @@ internal sealed class ColumnChunkWriter : IDisposable
         _prefixes?.Dispose();
         _suffixes?.Dispose();
         _gathered?.Reset();
+        _laid?.Reset();
     }
 
     private void Stage(CanonicalArena arena, int index, int start, int count)

@@ -24,6 +24,13 @@ namespace Vorticity.Parquet.Writing;
 /// given one where its holder is not null is the caller's error.
 /// </para>
 /// <para>
+/// The entries that have not stopped have all reached one definition level, which none that stopped has. While
+/// the rows they lie at are a range of the field's, as a batch's rows and the elements of lists back
+/// to back are, the walk keeps the range alone: their definition levels say which entry takes the
+/// next of its rows. It writes a row an entry from the first field whose nulls or whose lists break
+/// the range on.
+/// </para>
+/// <para>
 /// The values are the leaf's rows of the entries that reach it, in entry order: a range of the leaf
 /// when its lists lie back to back, as a list's elements mostly do, which the column writer then
 /// stages without gathering them. The entries live in blocks of the pool counted for the writer, kept
@@ -35,6 +42,14 @@ internal sealed class Shredder(MemoryAccount account) : IDisposable
     private Entries _current = new(account);
     private Entries _next = new(account);
     private BlockOwner? _valueBlock;
+
+    /// <summary>Whether the entries that have not stopped lie at a range of the field's rows, from <see cref="_first"/>, one each in their order; else each entry has its row written, -1 once stopped.</summary>
+    private bool _run;
+    private int _first;
+
+    /// <summary>The entries that have not stopped, while they lie at a range, and the definition level they have reached, which is theirs alone.</summary>
+    private int _reaching;
+    private byte _level;
 
     /// <summary>A list view's offsets and sizes widened, when they are of two types no shape reads as they lie.</summary>
     private long[] _wideOffsets = [];
@@ -63,12 +78,10 @@ internal sealed class Shredder(MemoryAccount account) : IDisposable
     internal void Shred(CanonicalArena arena, int node, int start, int count, WriteColumn column)
     {
         _current.Ensure(count);
-        Span<int> rows = _current.Rows;
-        for (int i = 0; i < count; i++)
-        {
-            rows[i] = start + i;
-        }
-
+        _run = true;
+        _first = start;
+        _reaching = count;
+        _level = 0;
         _current.Repetition[..count].Clear();
         _current.Definition[..count].Clear();
         Count = count;
@@ -106,6 +119,46 @@ internal sealed class Shredder(MemoryAccount account) : IDisposable
         Collect();
     }
 
+    /// <summary>
+    /// Lays out in <paramref name="arena"/>, once, the nodes the shredding of <paramref name="column"/> reads under
+    /// <paramref name="node"/>, its top-level field: past it, <see cref="Shred"/> only reads the arena, whose columns then
+    /// shred side by side.
+    /// </summary>
+    internal static void LayOut(CanonicalArena arena, int node, WriteColumn column)
+    {
+        int current = node;
+        foreach (ShredStep step in column.Steps)
+        {
+            CanonicalNode field = arena.GetNode(current);
+            if (step.Kind == ShredKind.Struct)
+            {
+                if (field.Kind == CanonicalKind.Extension)
+                {
+                    field = arena.GetNode(EncodedForms.Canonical(arena, field.StorageIndex));
+                }
+
+                current = EncodedForms.Canonical(arena, field.GetFieldIndex(step.Child));
+                continue;
+            }
+
+            current = EncodedForms.Canonical(arena, field.ElementsIndex);
+            if (step.Kind == ShredKind.Map)
+            {
+                current = EncodedForms.Canonical(arena, arena.GetNode(current).GetFieldIndex(step.Child));
+            }
+        }
+
+        if (column.ThroughStorage)
+        {
+            current = EncodedForms.Canonical(arena, arena.GetNode(current).StorageIndex);
+        }
+
+        if (column.FixedElements)
+        {
+            EncodedForms.Canonical(arena, arena.GetNode(current).ElementsIndex);
+        }
+    }
+
     public void Dispose()
     {
         _current.Dispose();
@@ -120,25 +173,21 @@ internal sealed class Shredder(MemoryAccount account) : IDisposable
     /// </summary>
     private void Define(CanonicalArena arena, CanonicalNode node, bool nullable, int definedAt, WriteColumn column)
     {
-        Span<int> rows = _current.Rows[..Count];
-        Span<byte> definition = _current.Definition[..Count];
         ValidityMask mask = ValidityMask.From(arena, node.Validity);
-        if (mask.AllValid)
+        if (mask.AllValid || (_run && (mask.AllInvalid ? 0 : BitmapKernels.CountSet(mask.Bits, mask.BitOffset + _first, _reaching)) == _reaching))
         {
             if (nullable)
             {
-                for (int i = 0; i < rows.Length; i++)
-                {
-                    if (rows[i] >= 0)
-                    {
-                        definition[i] = (byte)definedAt;
-                    }
-                }
+                Raise(_current.Definition[..Count], _level, (byte)definedAt);
+                _level = (byte)definedAt;
             }
 
             return;
         }
 
+        WriteRows();
+        Span<int> rows = _current.Rows[..Count];
+        Span<byte> definition = _current.Definition[..Count];
         ReadOnlySpan<byte> bits = mask.Bits;
         int offset = mask.BitOffset;
         bool none = mask.AllInvalid;
@@ -162,6 +211,50 @@ internal sealed class Shredder(MemoryAccount account) : IDisposable
             {
                 throw new VortexSchemaException($"The column '{string.Join('.', column.Path)}' is not nullable and is given a null.");
             }
+        }
+
+        _level = (byte)definedAt;
+    }
+
+    /// <summary>Every level of <paramref name="definition"/> that is <paramref name="from"/> made <paramref name="to"/>.</summary>
+    private static void Raise(Span<byte> definition, byte from, byte to)
+    {
+        int i = 0;
+        if (Vector.IsHardwareAccelerated)
+        {
+            Vector<byte> old = new(from);
+            Vector<byte> raised = new(to);
+            for (; i <= definition.Length - Vector<byte>.Count; i += Vector<byte>.Count)
+            {
+                Span<byte> lanes = definition.Slice(i, Vector<byte>.Count);
+                Vector<byte> levels = new(lanes);
+                Vector.ConditionalSelect(Vector.Equals(levels, old), raised, levels).CopyTo(lanes);
+            }
+        }
+
+        for (; i < definition.Length; i++)
+        {
+            definition[i] = definition[i] == from ? to : definition[i];
+        }
+    }
+
+    /// <summary>Writes each entry's row out, -1 where it stopped, when the entries lie at a range: a field that breaks it comes next.</summary>
+    private void WriteRows()
+    {
+        if (!_run)
+        {
+            return;
+        }
+
+        _run = false;
+        Span<int> rows = _current.Rows[..Count];
+        ReadOnlySpan<byte> definition = _current.Definition[..Count];
+        int next = _first;
+        for (int i = 0; i < rows.Length; i++)
+        {
+            bool reaches = definition[i] == _level;
+            rows[i] = reaches ? next : -1;
+            next += reaches ? 1 : 0;
         }
     }
 
@@ -267,9 +360,97 @@ internal sealed class Shredder(MemoryAccount account) : IDisposable
         }
     }
 
+    /// <summary>
+    /// <see cref="Expand{TShape}"/> for entries that lie at a range, when the elements of the lists there lie back to back:
+    /// a range again, of which only the levels are written. False, nothing changed, when they do not, or when a list's
+    /// bounds are not its elements', which the walk by rows refuses.
+    /// </summary>
+    private bool TryExpandRange<TShape>(TShape shape, long elementCount, ShredStep step)
+        where TShape : IListShape, allows ref struct
+    {
+        // A first pass counts the entries the lists make, and holds each list to start where the one before it ends.
+        ReadOnlySpan<byte> definition = _current.Definition[..Count];
+        byte level = _level;
+        long begin = -1;
+        long end = 0;
+        long stopped = 0;
+        int row = _first;
+        for (int i = 0; i < definition.Length; i++)
+        {
+            long length = 0;
+            if (definition[i] == level)
+            {
+                length = shape.Length(row);
+                long first = shape.First(row);
+                row++;
+                if ((ulong)first > (ulong)elementCount || (ulong)length > (ulong)(elementCount - first))
+                {
+                    return false;
+                }
+
+                if (length > 0)
+                {
+                    if (begin < 0)
+                    {
+                        begin = first;
+                    }
+                    else if (first != end)
+                    {
+                        return false;
+                    }
+
+                    end = first + length;
+                }
+            }
+
+            stopped += length == 0 ? 1 : 0;
+        }
+
+        long reaching = begin < 0 ? 0 : end - begin;
+        long total = reaching + stopped;
+        if (total > Array.MaxLength)
+        {
+            return false;
+        }
+
+        // Every entry an element that repeats, then the first of each list, or the entry of one that holds none.
+        _next.Ensure((int)total);
+        Span<byte> nextRepetition = _next.Repetition[..(int)total];
+        Span<byte> nextDefinition = _next.Definition[..(int)total];
+        nextRepetition.Fill((byte)step.RepeatedAt);
+        nextDefinition.Fill((byte)step.ElementsAt);
+        ReadOnlySpan<byte> repetition = _current.Repetition[..Count];
+        row = _first;
+        int at = 0;
+        for (int i = 0; i < repetition.Length; i++)
+        {
+            int length = definition[i] == level ? (int)shape.Length(row++) : 0;
+            nextRepetition[at] = repetition[i];
+            if (length == 0)
+            {
+                nextDefinition[at] = definition[i];
+            }
+
+            at += Math.Max(length, 1);
+        }
+
+        (_current, _next) = (_next, _current);
+        Count = (int)total;
+        _first = (int)Math.Max(begin, 0);
+        _reaching = (int)reaching;
+        _level = (byte)step.ElementsAt;
+        return true;
+    }
+
     private void Expand<TShape>(TShape shape, long elementCount, ShredStep step)
         where TShape : IListShape, allows ref struct
     {
+        if (_run && TryExpandRange(shape, elementCount, step))
+        {
+            return;
+        }
+
+        WriteRows();
         Span<int> rows = _current.Rows[..Count];
 
         // A first pass counts the entries the lists make, so that the second writes them in place.
@@ -337,6 +518,7 @@ internal sealed class Shredder(MemoryAccount account) : IDisposable
 
         (_current, _next) = (_next, _current);
         Count = (int)at;
+        _level = elementsAt;
     }
 
     /// <summary>
@@ -345,6 +527,14 @@ internal sealed class Shredder(MemoryAccount account) : IDisposable
     /// </summary>
     private void Collect()
     {
+        if (_run)
+        {
+            Values = _reaching;
+            Contiguous = true;
+            ValueRoom(1)[0] = _first;
+            return;
+        }
+
         ReadOnlySpan<int> rows = _current.Rows[..Count];
         int found = 0;
         int first = -1;
@@ -367,16 +557,7 @@ internal sealed class Shredder(MemoryAccount account) : IDisposable
             }
         }
 
-        int bytes = Math.Max(contiguous ? 1 : found, 1) * sizeof(int);
-        if (_valueBlock is null || _valueBlock.Length < bytes)
-        {
-            int size = Math.Max(bytes, 2 * (_valueBlock?.Length ?? 2048));
-            _valueBlock?.Dispose();
-            _valueBlock = null;
-            _valueBlock = account.Rent(size, 64);
-        }
-
-        Span<int> values = MemoryMarshal.Cast<byte, int>(_valueBlock.WritableSpan);
+        Span<int> values = ValueRoom(contiguous ? 1 : found);
         Values = found;
         Contiguous = contiguous;
         if (contiguous)
@@ -393,6 +574,21 @@ internal sealed class Shredder(MemoryAccount account) : IDisposable
                 values[at++] = row;
             }
         }
+    }
+
+    /// <summary>Room for the rows of <paramref name="count"/> values, one at least.</summary>
+    private Span<int> ValueRoom(int count)
+    {
+        int bytes = Math.Max(count, 1) * sizeof(int);
+        if (_valueBlock is null || _valueBlock.Length < bytes)
+        {
+            int size = Math.Max(bytes, 2 * (_valueBlock?.Length ?? 2048));
+            _valueBlock?.Dispose();
+            _valueBlock = null;
+            _valueBlock = account.Rent(size, 64);
+        }
+
+        return MemoryMarshal.Cast<byte, int>(_valueBlock.WritableSpan);
     }
 
     /// <summary>A list's elements at a row: how many, and from which of its elements' node.</summary>

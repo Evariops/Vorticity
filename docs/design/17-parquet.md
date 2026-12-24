@@ -708,9 +708,10 @@ package's own decoder (§7).
 
 At a degree above one, the columns of a block stage their rows side by side on the writer's
 threads, eight at most, each closing its own page; rows too few to pay for the threads stage on the
-writing one. Past eight threads, a block's wake-ups and its wait for its last column cost more than
-the staging they share: ClickBench's first file wrote back in 381 ms on 32 lanes against 292 on
-eight.
+writing one. A nested column shreds its rows there too, once the writing thread has laid out what
+it reads of the batch. Past eight threads, a block's wake-ups and its wait for its last column cost
+more than the staging they share: ClickBench's first file wrote back in 381 ms on 32 lanes against
+292 on eight.
 A page then compresses on a lane of the writer's while its column encodes the next, its levels and
 values copied out of the column's buffers into a block of its own, and goes into its chunk in page
 order. A row group closes on its bytes as they are once stored, which are awaited only when the
