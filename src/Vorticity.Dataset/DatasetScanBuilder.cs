@@ -379,6 +379,20 @@ internal sealed partial class DatasetScanBuilder
     private DatasetScanSource? _question;
 
     /// <summary>
+    /// Has the scan read its rows of <paramref name="objects"/>, every object that holds one and that its filter's summaries
+    /// keep, in the order of their rows, as a walk under the same filter found them: it walks the version's trees no more. Said
+    /// last, once its rows and its filter are.
+    /// </summary>
+    internal DatasetScanBuilder Over(ReadOnlyMemory<PositionedObject> objects)
+    {
+        _over = objects;
+        return this;
+    }
+
+    // The objects a walk before the scan's found of its rows (Over); null to walk the version's trees.
+    private ReadOnlyMemory<PositionedObject>? _over;
+
+    /// <summary>
     /// Makes the scan a step of the question whose memory is <paramref name="memory"/>, its objects' scans counting their
     /// blocks in <paramref name="account"/>: its reads ahead reserve in that memory rather than in one of their own, and its
     /// objects' scans count under that account rather than each under its own. Null for either leaves the scan its own.
@@ -852,8 +866,9 @@ internal sealed partial class DatasetScanBuilder
     /// <summary>
     /// The scan of rows <c>[from, to)</c> <paramref name="filter"/> keeps, as this scan reads rows, with no states asked and
     /// none of its objects counted again: an answered object's edges, or the objects between those its counts answer.
+    /// <paramref name="objects"/> are the objects the scan's walk found to hold those rows, which the part does not walk again.
     /// </summary>
-    private DatasetScanBuilder Part(VortexExpr? filter, long from, long to)
+    private DatasetScanBuilder Part(VortexExpr? filter, long from, long to, ReadOnlyMemory<PositionedObject> objects)
     {
         DatasetScanBuilder part = new DatasetScanBuilder(_dataset, _version)
         {
@@ -865,6 +880,7 @@ internal sealed partial class DatasetScanBuilder
             _from = from,
             _to = to,
             _rowsSet = true,
+            _over = objects,
             _considers = false,
             _metrics = _metrics,
             _counters = _counters,
@@ -1074,10 +1090,56 @@ internal sealed partial class DatasetScanBuilder
         return kept;
     }
 
+    /// <summary>
+    /// The objects that hold the scan's rows and its summaries keep, in the order of their rows, counted in
+    /// <paramref name="metrics"/>: those a walk of the question or of the scan this one is a part of kept already
+    /// (<see cref="Over"/>), or the walk of the version's trees, less the entries <paramref name="covered"/> passes over.
+    /// </summary>
+    private IAsyncEnumerable<PositionedObject> PlacedObjectsAsync(
+        DatasetScanCounters? metrics, CancellationToken cancellationToken, Func<int, InternalEntry, bool>? covered = null) =>
+        _over is { } known && covered is null
+            ? new KnownObjects(known, metrics)
+            : _version.WalkAsync(Pruner(), _from, _to, metrics, cancellationToken, covered);
+
+    /// <summary>The objects a scan reads that another walk kept, handed over in their order with no read and no page of a tree.</summary>
+    private sealed class KnownObjects(ReadOnlyMemory<PositionedObject> objects, DatasetScanCounters? metrics) : IAsyncEnumerable<PositionedObject>
+    {
+        public IAsyncEnumerator<PositionedObject> GetAsyncEnumerator(CancellationToken cancellationToken = default) => new Enumerator(objects, metrics, cancellationToken);
+
+        private sealed class Enumerator(ReadOnlyMemory<PositionedObject> objects, DatasetScanCounters? metrics, CancellationToken cancellationToken) : IAsyncEnumerator<PositionedObject>
+        {
+            private int _at = -1;
+
+            public PositionedObject Current => objects.Span[_at];
+
+            public ValueTask<bool> MoveNextAsync()
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (_at + 1 >= objects.Length)
+                {
+                    return new ValueTask<bool>(false);
+                }
+
+                _at++;
+                if (metrics is { } counters)
+                {
+                    lock (counters)
+                    {
+                        counters.ObjectsConsidered++;
+                    }
+                }
+
+                return new ValueTask<bool>(true);
+            }
+
+            public ValueTask DisposeAsync() => default;
+        }
+    }
+
     /// <summary>The objects the summaries keep and <paramref name="pruning"/>, when there is one, does not refute the key range of: no read past the tree's.</summary>
     private IAsyncEnumerable<PositionedObject> HeldAsync(KeyPruning? pruning, CancellationToken cancellationToken)
     {
-        IAsyncEnumerable<PositionedObject> walk = _version.WalkAsync(Pruner(), _from, _to, _considers ? _metrics : null, cancellationToken);
+        IAsyncEnumerable<PositionedObject> walk = PlacedObjectsAsync(_considers ? _metrics : null, cancellationToken);
         return pruning is null ? walk : KeyHeldAsync(walk, pruning, cancellationToken);
     }
 

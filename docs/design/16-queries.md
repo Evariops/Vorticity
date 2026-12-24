@@ -560,8 +560,9 @@ rows itself, and the answer is the same bits whatever the cut between what was k
 
 A question can run in parts, on several nodes, and merge to the bits the whole question gives. A part
 is a range of the source's rows. `PartsAsync` takes the pieces a pass would hand its lanes: a dataset
-cuts at its objects and inside a large one at its chunks (`ScanSource.PiecesAsync`), and a file at
-its chunks (`AggregationEngine.Ranges`). It gathers them, in row order, into as many ranges as asked
+cuts at its objects and inside a large one at its chunks, small objects that follow one another in one
+piece up to a quarter of a lane's share (`ScanSource.PiecesAsync`), and a file at its chunks
+(`AggregationEngine.Ranges`). It gathers them, in row order, into as many ranges as asked
 at most, each about the same number of rows. The ranges follow one another from the start of the
 question's rows to their end, so the rows no piece holds, which the question keeps none of, still lie
 in a part.

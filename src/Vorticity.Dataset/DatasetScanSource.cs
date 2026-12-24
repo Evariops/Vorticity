@@ -87,8 +87,80 @@ internal sealed partial class DatasetScanSource
 
     private Indexes.QuestionReads? _reads;
 
-    // The object each piece of the question's last cut opens, by the piece's first row (PiecesAsync); null for none.
-    private Dictionary<long, PositionedObject>? _pieceOpens;
+    // The question's last cut into pieces (PiecesAsync): what its pieces' scans read, and what is opened ahead of them; null
+    // before any.
+    private Cut? _cut;
+
+    /// <summary>
+    /// The objects a cut of the question's rows walked and kept, in the order of their rows, for the scans of its pieces: each
+    /// finds those of its rows by their first row, where it walked the version's trees again from the first entry of every
+    /// level to its own, as far as the objects before it are many. Under the filter, the options and the rows of the cut alone:
+    /// another scan of the question may keep objects this one left out.
+    /// </summary>
+    private sealed class Cut(ScanSpec spec, PositionedObject[] objects, bool[]? opens)
+    {
+        /// <summary>Whether the scans open objects ahead by the cut: null marks for a store that costs no round trip.</summary>
+        internal bool Opens => opens is not null;
+
+        /// <summary>The objects that hold a row of <paramref name="rows"/>, for a scan of <paramref name="asked"/>; null for a scan the cut does not speak for.</summary>
+        internal ReadOnlyMemory<PositionedObject>? Of(ScanSpec asked, RowRange rows)
+        {
+            if (!ReferenceEquals(asked.Filter, spec.Filter) || asked.Take is not null || asked.OrderPath is not null
+                || asked.Options.UseStatistics != spec.Options.UseStatistics || asked.Options.UseIndexes != spec.Options.UseIndexes
+                || (spec.Rows is { } cut && (rows.Start < cut.Start || rows.End > cut.End)))
+            {
+                return null;
+            }
+
+            return new ReadOnlyMemory<PositionedObject>(objects)[Indexes(rows)];
+        }
+
+        /// <summary>The objects that hold a row of <paramref name="piece"/> and are opened ahead of its scan, added to <paramref name="opened"/>.</summary>
+        internal void OpenedBy(RowRange piece, List<PositionedObject> opened)
+        {
+            System.Range held = Indexes(piece);
+            for (int o = held.Start.Value; o < held.End.Value; o++)
+            {
+                if (opens![o])
+                {
+                    opened.Add(objects[o]);
+                }
+            }
+        }
+
+        /// <summary>The places of the objects that hold a row of <paramref name="rows"/>, which follow one another.</summary>
+        private System.Range Indexes(RowRange rows)
+        {
+            int first = Past(rows.Start, 0);
+            int end = first;
+            while (end < objects.Length && objects[end].FirstRow < rows.End)
+            {
+                end++;
+            }
+
+            return first..end;
+        }
+
+        /// <summary>The first object from <paramref name="low"/> on that ends past the row <paramref name="row"/>.</summary>
+        private int Past(long row, int low)
+        {
+            int high = objects.Length;
+            while (low < high)
+            {
+                int middle = (low + high) >>> 1;
+                if (objects[middle].FirstRow + objects[middle].Entry.Rows > row)
+                {
+                    high = middle;
+                }
+                else
+                {
+                    low = middle + 1;
+                }
+            }
+
+            return low;
+        }
+    }
 
     // The opener of the pieces' objects while a pass's lanes read them (OpenAhead); null otherwise.
     private ObjectOpener? _opener;
@@ -106,20 +178,44 @@ internal sealed partial class DatasetScanSource
     /// (<see cref="DatasetScanBuilder.ThroughMemo"/>). Null when they are fewer than two, the store costs no round trip, the
     /// memory grants nothing, or another pass's opener runs.
     /// </summary>
+    /// <remarks>
+    /// A piece of small objects holds several, and as many pieces are read at once as there are lanes: the first object of
+    /// each of those pieces is opened first, then their second ones, as the lanes come to them side by side.
+    /// </remarks>
     public IAsyncDisposable? OpenAhead(ScanSpec pass, IReadOnlyList<RowRange> order, ScanCounters metrics, CancellationToken cancellationToken)
     {
-        if (Volatile.Read(ref _pieceOpens) is not { } opens || Volatile.Read(ref _opener) is not null)
+        if (Volatile.Read(ref _cut) is not { Opens: true } cut || Volatile.Read(ref _opener) is not null)
         {
             return null;
         }
 
         List<(ObjectEntry Entry, bool Rows)> planned = [];
         HashSet<string> seen = new HashSet<string>(System.StringComparer.Ordinal);
-        foreach (RowRange piece in order)
+        int lanes = System.Math.Clamp(Session.Options.MaxDegreeOfParallelism, 1, System.Math.Max(order.Count, 1));
+        List<PositionedObject>[] together = new List<PositionedObject>[lanes];
+        for (int from = 0; from < order.Count; from += lanes)
         {
-            if (opens.TryGetValue(piece.Start, out PositionedObject held) && !DatasetScanBuilder.ThroughMemo(held, pass.VariantKeys) && seen.Add(held.Entry.Key))
+            int most = 0;
+            for (int p = 0; p < lanes; p++)
             {
-                planned.Add((held.Entry, true));
+                List<PositionedObject> opened = together[p] ??= [];
+                opened.Clear();
+                if (from + p < order.Count)
+                {
+                    cut.OpenedBy(order[from + p], opened);
+                    most = System.Math.Max(most, opened.Count);
+                }
+            }
+
+            for (int nth = 0; nth < most; nth++)
+            {
+                foreach (List<PositionedObject> opened in together)
+                {
+                    if (nth < opened.Count && !DatasetScanBuilder.ThroughMemo(opened[nth], pass.VariantKeys) && seen.Add(opened[nth].Entry.Key))
+                    {
+                        planned.Add((opened[nth].Entry, true));
+                    }
+                }
             }
         }
 
@@ -696,39 +792,64 @@ internal sealed partial class DatasetScanSource
         }
 
         await Task.WhenAll(cutting).ConfigureAwait(false);
-        List<RowRange> pieces = [];
 
-        // The object each piece opens, by the piece's first row, for the opens ahead of the lanes (OpenAhead): none for an
-        // object its counts or its granules' statistics answer whole, which no lane would take, or one a lookup reads by its
-        // identifier's index; none at all over a store whose profile prices a request at no latency.
-        Dictionary<long, PositionedObject>? opens = _dataset.Profile.Store.Latency > System.TimeSpan.Zero && objects.Count > 1
-            ? new Dictionary<long, PositionedObject>(objects.Count)
-            : null;
+        // The objects of the cut, each once whatever ranges it keeps, and those the pieces' scans open, for the opens ahead of
+        // the lanes (OpenAhead): not one its counts or its granules' statistics answer whole, which no lane would take, nor one
+        // a lookup reads by its identifier's index; none at all over a store whose profile prices a request at no latency.
+        List<PositionedObject> cutObjects = new List<PositionedObject>(objects.Count);
+        List<bool>? opens = _dataset.Profile.Store.Latency > System.TimeSpan.Zero && objects.Count > 1 ? new List<bool>(objects.Count) : null;
+
+        // The objects not cut follow one another in pieces of a quarter of a lane's share at most, by the rows they read and by
+        // their number: a scan's own work, its plan, its filter's and its walk, was done again for each of thousands of small
+        // objects, and the synopses that answer an object were read a lane at a time where a scan reads those of its next
+        // objects ahead.
+        List<RowRange> pieces = [];
+        long together = total / (degree * 4L);
+        int most = (objects.Count + (degree * 4) - 1) / (degree * 4);
+        RowRange? open = null;
+        long openRows = 0;
+        int openObjects = 0;
         for (int o = 0; o < objects.Count; o++)
         {
-            int first = pieces.Count;
+            (PositionedObject held, RowRange rows) = objects[o];
+            long weight = Weight(held, rows);
+            if (cutObjects.Count == 0 || cutObjects[^1].FirstRow != held.FirstRow)
+            {
+                cutObjects.Add(held);
+                opens?.Add(weight > 0 && !(lookingUp && planner.LooksUp(held)));
+            }
+
+            if (open is { } before && cuts[o] is null && openObjects < most && openRows + weight <= together)
+            {
+                open = new RowRange(before.Start, rows.End);
+                openRows += weight;
+                openObjects++;
+                continue;
+            }
+
+            if (open is { } ended)
+            {
+                pieces.Add(ended);
+                open = null;
+            }
+
             if (cuts[o] is { } cut)
             {
                 pieces.AddRange(await cut.ConfigureAwait(false));
-            }
-            else
-            {
-                pieces.Add(objects[o].Rows);
+                continue;
             }
 
-            PositionedObject held = objects[o].Held;
-            if (opens is not null && Weight(held, objects[o].Rows) > 0 && !(lookingUp && planner.LooksUp(held)))
-            {
-                for (int p = first; p < pieces.Count; p++)
-                {
-                    opens[pieces[p].Start] = held;
-                }
-            }
+            (open, openRows, openObjects) = (rows, weight, 1);
+        }
+
+        if (open is { } last)
+        {
+            pieces.Add(last);
         }
 
         if (pieces.Count > 1)
         {
-            Volatile.Write(ref _pieceOpens, opens);
+            Volatile.Write(ref _cut, new Cut(spec, [.. cutObjects], opens is null ? null : [.. opens]));
         }
 
         return pieces.Count > 1 ? [.. pieces] : null;
@@ -985,6 +1106,12 @@ internal sealed partial class DatasetScanSource
         if (spec.Answering?.Settles is { } plan)
         {
             builder.WithSettles(plan);
+        }
+
+        // A piece of the question's cut reads the objects the cut kept, found by their rows, and walks no tree.
+        if (spec.Rows is { } piece && Volatile.Read(ref _cut)?.Of(spec, piece) is { } objects)
+        {
+            builder.Over(objects);
         }
 
         return counters is null ? builder : builder.WithCounters(counters);

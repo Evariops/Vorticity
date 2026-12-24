@@ -685,8 +685,8 @@ internal sealed partial class DatasetScanBuilder
         // The reads still on their way when the walk fails are called off and awaited, none reading past it.
         Ahead<Planned, (List<(int First, int End)> Ranges, Indexes.GranuleGrid Grid)?> reading = new(KeysAhead, "dataset.read_ahead", cancellationToken);
         await using System.Runtime.CompilerServices.ConfiguredAsyncDisposable readingEnds = reading.ConfigureAwait(false);
-        await foreach (PositionedObject held in _version.WalkAsync(
-            Pruner(), _from, _to, read && _considers ? _metrics : null, cancellationToken, rollups is null ? null : rollups.Covers).ConfigureAwait(false))
+        await foreach (PositionedObject held in PlacedObjectsAsync(
+            read && _considers ? _metrics : null, cancellationToken, rollups is null ? null : rollups.Covers).ConfigureAwait(false))
         {
             ReadOnlyMemory<byte> first = default;
             if (keys is not null && KeyRefutes(keys, held, out first))
