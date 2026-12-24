@@ -1415,7 +1415,7 @@ internal sealed partial class DatasetScanBuilder
 
     /// <summary>The window through which the scan reads the sheets of <paramref name="columns"/> of its next objects, through their partitions' indexes.</summary>
     private SheetWindow SheetsAhead(VortexExpr filter, List<int> columns, bool whole, CancellationToken cancellationToken) => new SheetWindow(
-        _dataset, _version.Schema, filter, columns, _considers ? _metrics : null, _narrowing ??= Narrow, LocatesOf(filter, columns), SheetPaths(), whole, cancellationToken);
+        _dataset, _version.Schema, filter, columns, _considers ? _metrics : null, _narrowing ??= Narrow, LocatesOf(filter, columns), SheetPaths(), whole, ScanDegree, cancellationToken);
 
     /// <summary>
     /// Keeps the granules of the object <paramref name="held"/> a selected row may lie in, which its read takes alone: those

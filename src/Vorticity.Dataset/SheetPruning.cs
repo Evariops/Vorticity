@@ -161,7 +161,8 @@ internal static class SheetPruning
         Func<PositionedObject, bool> consulted, CancellationToken cancellationToken)
     {
         List<PositionedObject> kept = new List<PositionedObject>(objects.Count);
-        SheetWindow window = new SheetWindow(dataset, schema, filter, columns, metrics: null, narrowed: null, partitions: null, paths: null, whole: true, cancellationToken);
+        SheetWindow window = new SheetWindow(dataset, schema, filter, columns, metrics: null, narrowed: null, partitions: null, paths: null, whole: true,
+            dataset.Session.Options.MaxDegreeOfParallelism, cancellationToken);
         await using System.Runtime.CompilerServices.ConfiguredAsyncDisposable windowEnds = window.ConfigureAwait(false);
         for (int next = 0; next < objects.Count || window.Count > 0;)
         {

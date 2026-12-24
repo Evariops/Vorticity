@@ -19,6 +19,11 @@ namespace Vorticity.Dataset;
 /// A read begins as soon as one is taken. By sixteen objects at a time, each sixteen waited for the slowest read of the sixteen
 /// before. A walk whose caller may stop early (not <c>whole</c>) starts with <see cref="SmallReads.First"/> and reads one more
 /// ahead for each object it takes, so that a scan that ends at its first rows asks few sheets for nothing.
+/// <para>
+/// Over a store whose reads may be the work of the thread that asks for them, files the system holds in memory
+/// (<see cref="IO.CostProfile.AlwaysWaits"/>), each goes to a lane of the session's while one is free, within the scan's
+/// degree, and is the walk's own otherwise: one after the other, the walk read them all by itself.
+/// </para>
 /// </remarks>
 internal sealed class SheetWindow : IAsyncDisposable
 {
@@ -32,10 +37,14 @@ internal sealed class SheetWindow : IAsyncDisposable
     private readonly List<(int Field, string Key, PathClass Class)>? _paths;
     private readonly Ahead<PositionedObject, Found> _ahead;
 
+    // The reads that may run beside the walk at once, none over a store they wait on, and those that do now.
+    private readonly int _most;
+    private int _beside;
+
     internal SheetWindow(
         VortexDataset dataset, DatasetSchema schema, VortexExpr filter, List<int> columns, DatasetScanCounters? metrics,
         Action<PositionedObject, ulong[]>? narrowed, PartitionLocates? partitions, List<(int Field, string Key, PathClass Class)>? paths,
-        bool whole, CancellationToken cancellationToken)
+        bool whole, int degree, CancellationToken cancellationToken)
     {
         _dataset = dataset;
         _schema = schema;
@@ -46,6 +55,7 @@ internal sealed class SheetWindow : IAsyncDisposable
         _partitions = partitions;
         _paths = paths;
         int most = SmallReads.Of(dataset);
+        _most = dataset.Profile.AlwaysWaits ? 0 : degree - 1;
         _ahead = new Ahead<PositionedObject, Found>(whole ? most : SmallReads.First, most, "dataset.read_ahead", cancellationToken);
     }
 
@@ -56,20 +66,58 @@ internal sealed class SheetWindow : IAsyncDisposable
     internal bool HasRoom => _ahead.HasRoom;
 
     /// <summary>Begins the reads of <paramref name="held"/>, none when the scan does not consult it (<paramref name="consulted"/>), behind those begun before.</summary>
-    internal void Begin(in PositionedObject held, bool consulted) => _ahead.Begin(held, consulted ? ReadAsync(held, _ahead.Token) : default);
+    internal void Begin(in PositionedObject held, bool consulted) => _ahead.Begin(held, consulted ? BeginAsync(held) : default);
 
     /// <summary>The oldest object begun, and whether a row the filter selects may lie in it.</summary>
     internal async ValueTask<(PositionedObject Held, bool MayMatch)> NextAsync()
     {
         (PositionedObject held, Found found) = await _ahead.NextAsync().ConfigureAwait(false);
-        return (held, Judge(held, found));
+        return (held, Judge(held, found.Unread ? await ReadAsync(held, _ahead.Token).ConfigureAwait(false) : found));
     }
 
     /// <summary>Calls off the reads nobody took, and awaits them.</summary>
     public ValueTask DisposeAsync() => _ahead.DisposeAsync();
 
-    /// <summary>What the reads of an object found: the sheets of the columns asked, or where their values lie, and where those of the keys do.</summary>
-    private readonly record struct Found(ColumnSheet?[]? Sheets, IValueGranules?[]? Locates, ColumnLocate?[]? Paths);
+    /// <summary>
+    /// The reads of <paramref name="held"/>, beside the walk when they are a lane's work, the window holds an object already and
+    /// a lane is free; none leaves the walk for what this handle has read before.
+    /// </summary>
+    private ValueTask<Found> BeginAsync(in PositionedObject held)
+    {
+        Execution.LaneBudget lanes = _dataset.Session.Lanes;
+        return _ahead.Count > 0 && Volatile.Read(ref _beside) < _most && lanes.Held < lanes.Lanes && !_dataset.HoldsSheets(held.Entry, _columns)
+            ? new ValueTask<Found>(new Beside(this, held).FoundAsync(lanes))
+            : ReadAsync(held, _ahead.Token);
+    }
+
+    /// <summary>The reads of an object on a lane beside the walk, which makes them itself at its turn when none was free by then.</summary>
+    private sealed class Beside(SheetWindow window, PositionedObject held)
+    {
+        private Found _found = new Found(null, null, null, Unread: true);
+
+        /// <summary>What a lane's reads find, <see cref="Found.Unread"/> when every lane was taken before they began.</summary>
+        internal async Task<Found> FoundAsync(Execution.LaneBudget lanes)
+        {
+            Interlocked.Increment(ref window._beside);
+            try
+            {
+                await Task.WhenAll(Execution.Lanes.Start(lanes, 1, _ => ReadAsync())).ConfigureAwait(false);
+                return _found;
+            }
+            finally
+            {
+                Interlocked.Decrement(ref window._beside);
+            }
+        }
+
+        private async ValueTask ReadAsync() => _found = await window.ReadAsync(held, window._ahead.Token).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// What the reads of an object found: the sheets of the columns asked, or where their values lie, and where those of the
+    /// keys do; <paramref name="Unread"/> when the lane they were left to was not free.
+    /// </summary>
+    private readonly record struct Found(ColumnSheet?[]? Sheets, IValueGranules?[]? Locates, ColumnLocate?[]? Paths, bool Unread = false);
 
     private async ValueTask<Found> ReadAsync(PositionedObject held, CancellationToken cancellationToken)
     {

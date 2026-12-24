@@ -173,6 +173,13 @@ public sealed record CostProfile
     public long RequestBytes => Store.RequestBytes;
 
     /// <summary>
+    /// Whether a request to the store is a wait whoever asks, beside which others go out: a round trip of a millisecond or
+    /// more. The bytes a request under it asks for may lie in this machine's memory, a local disk's in the system's cache:
+    /// it is then the work of the thread that asks, and so is what is made of its bytes, longer than the read.
+    /// </summary>
+    internal bool AlwaysWaits => Store.Latency >= TimeSpan.FromMilliseconds(1);
+
+    /// <summary>
     /// The gap two ranges of one object are read across as one: a request's worth, rounded down to a power of two, 256 KiB at
     /// the remote tier; none in memory.
     /// </summary>

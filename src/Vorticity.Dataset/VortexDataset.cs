@@ -3907,6 +3907,30 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
     }
 
     /// <summary>
+    /// Whether this handle has read what tells of the values of columns <paramref name="fields"/> in the object
+    /// <paramref name="entry"/> names, where they lie when it keeps that index for each, else their sheets: asked again, they
+    /// are read from memory.
+    /// </summary>
+    internal bool HoldsSheets(ObjectEntry entry, List<int> fields)
+    {
+        if (entry.Contents is not { } contents)
+        {
+            return true;
+        }
+
+        bool lies = SheetPruning.Locates(entry, fields);
+        foreach (int field in fields)
+        {
+            if ((lies ? contents.LocateOf(field) : contents.SheetOf(field)) is { } region && !_synopses.Holds(entry.Uid, region.Offset))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
     /// Where the values of columns <paramref name="fields"/> of the object <paramref name="entry"/> names lie, granule by
     /// granule (spec D, 3), by their position in <paramref name="fields"/>: the regions its entry's table of contents names,
     /// read with no open of the object in one round trip, none once this handle read them. A column the object keeps no

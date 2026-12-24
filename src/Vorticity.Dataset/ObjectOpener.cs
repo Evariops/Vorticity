@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Aggregating;
+using Vorticity.IO;
 using Vorticity.Scanning;
 
 namespace Vorticity.Dataset;
@@ -29,6 +30,13 @@ namespace Vorticity.Dataset;
 /// of rows at a degree above one, whose objects were opened one after the other. Over 20 new objects behind a store at
 /// 200 ms, an aggregation on two lanes waited ten round trips, one an object and lane.
 /// </para>
+/// <para>
+/// An open that waits for nothing is no wait to have others beside: it is the work of the thread that asks for it, reading a
+/// file the system holds in memory and parsing its footer, a tenth of a millisecond. Over a store that may answer so
+/// (<see cref="CostProfile.AlwaysWaits"/>), the first such open is the last one ahead, and the lanes open the objects
+/// left as they come to them. One flow opened them all: a delete of one identifier among 160 objects took 17 ms on four
+/// lanes in place of 8 (2026-12-24).
+/// </para>
 /// </remarks>
 internal sealed class ObjectOpener : IAsyncDisposable
 {
@@ -37,6 +45,7 @@ internal sealed class ObjectOpener : IAsyncDisposable
     private readonly ScanCounters? _counters;
     private readonly CancellationToken _cancellationToken;
     private readonly long _wholeBytes;
+    private readonly bool _alwaysWaits;
     private readonly Lock _gate = new Lock();
     private readonly Dictionary<string, Opening> _opened = new Dictionary<string, Opening>(StringComparer.Ordinal);
 
@@ -52,13 +61,18 @@ internal sealed class ObjectOpener : IAsyncDisposable
     private HashSet<string>? _reached;
     private bool _ended;
 
-    private ObjectOpener(DatasetSnapshot version, QueryMemory.Reservation reserved, ScanCounters? counters, int most, long wholeBytes, CancellationToken cancellationToken)
+    // Whether an open of an object the handle did not hold ended as it began, over a store that may answer so.
+    private bool _answersAtOnce;
+
+    private ObjectOpener(
+        DatasetSnapshot version, QueryMemory.Reservation reserved, ScanCounters? counters, int most, CostProfile profile, CancellationToken cancellationToken)
     {
         _version = version;
         _reserved = reserved;
         _counters = counters;
         Most = most;
-        _wholeBytes = wholeBytes;
+        _wholeBytes = ObjectCache.WholeBytesUnder(profile);
+        _alwaysWaits = profile.AlwaysWaits;
         _cancellationToken = cancellationToken;
     }
 
@@ -105,13 +119,13 @@ internal sealed class ObjectOpener : IAsyncDisposable
             new QueryMemory.Reservation(held, AggregationEngine.ReadAheadTarget, owned: memory is null),
             counters,
             Math.Max(1, dataset.Session.Options.MaxConcurrentReads),
-            ObjectCache.WholeBytesUnder(dataset.Profile),
+            dataset.Profile,
             cancellationToken);
     }
 
     /// <summary>
     /// Starts the open of <paramref name="entry"/>, for a read of its rows or not (<paramref name="rows"/>); false when one is
-    /// under way already, or the opener has ended.
+    /// under way already, the store answers at once, or the opener has ended.
     /// </summary>
     internal bool Open(ObjectEntry entry, bool rows)
     {
@@ -234,7 +248,7 @@ internal sealed class ObjectOpener : IAsyncDisposable
             return;
         }
 
-        while (_next < planned.Count && (_opened.Count == 0 || (_opened.Count < Most && _holding < AggregationEngine.ReadAheadTarget)))
+        while (_next < planned.Count && !_answersAtOnce && (_opened.Count == 0 || (_opened.Count < Most && _holding < AggregationEngine.ReadAheadTarget)))
         {
             (ObjectEntry entry, bool rows) = planned[_next++];
             if (_reached?.Contains(entry.Key) != true)
@@ -244,17 +258,21 @@ internal sealed class ObjectOpener : IAsyncDisposable
         }
     }
 
-    /// <summary>Starts the open of <paramref name="entry"/> under the gate; false when one is under way already.</summary>
+    /// <summary>Starts the open of <paramref name="entry"/> under the gate; false when one is under way already, or the store answers at once.</summary>
     private bool StartLocked(ObjectEntry entry, bool rows)
     {
-        if (_opened.ContainsKey(entry.Key))
+        if (_answersAtOnce || _opened.ContainsKey(entry.Key))
         {
             return false;
         }
 
+        // An object the handle holds open is rented at once whatever its store.
+        bool asks = !_alwaysWaits && !_version.HoldsOpen(entry);
         long bytes = OpenedBytes(entry, rows ? _wholeBytes : 0);
-        _opened.Add(entry.Key, new Opening(RentAsync(entry, rows), bytes));
+        Task<ObjectLease> renting = RentAsync(entry, rows);
+        _opened.Add(entry.Key, new Opening(renting, bytes));
         _holding += bytes;
+        _answersAtOnce = asks && renting.IsCompletedSuccessfully;
         return true;
     }
 
