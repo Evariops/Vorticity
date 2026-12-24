@@ -48,6 +48,11 @@ internal static class DatasetRollups
             return 0;
         }
 
+        // The objects of the deepest level, in the order of their tree keys, and the runs of every rank over them, read again
+        // only once the level changed: a commit of a rank's rollups changes none of its objects.
+        List<PositionedObject> objects = [];
+        List<List<Run>> ranks = [];
+        (PageReference Root, int Level, DatasetSchema Schema)? read = null;
         int put = 0;
         for (int rank = 1; ; rank++)
         {
@@ -69,14 +74,20 @@ internal static class DatasetRollups
                 return put;
             }
 
-            // The objects of the deepest level, in the order of their tree keys, and the runs of every rank over them.
-            List<PositionedObject> objects = [];
-            await foreach (PositionedEntry walked in version.Levels[bottom].WalkAsync(version.Pages, 0, long.MaxValue, null, cancellationToken).ConfigureAwait(false))
+            if (read is not { } known || known.Root != roots.Item1 || known.Level != bottom || !ReferenceEquals(known.Schema, version.Schema))
             {
-                objects.Add(new PositionedObject(ObjectEntry.FromBytes(walked.Entry.Value), walked.FirstRow) { Level = bottom, TreeKey = walked.Entry.Key });
+                objects.Clear();
+                long row = 0;
+                await foreach ((TreeEntry walked, ObjectEntry entry) in version.EntriesAsync(bottom, cancellationToken).ConfigureAwait(false))
+                {
+                    objects.Add(new PositionedObject(entry, row) { Level = bottom, TreeKey = walked.Key });
+                    row += walked.Rows;
+                }
+
+                ranks = Ranks(objects, version.Schema.Cut, version.Header.Seed, fanout);
+                read = (roots.Item1, bottom, version.Schema);
             }
 
-            List<List<Run>> ranks = Ranks(objects, version.Schema.Cut, version.Header.Seed, fanout);
             if (rank > ranks.Count)
             {
                 return put;
