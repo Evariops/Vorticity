@@ -36,16 +36,17 @@ internal sealed class CommitObjectBuilder : IPageSink
     public int PageCount => _pages.Count;
 
     /// <summary>Copies a tree page in and returns the reference that names it.</summary>
-    public PageReference AddPage(ReadOnlySpan<byte> page)
+    public PageReference AddPage(ReadOnlySpan<byte> page) => Keep(page.ToArray());
+
+    PageReference IPageSink.WritePage(byte[] page) => Keep(page);
+
+    private PageReference Keep(byte[] page)
     {
-        byte[] held = page.ToArray();
-        PageReference reference = Append(held);
-        _pages.Add(held);
+        PageReference reference = Append(page);
+        _pages.Add(page);
         _pageReferences.Add(reference);
         return reference;
     }
-
-    PageReference IPageSink.WritePage(ReadOnlySpan<byte> page) => AddPage(page);
 
     /// <summary>The <paramref name="index"/>-th page added, and the reference that names it.</summary>
     public (PageReference Reference, byte[] Page) PageAt(int index) => (_pageReferences[index], _pages[index]);

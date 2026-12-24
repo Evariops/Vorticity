@@ -702,7 +702,7 @@ internal sealed record DatasetTree(PageReference Root, int Depth, long Entries, 
             ReadOnlyMemory<byte> bytes = await source.ReadPageAsync(reference, cancellationToken).ConfigureAwait(false);
             if (level == 1)
             {
-                return move(reference) ? Write(bytes.Span) : reference;
+                return move(reference) ? Write(bytes.ToArray()) : reference;
             }
 
             IReadOnlyList<InternalEntry> page = TreePage.ReadInternal(bytes);
@@ -718,11 +718,11 @@ internal sealed record DatasetTree(PageReference Root, int Depth, long Entries, 
             }
 
             return rewritten is not null ? Write(TreePage.WriteInternal(rewritten))
-                : move(reference) ? Write(bytes.Span)
+                : move(reference) ? Write(bytes.ToArray())
                 : reference;
         }
 
-        PageReference Write(ReadOnlySpan<byte> page)
+        PageReference Write(byte[] page)
         {
             moved++;
             return sink.WritePage(page);
