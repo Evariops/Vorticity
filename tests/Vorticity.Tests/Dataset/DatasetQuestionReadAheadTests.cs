@@ -224,6 +224,63 @@ public sealed partial class DatasetQuestionReadAheadTests
         }
     }
 
+    /// <summary>
+    /// A read in key order, whose merge needs the first rows of every object before it gives one, opens them ahead of the
+    /// merge, side by side; stopped at its first batch, it gives back those the merge did not take.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AReadInKeyOrderOpensItsObjectsAhead(bool descending)
+    {
+        (InFlightStore store, VortexDataset dataset, List<Row> rows) = await CreateAsync();
+        await using (dataset)
+        {
+            List<Row> read = await (descending ? dataset.Scan<Row>().OrderByDescending(r => r.Service) : dataset.Scan<Row>().OrderBy(r => r.Service))
+                .ToRecordsAsync(Ct).ToListAsync(Ct);
+
+            IEnumerable<string> services = rows.Select(r => r.Service).Order(StringComparer.Ordinal);
+            Assert.Equal(descending ? services.Reverse() : services, read.Select(r => r.Service));
+            Assert.Equal(rows.OrderBy(r => r.Sequence), read.OrderBy(r => r.Sequence));
+            Assert.True(store.MostInFlight > 2, $"{store.MostInFlight} reads of data objects in flight at most");
+            Assert.Equal(0, dataset.LeasedObjects);
+
+            await foreach (RecordBatch batch in dataset.ScanBuilder().InKeyOrder(nameof(Row.Service), descending).ExecuteAsync(Ct))
+            {
+                Assert.True(batch.RowCount > 0);
+                break;
+            }
+
+            Assert.Equal(0, dataset.LeasedObjects);
+        }
+    }
+
+    /// <summary>
+    /// The greatest of a float, whose NaN no bound tells of, so that every object is read, and the best rows of a filter, which
+    /// an object's bound may not be one of: the objects are read side by side after the first, and the rows are LINQ's.
+    /// </summary>
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public async Task ATopReadsItsObjectsSideBySide(bool filtered, bool descending)
+    {
+        (InFlightStore store, VortexDataset dataset, List<Row> rows) = await CreateAsync();
+        await using (dataset)
+        {
+            // Rarely true, so that the first objects set no edge that ends the walk.
+            Vorticity.Scan<Row> scan = filtered ? dataset.Scan<Row>().Where(r => r.Service == "svc-3") : dataset.Scan<Row>();
+            IEnumerable<Row> kept = filtered ? rows.Where(r => r.Service == "svc-3") : rows;
+            List<Best> top = await (descending ? scan.OrderByDescending(r => r.Measure) : scan.OrderBy(r => r.Measure))
+                .Select(r => (r.Sequence, r.Measure)).Take(60).As<Best>().ToRecordsAsync(Ct).ToListAsync(Ct);
+
+            Assert.Equal(
+                (descending ? kept.OrderByDescending(r => r.Measure) : kept.OrderBy(r => r.Measure)).Take(60).Select(r => new Best(r.Sequence, r.Measure)), top);
+            Assert.True(store.MostInFlight > 2, $"{store.MostInFlight} reads of data objects in flight at most");
+            Assert.Equal(0, dataset.LeasedObjects);
+        }
+    }
+
     private static async Task<(InFlightStore Store, VortexDataset Dataset, List<Row> Rows)> CreateAsync(VortexSession? session = null, bool encrypted = false)
     {
         InFlightStore store = new InFlightStore(new MemoryObjectStore());
@@ -269,4 +326,7 @@ public sealed partial class DatasetQuestionReadAheadTests
 
     [VortexRecord]
     public partial record struct ServiceCount(string Service, long Count);
+
+    [VortexRecord]
+    public partial record struct Best(long Sequence, double Measure);
 }

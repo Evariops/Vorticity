@@ -22,9 +22,10 @@ internal sealed partial class DatasetScanSource
     /// <summary>
     /// The places of the best <paramref name="keep"/> rows <paramref name="spec"/> keeps in the order of
     /// <paramref name="path"/> (spec G, 3): the objects from the best bound their summaries give the column, those they do
-    /// not bound first; read side by side under no filter, where the bounds of their granules' statistics rank rows of the
-    /// question (<see cref="SideBySideAsync"/>), in turn otherwise (<see cref="InTurnAsync"/>): a filter may leave out the
-    /// row that holds a granule's bound, and a float's NaN, which comes first descending, lies outside every bound.
+    /// not bound first; their statistics asked ahead of their granules under no filter, where the bounds of those rank rows
+    /// of the question (<see cref="SideBySideAsync"/>), each object read whole otherwise (<see cref="InTurnAsync"/>): a filter
+    /// may leave out the row that holds a granule's bound, and a float's NaN, which comes first descending, lies outside
+    /// every bound.
     /// </summary>
     public async ValueTask<long[]?> TopPositionsAsync(
         ScanSpec spec, string path, bool descending, long keep, ScanCounters metrics, CancellationToken cancellationToken)
@@ -53,7 +54,7 @@ internal sealed partial class DatasetScanSource
         }
         else
         {
-            await InTurnAsync(spec, path, field, descending, keep, stops, objects, top, metrics, cancellationToken).ConfigureAwait(false);
+            await InTurnAsync(spec, path, field, descending, keep, stops, null, objects, top, metrics, cancellationToken).ConfigureAwait(false);
         }
 
         return top.Places(cancellationToken);
@@ -64,7 +65,7 @@ internal sealed partial class DatasetScanSource
     /// side: their granules' statistics on the column numbered <paramref name="field"/> asked ahead, the best bounds among
     /// their granules a floor no row of the top falls below (<see cref="TopFloor"/>), the first object whose bound cannot
     /// reach it ending the walk, every one after being worse; then the granules that reach it read side by side, each under
-    /// the edge the top holds as it starts; then the objects whose statistics bound none of their granules, in turn, as
+    /// the edge the top holds as it starts; then the objects whose statistics bound none of their granules, as
     /// <see cref="InTurnAsync"/> reads them. Read in turn under the edge the objects before set, each object waited on its
     /// statistics and its granules after the one before: the 100 slowest of a month of requests, 55 objects, on 370 round
     /// trips.
@@ -139,81 +140,141 @@ internal sealed partial class DatasetScanSource
             runs.Count, reads,
             async (r, token) =>
             {
-                FilterLiteral? edge;
-                lock (gate)
-                {
-                    edge = top.Edge;
-                }
-
-                await FeedAsync(spec, runs[r], path, edge, descending, top, gate, metrics, token).ConfigureAwait(false);
+                await FeedAsync(spec, runs[r], path, EdgeOf(top, gate), descending, top, gate, metrics, token).ConfigureAwait(false);
             },
             cancellationToken).ConfigureAwait(false);
 
-        // The objects whose statistics bound none of their granules, whole, in turn under the edge the top holds then: the
-        // first whose bound cannot reach it, or the floor, ends them.
-        foreach ((PositionedObject held, RowRange rows, Granules? granules) in reached)
+        // The objects whose statistics bound none of their granules, whole, under the edge the top holds then: the first whose
+        // bound cannot reach it, or the floor, ends them. Their granules are not asked again.
+        List<(PositionedObject Held, FilterLiteral? Bound)> unbounded = [];
+        foreach ((PositionedObject held, _, Granules? granules) in reached)
         {
-            if (granules is not null)
+            if (granules is null)
             {
-                continue;
+                unbounded.Add((held, BoundOf(held, path, descending)));
             }
+        }
 
-            if (BoundOf(held, path, descending) is { } best
-                && ((top.Edge is { } edge && !Reaches(best, edge, descending)) || (floor.Literal is { } set && !Reaches(best, set, descending))))
-            {
-                break;
-            }
-
-            await FeedAsync(spec, rows, path, top.Edge, descending, top, null, metrics, cancellationToken).ConfigureAwait(false);
+        if (unbounded.Count > 0)
+        {
+            await InTurnAsync(spec, path, -1, descending, top.Keep, stops: true, floor.Literal, unbounded, top, metrics, cancellationToken).ConfigureAwait(false);
         }
     }
 
     /// <summary>
-    /// Gives <paramref name="top"/> the best rows of <paramref name="objects"/>, from the best, one after another: in an object
-    /// whose granules' statistics bound the column numbered <paramref name="field"/>, its best granules first, as many as hold
-    /// the rows kept; and once the top holds them, its last row a bound every read after takes in its filter, which the zone
-    /// maps and the statistics prune by. When <paramref name="stops"/>, the first object whose bound cannot reach it ends the
-    /// walk: every one after is worse.
+    /// Gives <paramref name="top"/> the best rows of <paramref name="objects"/>, from the best, each read whole
+    /// (<see cref="WholeAsync"/>) under the edge the top holds as it starts: the first alone, whose rows set an edge most
+    /// often, then twice as many at once each time the oldest is done, up to the reads in flight of a top. When
+    /// <paramref name="stops"/>, the first object whose bound cannot reach that edge, or <paramref name="floor"/> when one is
+    /// known, ends the walk: every one after is worse. Read one after another, a store's round trips an object, the ten
+    /// greatest of a float's column over 1,105 objects waited 23 seconds at 20 ms a request.
     /// </summary>
     private async ValueTask InTurnAsync(
-        ScanSpec spec, string path, int field, bool descending, long keep, bool stops, List<(PositionedObject Held, FilterLiteral? Bound)> objects,
-        TopKeep top, ScanCounters metrics, CancellationToken cancellationToken)
+        ScanSpec spec, string path, int field, bool descending, long keep, bool stops, FilterLiteral? floor,
+        List<(PositionedObject Held, FilterLiteral? Bound)> objects, TopKeep top, ScanCounters metrics, CancellationToken cancellationToken)
     {
         long from = spec.Rows?.Start ?? 0;
         long to = spec.Rows?.End ?? long.MaxValue;
-        foreach ((PositionedObject held, FilterLiteral? bound) in objects)
+        int reads = Math.Max(Math.Max(1, Session.Options.MaxDegreeOfParallelism), TopReads);
+        Lock gate = new Lock();
+
+        // A walk no bound ends reads every object: they are opened ahead, as many at once as the session reads.
+        List<(ObjectEntry Entry, bool Rows)> planned = [];
+        if (!stops)
         {
-            if (stops && top.Edge is { } reached && bound is { } best && !Reaches(best, reached, descending))
+            foreach ((PositionedObject held, _) in objects)
             {
-                break;
-            }
-
-            RowRange rows = RowsOf(held, from, to);
-            if (rows.IsEmpty)
-            {
-                continue;
-            }
-
-            if (top.Edge is null && field >= 0 && !held.Entry.HasDeletions && rows.Length == held.Entry.Rows
-                && await GranulesAsync(held, field, descending, cancellationToken).ConfigureAwait(false) is { } granules)
-            {
-                // The best granules first, as many as hold the rows kept; the others after, under the bound they set.
-                int wave = Wave(granules, keep);
-                foreach (RowRange run in Runs(held, granules.Stats, granules.Order.AsSpan(0, wave)))
+                if (!RowsOf(held, from, to).IsEmpty && !DatasetScanBuilder.ThroughMemo(held, spec.VariantKeys))
                 {
-                    await FeedAsync(spec, run, path, null, descending, top, null, metrics, cancellationToken).ConfigureAwait(false);
+                    planned.Add((held.Entry, true));
                 }
+            }
+        }
 
-                FilterLiteral? set = top.Edge;
-                foreach (RowRange run in Runs(held, granules.Stats, granules.Order.AsSpan(wave)))
+        OpenedAhead? opened = OpenAheadOf(spec, planned, metrics, cancellationToken);
+        try
+        {
+            // A failure calls off the objects still being read, and awaits them.
+            Ahead<PositionedObject, bool> reading = new(reads, "dataset.read_ahead", cancellationToken);
+            await using (reading.ConfigureAwait(false))
+            {
+                int next = 0;
+                for (int window = 1; ; window = Math.Min(reads, window * 2))
                 {
-                    await FeedAsync(spec, run, path, set, descending, top, null, metrics, cancellationToken).ConfigureAwait(false);
-                }
+                    while (next < objects.Count && reading.Count < window)
+                    {
+                        (PositionedObject held, FilterLiteral? bound) = objects[next++];
+                        if (stops && bound is { } best
+                            && ((EdgeOf(top, gate) is { } edge && !Reaches(best, edge, descending)) || (floor is { } least && !Reaches(best, least, descending))))
+                        {
+                            next = objects.Count;
+                            break;
+                        }
 
-                continue;
+                        RowRange rows = RowsOf(held, from, to);
+                        if (!rows.IsEmpty)
+                        {
+                            reading.Begin(held, WholeAsync(spec, held, rows, path, field, descending, keep, top, gate, metrics, reading.Token));
+                        }
+                    }
+
+                    if (reading.Count == 0)
+                    {
+                        break;
+                    }
+
+                    await reading.NextAsync().ConfigureAwait(false);
+                }
+            }
+        }
+        finally
+        {
+            if (opened is not null)
+            {
+                await opened.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Gives <paramref name="top"/> the rows <paramref name="rows"/> of <paramref name="held"/>, under the edge it holds, which
+    /// the zone maps and the statistics prune by; before it holds one, in an object whose granules' statistics bound the
+    /// column numbered <paramref name="field"/>, negative when none may, the best granules first, as many as hold the rows
+    /// kept, the others after under the edge they set.
+    /// </summary>
+    private async ValueTask<bool> WholeAsync(
+        ScanSpec spec, PositionedObject held, RowRange rows, string path, int field, bool descending, long keep,
+        TopKeep top, Lock gate, ScanCounters metrics, CancellationToken cancellationToken)
+    {
+        FilterLiteral? edge = EdgeOf(top, gate);
+        if (edge is null && field >= 0 && !held.Entry.HasDeletions && rows.Length == held.Entry.Rows
+            && await GranulesAsync(held, field, descending, cancellationToken).ConfigureAwait(false) is { } granules)
+        {
+            int wave = Wave(granules, keep);
+            foreach (RowRange run in Runs(held, granules.Stats, granules.Order.AsSpan(0, wave)))
+            {
+                await FeedAsync(spec, run, path, null, descending, top, gate, metrics, cancellationToken).ConfigureAwait(false);
             }
 
-            await FeedAsync(spec, rows, path, top.Edge, descending, top, null, metrics, cancellationToken).ConfigureAwait(false);
+            edge = EdgeOf(top, gate);
+            foreach (RowRange run in Runs(held, granules.Stats, granules.Order.AsSpan(wave)))
+            {
+                await FeedAsync(spec, run, path, edge, descending, top, gate, metrics, cancellationToken).ConfigureAwait(false);
+            }
+
+            return true;
+        }
+
+        await FeedAsync(spec, rows, path, edge, descending, top, gate, metrics, cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    /// <summary>The edge <paramref name="top"/> holds, which reads beside the caller's feed under <paramref name="gate"/>.</summary>
+    private static FilterLiteral? EdgeOf(TopKeep top, Lock gate)
+    {
+        lock (gate)
+        {
+            return top.Edge;
         }
     }
 

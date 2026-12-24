@@ -123,7 +123,18 @@ internal sealed partial class DatasetScanSource
             }
         }
 
-        if (planned.Count < 2 || ObjectOpener.Start(_dataset, _version, pass.Memory, metrics, cancellationToken) is not { } opener)
+        return OpenAheadOf(pass, planned, metrics, cancellationToken);
+    }
+
+    /// <summary>
+    /// Opens ahead the objects <paramref name="planned"/>, each once and in their order, for the scans of this question that
+    /// read them under <paramref name="pass"/>: null when they are fewer than two, the store costs no round trip, the memory
+    /// grants nothing, or another pass's opener runs.
+    /// </summary>
+    private OpenedAhead? OpenAheadOf(ScanSpec pass, List<(ObjectEntry Entry, bool Rows)> planned, ScanCounters metrics, CancellationToken cancellationToken)
+    {
+        if (planned.Count < 2 || Volatile.Read(ref _opener) is not null
+            || ObjectOpener.Start(_dataset, _version, pass.Memory, metrics, cancellationToken) is not { } opener)
         {
             return null;
         }
