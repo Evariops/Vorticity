@@ -23,7 +23,7 @@ namespace Vorticity.Arrays.Decoders.Compressed;
 /// and their lengths come from the metadata rather than from the wire, because slot children do
 /// not persist their own.
 /// </remarks>
-internal sealed class OnPairDecoder : ArrayDecoder
+internal sealed partial class OnPairDecoder : ArrayDecoder
 {
     /// <summary>The wire id.</summary>
     public const string Id = "vortex.onpair";
@@ -60,7 +60,6 @@ internal sealed class OnPairDecoder : ArrayDecoder
     /// <inheritdoc/>
     public override bool SelectsWithoutFullDecode => true;
 
-    // No pushed-down comparison here: a predicate on a column of this encoding reads its rows.
     // The writer tries the encoding on text among its candidates (OnPairPlan), with dictionaries
     // of at most 4,096 tokens; the reference implementation's run to 65,536.
 
@@ -150,51 +149,17 @@ internal sealed class OnPairDecoder : ArrayDecoder
         int codesLength = ArrayDecodeContext.CheckedLength(metadata.CodesLength, Id + " codes_len");
         bool fewCodes = selective && FewCodes(codesLength, length, wanted.Length, tokenCount);
         VortexBuffer dictionary = node.GetBuffer(0);
-        int dictionaryBytes = 0;
-
-        // The other kernels read every token through a table of them, which the dictionary's check, the table and
-        // the sweep of the dictionary for ASCII each cost a pass over the tokens: a range of a node bigger than its
-        // batch reads the table its first range built and kept, with the check's end and the sweep's verdict. What
-        // tells the node's table from another's is the key the context keeps it under, the segment and the node, which
-        // its recycling forgets; the tag, the tokens and the dictionary's length, only checks the shape is the same.
-        long tag = ((long)tokenCount << 32) | (uint)dictionary.Length;
         ReadOnlySpan<long> tokens = default;
         Block<long> built = default;
-        bool made = false;
         bool ascii = false;
-        if (!fewCodes && context.TryKeptTable(in node, tag, out tokens, out long facts))
+        if (!fewCodes)
         {
-            dictionaryBytes = (int)facts;
-            ascii = (facts & AsciiFact) != 0;
+            tokens = TokenTable(context, in node, dtype, metadata, dictOffsets, tokenCount, out ascii, out built);
         }
-        else if (!fewCodes || !context.IsNodeChecked(in node))
+        else if (!context.IsNodeChecked(in node))
         {
-            dictionaryBytes = ValidateDictionary(
-                dictOffsets, metadata.DictionaryOffsetsPType, tokenCount, dictionary);
+            ValidateDictionary(dictOffsets, metadata.DictionaryOffsetsPType, tokenCount, dictionary);
             context.MarkNodeChecked(in node);
-            if (!fewCodes)
-            {
-                built = Buffers.Blocks.Rent<long>(tokenCount);
-                try
-                {
-                    BuildTokenTable(dictOffsets.Values.Span, metadata.DictionaryOffsetsPType, tokenCount, built, dictionary.Length);
-                }
-                catch
-                {
-                    Buffers.Blocks.Return(built);
-                    throw;
-                }
-
-                tokens = built;
-                ascii = dtype.Kind == DTypeKind.Utf8
-                    && Ascii.IsValid(dictionary.Span[..Math.Min(dictionaryBytes, dictionary.Length)]);
-
-                // Kept for the node's next ranges when a reader names the node, before the decode can throw: the context
-                // owns it from here, and no decode of the node's children keeps a table that would push it out of its ring.
-                // A table not kept is ours, given back at the end; one a malformed row throws on is an array of the pool
-                // that no account counts, which the collector takes.
-                made = !context.KeepTable(in node, tag, (uint)dictionaryBytes | (ascii ? AsciiFact : 0), built);
-            }
         }
 
         // Child 1: the code stream, whose length the metadata carries. A range decodes only the
@@ -324,10 +289,7 @@ internal sealed class OnPairDecoder : ArrayDecoder
         }
 
         // A table built and not kept goes back.
-        if (made)
-        {
-            Buffers.Blocks.Return(built);
-        }
+        Buffers.Blocks.Return(built);
 
         int viewBytes = ArrayDecodeContext.CheckedMultiply(
             produced, CanonicalSupport.ViewSize, Id + " views");
@@ -370,6 +332,65 @@ internal sealed class OnPairDecoder : ArrayDecoder
         Span<VortexBuffer> single = stackalloc VortexBuffer[1];
         single[0] = heap;
         return context.Canonical.AddVarBinView(dtype, produced, validity, views, single);
+    }
+
+    /// <summary>
+    /// The start and size of every token of the node's dictionary (<see cref="BuildTokenTable"/>), its offsets checked: the
+    /// table a read of the node before kept, or one made here.
+    /// </summary>
+    /// <remarks>
+    /// The dictionary's check, the table and the sweep of the dictionary for ASCII each cost a pass over the tokens: a range
+    /// of a node bigger than its batch reads the table its first range built and kept, with the sweep's verdict. What tells
+    /// the node's table from another's is the key the context keeps it under, the segment and the node, which its recycling
+    /// forgets; the tag, the tokens and the dictionary's length, only checks the shape is the same.
+    /// </remarks>
+    /// <param name="context">The decode.</param>
+    /// <param name="node">The array.</param>
+    /// <param name="dtype">Its type: a text's dictionary is swept for ASCII.</param>
+    /// <param name="metadata">Its metadata, for the type of the dictionary's offsets.</param>
+    /// <param name="dictOffsets">The dictionary's offsets, one more than its tokens.</param>
+    /// <param name="tokenCount">The tokens.</param>
+    /// <param name="ascii">Whether the dictionary of a text is ASCII throughout.</param>
+    /// <param name="mine">The table when the context does not keep it, which the caller gives back; none otherwise.</param>
+    private static ReadOnlySpan<long> TokenTable(
+        ArrayDecodeContext context, scoped in ArrayNode node, DType dtype, OnPairMetadata metadata, scoped CanonicalNode dictOffsets,
+        int tokenCount, out bool ascii, out Block<long> mine)
+    {
+        mine = default;
+        VortexBuffer dictionary = node.GetBuffer(0);
+        long tag = ((long)tokenCount << 32) | (uint)dictionary.Length;
+        if (context.TryKeptTable(in node, tag, out ReadOnlySpan<long> kept, out long facts))
+        {
+            ascii = (facts & AsciiFact) != 0;
+            return kept;
+        }
+
+        int dictionaryBytes = ValidateDictionary(dictOffsets, metadata.DictionaryOffsetsPType, tokenCount, dictionary);
+        context.MarkNodeChecked(in node);
+        Block<long> built = Buffers.Blocks.Rent<long>(tokenCount);
+        try
+        {
+            BuildTokenTable(dictOffsets.Values.Span, metadata.DictionaryOffsetsPType, tokenCount, built, dictionary.Length);
+        }
+        catch
+        {
+            Buffers.Blocks.Return(built);
+            throw;
+        }
+
+        ascii = dtype.Kind == DTypeKind.Utf8
+            && Ascii.IsValid(dictionary.Span[..Math.Min(dictionaryBytes, dictionary.Length)]);
+
+        // Kept for the node's next ranges when a reader names the node, before the decode can throw: the context
+        // owns it from here, and no decode of the node's children keeps a table that would push it out of its ring.
+        // A table not kept is the caller's, given back at the end; one a malformed row throws on is an array of the pool
+        // that no account counts, which the collector takes.
+        if (!context.KeepTable(in node, tag, (uint)dictionaryBytes | (ascii ? AsciiFact : 0), built))
+        {
+            mine = built;
+        }
+
+        return built;
     }
 
     /// <summary>A take of fewer than one row in this many of the node's reads the parts of its rows alone.</summary>
