@@ -2932,8 +2932,8 @@ internal sealed class IndexWriter : IDisposable
     internal byte[]? Directory(long rowCount, FragmentBinding? fragment = null, List<(IndexEntry Entry, int Start, int Length)>? located = null)
     {
         // A file's key index, its variant paths and its columns' sheets and counts ride in the directory whatever the policy
-        // asks.
-        if (!Enabled && _preserved is not { Count: > 0 }
+        // asks; a fragment has one whatever it lists.
+        if (fragment is null && !Enabled && _preserved is not { Count: > 0 }
             && !_entries.Exists(static entry => entry.Kind is IndexKinds.KeyIndex or IndexKinds.Marks or IndexKinds.VariantPaths or IndexKinds.VariantDirectory
                 or IndexKinds.VariantBlocks or IndexKinds.ColumnSheet or IndexKinds.ColumnCounts or IndexKinds.ColumnSketches or IndexKinds.PathCounts))
         {

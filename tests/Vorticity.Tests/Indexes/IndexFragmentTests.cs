@@ -187,6 +187,24 @@ public sealed partial class IndexFragmentTests
     [VortexRecord]
     internal partial record struct Stamped(long Stamp, int Zone);
 
+    /// <summary>A policy that asks for no index builds a fragment that lists none, which a reader takes with the file and which changes no answer.</summary>
+    [Fact]
+    public async Task APolicyOfNoIndexBuildsAnEmptyFragment()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Decoders.EnsureRegistered();
+        byte[] data = await WriteAsync(Guid.NewGuid(), WritePolicy.None);
+        await using VortexFile plain = await OpenAsync(data);
+        IndexFragment fragment = await VortexFileIndexer.BuildFragmentAsync(plain, IndexPolicy.None, cancellationToken: ct);
+        Assert.Empty(fragment.Reports);
+
+        await using VortexFile file = await OpenAsync(data, fragment.Bytes);
+        IndexDirectory? directory = await file.ReadIndexDirectoryAsync(ct);
+        Assert.Null(Assert.Single(file.IndexFragmentRefusals));
+        Assert.Empty(directory?.Entries ?? []);
+        Assert.Equal(1, await file.ScanBuilder().Where(Expr.Eq(Expr.Field("id"), Expr.Literal(FilterLiteral.From(Id(9))))).CountAsync(ct));
+    }
+
     [Fact]
     public async Task ABloomFragmentOverABlockRangeFindsEveryKeyOfItsRange()
     {
