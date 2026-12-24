@@ -150,6 +150,52 @@ internal abstract class GroupKeys
     /// <returns>True when <paramref name="ranges"/> holds the answer, false when <paramref name="rowGroups"/> does.</returns>
     internal abstract bool Assign(CanonicalArena arena, ReadOnlySpan<int> nodes, int rows, ReadOnlySpan<ulong> selection, Block<int> rowGroups, GroupRanges ranges);
 
+    /// <summary>
+    /// Creates the groups <see cref="Assign"/> would of the selected rows of a batch, in the same order, for a question that
+    /// asks the group of no row: a block of codes is read no further than its dictionary's last entry with no group yet, and
+    /// not at all once every entry has one. False, nothing created, for a block of another form.
+    /// </summary>
+    internal virtual bool TryMeet(CanonicalArena arena, ReadOnlySpan<int> nodes, int rows, ReadOnlySpan<ulong> selection) => false;
+
+    /// <summary>
+    /// The next selected row of a block of codes whose code has no group yet, or, with <paramref name="nulls"/>, whose value
+    /// is null; -1 past the last.
+    /// </summary>
+    /// <param name="codes">The code of each row; a null row's says nothing.</param>
+    /// <param name="codeGroups">The group of each code, -1 for none yet.</param>
+    /// <param name="present">The rows' validity, empty when none is null.</param>
+    /// <param name="nulls">Whether the null has no group yet.</param>
+    /// <param name="selection">The rows selected, empty for all.</param>
+    /// <param name="start">The first row to read.</param>
+    /// <param name="rows">The rows of the block.</param>
+    private protected static int NextUnmet(
+        ReadOnlySpan<uint> codes, ReadOnlySpan<int> codeGroups, ReadOnlySpan<ulong> present, bool nulls, ReadOnlySpan<ulong> selection, int start, int rows)
+    {
+        if (present.IsEmpty && selection.IsEmpty)
+        {
+            for (int row = start; row < rows; row++)
+            {
+                if (codeGroups[(int)codes[row]] < 0)
+                {
+                    return row;
+                }
+            }
+
+            return -1;
+        }
+
+        RowCursor cursor = new RowCursor(selection, start, rows);
+        while (cursor.Next(out int row))
+        {
+            if (StorageValues.IsValid(present, row) ? codeGroups[(int)codes[row]] < 0 : nulls)
+            {
+                return row;
+            }
+        }
+
+        return -1;
+    }
+
     /// <summary>An empty index of the same kind, for another partition.</summary>
     internal abstract GroupKeys Fresh();
 
@@ -1198,6 +1244,37 @@ internal sealed class FixedKeys<TValue> : GroupKeys
 
         ReadOnlySpan<TValue> canonical = FixedReader.Values(arena, node, kind, ref _values, out ReadOnlySpan<ulong> validity);
         return AssignValues(canonical, validity, rows, selection, rowGroups, ranges);
+    }
+
+    internal override bool TryMeet(CanonicalArena arena, ReadOnlySpan<int> nodes, int rows, ReadOnlySpan<ulong> selection)
+    {
+        int node = nodes[0];
+        if (FixedReader.EncodingOf(arena, node, _shape.Kind) != ColumnEncoding.Dictionary)
+        {
+            return false;
+        }
+
+        Saw(ColumnEncoding.Dictionary);
+        int entries = EncodedForms.Dictionary(arena, node, out ReadOnlySpan<uint> codes);
+        ReadOnlySpan<TValue> dictionary = _entries.Of(arena, 0, entries, _shape.Kind, out ReadOnlySpan<ulong> valid);
+        ReadOnlySpan<ulong> present = ArenaWords.Validity(arena, node);
+        Span<int> codeGroups = CodeGroups(arena, entries, dictionary.Length);
+        int left = codeGroups.Count(-1);
+        int row = -1;
+        while ((left > 0 || (_null < 0 && !present.IsEmpty)) && (row = NextUnmet(codes, codeGroups, present, _null < 0, selection, row + 1, rows)) >= 0)
+        {
+            if (!StorageValues.IsValid(present, row))
+            {
+                NullGroup();
+                continue;
+            }
+
+            int code = (int)codes[row];
+            codeGroups[code] = StorageValues.IsValid(valid, code) ? Lookup(dictionary[code]) : NullGroup();
+            left--;
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -3119,6 +3196,37 @@ internal sealed class BytesKeys : GroupKeys
         }
 
         return false;
+    }
+
+    internal override bool TryMeet(CanonicalArena arena, ReadOnlySpan<int> nodes, int rows, ReadOnlySpan<ulong> selection)
+    {
+        int node = nodes[0];
+        if (EncodedForms.EncodingOf(arena, node) != ColumnEncoding.Dictionary)
+        {
+            return false;
+        }
+
+        Saw(ColumnEncoding.Dictionary);
+        int entries = EncodedForms.Dictionary(arena, node, out ReadOnlySpan<uint> codes);
+        BytesBlock dictionary = BytesBlock.Canonical(arena, entries, out ReadOnlySpan<ulong> valid);
+        ReadOnlySpan<ulong> present = ArenaWords.Validity(arena, node);
+        Span<int> codeGroups = CodeGroups(arena, entries, dictionary.Length);
+        int left = codeGroups.Count(-1);
+        int row = -1;
+        while ((left > 0 || (_null < 0 && !present.IsEmpty)) && (row = NextUnmet(codes, codeGroups, present, _null < 0, selection, row + 1, rows)) >= 0)
+        {
+            if (!StorageValues.IsValid(present, row))
+            {
+                NullGroup();
+                continue;
+            }
+
+            int code = (int)codes[row];
+            codeGroups[code] = StorageValues.IsValid(valid, code) ? Lookup(dictionary[code]) : NullGroup();
+            left--;
+        }
+
+        return true;
     }
 
     internal override GroupKeys Fresh() => new BytesKeys(_shape, _sorted);

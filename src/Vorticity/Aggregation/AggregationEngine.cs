@@ -3325,6 +3325,19 @@ internal sealed class AggregationPartition
             NumberDense();
         }
 
+        // A question of the keys alone asks the group of no row.
+        if (Slots.Length == 0 && _componentKeys is null && _streaming < 0 && Top is null && _core is null
+            && Keys.TryMeet(arena, _nodes.AsSpan(0, _keyCount), rows, selection))
+        {
+            _rowsFolded += rows;
+            if (!_foretold && _rowsFolded >= JudgedRows)
+            {
+                Foretell();
+            }
+
+            return;
+        }
+
         if (_rowGroups.Length < rows)
         {
             RentRowGroups(rows);

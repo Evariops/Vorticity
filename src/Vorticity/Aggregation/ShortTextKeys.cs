@@ -350,6 +350,52 @@ internal sealed class ShortTextKeys : GroupKeys
         return false;
     }
 
+    /// <summary>A block of codes whose values all fit a word, or the bytes'; no other, nor one that would turn the words into bytes, which <see cref="Assign"/> does.</summary>
+    internal override bool TryMeet(CanonicalArena arena, ReadOnlySpan<int> nodes, int rows, ReadOnlySpan<ulong> selection)
+    {
+        if (_words is not { } keys)
+        {
+            bool met = _bytes!.TryMeet(arena, nodes, rows, selection);
+            Count = _bytes.Count;
+            return met;
+        }
+
+        int node = nodes[0];
+        if (EncodedForms.EncodingOf(arena, node) != ColumnEncoding.Dictionary)
+        {
+            return false;
+        }
+
+        int entries = EncodedForms.Dictionary(arena, node, out ReadOnlySpan<uint> codes);
+        BytesBlock dictionary = BytesBlock.Canonical(arena, entries, out ReadOnlySpan<ulong> valid);
+        if (!AllShort(dictionary, valid))
+        {
+            return false;
+        }
+
+        Saw(ColumnEncoding.Dictionary);
+        ReadOnlySpan<ulong> present = ArenaWords.Validity(arena, node);
+        Span<int> codeGroups = CodeGroups(arena, entries, dictionary.Length);
+        int left = codeGroups.Count(-1);
+        int row = -1;
+        while ((left > 0 || (keys.NullNumber < 0 && !present.IsEmpty))
+            && (row = NextUnmet(codes, codeGroups, present, keys.NullNumber < 0, selection, row + 1, rows)) >= 0)
+        {
+            if (!StorageValues.IsValid(present, row))
+            {
+                keys.NullGroup();
+                continue;
+            }
+
+            int code = (int)codes[row];
+            codeGroups[code] = StorageValues.IsValid(valid, code) && dictionary.TryWord(code, out TextWord word) ? keys.Lookup(word) : keys.NullGroup();
+            left--;
+        }
+
+        Count = keys.Count;
+        return true;
+    }
+
     /// <summary>A run-end block with nulls among its runs, in canonical form row by row.</summary>
     private bool AssignPlain(CanonicalArena arena, ReadOnlySpan<int> nodes, int rows, ReadOnlySpan<ulong> selection, Block<int> rowGroups, GroupRanges ranges)
     {
