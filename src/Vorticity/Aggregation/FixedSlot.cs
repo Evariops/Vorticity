@@ -897,21 +897,6 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
             {
                 ReadOnlySpan<TValue> values = _values.Of(arena, input.Batch, node, _kind, out ReadOnlySpan<ulong> valid);
                 ReadOnlySpan<ulong> kept = _rows.And(input, input.Selection, valid);
-                if (_sets is not null)
-                {
-                    // The range's one set, taken once.
-                    RowCursor rows = new RowCursor(kept, start, end);
-                    DistinctValues<TValue> set = SetOf(group);
-                    long added = 0;
-                    while (rows.Next(out int row))
-                    {
-                        added += set.Add(values[row]) ? 1 : 0;
-                    }
-
-                    _counts[group] += added;
-                    return;
-                }
-
                 if (kept.IsEmpty)
                 {
                     for (; start < end; start += Chunk)
@@ -994,14 +979,7 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
             return;
         }
 
-        DistinctValues<TValue> set = SetOf(group);
-        long added = 0;
-        foreach (TValue value in values)
-        {
-            added += set.Add(value) ? 1 : 0;
-        }
-
-        _counts[group] += added;
+        _counts[group] += SetOf(group).AddMany(values);
     }
 
     /// <summary>Adds <paramref name="values"/> to a slot of one group: as bits while they weigh less than the set would, to the set otherwise; those that were new.</summary>
@@ -1018,13 +996,7 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
             }
         }
 
-        long added = 0;
-        foreach (TValue value in values)
-        {
-            added += set.Add(value) ? 1 : 0;
-        }
-
-        return added;
+        return set.AddMany(values);
     }
 
     /// <summary>

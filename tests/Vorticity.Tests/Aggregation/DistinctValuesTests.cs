@@ -95,6 +95,44 @@ public sealed partial class DistinctValuesTests
 
     // The values of a set come in the order of its slots, which is that of their hashes: taken into a set of few slots, they
     // would fall in one run, each walking the ones before it. The slots are made for them first.
+    /// <summary>
+    /// Values added many at a time, past the size of the slots from which each is asked for ahead and across its doublings, are
+    /// those added one at a time: the same new ones, the same count, the one of zero bits and every NaN once.
+    /// </summary>
+    [Fact]
+    public void ValuesAddedTogetherAreThoseAddedOneAtATime()
+    {
+        Random random = new Random(41);
+        Together(random, r => r.Next(12) == 0 ? 0L : r.NextInt64(-150_000, 150_000) * 7_919);
+        Together(random, r => r.Next(12) switch { 0 => 0.0, 1 => -0.0, 2 => double.NaN, 3 => -double.NaN, _ => r.Next(200_000) / 7.0 });
+        Together(random, r => r.Next(12) == 0 ? 0 : r.Next(-400_000, 400_000));
+        Together(random, r => r.Next(12) == 0 ? Int128.Zero : new Int128((ulong)r.Next(3), (ulong)r.Next(100_000)));
+    }
+
+    private static void Together<TValue>(Random random, Func<Random, TValue> next)
+        where TValue : unmanaged, IEquatable<TValue>
+    {
+        DistinctValues<TValue> alone = new DistinctValues<TValue>();
+        DistinctValues<TValue> together = new DistinctValues<TValue>();
+        for (int block = 0; block < 400; block++)
+        {
+            TValue[] values = [.. Enumerable.Range(0, random.Next(3) == 0 ? random.Next(20) : random.Next(3_000)).Select(_ => next(random))];
+            long added = 0;
+            foreach (TValue value in values)
+            {
+                added += alone.Add(value) ? 1 : 0;
+            }
+
+            Assert.Equal(added, together.AddMany(values));
+            Assert.Equal(alone.Count, together.Count);
+        }
+
+        Assert.Equal(alone.Footprint, together.Footprint);
+        Assert.True(together.Footprint >= 1 << 20, $"{together.Footprint} bytes of slots");
+        Assert.Equal(alone.HoldsZero, together.HoldsZero);
+        Assert.Equal(0, together.MergeAll(alone));
+    }
+
     [Fact]
     public void ASetTakesALargerOneIntoSlotsMadeForIt()
     {
