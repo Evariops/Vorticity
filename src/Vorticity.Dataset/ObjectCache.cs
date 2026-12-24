@@ -118,6 +118,9 @@ internal sealed class ObjectCache : IAsyncDisposable
         }
     }
 
+    /// <summary>The reads the session holds in flight at once, at least one: the opens a walk starts side by side.</summary>
+    internal int ReadsAtOnce => Math.Max(1, _session.Options.MaxConcurrentReads);
+
     /// <summary>
     /// The bytes of an object up to which a read of its rows opens it whole, where requests cost what
     /// <paramref name="profile"/> says: the tail an open reads, and the gap the profile reads two ranges across as one. A

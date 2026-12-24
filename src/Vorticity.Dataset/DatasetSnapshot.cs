@@ -68,6 +68,9 @@ internal sealed class DatasetSnapshot
     /// <summary>Where its tree pages are read from.</summary>
     internal CommitPageSource Pages { get; }
 
+    /// <summary>The objects a walk of it opens side by side, the most (<see cref="ObjectCache.ReadsAtOnce"/>).</summary>
+    internal int ReadsAtOnce => _objects.ReadsAtOnce;
+
     /// <summary>The rows of every object it holds.</summary>
     internal long RowCount => Levels.Rows;
 

@@ -283,7 +283,7 @@ internal sealed partial class DatasetScanBuilder
     /// Whether a column's summary bounds are bounds in the key order (see <see cref="SummaryBound"/>). An
     /// extension's, a timestamp's say, are its storage's, which the key order encodes it as.
     /// </summary>
-    private static bool HasKeyOrderBounds(DType dtype) => dtype.Kind switch
+    internal static bool HasKeyOrderBounds(DType dtype) => dtype.Kind switch
     {
         DTypeKind.Primitive => !dtype.PType.IsFloat(),
         DTypeKind.Bool or DTypeKind.Utf8 or DTypeKind.Binary => true,
