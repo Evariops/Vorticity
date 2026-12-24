@@ -459,7 +459,7 @@ internal sealed class FsstDecoder : ArrayDecoder
         CanonicalSupport.RequireIntegerPType(offsetsPType, Id + " codes_offsets");
         int offsetCount = ArrayDecodeContext.CheckedLength((ulong)length + 1, Id + " codes_offsets");
         DType offsetsType = context.Types.Primitive(offsetsPType, Nullability.NonNullable);
-        bool sparse = selective && (long)wanted.Length * SparseRows < length;
+        bool sparse = selective && length > OffsetPairs.WholeRows && (long)wanted.Length * SparseRows < length;
         Span<int> pairsStack = stackalloc int[StackRows];
         using Scratch<int> pairs = new Scratch<int>(sparse ? wanted.Length : 0, pairsStack);
         CanonicalNode codesOffsets;
