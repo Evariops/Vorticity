@@ -811,7 +811,7 @@ again with hardware intrinsics disabled and compares bit for bit
 | levels to validity | maximum definition level 1 | bit-packed runs copied as bitmaps with a shift, RLE runs filled by words, population count |
 | levels to offsets and validity | nesting | comparison masks per level, positions compressed out of them, prefix sums |
 | expand | dense values to the rows' slots | the core's: a word of 64 rows at a time, all valid a copy, all null nothing, a mixed one by `VPEXPAND` under AVX-512, a branch-free scatter otherwise |
-| delta decode | DELTA_BINARY_PACKED, the lengths of the delta byte arrays | unpack, add the minimum delta, an in-register prefix sum with a carried lane, wrapping |
+| delta decode | DELTA_BINARY_PACKED, the lengths of the delta byte arrays | each run of miniblocks of one width unpacked in one call, then the block summed in one: the minimum delta added, an in-register prefix sum, the sum of the values before added apart so that one add is the chain from a register to the next, wrapping |
 | delta encode | the same | deltas by a shifted subtraction, minimum and width by reductions and a leading-zero count |
 | stream split | BYTE_STREAM_SPLIT | 16 values a step for 2, 4 and 8 streams: byte interleaves (`PUNPCK`, `ZIP`) to decode, even bytes pulled from odd ones (`PACKUSWB` over a mask or a shift, `UZP`) to encode, at 25 GB/s and more either way |
 | ALP | FLOAT, DOUBLE | unpack, add the frame, convert (`VCVTQQ2PD` under AVX-512DQ), two multiplications never fused, exceptions patched |
