@@ -190,6 +190,89 @@ public sealed class FastLanesVectorTests
         }
     }
 
+    /// <summary>
+    /// No kernel loads a byte past the packed blocks nor stores one past its output: each ends where a page begins that
+    /// cannot be read or written, at every width of every element. A kernel that strays does not fail the test, it ends the
+    /// process.
+    /// </summary>
+    [Fact]
+    public unsafe void NoKernelTouchesAByteOutsideItsBlocks()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        using Fenced packed = new Fenced(2 * FastLanes.BlockSize * sizeof(ulong));
+        using Fenced output = new Fenced(2 * FastLanes.BlockSize * sizeof(ulong));
+        new Random(5).NextBytes(packed.Last(2 * FastLanes.BlockSize * sizeof(ulong)));
+        for (int bitWidth = 1; bitWidth <= 64; bitWidth++)
+        {
+            Touch<byte>(bitWidth, packed, output);
+            Touch<ushort>(bitWidth, packed, output);
+            Touch<uint>(bitWidth, packed, output);
+            Touch<ulong>(bitWidth, packed, output);
+        }
+    }
+
+    private static void Touch<T>(int bitWidth, Fenced packed, Fenced output)
+        where T : unmanaged, System.Numerics.IBinaryInteger<T>, System.Numerics.IUnsignedNumber<T>, System.Numerics.IMinMaxValue<T>
+    {
+        const int Blocks = 2;
+        int size = System.Runtime.CompilerServices.Unsafe.SizeOf<T>();
+        if (bitWidth > size * 8)
+        {
+            return;
+        }
+
+        ReadOnlySpan<T> words = MemoryMarshal.Cast<byte, T>(packed.Last(Blocks * FastLanes.BlockSize / 8 * bitWidth));
+        Span<T> values = MemoryMarshal.Cast<byte, T>(output.Last(Blocks * FastLanes.BlockSize * size));
+        FastLanes.UnpackBlocks(words, bitWidth, values, Blocks);
+        T last = values[^1];
+        FastLanes.UnpackBlocks(words, bitWidth, values, Blocks, T.One);
+        Assert.Equal(last + T.One, values[^1]);
+
+        Span<ulong> bits = MemoryMarshal.Cast<byte, ulong>(output.Last(Blocks * FastLanes.BlockWords * sizeof(ulong)));
+        FastLanes.InRange(words, bitWidth, last, T.Zero, bits, Blocks);
+        Assert.Equal(1UL, bits[^1] >> 63);
+        if (bitWidth < size * 8)
+        {
+            Span<T> gathered = MemoryMarshal.Cast<byte, T>(output.Last(size));
+            FastLanes.GatherRows(words, bitWidth, 0, [(Blocks * FastLanes.BlockSize) - 1], gathered);
+            Assert.Equal(last, gathered[0]);
+        }
+    }
+
+    /// <summary>Whole pages of memory, the page after them closed to reads and to writes.</summary>
+    private sealed unsafe class Fenced : IDisposable
+    {
+        private readonly byte* _first;
+        private readonly nuint _length;
+
+        internal Fenced(int bytes)
+        {
+            nuint page = (nuint)Environment.SystemPageSize;
+            _length = ((nuint)bytes + page - 1) / page * page;
+            _first = (byte*)Map(null, _length + page, protection: 3, flags: 0x22, file: -1, offset: 0);
+            Assert.NotEqual(-1, (nint)_first);
+            Assert.Equal(0, Protect(_first + _length, page, protection: 0));
+        }
+
+        /// <summary>The last <paramref name="bytes"/> before the closed page.</summary>
+        internal Span<byte> Last(int bytes) => new Span<byte>(_first + _length - bytes, bytes);
+
+        public void Dispose() => _ = Unmap(_first, _length + (nuint)Environment.SystemPageSize);
+
+        [DllImport("libc", EntryPoint = "mmap")]
+        private static extern void* Map(void* address, nuint length, int protection, int flags, int file, nint offset);
+
+        [DllImport("libc", EntryPoint = "mprotect")]
+        private static extern int Protect(void* address, nuint length, int protection);
+
+        [DllImport("libc", EntryPoint = "munmap")]
+        private static extern int Unmap(void* address, nuint length);
+    }
+
     private static void CompareBlocks<T>(int bitWidth, int elementBits)
         where T : unmanaged, System.Numerics.IBinaryInteger<T>, System.Numerics.IUnsignedNumber<T>, System.Numerics.IMinMaxValue<T>
     {

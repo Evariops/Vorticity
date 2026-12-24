@@ -174,6 +174,12 @@ internal static partial class FastLanes
     /// have no shift of their own: their 16-bit lanes are shifted, which brings bits of the neighbouring byte only above a
     /// whole row's width, where the mask clears them, and at the places the next word's bits take in the row across.
     /// </para>
+    /// <para>
+    /// Every load is a whole line, 128 bytes, and a block is <paramref name="bitWidth"/> of them. A block starts with the
+    /// load of its first line, and each step loads the line at <see cref="WordStep.Next"/>, the next word's; the last word
+    /// has no next, and its step loads its own line again, whose bits the row it ends does not take. So the loads of a block
+    /// end where the block does, and those of the last one where the packed bytes do, whatever comes after them.
+    /// </para>
     /// <para>A width equal to the element's packs a row as one word: no shift, no mask, no plan.</para>
     /// </remarks>
     /// <typeparam name="T">The unsigned element type.</typeparam>

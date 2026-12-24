@@ -518,11 +518,17 @@ internal static partial class FastLanes
     /// one where it lies.
     /// </summary>
     /// <remarks>
-    /// Measured on 64 columns of 12-bit values, a filter keeping a share of every block: at 51 rows
-    /// a block, the reads one by one take 45 % less time than the whole blocks, at 102 rows 23 %
-    /// less; at 154 the two tie; at 205 rows the whole blocks take 14 % less, at 256 rows 27 % less.
+    /// Measured on takes of rows at random of a million, a column at a time. At about 51 rows a block, the whole blocks take
+    /// 11.5 to 13.6 ns a row where the reads one by one take 15 to 19, with registers of 512 bits, and 15 to 20 where they
+    /// take 17 to 23 with registers of 128; at about 20 rows a block the two tie on both.
     /// </remarks>
-    internal const int WholeBlockRows = 128;
+    internal const int WholeBlockRows = 32;
+
+    /// <summary>
+    /// <see cref="WholeBlockRows"/> where a block unpacks through the scalar loop, a value at a time: a block wanted whole.
+    /// At half of its rows the loop takes twice what the reads one by one take.
+    /// </summary>
+    private const int ScalarWholeBlockRows = BlockSize;
 
     /// <summary>
     /// The values at <paramref name="wanted"/> rows of a run of packed blocks, each block read the
@@ -552,6 +558,7 @@ internal static partial class FastLanes
         ReadOnlySpan<int> rowOf = PackedRowTable(elementBits);
         ReadOnlySpan<int> laneOf = PackedLaneTable(elementBits);
         bool vectorized = Vectorizable<T>() && Vector128.IsHardwareAccelerated;
+        int enough = vectorized ? WholeBlockRows : ScalarWholeBlockRows;
         Span<T> scratch = stackalloc T[BlockSize];
 
         // One pass over the rows: whether a block is read whole is judged on the row a block's worth
@@ -563,7 +570,7 @@ internal static partial class FastLanes
             int block = (wanted[i] + offset) / BlockSize;
             int first = (block * BlockSize) - offset;
             ReadOnlySpan<T> source = packed.Slice(block * wordsPerBlock, wordsPerBlock);
-            int ahead = i + WholeBlockRows - 1;
+            int ahead = i + enough - 1;
             if (ahead < wanted.Length && (uint)(wanted[ahead] - first) < BlockSize)
             {
                 if (vectorized)
