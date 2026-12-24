@@ -3,10 +3,11 @@
 // With AVX-512 VBMI a dictionary of up to 128 values is looked up 64 rows a permute, the codes
 // narrowed to bytes; without it, up to 256 values are looked up 32 or 16 rows a step in tables of
 // sixteen, one to sixteen of them; past those, or past the last whole block, rows go one at a time.
-// So the cases straddle every edge -- 16, 32, 64, 128 and 256 values, blocks of 16, 32 and 64 rows --
-// at every code width, signed and not, with codes past the dictionary on valid rows (the first of
-// which must be reported) and on null rows (which must not be), near the dictionary's end and far
-// past it.
+// Answers none of which is unknown go by tables of a bit each instead, past 32 values, and with VBMI
+// up to 2,048. So the cases straddle every edge -- 16, 32, 64, 128, 256, 1,024 and 2,048 values,
+// blocks of 16, 32 and 64 rows -- with unknown answers and without, at every code width, signed and
+// not, with codes past the dictionary on valid rows (the first of which must be reported) and on
+// null rows (which must not be), near the dictionary's end and far past it.
 using System;
 using System.Buffers.Binary;
 
@@ -39,6 +40,12 @@ public sealed class CodeAnswersTests
     [InlineData(256)]
     [InlineData(257)]
     [InlineData(300)]
+    [InlineData(1_000)]
+    [InlineData(1_024)]
+    [InlineData(1_025)]
+    [InlineData(2_000)]
+    [InlineData(2_048)]
+    [InlineData(2_049)]
     public void EveryRowTakesTheAnswerItsCodeNames(int values)
     {
         Random random = new Random(values);
@@ -47,9 +54,9 @@ public sealed class CodeAnswersTests
             int reach = ptype is PType.I8 ? Math.Min(values, 128) : ptype is PType.U8 ? Math.Min(values, 256) : values;
             foreach (int rows in new[] { 0, 1, 15, 16, 31, 32, 33, 63, 64, 65, 200 })
             {
-                foreach (int offset in new[] { -1, 0, 5 })
+                foreach ((int offset, bool unknown) in new[] { (-1, true), (0, true), (5, true), (-1, false), (0, false), (5, false) })
                 {
-                    byte[] answers = Answers(random, values);
+                    byte[] answers = Answers(random, values, unknown);
                     byte[] codes = new byte[rows * ptype.ByteWidth()];
                     bool[] valid = Valid(random, rows, offset);
                     for (int i = 0; i < rows; i++)
@@ -67,7 +74,7 @@ public sealed class CodeAnswersTests
                     for (int i = 0; i < rows; i++)
                     {
                         byte expected = valid[i] ? answers[(int)Read(ptype, codes, i)] : Trilean.Unknown;
-                        Assert.True(expected == answer[i], $"{ptype} values={values} rows={rows} offset={offset}: row {i}");
+                        Assert.True(expected == answer[i], $"{ptype} values={values} rows={rows} offset={offset} unknown={unknown}: row {i}");
                     }
                 }
             }
@@ -89,6 +96,11 @@ public sealed class CodeAnswersTests
     [InlineData(PType.U8, 129, 200)]
     [InlineData(PType.U32, 250, 4096)]
     [InlineData(PType.U64, 256, 256)]
+    [InlineData(PType.U16, 1_000, 1_000)]
+    [InlineData(PType.U32, 1_024, 66_000)]
+    [InlineData(PType.U32, 2_000, 2_047)]
+    [InlineData(PType.I16, 2_048, -1)]
+    [InlineData(PType.I32, 300, int.MinValue)]
     internal void TheFirstValidRowPastTheDictionaryIsReported(PType ptype, int values, long outside)
     {
         foreach (int rows in new[] { 70, 130, 200 })
@@ -110,8 +122,11 @@ public sealed class CodeAnswersTests
             valid[rows - 1] = true;
 
             byte[] answer = new byte[rows];
-            int bad = CodeAnswers.Expand(Answers(random, values), codes, ptype, Bitmap(valid, 3), 3, allValid: false, answer);
-            Assert.Equal(badRow, bad);
+            foreach (bool unknown in new[] { true, false })
+            {
+                int bad = CodeAnswers.Expand(Answers(random, values, unknown), codes, ptype, Bitmap(valid, 3), 3, allValid: false, answer);
+                Assert.Equal(badRow, bad);
+            }
         }
     }
 
@@ -128,12 +143,13 @@ public sealed class CodeAnswersTests
         Assert.Equal(99, CodeAnswers.Expand([], codes, PType.U32, Bitmap(valid, 0), 0, allValid: false, answer));
     }
 
-    private static byte[] Answers(Random random, int values)
+    /// <summary>An answer a value, some unknown when <paramref name="unknown"/>: tables of a bit a value hold none that is.</summary>
+    private static byte[] Answers(Random random, int values, bool unknown)
     {
         byte[] answers = new byte[values];
         for (int i = 0; i < values; i++)
         {
-            answers[i] = (byte)random.Next(3);
+            answers[i] = (byte)random.Next(unknown ? 3 : 2);
         }
 
         return answers;
