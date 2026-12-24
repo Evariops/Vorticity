@@ -94,9 +94,9 @@ internal sealed class ChunkStatistics(WriteColumn column)
 
     /// <summary>
     /// Whether a page's bounds and counts are those of its distinct values: byte arrays, whose order
-    /// is their bytes', with no NaN to count and no box to grow from each value.
+    /// is their bytes', or which have none, with no NaN to count and no box to grow from each value.
     /// </summary>
-    internal bool BoundsByEntries => _box is null && _domain is StatisticsDomain.Binary or StatisticsDomain.Utf8;
+    internal bool BoundsByEntries => _box is null && _domain is StatisticsDomain.Binary or StatisticsDomain.Utf8 or StatisticsDomain.None;
 
     /// <summary>Adds a closed page: <paramref name="values"/> PLAIN values in <paramref name="plain"/>, and its entries without one.</summary>
     internal void AddPage(ReadOnlySpan<byte> plain, int values, int nulls)
@@ -118,6 +118,29 @@ internal sealed class ChunkStatistics(WriteColumn column)
         Span<byte> highScratch = stackalloc byte[8];
         Extremes(plain, values, lowScratch, highScratch, out ReadOnlySpan<byte> low, out ReadOnlySpan<byte> high, out long nans);
         _nans += nans;
+        Bound(low, high, nulls);
+    }
+
+    /// <summary>
+    /// Adds a closed page of dictionary codes, bounded by the entries it takes: those <paramref name="seen"/> marks with a 1,
+    /// one at least and whole words of marks, of the dictionary's PLAIN byte arrays <paramref name="entries"/>, entry i
+    /// between <paramref name="starts"/> i and i + 1.
+    /// </summary>
+    internal void AddEntries(ReadOnlySpan<byte> entries, ReadOnlySpan<int> starts, ReadOnlySpan<byte> seen, int nulls)
+    {
+        _nulls += nulls;
+        if (_domain == StatisticsDomain.None)
+        {
+            return;
+        }
+
+        EntryExtremes(entries, starts, seen, out ReadOnlySpan<byte> low, out ReadOnlySpan<byte> high);
+        Bound(low, high, nulls);
+    }
+
+    /// <summary>Notes a page's bounds, from its least and its greatest value, and widens the chunk's to them.</summary>
+    private void Bound(ReadOnlySpan<byte> low, ReadOnlySpan<byte> high, int nulls)
+    {
         int at = _bounds.WrittenCount;
         int minLength = Lower(low, out bool minExact);
         int maxLength = Upper(high, out bool maxExact);
@@ -314,6 +337,42 @@ internal sealed class ChunkStatistics(WriteColumn column)
             {
                 high = value;
                 highKey = key;
+            }
+        }
+    }
+
+    /// <summary>
+    /// <see cref="PrefixedExtremes"/> of the entries <paramref name="seen"/> marks, eight of its bytes looked at together.
+    /// </summary>
+    private static void EntryExtremes(ReadOnlySpan<byte> entries, ReadOnlySpan<int> starts, ReadOnlySpan<byte> seen, out ReadOnlySpan<byte> low, out ReadOnlySpan<byte> high)
+    {
+        low = default;
+        high = default;
+        ulong lowKey = 0;
+        ulong highKey = 0;
+        bool any = false;
+        for (int at = 0; at < seen.Length; at += sizeof(ulong))
+        {
+            for (ulong marks = BinaryPrimitives.ReadUInt64LittleEndian(seen[at..]); marks != 0; marks &= marks - 1)
+            {
+                int entry = at + (BitOperations.TrailingZeroCount(marks) >> 3);
+                int start = starts[entry] + sizeof(int);
+                int length = starts[entry + 1] - start;
+                ReadOnlySpan<byte> value = entries.Slice(start, length);
+                ulong key = start <= entries.Length - sizeof(ulong) ? WordPrefix(entries[start..], length) : Prefix(value);
+                if (!any || key < lowKey || (key == lowKey && Below(value, low)))
+                {
+                    low = value;
+                    lowKey = key;
+                }
+
+                if (!any || key > highKey || (key == highKey && Below(high, value)))
+                {
+                    high = value;
+                    highKey = key;
+                }
+
+                any = true;
             }
         }
     }

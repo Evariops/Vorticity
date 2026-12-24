@@ -1,4 +1,6 @@
 using System;
+using System.Buffers;
+using System.Buffers.Binary;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -291,6 +293,49 @@ public sealed class StatisticsTests : IDisposable
             (byte[] min, byte[] max) = Bounds(page, StatisticsDomain.Binary);
             Assert.Equal(sorted[0], min);
             Assert.Equal(sorted[^1], max);
+        }
+    }
+
+    [Fact]
+    public void BoundsAPageOfEntriesAsTheirValues()
+    {
+        // Dictionaries of every size about the eight marks looked at together, any of their entries taken.
+        Random random = new(23);
+        for (int trial = 0; trial < 600; trial++)
+        {
+            int count = random.Next(1, 150);
+            byte[][] entries = new byte[count][];
+            ArrayBufferWriter<byte> plain = new();
+            int[] starts = new int[count + 1];
+            for (int i = 0; i < count; i++)
+            {
+                entries[i] = new byte[random.Next(12)];
+                foreach (ref byte unit in entries[i].AsSpan())
+                {
+                    unit = (byte)(random.Next(3) * 127);
+                }
+
+                BinaryPrimitives.WriteInt32LittleEndian(plain.GetSpan(4), entries[i].Length);
+                plain.Advance(4);
+                plain.Write(entries[i]);
+                starts[i + 1] = plain.WrittenCount;
+            }
+
+            byte[] seen = new byte[(count + 7) & ~7];
+            seen[random.Next(count)] = 1;
+            for (int i = 0; i < count; i++)
+            {
+                seen[i] |= random.Next(1 + (trial % 9)) == 0 ? (byte)1 : (byte)0;
+            }
+
+            WriteColumn column = new() { Name = "v", Path = ["v"], Physical = PhysicalType.ByteArray, Conversion = ValueConversion.ByteArray, Domain = StatisticsDomain.Binary };
+            ChunkStatistics statistics = new(column);
+            statistics.AddEntries(plain.WrittenSpan, starts, seen, 3);
+            WrittenStatistics written = statistics.Close();
+            (byte[] min, byte[] max) = Bounds([.. entries.Where((_, i) => seen[i] == 1)], StatisticsDomain.Binary);
+            Assert.Equal(min, written.Min);
+            Assert.Equal(max, written.Max);
+            Assert.Equal(3, written.Nulls);
         }
     }
 
