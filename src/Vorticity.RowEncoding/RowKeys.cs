@@ -92,6 +92,28 @@ public sealed class RowKeys : IEncodedKeys
     public int Compare(int left, int right) => Row(left).SequenceCompareTo(Row(right));
 
     /// <summary>
+    /// Whether the rows come in ascending key order already, as rows written in the order of their time do: read until the
+    /// first that does not, which in rows that come in no order is among the first few.
+    /// </summary>
+    internal bool IsAscending()
+    {
+        KeyLead before = _rowCount == 0 ? default : Lead(0);
+        for (int row = 1; row < _rowCount; row++)
+        {
+            KeyLead lead = Lead(row);
+            int order = KeyLead.Compare(before, lead);
+            if (order > 0 || (order == 0 && Compare(row - 1, row) > 0))
+            {
+                return false;
+            }
+
+            before = lead;
+        }
+
+        return true;
+    }
+
+    /// <summary>
     /// Sorts <paramref name="indices"/> into ascending key order, which by construction is the
     /// tuple order the columns and their <see cref="RowSortField"/>s describe.
     /// </summary>

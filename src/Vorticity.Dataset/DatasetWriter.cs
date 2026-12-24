@@ -822,8 +822,9 @@ public sealed class DatasetWriter
 
     /// <summary>
     /// Writes the rows a partition holds as one object, sorted by the key when the dataset has one, and empties its store:
-    /// the keys encoded over every row, their places sorted, then the rows gathered in that order a batch at a time. The
-    /// object is written and not put yet, its writer released; null when the partition holds no row.
+    /// the keys encoded over every row, their places sorted, then the rows gathered in that order a batch at a time, or taken
+    /// as they lie when they came in it. The object is written and not put yet, its writer released; null when the partition
+    /// holds no row.
     /// </summary>
     private async ValueTask<ObjectOutput?> WriteObjectAsync(Part part, CancellationToken cancellationToken)
     {
@@ -856,14 +857,19 @@ public sealed class DatasetWriter
                     all.Dispose();
                 }
 
-                order = Blocks.Rent<int>(_account, rows);
-                Span<int> places = order;
-                for (int i = 0; i < rows; i++)
+                // Rows that come in the key's order keep no order of their own: each batch is a view of the store's, where
+                // it was a copy of every column gathered.
+                if (!keys.IsAscending())
                 {
-                    places[i] = i;
-                }
+                    order = Blocks.Rent<int>(_account, rows);
+                    Span<int> places = order;
+                    for (int i = 0; i < rows; i++)
+                    {
+                        places[i] = i;
+                    }
 
-                keys.SortStable(places);
+                    keys.SortStable(places);
+                }
             }
 
             output = _dataset.StartObjectUnder(
@@ -910,7 +916,8 @@ public sealed class DatasetWriter
             // when the dataset has no key (FinishAsync).
             completed = output;
             output = null;
-            completed.Keys = keys is null ? null : (keys.Row(order[0]).ToArray(), keys.Row(order[rows - 1]).ToArray());
+            OrderedRows ordered = new OrderedRows(keys!, order, 0);
+            completed.Keys = keys is null ? null : (ordered.KeyAt(0).ToArray(), ordered.KeyAt(rows - 1).ToArray());
             completed.Partition = keys is null && _partition is not null ? part.Partition : null;
             await VortexDataset.EndWritingAsync(completed, cancellationToken).ConfigureAwait(false);
         }
