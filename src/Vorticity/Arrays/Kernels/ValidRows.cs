@@ -173,7 +173,7 @@ internal static class ValidRows
         int bitOffset = mask.BitOffset;
         int next = 0;
         bool expands = Expands<T>();
-        bool permutes = !expands && Avx2.IsSupported && Unsafe.SizeOf<T>() is 4 or 8;
+        bool permutes = !expands && Avx2.IsSupported && Unsafe.SizeOf<T>() is 4 or 8 or 16;
         Compute.WordBytes spread = expands ? Compute.WordBytes.Create() : default;
         for (int row = 0; row < length; row += 64)
         {
@@ -238,10 +238,9 @@ internal static class ValidRows
         }
     }
 
-    /// <summary>Whether <typeparamref name="T"/>'s lanes expand in registers on this machine: a primitive's, of up to eight bytes.</summary>
+    /// <summary>Whether <typeparamref name="T"/>'s lanes expand in registers on this machine: one of the widths above.</summary>
     private static bool Expands<T>() =>
-        Compute.WordBytes.IsAccelerated && Unsafe.SizeOf<T>() <= sizeof(ulong)
-            && (Unsafe.SizeOf<T>() >= 4 ? Avx512F.IsSupported : Avx512Vbmi2.IsSupported);
+        Compute.WordBytes.IsAccelerated && (Unsafe.SizeOf<T>() >= 4 ? Avx512F.IsSupported : Avx512Vbmi2.IsSupported);
 
     /// <summary>
     /// One mixed word's rows by <c>vpexpand</c>: for each vector of rows, the next values loaded
@@ -251,7 +250,8 @@ internal static class ValidRows
     /// <returns>The next value after the word.</returns>
     /// <remarks>
     /// Eight rows a step for eight-byte values, sixteen for four, thirty-two for two, the whole word
-    /// for one: a load, an expand and a store, where the scatter writes each row. The expand runs
+    /// for one, and four for sixteen-byte ones, each two eight-byte lanes under its row's bit: a load, an
+    /// expand and a store, where the scatter writes each row. The expand runs
     /// from a register to a register; it is its form that writes memory that is slow on Zen 4.
     /// The caller has checked that 64 values can be read from <paramref name="next"/>, which covers
     /// every load of the word, each at most a vector past values the word takes.
@@ -261,6 +261,21 @@ internal static class ValidRows
         where T : unmanaged
     {
         ref T value = ref MemoryMarshal.GetReference(values);
+        if (Unsafe.SizeOf<T>() == 16)
+        {
+            Vector512<ulong> bit = Vector512.Create(1UL, 1, 2, 2, 4, 4, 8, 8);
+            for (int step = 0; step < 16; step++)
+            {
+                Vector512<ulong> held = Vector512.Create(word >> (4 * step)) & bit;
+                Vector512<ulong> dense = Vector512.LoadUnsafe(ref Unsafe.As<T, ulong>(ref Unsafe.Add(ref value, next)));
+                Avx512F.Expand(Vector512<ulong>.Zero, ~Vector512.Equals(held, Vector512<ulong>.Zero), dense)
+                    .StoreUnsafe(ref Unsafe.As<T, ulong>(ref Unsafe.Add(ref rows, 4 * step)));
+                next += BitOperations.PopCount((uint)(word >> (4 * step)) & 15);
+            }
+
+            return next;
+        }
+
         int lanes = Vector512<T>.Count;
         for (int group = 0; group < 64 / lanes; group++)
         {
@@ -281,7 +296,7 @@ internal static class ValidRows
     }
 
     /// <summary>
-    /// One mixed word's rows on AVX2, which has no <c>vpexpand</c>: eight rows of four bytes or four of eight a step, the
+    /// One mixed word's rows on AVX2, which has no <c>vpexpand</c>: eight rows of four bytes, four of eight or two of sixteen a step, the
     /// next values loaded whole and permuted onto the rows whose bits are set by an index vector the bits pick from a
     /// table, zero elsewhere, and the cursor moved on by the bits' count. A row at a time, the scatter took a word's every
     /// row.
@@ -294,9 +309,10 @@ internal static class ValidRows
     {
         ref uint value = ref Unsafe.As<T, uint>(ref MemoryMarshal.GetReference(values));
         ref uint target = ref Unsafe.As<T, uint>(ref rows);
-        int perStep = Unsafe.SizeOf<T>() == 4 ? 8 : 4;
+        int perStep = Vector256<byte>.Count / Unsafe.SizeOf<T>();
         int words = Unsafe.SizeOf<T>() / sizeof(uint);
-        ref int table = ref MemoryMarshal.GetArrayDataReference(Unsafe.SizeOf<T>() == 4 ? PermutationsOf4 : PermutationsOf8);
+        ref int table = ref MemoryMarshal.GetArrayDataReference(
+            Unsafe.SizeOf<T>() switch { 4 => PermutationsOf4, 8 => PermutationsOf8, _ => PermutationsOf16 });
         for (int step = 0; step < 64 / perStep; step++)
         {
             int bits = (int)(word >> (step * perStep)) & ((1 << perStep) - 1);
@@ -316,7 +332,10 @@ internal static class ValidRows
     /// <summary>For each nibble of four rows' bits, the indices of the two halves of the 8-byte value each row takes, -1 for a null row's.</summary>
     private static readonly int[] PermutationsOf8 = Permutations(4, 2);
 
-    private static int[] Permutations(int rows, int halves)
+    /// <summary>For each pair of two rows' bits, the indices of the four quarters of the 16-byte value each row takes, -1 for a null row's.</summary>
+    private static readonly int[] PermutationsOf16 = Permutations(2, 4);
+
+    private static int[] Permutations(int rows, int parts)
     {
         int[] table = new int[(1 << rows) * 8];
         for (int bits = 0; bits < 1 << rows; bits++)
@@ -325,9 +344,9 @@ internal static class ValidRows
             for (int row = 0; row < rows; row++)
             {
                 bool set = ((bits >> row) & 1) != 0;
-                for (int half = 0; half < halves; half++)
+                for (int part = 0; part < parts; part++)
                 {
-                    table[(bits * 8) + (row * halves) + half] = set ? (taken * halves) + half : -1;
+                    table[(bits * 8) + (row * parts) + part] = set ? (taken * parts) + part : -1;
                 }
 
                 taken += set ? 1 : 0;
@@ -360,7 +379,17 @@ internal static class ValidRows
             int bit = (int)(word >> k) & 1;
             // Past the last value by one at most, and then held to it: the sign of last - next.
             int at = next - (int)((uint)(last - next) >> 31);
-            Unsafe.Add(ref rows, k) = Unsafe.Add(ref value, at) & (T.Zero - T.CreateTruncating(bit));
+            if (Vector128.IsHardwareAccelerated && Unsafe.SizeOf<T>() == 16)
+            {
+                // One register, where the integer of this width is two halves masked and stored apart.
+                (Vector128.LoadUnsafe(ref Unsafe.As<T, long>(ref Unsafe.Add(ref value, at))) & Vector128.Create(-(long)bit))
+                    .StoreUnsafe(ref Unsafe.As<T, long>(ref Unsafe.Add(ref rows, k)));
+            }
+            else
+            {
+                Unsafe.Add(ref rows, k) = Unsafe.Add(ref value, at) & (T.Zero - T.CreateTruncating(bit));
+            }
+
             next += bit;
         }
 
