@@ -1679,6 +1679,7 @@ internal sealed class ShreddedVariant
         {
             shred.Ids.AsSpan().Fill(Unresolved);
             shred.Generation = _generation;
+            shred.NextId = 0;
         }
 
         return shred.Ids;
@@ -1690,7 +1691,7 @@ internal sealed class ShreddedVariant
         int id = shred.Ids[field];
         if (id == Unresolved)
         {
-            shred.Ids[field] = id = dictionary.Find(shred.Names[field]);
+            shred.Ids[field] = id = dictionary.FindFrom(shred.Names[field], ref shred.NextId);
         }
 
         return id;
@@ -2155,6 +2156,9 @@ internal sealed class ShreddedVariant
 
         /// <summary>The generation of metadata <see cref="Ids"/> was looked up in.</summary>
         internal int Generation = -1;
+
+        /// <summary>The id after the last one looked up in that metadata, where the next field's name is looked for first.</summary>
+        internal int NextId;
 
         /// <summary>An array's element.</summary>
         internal Shred? Element;

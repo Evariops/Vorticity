@@ -141,4 +141,19 @@ internal readonly ref struct VariantDictionary
 
         return -1;
     }
+
+    /// <summary>
+    /// <see cref="Find"/> for names asked in the order of a sorted dictionary, as an object's fields are written: the
+    /// string at <paramref name="next"/>, the one after the last found, is set against <paramref name="name"/> before the
+    /// others are searched. A row whose metadata names its own fields alone, as a log's does, holds each where it is
+    /// looked for first.
+    /// </summary>
+    /// <param name="name">The name.</param>
+    /// <param name="next">Where the name is looked for first; where to look for the one after it, on return.</param>
+    internal int FindFrom(ReadOnlySpan<byte> name, ref int next)
+    {
+        int id = Sorted && (uint)next < (uint)Count && this[next].SequenceEqual(name) ? next : Find(name);
+        next = id < 0 ? next : id + 1;
+        return id;
+    }
 }
