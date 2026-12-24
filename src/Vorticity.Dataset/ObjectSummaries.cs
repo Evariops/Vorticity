@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.IO.Hashing;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using Vorticity.Expressions;
 using Vorticity.Scanning;
 
@@ -253,7 +255,7 @@ internal sealed class ObjectSummaries : IEquatable<ObjectSummaries>
                 throw new CommitFormatException("A summarised column's path runs past its bytes.");
             }
 
-            string path = Encoding.UTF8.GetString(value.Slice(at, length));
+            string path = PathOf(value.Slice(at, length));
             at += length;
             if (at >= value.Length)
             {
@@ -293,6 +295,29 @@ internal sealed class ObjectSummaries : IEquatable<ObjectSummaries>
         }
 
         return count == 0 ? None : new ObjectSummaries(columns);
+    }
+
+    // The paths last read, by the hash of their bytes: the entries of a dataset summarise the same columns, and an entry kept
+    // its own copy of each path, 1.1 KB for 22 columns. Bounded by the places, each a path of LongestHeld bytes at most.
+    private const int LongestHeld = 256;
+    private static readonly string?[] s_paths = new string?[512];
+
+    /// <summary>The path <paramref name="utf8"/> encodes: the string an entry read before it holds, when it is still in its place.</summary>
+    private static string PathOf(ReadOnlySpan<byte> utf8)
+    {
+        ref string? place = ref s_paths[(int)(XxHash3.HashToUInt64(utf8) % (ulong)s_paths.Length)];
+        if (Volatile.Read(ref place) is { } held && Ascii.Equals(utf8, held))
+        {
+            return held;
+        }
+
+        string path = Encoding.UTF8.GetString(utf8);
+        if (utf8.Length <= LongestHeld)
+        {
+            Volatile.Write(ref place, path);
+        }
+
+        return path;
     }
 
     /// <summary>
