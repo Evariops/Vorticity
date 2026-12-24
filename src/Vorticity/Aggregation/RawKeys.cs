@@ -155,71 +155,60 @@ internal sealed class RawKeys<TWord> : GroupKeys
         _account = account ?? TableArrays.Uncounted;
     }
 
+    [SkipLocalsInit]
     internal override bool Assign(CanonicalArena arena, ReadOnlySpan<int> nodes, int rows, ReadOnlySpan<ulong> selection, Block<int> rowGroups, GroupRanges ranges)
     {
         ReadOnlySpan<TWord> words = Words(arena, nodes, rows);
-        bool hasLast = false;
-        TWord last = default;
-        int lastGroup = -1;
-        for (int start = 0; start < rows; start += Window)
+        if (_appending)
         {
-            int end = Math.Min(rows, start + Window);
-            if (!_appending)
+            LookUp(words, selection, 0, rows, rowGroups);
+            return false;
+        }
+
+        Span<int> left = stackalloc int[WordSlots.Window];
+        for (int start = 0; start < rows; start += WordSlots.Window)
+        {
+            int end = Math.Min(rows, start + WordSlots.Window);
+            if (WordSlots.Sparse(selection, start, end))
             {
-                Touch(words[start..end]);
+                LookUp(words, selection, start, end, rowGroups);
+                continue;
             }
 
-            RowCursor selected = new RowCursor(selection, start, end);
-            while (selected.Next(out int row))
+            // The rows left past their home slots, words of a chain and new ones, numbered in the rows' order.
+            ReadOnlySpan<TWord> window = words[start..end];
+            Span<int> groups = rowGroups.AsSpan(start, end - start);
+            if (WordSlots.FindAtHome<TWord, WordHash>(_slots, _keys, window, groups))
             {
-                // A row whose tuple is the row before's is a comparison of words.
-                TWord word = words[row];
-                if (!hasLast || !word.Equals(last))
+                foreach (int i in left[..WordSlots.Left(groups, selection, start, left)])
                 {
-                    last = word;
-                    lastGroup = Lookup(word);
-                    hasLast = true;
+                    groups[i] = Lookup(window[i]);
                 }
-
-                rowGroups[row] = lastGroup;
             }
         }
 
         return false;
     }
 
-    /// <summary>The rows whose home slots a window reads at once before their lookups.</summary>
-    private const int Window = 256;
-
-    // What the reads ahead found, kept so that they stay.
-    private uint _sink;
-
-    /// <summary>
-    /// Reads the home slot of each word of a window, with no branch on what it holds: the reads go out
-    /// together, and the lookups that follow find their slots' lines in cache, where each waited on its
-    /// own, its branch on the slot unknown until the line came.
-    /// </summary>
-    private void Touch(ReadOnlySpan<TWord> words)
+    /// <summary>The group of each selected row of [<paramref name="start"/>, <paramref name="end"/>), one at a time; a row whose tuple is the row before's is a comparison of words.</summary>
+    private void LookUp(ReadOnlySpan<TWord> words, ReadOnlySpan<ulong> selection, int start, int end, Block<int> rowGroups)
     {
-        Block<uint> slots = _slots;
-        int bits = System.Numerics.BitOperations.Log2((uint)slots.Length);
-        uint mask = (uint)slots.Length - 1;
-        ref uint first = ref slots.GetReference();
-        ref TWord keys = ref _keys.GetReference();
-        uint sink = 0;
-        foreach (TWord word in words)
+        RowCursor selected = new RowCursor(selection, start, end);
+        bool hasLast = false;
+        TWord last = default;
+        int lastGroup = -1;
+        while (selected.Next(out int row))
         {
-            // The slot at home, and when its bits agree, the word of its group: a word met before is
-            // compared without waiting on its group's word either.
-            uint top = (uint)(Hash(word) >> 32);
-            uint seen = Unsafe.Add(ref first, (nint)(top >> (32 - bits)));
-            uint agrees = (uint)-Unsafe.BitCast<bool, byte>((seen & ~mask) == (top << bits));
-            uint number = seen & mask & agrees;
-            uint group = number - Unsafe.BitCast<bool, byte>(number != 0);
-            sink ^= Unsafe.As<TWord, uint>(ref Unsafe.Add(ref keys, (nint)group));
-        }
+            TWord word = words[row];
+            if (!hasLast || !word.Equals(last))
+            {
+                last = word;
+                lastGroup = Lookup(word);
+                hasLast = true;
+            }
 
-        _sink ^= sink;
+            rowGroups[row] = lastGroup;
+        }
     }
 
     internal override GroupKeys Fresh() => new RawKeys<TWord>(_layout);
@@ -505,6 +494,13 @@ internal sealed class RawKeys<TWord> : GroupKeys
 
         UInt128 wide = Unsafe.BitCast<TWord, UInt128>(word);
         return (((ulong)wide * MergeHash.Seed) ^ (ulong)(wide >> 64)) * MergeHash.Seed;
+    }
+
+    /// <summary><see cref="Hash"/>, as the windows of rows read it (<see cref="WordSlots"/>).</summary>
+    private readonly struct WordHash : IWordHash<TWord>
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static ulong Of(TWord word) => Hash(word);
     }
 
     /// <summary>The words of a batch's rows: each column's bits shifted into their place, a half of the word at a time, and its nulls.</summary>

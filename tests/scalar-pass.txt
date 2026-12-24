@@ -27,6 +27,7 @@ Vorticity.Tests.Aggregation.GrowthKernelTests
 Vorticity.Tests.Aggregation.GrowthTests
 Vorticity.Tests.Aggregation.IndexedSumTests
 Vorticity.Tests.Aggregation.MaskedAccumulateTests
+Vorticity.Tests.Aggregation.PackedTableRowsTests
 Vorticity.Tests.Aggregation.SumKernelsTests
 Vorticity.Tests.Aggregation.WidenedSumTests
 Vorticity.Tests.Api.SinkContractTests
