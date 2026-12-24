@@ -101,33 +101,101 @@ public sealed partial class ShortDecimalTests
         }
     }
 
-    // A total alone where the statistics bound it below 2^63, in 128 bits where nothing does; a count beside it for a mean.
-    // Parquet's row groups say a decimal's bounds, the files this library writes in Vortex do not.
+    // A total alone, a count beside it for a mean: in 128 bits whatever the statistics say of the values.
     [Fact]
-    public async Task TheStatisticsChooseTheTotal()
+    public async Task ATotalIsKeptIn128Bits()
     {
         string path = await WriteParquetAsync(Trades());
         try
         {
             await using ParquetFile file = await VortexSession.Default.OpenParquetAsync(path, null, Ct);
-            ScanSource source = file.Source;
             RecordBinding binding = file.Scan<Trade>().Binding;
-            IAggregateNode price = Node(Aggregators.Sum<decimal>(Aggregators.Input(binding, (Probe<Trade> r) => r.Price)).Node);
-            Assert.IsType<FixedSlot<long, long, NarrowSignedTotal<long>, decimal>>(price.Create(source, meanRead: false));
-            Assert.IsType<FixedSlot<long, SumState<long>, NarrowSignedSum<long>, decimal>>(price.Create(source, meanRead: true));
-            Assert.IsType<FixedSlot<long, Int128, SignedTotal<long>, decimal>>(price.Create(null, meanRead: false));
+            IAggregateNode price = (IAggregateNode)Aggregators.Sum<decimal>(Aggregators.Input(binding, (Probe<Trade> r) => r.Price)).Node;
+            foreach (ScanSource? source in new[] { file.Source, null })
+            {
+                Assert.IsType<FixedSlot<long, Int128, SignedTotal<long>, decimal>>(price.Create(source, meanRead: false));
+                Assert.IsType<FixedSlot<long, SumState<Int128>, SignedSum<long>, decimal>>(price.Create(source, meanRead: true));
+            }
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
 
-            // Eighteen digits near their largest: forty thousand of them pass 64 bits.
-            IAggregateNode wide = Node(Aggregators.Sum<decimal>(Aggregators.Input(binding, (Probe<Trade> r) => r.Wide)).Node);
-            Assert.IsType<FixedSlot<long, Int128, SignedTotal<long>, decimal>>(wide.Create(source, meanRead: false));
+    /// <summary>
+    /// A file whose footer gives every column's largest price as one unit, the rows holding eighteen digits: the totals pass 64
+    /// bits though the bounds times the rows do not, and they are the rows' all the same, alone and by a key the statistics lie of too.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task StatisticsThatUnderstateTheValuesLeaveTheTotalsExact(int degree)
+    {
+        const long Unscaled = 987_654_321_012_345_678;
+        Priced[] rows = [.. Enumerable.Range(0, 40_000).Select(row => new Priced(row % 3, Unscaled / 100m))];
+        string path = Path.Combine(AppContext.BaseDirectory, "short-decimal", $"rows-{Environment.ProcessId}-{Guid.NewGuid():N}.parquet");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        await using (ParquetFileWriter writer = VortexSession.Default.CreateParquetWriter<Priced>(path, new ParquetWriteOptions { RowGroupRows = 16_384 }))
+        {
+            await writer.WriteAsync<Priced>(rows, Ct);
+            await writer.CompleteAsync(Ct);
+        }
+
+        try
+        {
+            byte[] bytes = await System.IO.File.ReadAllBytesAsync(path, Ct);
+            int footer = bytes.Length - 8 - System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(bytes.Length - 8));
+            int understated = Understate(bytes.AsSpan(footer, bytes.Length - 8 - footer), Unscaled);
+            Assert.True(understated >= 4, $"{understated} bounds found in the footer");
+            await System.IO.File.WriteAllBytesAsync(path, bytes, Ct);
+
+            await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = degree);
+            await using ParquetFile file = await session.OpenParquetAsync(path, null, Ct);
+            ColumnShape shape = Aggregators.Input(file.Scan<Priced>().Binding, (Probe<Priced> r) => r.Price);
+            Assert.True(file.Source.Statistics!.TryBounds(shape.Column.FieldPath, out _, out Vorticity.Expressions.FilterLiteral most));
+            Assert.Equal(1, (long)most.SignedValue);
+
+            Assert.Equal(rows.Sum(r => r.Price), await file.Scan<Priced>().SumAsync(r => r.Price, Ct));
+            List<decimal> byShop = await file.Scan<Priced>().GroupBy(r => r.Shop).Select(g => g.Sum(r => r.Price)).ToListAsync(Ct);
+            Assert.Equal(rows.GroupBy(r => r.Shop).Select(g => g.Sum(r => r.Price)).Order(), byShop.Order());
+            List<decimal> byPrice = await file.Scan<Priced>().GroupBy(r => r.Price).Select(g => g.Sum(r => r.Price)).ToListAsync(Ct);
+            Assert.Equal([rows.Sum(r => r.Price)], byPrice);
         }
         finally
         {
             System.IO.File.Delete(path);
         }
 
-        static IAggregateNode Node(SymNode node) => (IAggregateNode)node;
+        static int Understate(Span<byte> footer, long value)
+        {
+            // The value as either byte order writes it; its bounds, one unit in its place.
+            byte[] little = new byte[8];
+            byte[] big = new byte[8];
+            System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(little, value);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt64BigEndian(big, value);
+            int found = 0;
+            for (int i = 0; i + 8 <= footer.Length; i++)
+            {
+                Span<byte> at = footer.Slice(i, 8);
+                if (at.SequenceEqual(little))
+                {
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(at, 1);
+                    found++;
+                }
+                else if (at.SequenceEqual(big))
+                {
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt64BigEndian(at, 1);
+                    found++;
+                }
+            }
+
+            return found;
+        }
     }
+
+    [VortexRecord]
+    public partial record struct Priced(int Shop, [VortexColumn(Precision = 18, Scale = 2)] decimal Price);
 
     [Theory]
     [InlineData(1)]
