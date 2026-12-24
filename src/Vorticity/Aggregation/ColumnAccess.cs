@@ -71,6 +71,9 @@ internal sealed class ColumnShape
     /// <summary>The primitive type of a <see cref="StorageKind.Primitive"/> column; of a <see cref="StorageKind.ShortDecimal"/> one, the 64-bit integer its values are read as.</summary>
     internal PType PType { get; }
 
+    /// <summary>Whether a value is an integer of 64 bits at most as it is read: an integer's own, or the unscaled one of a decimal of so few digits.</summary>
+    internal bool Integral => Kind == StorageKind.ShortDecimal || (Kind == StorageKind.Primitive && PType.IsInteger());
+
     internal FieldExpr Field => Column.Field;
 
     internal string Path => Column.Field.Path;

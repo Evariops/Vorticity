@@ -367,14 +367,14 @@ internal sealed partial class ParquetScanSource(ParquetFile file) : StreamScanSo
     }
 
     /// <summary>
-    /// The least and the greatest value of an integer key over the file, from its row groups'
-    /// statistics: what lets a table of its groups number them by value, where a hashed one would
-    /// hold each key twice over. A bound need not be exact to bound; a value past one, which a
-    /// writer's wrong statistics would let through, goes to the hashed table.
+    /// The least and the greatest value over the file of an integer key, or of a decimal one read as its
+    /// unscaled integers, from its row groups' statistics: what lets a table of its groups number them
+    /// by value, where a hashed one would hold each key twice over. A bound need not be exact to bound;
+    /// a value past one, which a writer's wrong statistics would let through, goes to the hashed table.
     /// </summary>
     public Aggregating.KeyBounds? Bounds(Aggregating.ColumnShape key)
     {
-        if (key.Kind != Aggregating.StorageKind.Primitive || !Vorticity.Types.PTypeExtensions.IsInteger(key.PType) || key.Column.FieldPath.Length != 1
+        if (!key.Integral || key.Column.FieldPath.Length != 1
             || (uint)key.Column.FieldPath[0] >= (uint)file.Compiled.Fields.Length
             || Leaf(file.Compiled.Fields[key.Column.FieldPath[0]].Name) is not int leaf
             || !TryExtremes(leaf, exact: false, out FilterLiteral min, out FilterLiteral max)

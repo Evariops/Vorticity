@@ -5491,7 +5491,7 @@ internal static class AggregationEngine
         {
             sorted[k] = IsSorted(source, keys[k]);
             ColumnShape key = keys[k];
-            bounds[k] = key.Kind != StorageKind.Primitive || !key.PType.IsInteger() || key.Column.FieldPath.Length != 1 || key.Field is VariantFieldExpr
+            bounds[k] = !key.Integral || key.Column.FieldPath.Length != 1 || key.Field is VariantFieldExpr
                 ? null
                 : source.Statistics is { } known ? await known.BoundsAsync(key, cancellationToken).ConfigureAwait(false) : null;
         }
@@ -5514,13 +5514,13 @@ internal static class AggregationEngine
     }
 
     /// <summary>
-    /// The smallest and the largest value of an integer column of a key, as the source bounds them
-    /// without a read: a file's statistics, a dataset's summaries in hand; what bounds a table of its
-    /// groups (<see cref="FixedKeys{TValue}"/>).
+    /// The smallest and the largest value of an integer column of a key, or of a decimal one read as its
+    /// unscaled integers, as the source bounds them without a read: a file's statistics, a dataset's
+    /// summaries in hand; what bounds a table of its groups (<see cref="FixedKeys{TValue}"/>).
     /// </summary>
     /// <remarks>A variant's path has none: the variant column's statistics describe the column, not a path in it.</remarks>
     internal static KeyBounds? Bounds(ScanSource source, ColumnShape key) =>
-        key.Kind != StorageKind.Primitive || !key.PType.IsInteger() || key.Column.FieldPath.Length != 1 || key.Field is VariantFieldExpr ? null : source.Statistics?.Bounds(key);
+        !key.Integral || key.Column.FieldPath.Length != 1 || key.Field is VariantFieldExpr ? null : source.Statistics?.Bounds(key);
 
     /// <summary>The smallest and the largest value of an integer column of a key, when <paramref name="file"/>'s statistics hold them exactly.</summary>
     internal static KeyBounds? FileBounds(VortexFile file, ColumnShape key)

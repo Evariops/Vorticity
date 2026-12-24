@@ -260,6 +260,40 @@ public sealed partial class ShortDecimalTests
         }
     }
 
+    // The statistics bound a decimal key by its unscaled values, which number its groups in a table of them: the same
+    // groups as from the rows, on one lane and on several.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task TheStatisticsBoundADecimalKey(int degree)
+    {
+        Trade[] rows = Trades();
+        string path = await WriteParquetAsync(rows);
+        try
+        {
+            await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = degree);
+            await using ParquetFile file = await session.OpenParquetAsync(path, null, Ct);
+            ScanSource source = file.Source;
+            RecordBinding binding = file.Scan<Trade>().Binding;
+            ColumnShape tax = Aggregators.Input(binding, (Probe<Trade> r) => r.Tax);
+            KeyBounds? bounds = AggregationEngine.Bounds(source, tax);
+            Assert.Equal(new KeyBounds((long)(rows.Min(r => r.Tax) * 100), (long)(rows.Max(r => r.Tax) * 100)), bounds);
+
+            Dictionary<decimal, long> taxes = [];
+            await foreach (TaxCount count in file.Scan<Trade>().GroupBy(r => r.Tax).Select(g => (g.Key, g.Count())).As<TaxCount>().ToRecordsAsync(Ct))
+            {
+                taxes.Add(count.Tax, count.Rows);
+            }
+
+            Assert.Equal(rows.GroupBy(r => r.Tax).ToDictionary(g => g.Key, g => (long)g.Count()), taxes);
+            Assert.Equal(rows.Sum(r => r.Price), await file.Scan<Trade>().Where(r => r.Shop >= 0).SumAsync(r => r.Price, Ct));
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
     private static int Decimals(CanonicalArena arena, Int128[] values, bool[] valid, bool nullable, DecimalStorageType storage, byte precision)
     {
         int width = DecimalStorage.ByteWidth(storage);
