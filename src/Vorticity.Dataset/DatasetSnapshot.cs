@@ -22,14 +22,27 @@ internal sealed class DatasetSnapshot
     private ParsedPage?[]? _roots;
 
     internal DatasetSnapshot(
-        CommitObject commit, CommitPageSource pages, ObjectCache objects, DateTimeOffset knownAt, PathCosts costs, DatasetSchema? previous = null)
+        CommitObject commit, CommitPageSource pages, ObjectCache objects, DateTimeOffset knownAt, PathCosts costs, DatasetSnapshot? previous = null)
     {
         Costs = costs;
         Commit = commit;
         Header = commit.Header;
         Levels = DatasetLevels.Of(Header);
         Pages = pages;
-        Schema = DatasetSchema.Of(Header, previous);
+        Schema = DatasetSchema.Of(Header, previous?.Schema);
+
+        // What the version before decoded of a tree this one did not change: an append changes neither its rollups nor its
+        // partitions' indexes.
+        if (previous is not null && previous.Levels.Rollups.Root == Levels.Rollups.Root)
+        {
+            _rollups = Volatile.Read(ref previous._rollups);
+        }
+
+        if (previous is not null && previous.Levels.PartitionIndexes.Root == Levels.PartitionIndexes.Root)
+        {
+            _partitionIndexes = Volatile.Read(ref previous._partitionIndexes);
+        }
+
         _objects = objects;
         _knownAt = knownAt.UtcTicks;
     }
@@ -463,9 +476,9 @@ internal sealed class DatasetSnapshot
     private RollupEntry[]? _rollups;
 
     /// <summary>
-    /// The version's rollups, decoded, the highest rank first, then each level's in the order of their keys: decoded once a
-    /// version, which does not change, where each question a rollup may answer decoded every one again, two fifths of a count
-    /// by service over 370 rollups.
+    /// The version's rollups, decoded, the highest rank first, then each level's in the order of their keys: decoded once for
+    /// the versions a handle moves through that hold the same, where each question a rollup may answer decoded every one
+    /// again, two fifths of a count by service over 370 rollups.
     /// </summary>
     internal async ValueTask<RollupEntry[]> RollupsAsync(CancellationToken cancellationToken)
     {

@@ -5080,7 +5080,7 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
                 return;
             }
 
-            next ??= new DatasetSnapshot(commit, PagesOf(version, commit), _objects, knownAt, Costs, current.Schema);
+            next ??= new DatasetSnapshot(commit, PagesOf(version, commit), _objects, knownAt, Costs, current);
             if (ReferenceEquals(Interlocked.CompareExchange(ref _snapshot, next, current), current))
             {
                 return;
