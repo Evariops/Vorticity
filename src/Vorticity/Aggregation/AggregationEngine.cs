@@ -671,6 +671,7 @@ internal sealed class AggregationPlan
                 PType.F32 => new FixedKeys<float>(key, sorted, probeAhead: probeAhead, account: account, aheadBytes: aheadBytes),
                 _ => new FixedKeys<double>(key, sorted, probeAhead: probeAhead, account: account, aheadBytes: aheadBytes),
             },
+            StorageKind.ShortDecimal => new FixedKeys<long>(key, sorted, bounds, probeAhead, rows, account: account, aheadBytes: aheadBytes),
             StorageKind.Decimal => new FixedKeys<Int128>(key, sorted, probeAhead: probeAhead, account: account, aheadBytes: aheadBytes),
             StorageKind.Decimal256 => new FixedKeys<Vorticity.Types.Numerics.Int256>(key, sorted, probeAhead: probeAhead, account: account, aheadBytes: aheadBytes),
             StorageKind.Uuid => new FixedKeys<UInt128>(key, sorted, probeAhead: probeAhead, account: account, aheadBytes: aheadBytes),

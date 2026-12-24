@@ -20,7 +20,7 @@ public sealed class WidenedValuesTests
 
     private static readonly DTypeArena Types = new DTypeArena();
 
-    private static readonly DType Decimal = Types.Decimal(18, 2, Nullability.NonNullable);
+    private static readonly DType Decimal = Types.Decimal(28, 2, Nullability.NonNullable);
 
     // Every range of a batch reads the one widening of it, and the next batch widens its own values
     // even when they sit at the same node.
@@ -29,8 +29,8 @@ public sealed class WidenedValuesTests
     {
         long[] first = Values(start: 5, step: 3);
         long[] second = Values(start: -40, step: 7);
-        AggregateSlot<Int128> slot = new FixedSlot<Int128, SumState<Int128>, DecimalSum, Int128>(
-            StorageKind.Decimal, static s => s.Sum);
+        AggregateSlot<Int256> slot = new FixedSlot<Int128, SumState<WideSum>, WideDecimalSum, Int256>(
+            StorageKind.Decimal, static s => s.Sum.TryToInt256(out Int256 sum) ? sum : throw new OverflowException());
         slot.EnsureGroups(Ranges);
         CanonicalArena arena = new CanonicalArena();
         int node = Decimals(arena, first);
@@ -42,7 +42,7 @@ public sealed class WidenedValuesTests
 
         for (int g = 0; g < Ranges; g++)
         {
-            Assert.Equal(RangeSum(first, g) + RangeSum(second, g), slot.Result(g));
+            Assert.Equal(new Int256(RangeSum(first, g) + RangeSum(second, g)), slot.Result(g));
         }
     }
 
@@ -80,7 +80,7 @@ public sealed class WidenedValuesTests
         long[] second = [400, 300, 100, 200];
         uint[] codes = [0, 1, 2, 3, 3, 2, 1, 0];
         GroupKeys keys = new FixedKeys<Int128>(
-            new ColumnShape(new ColumnSym(Expr.Field("k"), VortexType.Decimal(18, 2), null, null, -1, [])),
+            new ColumnShape(new ColumnSym(Expr.Field("k"), VortexType.Decimal(28, 2), null, null, -1, [])),
             sorted: false);
         RetainingArena chunk = new RetainingArena();
         int dictionary = DecimalDictionary(chunk, first, codes);
@@ -146,7 +146,7 @@ public sealed class WidenedValuesTests
     {
         VortexBuffer buffer = arena.Allocate(values.Length * sizeof(long), sizeof(long), out Span<byte> bytes);
         values.AsSpan().CopyTo(MemoryMarshal.Cast<byte, long>(bytes));
-        return arena.AddDecimal(Decimal, values.Length, Validity.NonNullable, DecimalStorageType.I64, 18, 2, buffer);
+        return arena.AddDecimal(Decimal, values.Length, Validity.NonNullable, DecimalStorageType.I64, 28, 2, buffer);
     }
 
     private static int DecimalDictionary(CanonicalArena arena, long[] values, uint[] codes)

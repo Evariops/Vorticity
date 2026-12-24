@@ -2813,7 +2813,7 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         Block<TValue> keys = _keys;
         int nullGroup = _null;
         StorageKind kind = _shape.Kind;
-        if (kind == StorageKind.Primitive && store.Leaf is FixedStore leaf && leaf.Width == Unsafe.SizeOf<TValue>())
+        if (kind is StorageKind.Primitive or StorageKind.ShortDecimal && store.Leaf is FixedStore leaf && leaf.Width == Unsafe.SizeOf<TValue>())
         {
             // Into the values at once up to the null group, then one at a time from it: a call a value
             // took a group by's output six cycles a key (db-benchmark's q10, its tuples).
