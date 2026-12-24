@@ -65,6 +65,10 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
     private long _mergeTicks;
     private int[]? _numbers;
 
+    // Whether a range takes in the groups open before it, rather than they its own: a sorted key of one column, and states
+    // that merge alike whichever comes first.
+    private bool _absorbs;
+
     // The lanes the budget admitted for the ranges, and the blocks the zone maps settle: what the rest of
     // the rows need once a range refused its memory streams them on one lane (NarrowAsync).
     private int _admitted;
@@ -259,15 +263,16 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
                 // the ranges go, the rest of the rows streaming on one lane.
                 long merging = Stopwatch.GetTimestamp();
                 bool overdrawn;
-                if (_zones is not null && _partition!.Keys!.Count < range.Keys!.Count)
+                if ((_zones is not null || _absorbs) && _partition!.Keys!.Count < range.Keys!.Count)
                 {
                     // On a key its zones prove final, most of a range's groups are closed by the floor its own
                     // rows raise: the few groups left open go into the range, which becomes the partition,
                     // rather than every group of the range into them. On 4M rows of a key late by 2 500 at
                     // fourteen lanes, following put 31 ranges of 33 000 groups each into the open ones, in
-                    // series: 6.3 ms of 15.7.
+                    // series: 6.3 ms of 15.7. On a sorted key, every group of a range is closed but its last,
+                    // and one value is open before it.
                     AggregationPartition open = _partition;
-                    overdrawn = range.AbsorbPast(open, ref _numbers);
+                    overdrawn = _zones is not null ? range.AbsorbPast(open, ref _numbers) : range.AbsorbOpen(open, ref _numbers);
                     _partition = range;
                     _outcome?.LetChosen();
                     _outcome = new AggregationOutcome(_query.Plan, range.Slots, range.Keys, default) { Memory = _memory };
@@ -452,6 +457,8 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
         }
 
         _pass = pass;
+        _absorbs = _zones is null && plan.Keys.Length == 1 && !Array.Exists(
+            plan.Aggregates, static aggregate => aggregate.Kind is AggregateKind.Custom or AggregateKind.Quantile or AggregateKind.Distribution);
         _rangeRows = ranges;
         _admitted = lanes;
         _settling = settling;
@@ -516,6 +523,13 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
             }
 
             _closed[_closedCount++] = g;
+        }
+
+        if (partition.Front is >= 0 and int front && _closed.AsSpan(0, _closedCount).IndexOf(front) is > 0 and int place)
+        {
+            // The value open before a range that did not meet it, numbered after the range's: it goes out first.
+            _closed.AsSpan(0, place).CopyTo(_closed.AsSpan(1));
+            _closed[0] = front;
         }
 
         if (_zones is not null && _closedCount > 1)

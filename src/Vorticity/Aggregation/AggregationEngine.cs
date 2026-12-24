@@ -2588,6 +2588,9 @@ internal sealed class AggregationPartition
             LastValueGroup = groups.IndexOf(LastValueGroup);
         }
 
+        // Of the one value a stream keeps and the null, neither comes before the other.
+        Front = -1;
+
         if (carry)
         {
             Keys!.Carry(groups);
@@ -3624,6 +3627,35 @@ internal sealed class AggregationPartition
 
         return Overdrew();
     }
+
+    /// <summary>
+    /// <see cref="AbsorbPast"/> on a sorted key of one column, whose groups go out in the order of their rows:
+    /// <paramref name="earlier"/> holds the last value met and the null alone. A value this partition did not meet comes
+    /// before every one it did, and takes the last number: <see cref="Front"/> tells it.
+    /// </summary>
+    internal bool AbsorbOpen(AggregationPartition earlier, ref int[]? numbers)
+    {
+        bool overdraws = OverdrawFrom();
+        try
+        {
+            int before = Keys!.Count;
+            int[] map = MergeFrom(earlier, ref numbers, apart: null);
+            if (earlier.LastValueGroup is >= 0 and int open)
+            {
+                Front = map[open] >= before ? map[open] : -1;
+                LastValueGroup = LastValueGroup < 0 ? map[open] : LastValueGroup;
+            }
+        }
+        finally
+        {
+            OverdrawTo(overdraws);
+        }
+
+        return Overdrew();
+    }
+
+    /// <summary>The group that comes before every other of a sorted key, though its number does not (<see cref="AbsorbOpen"/>); -1 when the numbers tell.</summary>
+    internal int Front { get; private set; } = -1;
 
     /// <summary>The partition's arrays taken past the budget from now on; whether they were before.</summary>
     private bool OverdrawFrom()
