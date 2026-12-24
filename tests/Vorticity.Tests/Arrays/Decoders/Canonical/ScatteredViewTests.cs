@@ -2,8 +2,10 @@ using System;
 using System.Buffers.Binary;
 using System.Text;
 
+using Vorticity.Arrays;
 using Vorticity.Arrays.Decoders.Canonical;
 using Vorticity.Buffers;
+using Vorticity.Types;
 using Xunit;
 
 namespace Vorticity.Tests.Arrays.Decoders.Canonical;
@@ -102,6 +104,87 @@ public sealed class ScatteredViewTests
         views[(58 * CanonicalSupport.ViewSize) + 4] = 0xAC;
 
         Assert.Throws<VortexFormatException>(() => Validate(heap, views));
+    }
+
+    /// <summary>
+    /// A null's view is any bytes and is read by no pass: over values inline, in row order, past ASCII and scattered, nulls
+    /// of garbage views change nothing, and a valid row's fault beside them is refused as it is without them.
+    /// </summary>
+    [Theory]
+    [InlineData(8, 0, false)]
+    [InlineData(24, 0, false)]
+    [InlineData(24, 2, true)]
+    [InlineData(24, 1_000, false)]
+    [InlineData(24, 1_000, true)]
+    public void ANullsViewIsNeverRead(int valueBytes, int gap, bool wide)
+    {
+        Random random = new Random(valueBytes + gap);
+        foreach (int percent in new[] { 1, 10, 50, 99 })
+        {
+            foreach (int bitOffset in new[] { 0, 3 })
+            {
+                byte[] heap = Heap(valueBytes, gap, out byte[] views);
+                byte[] bits = new byte[(Views + bitOffset + 7) / 8];
+                bits.AsSpan().Fill(0xFF);
+                int held = 0;
+                for (int row = 0; row < Views; row++)
+                {
+                    // One row at least is valid, for the faults below.
+                    if (row != Views / 2 && random.Next(100) < percent)
+                    {
+                        bits[(bitOffset + row) >> 3] &= (byte)~(1 << ((bitOffset + row) & 7));
+                        random.NextBytes(views.AsSpan(row * CanonicalSupport.ViewSize, CanonicalSupport.ViewSize));
+                    }
+                    else
+                    {
+                        held = row;
+                    }
+                }
+
+                if (wide)
+                {
+                    Encoding.UTF8.GetBytes("é").CopyTo(heap, (held * (valueBytes + gap)) + 10);
+                }
+
+                Validate(heap, views, bits, bitOffset);
+
+                // A byte of a valid value that is not UTF-8, then its view past the buffers.
+                byte[] spoiled = (byte[])views.Clone();
+                if (valueBytes <= CanonicalSupport.MaxInlineViewLength)
+                {
+                    spoiled[(held * CanonicalSupport.ViewSize) + 4 + valueBytes - 1] = 0xFF;
+                }
+                else
+                {
+                    heap[(held * (valueBytes + gap)) + valueBytes - 1] = 0xFF;
+                }
+
+                Assert.Throws<VortexFormatException>(() => Validate(heap, spoiled, bits, bitOffset));
+                views.AsSpan(held * CanonicalSupport.ViewSize, CanonicalSupport.ViewSize).Fill(0x7F);
+                Assert.Throws<VortexFormatException>(() => Validate(heap, views, bits, bitOffset));
+            }
+        }
+    }
+
+    private static void Validate(byte[] heap, byte[] views, byte[] bits, int bitOffset)
+    {
+        CanonicalArena arena = new CanonicalArena();
+        VortexBuffer bitmap = arena.Allocate(bits.Length, 1, out Span<byte> held);
+        bits.CopyTo(held);
+        DTypeArena types = new DTypeArena();
+        ValidityMask mask = ValidityMask.From(arena, Validity.Bitmap(arena.AddBool(
+            types.Bool(Nullability.NonNullable), Views, Validity.NonNullable, bitmap, bitOffset)));
+        unsafe
+        {
+            fixed (byte* data = heap)
+            {
+                ReadOnlySpan<VortexBuffer> buffers = [VortexBuffer.FromPointer(data, heap.Length, 0)];
+                VarBinViewDecoder.ValidateViews(views, buffers, in mask, Views, requireUtf8: true);
+            }
+        }
+
+        // The mask views the arena's slab by its address, which nothing else keeps alive.
+        GC.KeepAlive(arena);
     }
 
     private static void Validate(byte[] heap, byte[] views)

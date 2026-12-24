@@ -164,22 +164,62 @@ internal sealed class VarBinViewDecoder : ArrayDecoder
 
     /// <summary>The validation itself, over the rows <paramref name="mask"/> says are valid.</summary>
     /// <remarks>
-    /// A column without nulls takes a pass that decides every view without a call and defers what a
-    /// view cannot decide alone: the bytes of inline values, the prefixes against their values, and
-    /// the span of each data buffer the values reference, which one vector sweep then finds to be
-    /// ASCII. A column that fails any of it, or has nulls, is validated view by view, which accepts
-    /// every valid UTF-8 value and names the row that is not.
+    /// One pass decides every view without a call and defers what a view cannot decide alone: the
+    /// bytes of inline values, the prefixes against their values, and the span of each data buffer
+    /// the values reference, which one vector sweep then finds to be ASCII. A column that fails any
+    /// of it is validated view by view, which accepts every valid UTF-8 value and names the row that
+    /// is not. A null's view says nothing and is passed over in every pass.
     /// </remarks>
     internal static void ValidateViews(
         ReadOnlySpan<byte> views, ReadOnlySpan<VortexBuffer> dataBuffers, in ValidityMask mask, int length, bool requireUtf8)
     {
-        if (mask.AllValid && dataBuffers.Length <= MaxSweptBuffers && Swept(views, dataBuffers, length, requireUtf8))
+        if (mask.AllInvalid)
+        {
+            return;
+        }
+
+        if (dataBuffers.Length <= MaxSweptBuffers
+            && (mask.AllValid
+                ? Swept<NoNulls>(views, dataBuffers, in mask, length, requireUtf8)
+                : Swept<SomeNulls>(views, dataBuffers, in mask, length, requireUtf8)))
         {
             return;
         }
 
         ValidateEach(views, dataBuffers, mask, length, requireUtf8);
     }
+
+    /// <summary>Whether a column has nulls: a type, so that the passes over one without them test for none.</summary>
+    private interface INulls
+    {
+        static abstract bool Any { get; }
+    }
+
+    private readonly struct NoNulls : INulls
+    {
+        public static bool Any => false;
+    }
+
+    private readonly struct SomeNulls : INulls
+    {
+        public static bool Any => true;
+    }
+
+    /// <summary>
+    /// The four views from <paramref name="view"/> with a null's, whose bit of <paramref name="held"/> is clear, read as
+    /// zeros: an empty inline value, which every test passes.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<byte> HeldView(ref byte view, uint held, int at) =>
+        Vector128.LoadUnsafe(ref view, (nuint)(at * CanonicalSupport.ViewSize))
+            & Vector128.LoadUnsafe(ref MemoryMarshal.GetReference(ZerosThenOnes), (nuint)(((held >> at) & 1) * 16));
+
+    /// <summary>A view's mask when it is null, then when it is not.</summary>
+    private static ReadOnlySpan<byte> ZerosThenOnes =>
+    [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    ];
 
     /// <summary>Data buffers whose referenced spans the sweeping pass tracks on the stack.</summary>
     private const int MaxSweptBuffers = 64;
@@ -193,7 +233,7 @@ internal sealed class VarBinViewDecoder : ArrayDecoder
     private const int SweptGapPerView = 160;
 
     /// <summary>
-    /// Every view of a column without nulls, bounds checked as it goes; true when every prefix
+    /// Every view of a column but its nulls', bounds checked as it goes; true when every prefix
     /// matched and, for Utf8, every inline value is ASCII and every referenced value UTF-8.
     /// </summary>
     /// <remarks>
@@ -202,7 +242,9 @@ internal sealed class VarBinViewDecoder : ArrayDecoder
     /// much longer than what they name, a window of a chunk whose values are shared or reordered,
     /// would have every batch sweep most of the buffer: their values are checked one by one.
     /// </remarks>
-    private static bool Swept(ReadOnlySpan<byte> views, ReadOnlySpan<VortexBuffer> dataBuffers, int length, bool requireUtf8)
+    private static bool Swept<TNulls>(
+        ReadOnlySpan<byte> views, ReadOnlySpan<VortexBuffer> dataBuffers, in ValidityMask mask, int length, bool requireUtf8)
+        where TNulls : struct, INulls
     {
         Span<uint> lowest = stackalloc uint[MaxSweptBuffers];
         Span<uint> highest = stackalloc uint[MaxSweptBuffers];
@@ -228,17 +270,41 @@ internal sealed class VarBinViewDecoder : ArrayDecoder
         uint high = 0;
         int i = 0;
         int scalarUntil = 0;
+
+        // The validity of the 64 rows from the last multiple of 64; four views are tried from a multiple of four only.
+        ulong held = ulong.MaxValue;
         while (i < length)
         {
+            if (TNulls.Any && (i & 63) == 0)
+            {
+                held = BitWords.Load(mask.Bits, mask.BitOffset + i);
+            }
+
             // Four views at a time while all four are inline: one maximum of their lengths decides
             // it, and their bytes join the gathered ones with no further look. Four that are not
             // go one by one before the next four are tried.
             if (i >= scalarUntil && i <= length - 4)
             {
-                Vector128<byte> a = Vector128.LoadUnsafe(ref view);
-                Vector128<byte> b = Vector128.LoadUnsafe(ref view, (nuint)CanonicalSupport.ViewSize);
-                Vector128<byte> c = Vector128.LoadUnsafe(ref view, (nuint)(2 * CanonicalSupport.ViewSize));
-                Vector128<byte> d = Vector128.LoadUnsafe(ref view, (nuint)(3 * CanonicalSupport.ViewSize));
+                Vector128<byte> a;
+                Vector128<byte> b;
+                Vector128<byte> c;
+                Vector128<byte> d;
+                if (TNulls.Any)
+                {
+                    uint four = (uint)(held >> (i & 63));
+                    a = HeldView(ref view, four, 0);
+                    b = HeldView(ref view, four, 1);
+                    c = HeldView(ref view, four, 2);
+                    d = HeldView(ref view, four, 3);
+                }
+                else
+                {
+                    a = Vector128.LoadUnsafe(ref view);
+                    b = Vector128.LoadUnsafe(ref view, (nuint)CanonicalSupport.ViewSize);
+                    c = Vector128.LoadUnsafe(ref view, (nuint)(2 * CanonicalSupport.ViewSize));
+                    d = Vector128.LoadUnsafe(ref view, (nuint)(3 * CanonicalSupport.ViewSize));
+                }
+
                 Vector128<uint> longest = Vector128.Max(
                     Vector128.Max(a.AsUInt32(), b.AsUInt32()), Vector128.Max(c.AsUInt32(), d.AsUInt32()));
                 if (longest.ToScalar() <= CanonicalSupport.MaxInlineViewLength)
@@ -250,6 +316,13 @@ internal sealed class VarBinViewDecoder : ArrayDecoder
                 }
 
                 scalarUntil = i + 4;
+            }
+
+            if (TNulls.Any && ((held >> (i & 63)) & 1) == 0)
+            {
+                i++;
+                view = ref Unsafe.Add(ref view, CanonicalSupport.ViewSize);
+                continue;
             }
 
             uint size = Unsafe.ReadUnaligned<uint>(ref view);
@@ -330,7 +403,7 @@ internal sealed class VarBinViewDecoder : ArrayDecoder
 
             // A span longer than the gap allowed to every view of the batch may be views scattered
             // over the buffer, or long values in row order: a sample of the views tells which.
-            if ((ulong)(highest[b] - lowest[b]) > (ulong)length * SweptGapPerView && Scattered(views, length, b))
+            if ((ulong)(highest[b] - lowest[b]) > (ulong)length * SweptGapPerView && Scattered(views, in mask, length, b))
             {
                 scattered |= 1UL << b;
                 continue;
@@ -349,8 +422,8 @@ internal sealed class VarBinViewDecoder : ArrayDecoder
             }
         }
 
-        return (wide == 0 || Bounded(views, dataBuffers, length, wide, highest))
-            && (scattered == 0 || ScatteredUtf8(views, dataBuffers, length, scattered));
+        return (wide == 0 || Bounded(views, dataBuffers, in mask, length, wide, highest))
+            && (scattered == 0 || ScatteredUtf8(views, dataBuffers, in mask, length, scattered));
     }
 
     /// <summary>
@@ -363,18 +436,21 @@ internal sealed class VarBinViewDecoder : ArrayDecoder
     /// past the span. Two bytes a view, where a check of each value cost a call: 17 ns a row of 24 bytes with one
     /// character past ASCII.
     /// </remarks>
-    private static bool Bounded(ReadOnlySpan<byte> views, ReadOnlySpan<VortexBuffer> dataBuffers, int length, ulong wide, ReadOnlySpan<uint> highest)
+    private static bool Bounded(
+        ReadOnlySpan<byte> views, ReadOnlySpan<VortexBuffer> dataBuffers, in ValidityMask mask, int length, ulong wide, ReadOnlySpan<uint> highest)
     {
         ref byte view = ref MemoryMarshal.GetReference(views);
+        bool allValid = mask.AllValid;
         for (int i = 0; i < length; i++, view = ref Unsafe.Add(ref view, CanonicalSupport.ViewSize))
         {
             uint size = Unsafe.ReadUnaligned<uint>(ref view);
-            if (size <= CanonicalSupport.MaxInlineViewLength)
+            if (size <= CanonicalSupport.MaxInlineViewLength || (!allValid && !mask.IsValid(i)))
             {
                 continue;
             }
 
-            // The sweep bounds checked every view: its buffer is one of the data buffers, and its value lies in its span.
+            // The sweep bounds checked every view but a null's: its buffer is one of the data buffers, and its value lies in
+            // its span.
             uint bufferIndex = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref view, 8));
             if ((wide & (1UL << (int)bufferIndex)) == 0)
             {
@@ -401,7 +477,7 @@ internal sealed class VarBinViewDecoder : ArrayDecoder
     /// more bytes unnamed between their values than a check of each value costs: what a sweep would
     /// pay for nothing. Only which way the values are checked rides on it.
     /// </summary>
-    private static bool Scattered(ReadOnlySpan<byte> views, int length, int buffer)
+    private static bool Scattered(ReadOnlySpan<byte> views, in ValidityMask mask, int length, int buffer)
     {
         uint low = uint.MaxValue;
         uint high = 0;
@@ -412,7 +488,8 @@ internal sealed class VarBinViewDecoder : ArrayDecoder
             ReadOnlySpan<byte> view = views.Slice(i * CanonicalSupport.ViewSize, CanonicalSupport.ViewSize);
             uint size = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(view);
             if (size <= CanonicalSupport.MaxInlineViewLength
-                || System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(view[8..12]) != (uint)buffer)
+                || System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(view[8..12]) != (uint)buffer
+                || !mask.IsValid(i))
             {
                 continue;
             }
@@ -431,13 +508,14 @@ internal sealed class VarBinViewDecoder : ArrayDecoder
     /// Whether every value the views name in the buffers of <paramref name="scattered"/> is UTF-8,
     /// checked value by value, ASCII first: the views were bounds checked by the sweep.
     /// </summary>
-    private static bool ScatteredUtf8(ReadOnlySpan<byte> views, ReadOnlySpan<VortexBuffer> dataBuffers, int length, ulong scattered)
+    private static bool ScatteredUtf8(
+        ReadOnlySpan<byte> views, ReadOnlySpan<VortexBuffer> dataBuffers, in ValidityMask mask, int length, ulong scattered)
     {
         for (int i = 0; i < length; i++)
         {
             ReadOnlySpan<byte> view = views.Slice(i * CanonicalSupport.ViewSize, CanonicalSupport.ViewSize);
             uint size = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(view);
-            if (size <= CanonicalSupport.MaxInlineViewLength)
+            if (size <= CanonicalSupport.MaxInlineViewLength || !mask.IsValid(i))
             {
                 continue;
             }
@@ -466,11 +544,6 @@ internal sealed class VarBinViewDecoder : ArrayDecoder
     private static void ValidateEach(
         ReadOnlySpan<byte> views, ReadOnlySpan<VortexBuffer> dataBuffers, in ValidityMask mask, int length, bool requireUtf8)
     {
-        if (mask.AllInvalid)
-        {
-            return;
-        }
-
         bool allValid = mask.AllValid;
         for (int i = 0; i < length; i++)
         {
