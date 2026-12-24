@@ -5127,6 +5127,16 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
     /// </summary>
     internal async ValueTask<WrittenObject?> CompleteAsync(ObjectOutput output, long firstRow, CancellationToken cancellationToken)
     {
+        await EndWritingAsync(output, cancellationToken).ConfigureAwait(false);
+        return await SealAsync(output, output.Writer.RowCount, firstRow, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Completes an object's writer and releases it, or gives the object up when that fails: what is left of it is its bytes,
+    /// which <see cref="SealAsync"/> puts, beside whatever its writer's owner writes next.
+    /// </summary>
+    internal static async ValueTask EndWritingAsync(ObjectOutput output, CancellationToken cancellationToken)
+    {
         try
         {
             // A writer that took no row is not completed: an object of no row is not put.
@@ -5136,7 +5146,6 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
             }
 
             await output.Writer.DisposeAsync().ConfigureAwait(false);
-            return await SealAsync(output, output.Writer.RowCount, firstRow, cancellationToken).ConfigureAwait(false);
         }
         catch
         {

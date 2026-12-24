@@ -6,7 +6,6 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.IO.Pipelines;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -215,53 +214,6 @@ public sealed partial class JobsTogetherTests
         internal ConcurrentQueue<CompactionResult> All { get; } = new ConcurrentQueue<CompactionResult>();
 
         public void Report(CompactionResult value) => All.Enqueue(value);
-    }
-
-    /// <summary>
-    /// A store that holds the first put of a data object, while <see cref="Holding"/>, until another is asked, and fails after
-    /// ten seconds when none is; that refuses the put of the data object numbered <see cref="Fails"/>; and that holds the next
-    /// commit until told.
-    /// </summary>
-    private sealed class PutsInPairs(IObjectStore inner) : ForwardingStore(inner)
-    {
-        private readonly TaskCompletionSource _second = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        private TaskCompletionSource? _commit;
-        private int _held;
-        private int _puts;
-
-        internal bool Holding { get; set; }
-
-        internal int Fails { get; set; }
-
-        internal TaskCompletionSource HoldCommits() => _commit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        public override async ValueTask<PutOutcome> PutAsync(string key, PipeReader content, long length, PutCondition condition, CancellationToken cancellationToken)
-        {
-            if (key.StartsWith("data/", StringComparison.Ordinal))
-            {
-                if (Fails > 0 && Interlocked.Increment(ref _puts) == Fails)
-                {
-                    TimeoutException refused = new TimeoutException("The store takes no more.");
-                    await content.CompleteAsync(refused);
-                    throw refused;
-                }
-
-                if (Holding && Interlocked.Increment(ref _held) == 1)
-                {
-                    await _second.Task.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
-                }
-                else if (Holding)
-                {
-                    _second.TrySetResult();
-                }
-            }
-            else if (_commit is { } held)
-            {
-                await held.Task.WaitAsync(cancellationToken);
-            }
-
-            return await Inner.PutAsync(key, content, length, condition, cancellationToken);
-        }
     }
 
     [VortexRecord]
