@@ -120,6 +120,57 @@ public sealed partial class ValueFunctionTests
         }
     }
 
+    /// <summary>
+    /// Rows five seconds apart and up to fifty out of order, whose hours and days come in runs of hundreds of rows that no
+    /// zone's bounds settle: grouped alone, beside another key and with nulls, filtered, counted and kept once, at one lane as
+    /// at four, against the same questions over the rows.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task AFunctionOfInstantsNearlyInOrderAnswersAsOverEachRow(int degree)
+    {
+        Reading[] rows = Readings(new DateTime(2026, 3, 28, 21, 13, 0, DateTimeKind.Utc), TimeSpan.FromSeconds(5));
+        string path = await WriteAsync(rows);
+        try
+        {
+            await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = degree);
+            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+            foreach (CalendarUnit unit in new[] { CalendarUnit.Minute, CalendarUnit.Hour, CalendarUnit.Day, CalendarUnit.Month })
+            {
+                List<UnitLevels> alone = await ListAsync(file.Scan<Reading>()
+                    .GroupBy(r => r.At.Truncate(unit)).OrderBy(g => g.Key)
+                    .Select(g => (g.Key, g.Count(), g.Sum(x => x.Level), g.Min(x => x.Level))).As<UnitLevels>());
+                Assert.Equal(
+                    rows.GroupBy(r => Truncate(r.At, unit)).OrderBy(g => g.Key).Select(g => new UnitLevels(g.Key, g.Count(), g.Sum(r => (long)r.Level), g.Min(r => r.Level))),
+                    alone.Select(g => g with { Start = new DateTime(g.Start.Ticks) }));
+
+                List<UnitStation> beside = await ListAsync(file.Scan<Reading>()
+                    .GroupBy(r => (r.At.Truncate(unit), r.Station)).OrderBy(g => g.Key.Item1).ThenBy(g => g.Key.Item2)
+                    .Select(g => (g.Key.Item1, g.Key.Item2, g.Count())).As<UnitStation>());
+                Assert.Equal(
+                    rows.GroupBy(r => (Start: Truncate(r.At, unit), r.Station)).OrderBy(g => g.Key.Start).ThenBy(g => g.Key.Station, StringComparer.Ordinal)
+                        .Select(g => new UnitStation(g.Key.Start, g.Key.Station, g.Count())),
+                    beside.Select(g => g with { Start = new DateTime(g.Start.Ticks) }));
+
+                DateTime middle = Truncate(rows[rows.Length / 2].At, unit);
+                Assert.Equal(
+                    rows.Where(r => Truncate(r.At, unit) == middle && r.Level > 0).Sum(r => (long)r.Level),
+                    await file.Scan<Reading>().Where(r => r.At.Truncate(unit) == middle & r.Level > 0).SumAsync(r => r.Level, Ct));
+                Assert.Equal(
+                    rows.Select(r => InZone(r.At, unit, Paris)).Distinct().Order(),
+                    (await file.Scan<Reading>().Select(r => r.At.Truncate(unit, Paris)).Distinct().ToListAsync(Ct)).Select(t => t.Ticks).Order());
+                Assert.Equal(
+                    rows.Select(r => r.Seen is { } seen ? Truncate(seen, unit).Ticks : (long?)null),
+                    (await file.Scan<Reading>().Select(r => r.Seen.Truncate(unit)).ToListAsync(Ct)).Select(t => t?.Ticks));
+            }
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
     [Fact]
     public async Task AZonesCalendarHoldsItsTransitions()
     {
@@ -379,20 +430,168 @@ public sealed partial class ValueFunctionTests
         {
             foreach (long[] values in blocks)
             {
-                Vorticity.Arrays.CanonicalArena arena = new Vorticity.Arrays.CanonicalArena();
-                Vorticity.Buffers.VortexBuffer buffer = arena.Allocate(values.Length * sizeof(long), sizeof(long), out Span<byte> bytes);
-                values.AsSpan().CopyTo(System.Runtime.InteropServices.MemoryMarshal.Cast<byte, long>(bytes));
-                int column = arena.AddPrimitive(dtype, values.Length, Vorticity.Arrays.Validity.NonNullable, PType.I64, buffer);
-                ReadOnlySpan<long> mapped = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, long>(arena.GetNode(function.Apply(arena, column)).Values.Span);
-                for (int i = 0; i < values.Length; i++)
+                foreach (bool plain in (bool[])[false, true])
                 {
-                    Assert.True(Image(function, values[i]) == mapped[i], $"{function.Text} sends {values[i]} to {mapped[i]} in a block, {Image(function, values[i])} alone");
+                    long[] mapped = Mapped(function, dtype, values, plain, out _);
+                    for (int i = 0; i < values.Length; i++)
+                    {
+                        Assert.True(Image(function, values[i]) == mapped[i], $"{function.Text} sends {values[i]} to {mapped[i]} in a block, {Image(function, values[i])} alone");
+                    }
                 }
-
-                // Its blocks given back once read, the arena held until then.
-                arena.Reset();
             }
         }
+    }
+
+    /// <summary>
+    /// The images of a block in time order are given as runs: one bucket is a constant, a few are a run-end node of maximal
+    /// runs whose values, laid out, are the images of each value alone. A bucket every few rows, a value in no order and a
+    /// block with a null are given a value a row. Every function of a 64-bit and of a 32-bit storage, with blocks about the
+    /// widths of a vector and of the rows a run holds at least, and the storage's ends in runs of their own.
+    /// </summary>
+    [Fact]
+    public void ABlockInOrderIsMappedToRunsOfOneImage()
+    {
+        const long Day = 86_400_000_000L;
+        (ValueFunction Function, long Width)[] functions =
+        [
+            (new InstantTruncate(CalendarUnit.Minute, TimeUnit.Microseconds, null), Day / 1_440),
+            (new InstantTruncate(CalendarUnit.Hour, TimeUnit.Microseconds, null), Day / 24),
+            (new InstantTruncate(CalendarUnit.Day, TimeUnit.Microseconds, null), Day),
+            (new InstantTruncate(CalendarUnit.Week, TimeUnit.Microseconds, null), 7 * Day),
+            (new InstantTruncate(CalendarUnit.Month, TimeUnit.Microseconds, null), 30 * Day),
+            (new InstantTruncate(CalendarUnit.Quarter, TimeUnit.Microseconds, null), 91 * Day),
+            (new InstantTruncate(CalendarUnit.Year, TimeUnit.Microseconds, null), 365 * Day),
+            (new InstantTruncate(CalendarUnit.Hour, TimeUnit.Microseconds, Paris), Day / 24),
+            (new InstantTruncate(CalendarUnit.Day, TimeUnit.Microseconds, Paris), Day),
+            (new InstantTruncate(CalendarUnit.Month, TimeUnit.Microseconds, Paris), 30 * Day),
+            (new InstantBucket(7_000, TimeSpan.FromMilliseconds(7)), 7_000),
+            (new NumberBucket(PType.I64, 1_000, 1_000, "1000"), 1_000),
+            (new DateTruncate(CalendarUnit.Week), 7),
+            (new DateTruncate(CalendarUnit.Month), 30),
+            (new DateTruncate(CalendarUnit.Quarter), 91),
+            (new DateTruncate(CalendarUnit.Year), 365),
+            (new NumberBucket(PType.I32, 1_000, 1_000, "1000"), 1_000),
+        ];
+
+        Random random = new Random(23);
+        Vorticity.Types.DTypeArena types = new Vorticity.Types.DTypeArena();
+        foreach ((ValueFunction function, long width) in functions)
+        {
+            DType dtype = types.Primitive(function.Storage, Nullability.Nullable);
+            (Int128 least, Int128 most) = ValueFunction.Integers(function.Storage);
+            foreach (int rows in (int[])[1, 7, 31, 32, 33, 63, 64, 65, 255, 1_024, 5_000])
+            {
+                foreach (int bucketRows in (int[])[2, 40, 100, 1_700, 1_000_000])
+                {
+                    foreach (int jitter in (int[])[0, 3])
+                    {
+                        // In order, each row a step past the one before, and swapped with a neighbor now and then.
+                        long start = random.NextInt64(-40 * width, 40 * width);
+                        long[] values = new long[rows];
+                        for (int i = 0; i < rows; i++)
+                        {
+                            values[i] = start + (long)((Int128)width * i / bucketRows);
+                        }
+
+                        for (int i = 0; jitter > 0 && i + jitter < rows; i += 97)
+                        {
+                            (values[i], values[i + jitter]) = (values[i + jitter], values[i]);
+                        }
+
+                        Check(function, dtype, values, bucketRows >= 100 && rows >= 5_000);
+                    }
+                }
+
+                // The storage's ends, in stretches of their own: the values below the least multiple the storage holds, and
+                // those of the last bucket, which it cuts short.
+                long[] ends = new long[rows];
+                for (int i = 0; i < rows; i++)
+                {
+                    ends[i] = (long)(i < rows / 2 ? least + (i % 3) : most - (i % 3));
+                }
+
+                Check(function, dtype, ends, runs: false);
+            }
+
+            long[] drawn = [.. Enumerable.Range(0, 2_000).Select(_ => random.NextInt64(-1_000 * width, 1_000 * width))];
+            Check(function, dtype, drawn, runs: false);
+        }
+
+        static void Check(ValueFunction function, DType dtype, long[] values, bool runs)
+        {
+            long[] mapped = Mapped(function, dtype, values, plain: false, out Vorticity.Arrays.CanonicalKind kind);
+            int changes = 0;
+            for (int i = 0; i < values.Length; i++)
+            {
+                Int128 alone = Image(function, values[i]);
+                Assert.True(alone == mapped[i], $"{function.Text} sends {values[i]}, row {i} of {values.Length}, to {mapped[i]} in a block, {alone} alone");
+                changes += i > 0 && mapped[i] != mapped[i - 1] ? 1 : 0;
+            }
+
+            if (kind != Vorticity.Arrays.CanonicalKind.Primitive)
+            {
+                Assert.Equal(changes == 0 ? Vorticity.Arrays.CanonicalKind.Constant : Vorticity.Arrays.CanonicalKind.RunEnd, kind);
+            }
+
+            Assert.True(!runs || kind != Vorticity.Arrays.CanonicalKind.Primitive, $"{function.Text} gave {values.Length} rows of {changes} changes a value a row");
+            Assert.Equal(mapped, Mapped(function, dtype, values, plain: true, out kind));
+            Assert.Equal(Vorticity.Arrays.CanonicalKind.Primitive, kind);
+        }
+    }
+
+    /// <summary>
+    /// The images of a block of a 64-bit or 32-bit storage, a value a row, and the kind of the node the function gave; with
+    /// <paramref name="plain"/>, of the same block and one null row after it, whose images are given a value a row.
+    /// </summary>
+    private static long[] Mapped(ValueFunction function, DType dtype, long[] values, bool plain, out Vorticity.Arrays.CanonicalKind kind)
+    {
+        bool narrow = function.Storage == PType.I32;
+        int rows = values.Length + (plain ? 1 : 0);
+        Vorticity.Arrays.CanonicalArena arena = new Vorticity.Arrays.CanonicalArena();
+        Vorticity.Buffers.VortexBuffer buffer = arena.Allocate(rows * (narrow ? sizeof(int) : sizeof(long)), sizeof(long), out Span<byte> bytes);
+        for (int i = 0; i < values.Length; i++)
+        {
+            if (narrow)
+            {
+                System.Runtime.InteropServices.MemoryMarshal.Cast<byte, int>(bytes)[i] = (int)values[i];
+            }
+            else
+            {
+                System.Runtime.InteropServices.MemoryMarshal.Cast<byte, long>(bytes)[i] = values[i];
+            }
+        }
+
+        Vorticity.Arrays.Validity validity = Vorticity.Arrays.Validity.FromNullability(dtype.Nullability);
+        if (plain)
+        {
+            Vorticity.Types.DTypeArena types = new Vorticity.Types.DTypeArena();
+            dtype = types.Primitive(function.Storage, Nullability.Nullable);
+            Vorticity.Buffers.VortexBuffer bits = arena.Allocate((rows + 7) / 8, sizeof(long), out Span<byte> present);
+            present.Fill(0xFF);
+            present[values.Length >> 3] = (byte)((1 << (values.Length & 7)) - 1);
+            validity = Vorticity.Arrays.Validity.Bitmap(arena.AddBool(types.Bool(Nullability.NonNullable), rows, Vorticity.Arrays.Validity.NonNullable, bits, 0));
+        }
+
+        int node = function.Apply(arena, arena.AddPrimitive(dtype, rows, validity, function.Storage, buffer));
+        kind = arena.GetNode(node).Kind;
+        long[] images = new long[values.Length];
+        if (kind == Vorticity.Arrays.CanonicalKind.Constant)
+        {
+            ReadOnlySpan<byte> element = arena.GetNode(node).ConstantElement;
+            Array.Fill(images, narrow ? BitConverter.ToInt32(element) : BitConverter.ToInt64(element));
+        }
+        else
+        {
+            ReadOnlySpan<byte> mapped = arena.GetNode(arena.Decoded(node)).Values.Span;
+            for (int i = 0; i < images.Length; i++)
+            {
+                images[i] = narrow ? BitConverter.ToInt32(mapped[(i * sizeof(int))..]) : BitConverter.ToInt64(mapped[(i * sizeof(long))..]);
+            }
+        }
+
+        // Its blocks given back once read, the arena held until then.
+        arena.Reset();
+        return images;
     }
 
     /// <summary>
@@ -470,7 +669,14 @@ public sealed partial class ValueFunctionTests
                             {
                                 if (between < before)
                                 {
-                                    blocks.Add([transition + after, transition - before, transition - between]);
+                                    long[] three = [transition + after, transition - before, transition - between];
+                                    blocks.Add(three);
+
+                                    // And 64 rows of each, a block given as runs.
+                                    if (after == 5_400)
+                                    {
+                                        blocks.Add([.. Enumerable.Range(0, 192).Select(i => three[i / 64] + (i % 3))]);
+                                    }
                                 }
                             }
                         }
@@ -478,11 +684,7 @@ public sealed partial class ValueFunctionTests
 
                     foreach (long[] values in blocks)
                     {
-                        Vorticity.Arrays.CanonicalArena arena = new Vorticity.Arrays.CanonicalArena();
-                        Vorticity.Buffers.VortexBuffer buffer = arena.Allocate(values.Length * sizeof(long), sizeof(long), out Span<byte> bytes);
-                        values.AsSpan().CopyTo(System.Runtime.InteropServices.MemoryMarshal.Cast<byte, long>(bytes));
-                        int column = arena.AddPrimitive(dtype, values.Length, Vorticity.Arrays.Validity.NonNullable, PType.I64, buffer);
-                        ReadOnlySpan<long> mapped = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, long>(arena.GetNode(function.Apply(arena, column)).Values.Span);
+                        long[] mapped = Mapped(function, dtype, values, plain: false, out _);
                         for (int i = 0; i < values.Length; i++)
                         {
                             Int128 alone = Image(function, values[i]);
@@ -491,8 +693,6 @@ public sealed partial class ValueFunctionTests
                                 Assert.Fail($"{function.Text} sends {values[i]} to {mapped[i]} in a block, {alone} alone (transition at {transition})");
                             }
                         }
-
-                        arena.Reset();
                     }
                 }
             }
@@ -771,6 +971,12 @@ public sealed partial class ValueFunctionTests
 
     [VortexRecord]
     public partial record struct HourLevels(DateTime Hour, long Count, DateTime? LastMinute, long Levels);
+
+    [VortexRecord]
+    public partial record struct UnitLevels(DateTime Start, long Count, long Levels, int Least);
+
+    [VortexRecord]
+    public partial record struct UnitStation(DateTime Start, string Station, long Count);
 
     [VortexRecord]
     public partial record struct HourCount(DateTimeOffset Hour, long Count);
