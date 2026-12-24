@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Arrays;
@@ -23,8 +24,7 @@ internal readonly record struct SortKey(FieldExpr Field, VortexType Type, bool D
 /// Rows sorted by a chain of their columns under a query's memory:
 /// gathered into a store while the memory holds them, and sorted there when they all fit. Past that,
 /// each store's worth is sorted and written to the scratch as a run, a Vortex file of its own in the
-/// session's scratch directory, and the runs are merged back a batch at a time, a contiguous stretch
-/// of one run at a time. Stable: rows of one key come in the order they came. Each column ranks as
+/// session's scratch directory, and the runs are merged back a batch at a time. Stable: rows of one key come in the order they came. Each column ranks as
 /// <see cref="ColumnOrder"/> ranks it, a null last whichever the direction.
 /// </summary>
 /// <remarks>
@@ -111,10 +111,13 @@ internal sealed class ExternalSort : IAsyncDisposable
     /// <summary>Whom the sort's rows and the batches it delivers are counted for: its query, until the query's memory is given back.</summary>
     private MemoryAccount Account => QueryMemory.AccountOf(_memory);
 
-    /// <summary>The rows of a batch the merge builds: what a quarter of the ceiling holds at the store's widest rows, a thousand at the fewest.</summary>
+    /// <summary>
+    /// The rows of a batch the merge builds: what a quarter of the ceiling holds at the store's widest rows, each held twice,
+    /// as the runs give it and in its place; a thousand at the fewest.
+    /// </summary>
     private int MergeRows => _memory is null || _rowBytes == 0
         ? _batchRows
-        : (int)Math.Clamp(_memory.Ceiling / 4 / _rowBytes, 1_024, _batchRows);
+        : (int)Math.Clamp(_memory.Ceiling / 4 / (2 * _rowBytes), 1_024, _batchRows);
 
     /// <summary>
     /// The rows of <paramref name="batch"/>, a struct of the sort's columns, gathered; the rows gathered
@@ -411,7 +414,7 @@ internal sealed class ExternalSort : IAsyncDisposable
         long block = 1;
         for (int r = 0; r < _runBlockRows.Count; r++)
         {
-            block = Math.Max(block, _runBlockRows[r] * _rowBytes);
+            block = Math.Max(block, _runBlockRows[r] * (_rowBytes + sizeof(ulong)));
         }
 
         return (int)Math.Clamp(_memory.Ceiling / 2 / block, 2, int.MaxValue);
@@ -632,10 +635,14 @@ internal sealed class ExternalSort : IAsyncDisposable
 
     /// <summary>
     /// The runs [<paramref name="first"/>, <paramref name="first"/> + <paramref name="count"/>) merged: a cursor a run, a
-    /// batch of it at a time, in a heap by the row each stands on, ties to the earlier run; the top's rows that come before
-    /// the next cursor's appended at once, <paramref name="most"/> rows a batch. The delivered columns, or with
-    /// <paramref name="whole"/> every column, for a run of a level of the merge.
+    /// block of it at a time, in a heap by the row each stands on, ties to the earlier run, <paramref name="most"/> rows a
+    /// batch. The delivered columns, or with <paramref name="whole"/> every column, for a run of a level of the merge.
     /// </summary>
+    /// <remarks>
+    /// A batch's rows are chosen first, the cursor each comes from noted; each block's rows then go to the batch's store in
+    /// one stretch, and every column is put in the rows' order at once. Copied as they were chosen, a stretch of one run at a
+    /// time, they were a cut and a copy of each column for nearly every row of a key in no order.
+    /// </remarks>
     private sealed class Merge(ExternalSort sort, int first, int count, int most, bool whole, CancellationToken cancellationToken) : IAsyncEnumerator<RecordBatch>
     {
         private readonly List<Cursor> _heap = [];
@@ -646,6 +653,12 @@ internal sealed class ExternalSort : IAsyncDisposable
         private RecordBatch? _current;
         private long _delivered;
 
+        // The batch being built: for each of its rows the number of the block it comes from, then its place in the store; where
+        // the rows of each numbered block start in the store; and the rows in the store.
+        private Block<int> _places;
+        private readonly List<int> _starts = [];
+        private int _staged;
+
         public RecordBatch Current => _current ?? throw new InvalidOperationException("The stream has no current batch.");
 
         /// <summary>Each run opened and on its first row.</summary>
@@ -655,6 +668,7 @@ internal sealed class ExternalSort : IAsyncDisposable
             _out = (StructStore)ColumnStores.Create(whole ? sort._dtype : sort._deliveredType, sort.Account, options.Extensions);
             _outArena = new CanonicalArena(64, sort.Account);
             _cut = new CanonicalArena(64, sort.Account);
+            _places = Blocks.Rent<int>(most);
             for (int r = first; r < first + count; r++)
             {
                 VortexFile file = await sort._session.OpenAsync(sort._runs[r], cancellationToken: cancellationToken).ConfigureAwait(false);
@@ -671,32 +685,24 @@ internal sealed class ExternalSort : IAsyncDisposable
         [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
         public async ValueTask<bool> MoveNextAsync()
         {
-            StructStore output = _out!;
-            output.Truncate(0);
+            _current?.Dispose();
+            _out!.Truncate(0);
+            _starts.Clear();
+            _staged = 0;
             int rows = 0;
             while (rows < most && _heap.Count > 0)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                rows = Choose(rows);
                 Cursor top = _heap[0];
-
-                // The top's rows up to the next cursor's row, within the batch built and the top's own.
-                int end = Math.Min(top.Rows, top.Row + (most - rows));
-                if (_heap.Count > 1)
+                if (top.Row < top.Rows)
                 {
-                    Cursor next = Second();
-                    int run = top.Row + 1;
-                    while (run < end && Compare(top, run, next, next.Row) < 0)
-                    {
-                        run++;
-                    }
-
-                    end = run;
+                    continue;
                 }
 
-                sort.Append(output, top.Batch!.Arena, top.Batch.RootIndex, top.Row, end - top.Row, _cut!, whole);
-                rows += end - top.Row;
-                top.Row = end;
-                if (top.Row == top.Rows && !await top.NextBatchAsync().ConfigureAwait(false))
+                // Its block's rows are taken before the next block takes their place.
+                Stage(top);
+                if (!await top.NextBatchAsync().ConfigureAwait(false))
                 {
                     _heap[0] = _heap[^1];
                     _heap.RemoveAt(_heap.Count - 1);
@@ -710,15 +716,128 @@ internal sealed class ExternalSort : IAsyncDisposable
 
             if (rows == 0)
             {
-                _current?.Dispose();
                 return false;
             }
 
-            _current?.Dispose();
-            _outArena!.ResetKeepingBlocks();
-            _current = RecordBatch.Over(_outArena, output.Build(_outArena, rows), _delivered, _current);
+            foreach (Cursor cursor in _heap)
+            {
+                Stage(cursor);
+            }
+
+            CanonicalArena arena = _outArena!;
+            arena.ResetKeepingBlocks();
+            int root = _out.Build(arena, rows);
+            if (Place(rows))
+            {
+                root = CanonicalFilter.Apply(arena, root, _places.AsSpan(0, rows));
+            }
+
+            _current = RecordBatch.Over(arena, root, _delivered, _current);
             _delivered += rows;
             return true;
+        }
+
+        /// <summary>
+        /// The next rows of the batch, <paramref name="rows"/> chosen before them, until it is full or the first cursor's block
+        /// ends; how many it has then.
+        /// </summary>
+        private int Choose(int rows)
+        {
+            Span<int> places = _places.AsSpan(0, most);
+            while (rows < places.Length)
+            {
+                // The top's rows up to the next cursor's row, within the batch built and the top's own.
+                Cursor top = _heap[0];
+                int end = Math.Min(top.Rows, top.Row + (places.Length - rows));
+                if (_heap.Count > 1)
+                {
+                    Cursor next = Second();
+                    end = Before(top, end, next);
+                }
+
+                if (top.Number < 0)
+                {
+                    top.Number = _starts.Count;
+                    _starts.Add(0);
+                }
+
+                int taken = end - top.Row;
+                places.Slice(rows, taken).Fill(top.Number);
+                rows += taken;
+                top.Row = end;
+                if (end == top.Rows)
+                {
+                    break;
+                }
+
+                Down(0);
+            }
+
+            return rows;
+        }
+
+        /// <summary>
+        /// The end, <paramref name="end"/> at most, of the top's rows from its own that come before the next cursor's row: looked
+        /// for in steps that double, then between the last two, so that a long stretch of them costs a few comparisons.
+        /// </summary>
+        private static int Before(Cursor top, int end, Cursor next)
+        {
+            // The top's own row comes first; the rows after it are in order.
+            int before = top.Row;
+            int step = 1;
+            while (before + step < end && Compare(top, before + step, next, next.Row) < 0)
+            {
+                before += step;
+                step <<= 1;
+            }
+
+            int past = Math.Min(end, before + step);
+            while (past - before > 1)
+            {
+                int middle = (int)(((uint)before + (uint)past) >> 1);
+                if (Compare(top, middle, next, next.Row) < 0)
+                {
+                    before = middle;
+                }
+                else
+                {
+                    past = middle;
+                }
+            }
+
+            return past;
+        }
+
+        /// <summary>The rows of <paramref name="cursor"/>'s block chosen for the batch appended to its store, in one stretch.</summary>
+        private void Stage(Cursor cursor)
+        {
+            if (cursor.Number < 0)
+            {
+                return;
+            }
+
+            int rows = cursor.Row - cursor.Taken;
+            _starts[cursor.Number] = _staged;
+            sort.Append(_out!, cursor.Batch!.Arena, cursor.Batch.RootIndex, cursor.Taken, rows, _cut!, whole);
+            _staged += rows;
+            cursor.Taken = cursor.Row;
+            cursor.Number = -1;
+        }
+
+        /// <summary>The number of each row's block made its place in the store, a block's rows chosen in their order; whether any row lies elsewhere than where it goes.</summary>
+        private bool Place(int rows)
+        {
+            Span<int> starts = CollectionsMarshal.AsSpan(_starts);
+            Span<int> places = _places.AsSpan(0, rows);
+            int moved = 0;
+            for (int i = 0; i < places.Length; i++)
+            {
+                int place = starts[places[i]]++;
+                places[i] = place;
+                moved |= place ^ i;
+            }
+
+            return moved != 0;
         }
 
         public async ValueTask DisposeAsync()
@@ -732,14 +851,27 @@ internal sealed class ExternalSort : IAsyncDisposable
             _out?.Release();
             _outArena?.Reset();
             _cut?.Reset();
+            Blocks.Return(_places);
+            _places = default;
         }
 
         /// <summary>The cursor second in the heap: the smaller of the top's two children.</summary>
         private Cursor Second() =>
             _heap.Count > 2 && Compare(_heap[2], _heap[2].Row, _heap[1], _heap[1].Row) < 0 ? _heap[2] : _heap[1];
 
-        /// <summary>Row <paramref name="a"/> of <paramref name="x"/>'s batch against row <paramref name="b"/> of <paramref name="y"/>'s, by the chain, then the earlier run.</summary>
+        /// <summary>
+        /// Row <paramref name="a"/> of <paramref name="x"/>'s batch against row <paramref name="b"/> of <paramref name="y"/>'s,
+        /// by the words of the chain's first column, then by the chain, then the earlier run.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static int Compare(Cursor x, int a, Cursor y, int b)
+        {
+            ulong left = x.Leads[a];
+            ulong right = y.Leads[b];
+            return left != right ? (left < right ? -1 : 1) : CompareChains(x, a, y, b);
+        }
+
+        private static int CompareChains(Cursor x, int a, Cursor y, int b)
         {
             for (int k = 0; k < x.Orders.Length; k++)
             {
@@ -805,6 +937,15 @@ internal sealed class ExternalSort : IAsyncDisposable
 
         internal ColumnOrder[] Orders { get; } = new ColumnOrder[sort._keys.Length];
 
+        /// <summary>The first column's words over the batch's rows (<see cref="ColumnOrder.Leads"/>).</summary>
+        internal Block<ulong> Leads { get; private set; }
+
+        /// <summary>The first of the batch's rows no batch of the merge took.</summary>
+        internal int Taken { get; set; }
+
+        /// <summary>The batch's number among those the merge's batch takes rows of, -1 for none.</summary>
+        internal int Number { get; set; } = -1;
+
         /// <summary>The run's next batch, its orders made over it; false past its last.</summary>
         internal async ValueTask<bool> NextBatchAsync()
         {
@@ -830,6 +971,7 @@ internal sealed class ExternalSort : IAsyncDisposable
 
                 Batch = batch;
                 Row = 0;
+                Taken = 0;
                 Rows = batch.RowCount;
                 for (int k = 0; k < Orders.Length; k++)
                 {
@@ -837,6 +979,14 @@ internal sealed class ExternalSort : IAsyncDisposable
                     Orders[k] = ColumnOrder.For(batch.Arena, node, sort._keys[k].Type, sort._keys[k].Descending);
                 }
 
+                if (Leads.Length < Rows)
+                {
+                    Block<ulong> longer = Blocks.Rent<ulong>(Rows);
+                    Blocks.Return(Leads);
+                    Leads = longer;
+                }
+
+                Orders[0].Leads(Leads.AsSpan(0, Rows));
                 return true;
             }
 
@@ -852,6 +1002,8 @@ internal sealed class ExternalSort : IAsyncDisposable
             }
 
             await file.DisposeAsync().ConfigureAwait(false);
+            Blocks.Return(Leads);
+            Leads = default;
         }
     }
 }

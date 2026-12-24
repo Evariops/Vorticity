@@ -107,6 +107,50 @@ internal abstract class ColumnOrder
     internal virtual bool TryKeys(Span<ulong> into, QueryMemory? memory, CancellationToken cancellationToken) => TryKeys(into);
 
     /// <summary>
+    /// Writes into <paramref name="into"/> a word for each position from 0 to its length by which a merge ranks the rows of
+    /// several batches of the column before it compares them: of two words, of one batch or of two, the lesser is of the
+    /// position that comes first, a null's the greatest; equal words say nothing. Nothing at all where the order gives none.
+    /// </summary>
+    internal void Leads(Span<ulong> into)
+    {
+        if (!TryLeads(into))
+        {
+            into.Clear();
+            return;
+        }
+
+        if (_validity.Length == 0)
+        {
+            return;
+        }
+
+        for (int i = 0; i < into.Length; i++)
+        {
+            if (!Present(i))
+            {
+                into[i] = ulong.MaxValue;
+            }
+        }
+    }
+
+    /// <summary>The words of <see cref="Leads"/>, a null's any: the order's keys, or the start of a value longer than one.</summary>
+    protected virtual bool TryLeads(Span<ulong> into) => TryKeys(into);
+
+    /// <summary>The first eight bytes of a value, those it lacks as zeros: a word whose unsigned order is the bytes'.</summary>
+    private static ulong Start(ReadOnlySpan<byte> value)
+    {
+        if (value.Length >= sizeof(ulong))
+        {
+            return BinaryPrimitives.ReadUInt64BigEndian(value);
+        }
+
+        Span<byte> padded = stackalloc byte[sizeof(ulong)];
+        padded.Clear();
+        value.CopyTo(padded);
+        return BinaryPrimitives.ReadUInt64BigEndian(padded);
+    }
+
+    /// <summary>
     /// Whether the keys of <see cref="TryKeys(Span{ulong})"/> leave the nulls out, a null's key whatever its slot holds: the sort then
     /// moves the nulls after the values in a stable pass of their own, once the keys have ranked the values.
     /// </summary>
@@ -415,6 +459,32 @@ internal abstract class ColumnOrder
                 : Int256.FromLittleEndianBytes(span.Slice(a * width, width)).CompareTo(Int256.FromLittleEndianBytes(span.Slice(b * width, width)));
         }
 
+        /// <summary>Each value as 64 bits where it fits them, whatever its batch's width; the nearest that does where it does not.</summary>
+        protected override bool TryLeads(Span<ulong> into)
+        {
+            ReadOnlySpan<byte> span = values.Span;
+            Int256 least = new Int256(long.MinValue);
+            Int256 most = new Int256(long.MaxValue);
+            for (int i = 0; i < into.Length; i++)
+            {
+                long value;
+                if (width <= 16)
+                {
+                    value = (long)Int128.Clamp(Narrow(span.Slice(i * width, width)), long.MinValue, long.MaxValue);
+                }
+                else
+                {
+                    Int256 wide = Int256.FromLittleEndianBytes(span.Slice(i * width, width));
+                    value = wide.CompareTo(least) <= 0 ? long.MinValue : wide.CompareTo(most) >= 0 ? long.MaxValue : BinaryPrimitives.ReadInt64LittleEndian(span.Slice(i * width, width));
+                }
+
+                into[i] = (ulong)value ^ (1UL << 63);
+            }
+
+            Fold(into, 64);
+            return true;
+        }
+
         /// <summary>Two batches of one decimal column may store it at two widths: both read in 256 bits.</summary>
         protected override int CompareValuesAcross(int a, ColumnOrder other, int b) => Wide(a).CompareTo(((DecimalOrder)other).Wide(b));
 
@@ -469,6 +539,17 @@ internal abstract class ColumnOrder
 
         private ReadOnlySpan<byte> Value(int position) => values.Span.Slice(position * size, size);
 
+        protected override bool TryLeads(Span<ulong> into)
+        {
+            for (int i = 0; i < into.Length; i++)
+            {
+                into[i] = Start(Value(i));
+            }
+
+            Fold(into, 64);
+            return true;
+        }
+
         internal override bool TryKeys(Span<ulong> into, QueryMemory? memory, CancellationToken cancellationToken) =>
             TextRanks.TryRank(new Texts(this, values.Span, size), into, _descending, memory, cancellationToken);
 
@@ -519,6 +600,18 @@ internal abstract class ColumnOrder
         protected override int CompareValuesAcross(int a, ColumnOrder other, int b) => Block()[a].SequenceCompareTo(((BytesOrder)other).Block()[b]);
 
         private BytesBlock Block() => BytesBlock.Over(_arena, _views.Span, _dataStart, _dataCount, _length);
+
+        protected override bool TryLeads(Span<ulong> into)
+        {
+            BytesBlock block = Block();
+            for (int i = 0; i < into.Length; i++)
+            {
+                into[i] = Present(i) ? Start(block[i]) : 0;
+            }
+
+            Fold(into, 64);
+            return true;
+        }
 
         internal override bool TryKeys(Span<ulong> into, QueryMemory? memory, CancellationToken cancellationToken) =>
             TextRanks.TryRank(new Texts(this, Block()), into, _descending, memory, cancellationToken);
