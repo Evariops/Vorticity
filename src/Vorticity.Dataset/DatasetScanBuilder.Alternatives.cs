@@ -582,13 +582,14 @@ internal sealed partial class DatasetScanBuilder
 
     /// <summary>
     /// Whether the scan reads the sheets of the object <paramref name="held"/> before it (spec B, 5, the rule of
-    /// consultation): the filter asks values of a column, the object keeps sheets, and reading them weighs less than the
-    /// rows of the question's columns they may spare.
+    /// consultation): the filter asks values of a column, the object keeps sheets, reading them weighs less than the
+    /// rows of the question's columns they may spare, and no index of its partition said already where the values lie.
     /// </summary>
     internal bool ReadsSheets(in PositionedObject held) =>
         (SheetColumns() ?? (SheetPaths() is { Count: > 0 } ? [] : null)) is { } columns && SheetPruning.Keeps(held.Entry, _version.Schema)
         && _version.Costs.Weight(SheetPruning.Cost(held.Entry, columns, _version.Costs, SheetPaths()))
-            < _version.Costs.Weight(_version.Costs.Rows(held.Entry, FieldsRead()));
+            < _version.Costs.Weight(_version.Costs.Rows(held.Entry, FieldsRead()))
+        && _places?.ContainsKey(held.Entry.Uid) != true;
 
     /// <summary>The shredded keys whose values the filter asks, which the walk reads where they lie (spec E, 3.3); empty for none. Found once.</summary>
     private List<(int Field, string Key, Types.Variants.PathClass Class)> SheetPaths() =>

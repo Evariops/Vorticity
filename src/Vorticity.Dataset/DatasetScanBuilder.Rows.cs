@@ -864,7 +864,28 @@ internal sealed partial class DatasetScanBuilder
             return;
         }
 
-        int[] fields = judged ? FieldsJudged() : FieldsRead();
+        Reads.KeepGeometry(file, await ChunksAsync(file, held, judged ? FieldsJudged() : FieldsRead(), marks, cancellationToken).ConfigureAwait(false));
+    }
+
+    /// <summary>
+    /// The geometry of the chunks of every column of the object <paramref name="held"/>, open as <paramref name="file"/>, for a
+    /// change that reads a few of its granules (<see cref="GranulesOf"/>); null where <see cref="GeometryAsync"/> reads none.
+    /// </summary>
+    internal async ValueTask<Indexes.GranuleGeometry?> EveryChunkAsync(VortexFile file, PositionedObject held, CancellationToken cancellationToken)
+    {
+        if (!WantsGeometry(held) || Copied(held.Entry.Uid) || _version.Schema.DType.IsDefault)
+        {
+            return null;
+        }
+
+        int[] fields = [.. System.Linq.Enumerable.Range(0, _version.Schema.DType.FieldCount)];
+        return await ChunksAsync(file, held, fields, null, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>The geometry of the chunks of <paramref name="fields"/> of the object <paramref name="held"/>, by their marks; null over another version's columns.</summary>
+    private async ValueTask<Indexes.GranuleGeometry?> ChunksAsync(
+        VortexFile file, PositionedObject held, int[] fields, Task<Indexes.ColumnMarks?[]>? marks, CancellationToken cancellationToken)
+    {
         Indexes.ColumnMarks?[] read = await (marks ?? _dataset.ReadMarksAsync(held.Entry, fields, cancellationToken, file).AsTask()).ConfigureAwait(false);
         Indexes.ColumnMarks?[] byField = new Indexes.ColumnMarks?[_version.Schema.DType.IsDefault ? 0 : _version.Schema.DType.FieldCount];
         for (int i = 0; i < fields.Length; i++)
@@ -872,8 +893,7 @@ internal sealed partial class DatasetScanBuilder
             byField[fields[i]] = read[i];
         }
 
-        Reads.KeepGeometry(
-            file, ColumnsOfFile(file, held.Entry) ? Indexes.GranuleGeometry.Of(file.LayoutTree, byField, _version.Costs.Profile.RequestBytes) : null);
+        return ColumnsOfFile(file, held.Entry) ? Indexes.GranuleGeometry.Of(file.LayoutTree, byField, _version.Costs.Profile.RequestBytes) : null;
     }
 
     /// <summary>

@@ -976,20 +976,116 @@ internal sealed partial class DatasetScanBuilder
     /// </summary>
     private IAsyncEnumerable<PositionedObject> WalkAsync(CancellationToken cancellationToken, bool granules = false)
     {
-        IAsyncEnumerable<PositionedObject> walk = _version.WalkAsync(Pruner(), _from, _to, _considers ? _metrics : null, cancellationToken);
         KeyPruning? pruning = granules && _summaries && _indexes && _take is null ? KeyPruningOf(_filter) : null;
-        if (pruning is not null)
-        {
-            walk = KeyHeldAsync(walk, pruning, cancellationToken);
-        }
-
-        if (_summaries && _filter is { } filter && (SheetPruning.Asks(filter, _version.Schema.DType) || SheetPaths() is { Count: > 0 }))
-        {
-            walk = SheetPrunedAsync(walk, filter, cancellationToken);
-        }
-
+        IAsyncEnumerable<PositionedObject> walk = SheetsAsync(HeldAsync(pruning, cancellationToken), cancellationToken);
         return pruning is not null ? KeyPrunedAsync(walk, pruning, cancellationToken) : walk;
     }
+
+    /// <summary>
+    /// The objects that may hold a row of the filter, whole and in the tree's order, none opened: those the summaries keep, then
+    /// those whose key range the filter does not refute, then those the index of their partition or their columns' sheets and
+    /// indexes do not, which note the granules to read of each (<see cref="GranulesOf"/>). What a change of rows opens.
+    /// </summary>
+    internal IAsyncEnumerable<PositionedObject> MayHoldAsync(CancellationToken cancellationToken)
+    {
+        IAsyncEnumerable<PositionedObject> walk = HeldAsync(KeyPruningOf(_filter), cancellationToken);
+        if (_filter is { } filter && LookupOf(filter, _version.Header.Identifiers) is { } lookup && PartitionLookup.Of(_dataset, _version, lookup) is { } partitions)
+        {
+            walk = IndexedAsync(walk, partitions, cancellationToken);
+        }
+
+        return SheetsAsync(walk, cancellationToken);
+    }
+
+    /// <summary>
+    /// The objects of <paramref name="walk"/> the index of their partition does not say hold none of the values
+    /// <paramref name="partitions"/> seeks, those it does not cover among them: the indexes read side by side, a page each past
+    /// their directory. The places a value lies at are kept for the read of the object, whose rows a deletion leaves in place.
+    /// </summary>
+    private async IAsyncEnumerable<PositionedObject> IndexedAsync(
+        IAsyncEnumerable<PositionedObject> walk, PartitionLookup partitions, [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        using CancellationTokenSource stopped = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        try
+        {
+            List<(PositionedObject Held, bool Indexed)> objects = [];
+            await foreach (PositionedObject held in walk.ConfigureAwait(false))
+            {
+                bool indexed = OwnColumns(held);
+                objects.Add((held, indexed));
+                if (indexed)
+                {
+                    partitions.Ahead(held, stopped.Token);
+                }
+            }
+
+            foreach ((PositionedObject held, bool indexed) in objects)
+            {
+                if (indexed && await partitions.BlocksAsync(held, cancellationToken).ConfigureAwait(false) is { } located)
+                {
+                    if (located.Blocks.Length == 0)
+                    {
+                        continue;
+                    }
+
+                    (_places ??= [])[held.Entry.Uid] = located;
+                }
+
+                yield return held;
+            }
+        }
+        finally
+        {
+            await stopped.CancelAsync().ConfigureAwait(false);
+            await partitions.SettleAsync().ConfigureAwait(false);
+        }
+    }
+
+    // By the uid of an object the index of its partition covers, the places that may hold a value of the filter's identifier
+    // and the rows of a place (IndexedAsync); null before any.
+    private Dictionary<UInt128, (uint[] Blocks, int BlockRows)>? _places;
+
+    /// <summary>
+    /// The blocks of <paramref name="file"/>, the object <paramref name="entry"/> names, where a row of the filter may lie by the
+    /// indexes <see cref="MayHoldAsync"/> read; null for every block.
+    /// </summary>
+    internal Compute.BlockMask? GranulesOf(VortexFile file, ObjectEntry entry)
+    {
+        Compute.BlockMask? kept = Volatile.Read(ref _narrowed) is { } narrowed && narrowed.TryGetValue(entry.Uid, out ulong[]? granules) ? Masked(file, granules) : null;
+        if (_places is null || !_places.TryGetValue(entry.Uid, out (uint[] Blocks, int BlockRows) located))
+        {
+            return kept;
+        }
+
+        long rows = file.LayoutTree.Root.RowCount;
+        kept ??= new Compute.BlockMask(rows, Scanning.SplitPlan.NaturalBatchRows(file.LayoutTree));
+        ulong[] held = new ulong[(kept.BlockCount + 63) / 64];
+        foreach (uint place in located.Blocks)
+        {
+            long from = (long)place * located.BlockRows;
+            long to = Math.Min(from + located.BlockRows, rows);
+            for (long block = from / kept.BlockRows; block * kept.BlockRows < to; block++)
+            {
+                held[block >> 6] |= 1UL << (int)(block & 63);
+            }
+        }
+
+        kept.Keep(held);
+        return kept;
+    }
+
+    /// <summary>The objects the summaries keep and <paramref name="pruning"/>, when there is one, does not refute the key range of: no read past the tree's.</summary>
+    private IAsyncEnumerable<PositionedObject> HeldAsync(KeyPruning? pruning, CancellationToken cancellationToken)
+    {
+        IAsyncEnumerable<PositionedObject> walk = _version.WalkAsync(Pruner(), _from, _to, _considers ? _metrics : null, cancellationToken);
+        return pruning is null ? walk : KeyHeldAsync(walk, pruning, cancellationToken);
+    }
+
+    /// <summary>The objects of <paramref name="walk"/> their sheets do not refute the filter by (<see cref="SheetPrunedAsync"/>), when it asks a column for values.</summary>
+    private IAsyncEnumerable<PositionedObject> SheetsAsync(IAsyncEnumerable<PositionedObject> walk, CancellationToken cancellationToken) =>
+        _summaries && _filter is { } filter && (SheetPruning.Asks(filter, _version.Schema.DType) || SheetPaths() is { Count: > 0 })
+            ? SheetPrunedAsync(walk, filter, cancellationToken)
+            : walk;
 
     /// <summary>The objects of <paramref name="walk"/> whose key range the filter does not refute (<see cref="KeyPruning.MayHold"/>), with no read.</summary>
     private async IAsyncEnumerable<PositionedObject> KeyHeldAsync(
