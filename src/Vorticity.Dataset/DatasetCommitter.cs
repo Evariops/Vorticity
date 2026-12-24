@@ -1181,10 +1181,26 @@ internal static class DatasetCommitter
                         Remove(level, input);
                     }
 
+                    // Each output is set against the inputs, and each input against the outputs, by what names them: a delete
+                    // that marks rows in a thousand objects replaces each by itself.
                     HashSet<PageReference> named = [];
+                    HashSet<string> kept = new HashSet<string>(replace.Outputs.Count, StringComparer.Ordinal);
+                    Dictionary<UInt128, int> taken = new Dictionary<UInt128, int>(currents.Length);
+                    for (int i = 0; i < currents.Length; i++)
+                    {
+                        taken.TryAdd(currents[i]!.Uid, i);
+                    }
+
                     foreach ((int level, ReadOnlyMemory<byte> key, ObjectEntry entry) in replace.Outputs)
                     {
-                        Put(level, key, WithCurrentFragments(entry, key, replace.Inputs, currents), named: named);
+                        kept.Add(entry.Key);
+                        Put(
+                            level,
+                            key,
+                            taken.TryGetValue(entry.Uid, out int input) && replace.Inputs[input].Key.Span.SequenceEqual(key.Span)
+                                ? WithCurrentFragments(entry, currents[input]!)
+                                : entry,
+                            named: named);
                     }
 
                     // The inputs an index of their partition covers leave its coverage; a new index covers the outputs and
@@ -1214,7 +1230,7 @@ internal static class DatasetCommitter
                     // same object, still read.
                     foreach (ObjectEntry? current in currents)
                     {
-                        if (current is not null && !Kept(replace, current.Key))
+                        if (current is not null && !kept.Contains(current.Key))
                         {
                             superseded.Add(current);
                         }
@@ -1438,19 +1454,6 @@ internal static class DatasetCommitter
 
         return (batches, outcomes, repack, superseded, retiredPages);
 
-        static bool Kept(DatasetOperation.ReplaceObjects replace, string key)
-        {
-            foreach ((int _, ReadOnlyMemory<byte> _, ObjectEntry output) in replace.Outputs)
-            {
-                if (string.Equals(output.Key, key, StringComparison.Ordinal))
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
         async ValueTask InvalidateAsync()
         {
             // A rollup names its columns by their places in the schema it was summed under, as an object's counts do: a
@@ -1644,6 +1647,16 @@ internal static class DatasetCommitter
         // the subtrees whose summaries may meet the range, the ones the plan walked.
         async ValueTask<bool> ForeignAsync(DatasetOperation.ReplaceObjects replace, LevelRange range)
         {
+            HashSet<byte[]> inputs = new HashSet<byte[]>(Buffers.ByteKeys.Instance);
+            foreach ((int level, ReadOnlyMemory<byte> input) in replace.Inputs)
+            {
+                if (level == range.Level)
+                {
+                    inputs.Add(input.ToArray());
+                }
+            }
+
+            HashSet<byte[]>.AlternateLookup<ReadOnlySpan<byte>> taken = inputs.GetAlternateLookup<ReadOnlySpan<byte>>();
             await foreach (PositionedEntry held in levels[range.Level]
                 .WalkAsync(pages, 0, long.MaxValue, range.MayOverlap, cancellationToken).ConfigureAwait(false))
             {
@@ -1653,7 +1666,7 @@ internal static class DatasetCommitter
                     continue;
                 }
 
-                if (!Takes(replace, range.Level, key.Span) && range.Overlaps(key.Span, held.Entry.Value))
+                if (!taken.Contains(key.Span) && range.Overlaps(key.Span, held.Entry.Value))
                 {
                     return true;
                 }
@@ -1663,7 +1676,7 @@ internal static class DatasetCommitter
             {
                 foreach ((byte[] key, ObjectEntry? entry) in entries)
                 {
-                    if (entry is not null && !Takes(replace, range.Level, key) && range.Overlaps(key, entry))
+                    if (entry is not null && !inputs.Contains(key) && range.Overlaps(key, entry))
                     {
                         return true;
                     }
@@ -1846,20 +1859,6 @@ internal static class DatasetCommitter
         }
     }
 
-    /// <summary>Whether a replacement takes the object under <paramref name="key"/> in <paramref name="level"/> as an input.</summary>
-    private static bool Takes(DatasetOperation.ReplaceObjects replace, int level, ReadOnlySpan<byte> key)
-    {
-        foreach ((int at, ReadOnlyMemory<byte> input) in replace.Inputs)
-        {
-            if (at == level && input.Span.SequenceEqual(key))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
     /// <summary>
     /// An output that is one of the inputs under its own key, the same file with more rows marked, as
     /// a delete leaves it, or moved into the level above whole, as a trivial move does, with the
@@ -1867,24 +1866,8 @@ internal static class DatasetCommitter
     /// fragment attached to the object or dropped from it since changes no row, so the replacement
     /// goes ahead, and must neither drop the one nor bring back the other.
     /// </summary>
-    private static ObjectEntry WithCurrentFragments(
-        ObjectEntry output,
-        ReadOnlyMemory<byte> key,
-        IReadOnlyList<(int Level, ReadOnlyMemory<byte> Key)> inputs,
-        ObjectEntry?[] currents)
-    {
-        for (int i = 0; i < inputs.Count; i++)
-        {
-            if (currents[i] is { } current
-                && current.Uid == output.Uid
-                && inputs[i].Key.Span.SequenceEqual(key.Span))
-            {
-                return SameFragments(current, output) ? output : output.WithFragments(current.Fragments);
-            }
-        }
-
-        return output;
-    }
+    private static ObjectEntry WithCurrentFragments(ObjectEntry output, ObjectEntry current) =>
+        SameFragments(current, output) ? output : output.WithFragments(current.Fragments);
 
     private static bool SameFragments(ObjectEntry left, ObjectEntry right)
     {
