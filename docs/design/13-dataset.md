@@ -639,8 +639,12 @@ asks for the one after it, both at once. Nothing after the one read, and it is t
 already, or there is no new version when the read found nothing: no commit or one costs a round
 trip, where heads alone took one round trip and four. Something after it, and versions came in,
 whatever the read found, since the store may answer the two in either order and a version never
-exists without the one before it: heads then go on from there in doubling steps, bisect, and the
-latest is read. The answer is a version that was the latest at some moment during the call, which
+exists without the one before it: that second version is read while a head asks for the one after
+it, a round trip more, and most refreshes end there. When that head answers as well, a listing names
+the newest, read the same way: two round trips more however many versions came in, where heads in
+doubling steps and a bisection took fourteen for a hundred. The head after it answering in its turn,
+the listing lagged or a commit landed since, and heads go on from there in doubling steps and
+bisect. The answer is a version that was the latest at some moment during the call, which
 is all a refresh can promise, since a commit may land just after. The price is a request more when
 nothing is new, the read of an absent key, which the stores bill as a head. Past that half window,
 the handle lists. Below the

@@ -615,8 +615,7 @@ internal static class DatasetCommitter
         await Task.WhenAll(read, next).ConfigureAwait(false);
         if (await next.ConfigureAwait(false) is not null)
         {
-            ulong newest = await NewestFromAsync(store, first + 1, cancellationToken).ConfigureAwait(false);
-            return (newest, await OpenAsync(store, newest, cancellationToken).ConfigureAwait(false));
+            return await PastAsync(store, first + 1, cancellationToken).ConfigureAwait(false);
         }
 
         if (await read.ConfigureAwait(false) is { } commit)
@@ -625,6 +624,36 @@ internal static class DatasetCommitter
         }
 
         return held is not null ? (known, held) : throw ObjectNotFoundException.For(CommitKey.For(known));
+    }
+
+    /// <summary>
+    /// The latest version from <paramref name="present"/>, one the store holds, and its commit object, read while a head asks for
+    /// the one after it, which says it is the latest: <paramref name="present"/> itself, as most often, else the newest a listing
+    /// names. A listing that lags behind the store, or a commit made since, and the versions after it are asked for by heads
+    /// (<see cref="NewestFromAsync"/>).
+    /// </summary>
+    /// <remarks>
+    /// One round trip when <paramref name="present"/> is the latest, three however far behind it is, where heads alone took twice
+    /// the logarithm of that and a read: a rebase of a job a hundred versions behind held its place for fourteen while others
+    /// committed past it.
+    /// </remarks>
+    private static async ValueTask<(ulong Version, CommitObject? Commit)> PastAsync(IObjectStore store, ulong present, CancellationToken cancellationToken)
+    {
+        ulong newest = present;
+        for (bool listed = false; ; listed = true)
+        {
+            Task<CommitObject> read = OpenAsync(store, newest, cancellationToken).AsTask();
+            Task<ObjectHead?> next = store.HeadAsync(CommitKey.For(newest + 1), cancellationToken).AsTask();
+            await Task.WhenAll(read, next).ConfigureAwait(false);
+            if (await next.ConfigureAwait(false) is null)
+            {
+                return (newest, await read.ConfigureAwait(false));
+            }
+
+            newest = listed
+                ? await NewestFromAsync(store, newest + 1, cancellationToken).ConfigureAwait(false)
+                : Math.Max(newest + 1, await NewestVersionAsync(store, cancellationToken).ConfigureAwait(false));
+        }
     }
 
     /// <summary>
