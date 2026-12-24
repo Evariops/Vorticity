@@ -41,6 +41,16 @@ public sealed class BigEndianDecimalTests
             BigEndianDecimals.WidenFixed(source, width, fixedWidth, slot, values.Count);
             Assert.True(expected.AsSpan().SequenceEqual(fixedWidth), $"width {width} into {slot}");
 
+            // Runs of every length about a register's values, the storage past them left as it was.
+            for (int count = 0; count <= Math.Min(values.Count - 1, 70); count++)
+            {
+                byte[] some = new byte[(count + 1) * slot];
+                some.AsSpan().Fill(0xA5);
+                BigEndianDecimals.WidenFixed(source.AsSpan(0, count * width), width, some, slot, count);
+                Assert.True(expected.AsSpan(0, count * slot).SequenceEqual(some.AsSpan(0, count * slot)), $"width {width} into {slot}, {count} values");
+                Assert.False(some.AsSpan(count * slot).ContainsAnyExcept((byte)0xA5), $"width {width} into {slot}, past {count} values");
+            }
+
             byte[] each = new byte[values.Count * slot];
             for (int i = 0; i < values.Count; i++)
             {
