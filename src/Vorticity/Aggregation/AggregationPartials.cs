@@ -156,7 +156,8 @@ internal static class AggregationPartials
     internal static AggregationQuery Merged(AggregationQuery query, IEnumerable<AggregationPartial> partials)
     {
         ArgumentNullException.ThrowIfNull(partials);
-        return Merged(query, ((AggregationPartial[])[.. partials]).ToAsyncEnumerable());
+        AggregationPartial[] held = [.. partials];
+        return Merged(query, held.ToAsyncEnumerable(), held);
     }
 
     /// <summary>
@@ -166,8 +167,13 @@ internal static class AggregationPartials
     internal static AggregationQuery Merged(AggregationQuery query, IAsyncEnumerable<AggregationPartial> partials)
     {
         ArgumentNullException.ThrowIfNull(partials);
+        return Merged(query, partials, held: null);
+    }
+
+    private static AggregationQuery Merged(AggregationQuery query, IAsyncEnumerable<AggregationPartial> partials, AggregationPartial[]? held)
+    {
         Check(query.Plan);
-        PartialsSource source = new PartialsSource(query.Host.Source, partials, query.Partial().Schema);
+        PartialsSource source = new PartialsSource(query.Host.Source, partials, held, query.Partial().Schema);
         return query.Merged(new PartialsHost(query.Host, source));
     }
 
@@ -375,15 +381,19 @@ internal interface IStateOverlay
 /// <summary>
 /// The partials of an aggregation's parts, as the source of its merge: their rows of states, which the pass asks for, a
 /// batch of states each batch of their files, their keys as the functions gave them (<see cref="RecordBatch.OfPartial"/>),
-/// each partial read as it arrives. The source has no rows: it answers a count of them from the states, and nothing else
-/// but states.
+/// each partial read as it arrives, or those held already shared among the lanes of the merge. The source has no rows: it
+/// answers a count of them from the states, and nothing else but states.
 /// </summary>
 /// <param name="question">The question's source, whose columns its plan reads by.</param>
 /// <param name="partials">The partials, read as they arrive.</param>
+/// <param name="held">The same partials when they are all there, which lanes then read side by side; null for those that arrive.</param>
 /// <param name="expected">The columns of the question's partials.</param>
-internal sealed class PartialsSource(ScanSource question, IAsyncEnumerable<AggregationPartial> partials, VortexSchema expected)
-    : ScanSource, IRowsCapability, IStatisticsCapability, IKeysCapability, IStatesCapability, ICostCapability
+internal sealed class PartialsSource(ScanSource question, IAsyncEnumerable<AggregationPartial> partials, AggregationPartial[]? held, VortexSchema expected)
+    : ScanSource, IRowsCapability, IStatisticsCapability, IKeysCapability, IStatesCapability, ICostCapability, ITasksCapability
 {
+    /// <summary>The bytes of partials from which lanes share them: under them, one lane folds them in less than the lanes' tables take to merge.</summary>
+    private const long SharedBytes = 1 << 20;
+
     /// <summary>The question's columns, which its plan reads by.</summary>
     internal override VortexSchema Schema => question.Schema;
 
@@ -404,24 +414,58 @@ internal sealed class PartialsSource(ScanSource question, IAsyncEnumerable<Aggre
 
     internal override ICostCapability Cost => this;
 
+    internal override ITasksCapability Tasks => this;
+
+    /// <summary>
+    /// A piece a partial, its number in the list for a range, for the pass that reads their states: each is decoded and folded
+    /// on its own, and states merge alike in any order. None for the partials that arrive, whose lanes would wait on them
+    /// while the parts still read could use them, nor for a list that one lane folds at once.
+    /// </summary>
+    public ValueTask<RowRange[]?> PiecesAsync(ScanSpec spec, int degree, CancellationToken cancellationToken)
+    {
+        if (held is not { Length: > 1 } || spec.Answering?.States is null)
+        {
+            return default;
+        }
+
+        long bytes = 0;
+        RowRange[] pieces = new RowRange[held.Length];
+        for (int p = 0; p < pieces.Length; p++)
+        {
+            bytes += held[p].Bytes.Length;
+            pieces[p] = new RowRange(p, p + 1);
+        }
+
+        return ValueTask.FromResult(bytes < SharedBytes ? null : pieces);
+    }
+
     public ValueTask<bool> TakesStatesAsync(ScanSpec spec, StateRequest states, CancellationToken cancellationToken) =>
         ValueTask.FromResult(true);
 
     public IAsyncEnumerable<RecordBatch> BatchesAsync(ScanSpec spec, ScanCounters metrics) =>
         spec.Answering?.States is null
             ? throw new InvalidOperationException("A merge of partials reads them as states, which its pass did not ask for.")
-            : StatesAsync(metrics);
+            : spec.Rows is { } piece
+                ? StatesAsync(PieceAsync((int)piece.Start), new ScanSpec { Options = spec.Options }, metrics)
+                : StatesAsync(partials, new ScanSpec(), metrics);
 
-    /// <summary>Each partial's batches, their rows numbered on from one partial to the next.</summary>
-    private async IAsyncEnumerable<RecordBatch> StatesAsync(ScanCounters metrics, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    /// <summary>The partial of one piece (<see cref="PiecesAsync"/>), which a lane reads alone.</summary>
+    private IAsyncEnumerable<AggregationPartial> PieceAsync(int piece) => new[] { held![piece] }.ToAsyncEnumerable();
+
+    /// <summary>
+    /// The batches of each of <paramref name="read"/>, their rows numbered on from one partial to the next: those of a piece
+    /// from 0, no aggregate of a merge reading a row's number (<see cref="AggregationPartials.Check"/>).
+    /// </summary>
+    private async IAsyncEnumerable<RecordBatch> StatesAsync(
+        IAsyncEnumerable<AggregationPartial> read, ScanSpec whole, ScanCounters metrics, [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         long row = 0;
-        await foreach (AggregationPartial partial in partials.WithCancellation(cancellationToken).ConfigureAwait(false))
+        await foreach (AggregationPartial partial in read.WithCancellation(cancellationToken).ConfigureAwait(false))
         {
             VortexFile file = await OpenAsync(partial, cancellationToken).ConfigureAwait(false);
             await using (file.ConfigureAwait(false))
             {
-                await foreach (RecordBatch batch in new FileScanSource(file).Rows.BatchesAsync(new ScanSpec(), metrics).WithCancellation(cancellationToken).ConfigureAwait(false))
+                await foreach (RecordBatch batch in new FileScanSource(file).Rows.BatchesAsync(whole, metrics).WithCancellation(cancellationToken).ConfigureAwait(false))
                 {
                     yield return Canonical(batch, row);
                     row += batch.RowCount;
@@ -473,7 +517,7 @@ internal sealed class PartialsSource(ScanSource question, IAsyncEnumerable<Aggre
     private async ValueTask<long> CountAsync(ScanSpec spec, ScanCounters metrics, CancellationToken cancellationToken)
     {
         long rows = 0;
-        await foreach (RecordBatch batch in StatesAsync(metrics, cancellationToken).ConfigureAwait(false))
+        await foreach (RecordBatch batch in StatesAsync(partials, new ScanSpec(), metrics, cancellationToken).ConfigureAwait(false))
         {
             CanonicalNode root = batch.Arena.GetNode(batch.RootIndex);
             foreach (long counted in batch.Arena.GetNode(root.GetFieldIndex(root.DType.IndexOfField(StateRequest.RowsColumn))).Values.Cast<long>())
