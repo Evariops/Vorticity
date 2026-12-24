@@ -296,7 +296,8 @@ internal sealed partial class DatasetScanBuilder
     /// looked up together, <see cref="LookupsAhead"/> ahead of the one given at most, as many reads in flight as the session
     /// lets be, and the objects' rows given in the tree's order;
     /// an object that does not take it, a small one whose footer an open reads in a request, read as the scan reads any,
-    /// <see cref="LookupReads"/> of them at once, the rows they keep copied. A lookup takes four round trips whatever the
+    /// <see cref="LookupReads"/> of them at once, or more that a request each reads (<see cref="ObjectsAhead"/>), the rows they
+    /// keep copied. A lookup takes four round trips whatever the
     /// object holds, and an open and a read of a small object two or three: thirty objects one after the other would wait
     /// for 120, or for 60 to 90.
     /// </summary>
@@ -388,7 +389,7 @@ internal sealed partial class DatasetScanBuilder
                 // every partition's were, the read of the one object of a request's rows over a week waited on the
                 // slowest page, two round trips more.
                 objects[kept] = (held, null, reads[kept].Kind != ReadKind.Rows);
-                if (reads[kept].Kind != ReadKind.Rows && kept <= LookupsAhead && (kept == 0 || ahead + reads[kept].Rows <= LookupRowsAhead))
+                if (reads[kept].Kind != ReadKind.Rows && kept <= ObjectsAhead(held, LookupsAhead) && (kept == 0 || ahead + reads[kept].Rows <= LookupRowsAhead))
                 {
                     objects[kept] = (held, StartAsync(reads[kept], held, lookup, columns, reading, stopped.Token), true);
                     ahead += reads[kept].Rows;
@@ -428,10 +429,10 @@ internal sealed partial class DatasetScanBuilder
                     }
                 }
 
-                // The objects after this one started while they are within LookupsAhead of it and the rows they may hold,
+                // The objects after this one started while they are within ObjectsAhead of it and the rows they may hold,
                 // with those of the ones started before, within LookupRowsAhead; this one whatever it holds. Each holds what
                 // it finds until its turn.
-                for (; started < count && started <= o + LookupsAhead; started++)
+                for (; started < count && started <= o + ObjectsAhead(objects[started].Held, LookupsAhead); started++)
                 {
                     if (objects[started].Found is not null || reads[started].Kind is ReadKind.Rows or ReadKind.AtTurn)
                     {
@@ -559,8 +560,19 @@ internal sealed partial class DatasetScanBuilder
             _ => throw new InvalidOperationException($"An object read {read.Kind} is read at its turn."),
         };
 
-    /// <summary>The objects a lookup's scan reads as rows at once, those that do not take the lookup.</summary>
+    /// <summary>The objects a lookup's scan reads as rows at once, those that do not take the lookup, past the small ones.</summary>
     private const int LookupReads = 16;
+
+    /// <summary>
+    /// How far ahead of the object given <paramref name="held"/> may be read: <paramref name="most"/> objects, or as many as a
+    /// walk asks small reads of (<see cref="SmallReads"/>) for one a single request reads whole, its open and its rows
+    /// (<see cref="ReadWhole"/>), which holds little while it waits. A row sought by an identifier among 1 108 objects of 16
+    /// to 24 KB waited 78 round trips at sixteen objects at once.
+    /// </summary>
+    private int ObjectsAhead(in PositionedObject held, int most) => ReadWhole(held) ? Math.Max(most, SmallReads.Of(_dataset)) : most;
+
+    /// <summary>Whether an open for its rows reads the object <paramref name="held"/> whole, in one request (<see cref="ObjectCache.WholeBytesUnder"/>).</summary>
+    private bool ReadWhole(in PositionedObject held) => held.Entry.Bytes <= ObjectCache.WholeBytesUnder(_dataset.Profile);
 
     /// <summary>How a lookup's scan reads an object it keeps.</summary>
     internal enum ReadKind : byte
@@ -621,7 +633,8 @@ internal sealed partial class DatasetScanBuilder
 
     /// <summary>
     /// The rows of a take of a few places, compacted (<see cref="TakeAheadPlaces"/> at most), its objects read ahead together,
-    /// <see cref="LookupReads"/> at once, each one's rows copied, and given in the tree's order: a top's rows lie in many
+    /// <see cref="LookupReads"/> at once, or more small ones (<see cref="ObjectsAhead"/>), each one's rows copied, and given
+    /// in the tree's order: a top's rows lie in many
     /// objects, a few each, and one object after another waited on its open, then its granules, two round trips an object,
     /// 100 for the 100 slowest of a month of requests. An object alone is read as a scan reads it.
     /// </summary>
@@ -664,7 +677,7 @@ internal sealed partial class DatasetScanBuilder
             // A window of reads ahead of the object the scan yields, the next begun as each is yielded: begun all at once,
             // a task an object waited on the semaphore, and every object's rows read ahead stayed held until their turn.
             int begun = 0;
-            for (; begun < Math.Min(LookupReads, objects.Count) && MayReadAhead(begun, 0, ahead); begun++)
+            for (; begun < objects.Count && begun < ObjectsAhead(objects[begun], LookupReads) && MayReadAhead(begun, 0, ahead); begun++)
             {
                 found.Add(ReadAheadAsync(objects[begun], reading, ahead, stopped.Token));
             }
@@ -688,7 +701,7 @@ internal sealed partial class DatasetScanBuilder
                 }
 
                 giving = null;
-                for (; begun < objects.Count && begun <= o + LookupReads && MayReadAhead(begun, o + 1, ahead); begun++)
+                for (; begun < objects.Count && begun <= o + ObjectsAhead(objects[begun], LookupReads) && MayReadAhead(begun, o + 1, ahead); begun++)
                 {
                     found.Add(ReadAheadAsync(objects[begun], reading, ahead, stopped.Token));
                 }
@@ -730,12 +743,17 @@ internal sealed partial class DatasetScanBuilder
 
     /// <summary>
     /// The rows of <paramref name="held"/> the scan keeps, read as the scan reads any object once <paramref name="reading"/>
-    /// lets one more be read, each batch that keeps a row copied under the question's account and counted in
+    /// lets one more be read, or at once when a request reads it whole, each batch that keeps a row copied under the question's account and counted in
     /// <paramref name="ahead"/> when given one, the scan's own batches being let go as it moves on.
     /// </summary>
     private async Task<List<RecordBatch>?> ReadAheadAsync(PositionedObject held, SemaphoreSlim reading, CopiedAhead? ahead, CancellationToken cancellationToken)
     {
-        await reading.WaitAsync(cancellationToken).ConfigureAwait(false);
+        bool gated = !ReadWhole(held);
+        if (gated)
+        {
+            await reading.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         List<RecordBatch> kept = [];
         try
         {
@@ -764,7 +782,10 @@ internal sealed partial class DatasetScanBuilder
         }
         finally
         {
-            reading.Release();
+            if (gated)
+            {
+                reading.Release();
+            }
         }
     }
 
