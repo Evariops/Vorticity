@@ -22,6 +22,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -32,6 +33,7 @@ using Vorticity.File;
 using Vorticity.Indexes;
 using Vorticity.IO;
 using Vorticity.Keys;
+using Vorticity.RowEncoding;
 using Vorticity.Scanning;
 using Vorticity.Tests.Scan;
 using Vorticity.Types;
@@ -40,7 +42,7 @@ using Xunit;
 
 namespace Vorticity.Tests.Indexes;
 
-public sealed class IndexFragmentTests
+public sealed partial class IndexFragmentTests
 {
     private const int Rows = 20_000;
     private const int BlockRows = 1_024;
@@ -101,6 +103,89 @@ public sealed class IndexFragmentTests
                 await CountAsync(file.ScanBuilder().Where(present)));
         }
     }
+
+    /// <summary>
+    /// The columns a build decodes are those its indexes read, own, nested or part of a composite key, and no other: a file
+    /// whose text cannot be read gives the fragments of the file whose text can, byte for byte, until one reads the text.
+    /// </summary>
+    [Fact]
+    public async Task ABuildReadsTheColumnsOfItsIndexesAlone()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Noted[] rows = new Noted[Rows];
+        for (int row = 0; row < Rows; row++)
+        {
+            rows[row] = new Noted(Id(row), "a note that is not read", new Stamped(Tag(row), row % 7), row % 3 == 0 ? null : Tag(row));
+        }
+
+        string directory = Path.Combine(AppContext.BaseDirectory, "fragments");
+        Directory.CreateDirectory(directory);
+        string path = Path.Combine(directory, $"noted-{Environment.ProcessId}-{Guid.NewGuid():N}.vortex");
+        try
+        {
+            VortexWriteOptions options = new VortexWriteOptions
+            {
+                Compression = CompressionProfile.None,
+                RowBlockSize = BlockRows,
+                ChunkTargetBytes = 1 << 16,
+                Identity = Guid.NewGuid(),
+            };
+            await using (VortexFileWriter writer = VortexSession.Default.CreateWriter<Noted>(path, options))
+            {
+                await writer.WriteAsync<Noted>(rows, ct);
+                await writer.CompleteAsync(ct);
+            }
+
+            byte[] whole = await System.IO.File.ReadAllBytesAsync(path, ct);
+            byte[] torn = (byte[])whole.Clone();
+            int notes = 0;
+            for (int at = torn.AsSpan().IndexOf("not read"u8); at >= 0; notes++)
+            {
+                torn[at] = 0xFF;
+                int next = torn.AsSpan(at).IndexOf("not read"u8);
+                at = next < 0 ? next : at + next;
+            }
+
+            Assert.True(notes >= Rows, $"{notes} notes");
+            IndexPolicy[] policies =
+            [
+                IndexPolicy.None.SortedRuns("Id"),
+                IndexPolicy.None.Bloom("At.Stamp"),
+                IndexPolicy.None.Bloom("Maybe").SortedRuns("At.Zone"),
+                IndexPolicy.None.ForKey(["Maybe", "At.Zone"], IndexKind.SortedRuns, new RowKeyEncoder(RowSortField.Ascending, RowSortField.Ascending)),
+            ];
+            foreach (IndexPolicy policy in policies.Select(static policy => policy.WithBudgetPerMille(1_000)))
+            {
+                foreach (RowRange range in new[] { new RowRange(0, Rows), Middle })
+                {
+                    IndexFragment expected = await BuildAsync(whole, policy, range);
+                    IndexFragment built = await BuildAsync(torn, policy, range);
+                    Assert.All(built.Reports, static report => Assert.Equal(IndexOutcome.Built, report.Outcome));
+                    Assert.True(expected.Bytes.Span.SequenceEqual(built.Bytes.Span));
+                }
+            }
+
+            await Assert.ThrowsAsync<VortexFormatException>(() => BuildAsync(torn, IndexPolicy.None.Bloom("Id").Bloom("Note"), new RowRange(0, Rows)));
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+
+        static async Task<IndexFragment> BuildAsync(byte[] data, IndexPolicy policy, RowRange range)
+        {
+            await using VortexFile file = await OpenAsync(data);
+            return await VortexFileIndexer.BuildFragmentAsync(file, policy, range);
+        }
+    }
+
+    /// <summary>A row of an identifier, a text no index of the test reads, a struct and a nullable number.</summary>
+    [VortexRecord]
+    internal partial record struct Noted(long Id, string Note, Stamped At, long? Maybe);
+
+    /// <summary>A struct whose fields are indexed.</summary>
+    [VortexRecord]
+    internal partial record struct Stamped(long Stamp, int Zone);
 
     [Fact]
     public async Task ABloomFragmentOverABlockRangeFindsEveryKeyOfItsRange()

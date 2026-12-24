@@ -1490,6 +1490,47 @@ internal sealed class IndexWriter : IDisposable
         : _nested?[slot] is { Length: > 0 } chain && chain[0] < _fieldCount ? chain[0]
         : _fieldCount - 1;
 
+    /// <summary>
+    /// Marks in <paramref name="reads"/> the top-level columns whose rows a builder still reads: a column's own builders, but
+    /// where every one gave up, those of a composite key's columns, and those of the paths beneath the column. A pass over a
+    /// written file decodes these and no other (<see cref="VortexFileIndexer"/>).
+    /// </summary>
+    /// <returns>How many are marked.</returns>
+    internal int Reads(Span<bool> reads)
+    {
+        reads.Clear();
+        for (int slot = 0; slot < _builders.Length; slot++)
+        {
+            if (_keyFields[slot] is { } key && _builders[slot].Count > 0)
+            {
+                foreach (int[] path in key)
+                {
+                    reads[path[0]] = true;
+                }
+            }
+            else if (slot < _fieldCount ? _variantFeeds?[slot] is not null || StillReads(_builders[slot]) : _builders[slot].Count > 0)
+            {
+                reads[FieldOfSlot(slot)] = true;
+            }
+        }
+
+        return reads.Count(true);
+
+        // A builder that gave up takes its rows by their count alone.
+        static bool StillReads(List<IndexBuilder> builders)
+        {
+            foreach (IndexBuilder builder in builders)
+            {
+                if (builder.Abandoned is null)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
     /// <summary>Whether every builder of slot <paramref name="slot"/> closes its chunk at once, freezing what the verdict weighs alone (<see cref="IndexBuilder.ClosesChunkLater"/>).</summary>
     internal bool ClosesAtOnce(int slot)
     {
