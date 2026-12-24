@@ -161,6 +161,92 @@ public sealed class FastLanesVectorTests
         }
     }
 
+    /// <summary>
+    /// A range asked of packed blocks answers as the scalar loop does, and a reference added while they unpack gives what
+    /// the scalar loop gives with it added after: at every width of every element, the element's own included, over
+    /// several blocks, for ranges that wrap and that hold one value, none or every one.
+    /// </summary>
+    [Fact]
+    public void EveryBitWidthJudgesAndAddsAsTheScalarLoop()
+    {
+        for (int bitWidth = 1; bitWidth <= 8; bitWidth++)
+        {
+            CompareBlocks<byte>(bitWidth, 8);
+        }
+
+        for (int bitWidth = 1; bitWidth <= 16; bitWidth++)
+        {
+            CompareBlocks<ushort>(bitWidth, 16);
+        }
+
+        for (int bitWidth = 1; bitWidth <= 32; bitWidth++)
+        {
+            CompareBlocks<uint>(bitWidth, 32);
+        }
+
+        for (int bitWidth = 1; bitWidth <= 64; bitWidth++)
+        {
+            CompareBlocks<ulong>(bitWidth, 64);
+        }
+    }
+
+    private static void CompareBlocks<T>(int bitWidth, int elementBits)
+        where T : unmanaged, System.Numerics.IBinaryInteger<T>, System.Numerics.IUnsignedNumber<T>, System.Numerics.IMinMaxValue<T>
+    {
+        const int Blocks = 3;
+        int lanes = FastLanes.BlockSize / elementBits;
+        int wordsPerBlock = lanes * bitWidth;
+        T[] packed = new T[Blocks * wordsPerBlock];
+        Random random = new Random((elementBits * 1000) + bitWidth);
+        random.NextBytes(MemoryMarshal.AsBytes(packed.AsSpan()));
+
+        // One value past the output, which no kernel may write.
+        T[] values = new T[(Blocks * FastLanes.BlockSize) + 1];
+        FastLanes.UnpackBlocks<T>(packed, bitWidth, values.AsSpan(0, Blocks * FastLanes.BlockSize), Blocks);
+        T[] expected = new T[Blocks * FastLanes.BlockSize];
+        for (int b = 0; b < Blocks; b++)
+        {
+            Span<T> block = expected.AsSpan(b * FastLanes.BlockSize, FastLanes.BlockSize);
+            ReadOnlySpan<T> words = packed.AsSpan(b * wordsPerBlock, wordsPerBlock);
+            if (bitWidth == elementBits)
+            {
+                FastLanes.UnpackBlock(words, bitWidth, block);
+            }
+            else
+            {
+                FastLanes.UnpackBlockScalar(words, bitWidth, block, FastLanes.PackedIndexTable(elementBits), elementBits, lanes);
+            }
+        }
+
+        Assert.Equal(expected, values.AsSpan(0, expected.Length).ToArray());
+        Assert.Equal(T.Zero, values[^1]);
+
+        T reference = T.CreateTruncating(0xF1E2_D3C4_B5A6_9788);
+        FastLanes.UnpackBlocks(packed, bitWidth, values.AsSpan(0, expected.Length), Blocks, reference);
+        for (int i = 0; i < expected.Length; i++)
+        {
+            Assert.True(expected[i] + reference == values[i], $"{elementBits}-bit elements at width {bitWidth}, value {i} with a reference");
+        }
+
+        Assert.Equal(T.Zero, values[^1]);
+        T most = bitWidth == elementBits ? T.MaxValue : (T.One << bitWidth) - T.One;
+        foreach ((T low, T span) in new[]
+        {
+            (expected[17], T.Zero), (most / (T.One + T.One), most), (T.Zero, most), (T.MaxValue - T.One, T.One + T.One), (most, T.Zero),
+        })
+        {
+            ulong[] scalar = new ulong[Blocks * FastLanes.BlockWords];
+            FastLanes.InRangeScalar<T>(packed, bitWidth, low, span, scalar, lanes, Blocks);
+
+            // Words of any bits before, and one past the answer, which no kernel may write.
+            ulong[] vector = new ulong[scalar.Length + 1];
+            Array.Fill(vector, 0xDEAD_BEEF_0BAD_F00D);
+            FastLanes.InRange<T>(packed, bitWidth, low, span, vector, Blocks);
+            Assert.Equal(scalar, vector.AsSpan(0, scalar.Length).ToArray());
+            Assert.Equal(0xDEAD_BEEF_0BAD_F00D, vector[^1]);
+        }
+    }
+
     private static void Compare<T>(int bitWidth, int elementBits)
         where T : unmanaged, System.Numerics.IBinaryInteger<T>, System.Numerics.IUnsignedNumber<T>
     {
