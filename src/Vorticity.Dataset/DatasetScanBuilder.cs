@@ -1093,13 +1093,14 @@ internal sealed partial class DatasetScanBuilder
     /// <summary>
     /// The objects that hold the scan's rows and its summaries keep, in the order of their rows, counted in
     /// <paramref name="metrics"/>: those a walk of the question or of the scan this one is a part of kept already
-    /// (<see cref="Over"/>), or the walk of the version's trees, less the entries <paramref name="covered"/> passes over.
+    /// (<see cref="Over"/>), or the walk of the version's trees, less the entries <paramref name="covered"/> passes over, and
+    /// those that hold none of the rows the scan takes by index.
     /// </summary>
     private IAsyncEnumerable<PositionedObject> PlacedObjectsAsync(
         DatasetScanCounters? metrics, CancellationToken cancellationToken, Func<int, InternalEntry, bool>? covered = null) =>
         _over is { } known && covered is null
             ? new KnownObjects(known, metrics)
-            : _version.WalkAsync(Pruner(), _from, _to, metrics, cancellationToken, covered);
+            : _version.WalkAsync(Pruner(), _from, _to, metrics, cancellationToken, covered, _take);
 
     /// <summary>The objects a scan reads that another walk kept, handed over in their order with no read and no page of a tree.</summary>
     private sealed class KnownObjects(ReadOnlyMemory<PositionedObject> objects, DatasetScanCounters? metrics) : IAsyncEnumerable<PositionedObject>

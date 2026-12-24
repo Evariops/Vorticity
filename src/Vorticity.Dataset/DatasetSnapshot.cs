@@ -94,7 +94,9 @@ internal sealed class DatasetSnapshot
     /// <summary>
     /// The objects inside <c>[from, to)</c> whose summaries, and their ancestors', do not refute
     /// the pruner, in key order. A null pruner keeps every object. A subtree of a level that
-    /// <paramref name="covered"/> says another answer takes whole, rollups', is passed over as a refuted one is.
+    /// <paramref name="covered"/> says another answer takes whole, rollups', is passed over as a refuted one is, and an object
+    /// that holds none of the rows <paramref name="taken"/>, ascending, when it is given, is neither parsed nor counted: over
+    /// one level, no page that holds none of them is read.
     /// </summary>
     /// <remarks>
     /// A single level takes its own walk, which places a subtree ruled out by its parent's row sum without reading it.
@@ -110,7 +112,8 @@ internal sealed class DatasetSnapshot
         long to,
         DatasetScanCounters? metrics,
         [EnumeratorCancellation] CancellationToken cancellationToken,
-        Func<int, InternalEntry, bool>? covered = null)
+        Func<int, InternalEntry, bool>? covered = null,
+        ReadOnlyMemory<long>? taken = null)
     {
         // Each node and each entry is asked about the pruner's columns alone, decoded out of its summaries in place into
         // one buffer the walk keeps; an entry is parsed whole only once it is kept, and then once a page for as long as
@@ -151,7 +154,7 @@ internal sealed class DatasetSnapshot
                 return false;
             };
 
-            await foreach (PositionedLeaf leaf in only.WalkLeavesAsync(Pages, from, to, descend, cancellationToken).ConfigureAwait(false))
+            await foreach (PositionedLeaf leaf in only.WalkLeavesHoldingAsync(Pages, from, to, taken, descend, cancellationToken).ConfigureAwait(false))
             {
                 TreePage.LeafReader entries = new TreePage.LeafReader(leaf.Page);
                 ObjectEntry?[]? slots = _objects.Entries.SlotsOf(leaf.Page, entries.Count);
@@ -160,7 +163,7 @@ internal sealed class DatasetSnapshot
                 {
                     long first = row;
                     row += held.Rows;
-                    if (first < to && row > from && Keeps(held, pruner, reader, metrics))
+                    if (first < to && row > from && (taken is not { } rows || DatasetTree.HoldsOne(rows.Span, first, row)) && Keeps(held, pruner, reader, metrics))
                     {
                         yield return new PositionedObject(EntryMemo.Of(slots, index, held.Value), first) { Level = level, TreeKey = held.Key };
                     }
@@ -217,7 +220,8 @@ internal sealed class DatasetSnapshot
                         }
                     }
                 }
-                else if (row + walk.Entry.Rows > from && Keeps(walk.Entry, pruner, reader, metrics))
+                else if (row + walk.Entry.Rows > from && (taken is not { } rows || DatasetTree.HoldsOne(rows.Span, row, row + walk.Entry.Rows))
+                    && Keeps(walk.Entry, pruner, reader, metrics))
                 {
                     yield return new PositionedObject(walk.Object, row) { Level = levels[smallest], TreeKey = walk.Entry.Key };
                 }
