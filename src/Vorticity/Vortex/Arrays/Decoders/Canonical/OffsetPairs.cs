@@ -10,6 +10,12 @@ namespace Vorticity.Arrays.Decoders.Canonical;
 internal static class OffsetPairs
 {
     /// <summary>
+    /// Rows of an array whose offsets are read whole whatever a take wants of it: so few decode as fast as the few a take
+    /// names, whose selection is a buffer of its own where offsets stored as they are need none.
+    /// </summary>
+    internal const int WholeRows = 2 * 1_024;
+
+    /// <summary>
     /// Decodes the offsets of the rows of <paramref name="wanted"/>, ascending, from child <paramref name="child"/>, and
     /// writes into <paramref name="starts"/> where each row's lies among those decoded, the one after it being its end; the
     /// child's first offset lies before them all when <paramref name="first"/> says so.
