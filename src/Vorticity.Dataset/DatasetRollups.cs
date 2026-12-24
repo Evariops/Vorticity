@@ -307,7 +307,8 @@ internal static class DatasetRollups
         }
 
         List<(int Field, PathCounts Paths)>[] paths = await Task.WhenAll(pathReads).ConfigureAwait(false);
-        RollupBuilder builder = new RollupBuilder(level, 1, key, version.Schema.Cut);
+        // A run of objects ends where the partition changes (Ranks): it holds one value, whose counts its totals are.
+        RollupBuilder builder = new RollupBuilder(level, 1, key, version.Schema.Cut, maxBuckets: 1);
         for (int i = 0; i < counted.Length; i++)
         {
             builder.AddObject(objects[run.First + i], counted[i], paths[i]);
