@@ -145,6 +145,66 @@ public sealed partial class GroupRoundTripTests
         }
     }
 
+    // A scan of rows reads further than it decodes over a source whose read is a round trip, whatever its lanes: as many
+    // splits as its lanes at first, or two, then twice as many at each batch its consumer takes, up to sixteen, each a
+    // request here but the last three, which the open read with the tail. Its reads ahead are reserved while it reads, a
+    // quarter of the budget at most: one that holds eight splits has the scan read two at once.
+    [Theory]
+    [InlineData(1, 0, new[] { 2, 8, 12 })]
+    [InlineData(4, 0, new[] { 4, 16, 2 })]
+    [InlineData(1, 8, new[] { 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2 })]
+    public async Task AScanOfRowsReadsFurtherThanItDecodes(int degree, int budgetSplits, int[] sizes)
+    {
+        string path = await WriteAsync();
+        try
+        {
+            long split;
+            await using (VortexSession copying = VortexSession.Create(options => options.MapFiles = false))
+            await using (VortexFile file = await copying.OpenAsync(path, cancellationToken: Ct))
+            {
+                split = new FileScanSource(file).ReadAheadBytes(new ScanSpec());
+            }
+
+            QueryMemoryBudget budget = new QueryMemoryBudget(budgetSplits == 0 ? 1L << 30 : budgetSplits * split);
+            await using VortexSession session = VortexSession.Create(options =>
+            {
+                options.MaxDegreeOfParallelism = degree;
+                options.MemoryBudget = budget;
+            });
+            using Rounds<string> rounds = new Rounds<string>();
+            CountingSource source = new CountingSource(MemoryMappedSegmentSource.Open(path), rounds);
+            await using (VortexFile file = await VortexFile.OpenAsync(source, new VortexOpenOptions { LeaveSourceOpen = true }, Ct))
+            {
+                file.Session = session;
+                long held = 0;
+                List<Row> read = await rounds.RoundsAsync(
+                    async () =>
+                    {
+                        List<Row> rows = [];
+                        await foreach (Row row in file.Scan<Row>().ToRecordsAsync(Ct))
+                        {
+                            held = Math.Max(held, budget.ReservedBytes);
+                            rows.Add(row);
+                        }
+
+                        return rows;
+                    },
+                    sizes,
+                    Ct);
+                Assert.Equal(Values(), read);
+                int ahead = budgetSplits == 0 ? 16 : budgetSplits / 4;
+                Assert.True(held >= ahead * split, $"{held} bytes reserved for {ahead} splits of {split}");
+            }
+
+            Assert.Equal(0, budget.ReservedBytes);
+            await source.DisposeAsync();
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
     // The reads a lane has in flight over a source that copies them, positional reads here, are reserved
     // with its working memory when it is admitted: its share of the pass's splits ahead, four each of four
     // lanes, each the largest of the layout. Over a mapping, a read is a view, and nothing more is reserved.
@@ -260,12 +320,9 @@ public sealed partial class GroupRoundTripTests
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
-    /// <summary>A key of ten thousand values in no order and a value, in 25 chunks of a block.</summary>
-    private static async Task<string> WriteAsync()
+    /// <summary>The rows the file holds: a key of ten thousand values in no order and a value.</summary>
+    private static Row[] Values()
     {
-        string directory = Path.Combine(AppContext.BaseDirectory, "group-round-trips");
-        Directory.CreateDirectory(directory);
-        string path = Path.Combine(directory, $"rows-{Environment.ProcessId}-{Guid.NewGuid():N}.vortex");
         Row[] rows = new Row[Rows];
         for (int row = 0; row < Rows; row++)
         {
@@ -273,6 +330,16 @@ public sealed partial class GroupRoundTripTests
             rows[row] = new Row((int)((mix >> 24) % 10_000), (long)((mix >> 8) % 100));
         }
 
+        return rows;
+    }
+
+    /// <summary>The rows of <see cref="Values"/>, in 25 chunks of a block.</summary>
+    private static async Task<string> WriteAsync()
+    {
+        string directory = Path.Combine(AppContext.BaseDirectory, "group-round-trips");
+        Directory.CreateDirectory(directory);
+        string path = Path.Combine(directory, $"rows-{Environment.ProcessId}-{Guid.NewGuid():N}.vortex");
+        Row[] rows = Values();
         await using (VortexFileWriter writer = VortexSession.Default.CreateWriter<Row>(path, new VortexWriteOptions { RowBlockSize = 8_192, ChunkTargetBytes = 1 }))
         {
             await writer.WriteAsync<Row>(rows, Ct);

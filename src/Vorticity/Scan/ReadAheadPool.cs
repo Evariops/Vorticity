@@ -1,3 +1,4 @@
+using System;
 using System.Threading;
 
 namespace Vorticity.Scanning;
@@ -15,14 +16,16 @@ namespace Vorticity.Scanning;
 /// builders and scans every question makes, beside that count, cost each of them its bytes. A pass gives its number back
 /// when it ends (<see cref="Dispose"/>); a scan that meets a number given back reads ahead of its own alone.
 /// </remarks>
-internal sealed class ReadAheadPool : System.IDisposable
+internal sealed class ReadAheadPool : IDisposable
 {
     /// <summary>The splits a lane's scan reads ahead at most, its own share and those it takes: what eight lanes reading two each keep in flight.</summary>
     internal const int Most = 16;
 
-    // The splits a count carries below the pool's number, and the passes that hold a number at once.
+    // The splits a count carries below the pool's number, and the passes that hold a number at once; above them, whether the
+    // count is one of a scan of rows, which carries no pool.
     private const int SplitBits = 16;
     private const int Numbers = 255;
+    private const int RowsBit = 1 << 24;
 
     private static readonly ReadAheadPool?[] s_pools = new ReadAheadPool?[Numbers + 1];
 
@@ -61,7 +64,24 @@ internal sealed class ReadAheadPool : System.IDisposable
     /// <summary><paramref name="splits"/> read ahead, carrying <paramref name="pool"/>'s number when there is one.</summary>
     internal static int Carry(int splits, ReadAheadPool? pool) => pool is null || splits <= 0 ? splits : splits | (pool._number << SplitBits);
 
-    /// <summary>The splits a count <see cref="Carry"/> made reads ahead of its own.</summary>
+    /// <summary>
+    /// <paramref name="splits"/> read ahead at most by a scan whose rows go to its consumer, which may stop at any batch:
+    /// reached as it takes them (<see cref="Reached"/>), where an aggregation's lane reads every split it is given.
+    /// </summary>
+    internal static int ForRows(int splits) => splits | RowsBit;
+
+    /// <summary>Whether <see cref="ForRows"/> made the count.</summary>
+    internal static bool IsForRows(int carried) => (carried & RowsBit) != 0;
+
+    /// <summary>
+    /// The splits of at most <paramref name="splits"/> a scan of rows has in flight once its consumer took
+    /// <paramref name="delivered"/> batches: two at first, and twice as many at each batch after it. One that stops at its
+    /// first batches then read a few splits past them, and one that reads on reaches sixteen at its fourth.
+    /// </summary>
+    internal static int Reached(int splits, long delivered) =>
+        delivered >= 16 ? splits : Math.Min(splits, BatchAsyncEnumerator.ReadAheadSplits << (int)delivered);
+
+    /// <summary>The splits a count <see cref="Carry"/> or <see cref="ForRows"/> made reads ahead of its own.</summary>
     internal static int SplitsOf(int carried) => carried & ((1 << SplitBits) - 1);
 
     /// <summary>The pool a count <see cref="Carry"/> made carries; null for none, or one whose pass ended.</summary>

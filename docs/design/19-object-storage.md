@@ -641,9 +641,12 @@ request in flight once ranges passed a few megabytes, it bounded again what the 
 session already bound, and nothing measured it against a service. It comes back with a measurement
 of a scan against the services, if the session's count falls short of a link. What a scan keeps in
 flight is sized in bytes instead, by a fixed target: a pass reads ahead as many splits as hold
-16 MiB, between sixteen and sixty-four, and so does a plain scan of one lane, both reserved in the
-memory budget ([admission](16-queries.md)). Sixteen in flight, the session's bound until then, left a
-store 5 ms away to bound a scan of rows by its latency.
+16 MiB, between sixteen and sixty-four, and so does a scan of rows whatever its lanes, both reserved
+in the memory budget ([admission](16-queries.md)), a scan of rows within a quarter of what the budget
+has left. It decodes no more splits at once than its lanes, the others waiting as they were read, and
+it starts with as many reads as lanes, two at least, then twice as many at each batch its consumer
+takes, so that one that stops early reads little it does not use. Sixteen in flight, the session's
+bound until then, left a store 5 ms away to bound a scan of rows by its latency.
 
 ### 10.2 Bytes land once
 

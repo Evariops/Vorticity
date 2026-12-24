@@ -563,12 +563,12 @@ internal sealed partial class DatasetScanBuilder
     /// <summary>
     /// The splits each object's scan of one lane reads ahead of the one it decodes, over a store whose read is a round
     /// trip (<see cref="ScanSpec.ReadAhead"/>): what an aggregation's lane is granted, which an object's scan reads as a
-    /// file's would.
+    /// file's would. Null grants nothing, and leaves a scan of rows to reserve its own (<see cref="ReadsAhead"/>).
     /// </summary>
-    internal DatasetScanBuilder WithReadAhead(int splits)
+    internal DatasetScanBuilder WithReadAhead(int? splits)
     {
-        _readAhead = splits;
-        _readAheadGranted = true;
+        _readAhead = splits ?? 0;
+        _readAheadGranted = splits is not null;
         return this;
     }
 

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using Vorticity.Aggregating;
 using Vorticity.Arrays;
 using Vorticity.Columns;
 using Vorticity.Compute;
@@ -117,6 +118,42 @@ internal sealed class ScanBuilder
     {
         _prefetch = -splits;
         return this;
+    }
+
+    /// <summary>
+    /// Has this scan of rows read ahead, over a source whose read is a round trip, as many of its splits as a pass's lanes
+    /// keep in flight together (<see cref="AggregationEngine.TotalAhead"/>), whatever its own lanes, which decode no more of
+    /// them at once than they would: reserved in <paramref name="question"/>'s memory as a pass reserves them, or in one of
+    /// its own for a scan asked of no question, half as many at a time while they would take more than a quarter of what the
+    /// budget has left, the rest being for the operators the rows go to, and none below two, the scan then reading what it
+    /// decodes. The reservation, held while the scan reads; the default when it reads none ahead.
+    /// </summary>
+    internal QueryMemory.Reservation ReserveReadsAhead(QueryMemory? question)
+    {
+        if (_file.Source.CostsNoRoundTrip || LargestSplitBytes() is not (> 0 and var split))
+        {
+            return default;
+        }
+
+        QueryMemory memory = question ?? QueryMemory.Start(_file.Session);
+        int ahead = AggregationEngine.TotalAhead(split);
+        while (ahead >= BatchAsyncEnumerator.ReadAheadSplits && !(memory.CanGrow(4 * ahead * split) && memory.TryGrow(ahead * split)))
+        {
+            ahead /= 2;
+        }
+
+        if (ahead < BatchAsyncEnumerator.ReadAheadSplits)
+        {
+            if (question is null)
+            {
+                memory.Dispose();
+            }
+
+            return default;
+        }
+
+        WithReadAhead(ReadAheadPool.ForRows(ahead));
+        return new QueryMemory.Reservation(memory, ahead * split, owned: question is null);
     }
 
     /// <summary>Lets the decoders deliver dictionary and run-end columns in their encoded form.</summary>

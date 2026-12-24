@@ -20,41 +20,15 @@ namespace Vorticity.Dataset;
 internal sealed partial class DatasetScanBuilder
 {
     /// <summary>
-    /// Has the scan of one lane of an object read ahead, over a store whose read is a round trip, as many of its splits as
-    /// a pass's lanes keep in flight together (<see cref="AggregationEngine.TotalAhead"/>), reserved in the session's
-    /// budget as a pass reserves them: half as many at a time as the budget grants fewer, and none below two, the scan
-    /// then decoding a batch ahead as before. The reservation, held while the scan reads; null when it reads none ahead:
-    /// an aggregation's lane, granted its own, a scan of several lanes, of a take, or of a file that costs no round trip.
+    /// Has the scan of an object's rows read ahead (<see cref="ScanBuilder.ReserveReadsAhead"/>), reserved in the question's
+    /// memory. The reservation, held while the scan reads; null when it reads none ahead: an aggregation's lane, granted its
+    /// own, one of objects answered side by side, a scan of a take or in the key's order, or one asked to read nothing ahead,
+    /// or to decode several batches ahead, whose reads go as far.
     /// </summary>
-    private QueryMemory.Reservation ReadsAhead(ScanBuilder scan, VortexFile file)
-    {
-        if (_readAheadGranted || ScanDegree > 1 || _options.Prefetch > 1 || _take is not null || _orderPaths is not null
-            || file.Source.CostsNoRoundTrip || scan.LargestSplitBytes() is not (> 0 and var split))
-        {
-            return default;
-        }
-
-        // In the question's memory: a memory of its own only for a scan asked of no question.
-        QueryMemory memory = _memory ?? QueryMemory.Start(_dataset.Session);
-        int ahead = AggregationEngine.TotalAhead(split);
-        while (ahead >= BatchAsyncEnumerator.ReadAheadSplits && !memory.TryGrow(ahead * split))
-        {
-            ahead /= 2;
-        }
-
-        if (ahead < BatchAsyncEnumerator.ReadAheadSplits)
-        {
-            if (_memory is null)
-            {
-                memory.Dispose();
-            }
-
-            return default;
-        }
-
-        scan.WithReadAhead(ahead);
-        return new QueryMemory.Reservation(memory, (long)ahead * split, owned: _memory is null);
-    }
+    private QueryMemory.Reservation ReadsAhead(ScanBuilder scan) =>
+        _readAheadGranted || _fannedOut || _options.Prefetch != 1 || _take is not null || _orderPaths is not null
+            ? default
+            : scan.ReserveReadsAhead(_memory);
 
     /// <summary>
     /// A lease of <paramref name="held"/>: for a scan that reads keys of variant columns, an object of level 0
@@ -1039,7 +1013,7 @@ internal sealed partial class DatasetScanBuilder
                         ?? throw new InvalidOperationException($"The granules of '{held.Entry.Key}' its statistics leave are not the blocks of its scan."));
                 }
 
-                using QueryMemory.Reservation ahead = ReadsAhead(scan, lease.File);
+                using QueryMemory.Reservation ahead = ReadsAhead(scan);
                 await foreach (RecordBatch batch in scan.ExecuteAsync()
                     .WithCancellation(cancellationToken).ConfigureAwait(false))
                 {
@@ -1116,7 +1090,7 @@ internal sealed partial class DatasetScanBuilder
         ScanBuilder? scan = held.Entry.HasDeletions
             ? null
             : Of(file, held).WithPruned(settling.Live).WithMaxBatchRows(BlockBatch(settling.Live)).WithGranules(GeometryOf(file));
-        using QueryMemory.Reservation ahead = scan is null ? default : ReadsAhead(scan, file);
+        using QueryMemory.Reservation ahead = scan is null ? default : ReadsAhead(scan);
         IAsyncEnumerable<RecordBatch> rows = scan?.ExecuteAsync()
             ?? LiveAsync(file, held, _filter, _mask, held.FirstRow, _options.Compact, reshaped: false, cancellationToken, pruned: settling.Live);
         RecordBatch? view = null;
@@ -1249,7 +1223,7 @@ internal sealed partial class DatasetScanBuilder
             ScanBuilder second = first.ByPlaces
                 ? Configure(file.ScanBuilder(), null, _mask, canonical: false).Take(first.Rows).WithGranules(GeometryOf(file))
                 : Of(file, held).WithGranuleMask(Masked(file, first.Granules)).WithGranules(GeometryOf(file));
-            using QueryMemory.Reservation reads = ReadsAhead(second, file);
+            using QueryMemory.Reservation reads = ReadsAhead(second);
             await foreach (RecordBatch batch in second.ExecuteAsync().WithCancellation(cancellationToken).ConfigureAwait(false))
             {
                 yield return InDataset(batch, held.FirstRow, ref view);
@@ -1265,7 +1239,7 @@ internal sealed partial class DatasetScanBuilder
         ulong[]? blocked = notes ? new ulong[(blocks + 63) / 64] : null;
         long keptBlocks = 0;
         long selected = 0;
-        using QueryMemory.Reservation ahead = ReadsAhead(scan, file);
+        using QueryMemory.Reservation ahead = ReadsAhead(scan);
         await foreach (RecordBatch batch in scan.ExecuteAsync().WithCancellation(cancellationToken).ConfigureAwait(false))
         {
             if (noted is not null)
