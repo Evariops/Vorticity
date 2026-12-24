@@ -948,7 +948,7 @@ internal sealed class FlatLayoutReader : LayoutReader
                 chunkRoot = LoadRoot(in node, context);
             }
 
-            if (!context.Decode.SelectsWithoutFullDecode(in chunkRoot, node.DType))
+            if (!SelectsInScope(in chunkRoot, in node, context))
             {
                 // Where the whole chunk would be decoded to gather a few rows out of it, a window of
                 // it, or the range the selection spans, is decoded instead when the encoding can.
@@ -1021,6 +1021,23 @@ internal sealed class FlatLayoutReader : LayoutReader
         }
 
         return Push(in wholeRoot, in node, in fields, context, total);
+    }
+
+    /// <summary>
+    /// Whether the chunk's root takes a selection of its rows without decoding the rest, asked under the scope its decode
+    /// runs in: a struct answers for a field decoded whole once for every batch only where that scope keeps it.
+    /// </summary>
+    private static bool SelectsInScope(in ArrayNode root, in LayoutNode node, ScanContext context)
+    {
+        uint? outer = context.Decode.BeginNodeCheckScope(node.Segments[0]);
+        try
+        {
+            return context.Decode.SelectsWithoutFullDecode(in root, node.DType);
+        }
+        finally
+        {
+            context.Decode.EndNodeCheckScope(outer);
+        }
     }
 
     /// <summary>

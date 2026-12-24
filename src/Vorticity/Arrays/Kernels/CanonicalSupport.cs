@@ -239,6 +239,38 @@ internal static class CanonicalSupport
     }
 
     /// <summary>
+    /// The rows at <paramref name="wanted"/> of a buffer of <paramref name="length"/> values of <paramref name="width"/>
+    /// bytes, gathered into a buffer of their own: the values of an encoding that stores them as they lie.
+    /// </summary>
+    /// <param name="context">The decode context.</param>
+    /// <param name="values">The values, exactly <paramref name="length"/> of them.</param>
+    /// <param name="width">Bytes a value.</param>
+    /// <param name="length">How many values there are.</param>
+    /// <param name="wanted">Row indices, strictly ascending.</param>
+    /// <param name="id">The encoding's name, for a message.</param>
+    /// <exception cref="VortexFormatException">A row wanted lies past the values.</exception>
+    internal static VortexBuffer GatherFixed(
+        ArrayDecodeContext context, VortexBuffer values, int width, int length, ReadOnlySpan<int> wanted, string id)
+    {
+        int count = wanted.Length;
+        if (count == 0)
+        {
+            return VortexBuffer.Empty;
+        }
+
+        VortexBuffer gathered = AllocateUninitialized(
+            context, ArrayDecodeContext.CheckedMultiply(count, width, id + " selected values"),
+            Math.Min(width, MaxRequiredAlignment), out Span<byte> destination);
+        if (RowKernels.Gather(
+                MemoryMarshal.AsBytes(wanted), PType.I32, values.Span, width, length, destination, count) >= 0)
+        {
+            throw new VortexFormatException($"{id} was asked for a row past its {length}.");
+        }
+
+        return gathered;
+    }
+
+    /// <summary>
     /// The first <c>into.Length</c> elements of an integer buffer, each read as
     /// <see cref="ReadInteger"/> reads one and <paramref name="add"/> added, into
     /// <paramref name="into"/>: the physical type resolved once for the run rather than once an

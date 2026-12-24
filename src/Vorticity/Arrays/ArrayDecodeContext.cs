@@ -573,6 +573,12 @@ internal sealed class ArrayDecodeContext
             : DecodeChildShared(in node, childIndex, childDType, childLength);
 
     /// <summary>
+    /// Whether a child decoded whole now (<see cref="DecodeWholeChild"/>) serves every batch of the chunk rather than this
+    /// one alone: inside a reader's scope over the node, which says the node outlives the batch.
+    /// </summary>
+    internal bool SharesWholeChildren => _scan.NodeCheckScope is not null;
+
+    /// <summary>
     /// Whether this scan holds child <paramref name="childIndex"/> of <paramref name="node"/> decoded whole already
     /// (<see cref="DecodeWholeChild"/>), which a range of the node then slices rather than decode its part again.
     /// </summary>
