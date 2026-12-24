@@ -45,7 +45,15 @@ internal sealed partial class DatasetScanBuilder
         if (!_memoChecked)
         {
             _memoChecked = true;
-            await _dataset.LevelZero.ForgetMovedAsync(_version, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await _dataset.LevelZero.ForgetMovedAsync(_version, cancellationToken).ConfigureAwait(false);
+            }
+            catch when (opened is not null)
+            {
+                await ObjectOpener.GiveBackAsync(opened).ConfigureAwait(false);
+                throw;
+            }
         }
 
         ObjectLease lease = ThroughMemo(held, _variantKeys)
@@ -972,9 +980,12 @@ internal sealed partial class DatasetScanBuilder
     private Indexes.GranuleGeometry? GeometryOf(VortexFile file) =>
         Reads.TryGetGeometry(file, out Indexes.GranuleGeometry? geometry) ? geometry : null;
 
-    /// <summary>One object's rows as the dataset's, its lease held until the last is read.</summary>
+    /// <summary>
+    /// One object's rows as the dataset's, its lease held until the last is read: the one <paramref name="opened"/> rents, taken
+    /// over from the scan's opener by the caller, or one of its own.
+    /// </summary>
     private async IAsyncEnumerable<RecordBatch> RowsAsync(
-        PositionedObject held, int open, [EnumeratorCancellation] CancellationToken cancellationToken)
+        PositionedObject held, int open, [EnumeratorCancellation] CancellationToken cancellationToken, Task<ObjectLease>? opened = null)
     {
         // The marks of the columns read, beside the object's open, when a read of a part of it may ask them (under a filter,
         // a take, the granules of the key's index or a range of the scan) and the tail the open reads does not hold them all;
@@ -986,7 +997,7 @@ internal sealed partial class DatasetScanBuilder
             : null;
         try
         {
-            await foreach (RecordBatch batch in OpenedRowsAsync(held, open, marks, cancellationToken).ConfigureAwait(false))
+            await foreach (RecordBatch batch in OpenedRowsAsync(held, open, marks, opened, cancellationToken).ConfigureAwait(false))
             {
                 yield return batch;
             }
@@ -1002,9 +1013,10 @@ internal sealed partial class DatasetScanBuilder
 
     /// <summary>One object's rows as the dataset's, its lease held until the last is read, the marks of its columns on their way.</summary>
     private async IAsyncEnumerable<RecordBatch> OpenedRowsAsync(
-        PositionedObject held, int open, Task<Indexes.ColumnMarks?[]>? marks, [EnumeratorCancellation] CancellationToken cancellationToken)
+        PositionedObject held, int open, Task<Indexes.ColumnMarks?[]>? marks, Task<ObjectLease>? opened,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        ObjectLease lease = await RentAsync(held, cancellationToken, rows: true).ConfigureAwait(false);
+        ObjectLease lease = await RentAsync(held, cancellationToken, rows: true, opened).ConfigureAwait(false);
         await using (lease.ConfigureAwait(false))
         {
             RecordOpen(lease, open);

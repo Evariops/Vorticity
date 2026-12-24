@@ -219,9 +219,13 @@ internal sealed class BatchAsyncEnumerable : IAsyncEnumerable<RecordBatch>
 
     /// <summary>
     /// The splits the scan keeps going at once: the degree, widened by the read-ahead; two at least for a consumer that takes
-    /// batches over, whose lanes the scan cannot reuse at the next step.
+    /// batches over, whose lanes the scan cannot reuse at the next step. One for a scan of one split, which a second lane has
+    /// nothing to do in: sent through the lanes, it cost their hand-over to a scan that waits for it all the same.
     /// </summary>
-    private int Lanes => _reverse ? 1 : Math.Max(Handover is null ? 1 : 2 + (Handover.Ahead?.PerInput ?? 0), Math.Max(_degree, Prefetch > 0 ? Prefetch + 1 : 1));
+    private int Lanes => _reverse || IsOne ? 1 : Math.Max(Handover is null ? 1 : 2 + (Handover.Ahead?.PerInput ?? 0), Math.Max(_degree, Prefetch > 0 ? Prefetch + 1 : 1));
+
+    /// <summary>Whether the scan reads one split at most, for a consumer done with each batch at the next. A take cuts its own splits.</summary>
+    private bool IsOne => _take is null && Handover is null && _plan.IsOne;
 
     /// <summary>
     /// The splits of those that may decode at once beside the consumer, each on a lane of the session's: the degree but the
@@ -229,7 +233,7 @@ internal sealed class BatchAsyncEnumerable : IAsyncEnumerable<RecordBatch>
     /// alone; every split but the consumer's for a consumer that holds a lane of the session's itself. A split reads on
     /// no lane: its reads wait for the store, not for a core.
     /// </summary>
-    private int Decoders => _reverse ? 0 : ConsumerHoldsLane ? Lanes - 1 : Math.Max(_degree, 1) - 1;
+    private int Decoders => _reverse || IsOne ? 0 : ConsumerHoldsLane ? Lanes - 1 : Math.Max(_degree, 1) - 1;
 
     /// <summary>
     /// The splits a scan keeps in flight, decoding or decoded and waiting for the consumer: its

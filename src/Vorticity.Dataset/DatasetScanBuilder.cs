@@ -666,102 +666,22 @@ internal sealed partial class DatasetScanBuilder
             .GetAsyncEnumerator(cancellationToken);
         await using (walk.ConfigureAwait(false))
         {
-            using CancellationTokenSource stopped = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            bool prefetch = _options.Prefetch > 0;
-            bool readOn = false;
-            ObjectBatches? current = null;
-            Task<ObjectBatches?>? ahead = null;
-            try
+            BatchesAhead ahead = new BatchesAhead(this, walk, cancellationToken);
+            await using (ahead.ConfigureAwait(false))
             {
-                current = await NextObjectAsync(walk, 1, stopped.Token).ConfigureAwait(false);
-                while (current is { } reading)
+                while (await ahead.NextAsync().ConfigureAwait(false) is { } reading)
                 {
-                    if (readOn && prefetch)
-                    {
-                        ahead ??= NextObjectAsync(walk, 2, stopped.Token);
-                    }
-
+                    await using ConfiguredAsyncDisposable read = reading.Batches.ConfigureAwait(false);
                     for (bool more = reading.Any; more; more = await reading.Batches.MoveNextAsync().ConfigureAwait(false))
                     {
                         yield return reading.Batches.Current;
-                        if (!readOn)
-                        {
-                            // Past the scan's first batch, the consumer reads on: the next object opens ahead.
-                            readOn = true;
-                            if (prefetch)
-                            {
-                                ahead ??= NextObjectAsync(walk, 2, stopped.Token);
-                            }
-                        }
-                    }
 
-                    current = null;
-                    await reading.Batches.DisposeAsync().ConfigureAwait(false);
-                    if (ahead is { } next)
-                    {
-                        ahead = null;
-                        current = await next.ConfigureAwait(false);
+                        // Past the scan's first batch, the consumer reads on: the next objects are read ahead.
+                        ahead.ReadOn();
                     }
-                    else
-                    {
-                        current = await NextObjectAsync(walk, 1, stopped.Token).ConfigureAwait(false);
-                    }
-                }
-            }
-            finally
-            {
-                if (current is { } left)
-                {
-                    await left.Batches.DisposeAsync().ConfigureAwait(false);
-                }
-
-                if (ahead is { } late)
-                {
-                    // The consumer stopped, or a failure is on its way out: the object opened ahead
-                    // holds rows nobody asked for, and whatever its open met is not this scan's answer.
-                    await stopped.CancelAsync().ConfigureAwait(false);
-                    await ((Task)late).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-                    if (late.IsCompletedSuccessfully && await late.ConfigureAwait(false) is { } unread)
-                    {
-                        await unread.Batches.DisposeAsync().ConfigureAwait(false);
-                    }
-
-                    VortexTelemetry.Ended(late, "dataset.read_ahead");
                 }
             }
         }
-    }
-
-    /// <summary>An object being read: its batches as the dataset's rows, positioned on the first one when <paramref name="Any"/>.</summary>
-    private readonly record struct ObjectBatches(IAsyncEnumerator<RecordBatch> Batches, bool Any);
-
-    /// <summary>
-    /// The next object the scan covers, opened and positioned on its first batch, or none past the
-    /// last; <paramref name="open"/> is how many objects are open with it.
-    /// </summary>
-    private async Task<ObjectBatches?> NextObjectAsync(IAsyncEnumerator<PositionedObject> walk, int open, CancellationToken cancellationToken)
-    {
-        while (await walk.MoveNextAsync().ConfigureAwait(false))
-        {
-            PositionedObject held = walk.Current;
-            if (Covered(held) == 0)
-            {
-                continue;
-            }
-
-            IAsyncEnumerator<RecordBatch> batches = ObjectAsync(held, open, cancellationToken).GetAsyncEnumerator(cancellationToken);
-            try
-            {
-                return new ObjectBatches(batches, await batches.MoveNextAsync().ConfigureAwait(false));
-            }
-            catch
-            {
-                await batches.DisposeAsync().ConfigureAwait(false);
-                throw;
-            }
-        }
-
-        return null;
     }
 
     /// <summary>
@@ -848,7 +768,7 @@ internal sealed partial class DatasetScanBuilder
                     yield return held;
                     if (opener is not null)
                     {
-                        window = Math.Min(opener.Most, window * 2);
+                        window = Math.Min(Volatile.Read(ref _taken) is >= 0 and < FirstObjects ? Math.Min(FirstAhead, opener.Most) : opener.Most, window * 2);
                         await opener.GiveBackAsync(held.Entry).ConfigureAwait(false);
                     }
                 }
@@ -866,6 +786,22 @@ internal sealed partial class DatasetScanBuilder
     }
 
     /// <summary>
+    /// The objects whose batches the scan's own consumer took, for a scan of rows whose walk goes ahead of it
+    /// (<see cref="BatchesAhead"/>); -1 for a walk its consumer drives.
+    /// </summary>
+    private int _taken = -1;
+
+    /// <summary>
+    /// The objects a consumer of rows takes before the walk opens more than <see cref="FirstAhead"/> of them ahead of the one it
+    /// hands over: the window doubles as the walk goes on, which runs ahead of a consumer that may stop at its next batch, and one
+    /// that read three objects of forty had them all opened.
+    /// </summary>
+    private const int FirstObjects = 4;
+
+    /// <summary>The objects opened ahead at most until the consumer took <see cref="FirstObjects"/>.</summary>
+    private const int FirstAhead = 8;
+
+    /// <summary>
     /// Whether the consumer of a walk opens <paramref name="held"/>, and not through the memo of level 0: a scan of rows every
     /// object it covers rows of, a count those its entries do not settle over <paramref name="range"/> (<see cref="Settled"/>),
     /// any other question those <paramref name="opens"/> says it does.
@@ -879,10 +815,6 @@ internal sealed partial class DatasetScanBuilder
     /// otherwise. The scan that made it gives it back.
     /// </summary>
     private ObjectOpener? _opener;
-
-    /// <summary>One object's batches as the dataset's rows, its lease held until the last is read.</summary>
-    private IAsyncEnumerable<RecordBatch> ObjectAsync(PositionedObject held, int open, CancellationToken cancellationToken) =>
-        RowsAsync(held, open, cancellationToken);
 
     /// <summary>
     /// The scan of rows <c>[from, to)</c> <paramref name="filter"/> keeps, as this scan reads rows, with no states asked and

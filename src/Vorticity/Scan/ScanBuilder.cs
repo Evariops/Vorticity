@@ -126,11 +126,12 @@ internal sealed class ScanBuilder
     /// them at once than they would: reserved in <paramref name="question"/>'s memory as a pass reserves them, or in one of
     /// its own for a scan asked of no question, half as many at a time while they would take more than a quarter of what the
     /// budget has left, the rest being for the operators the rows go to, and none below two, the scan then reading what it
-    /// decodes. The reservation, held while the scan reads; the default when it reads none ahead.
+    /// decodes. A scan of one split has none to read ahead, and the small objects of a dataset read side by side would each
+    /// reserve several. The reservation, held while the scan reads; the default when it reads none ahead.
     /// </summary>
     internal QueryMemory.Reservation ReserveReadsAhead(QueryMemory? question)
     {
-        if (_file.Source.CostsNoRoundTrip || LargestSplitBytes() is not (> 0 and var split))
+        if (_file.Source.CostsNoRoundTrip || LargestSplitBytes(out bool one) is not (> 0 and var split) || one)
         {
             return default;
         }
@@ -949,13 +950,17 @@ internal sealed class ScanBuilder
     /// under the projection registers its offsets by the split's own rows, which its chunks do not bound, and is walked
     /// split by split.
     /// </remarks>
-    internal long LargestSplitBytes()
+    internal long LargestSplitBytes() => LargestSplitBytes(out _);
+
+    /// <summary>The same, and whether the scan reads <paramref name="one"/> split at most (<see cref="SplitPlan.IsOne"/>).</summary>
+    private long LargestSplitBytes(out bool one)
     {
         LayoutTree tree = _file.LayoutTree;
         ScanProjection keep = _fields is null ? ScanProjection.All : ScanProjection.Create(_fields.Build());
         ScanProjection read = _filter is null ? keep : Union(keep, _filterPaths!);
         (RowRange rows, _, long cap) = Frame(tree);
         SplitPlan plan = SplitPlan.Compute(tree, rows, read.RootMask, cap, _windowRows);
+        one = _take is null && plan.IsOne;
         LayoutNode root = tree.Root;
         LayoutReader reader = LayoutReaderTable.Require(in root);
         FieldMask mask = read.RootMask;
