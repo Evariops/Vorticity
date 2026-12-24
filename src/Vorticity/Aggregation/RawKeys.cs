@@ -352,7 +352,33 @@ internal sealed class RawKeys<TWord> : GroupKeys
 
     internal override bool Orders(int component) => !IsFloat(_layout.Shapes[component].PType);
 
+    internal override bool IsNullKey(int group, int component) => Component(_keys[group], component).Null;
+
     internal override int CompareKeys(int a, int b, int component) => Compare(_keys[a], _keys[b], component);
+
+    /// <summary>An integer column's values, their sign bit flipped when they have one, a null past those narrower than 64 bits.</summary>
+    internal override bool TryOrderKeys(ReadOnlySpan<int> groups, int component, Span<ulong> into, out bool nulls)
+    {
+        nulls = false;
+        PType type = _layout.Shapes[component].PType;
+        if (IsFloat(type))
+        {
+            return false;
+        }
+
+        int width = _layout.Widths[component];
+        ulong flip = type is PType.I8 or PType.I16 or PType.I32 or PType.I64 ? 1UL << (width - 1) : 0;
+        bool any = false;
+        for (int i = 0; i < groups.Length; i++)
+        {
+            (bool isNull, ulong bits) = Component(_keys[groups[i]], component);
+            any |= isNull;
+            into[i] = isNull ? ulong.MaxValue : bits ^ flip;
+        }
+
+        nulls = any && width == 64;
+        return true;
+    }
 
     internal override int CompareKeys(GroupKeys other, int a, int b, int component) =>
         Compare(_keys[a], ((RawKeys<TWord>)other)._keys[b], component);

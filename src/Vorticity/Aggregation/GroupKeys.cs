@@ -539,15 +539,26 @@ internal abstract class GroupKeys
 
     /// <summary>
     /// Writes into <paramref name="into"/>, for each group of <paramref name="groups"/>, a key of 64 bits whose unsigned order
-    /// is <see cref="CompareKeys(int, int, int)"/>'s for component <paramref name="component"/>, the null group last; false
-    /// when the keys give none, <paramref name="into"/> then holding nothing to read, written in part or not at all (a key
-    /// of 64 bits finds out at its null group that it leaves no key past its values): a sort by them then compares.
+    /// is <see cref="CompareKeys(int, int, int)"/>'s for component <paramref name="component"/>, the nulls last; false
+    /// when the keys give none, <paramref name="into"/> then holding nothing to read, written in part or not at all: a sort by
+    /// them then compares.
     /// </summary>
-    internal virtual bool TryOrderKeys(ReadOnlySpan<int> groups, int component, Span<ulong> into) => false;
+    /// <param name="groups">The groups.</param>
+    /// <param name="component">The component of their keys.</param>
+    /// <param name="into">A key a group.</param>
+    /// <param name="nulls">
+    /// Whether one of the groups is null of the component, its key any: values of 64 bits leave none past them, and the
+    /// caller puts the nulls (<see cref="IsNullKey"/>) after the values.
+    /// </param>
+    internal virtual bool TryOrderKeys(ReadOnlySpan<int> groups, int component, Span<ulong> into, out bool nulls)
+    {
+        nulls = false;
+        return false;
+    }
 
     /// <summary>
-    /// Whether component <paramref name="component"/> of the keys is a text or bytes that <see cref="TextOf"/> reads, which
-    /// <see cref="CompareKeys(int, int, int)"/> orders bytewise.
+    /// Whether component <paramref name="component"/> of the keys is a text or bytes that <see cref="TextOf"/> reads, or a value
+    /// it writes as bytes, which <see cref="CompareKeys(int, int, int)"/> orders bytewise.
     /// </summary>
     internal virtual bool Texts(int component) => false;
 
@@ -2402,17 +2413,19 @@ internal sealed class FixedKeys<TValue> : GroupKeys
 
     /// <inheritdoc/>
     /// <remarks>
-    /// An integer's value, its sign bit flipped when it has one, so that its unsigned order is its order; the null group
-    /// past every value, which a value of 64 bits leaves no room for: those keys give none when the null group is asked.
+    /// An integer's value, its sign bit flipped when it has one, so that its unsigned order is its order; a decimal's too
+    /// while each fits 64 bits, as nearly every amount does. The null group past every value, which a value of 64 bits
+    /// leaves no room for.
     /// </remarks>
-    internal override bool TryOrderKeys(ReadOnlySpan<int> groups, int component, Span<ulong> into)
+    internal override bool TryOrderKeys(ReadOnlySpan<int> groups, int component, Span<ulong> into, out bool nulls)
     {
-        if (Floats || !Integers)
+        nulls = false;
+        if (!Integers && typeof(TValue) != typeof(Int128))
         {
             return false;
         }
 
-        bool wide = Unsafe.SizeOf<TValue>() == sizeof(ulong);
+        bool wide = Unsafe.SizeOf<TValue>() >= sizeof(ulong);
         Block<TValue> keys = _keys;
         int none = _null;
         for (int i = 0; i < groups.Length; i++)
@@ -2420,23 +2433,47 @@ internal sealed class FixedKeys<TValue> : GroupKeys
             int group = groups[i];
             if (group == none)
             {
-                if (wide)
-                {
-                    return false;
-                }
-
+                nulls = wide;
                 into[i] = ulong.MaxValue;
                 continue;
             }
 
-            into[i] = OrderKey(keys[group]);
+            TValue value = keys[group];
+            if (typeof(TValue) == typeof(Int128))
+            {
+                Int128 unscaled = Unsafe.As<TValue, Int128>(ref value);
+                long narrow = (long)unscaled;
+                if (narrow != unscaled)
+                {
+                    return false;
+                }
+
+                into[i] = (ulong)narrow ^ (1UL << 63);
+                continue;
+            }
+
+            into[i] = OrderKey(value);
         }
 
         return true;
     }
 
+    /// <summary>Whether the values are of 128 bits, a decimal's or a uuid's, which an order past 64 bits ranks by their bytes.</summary>
+    internal override bool Texts(int component) => typeof(TValue) == typeof(Int128) || typeof(TValue) == typeof(UInt128);
+
+    /// <summary>A value of 128 bits, the highest byte first, a decimal's sign bit flipped: its order is its bytes'.</summary>
+    internal override ReadOnlySpan<byte> TextOf(int group, int component, Span<byte> buffer)
+    {
+        TValue value = _keys[group];
+        UInt128 bits = typeof(TValue) == typeof(Int128)
+            ? (UInt128)Unsafe.As<TValue, Int128>(ref value) ^ (UInt128.One << 127)
+            : typeof(TValue) == typeof(UInt128) ? Unsafe.As<TValue, UInt128>(ref value) : throw new NotSupportedException("These keys hold no value of 128 bits.");
+        BinaryPrimitives.WriteUInt128BigEndian(buffer, bits);
+        return buffer[..Unsafe.SizeOf<UInt128>()];
+    }
+
     /// <summary>An integer as a key whose unsigned order is its order: its sign bit flipped, or its value when it has none.</summary>
-    private static ulong OrderKey(TValue value)
+    internal static ulong OrderKey(TValue value)
     {
         if (typeof(TValue) == typeof(long))
         {
@@ -3548,6 +3585,18 @@ internal sealed class BoolKeys : GroupKeys
 
     /// <summary>False, true, then null: the order of their codes.</summary>
     internal override int CompareKeys(int a, int b, int component) => _keyOf[a].CompareTo(_keyOf[b]);
+
+    /// <summary>The codes themselves.</summary>
+    internal override bool TryOrderKeys(ReadOnlySpan<int> groups, int component, Span<ulong> into, out bool nulls)
+    {
+        nulls = false;
+        for (int i = 0; i < groups.Length; i++)
+        {
+            into[i] = _keyOf[groups[i]];
+        }
+
+        return true;
+    }
 
     internal override void Keep(ReadOnlySpan<int> groups)
     {

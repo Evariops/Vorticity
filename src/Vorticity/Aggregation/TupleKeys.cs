@@ -434,7 +434,7 @@ internal sealed class TupleKeys : GroupKeys
     }
 
     /// <summary>
-    /// <see cref="Texts"/> of a column kept in a dictionary: each entry's word made once, the first time a row of the
+    /// <see cref="Texts(CanonicalArena, int, int, int, ref byte, int, int)"/> of a column kept in a dictionary: each entry's word made once, the first time a row of the
     /// rows names its code, a long text numbered then and not again for every row that names it; the rows take their
     /// entry's word through their code, the dictionary never written out a row at a time.
     /// </summary>
@@ -644,6 +644,52 @@ internal sealed class TupleKeys : GroupKeys
     internal override bool Orders(int component) => true;
 
     internal override int CompareKeys(int a, int b, int component) => Compare(ref TupleOf(a), ref TupleOf(b), component);
+
+    internal override bool IsNullKey(int group, int component) => IsNull(ref TupleOf(group), component);
+
+    internal override bool Texts(int component) => _layout.Text(component);
+
+    internal override ReadOnlySpan<byte> TextOf(int group, int component, Span<byte> buffer) => TextOf(ref TupleOf(group), component, buffer);
+
+    /// <summary>An integer column's values, as <see cref="FixedKeys{TValue}"/> keys its own.</summary>
+    internal override bool TryOrderKeys(ReadOnlySpan<int> groups, int component, Span<ulong> into, out bool nulls)
+    {
+        nulls = false;
+        if (_layout.Text(component))
+        {
+            return false;
+        }
+
+        nulls = _layout.Shapes[component].PType switch
+        {
+            PType.I8 => OrderKeys<sbyte>(groups, component, into),
+            PType.U8 => OrderKeys<byte>(groups, component, into),
+            PType.I16 => OrderKeys<short>(groups, component, into),
+            PType.U16 => OrderKeys<ushort>(groups, component, into),
+            PType.I32 => OrderKeys<int>(groups, component, into),
+            PType.U32 => OrderKeys<uint>(groups, component, into),
+            PType.I64 => OrderKeys<long>(groups, component, into),
+            _ => OrderKeys<ulong>(groups, component, into),
+        };
+        return true;
+    }
+
+    /// <summary>The keys of an integer column; whether one is a null that leaves it no key past the values'.</summary>
+    private bool OrderKeys<TValue>(ReadOnlySpan<int> groups, int component, Span<ulong> into)
+        where TValue : unmanaged, IEquatable<TValue>, IComparable<TValue>
+    {
+        int offset = _layout.Offsets[component];
+        bool any = false;
+        for (int i = 0; i < groups.Length; i++)
+        {
+            ref byte tuple = ref TupleOf(groups[i]);
+            bool isNull = IsNull(ref tuple, component);
+            any |= isNull;
+            into[i] = isNull ? ulong.MaxValue : FixedKeys<TValue>.OrderKey(Read<TValue>(ref tuple, offset));
+        }
+
+        return any && Unsafe.SizeOf<TValue>() == sizeof(ulong);
+    }
 
     internal override int CompareKeys(GroupKeys other, int a, int b, int component) => Compare(ref TupleOf(a), ref ((TupleKeys)other).TupleOf(b), component);
 

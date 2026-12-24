@@ -1110,6 +1110,30 @@ internal sealed class PackedKeys<TKey> : GroupKeys
     internal override int CompareKeys(int a, int b, int component) =>
         _parts[component].CompareKeys(Id(_keys[a], component), Id(_keys[b], component), 0);
 
+    /// <summary>The column's index's, a run of the groups' numbers there at a time.</summary>
+    internal override bool TryOrderKeys(ReadOnlySpan<int> groups, int component, Span<ulong> into, out bool nulls)
+    {
+        nulls = false;
+        Span<int> ids = stackalloc int[256];
+        for (int start = 0; start < groups.Length; start += ids.Length)
+        {
+            ReadOnlySpan<int> run = groups.Slice(start, Math.Min(ids.Length, groups.Length - start));
+            for (int i = 0; i < run.Length; i++)
+            {
+                ids[i] = Id(_keys[run[i]], component);
+            }
+
+            if (!_parts[component].TryOrderKeys(ids[..run.Length], 0, into.Slice(start, run.Length), out bool some))
+            {
+                return false;
+            }
+
+            nulls |= some;
+        }
+
+        return true;
+    }
+
     internal override bool Texts(int component) => _parts[component].Texts(0);
 
     internal override ReadOnlySpan<byte> TextOf(int group, int component, Span<byte> buffer) =>
