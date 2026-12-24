@@ -63,11 +63,8 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
     /// <summary>Every column the scan reads: a flat field's own, and those under a nested field.</summary>
     private readonly ColumnChunkReader[] _readers;
 
-    /// <summary>A field's assembler when it nests, else null.</summary>
-    private readonly NestedFieldReader?[] _nested;
-
-    /// <summary>A flat field's reader.</summary>
-    private readonly int[] _flat;
+    /// <summary>The fields a batch holds, each the readers of its columns.</summary>
+    private readonly FieldReader[] _fields;
     private readonly int[] _nodes;
 
     /// <summary>
@@ -231,22 +228,21 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
         MemoryAccount pool = _account;
         _context = new ScanContext([], new VortexReadOptions { MaxDecompressedBytes = cap }) { Account = _account };
         List<ColumnChunkReader> readers = [];
-        _nested = new NestedFieldReader?[fields.Length];
-        _flat = new int[fields.Length];
+        _fields = new FieldReader[fields.Length];
         for (int i = 0; i < fields.Length; i++)
         {
             ParquetField field = schema.Fields[fields[i]];
             if (field.Column >= 0)
             {
-                _flat[i] = readers.Count;
-                readers.Add(new ColumnChunkReader(schema.Columns[field.Column], _struct.GetField(i), validity, pool, cap));
+                // A scan that keeps encodings reads a flat column's dictionary pages as dictionary nodes.
+                _fields[i] = new FieldReader(new ColumnChunkReader(schema.Columns[field.Column], _struct.GetField(i), validity, pool, cap) { KeepEncodings = spec.KeepEncodings });
             }
             else
             {
-                NestedFieldReader nested = new(field, _struct.GetField(i), schema, types, validity, pool, cap, storage);
-                _nested[i] = nested;
-                readers.AddRange(nested.Readers);
+                _fields[i] = new FieldReader(new NestedFieldReader(field, _struct.GetField(i), schema, types, validity, pool, cap, storage));
             }
+
+            readers.AddRange(_fields[i].Columns);
         }
 
         _readers = readers.ToArray();
@@ -264,15 +260,6 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
             reader.VerifyChecksums = file.Options.VerifyChecksums;
             reader.Counters = file.Counters;
             reader.Lanes = lanes;
-        }
-
-        // A scan that keeps encodings reads a flat column's dictionary pages as dictionary nodes.
-        for (int i = 0; i < fields.Length; i++)
-        {
-            if (_nested[i] is null)
-            {
-                _readers[_flat[i]].KeepEncodings = spec.KeepEncodings;
-            }
         }
 
         _leaves = new int[_readers.Length];
@@ -417,7 +404,7 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
             await PagesReadyAsync(rows, running: false).ConfigureAwait(false);
             for (int i = 0; i < _nodes.Length; i++)
             {
-                _nodes[i] = Read(_context, i, rows);
+                _nodes[i] = _fields[i].Read(_context, rows);
             }
 
             _across = false;
@@ -514,13 +501,13 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
 
     /// <summary>
     /// Starts the row group's batches decoding ahead of the read, a field at a time, when its fields
-    /// would decode side by side and are all flat, and its rows are read in place: the batches the
-    /// page index leaves, each field stepping over those it rules out before each of its own.
+    /// would decode side by side and its rows are read in place: the batches the page index leaves,
+    /// each field stepping over those it rules out before each of its own.
     /// </summary>
     private void Pipe()
     {
         if (!_mayDecodeAcross || _group.Windowed || _groupRead == _groupRows
-            || !(_nodes.Length >= AcrossFields || _decoded >= AcrossTicks) || Array.Exists(_nested, nested => nested is not null))
+            || !(_nodes.Length >= AcrossFields || _decoded >= AcrossTicks))
         {
             return;
         }
@@ -549,17 +536,7 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
             return;
         }
 
-        if (_pipeline is null)
-        {
-            ColumnChunkReader[] readers = new ColumnChunkReader[_nodes.Length];
-            for (int i = 0; i < readers.Length; i++)
-            {
-                readers[i] = _readers[_flat[i]];
-            }
-
-            _pipeline = new FieldPipeline(readers, _context.Options, PipelineLanes(_degree), _lanes, _crew!, _account);
-        }
-
+        _pipeline ??= new FieldPipeline(_fields, _context.Options, PipelineLanes(_degree), _lanes, _crew!, _account);
         _pipeline.Start(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_steps));
         _piped = 0;
     }
@@ -584,10 +561,6 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
 
         return contexts;
     }
-
-    /// <summary>Field <paramref name="field"/>'s next <paramref name="rows"/> rows, decoded into <paramref name="context"/>.</summary>
-    private int Read(ScanContext context, int field, int rows) =>
-        _nested[field] is { } nested ? nested.Read(context, rows) : _readers[_flat[field]].Read(context, rows);
 
     /// <summary>
     /// Joins the pages decompressing ahead that the batch's reads of <paramref name="rows"/> rows take first: a read
@@ -633,7 +606,7 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
     /// </summary>
     private LaneWork? PageToJoin(int field, int rows, bool running)
     {
-        LaneWork? page = _nested[field] is { } nested ? nested.Unready() : _readers[_flat[field]].Unready(rows);
+        LaneWork? page = _fields[field].Unready(rows);
         return page is null || (running && !page.Running) ? null : page;
     }
 
@@ -660,7 +633,7 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
         {
             int field = fan.Item(item);
             long began = Stopwatch.GetTimestamp();
-            batches._nodes[field] = batches.Read(batches._fieldContexts![field], field, fan.Value);
+            batches._nodes[field] = batches._fields[field].Read(batches._fieldContexts![field], fan.Value);
             _took[field] = Stopwatch.GetTimestamp() - began;
         }
     }
@@ -1098,16 +1071,9 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
     /// <summary>Steps every column over its next <paramref name="rows"/> rows: a page they cover whole by its header alone.</summary>
     private void SkipRows(int rows)
     {
-        for (int i = 0; i < _nodes.Length; i++)
+        foreach (FieldReader field in _fields)
         {
-            if (_nested[i] is { } nested)
-            {
-                nested.Skip(_context, rows);
-            }
-            else
-            {
-                _readers[_flat[i]].Skip(_context, rows);
-            }
+            field.Skip(_context, rows);
         }
     }
 

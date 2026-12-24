@@ -79,8 +79,13 @@ internal sealed partial class ColumnChunkReader
     /// <summary>Reads the entries of the next <paramref name="rows"/> rows: their levels and their values.</summary>
     internal void ReadNested(ScanContext context, int rows)
     {
-        // The batch that read the retired pages was released when this one was asked for.
-        ReleaseRetired();
+        // The batch that read the retired pages was released when this one was asked for; a batch read ahead of the scan's
+        // holds them until the scan releases it.
+        if (!HoldsRetired)
+        {
+            ReleaseRetired();
+        }
+
         if (rows > _rowsLeft)
         {
             ParquetThrow.Format($"The column chunk of '{Name}' holds fewer rows than its row group.");
@@ -90,6 +95,7 @@ internal sealed partial class ColumnChunkReader
         Cap(2 * entries);
         Gather(context, (int)entries, (int)values, _leaf.MaxRepetitionLevel > 0, _leaf.MaxDefinitionLevel > 0);
         _rowsLeft -= rows;
+        HoldRetired();
     }
 
     /// <summary>

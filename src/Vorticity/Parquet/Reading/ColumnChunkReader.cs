@@ -581,6 +581,16 @@ internal sealed partial class ColumnChunkReader : IDisposable
         }
 
         _rowsLeft -= rows;
+        HoldRetired();
+        return node;
+    }
+
+    /// <summary>
+    /// Holds for the batch just read the pages its read retired, and a skip before it, until the scan releases it, when
+    /// batches are read ahead of the scan's (<see cref="HoldsRetired"/>).
+    /// </summary>
+    private void HoldRetired()
+    {
         if (HoldsRetired && _retired.Count > 0)
         {
             List<Page> pages = _heldLists.Count > 0 ? _heldLists.Pop() : [];
@@ -588,8 +598,6 @@ internal sealed partial class ColumnChunkReader : IDisposable
             _retired.Clear();
             _held.Enqueue((Batch, pages));
         }
-
-        return node;
     }
 
     /// <summary>
@@ -1610,7 +1618,7 @@ internal sealed partial class ColumnChunkReader : IDisposable
     /// </summary>
     internal LaneWork? Unready(int rows)
     {
-        if (_ahead.Count == 0 || (_page is { } page && page.Rows - page.Read >= rows))
+        if (_ahead.Count == 0 || (_page is { } page && Holds(page, rows)))
         {
             return null;
         }
@@ -1624,6 +1632,22 @@ internal sealed partial class ColumnChunkReader : IDisposable
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// Whether a read of <paramref name="rows"/> rows ends in <paramref name="page"/>, the page after it not looked at: a
+    /// nested column's row that ends with a page which may split it goes on until the next one says it does not.
+    /// </summary>
+    private bool Holds(Page page, int rows)
+    {
+        if (!_nested)
+        {
+            return page.Rows - page.Read >= rows;
+        }
+
+        bool repeats = _leaf.MaxRepetitionLevel > 0;
+        int left = repeats ? page.RowsUnread : page.Entries - page.EntriesRead;
+        return left > rows || (left == rows && (!repeats || _map is not null || page.EndsRows));
     }
 
     /// <summary>

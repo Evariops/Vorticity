@@ -28,9 +28,10 @@ namespace Vorticity.Parquet.Reading;
 /// </para>
 /// <para>
 /// A batch's nodes reference their pages where they lie, so a reader holds the pages a batch retires
-/// until the read releases it. Only flat fields take part, within a row group read in place, every
-/// batch of which is released before the group ends: the batches the page index leaves, each field
-/// stepping over those it rules out before each of its own.
+/// until the read releases it. A field of lists, maps or structs is one chain like a flat one, the
+/// columns under it read together into the slot's context. The fields take part within a row group
+/// read in place, every batch of which is released before the group ends: the batches the page index
+/// leaves, each field stepping over those it rules out before each of its own.
 /// </para>
 /// <para>
 /// A work of the crew, offered for as many turns as fields may run, up to <c>lanes</c> at once: a turn is a loop's, on a lane
@@ -54,7 +55,7 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
     private const int Nothing = -1;
     private const int Ending = -2;
 
-    private readonly ColumnChunkReader[] _readers;
+    private readonly FieldReader[] _readers;
     private readonly PageLanes? _pages;
     private readonly LaneCrew _crew;
 
@@ -102,11 +103,11 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
     private readonly Action[] _resume;
 
     /// <summary>
-    /// A pipeline of <paramref name="readers"/>, a field each, on <paramref name="lanes"/> turns of <paramref name="crew"/>'s
+    /// A pipeline of <paramref name="readers"/>, one a field, on <paramref name="lanes"/> turns of <paramref name="crew"/>'s
     /// at most, which run the pages <paramref name="pages"/> queues ahead before the fields, their contexts' blocks counted
     /// for <paramref name="account"/>, the scan's.
     /// </summary>
-    internal FieldPipeline(ColumnChunkReader[] readers, VortexReadOptions options, int lanes, PageLanes? pages, LaneCrew crew, Buffers.MemoryAccount account)
+    internal FieldPipeline(FieldReader[] readers, VortexReadOptions options, int lanes, PageLanes? pages, LaneCrew crew, Buffers.MemoryAccount account)
     {
         _readers = readers;
         _pages = pages;
@@ -157,7 +158,7 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
 
             for (int field = 0; field < _readers.Length; field++)
             {
-                _readers[field].HoldsRetired = true;
+                _readers[field].HoldRetired(true);
                 _next[field] = 0;
                 _idle[field] = false;
                 if (_batches > 0)
@@ -298,10 +299,10 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
     /// <summary>The fields' pages held given back, no loop at work.</summary>
     private void Ended()
     {
-        foreach (ColumnChunkReader reader in _readers)
+        foreach (FieldReader reader in _readers)
         {
-            reader.ReleaseHeld(long.MaxValue);
-            reader.HoldsRetired = false;
+            reader.ReleaseHeld();
+            reader.HoldRetired(false);
         }
     }
 
@@ -440,7 +441,7 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
             return false;
         }
 
-        ColumnChunkReader reader = _readers[field];
+        FieldReader reader = _readers[field];
         (int skip, int rows) = _steps[_next[field]];
         if (reader.Unready(skip + rows) is not { } page)
         {
@@ -455,7 +456,7 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
 
         if (page.OnFinished(_resume[field]))
         {
-            reader.Counters?.AddAwaited();
+            reader.Columns[0].Counters?.AddAwaited();
             return true;
         }
 
@@ -507,16 +508,15 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
     {
         int batch = _next[field];
         int slot = batch % Slots;
-        ColumnChunkReader reader = _readers[field];
+        FieldReader reader = _readers[field];
         ScanContext context = _contexts[(field * Slots) + slot];
         (int skip, int rows) = _steps[batch];
         ExceptionDispatchInfo? error = null;
         try
         {
             // The slot's batch before was released: its arena reset, and the pages it held given back.
-            reader.ReleaseHeld(Volatile.Read(ref _released));
+            reader.Begin(batch, Volatile.Read(ref _released));
             context.ResetBatch();
-            reader.Batch = batch;
             if (skip > 0)
             {
                 // The batches the page index ruled out before this one: stepped over, whole pages unread.
