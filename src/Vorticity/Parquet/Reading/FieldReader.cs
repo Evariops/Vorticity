@@ -61,37 +61,42 @@ internal sealed class FieldReader
         return null;
     }
 
-    /// <summary>
-    /// Whether the pages a read of the field retires are held until <see cref="ReleaseHeld"/>, its batches being decoded
-    /// ahead of the scan's read.
-    /// </summary>
-    internal void HoldRetired(bool holds)
+    /// <summary>Whether the field's columns decompress their next pages on the scan's lanes while the pages before are read.</summary>
+    internal void ReadAhead(bool ahead)
     {
         foreach (ColumnChunkReader column in Columns)
         {
-            column.HoldsRetired = holds;
+            column.ReadsAhead = ahead;
+        }
+    }
+
+    /// <summary>Starts holding the pages each batch retires until the scan releases it, its batches being decoded ahead of the scan's read.</summary>
+    internal void StartHolding()
+    {
+        foreach (ColumnChunkReader column in Columns)
+        {
+            column.StartHolding();
         }
     }
 
     /// <summary>
-    /// Readies the field's columns for a decode of batch <paramref name="batch"/>, whose retired pages they hold: those held
-    /// for the batches up to <paramref name="released"/>, which the scan has released, given back.
+    /// Readies the field's columns for a decode of batch <paramref name="batch"/> (<see cref="ColumnChunkReader.BeginBatch"/>), the
+    /// scan having released those up to <paramref name="released"/>.
     /// </summary>
-    internal void Begin(long batch, long released)
+    internal void BeginBatch(long batch, long released)
     {
         foreach (ColumnChunkReader column in Columns)
         {
-            column.ReleaseHeld(released);
-            column.Batch = batch;
+            column.BeginBatch(batch, released);
         }
     }
 
     /// <summary>Gives back every page held, the scan having released every batch.</summary>
-    internal void ReleaseHeld()
+    internal void StopHolding()
     {
         foreach (ColumnChunkReader column in Columns)
         {
-            column.ReleaseHeld(long.MaxValue);
+            column.StopHolding();
         }
     }
 }

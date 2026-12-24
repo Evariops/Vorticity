@@ -95,7 +95,6 @@ internal sealed partial class ColumnChunkReader
         Cap(2 * entries);
         Gather(context, (int)entries, (int)values, _leaf.MaxRepetitionLevel > 0, _leaf.MaxDefinitionLevel > 0);
         _rowsLeft -= rows;
-        HoldRetired();
     }
 
     /// <summary>

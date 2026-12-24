@@ -18,6 +18,7 @@ internal sealed class PageCounters
     private long _piped;
     private long _awaited;
     private long _redone;
+    private long _ruledOut;
 
     /// <summary>Data pages decoded: their levels and values made into the page's slots.</summary>
     internal long Pages => Interlocked.Read(ref _pages);
@@ -52,6 +53,12 @@ internal sealed class PageCounters
     /// </summary>
     internal long Redone => Interlocked.Read(ref _redone);
 
+    /// <summary>
+    /// Batches a scan read the filter's fields of alone, none of whose rows it kept: the other fields stepped over them, but
+    /// where the fields decoded side by side before the filter was judged.
+    /// </summary>
+    internal long RuledOut => Interlocked.Read(ref _ruledOut);
+
     internal void AddPage() => Interlocked.Increment(ref _pages);
 
     internal void AddDictionary() => Interlocked.Increment(ref _dictionaries);
@@ -70,6 +77,8 @@ internal sealed class PageCounters
 
     internal void AddRedone() => Interlocked.Increment(ref _redone);
 
+    internal void AddRuledOut() => Interlocked.Increment(ref _ruledOut);
+
     /// <summary>Starts every count again from zero.</summary>
     internal void Reset()
     {
@@ -82,5 +91,6 @@ internal sealed class PageCounters
         Interlocked.Exchange(ref _piped, 0);
         Interlocked.Exchange(ref _awaited, 0);
         Interlocked.Exchange(ref _redone, 0);
+        Interlocked.Exchange(ref _ruledOut, 0);
     }
 }

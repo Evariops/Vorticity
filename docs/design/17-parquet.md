@@ -358,9 +358,16 @@ held to the group's end took 6.06; groups sixteen times smaller, each read whole
 batch in 328 µs.
 
 The
-predicate's columns are decoded first for each batch; the other columns are decoded only for the
-rows the filter keeps — a skipped run of a page is stepped over, not decoded, where its encoding
-lets it be: plain values by arithmetic, RLE runs by their lengths, whole pages by the offset index.
+predicate's columns are decoded first for each batch, and the filter judged on them: a batch it keeps
+no row of is stepped over in every other column, whose pages are neither decoded nor, where the batches
+ruled out cover them whole, decompressed. A skipped run of a page is stepped over where its encoding
+lets it be: plain values by arithmetic, RLE runs by their lengths, whole pages by the offset index. The
+pages of the other columns are then not decompressed ahead until the filter keeps half of the batches,
+and the batch's truths go to the scan with it, which does not judge its rows again. A batch the filter
+keeps a row of is decoded whole. Where the fields decode ahead (§5.8), one chain decodes the
+predicate's fields and judges each batch, and the others' chains take the batches it kept, unless the
+predicate's columns hold more bytes than the others together: the wait for the one chain would then
+cost more than what it lets the others skip.
 
 ### 5.4 Pages: decompression into place
 

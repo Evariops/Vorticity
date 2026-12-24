@@ -34,6 +34,13 @@ namespace Vorticity.Parquet.Reading;
 /// leaves, each field stepping over those it rules out before each of its own.
 /// </para>
 /// <para>
+/// A field is a chain of batches, but for those a scan's filter reads when it reads others past them
+/// (<see cref="FilterFirst"/>): these make one chain together, the first, which decodes them for the
+/// batches the page index leaves and judges the filter on each. A batch it keeps no row of takes no
+/// slot: the chain decodes the next one in its place, and the other fields' chains, which know their
+/// next batch once the filter kept it, step over its rows.
+/// </para>
+/// <para>
 /// A work of the crew, offered for as many turns as fields may run, up to <c>lanes</c> at once: a turn is a loop's, on a lane
 /// it holds, and decodes fields while one may run, leaving room between two of them for the pages that wait. The read
 /// decodes the fields of the batch it waits for itself while no loop took them, so that it never waits on a lane. A field
@@ -55,7 +62,11 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
     private const int Nothing = -1;
     private const int Ending = -2;
 
+    /// <summary>The first chain when the fields the filter reads go before the others.</summary>
+    private const int Judging = 0;
+
     private readonly FieldReader[] _readers;
+    private readonly int[] _every;
     private readonly PageLanes? _pages;
     private readonly LaneCrew _crew;
 
@@ -66,7 +77,20 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
     private readonly int[] _next;
     private readonly bool[] _idle;
 
-    /// <summary>Per field, the managed thread that decoded it last, which takes it again first.</summary>
+    /// <summary>The fields the filter reads and the filter, judged by the first chain; null while each field is a chain of its own.</summary>
+    private FilterFirst? _first;
+
+    /// <summary>The chains, and per chain the field it decodes, but for the first when it judges.</summary>
+    private int _chains;
+    private readonly int[] _fieldOf;
+
+    /// <summary>Per field, its chain.</summary>
+    private readonly int[] _chainOf;
+
+    /// <summary>Per field, the node of the batch being judged: the first chain's alone.</summary>
+    private readonly int[] _judged;
+
+    /// <summary>Per chain, the managed thread that decoded it last, which takes it again first.</summary>
     private readonly int[] _thread;
     private readonly int[] _pending = new int[Slots];
     private readonly ExceptionDispatchInfo?[] _errors = new ExceptionDispatchInfo?[Slots];
@@ -79,10 +103,18 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
     /// <summary>The turns offered to the crew and not yet claimed, and those a loop runs.</summary>
     private int _offered;
     private int _running;
-    private int _batches;
 
-    /// <summary>Per batch of the row group, the rows its fields step over before it, pruned, and its own.</summary>
-    private (int Skip, int Rows)[] _steps = [];
+    /// <summary>The batches the page index leaves, and how many the first chain has judged: every one while no chain judges.</summary>
+    private BatchStep[] _steps = [];
+    private int _stepCount;
+    private int _judgedSteps;
+
+    /// <summary>The rows judged and kept none of since the last batch kept, and those pruned among them: the other fields step over them.</summary>
+    private int _owed;
+
+    /// <summary>The batches the read asks for, those the filter kept a row of, as far as they are known.</summary>
+    private BatchStep[] _batches = [];
+    private int _batchCount;
     private int _released;
     private bool _stopping;
 
@@ -96,10 +128,10 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
     private int _dueSlot;
     private ExceptionDispatchInfo? _dueError;
 
-    /// <summary>The fields put aside until a loop finishes the page their next batch begins in.</summary>
+    /// <summary>The chains put aside until a loop finishes the page their next batch begins in.</summary>
     private int _parked;
 
-    /// <summary>Per field, what makes it runnable again once that page is done.</summary>
+    /// <summary>Per chain, what makes it runnable again once that page is done.</summary>
     private readonly Action[] _resume;
 
     /// <summary>
@@ -110,6 +142,12 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
     internal FieldPipeline(FieldReader[] readers, VortexReadOptions options, int lanes, PageLanes? pages, LaneCrew crew, Buffers.MemoryAccount account)
     {
         _readers = readers;
+        _every = new int[readers.Length];
+        for (int field = 0; field < _every.Length; field++)
+        {
+            _every[field] = field;
+        }
+
         _pages = pages;
         _most = lanes;
         _crew = crew;
@@ -120,51 +158,86 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
         }
 
         _nodes = new int[readers.Length * Slots];
+        _judged = new int[readers.Length];
+        _fieldOf = new int[readers.Length];
+        _chainOf = new int[readers.Length];
         _next = new int[readers.Length];
         _idle = new bool[readers.Length];
         _thread = new int[readers.Length];
         _resume = new Action[readers.Length];
-        for (int field = 0; field < readers.Length; field++)
+        for (int chain = 0; chain < readers.Length; chain++)
         {
-            int resumed = field;
-            _resume[field] = () => Resume(resumed);
+            int resumed = chain;
+            _resume[chain] = () => Resume(resumed);
         }
     }
 
     /// <summary>
-    /// Starts the decode of the readers' next batches, each the rows its fields step over first,
-    /// pruned, and its own, in <paramref name="steps"/>: the read then asks for batches 0, 1 and on.
+    /// Starts the decode of the readers' next batches, <paramref name="steps"/>, one at least: the read then asks for batches
+    /// 0, 1 and on. Those <paramref name="first"/> keeps a row of alone when it is given, its other fields stepping over
+    /// <paramref name="owed"/> rows its own have passed.
     /// </summary>
-    internal void Start(ReadOnlySpan<(int Skip, int Rows)> steps)
+    internal void Start(ReadOnlySpan<BatchStep> steps, FilterFirst? first, int owed)
     {
         int offer;
         lock (_gate)
         {
             if (_steps.Length < steps.Length)
             {
-                _steps = new (int Skip, int Rows)[steps.Length];
+                _steps = new BatchStep[steps.Length];
+                _batches = new BatchStep[steps.Length];
+            }
+
+            _first = first;
+            _chains = 0;
+            if (first is not null)
+            {
+                _chains = 1;
+                foreach (int field in first.Fields)
+                {
+                    _chainOf[field] = Judging;
+                }
+            }
+
+            foreach (int field in first?.Others ?? _every)
+            {
+                _fieldOf[_chains] = field;
+                _chainOf[field] = _chains++;
             }
 
             steps.CopyTo(_steps);
-            _batches = steps.Length;
+            _stepCount = steps.Length;
+            _owed = owed;
+            if (first is null)
+            {
+                steps.CopyTo(_batches);
+                _judgedSteps = _stepCount;
+                _batchCount = _stepCount;
+            }
+            else
+            {
+                _judgedSteps = 0;
+                _batchCount = 0;
+            }
+
             _released = -1;
             _stopping = false;
             _failed = null;
             for (int slot = 0; slot < Slots; slot++)
             {
-                _pending[slot] = slot < _batches ? _readers.Length : 0;
+                _pending[slot] = MayExist(slot) ? _chains : 0;
                 _errors[slot] = null;
             }
 
-            for (int field = 0; field < _readers.Length; field++)
+            foreach (FieldReader reader in _readers)
             {
-                _readers[field].HoldRetired(true);
-                _next[field] = 0;
-                _idle[field] = false;
-                if (_batches > 0)
-                {
-                    _runnable.Add(field);
-                }
+                reader.StartHolding();
+            }
+
+            for (int chain = 0; chain < _chains; chain++)
+            {
+                _next[chain] = 0;
+                Queue(chain);
             }
 
             offer = Offers();
@@ -173,10 +246,42 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
         Offer(offer);
     }
 
+    /// <summary>Whether the read may be handed batch <paramref name="batch"/>: known, or a batch the first chain may yet keep. Under the gate.</summary>
+    private bool MayExist(int batch) => batch < _batchCount || _judgedSteps < _stepCount;
+
     /// <summary>
-    /// Completes once every field of batch <paramref name="batch"/> is decoded, with the slot its nodes lie in; rethrows
-    /// the first error a field met. The read decodes itself the fields of the batch no loop took, and completes then with
-    /// no async state; else it awaits the loops at work on the others, a field decoded or one put aside for its page.
+    /// Makes chain <paramref name="chain"/>, which holds no turn, runnable, or idle until a release or a batch kept makes it so. Under the gate.
+    /// </summary>
+    private void Queue(int chain)
+    {
+        bool known = Judges(chain) ? _judgedSteps < _stepCount : _next[chain] < _batchCount;
+        _idle[chain] = !known || _next[chain] > _released + Slots;
+        if (!_idle[chain])
+        {
+            _runnable.Add(chain);
+        }
+    }
+
+    /// <summary>Makes runnable the idle chains whose next batch is known and whose slot is free. Under the gate.</summary>
+    private void QueueIdle()
+    {
+        for (int chain = 0; chain < _chains; chain++)
+        {
+            if (_idle[chain])
+            {
+                Queue(chain);
+            }
+        }
+    }
+
+    /// <summary>Whether chain <paramref name="chain"/> decodes the fields the filter reads, and judges it.</summary>
+    private bool Judges(int chain) => chain == Judging && _first is not null;
+
+    /// <summary>
+    /// Completes once every field of batch <paramref name="batch"/> is decoded, with the slot its nodes lie in, or once it is
+    /// known that the row group has no such batch (<see cref="TryBatch"/>); rethrows the first error a field met. The read
+    /// decodes itself the fields of the batch no loop took, and completes then with no async state; else it awaits the loops
+    /// at work on the others, a field decoded or one put aside for its page.
     /// </summary>
     internal ValueTask<int> WaitAsync(int batch, CancellationToken cancellationToken)
     {
@@ -196,7 +301,7 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
         int thread = Environment.CurrentManagedThreadId;
         while (true)
         {
-            int field;
+            int chain;
             lock (_gate)
             {
                 if (_pending[slot] == 0 || _failed is not null)
@@ -211,8 +316,8 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
                     return true;
                 }
 
-                field = _stopping ? -1 : Take(thread);
-                if (field < 0)
+                chain = _stopping ? -1 : Take(thread);
+                if (chain < 0)
                 {
                     _ready.Reset();
                     _awaited = slot;
@@ -221,17 +326,31 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
                 }
             }
 
-            if (!Park(field))
+            if (!Park(chain))
             {
-                _ = Decode(field, thread, turn: false);
+                _ = Decode(chain, thread, turn: false);
             }
+        }
+    }
+
+    /// <summary>
+    /// Batch <paramref name="batch"/>, once awaited: false when the row group has none, the filter having kept no row of the
+    /// batches past the last one read.
+    /// </summary>
+    internal bool TryBatch(int batch, out BatchStep step)
+    {
+        lock (_gate)
+        {
+            bool exists = batch < _batchCount;
+            step = exists ? _batches[batch] : default;
+            return exists;
         }
     }
 
     /// <summary>Field <paramref name="field"/>'s node in slot <paramref name="slot"/>, and the context whose arena holds it.</summary>
     internal int Node(int field, int slot, out ScanContext context)
     {
-        context = _contexts[(field * Slots) + slot];
+        context = _contexts[(_chainOf[field] * Slots) + slot];
         return _nodes[(field * Slots) + slot];
     }
 
@@ -244,20 +363,8 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
             int slot = batch % Slots;
             _released = batch;
             _errors[slot] = null;
-            if (batch + Slots < _batches)
-            {
-                _pending[slot] = _readers.Length;
-            }
-
-            for (int field = 0; field < _idle.Length; field++)
-            {
-                if (_idle[field] && _next[field] <= batch + Slots)
-                {
-                    _idle[field] = false;
-                    _runnable.Add(field);
-                }
-            }
-
+            _pending[slot] = MayExist(batch + Slots) ? _chains : 0;
+            QueueIdle();
             offer = Offers();
         }
 
@@ -301,8 +408,7 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
     {
         foreach (FieldReader reader in _readers)
         {
-            reader.ReleaseHeld();
-            reader.HoldRetired(false);
+            reader.StopHolding();
         }
     }
 
@@ -342,28 +448,28 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
     internal override bool Run(long ticket)
     {
         int thread = Environment.CurrentManagedThreadId;
-        int field;
+        int chain;
         lock (_gate)
         {
-            field = _stopping ? -1 : Take(thread);
+            chain = _stopping ? -1 : Take(thread);
         }
 
         bool due = false;
-        while (field >= 0)
+        while (chain >= 0)
         {
             // A field whose next batch begins in a page a loop still decompresses waits aside for it, holding no lane, and the
             // turn takes another.
-            if (Park(field))
+            if (Park(chain))
             {
                 lock (_gate)
                 {
-                    field = _stopping || _pages?.Waiting == true ? -1 : Take(thread);
+                    chain = _stopping || _pages?.Waiting == true ? -1 : Take(thread);
                 }
 
                 continue;
             }
 
-            (field, due) = Decode(field, thread, turn: true);
+            (chain, due) = Decode(chain, thread, turn: true);
             if (due)
             {
                 break;
@@ -431,19 +537,17 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
     }
 
     /// <summary>
-    /// Puts field <paramref name="field"/> aside when its next batch begins in a page a loop still decompresses, the read
+    /// Puts chain <paramref name="chain"/> aside when its next batch begins in a page a loop still decompresses, the read
     /// being unable to await it: runnable again once the page is done (<see cref="Resume"/>). Whether it did.
     /// </summary>
-    private bool Park(int field)
+    private bool Park(int chain)
     {
         if (_pages is null)
         {
             return false;
         }
 
-        FieldReader reader = _readers[field];
-        (int skip, int rows) = _steps[_next[field]];
-        if (reader.Unready(skip + rows) is not { } page)
+        if (Unready(chain) is not { } page)
         {
             return false;
         }
@@ -454,9 +558,9 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
             _parked++;
         }
 
-        if (page.OnFinished(_resume[field]))
+        if (page.OnFinished(_resume[chain]))
         {
-            reader.Columns[0].Counters?.AddAwaited();
+            _readers[0].Columns[0].Counters?.AddAwaited();
             return true;
         }
 
@@ -469,12 +573,33 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
         return false;
     }
 
+    /// <summary>The page decompressing ahead, not yet decompressed, that chain <paramref name="chain"/>'s next batch begins in; null for none.</summary>
+    private LaneWork? Unready(int chain)
+    {
+        if (!Judges(chain))
+        {
+            BatchStep batch = _batches[_next[chain]];
+            return _readers[_fieldOf[chain]].Unready(batch.Skip + batch.Rows);
+        }
+
+        BatchStep step = _steps[_judgedSteps];
+        foreach (int field in _first!.Fields)
+        {
+            if (_readers[field].Unready(step.Skip + step.Rows) is { } page)
+            {
+                return page;
+            }
+        }
+
+        return null;
+    }
+
     /// <summary>
-    /// The page field <paramref name="field"/> was put aside for is done, on the thread of the loop that decompressed it: the
-    /// field runnable again, unless the decode ends, and offered to the crew, whose loop takes the turn as it leaves the page
-    /// with its lane, if no other did first. The end of the decode completes here, the last field aside resumed.
+    /// The page chain <paramref name="chain"/> was put aside for is done, on the thread of the loop that decompressed it: the
+    /// chain runnable again, unless the decode ends, and offered to the crew, whose loop takes the turn as it leaves the page
+    /// with its lane, if no other did first. The end of the decode completes here, the last chain aside resumed.
     /// </summary>
-    private void Resume(int field)
+    private void Resume(int chain)
     {
         int offer;
         bool due;
@@ -485,7 +610,7 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
             _parked--;
             if (!_stopping)
             {
-                _runnable.Add(field);
+                _runnable.Add(chain);
             }
 
             due = Due(out slot, out error);
@@ -500,30 +625,39 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
     }
 
     /// <summary>
-    /// Decodes field <paramref name="field"/>'s next batch into its slot, then makes it runnable again, or idle until a release.
-    /// On a loop's <paramref name="turn"/>, the field the turn takes next in the same turn of the gate, or -1 when none may run
+    /// Decodes chain <paramref name="chain"/>'s next batch into its slot, then makes it runnable again, or idle until a release.
+    /// On a loop's <paramref name="turn"/>, the chain the turn takes next in the same turn of the gate, or -1 when none may run
     /// or pages wait for a loop, which go first; and whether the decode made the read due, which ends the turn.
     /// </summary>
-    private (int Next, bool Due) Decode(int field, int thread, bool turn)
+    private (int Next, bool Due) Decode(int chain, int thread, bool turn)
     {
-        int batch = _next[field];
+        int batch = _next[chain];
         int slot = batch % Slots;
-        FieldReader reader = _readers[field];
-        ScanContext context = _contexts[(field * Slots) + slot];
-        (int skip, int rows) = _steps[batch];
+        ScanContext context = _contexts[(chain * Slots) + slot];
+        bool judges = Judges(chain);
+        bool kept = true;
         ExceptionDispatchInfo? error = null;
         try
         {
-            // The slot's batch before was released: its arena reset, and the pages it held given back.
-            reader.Begin(batch, Volatile.Read(ref _released));
+            // The slot's batch before was released, or kept no row: its arena reset, and the pages it held given back.
+            long released = Volatile.Read(ref _released);
             context.ResetBatch();
-            if (skip > 0)
+            if (judges)
             {
-                // The batches the page index ruled out before this one: stepped over, whole pages unread.
-                reader.Skip(context, skip);
+                kept = Judge(context, batch, released);
             }
+            else
+            {
+                int field = _fieldOf[chain];
+                BatchStep step = _batches[batch];
+                if (_first is { } first)
+                {
+                    // Its next pages decompressed ahead while the filter keeps most batches, else as each is read.
+                    _readers[field].ReadAhead(first.MostlyKeeps);
+                }
 
-            _nodes[(field * Slots) + slot] = reader.Read(context, rows);
+                _nodes[(field * Slots) + slot] = Read(field, context, batch, released, step);
+            }
         }
         catch (Exception exception)
         {
@@ -535,25 +669,29 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
         bool due = false;
         lock (_gate)
         {
-            _next[field] = batch + 1;
             if (error is not null)
             {
+                _next[chain] = batch + 1;
                 _errors[slot] ??= error;
                 _failed ??= error;
+                _pending[slot]--;
             }
-            else if (batch + 1 < _batches)
+            else
             {
-                if (batch + 1 <= _released + Slots)
+                if (kept)
                 {
-                    _runnable.Add(field);
+                    _next[chain] = batch + 1;
+                    _pending[slot]--;
                 }
-                else
+
+                if (judges)
                 {
-                    _idle[field] = true;
+                    Judged(kept);
                 }
+
+                Queue(chain);
             }
 
-            _pending[slot]--;
             if (turn)
             {
                 // The turn that makes what the read awaits due completes it once its loop gave its lane back, holding no field
@@ -578,8 +716,76 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
     }
 
     /// <summary>
-    /// The runnable field the turn on <paramref name="thread"/> decodes next, or -1; under the gate: one
-    /// it decoded last, of the earliest batch it has one of, else the field of the earliest batch.
+    /// Field <paramref name="field"/>'s node of batch <paramref name="batch"/>, <paramref name="step"/>, decoded into
+    /// <paramref name="context"/>: the rows no field reads before it, pruned or kept none of, stepped over, whole pages unread.
+    /// </summary>
+    private int Read(int field, ScanContext context, int batch, long released, BatchStep step)
+    {
+        FieldReader reader = _readers[field];
+        reader.BeginBatch(batch, released);
+        if (step.Skip > 0)
+        {
+            reader.Skip(context, step.Skip);
+        }
+
+        return reader.Read(context, step.Rows);
+    }
+
+    /// <summary>
+    /// The first chain's step: the fields the filter reads decoded for the next batch the page index leaves, as batch
+    /// <paramref name="batch"/> of the read's, and the filter judged on them; whether it keeps a row.
+    /// </summary>
+    private bool Judge(ScanContext context, int batch, long released)
+    {
+        FilterFirst first = _first!;
+        BatchStep step = _steps[_judgedSteps];
+        int slot = batch % Slots;
+        foreach (int field in first.Fields)
+        {
+            int node = Read(field, context, batch, released, step);
+            _judged[field] = node;
+            _nodes[(field * Slots) + slot] = node;
+        }
+
+        return first.Judge(context.Canonical, _judged, step.Rows, slot);
+    }
+
+    /// <summary>
+    /// Under the gate, the first chain having judged its step: a batch of the read's when the filter <paramref name="kept"/> a
+    /// row of it, which the other fields decode after the rows they owe; else rows they owe. Past the last step, the read's
+    /// batches are known, and it awaits none past them.
+    /// </summary>
+    private void Judged(bool kept)
+    {
+        BatchStep step = _steps[_judgedSteps++];
+        _owed = checked(_owed + step.Skip);
+        if (kept)
+        {
+            _batches[_batchCount++] = step with { Skip = _owed };
+            _owed = 0;
+        }
+        else
+        {
+            _owed = checked(_owed + step.Rows);
+        }
+
+        if (_judgedSteps == _stepCount)
+        {
+            for (int batch = _batchCount; batch <= _released + Slots; batch++)
+            {
+                _pending[batch % Slots] = 0;
+            }
+        }
+
+        if (kept)
+        {
+            QueueIdle();
+        }
+    }
+
+    /// <summary>
+    /// The runnable chain the turn on <paramref name="thread"/> decodes next, or -1; under the gate: one
+    /// it decoded last, of the earliest batch it has one of, else the chain of the earliest batch.
     /// </summary>
     private int Take(int thread)
     {
@@ -608,11 +814,11 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
             return -1;
         }
 
-        int field = _runnable[at];
-        _thread[field] = thread;
+        int chain = _runnable[at];
+        _thread[chain] = thread;
         _runnable[at] = _runnable[^1];
         _runnable.RemoveAt(_runnable.Count - 1);
-        return field;
+        return chain;
     }
 
     /// <summary>
@@ -645,3 +851,8 @@ internal sealed class FieldPipeline : CrewWork, IDisposable
         }
     }
 }
+
+/// <summary>
+/// A batch of a row group to decode: the rows its fields step over first, its own, and where it starts in the group.
+/// </summary>
+internal readonly record struct BatchStep(int Skip, int Rows, long Start);
