@@ -1489,46 +1489,35 @@ internal static class DatasetCommitter
 
             foreach ((int level, SortedDictionary<byte[], TreeChange> batch) in levelBatches)
             {
-
-                // The level's rollups, every rank: those the tree holds, read only when it holds any, and the batch's.
-                List<(RollupEntry Rollup, bool Held)> covering = [];
+                // The level's rollups, every rank: those the tree holds, read only when it holds any, and the batch's. Of an
+                // entry the keys it spans say it all: read whole, with its bounds, its buckets and its columns, the rollups of a
+                // level of many objects took most of the time of a commit that changes a few of them.
+                byte[][] keys = [.. batch.Keys];
                 byte[] low = RollupEntry.PrefixOf(level, 0);
                 byte[] high = RollupEntry.PrefixOf(level + 1, 0);
+                List<byte[]> covering = [];
                 if (await levels.Rollups.NextAsync(low, wrap: false, pages, cancellationToken).ConfigureAwait(false) is { } first
                     && TreePage.Compare(first.Key.Span, high) < 0)
                 {
                     await foreach (TreeEntry entry in RangeAsync(levels.Rollups, low, high, pages, cancellationToken).ConfigureAwait(false))
                     {
-                        covering.Add((RollupEntry.FromBytes(entry.Key.Span, entry.Value.Span), true));
-                    }
-                }
-
-                foreach (RollupEntry put in rollups.Values)
-                {
-                    if (put.Level == level)
-                    {
-                        covering.Add((put, false));
-                    }
-                }
-
-                foreach ((RollupEntry rollup, bool held) in covering)
-                {
-                    foreach (byte[] key in batch.Keys)
-                    {
-                        if (rollup.Covers(key))
+                        if (RollupEntry.CoversOne(entry, keys))
                         {
-                            byte[] treeKey = rollup.TreeKey;
-                            if (held)
-                            {
-                                Batch(RollupTree)[treeKey] = TreeChange.Remove(treeKey);
-                            }
-                            else
-                            {
-                                Batch(RollupTree).Remove(treeKey);
-                            }
-
-                            break;
+                            covering.Add(entry.Key.ToArray());
                         }
+                    }
+                }
+
+                foreach (byte[] treeKey in covering)
+                {
+                    Batch(RollupTree)[treeKey] = TreeChange.Remove(treeKey);
+                }
+
+                foreach ((byte[] treeKey, RollupEntry put) in rollups)
+                {
+                    if (put.Level == level && RollupEntry.CoversOne(put.FirstKey.Span, put.LastKey.Span, keys))
+                    {
+                        Batch(RollupTree).Remove(treeKey);
                     }
                 }
             }
