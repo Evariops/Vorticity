@@ -1102,9 +1102,9 @@ internal static partial class DatasetCompactor
     /// A trivial move: each input's entry taken out of its level and put, byte for byte, into the level
     /// above, so that no row is read or written; a leveled job's one object, where nothing overlaps it,
     /// a tiered job's objects as large as the level above aims at. Null when an object holds an earlier
-    /// schema, which only a rewrite brings to the current one: the whole job is then rewritten. The
-    /// objects' tails, which their opens read to say so, are the move's requests, a wave of them side by
-    /// side (<see cref="OpenedAhead"/>).
+    /// schema, which only a rewrite brings to the current one: the whole job is then rewritten. An
+    /// entry's table of contents says so; the objects of entries with none are opened for it, a wave of
+    /// them side by side (<see cref="OpenedAhead"/>).
     /// </summary>
     /// <remarks>
     /// The commit checks what a merge's does: the entries are still the ones planned, and nothing came
@@ -1114,8 +1114,8 @@ internal static partial class DatasetCompactor
     private static async ValueTask<CompactionResult?> MoveAsync(
         VortexDataset dataset, CompactionJob job, JobCommits? commits, CancellationToken cancellationToken)
     {
-        // The objects opened a wave at a time side by side, each only to read the schema it holds: one at a time, a job that
-        // moves a run of many objects paid a round trip each.
+        // The objects whose entries name no schema are opened a wave at a time side by side, each only to read it: one at a
+        // time, a job that moves a run of many objects paid a round trip each.
         for (int from = 0; from < job.Inputs.Count; from += OpenedAhead)
         {
             if (await WrittenEarlierAsync(dataset, job.Inputs, from, Math.Min(OpenedAhead, job.Inputs.Count - from), cancellationToken).ConfigureAwait(false))
@@ -1163,25 +1163,42 @@ internal static partial class DatasetCompactor
 
     /// <summary>
     /// Whether one of the <paramref name="count"/> inputs from <paramref name="from"/> holds an earlier schema than the
-    /// version's: each opened, all side by side, and let go once read; the first failure to open is thrown once all are.
+    /// version's, as its entry says, or, for an entry with no table of contents, its file: those are opened side by side, and let
+    /// go once read; the first failure to open is thrown once all are.
     /// </summary>
     private static async ValueTask<bool> WrittenEarlierAsync(
         VortexDataset dataset, IReadOnlyList<CompactionInput> inputs, int from, int count, CancellationToken cancellationToken)
     {
-        Task<ObjectLease>[] opening = new Task<ObjectLease>[count];
-        for (int i = 0; i < count; i++)
+        // An entry with a table of contents names the schema itself, with nothing read.
+        DatasetSchema schema = dataset.Snapshot.Schema;
+        List<ObjectEntry> unsaid = [];
+        for (int i = from; i < from + count; i++)
         {
-            opening[i] = dataset.RentAsync(inputs[from + i].Entry, cancellationToken).AsTask();
+            ObjectEntry entry = inputs[i].Entry;
+            if (entry.Contents is null)
+            {
+                unsaid.Add(entry);
+            }
+            else if (!schema.Holds(entry))
+            {
+                return true;
+            }
+        }
+
+        Task<ObjectLease>[] opening = new Task<ObjectLease>[unsaid.Count];
+        for (int i = 0; i < opening.Length; i++)
+        {
+            opening[i] = dataset.RentAsync(unsaid[i], cancellationToken).AsTask();
         }
 
         bool earlier = false;
         try
         {
             await ((Task)Task.WhenAll(opening)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            for (int i = 0; i < count; i++)
+            for (int i = 0; i < opening.Length; i++)
             {
                 ObjectLease lease = await opening[i].ConfigureAwait(false);
-                earlier |= dataset.Snapshot.Schema.ColumnsOf(lease.File.DType, inputs[from + i].Entry.Key) is not null;
+                earlier |= schema.ColumnsOf(lease.File.DType, unsaid[i].Key) is not null;
             }
         }
         finally

@@ -4791,15 +4791,14 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
 
     /// <summary>
     /// The object dictionaries the object <paramref name="entry"/> names writes its columns against, read with no open of
-    /// it: each column's values' segment, a request each, null for a column whose chunks hold its values.
+    /// it: each column's values' segment, all asked together, null for a column whose chunks hold its values.
     /// </summary>
     internal async ValueTask<Writing.ObjectDictionary?[]> DictionariesAsync(
         ObjectEntry entry, Indexes.ObjectContents contents, CancellationToken cancellationToken)
     {
-        Writing.ObjectDictionary?[] dictionaries = new Writing.ObjectDictionary?[contents.Dictionaries.Count];
-        if (dictionaries.Length == 0)
+        if (contents.Dictionaries.Count == 0)
         {
-            return dictionaries;
+            return [];
         }
 
         ISegmentReader source = await OpenFooterlessAsync(entry, contents, cancellationToken).ConfigureAwait(false);
@@ -4807,13 +4806,8 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
         {
             using Indexes.SpanReader reader = Indexes.SpanReader.Open(Footerless(source, entry, contents), null, contents)
                 ?? throw new VortexFormatException($"The table of contents of object {entry.Key} names no chunk directory.");
-            for (int field = 0; field < dictionaries.Length; field++)
-            {
-                dictionaries[field] = await reader.DictionaryAsync(field, cancellationToken).ConfigureAwait(false);
-            }
+            return await reader.DictionariesAsync(contents.Dictionaries.Count, cancellationToken).ConfigureAwait(false);
         }
-
-        return dictionaries;
     }
 
     /// <summary>
