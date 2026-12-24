@@ -37,7 +37,7 @@ internal sealed partial class DatasetScanSource
         int field = _version.Schema.Columns.IndexOfName(path);
         long from = spec.Rows?.Start ?? 0;
         long to = spec.Rows?.End ?? long.MaxValue;
-        SummaryPruner? pruner = spec.Options.UseStatistics && spec.Filter is { } filter ? new SummaryPruner(FunctionFieldExpr.Ranges(filter)) : null;
+        SummaryPruner? pruner = spec.Options.UseStatistics && spec.Filter is { } filter ? new SummaryPruner(AsScansRead(filter)) : null;
         List<(PositionedObject Held, FilterLiteral? Bound)> objects = [];
         await foreach (PositionedObject held in _version.WalkAsync(pruner, from, to, null, cancellationToken).ConfigureAwait(false))
         {

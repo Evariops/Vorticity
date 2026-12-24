@@ -27,6 +27,30 @@ internal sealed partial class DatasetScanSource
         _version = version;
     }
 
+    // The question's filter as its scans read it, beside the one it was asked with; null before one that differs is asked.
+    private Ranged? _ranged;
+
+    /// <summary>
+    /// The filter <paramref name="filter"/> as a scan reads it, the comparisons of a function of a column ranges of that column
+    /// (<see cref="Compute.FunctionFieldExpr.Ranges"/>): one for every scan of the question, whose key's pruning and partitions'
+    /// lookup are known by it. Each piece rewrote it for itself, and by its own expression found neither: a question over the
+    /// hours of a time searched the sparse index of each object again in every piece it was cut into.
+    /// </summary>
+    internal VortexExpr AsScansRead(VortexExpr filter)
+    {
+        if (Volatile.Read(ref _ranged) is { } held && (ReferenceEquals(held.Asked, filter) || ReferenceEquals(held.Read, filter)))
+        {
+            return held.Read;
+        }
+
+        VortexExpr read = Compute.FunctionFieldExpr.Ranges(filter);
+        return ReferenceEquals(read, filter) || Interlocked.CompareExchange(ref _ranged, new Ranged(filter, read), null) is not { } raced
+            || !ReferenceEquals(raced.Asked, filter) ? read : raced.Read;
+    }
+
+    /// <summary>The filter <see cref="Asked"/> of the question, as its scans <see cref="Read"/> it.</summary>
+    private sealed record Ranged(VortexExpr Asked, VortexExpr Read);
+
     // The lookup of the partitions' indexes for the filter the question's lanes ask it with, made by the first that asks.
     private Locates? _locates;
 
@@ -38,6 +62,7 @@ internal sealed partial class DatasetScanSource
     /// </summary>
     internal PartitionLocates? LocatesOf(VortexExpr filter, List<int> columns)
     {
+        filter = AsScansRead(filter);
         if (Volatile.Read(ref _locates) is { } held && ReferenceEquals(held.Filter, filter))
         {
             return held.Lookup;
@@ -67,6 +92,7 @@ internal sealed partial class DatasetScanSource
             return null;
         }
 
+        filter = AsScansRead(filter);
         if (Volatile.Read(ref _keyPruning) is { } held && ReferenceEquals(held.Filter, filter))
         {
             return held.Pruning;
@@ -620,7 +646,7 @@ internal sealed partial class DatasetScanSource
             return null;
         }
 
-        SummaryPruner? pruner = spec.Options.UseStatistics && spec.Filter is { } filter ? new SummaryPruner(Compute.FunctionFieldExpr.Ranges(filter)) : null;
+        SummaryPruner? pruner = spec.Options.UseStatistics && spec.Filter is { } filter ? new SummaryPruner(AsScansRead(filter)) : null;
         long from = spec.Rows?.Start ?? 0;
         long to = spec.Rows?.End ?? long.MaxValue;
         DatasetScanBuilder planner = Builder(spec, null);
@@ -881,7 +907,7 @@ internal sealed partial class DatasetScanSource
             return [];
         }
 
-        SummaryPruner? pruner = pass.Options.UseStatistics && pass.Filter is { } filter ? new SummaryPruner(Compute.FunctionFieldExpr.Ranges(filter)) : null;
+        SummaryPruner? pruner = pass.Options.UseStatistics && pass.Filter is { } filter ? new SummaryPruner(AsScansRead(filter)) : null;
         long from = pass.Rows?.Start ?? 0;
         long to = pass.Rows?.End ?? long.MaxValue;
         KeyPruning? pruning = pass.Options.UseStatistics && pass.Options.UseIndexes ? KeyPruningOf(pass.Filter) : null;
@@ -1091,7 +1117,7 @@ internal sealed partial class DatasetScanSource
 
         if (spec.Filter is { } filter)
         {
-            builder.Where(filter);
+            builder.Where(AsScansRead(filter));
         }
 
         if (spec.Rows is { } rows)
