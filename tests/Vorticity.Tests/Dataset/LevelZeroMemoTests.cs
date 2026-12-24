@@ -230,7 +230,12 @@ public sealed partial class LevelZeroMemoTests
     {
         await using MemoryObjectStore inner = new MemoryObjectStore();
         HoldingStore store = new HoldingStore(inner);
-        await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Doc.Schema, new DatasetOptions { Layout = new DatasetLayout { SortKey = [LayoutValue.Column(nameof(Doc.Id))] } }, Ct);
+        await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Doc.Schema, new DatasetOptions
+        {
+            // Priced in memory, the question reads the object by its parts: whole, its own read would be held as the copy's is.
+            CostProfile = CostProfile.Memory,
+            Layout = new DatasetLayout { SortKey = [LayoutValue.Column(nameof(Doc.Id))] },
+        }, Ct);
         Random random = new Random(17);
         List<Doc> rows = [.. Enumerable.Range(0, 20_000).Select(i => new Doc(i, Variant.Object(
             ("route", Variant.From($"/r/{random.Next(7)}/{random.Next(1 << 20)}")), ("status", Variant.From(200 + random.Next(4))))))];

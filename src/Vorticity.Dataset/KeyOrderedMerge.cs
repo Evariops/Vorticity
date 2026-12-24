@@ -706,7 +706,7 @@ internal sealed class KeyOrderedMerge : IMergedRuns
     {
         ObjectLease lease = Rent is { } rent
             ? await rent(next.Entry, _cancellationToken).ConfigureAwait(false)
-            : await _version.RentAsync(next.Entry, _cancellationToken).ConfigureAwait(false);
+            : await _version.RentAsync(next.Entry, _cancellationToken, rows: true).ConfigureAwait(false);
         _opened?.Invoke(lease);
         MergeInput input = new MergeInput(this, lease, next.Entry, next.Rank, next.FirstRow, _low, _high);
         try
