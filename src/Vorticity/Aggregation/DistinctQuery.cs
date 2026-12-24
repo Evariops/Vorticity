@@ -475,6 +475,12 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
         for (int section = first; section < past; section++)
         {
             int count = run.Counts[section];
+            if (count == 0)
+            {
+                // A section no value fell in was written as no byte at all, not even where its null lies.
+                continue;
+            }
+
             Scratch.Grow(ref _open, count);
             set.ReadKeys(ref reader, _open.AsSpan(0, count));
         }
