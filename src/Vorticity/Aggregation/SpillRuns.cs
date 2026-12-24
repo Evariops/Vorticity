@@ -75,8 +75,8 @@ internal static class SpillSpace
 
 /// <summary>
 /// One writer's claims on its directory's free space (<see cref="SpillSpace"/>), the space read again once the writer has
-/// written a 64th of it since, 64 MiB at least: a read is a walk of the system's mounts, 18.6 µs and 552 bytes, which a page
-/// of 64 KiB written at a time paid as much as its write. The writer appends one page at a time.
+/// written a 64th of it since, 64 MiB at least: a read asks the system twice, 1.3 µs, which a writer of pages of 64 KiB
+/// need not pay at each one. The writer appends one page at a time.
 /// </summary>
 internal struct SpaceClaims
 {
