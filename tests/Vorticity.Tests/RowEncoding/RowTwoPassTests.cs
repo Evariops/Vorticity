@@ -248,6 +248,42 @@ public sealed class RowTwoPassTests
     }
 
     /// <summary>
+    /// Keys of two texts of a few values, one of them the start of another and one empty, and an instant few rows share:
+    /// what a run of rows shares past the bytes that sorted it is passed over at once, whether it ends within a text's
+    /// padding, within the instant or with the key, and the rows of one key stay in their order.
+    /// </summary>
+    [Theory]
+    [InlineData(20_000, 5, 7)]
+    [InlineData(20_000, 1, 1)]
+    [InlineData(3_000, 2, 40)]
+    public void KeysOfRepeatedTextsSortByWhatTheyDoNotShare(int rows, int services, int instants)
+    {
+        using RowFixture fixture = new RowFixture();
+        Random random = new Random(rows + services);
+        string[] names = ["", "api", "api-gateway", "a service of a name longer than the thirty-two bytes of a block", "z"];
+        string[] metrics = ["cpu.user", "cpu.user.percent", "http.server.request.duration.seconds"];
+        byte[]?[] first = new byte[]?[rows];
+        byte[]?[] second = new byte[]?[rows];
+        long[] at = new long[rows];
+        for (int i = 0; i < rows; i++)
+        {
+            first[i] = System.Text.Encoding.UTF8.GetBytes(names[random.Next(services)]);
+            second[i] = random.Next(9) == 0 ? null : System.Text.Encoding.UTF8.GetBytes(metrics[random.Next(metrics.Length)]);
+            at[i] = 1_790_000_000_000L + (random.Next(instants) * 1_000L);
+        }
+
+        using RowKeys keys = RowEncoder.Encode(
+            fixture.Arena, [fixture.VarBin(first), fixture.VarBin(second), fixture.Primitive<long>(PType.I64, at)],
+            [RowSortField.Ascending, RowSortField.Ascending, RowSortField.Ascending]);
+        int[] sorted = [.. Enumerable.Range(0, rows)];
+        keys.SortStable(sorted);
+
+        int[] expected = [.. Enumerable.Range(0, rows)];
+        Array.Sort(expected, (left, right) => keys.Compare(left, right) is var order && order != 0 ? order : left.CompareTo(right));
+        Assert.Equal(expected, sorted);
+    }
+
+    /// <summary>
     /// Keys sharing a text of 64 KiB: the radix passes stop going down past 512 bytes, and the rest of each run is sorted by
     /// comparison, a permutation in key order, rows of one key in ascending order. Each eight bytes shared went a frame down
     /// before, 8 400 frames for these keys, past a thread's stack.
