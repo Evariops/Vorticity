@@ -111,9 +111,11 @@ internal abstract class ColumnOrder
     /// several batches of the column before it compares them: of two words, of one batch or of two, the lesser is of the
     /// position that comes first, a null's the greatest; equal words say nothing. Nothing at all where the order gives none.
     /// </summary>
-    internal void Leads(Span<ulong> into)
+    /// <param name="into">Where the words go.</param>
+    /// <param name="shared">The bytes every text of the batches starts with, which their words pass over; nothing of another type.</param>
+    internal void Leads(Span<ulong> into, int shared)
     {
-        if (!TryLeads(into))
+        if (!TryLeads(into, shared))
         {
             into.Clear();
             return;
@@ -134,7 +136,10 @@ internal abstract class ColumnOrder
     }
 
     /// <summary>The words of <see cref="Leads"/>, a null's any: the order's keys, or the start of a value longer than one.</summary>
-    protected virtual bool TryLeads(Span<ulong> into) => TryKeys(into);
+    protected virtual bool TryLeads(Span<ulong> into, int shared) => TryKeys(into);
+
+    /// <summary>The text at <paramref name="position"/>, empty for a null and for an order of another type.</summary>
+    internal virtual ReadOnlySpan<byte> Text(int position) => default;
 
     /// <summary>The first eight bytes of a value, those it lacks as zeros: a word whose unsigned order is the bytes'.</summary>
     private static ulong Start(ReadOnlySpan<byte> value)
@@ -460,7 +465,7 @@ internal abstract class ColumnOrder
         }
 
         /// <summary>Each value as 64 bits where it fits them, whatever its batch's width; the nearest that does where it does not.</summary>
-        protected override bool TryLeads(Span<ulong> into)
+        protected override bool TryLeads(Span<ulong> into, int shared)
         {
             ReadOnlySpan<byte> span = values.Span;
             Int256 least = new Int256(long.MinValue);
@@ -539,7 +544,7 @@ internal abstract class ColumnOrder
 
         private ReadOnlySpan<byte> Value(int position) => values.Span.Slice(position * size, size);
 
-        protected override bool TryLeads(Span<ulong> into)
+        protected override bool TryLeads(Span<ulong> into, int shared)
         {
             for (int i = 0; i < into.Length; i++)
             {
@@ -601,12 +606,15 @@ internal abstract class ColumnOrder
 
         private BytesBlock Block() => BytesBlock.Over(_arena, _views.Span, _dataStart, _dataCount, _length);
 
-        protected override bool TryLeads(Span<ulong> into)
+        internal override ReadOnlySpan<byte> Text(int position) => Present(position) ? Block()[position] : default;
+
+        protected override bool TryLeads(Span<ulong> into, int shared)
         {
             BytesBlock block = Block();
             for (int i = 0; i < into.Length; i++)
             {
-                into[i] = Present(i) ? Start(block[i]) : 0;
+                ReadOnlySpan<byte> text = Present(i) ? block[i] : default;
+                into[i] = text.Length > shared ? Start(text[shared..]) : 0;
             }
 
             Fold(into, 64);

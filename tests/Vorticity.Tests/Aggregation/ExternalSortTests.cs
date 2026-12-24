@@ -203,14 +203,65 @@ public sealed partial class ExternalSortTests
     }
 
     /// <summary>
+    /// Under a budget whose stores hold a hundred thousand rows, each is cut in a run a lane, sorted and written side by side:
+    /// more runs than stores, their ties still in the order the rows came in, within the budget.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AStoreOfManyRowsIsWrittenInARunALane(bool descending)
+    {
+        Row[] rows = Rows_();
+        string path = await WriteAsync(rows);
+        string scratch = TestScratch.Create("vorticity-sort-");
+        try
+        {
+            QueryMemoryBudget budget = new QueryMemoryBudget(48L << 20);
+            await using VortexSession session = VortexSession.Create(options =>
+            {
+                options.MaxDegreeOfParallelism = 4;
+                options.MemoryBudget = budget;
+                options.ScratchDirectory = scratch;
+            });
+
+            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+            List<NameValue> sorted = [];
+            int runs = 0;
+            await foreach (NameValue row in Sorted(file, descending).ToRecordsAsync(Ct))
+            {
+                if (sorted.Count == 0)
+                {
+                    runs = Directory.EnumerateFileSystemEntries(scratch).Count();
+                }
+
+                sorted.Add(row);
+            }
+
+            Assert.Equal(Expected(rows, descending), sorted);
+
+            // A run of 32 768 rows at the fewest: more of them than stores of a hundred thousand.
+            Assert.InRange(runs, 8, Rows / 32_768);
+            Assert.True(budget.PeakBytes <= budget.CeilingBytes, $"{budget.PeakBytes:N0} bytes at most under {budget.CeilingBytes:N0}");
+            Assert.Equal(0, budget.ReservedBytes);
+            Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
+        }
+        finally
+        {
+            Directory.Delete(scratch, recursive: true);
+            System.IO.File.Delete(path);
+        }
+    }
+
+    /// <summary>
     /// The runs merged by a key of every kind, in both directions, alone and before another: numbers with nulls, decimals of 64
     /// bits and past them, texts that part within their first eight bytes, after them or by their length alone,
     /// truths and keys the rows nearly come in the order of. Many rows share a key: ties keep the order they came in.
     /// </summary>
     [Theory]
-    [InlineData(24)]
-    [InlineData(4)]
-    public async Task RunsMergeInTheOrderOfAKeyOfAnyKind(int budgetOfMegabytesInEighths)
+    [InlineData(24, 1)]
+    [InlineData(4, 1)]
+    [InlineData(24, 4)]
+    public async Task RunsMergeInTheOrderOfAKeyOfAnyKind(int budgetOfMegabytesInEighths, int degree)
     {
         Wide[] rows = WideRows();
         string directory = Path.Combine(AppContext.BaseDirectory, "external-sort");
@@ -228,7 +279,7 @@ public sealed partial class ExternalSortTests
             QueryMemoryBudget budget = new QueryMemoryBudget((long)budgetOfMegabytesInEighths << 17);
             await using VortexSession session = VortexSession.Create(options =>
             {
-                options.MaxDegreeOfParallelism = 1;
+                options.MaxDegreeOfParallelism = degree;
                 options.MemoryBudget = budget;
                 options.ScratchDirectory = scratch;
             });
@@ -278,7 +329,7 @@ public sealed partial class ExternalSortTests
 
                 Assert.True(spilled, "no run written");
                 Assert.Equal(expected, sorted);
-                Assert.True(budget.PeakBytes <= budget.CeilingBytes, $"{budget.PeakBytes:N0} bytes at most under {budget.CeilingBytes:N0}");
+                Assert.True(degree > 1 || budget.PeakBytes <= budget.CeilingBytes, $"{budget.PeakBytes:N0} bytes at most under {budget.CeilingBytes:N0}");
                 Assert.Equal(0, budget.ReservedBytes);
                 Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
             }

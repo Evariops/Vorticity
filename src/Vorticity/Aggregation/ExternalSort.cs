@@ -48,12 +48,21 @@ internal sealed class ExternalSort : IAsyncDisposable
     /// <summary>The fewest rows of a run's block.</summary>
     private const int LeastRunBlockRows = 256;
 
+    /// <summary>
+    /// The fewest rows of a run that is one of several a store's rows are cut in, a lane each: under them, its blocks are so
+    /// short that writing one costs more than its rows, and the writer already spreads a wide row's columns over the lanes.
+    /// </summary>
+    private const int LeastPartRows = 32 * 1_024;
+
     // The rows of each run's blocks, and the most bytes a row of the store held: what the merge reads and builds by. Each
     // run's rows and its file's bytes, which a level of the merge sums for the run it writes of several.
     private readonly List<int> _runBlockRows = [];
     private readonly List<long> _runRows = [];
     private readonly List<long> _runFileBytes = [];
     private long _rowBytes;
+
+    // What every text of the first key starts with in the runs written, null before the first that holds one.
+    private byte[]? _shared;
 
     private readonly VortexSession _session;
     private readonly VortexSchema _schema;
@@ -223,10 +232,9 @@ internal sealed class ExternalSort : IAsyncDisposable
         return _store;
     }
 
-    /// <summary>The positions of the store's rows in the chain's order, ties in the order they came, over a root built in its arena.</summary>
-    private Block<int> Ranked(int root, int rows, CancellationToken cancellationToken)
+    /// <summary>The positions of the rows of <paramref name="root"/> in the chain's order, ties in the order they came; the order of the first key over them.</summary>
+    private (Block<int> Positions, ColumnOrder First) Ranked(CanonicalArena arena, int root, int rows, CancellationToken cancellationToken)
     {
-        CanonicalArena arena = _arena!;
         ColumnOrder[] chain = new ColumnOrder[_keys.Length + 1];
         for (int k = 0; k < _keys.Length; k++)
         {
@@ -249,10 +257,44 @@ internal sealed class ExternalSort : IAsyncDisposable
             GroupSort.Sort(positions, rows, new ChainOrder(chain), long.MaxValue, memory: null, cancellationToken);
         }
 
-        return positions;
+        return (positions, chain[0]);
     }
 
-    /// <summary>The store's rows sorted and written to the scratch as a run, the store emptied and what it held given back.</summary>
+    /// <summary>
+    /// What every text of a sorted run's first key starts with: what the first and the last start with, between which the
+    /// others lie. Null when the run holds none: a key of another type, or nulls alone.
+    /// </summary>
+    private static byte[]? SharedOf(ColumnOrder order, ReadOnlySpan<int> positions)
+    {
+        // The nulls come last, whichever the direction.
+        int least = 0;
+        int most = positions.Length;
+        while (least < most)
+        {
+            int middle = (least + most) >> 1;
+            if (order.Present(positions[middle]))
+            {
+                least = middle + 1;
+            }
+            else
+            {
+                most = middle;
+            }
+        }
+
+        if (least == 0)
+        {
+            return null;
+        }
+
+        ReadOnlySpan<byte> first = order.Text(positions[0]);
+        return first[..first.CommonPrefixLength(order.Text(positions[least - 1]))].ToArray();
+    }
+
+    /// <summary>
+    /// The store's rows sorted and written to the scratch, the store emptied and what it held given back: a run, or, of rows
+    /// enough for each, a run a lane, of consecutive rows each, in the order the rows came in.
+    /// </summary>
     private async ValueTask WriteRunAsync(CancellationToken cancellationToken)
     {
         StructStore store = _store!;
@@ -263,62 +305,46 @@ internal sealed class ExternalSort : IAsyncDisposable
             return;
         }
 
-        // The positions in a block of the pool, given back once the run is written.
-        Block<int> positions = Ranked(store.Build(arena, rows), rows, cancellationToken);
-
-        // Under the host's scratch budget, the run reserved at what its rows hold before it is written,
-        // then at the bytes it took once it is; all of it given back when the sort is disposed.
+        // Under the host's scratch budget, the runs reserved at what their rows hold before they are written,
+        // then at the bytes they took once they are; all of it given back when the sort is disposed.
         ScratchBudget? budget = _session.Options.ScratchBudget;
         long reserved = _held;
         if (budget is not null && !budget.TryReserve(reserved))
         {
-            Blocks.Return(positions);
             throw GroupCore.ScratchExceeded(budget, "sort of a result", reserved);
         }
 
         _scratch += budget is null ? 0 : reserved;
-        string path = RunPath(_held);
-        _runs.Add(path);
-
-        // Blocks of a RunBlocks-th of the run, a chunk each, which the merge reads back one at a time.
-        int blockRows = Math.Clamp(rows / RunBlocks, LeastRunBlockRows, RunOptions.BlockRows);
-        _runBlockRows.Add(blockRows);
-        _runRows.Add(rows);
-        _runFileBytes.Add(0);
         _rowBytes = Math.Max(_rowBytes, (store.CommittedBytes / rows) + 1);
-        VortexFileWriter writer = _session.CreateWriter(path, _schema, RunOptions with { BlockRows = blockRows, ChunkTargetBytes = 1 });
-        await using (writer.ConfigureAwait(false))
+        int parts = Math.Clamp(rows / LeastPartRows, 1, _session.Options.MaxDegreeOfParallelism);
+        int run = _runs.Count;
+        for (int p = 0; p < parts; p++)
         {
-            RecordBatch? batch = null;
-            try
-            {
-                for (int start = 0; start < rows; start += blockRows)
-                {
-                    // The store's rows over an arena emptied for each batch: the run's rows are copied a
-                    // block at a time, not twice whole, each block a chunk of its own, which a batch of
-                    // many blocks written where it lies would not be.
-                    cancellationToken.ThrowIfCancellationRequested();
-                    int count = Math.Min(blockRows, rows - start);
-                    batch?.Dispose();
-                    arena.ResetKeepingBlocks();
-                    int gathered = CanonicalFilter.Apply(arena, store.Build(arena, rows), positions.AsSpan(start, count));
-                    batch = RecordBatch.Over(arena, gathered, 0, batch);
-                    await writer.WriteAsync(batch, cancellationToken).ConfigureAwait(false);
-                }
-            }
-            finally
-            {
-                batch?.Dispose();
-                Blocks.Return(positions);
-            }
-
-            await writer.CompleteAsync(cancellationToken).ConfigureAwait(false);
+            // Blocks of a RunBlocks-th of the run, a chunk each, which the merge reads back one at a time.
+            int count = Start(p + 1) - Start(p);
+            _runs.Add(RunPath(_held));
+            _runBlockRows.Add(Math.Clamp(count / RunBlocks, LeastRunBlockRows, RunOptions.BlockRows));
+            _runRows.Add(count);
+            _runFileBytes.Add(0);
         }
 
-        _runFileBytes[^1] = new System.IO.FileInfo(path).Length;
+        // Every lane reads the rows through the one root, over an arena of its own.
+        int root = store.Build(arena, rows);
+        byte[]?[] shared = new byte[parts][];
+        await Execution.Lanes.ForAsync(
+            _session.Lanes, parts, parts, async (p, token) => shared[p] = await WritePartAsync(root, Start(p), run + p, token).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+        long written = 0;
+        for (int p = 0; p < parts; p++)
+        {
+            written += _runFileBytes[run + p];
+            if (shared[p] is { } starts)
+            {
+                _shared = _shared is null ? starts : _shared[.._shared.AsSpan().CommonPrefixLength(starts)];
+            }
+        }
+
         if (budget is not null)
         {
-            long written = _runFileBytes[^1];
             if (written < reserved)
             {
                 budget.Release(reserved - written);
@@ -336,6 +362,61 @@ internal sealed class ExternalSort : IAsyncDisposable
         arena.ResetKeepingBlocks();
         _memory?.LetGo(_held);
         _held = 0;
+
+        int Start(int part) => (int)((long)rows * part / parts);
+    }
+
+    /// <summary>
+    /// Rows [<paramref name="start"/>, ...) of <paramref name="root"/>, the store's, as many as run <paramref name="run"/> holds,
+    /// sorted and written as that run; what the texts of their first key start with (<see cref="SharedOf"/>).
+    /// </summary>
+    private async ValueTask<byte[]?> WritePartAsync(int root, int start, int run, CancellationToken cancellationToken)
+    {
+        int rows = (int)_runRows[run];
+        int blockRows = _runBlockRows[run];
+        CanonicalArena arena = new CanonicalArena(64, Account);
+        Block<int> positions = default;
+        try
+        {
+            // The positions in a block of the pool, given back once the run is written.
+            (positions, ColumnOrder first) = Ranked(arena, CanonicalSlice.SliceAcross(_arena!, arena, root, start, rows), rows, cancellationToken);
+            byte[]? shared = SharedOf(first, positions.AsSpan(0, rows));
+            VortexFileWriter writer = _session.CreateWriter(_runs[run], _schema, RunOptions with { BlockRows = blockRows, ChunkTargetBytes = 1 });
+            await using (writer.ConfigureAwait(false))
+            {
+                RecordBatch? batch = null;
+                try
+                {
+                    for (int block = 0; block < rows; block += blockRows)
+                    {
+                        // The store's rows over an arena emptied for each batch: the run's rows are copied a
+                        // block at a time, not twice whole, each block a chunk of its own, which a batch of
+                        // many blocks written where it lies would not be.
+                        cancellationToken.ThrowIfCancellationRequested();
+                        int count = Math.Min(blockRows, rows - block);
+                        batch?.Dispose();
+                        arena.ResetKeepingBlocks();
+                        int gathered = CanonicalFilter.Apply(arena, CanonicalSlice.SliceAcross(_arena!, arena, root, start, rows), positions.AsSpan(block, count));
+                        batch = RecordBatch.Over(arena, gathered, 0, batch);
+                        await writer.WriteAsync(batch, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+                finally
+                {
+                    batch?.Dispose();
+                }
+
+                await writer.CompleteAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            _runFileBytes[run] = new System.IO.FileInfo(_runs[run]).Length;
+            return shared;
+        }
+        finally
+        {
+            Blocks.Return(positions);
+            arena.Reset();
+        }
     }
 
     /// <summary>
@@ -590,7 +671,7 @@ internal sealed class ExternalSort : IAsyncDisposable
                 StructStore store = sort.Store();
                 _rows = store.Rows;
                 _root = store.Build(sort._arena!, _rows);
-                _positions = sort.Ranked(_root, _rows, cancellationToken);
+                (_positions, _) = sort.Ranked(sort._arena!, _root, _rows, cancellationToken);
                 _next = 0;
                 VortexSessionOptions options = sort._session.Options;
                 _out = (StructStore)ColumnStores.Create(sort._deliveredType, sort.Account, options.Extensions);
@@ -635,8 +716,8 @@ internal sealed class ExternalSort : IAsyncDisposable
 
     /// <summary>
     /// The runs [<paramref name="first"/>, <paramref name="first"/> + <paramref name="count"/>) merged: a cursor a run, a
-    /// block of it at a time, in a heap by the row each stands on, ties to the earlier run, <paramref name="most"/> rows a
-    /// batch. The delivered columns, or with <paramref name="whole"/> every column, for a run of a level of the merge.
+    /// block of it at a time, in a tree of losers by the row each stands on, ties to the earlier run, <paramref name="most"/> rows
+    /// a batch. The delivered columns, or with <paramref name="whole"/> every column, for a run of a level of the merge.
     /// </summary>
     /// <remarks>
     /// A batch's rows are chosen first, the cursor each comes from noted; each block's rows then go to the batch's store in
@@ -645,8 +726,16 @@ internal sealed class ExternalSort : IAsyncDisposable
     /// </remarks>
     private sealed class Merge(ExternalSort sort, int first, int count, int most, bool whole, CancellationToken cancellationToken) : IAsyncEnumerator<RecordBatch>
     {
-        private readonly List<Cursor> _heap = [];
-        private readonly List<Cursor> _cursors = [];
+        /// <summary>The rows in a row a run gives before its stretch is looked for rather than walked.</summary>
+        private const int Stretch = 4;
+
+        // The cursors, a run's each; the word of the row each stands on (ColumnOrder.Leads), the greatest past its run's end; and
+        // the tree over them: at 0 the cursor whose row comes first, at each other node the one that lost there to a row before
+        // its own, the node above cursor i being (i + count) / 2.
+        private readonly Cursor[] _cursors = new Cursor[count];
+        private readonly ulong[] _leads = new ulong[count];
+        private readonly int[] _tree = new int[count];
+        private int _live;
         private StructStore? _out;
         private CanonicalArena? _outArena;
         private CanonicalArena? _cut;
@@ -669,16 +758,21 @@ internal sealed class ExternalSort : IAsyncDisposable
             _outArena = new CanonicalArena(64, sort.Account);
             _cut = new CanonicalArena(64, sort.Account);
             _places = Blocks.Rent<int>(most);
-            for (int r = first; r < first + count; r++)
+            for (int c = 0; c < _cursors.Length; c++)
             {
-                VortexFile file = await sort._session.OpenAsync(sort._runs[r], cancellationToken: cancellationToken).ConfigureAwait(false);
-                Cursor cursor = new Cursor(sort, file, r, cancellationToken);
-                _cursors.Add(cursor);
-                if (await cursor.NextBatchAsync().ConfigureAwait(false))
-                {
-                    _heap.Add(cursor);
-                    Up(_heap.Count - 1);
-                }
+                VortexFile file = await sort._session.OpenAsync(sort._runs[first + c], cancellationToken: cancellationToken).ConfigureAwait(false);
+                Cursor cursor = new Cursor(sort, file, first + c, cancellationToken);
+                _cursors[c] = cursor;
+                await cursor.NextBatchAsync().ConfigureAwait(false);
+                _live += cursor.Batch is null ? 0 : 1;
+                _leads[c] = cursor.Lead;
+            }
+
+            // Each cursor climbs until a node no other reached, which keeps it: the last up is the first of all.
+            _tree.AsSpan().Fill(-1);
+            for (int c = 0; c < _tree.Length; c++)
+            {
+                Climb(c);
             }
         }
 
@@ -690,11 +784,12 @@ internal sealed class ExternalSort : IAsyncDisposable
             _starts.Clear();
             _staged = 0;
             int rows = 0;
-            while (rows < most && _heap.Count > 0)
+            while (rows < most && _live > 0)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 rows = Choose(rows);
-                Cursor top = _heap[0];
+                int leaf = _tree[0];
+                Cursor top = _cursors[leaf];
                 if (top.Row < top.Rows)
                 {
                     continue;
@@ -704,14 +799,11 @@ internal sealed class ExternalSort : IAsyncDisposable
                 Stage(top);
                 if (!await top.NextBatchAsync().ConfigureAwait(false))
                 {
-                    _heap[0] = _heap[^1];
-                    _heap.RemoveAt(_heap.Count - 1);
+                    _live--;
                 }
 
-                if (_heap.Count > 0)
-                {
-                    Down(0);
-                }
+                _leads[leaf] = top.Lead;
+                Climb(leaf);
             }
 
             if (rows == 0)
@@ -719,7 +811,7 @@ internal sealed class ExternalSort : IAsyncDisposable
                 return false;
             }
 
-            foreach (Cursor cursor in _heap)
+            foreach (Cursor cursor in _cursors)
             {
                 Stage(cursor);
             }
@@ -744,36 +836,96 @@ internal sealed class ExternalSort : IAsyncDisposable
         private int Choose(int rows)
         {
             Span<int> places = _places.AsSpan(0, most);
+            int last = -1;
+            int stretch = 0;
             while (rows < places.Length)
             {
-                // The top's rows up to the next cursor's row, within the batch built and the top's own.
-                Cursor top = _heap[0];
-                int end = Math.Min(top.Rows, top.Row + (places.Length - rows));
-                if (_heap.Count > 1)
-                {
-                    Cursor next = Second();
-                    end = Before(top, end, next);
-                }
-
+                int leaf = _tree[0];
+                Cursor top = _cursors[leaf];
                 if (top.Number < 0)
                 {
                     top.Number = _starts.Count;
                     _starts.Add(0);
                 }
 
-                int taken = end - top.Row;
-                places.Slice(rows, taken).Fill(top.Number);
-                rows += taken;
+                int row = top.Row;
+                int end = row + 1;
+                stretch = leaf == last ? stretch + 1 : 0;
+                last = leaf;
+                if (stretch >= Stretch || _live == 1)
+                {
+                    end = Math.Min(top.Rows, row + (places.Length - rows));
+                    end = _live == 1 ? end : Before(top, end, _cursors[Second(leaf)]);
+                    places.Slice(rows, end - row).Fill(top.Number);
+                    rows += end - row;
+                }
+                else
+                {
+                    places[rows++] = top.Number;
+                }
+
                 top.Row = end;
                 if (end == top.Rows)
                 {
                     break;
                 }
 
-                Down(0);
+                _leads[leaf] = top.Leads[end];
+                Climb(leaf);
             }
 
             return rows;
+        }
+
+        /// <summary>The cursor whose row comes next after the first's: the first of those that lost to it on its way up.</summary>
+        private int Second(int leaf)
+        {
+            int second = -1;
+            for (int node = (leaf + _tree.Length) >> 1; node > 0; node >>= 1)
+            {
+                int other = _tree[node];
+                second = second < 0 || Precedes(other, second) ? other : second;
+            }
+
+            return second;
+        }
+
+        /// <summary>
+        /// Cursor <paramref name="cursor"/>, on another row, up the tree from its leaf: at each node the later of it and the one
+        /// there stays, and the other goes on; or, as the tree is made, to the first node that holds none.
+        /// </summary>
+        /// <remarks>No branch on which of two rows comes first, which for a key in no order is a guess lost every other time.</remarks>
+        private void Climb(int cursor)
+        {
+            Span<int> tree = _tree;
+            Span<ulong> leads = _leads;
+            ulong lead = leads[cursor];
+            for (int node = (cursor + tree.Length) >> 1; node > 0; node >>= 1)
+            {
+                int other = tree[node];
+                if (other < 0)
+                {
+                    tree[node] = cursor;
+                    return;
+                }
+
+                ulong against = leads[other];
+                int before = against == lead ? (Precedes(other, cursor) ? -1 : 0) : -(against < lead ? 1 : 0);
+                int turned = (other ^ cursor) & before;
+                tree[node] = other ^ turned;
+                cursor ^= turned;
+                lead ^= (against ^ lead) & (ulong)(long)before;
+            }
+
+            tree[0] = cursor;
+        }
+
+        /// <summary>Whether the row cursor <paramref name="a"/> stands on comes before cursor <paramref name="b"/>'s; one past its run's end comes after all.</summary>
+        private bool Precedes(int a, int b)
+        {
+            Cursor x = _cursors[a];
+            Cursor y = _cursors[b];
+            return x.Batch is not null && (y.Batch is null || Compare(x, x.Row, y, y.Row) < 0);
         }
 
         /// <summary>
@@ -845,7 +997,10 @@ internal sealed class ExternalSort : IAsyncDisposable
             _current?.Dispose();
             foreach (Cursor cursor in _cursors)
             {
-                await cursor.DisposeAsync().ConfigureAwait(false);
+                if (cursor is not null)
+                {
+                    await cursor.DisposeAsync().ConfigureAwait(false);
+                }
             }
 
             _out?.Release();
@@ -854,10 +1009,6 @@ internal sealed class ExternalSort : IAsyncDisposable
             Blocks.Return(_places);
             _places = default;
         }
-
-        /// <summary>The cursor second in the heap: the smaller of the top's two children.</summary>
-        private Cursor Second() =>
-            _heap.Count > 2 && Compare(_heap[2], _heap[2].Row, _heap[1], _heap[1].Row) < 0 ? _heap[2] : _heap[1];
 
         /// <summary>
         /// Row <paramref name="a"/> of <paramref name="x"/>'s batch against row <paramref name="b"/> of <paramref name="y"/>'s,
@@ -884,42 +1035,6 @@ internal sealed class ExternalSort : IAsyncDisposable
 
             return x.Ordinal.CompareTo(y.Ordinal);
         }
-
-        private void Up(int at)
-        {
-            while (at > 0)
-            {
-                int parent = (at - 1) >> 1;
-                if (Compare(_heap[at], _heap[at].Row, _heap[parent], _heap[parent].Row) >= 0)
-                {
-                    return;
-                }
-
-                (_heap[at], _heap[parent]) = (_heap[parent], _heap[at]);
-                at = parent;
-            }
-        }
-
-        private void Down(int at)
-        {
-            while (true)
-            {
-                int left = (2 * at) + 1;
-                if (left >= _heap.Count)
-                {
-                    return;
-                }
-
-                int smallest = left + 1 < _heap.Count && Compare(_heap[left + 1], _heap[left + 1].Row, _heap[left], _heap[left].Row) < 0 ? left + 1 : left;
-                if (Compare(_heap[smallest], _heap[smallest].Row, _heap[at], _heap[at].Row) >= 0)
-                {
-                    return;
-                }
-
-                (_heap[at], _heap[smallest]) = (_heap[smallest], _heap[at]);
-                at = smallest;
-            }
-        }
     }
 
     /// <summary>A run read a batch at a time: the batch it stands in, its row there, and the orders of the chain's columns over it.</summary>
@@ -939,6 +1054,9 @@ internal sealed class ExternalSort : IAsyncDisposable
 
         /// <summary>The first column's words over the batch's rows (<see cref="ColumnOrder.Leads"/>).</summary>
         internal Block<ulong> Leads { get; private set; }
+
+        /// <summary>The word of the row it stands on, the greatest past the run's last.</summary>
+        internal ulong Lead => Batch is null ? ulong.MaxValue : Leads[Row];
 
         /// <summary>The first of the batch's rows no batch of the merge took.</summary>
         internal int Taken { get; set; }
@@ -986,7 +1104,7 @@ internal sealed class ExternalSort : IAsyncDisposable
                     Leads = longer;
                 }
 
-                Orders[0].Leads(Leads.AsSpan(0, Rows));
+                Orders[0].Leads(Leads.AsSpan(0, Rows), sort._shared?.Length ?? 0);
                 return true;
             }
 
