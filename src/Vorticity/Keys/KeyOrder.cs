@@ -55,6 +55,21 @@ internal static class KeyOrder
     }
 
     /// <summary>
+    /// The order of the rows of a column a <c>SortedColumn</c> source walks: <see cref="Ieee"/> between two values, and a
+    /// NaN, which rows sorted by a writer may hold and a column flagged sorted does not, where the total order puts it, a
+    /// negative one before every value and a positive one after.
+    /// </summary>
+    internal static int InRows(FilterLiteral left, FilterLiteral right)
+    {
+        RequireSameKind(left, right);
+        return left.Kind == FilterLiteralKind.Float ? InRows(left.FloatValue, right.FloatValue) : Total(left, right);
+    }
+
+    /// <inheritdoc cref="InRows(FilterLiteral, FilterLiteral)"/>
+    internal static int InRows(double left, double right) =>
+        left < right ? -1 : left > right ? 1 : left == right ? 0 : TotalFloat(left, right);
+
+    /// <summary>
     /// Whether <paramref name="literal"/> can be a key of a column whose keys are
     /// <paramref name="kind"/>.
     /// </summary>
