@@ -645,10 +645,10 @@ internal sealed partial class DatasetScanSource
         HashSet<long>? undecided = null;
         List<(PositionedObject Held, RowRange Rows, List<RowRange>? Kept, Task<List<RowRange>?>? Reading)> walked = [];
 
-        // The key indexes asked as the walk goes, KeysAhead at once as the units' walk asks them, and called off and awaited
+        // The key indexes asked as the walk goes, as many at once as the units' walk asks them, and called off and awaited
         // when the walk fails: begun all at once, they were a task and a request an object of the version, none awaited past
         // a failure.
-        ReadsAhead ahead = new ReadsAhead(DatasetScanBuilder.KeysAhead, cancellationToken);
+        ReadsAhead ahead = new ReadsAhead(SmallReads.Of(_dataset), cancellationToken);
         await using System.Runtime.CompilerServices.ConfiguredAsyncDisposable aheadEnds = ahead.ConfigureAwait(false);
         await foreach (PositionedObject held in _version.WalkAsync(pruner, from, to, null, cancellationToken).ConfigureAwait(false))
         {
@@ -750,7 +750,7 @@ internal sealed partial class DatasetScanSource
             List<PositionedObject> held = objects.ConvertAll(static o => o.Held);
             List<int> columns = SheetPruning.Columns(asked, _version.Schema.DType);
             List<PositionedObject> kept = await SheetPruning.KeptAsync(
-                _dataset, _version.Schema, held, asked, columns, null, o => answered?.Contains(o.FirstRow) != true && planner.ReadsSheets(o), cancellationToken)
+                _dataset, _version.Schema, held, asked, columns, o => answered?.Contains(o.FirstRow) != true && planner.ReadsSheets(o), cancellationToken)
                 .ConfigureAwait(false);
             if (kept.Count < held.Count)
             {
@@ -887,21 +887,26 @@ internal sealed partial class DatasetScanSource
         KeyPruning? pruning = pass.Options.UseStatistics && pass.Options.UseIndexes ? KeyPruningOf(pass.Filter) : null;
         DatasetScanBuilder planner = Builder(pass, null);
         List<(PositionedObject Held, RowRange Rows)> asked = [];
-        await foreach (PositionedObject held in _version.WalkAsync(pruner, from, to, null, cancellationToken).ConfigureAwait(false))
-        {
-            long start = System.Math.Max(from, held.FirstRow);
-            long end = System.Math.Min(to, held.FirstRow + held.Entry.Rows);
 
-            // An object reads the granules the key's pruning keeps alone, by its sparse index.
-            if (await KeptAsync(held, pruning, planner, new RowRange(start, end), cancellationToken).ConfigureAwait(false) is not { } ranges)
+        // An object reads the granules the key's pruning keeps alone, by its sparse index: those of the walk's next objects are
+        // asked while those before come, as a scan's are.
+        Ahead<(PositionedObject Held, RowRange Rows), List<RowRange>?> reading = new(SmallReads.Of(_dataset), "dataset.read_ahead", cancellationToken);
+        await using (reading.ConfigureAwait(false))
+        {
+            await foreach (PositionedObject held in _version.WalkAsync(pruner, from, to, null, cancellationToken).ConfigureAwait(false))
             {
-                asked.Add((held, new RowRange(start, end)));
-                continue;
+                RowRange rows = new RowRange(System.Math.Max(from, held.FirstRow), System.Math.Min(to, held.FirstRow + held.Entry.Rows));
+                if (!reading.HasRoom)
+                {
+                    Ask(await reading.NextAsync().ConfigureAwait(false));
+                }
+
+                reading.Begin((held, rows), KeptAsync(held, pruning, planner, rows, reading.Token));
             }
 
-            foreach (RowRange kept in ranges)
+            while (reading.Count > 0)
             {
-                asked.Add((held, kept));
+                Ask(await reading.NextAsync().ConfigureAwait(false));
             }
         }
 
@@ -914,6 +919,14 @@ internal sealed partial class DatasetScanSource
             async (i, token) => strata[i] = await ClustersAsync(asked[i].Held, asked[i].Rows, pass.Projection, rangeBytes, token).ConfigureAwait(false),
             cancellationToken).ConfigureAwait(false);
         return strata;
+
+        void Ask(((PositionedObject Held, RowRange Rows) Turn, List<RowRange>? Kept) read)
+        {
+            foreach (RowRange kept in read.Kept ?? [read.Turn.Rows])
+            {
+                asked.Add((read.Turn.Held, kept));
+            }
+        }
     }
 
     /// <summary>The ranges of an object that keeps none of the rows asked: one list for every such object, never added to.</summary>

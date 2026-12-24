@@ -1195,7 +1195,8 @@ internal sealed partial class DatasetScanBuilder
         // The indexes of the next objects are asked while the walk goes on, their reads in one wave rather than a round trip
         // each; an index in hand, with nothing asked before it still waiting, answers at once and makes no task. Those still
         // on their way when the walk fails or its caller stops are called off and awaited (Ahead), none reading past it.
-        Ahead<PositionedObject, (List<(int First, int End)> Ranges, Indexes.GranuleGrid Grid)?> ahead = new(KeysAhead, "dataset.read_ahead", cancellationToken);
+        Ahead<PositionedObject, (List<(int First, int End)> Ranges, Indexes.GranuleGrid Grid)?> ahead =
+            new(SmallReads.First, SmallReads.Of(_dataset), "dataset.read_ahead", cancellationToken);
         await using System.Runtime.CompilerServices.ConfiguredAsyncDisposable aheadEnds = ahead.ConfigureAwait(false);
         await foreach (PositionedObject held in walk.WithCancellation(cancellationToken).ConfigureAwait(false))
         {
@@ -1262,9 +1263,6 @@ internal sealed partial class DatasetScanBuilder
             }
         }
     }
-
-    /// <summary>The objects whose sparse indexes <see cref="KeyPrunedAsync"/> asks for ahead of the one it hands out.</summary>
-    internal const int KeysAhead = 16;
 
     /// <summary>
     /// Whether an object is read whole, <paramref name="kept"/> the ranges of granules its index keeps: none read, or all kept;
@@ -1409,70 +1407,62 @@ internal sealed partial class DatasetScanBuilder
         }
     }
 
-    // The rule that says whose sheets the walk reads, as a delegate made once.
-    private Func<PositionedObject, bool>? _consulted;
-
-    /// <summary>The objects a sheet read at once may pass over, in the walk's order.</summary>
-    private const int SheetBatch = 16;
-
     /// <summary>
     /// The objects of <paramref name="walk"/> their column sheets do not refute <paramref name="filter"/> by: an object
-    /// whose sheets are to be read (<see cref="ReadsSheets"/>) has them read with no open of it, the objects of a
-    /// batch side by side, and one that lacks every value an equality or a set asks for there is passed over. An object
-    /// with none passes at once while no batch waits, so that a walk of small objects holds and allocates nothing.
+    /// whose sheets are to be read (<see cref="ReadsSheets"/>) has them read with no open of it, those of the walk's next
+    /// objects side by side (<see cref="SheetWindow"/>), and one that lacks every value an equality or a set asks for there is
+    /// passed over. An object with none passes at once while no other waits, so that a walk of small objects holds and
+    /// allocates nothing.
     /// </summary>
     private async IAsyncEnumerable<PositionedObject> SheetPrunedAsync(
         IAsyncEnumerable<PositionedObject> walk, VortexExpr filter, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        DType schema = _version.Schema.DType;
-        List<int>? columns = null;
-        PartitionLocates? partitions = null;
-        List<PositionedObject>? batch = null;
-        DatasetScanCounters? metrics = _considers ? _metrics : null;
-        await foreach (PositionedObject held in walk.ConfigureAwait(false))
+        SheetWindow? window = null;
+        try
         {
-            if (batch is not { Count: > 0 } && !ReadsSheets(held))
+            await foreach (PositionedObject held in walk.ConfigureAwait(false))
             {
-                yield return held;
-                continue;
+                bool reads = ReadsSheets(held);
+                if (!reads && window is not { Count: > 0 })
+                {
+                    yield return held;
+                    continue;
+                }
+
+                window ??= SheetsAhead(filter, SheetPruning.Columns(filter, _version.Schema.DType), whole: false, cancellationToken);
+                while (!window.HasRoom)
+                {
+                    (PositionedObject oldest, bool may) = await window.NextAsync().ConfigureAwait(false);
+                    if (may)
+                    {
+                        yield return oldest;
+                    }
+                }
+
+                window.Begin(held, reads);
             }
 
-            (batch ??= new List<PositionedObject>(SheetBatch)).Add(held);
-            if (batch.Count == SheetBatch)
+            while (window is { Count: > 0 })
             {
-                if (columns is null)
+                (PositionedObject oldest, bool may) = await window.NextAsync().ConfigureAwait(false);
+                if (may)
                 {
-                    columns = SheetPruning.Columns(filter, schema);
-                    partitions = LocatesOf(filter, columns);
+                    yield return oldest;
                 }
-
-                foreach (PositionedObject kept in await SheetPruning.KeptAsync(
-                    _dataset, _version.Schema, batch, filter, columns, metrics, _consulted ??= held => ReadsSheets(held), cancellationToken, _narrowing ??= Narrow,
-                    partitions, SheetPaths()).ConfigureAwait(false))
-                {
-                    yield return kept;
-                }
-
-                batch.Clear();
             }
         }
-
-        if (batch is { Count: > 0 })
+        finally
         {
-            if (columns is null)
+            if (window is not null)
             {
-                columns = SheetPruning.Columns(filter, schema);
-                partitions = LocatesOf(filter, columns);
-            }
-
-            foreach (PositionedObject kept in await SheetPruning.KeptAsync(
-                _dataset, _version.Schema, batch, filter, columns, metrics, _consulted ??= held => ReadsSheets(held), cancellationToken, _narrowing ??= Narrow,
-                partitions, SheetPaths()).ConfigureAwait(false))
-            {
-                yield return kept;
+                await window.DisposeAsync().ConfigureAwait(false);
             }
         }
     }
+
+    /// <summary>The window through which the scan reads the sheets of <paramref name="columns"/> of its next objects, through their partitions' indexes.</summary>
+    private SheetWindow SheetsAhead(VortexExpr filter, List<int> columns, bool whole, CancellationToken cancellationToken) => new SheetWindow(
+        _dataset, _version.Schema, filter, columns, _considers ? _metrics : null, _narrowing ??= Narrow, LocatesOf(filter, columns), SheetPaths(), whole, cancellationToken);
 
     /// <summary>
     /// Keeps the granules of the object <paramref name="held"/> a selected row may lie in, which its read takes alone: those
