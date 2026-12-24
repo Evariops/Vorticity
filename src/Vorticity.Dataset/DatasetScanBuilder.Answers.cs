@@ -451,7 +451,8 @@ internal sealed partial class DatasetScanBuilder
     /// scan's degree of parallelism, in the order of <paramref name="objects"/>, or of the walk when it is null: for an
     /// answer whose parts may come in any order. Once <paramref name="visit"/> says <see cref="Visit.Stop"/>, or an answer
     /// returns true, the walk stops and the objects in flight are cancelled. Whether one did. The first failure of an
-    /// object is thrown once every lane has stopped, unless an answer stopped the question first.
+    /// object is thrown once every lane has stopped, unless an answer stopped the question first. The walk passes through
+    /// <paramref name="through"/>, for what else an answer waits for to be asked ahead.
     /// </summary>
     /// <remarks>
     /// With <paramref name="ahead"/>, a count's, the objects a lane answers are opened ahead by the scan's opener, as many
@@ -468,7 +469,9 @@ internal sealed partial class DatasetScanBuilder
         KeyRange? range,
         CancellationToken cancellationToken,
         bool ahead = true,
-        bool whole = false)
+        bool whole = false,
+        Func<IAsyncEnumerable<PositionedObject>, CancellationToken, IAsyncEnumerable<PositionedObject>>? through = null,
+        Func<PositionedObject, bool>? opens = null)
     {
         using SemaphoreSlim slots = new SemaphoreSlim(ScanDegree);
         using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -479,9 +482,10 @@ internal sealed partial class DatasetScanBuilder
         try
         {
             IAsyncEnumerable<PositionedObject> walk = objects is null ? WalkAsync(stop.Token, granules: true) : ListedAsync(objects);
+            walk = through is null ? walk : through(walk, stop.Token);
             if (ahead)
             {
-                walk = OpenedAheadAsync(walk, counts: true, range, stop.Token, whole);
+                walk = OpenedAheadAsync(walk, counts: true, range, stop.Token, whole, opens);
             }
 
             await foreach (PositionedObject held in walk.ConfigureAwait(false))

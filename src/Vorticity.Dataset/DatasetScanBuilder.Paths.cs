@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
@@ -22,97 +23,176 @@ internal sealed partial class DatasetScanBuilder
     /// <remarks>
     /// The work of an object is its count's plan, a count of the groups its window cuts and a read of the few of them its
     /// edges are, each a lane's work or less: the five objects of a source's hour of logs, one after the other, left 32
-    /// lanes as long as one.
+    /// lanes as long as one. What it waits for is asked ahead of its turn, at every degree, holding no lane: the directories
+    /// of an object the count settles (<see cref="DirectoriesAheadAsync"/>), and the open of any other, as a count's
+    /// (<see cref="FanOutAsync"/>).
     /// </remarks>
     internal async ValueTask TallyPathsAsync(PathsQuestion question, CancellationToken cancellationToken)
     {
         KeyRange? range = CountRange();
-        int degree = ScanDegree;
-        if (degree <= 1)
+
+        // Given back once the walk and every lane have ended: a lane takes its object's when it starts.
+        using DirectoriesRead read = new DirectoriesRead();
+        if (ScanDegree <= 1)
         {
-            await foreach (PositionedObject held in WalkAsync(cancellationToken, granules: true).ConfigureAwait(false))
+            await foreach (PositionedObject held in OpenedAheadAsync(
+                DirectoriesAheadAsync(WalkAsync(cancellationToken, granules: true), question, range, read, cancellationToken),
+                counts: true, range, cancellationToken, whole: true, Opens).ConfigureAwait(false))
             {
                 if (Covered(held) > 0)
                 {
-                    await ObjectPathsAsync(held, range, question, cancellationToken).ConfigureAwait(false);
+                    await ObjectPathsAsync(held, null, range, read, question, cancellationToken).ConfigureAwait(false);
                 }
             }
 
             return;
         }
 
-        using SemaphoreSlim slots = new SemaphoreSlim(degree);
-        using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         InOrder answered = new InOrder(question);
-        List<Task> running = [];
-        try
-        {
-            await foreach (PositionedObject held in WalkAsync(stop.Token, granules: true).ConfigureAwait(false))
+        await FanOutAsync(
+            held =>
             {
                 if (Covered(held) == 0)
                 {
-                    continue;
+                    return Visit.Pass;
                 }
 
-                await slots.WaitAsync(stop.Token).ConfigureAwait(false);
-                int place = answered.Place();
+                answered.Placed(held);
+                return Visit.Open;
+            },
+            async (held, opened, stop) =>
+            {
+                PathsQuestion own = question.Alone();
+                await ObjectPathsAsync(held, opened, range, read, own, stop).ConfigureAwait(false);
+                answered.Answer(held, own);
+                return false;
+            },
+            null,
+            range,
+            cancellationToken,
+            whole: true,
+            through: (walk, stop) => DirectoriesAheadAsync(walk, question, range, read, stop),
+            opens: Opens).ConfigureAwait(false);
 
-                // The object's paths counted on a lane of the session's it holds, waited for holding none.
-                running.Add(Execution.Lanes.RunHeldAsync(
-                    _dataset.Session.Lanes,
-                    async () =>
-                    {
-                        try
-                        {
-                            PathsQuestion own = question.Alone();
-                            await ObjectPathsAsync(held, range, own, stop.Token).ConfigureAwait(false);
-                            answered.Answer(place, own);
-                        }
-                        catch
-                        {
-                            await stop.CancelAsync().ConfigureAwait(false);
-                            throw;
-                        }
-                        finally
-                        {
-                            slots.Release();
-                        }
-                    },
-                    stop.Token));
+        // An object whose directories its entry does not all name is opened, whether or not the count settles it.
+        bool Opens(PositionedObject held) => !Settled(held, range) || !NamesDirectories(held.Entry, question.Columns);
+    }
+
+    /// <summary>
+    /// The objects of <paramref name="walk"/>, in its order, the path directories of those the count settles over
+    /// <paramref name="range"/> read ahead of their turn into <paramref name="read"/>, side by side, as the small reads of a
+    /// walk are: an object each, and a round trip each, they were read one after another, or as many at once as the lanes.
+    /// </summary>
+    private async IAsyncEnumerable<PositionedObject> DirectoriesAheadAsync(
+        IAsyncEnumerable<PositionedObject> walk, PathsQuestion question, KeyRange? range, DirectoriesRead read,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        Ahead<PositionedObject, bool> ahead = new Ahead<PositionedObject, bool>(SmallReads.First, SmallReads.Of(_dataset), "dataset.read_ahead", cancellationToken);
+        await using (ahead.ConfigureAwait(false))
+        {
+            await foreach (PositionedObject held in walk.ConfigureAwait(false))
+            {
+                PositionedObject? oldest = ahead.HasRoom ? null : (await ahead.NextAsync().ConfigureAwait(false)).Turn;
+                ahead.Begin(held, Covered(held) > 0 && Settled(held, range) && NamesDirectories(held.Entry, question.Columns) ? AskAsync(held, ahead.Token) : default);
+                if (oldest is { } ready)
+                {
+                    yield return ready;
+                }
+            }
+
+            while (ahead.Count > 0)
+            {
+                yield return (await ahead.NextAsync().ConfigureAwait(false)).Turn;
             }
         }
-        catch
+
+        async ValueTask<bool> AskAsync(PositionedObject held, CancellationToken token)
         {
-            await stop.CancelAsync().ConfigureAwait(false);
-            await Task.WhenAll(running).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            throw;
+            Indexes.VariantDirectory.DirectoryBody?[] bodies = new Indexes.VariantDirectory.DirectoryBody?[question.Columns.Length];
+            read.Keep(held, bodies);
+            for (int c = 0; c < bodies.Length; c++)
+            {
+                bodies[c] = VariantField(question.Columns[c]) is >= 0 and int field
+                    ? await _dataset.OpenPathDirectoryAsync(held.Entry, field, token).ConfigureAwait(false)
+                    : null;
+            }
+
+            return true;
+        }
+    }
+
+    /// <summary>The path directories read ahead of the objects they are of, a body a column of the question, until each object takes its own.</summary>
+    private sealed class DirectoriesRead : IDisposable
+    {
+        private readonly Dictionary<(long FirstRow, long From), Indexes.VariantDirectory.DirectoryBody?[]> _read = [];
+
+        internal void Keep(in PositionedObject held, Indexes.VariantDirectory.DirectoryBody?[] bodies)
+        {
+            lock (_read)
+            {
+                _read[KeyOf(held)] = bodies;
+            }
         }
 
-        await Task.WhenAll(running).ConfigureAwait(false);
+        /// <summary>Those of <paramref name="held"/>, the caller's to dispose; null when they were not read ahead.</summary>
+        internal Indexes.VariantDirectory.DirectoryBody?[]? Take(in PositionedObject held)
+        {
+            lock (_read)
+            {
+                return _read.Remove(KeyOf(held), out Indexes.VariantDirectory.DirectoryBody?[]? bodies) ? bodies : null;
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (_read)
+            {
+                foreach (Indexes.VariantDirectory.DirectoryBody?[] bodies in _read.Values)
+                {
+                    GiveBack(bodies);
+                }
+
+                _read.Clear();
+            }
+        }
+
+        internal static void GiveBack(Indexes.VariantDirectory.DirectoryBody?[]? bodies)
+        {
+            foreach (Indexes.VariantDirectory.DirectoryBody? body in bodies ?? [])
+            {
+                body?.Dispose();
+            }
+        }
+
     }
+
+    /// <summary>What tells an object of the walk from the others, and a part of one the key's pruning kept in several from its other parts.</summary>
+    private static (long FirstRow, long From) KeyOf(in PositionedObject held) => (held.FirstRow, held.Granules?.Start ?? -1);
 
     /// <summary>The objects' own questions added to the question in the order of the walk, each as soon as those before it are.</summary>
     private sealed class InOrder(PathsQuestion question)
     {
         private readonly List<PathsQuestion?> _answers = [];
+        private readonly Dictionary<(long FirstRow, long From), int> _places = [];
         private readonly Lock _gate = new Lock();
         private int _next;
 
-        /// <summary>The place in the walk of the next object.</summary>
-        internal int Place()
+        /// <summary>Gives <paramref name="held"/> the next place of the walk.</summary>
+        internal void Placed(in PositionedObject held)
         {
             lock (_gate)
             {
+                _places[KeyOf(held)] = _answers.Count;
                 _answers.Add(null);
-                return _answers.Count - 1;
             }
         }
 
-        /// <summary>Adds <paramref name="own"/>, the object at <paramref name="place"/>'s, once every object before it is added.</summary>
-        internal void Answer(int place, PathsQuestion own)
+        /// <summary>Adds <paramref name="own"/>, the answer of <paramref name="held"/>, once every object before it is added.</summary>
+        internal void Answer(in PositionedObject held, PathsQuestion own)
         {
             lock (_gate)
             {
+                _places.Remove(KeyOf(held), out int place);
                 _answers[place] = own;
                 while (_next < _answers.Count && _answers[_next] is { } ready)
                 {
@@ -124,16 +204,28 @@ internal sealed partial class DatasetScanBuilder
     }
 
     /// <summary>The paths of <paramref name="question"/>'s variant columns among the rows the scan keeps of the object <paramref name="held"/>.</summary>
-    private async ValueTask ObjectPathsAsync(PositionedObject held, KeyRange? range, PathsQuestion question, CancellationToken cancellationToken)
+    private async ValueTask ObjectPathsAsync(
+        PositionedObject held, Task<ObjectLease>? opened, KeyRange? range, DirectoriesRead read, PathsQuestion question, CancellationToken cancellationToken)
     {
         List<PathColumn> left = [.. question.Columns];
-        if (Settled(held, range) && await SettledAsync(held, question, left, cancellationToken).ConfigureAwait(false))
+        if (Settled(held, range))
         {
-            RecordCounted();
-            return;
+            Indexes.VariantDirectory.DirectoryBody?[]? directories = read.Take(held);
+            try
+            {
+                if (await SettledAsync(held, directories, question, left, cancellationToken).ConfigureAwait(false))
+                {
+                    RecordCounted();
+                    return;
+                }
+            }
+            finally
+            {
+                DirectoriesRead.GiveBack(directories);
+            }
         }
 
-        ObjectLease lease = await RentAsync(held, cancellationToken).ConfigureAwait(false);
+        ObjectLease lease = await RentAsync(held, cancellationToken, opened: opened).ConfigureAwait(false);
         await using (lease.ConfigureAwait(false))
         {
             RecordOpen(lease);
@@ -168,12 +260,14 @@ internal sealed partial class DatasetScanBuilder
     /// the count settles answers for: every row of its part kept, its deleted rows aside. A directory whose groups the part
     /// cuts, or holds deleted rows of, few enough to read again (<see cref="Types.Variants.GroupVerdicts.EdgesWorthCounting"/>),
     /// answers when the object is opened, its rows there counted, so that it lists no path no kept row holds. Those it answers
-    /// for leave <paramref name="left"/>; whether none is left.
+    /// for leave <paramref name="left"/>; whether none is left. <paramref name="directories"/> are those of the question's
+    /// columns when they were read ahead.
     /// </summary>
-    private async ValueTask<bool> SettledAsync(PositionedObject held, PathsQuestion question, List<PathColumn> left, CancellationToken cancellationToken)
+    private async ValueTask<bool> SettledAsync(
+        PositionedObject held, Indexes.VariantDirectory.DirectoryBody?[]? directories, PathsQuestion question, List<PathColumn> left, CancellationToken cancellationToken)
     {
         ObjectEntry entry = held.Entry;
-        if (_take is not null || entry.Contents is not { } contents || _version.Schema.ColumnsOf(contents.SchemaType, entry.Key) is not null)
+        if (!MayAnswerUnopened(entry))
         {
             return false;
         }
@@ -186,17 +280,17 @@ internal sealed partial class DatasetScanBuilder
         }
 
         KeptRows judge = new KeptRows(new RowRange(lower, System.Math.Max(lower, upper)), null, null, entry.HasDeletions ? entry.Deletions : null, filtered: false);
-        DType schema = _version.Schema.DType;
         for (int c = left.Count - 1; c >= 0; c--)
         {
-            Expressions.FieldExpr column = left[c].Field;
-            int field = column.SegmentsUtf8.Length == 1 ? schema.IndexOfField(column.SegmentsUtf8[0]) : -1;
-            if (field < 0 || schema.GetField(field).Kind != DTypeKind.Variant)
+            if (VariantField(left[c]) is not (>= 0 and int field))
             {
                 continue;
             }
 
-            using Indexes.VariantDirectory.DirectoryBody? body = await _dataset.OpenPathDirectoryAsync(entry, field, cancellationToken).ConfigureAwait(false);
+            // From the last column down: those answered leave from behind the ones still asked, which keep their places.
+            using Indexes.VariantDirectory.DirectoryBody? body = directories is not null
+                ? directories[c]
+                : await _dataset.OpenPathDirectoryAsync(entry, field, cancellationToken).ConfigureAwait(false);
             if (body is null)
             {
                 continue;
@@ -219,5 +313,46 @@ internal sealed partial class DatasetScanBuilder
         }
 
         return left.Count == 0;
+    }
+
+    /// <summary>Whether the path directories an entry names may answer for its rows: of an object of the version's own columns, and of every row it keeps.</summary>
+    private bool MayAnswerUnopened(ObjectEntry entry) =>
+        _take is null && _version.Schema.Holds(entry);
+
+    /// <summary>
+    /// Whether <paramref name="entry"/> names a path directory of each of <paramref name="columns"/>, which may then answer for
+    /// the object unopened: an object of one granule, or whose table of contents lies in its file alone, names none.
+    /// </summary>
+    private bool NamesDirectories(ObjectEntry entry, PathColumn[] columns)
+    {
+        if (!MayAnswerUnopened(entry) || entry.Contents!.PathDirectories is not { } named)
+        {
+            return false;
+        }
+
+        foreach (PathColumn column in columns)
+        {
+            int field = VariantField(column);
+            bool holds = false;
+            foreach ((int at, _) in named)
+            {
+                holds |= at == field;
+            }
+
+            if (!holds)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>The place among the version's fields of a top-level variant column; -1 for any other.</summary>
+    private int VariantField(PathColumn column)
+    {
+        DType schema = _version.Schema.DType;
+        int field = column.Field.SegmentsUtf8.Length == 1 ? schema.IndexOfField(column.Field.SegmentsUtf8[0]) : -1;
+        return field >= 0 && schema.GetField(field).Kind == DTypeKind.Variant ? field : -1;
     }
 }

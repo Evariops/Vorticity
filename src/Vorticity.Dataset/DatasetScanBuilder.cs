@@ -766,10 +766,10 @@ internal sealed partial class DatasetScanBuilder
 
     /// <summary>
     /// The objects of <paramref name="walk"/>, in its order, each the consumer opens (<see cref="OpensAhead"/>, a count's
-    /// over <paramref name="range"/> when <paramref name="counts"/>) opened ahead of its turn by the scan's opener, the
+    /// over <paramref name="range"/> when <paramref name="counts"/>, or those <paramref name="opens"/> says) opened ahead of its turn by the scan's opener, the
     /// others passed on as they are: one ahead for the second object, then twice as many each time the consumer comes back,
     /// so that a question that stops at its first objects opens few more; as many as the session reads at once from the
-    /// second for a consumer that reads every object (<paramref name="whole"/>), a count. What they hold stays within what
+    /// first for a consumer that reads every object (<paramref name="whole"/>), a count. What they hold stays within what
     /// the opener reserved (<see cref="ObjectOpener"/>). The consumer takes over the lease of the object it opens (<see cref="RentAsync"/>);
     /// one it leaves is given back once it asks for the next, and an open that failed is the consumer's failure only once
     /// it reaches that object. A question over 1 712 small objects of level 0 waited for each, 37 seconds at 20 ms a
@@ -778,28 +778,55 @@ internal sealed partial class DatasetScanBuilder
     /// walk as it is.
     /// </summary>
     private async IAsyncEnumerable<PositionedObject> OpenedAheadAsync(
-        IAsyncEnumerable<PositionedObject> walk, bool counts, KeyRange? range, [EnumeratorCancellation] CancellationToken cancellationToken, bool whole = false)
+        IAsyncEnumerable<PositionedObject> walk, bool counts, KeyRange? range, [EnumeratorCancellation] CancellationToken cancellationToken,
+        bool whole = false, Func<PositionedObject, bool>? opens = null)
     {
         IAsyncEnumerator<PositionedObject> objects = walk.GetAsyncEnumerator(cancellationToken);
         await using (objects.ConfigureAwait(false))
         {
             // The first object is handed over as the walk gives it: a scan of one object, as most of a question's parts are,
-            // makes nothing more, and the rest is made when the consumer comes back for a second.
+            // makes nothing more, and the rest is made when the consumer comes back for a second; for a consumer that reads
+            // every object, once the walk has a second, the first then opened beside it.
             if (!await objects.MoveNextAsync().ConfigureAwait(false))
             {
                 yield break;
             }
 
-            yield return objects.Current;
+            PositionedObject first = objects.Current;
+            bool more = true;
+            if (!whole || !(more = await objects.MoveNextAsync().ConfigureAwait(false)))
+            {
+                yield return first;
+                if (!more)
+                {
+                    yield break;
+                }
+            }
 
             // The objects opened ahead reserve in the question's memory, in one of their own for a scan of no question.
             ObjectOpener? opener = MayOpenAhead ? ObjectOpener.Start(_dataset, _version, _memory, _counters, cancellationToken) : null;
             _opener = opener;
             Queue<PositionedObject> waiting = new Queue<PositionedObject>();
-            bool more = true;
             int window = whole && opener is not null ? opener.Most : 1;
+            void Wait(in PositionedObject next)
+            {
+                if (opener is not null && OpensAhead(next, counts, range, opens))
+                {
+                    // A count reads the tail alone; a scan of rows opens whole an object that goes little past it.
+                    opener.Open(next.Entry, rows: !counts);
+                }
+
+                waiting.Enqueue(next);
+            }
+
             try
             {
+                if (whole)
+                {
+                    Wait(first);
+                    Wait(objects.Current);
+                }
+
                 while (true)
                 {
                     while (more && (waiting.Count == 0 || (opener is not null && waiting.Count <= window && opener.HasRoom)))
@@ -809,14 +836,7 @@ internal sealed partial class DatasetScanBuilder
                             break;
                         }
 
-                        PositionedObject next = objects.Current;
-                        if (opener is not null && OpensAhead(next, counts, range))
-                        {
-                            // A count reads the tail alone; a scan of rows opens whole an object that goes little past it.
-                            opener.Open(next.Entry, rows: !counts);
-                        }
-
-                        waiting.Enqueue(next);
+                        Wait(objects.Current);
                     }
 
                     if (waiting.Count == 0)
@@ -847,10 +867,11 @@ internal sealed partial class DatasetScanBuilder
 
     /// <summary>
     /// Whether the consumer of a walk opens <paramref name="held"/>, and not through the memo of level 0: a scan of rows every
-    /// object it covers rows of, a count those its entries do not settle over <paramref name="range"/> (<see cref="Settled"/>).
+    /// object it covers rows of, a count those its entries do not settle over <paramref name="range"/> (<see cref="Settled"/>),
+    /// any other question those <paramref name="opens"/> says it does.
     /// </summary>
-    private bool OpensAhead(in PositionedObject held, bool counts, KeyRange? range) =>
-        !ThroughMemo(held, _variantKeys) && Covered(held) > 0 && (!counts || !Settled(held, range));
+    private bool OpensAhead(in PositionedObject held, bool counts, KeyRange? range, Func<PositionedObject, bool>? opens) =>
+        !ThroughMemo(held, _variantKeys) && Covered(held) > 0 && (opens?.Invoke(held) ?? (!counts || !Settled(held, range)));
 
     /// <summary>
     /// The opener of this scan's objects ahead of their turn, while its walk runs (<see cref="OpenedAheadAsync"/>) or its states
