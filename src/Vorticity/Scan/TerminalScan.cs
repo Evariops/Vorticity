@@ -28,12 +28,13 @@ namespace Vorticity.Scanning;
 /// <para>
 /// One context, one split at a time a lane: a count over the scan's degree of parallelism decodes the
 /// splits the zone maps leave undecided on that many lanes, which share the segments they read, and
-/// its memory bound is a split a lane; the other terminals run on one lane. It reads and decodes
-/// exactly as the batch enumerator does, take push-down included, so it cannot count a row the
-/// materialized scan would not return.
+/// its memory bound is a split a lane; the other terminals run on one lane. Over a source whose read is
+/// a round trip, the splits they decode are read ahead of them, beside the lanes (<see cref="ReadsAhead"/>).
+/// It reads and decodes exactly as the batch enumerator does, take push-down included, so it cannot count
+/// a row the materialized scan would not return.
 /// </para>
 /// </remarks>
-internal sealed class TerminalScan
+internal sealed partial class TerminalScan
 {
     /// <summary>
     /// Whom the pass's blocks are counted for: the question it serves, or its session's budget, whose own account the work
@@ -246,7 +247,7 @@ internal sealed class TerminalScan
 
         long total = 0;
         long blockRows = Math.Max(live?.BlockRows ?? SplitPlan.NaturalBatchRows(_tree), 1);
-        if (_degree > 1 && groups is null)
+        if (groups is null && (_degree > 1 || !_file.Source.CostsNoRoundTrip))
         {
             return await LanesAsync(plan, live, zones, blockRows, stopAtFirst, cancellationToken).ConfigureAwait(false);
         }
@@ -328,7 +329,7 @@ internal sealed class TerminalScan
         SplitPlan plan, BlockMask? live, ZonePruner? zones, long blockRows, bool stopAtFirst, CancellationToken cancellationToken)
     {
         long total = 0;
-        using ScanSegments held = new ScanSegments(_degree);
+        using ScanSegments held = new ScanSegments(Math.Max(_degree, 2));
         Decodes decodes = new Decodes(plan, held, blockRows, live);
 
         // The undecided splits, their runs of one window, and which of them are counted: blocks of the pool counted in the
@@ -402,12 +403,15 @@ internal sealed class TerminalScan
             done.Clear();
             LaneWork work = new LaneWork(runCount, done, stopAtFirst);
             using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            using ReadsAhead? ahead = await ReadsAhead.StartAsync(
+                this, held, plan, undecided, splits, grows: stopAtFirst, live, keys, stop.Token).ConfigureAwait(false);
 
             // The caller's lane and lanes of the session's free, the degree at most, each holding its lane until it ends. No
             // lane throws: each keeps its failure in the work's state, the first of them thrown here.
             Task[] running = Execution.Lanes.Start(_file.Session.Lanes, Math.Min(_degree, runCount) - 1, _ => new ValueTask(LaneAsync()));
             await LaneAsync().ConfigureAwait(false);
             await Task.WhenAll(running).ConfigureAwait(false);
+            await ReadsAhead.EndAsync(ahead).ConfigureAwait(false);
             if (work.Failure is { } failed && !work.Found)
             {
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failed);
@@ -433,14 +437,16 @@ internal sealed class TerminalScan
                         for (int i = runs[run]; i < runs[run + 1]; i++)
                         {
                             lane.Start(i);
+                            ahead?.Begun(i);
                             long rows = await DecodeAndCountAsync(context, decodes, undecided[i], states, stop.Token, lane).ConfigureAwait(false);
 
-                            // The segments no split from the first one still uncounted asked for, dropped: the splits finish out
-                            // of order, so the floor is the first unfinished one, never this one, whose own may serve a lane
-                            // behind it.
-                            if (work.Done(i) is int floor and >= 0)
+                            // The segments no split from the last one counted before the first still uncounted asked for,
+                            // dropped: the splits finish out of order, so the floor is there, never this one, whose own may
+                            // serve a lane behind it. That last one's stay, since the split after it asks for its chunk when
+                            // the chunk is larger than a split, and has not claimed it yet.
+                            if (work.Done(i) is int floor and > 0)
                             {
-                                held.Release(Lane.FirstBatch(floor));
+                                held.Release(Lane.FirstBatch(floor - 1));
                             }
 
                             if (work.Add(rows))
@@ -452,6 +458,11 @@ internal sealed class TerminalScan
                             if (work.Ended)
                             {
                                 return;
+                            }
+
+                            if (ahead is not null)
+                            {
+                                await ahead.DoneAsync().ConfigureAwait(false);
                             }
                         }
                     }
@@ -584,18 +595,19 @@ internal sealed class TerminalScan
     }
 
     /// <summary>
-    /// One lane of a count: the split it decodes, whose reads are numbered in the order of the plan's walk, two for each
-    /// split, the encoding's and the decode's; and the waiter it parks while another lane reads a segment it needs.
+    /// One lane of a terminal: the split it decodes, whose reads are numbered in the order of the plan's walk, three for each
+    /// split, the one made ahead of the lane (<see cref="ReadsAhead"/>), the encoding's and the decode's; and the waiter it
+    /// parks while another reads a segment it needs.
     /// </summary>
     private sealed class Lane : SegmentWaiter
     {
         private long _batch;
 
-        /// <summary>The number of the first read of the <paramref name="split"/>-th split of the walk.</summary>
-        internal static long FirstBatch(int split) => (long)split * 2;
+        /// <summary>The number of the first read of the <paramref name="split"/>-th split of the walk, made ahead of the lane.</summary>
+        internal static long FirstBatch(int split) => (long)split * 3;
 
         /// <summary>Starts the <paramref name="split"/>-th split of the walk.</summary>
-        internal void Start(int split) => _batch = FirstBatch(split);
+        internal void Start(int split) => _batch = FirstBatch(split) + 1;
 
         /// <summary>The number of the lane's next read of its split.</summary>
         internal long NextBatch() => _batch++;
@@ -856,7 +868,7 @@ internal sealed class TerminalScan
         decodes.Held.Publish(context.Segments, batch);
         if (lane is null)
         {
-            // Lanes release at their floor (LanesAsync), past which every split is counted.
+            // Lanes release at their floor (LanesAsync), past which every split is counted; an extreme past the split it decoded.
             decodes.Held.Release(batch);
         }
 
@@ -1120,53 +1132,65 @@ internal sealed class TerminalScan
         // readers a mask of exactly its split, so that the restricted decode materializes the split
         // and not the chunk around it: on a single-chunk file, one block instead of the whole
         // column, which is the point of deciding from the bounds at all.
+        //
+        // The candidates come best stated bound first: the true extreme of a candidate is at or beyond its bound, so once
+        // one is decoded, every candidate whose bound cannot beat the best is out -- and so is every one after it.
+        SpanSort.Sort(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(candidates), new ByBound(wantMin));
+        int unbounded = undecided?.Count ?? 0;
+        int count = unbounded + (candidates?.Count ?? 0);
         BlockMask scope = new BlockMask(_tree.Root.RowCount, SplitPlan.NaturalBatchRows(_tree));
         using LentContext lent = new LentContext(Rent(scope));
         ScanContext context = lent.Context;
-        using ScanSegments held = new ScanSegments(1);
+        using ScanSegments held = new ScanSegments(2);
         Decodes decodes = new Decodes(plan, held, live?.BlockRows ?? scope.BlockRows, live);
         int capacity = (int)Math.Min(plan.MaxRows, int.MaxValue);
-        Block<byte> states = Blocks.Rent<byte>(Math.Max(capacity, 1));
-        Block<int> indices = Blocks.Rent<int>(Math.Max(capacity, 1));
+        Block<byte> states = default;
+        Block<int> indices = default;
+        Block<RowRange> splits = default;
+        ReadsAhead? ahead = null;
         try
         {
-            if (undecided is not null)
+            states = Blocks.Rent<byte>(Math.Max(capacity, 1));
+            indices = Blocks.Rent<int>(Math.Max(capacity, 1));
+            splits = Blocks.Rent<RowRange>(Account, count);
+            for (int i = 0; i < count; i++)
             {
-                for (int i = 0; i < undecided.Count; i++)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    scope.KeepOnly(undecided[i]);
-                    FilterLiteral found = await DecodeExtremeAsync(
-                        context, decodes, undecided[i], field, wantMin, states, indices, cancellationToken)
-                        .ConfigureAwait(false);
-                    Keep(ref best, found, wantMin, numeric);
-                }
+                splits[i] = i < unbounded ? undecided![i] : candidates![i - unbounded].Split;
             }
 
-            if (candidates is not null)
+            Lane lane = new Lane();
+            ahead = await ReadsAhead.StartAsync(
+                this, held, plan, splits, count, grows: true, live: null, keys: null, cancellationToken).ConfigureAwait(false);
+            for (int i = 0; i < count; i++)
             {
-                // Best stated bound first: the true extreme of a candidate is at or beyond its
-                // bound, so once one is decoded, every candidate whose bound cannot beat the best
-                // is out -- and so is every one after it in this order.
-                SpanSort.Sort(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(candidates), new ByBound(wantMin));
-                for (int i = 0; i < candidates.Count; i++)
+                if (i >= unbounded && best.Kind != FilterLiteralKind.Null && !Beats(candidates![i - unbounded].Bound, best, wantMin))
                 {
-                    if (best.Kind != FilterLiteralKind.Null && !Beats(candidates[i].Bound, best, wantMin))
-                    {
-                        break;
-                    }
-
-                    cancellationToken.ThrowIfCancellationRequested();
-                    scope.KeepOnly(candidates[i].Split);
-                    FilterLiteral found = await DecodeExtremeAsync(
-                        context, decodes, candidates[i].Split, field, wantMin, states, indices, cancellationToken)
-                        .ConfigureAwait(false);
-                    Keep(ref best, found, wantMin, numeric);
+                    break;
                 }
+
+                // The split before this one did not settle the answer: what is read past it goes further.
+                if (i > 0 && ahead is not null)
+                {
+                    await ahead.DoneAsync().ConfigureAwait(false);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                scope.KeepOnly(splits[i]);
+                lane.Start(i);
+                ahead?.Begun(i);
+                FilterLiteral found = await DecodeExtremeAsync(
+                    context, decodes, splits[i], field, wantMin, states, indices, lane, cancellationToken)
+                    .ConfigureAwait(false);
+                held.Release(Lane.FirstBatch(i));
+                Keep(ref best, found, wantMin, numeric);
             }
         }
         finally
         {
+            // The reads of the splits that no longer matter are called off, and waited for.
+            await ReadsAhead.EndAsync(ahead).ConfigureAwait(false);
+            ahead?.Dispose();
+            Blocks.Return(Account, splits);
             Blocks.Return(indices);
             Blocks.Return(states);
         }
@@ -1262,11 +1286,11 @@ internal sealed class TerminalScan
     /// <summary>The decode resolution over one split: the filter's rows, the extreme among them.</summary>
     private async ValueTask<FilterLiteral> DecodeExtremeAsync(
         ScanContext context, Decodes decodes, RowRange split, FieldExpr field, bool wantMin, Block<byte> states, Block<int> indices,
-        CancellationToken cancellationToken)
+        Lane lane, CancellationToken cancellationToken)
     {
         try
         {
-            int root = await ReadAndExecuteAsync(context, decodes, split, _mask, cancellationToken).ConfigureAwait(false);
+            int root = await ReadAndExecuteAsync(context, decodes, split, _mask, cancellationToken, lane: lane).ConfigureAwait(false);
             return Extreme(context, root, field, wantMin, states, indices);
         }
         finally

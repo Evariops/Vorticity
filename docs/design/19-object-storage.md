@@ -648,6 +648,13 @@ it starts with as many reads as lanes, two at least, then twice as many at each 
 takes, so that one that stops early reads little it does not use. Sixteen in flight, the session's
 bound until then, left a store 5 ms away to bound a scan of rows by its latency.
 
+A filtered count reads ahead the same way, the splits its zone maps leave undecided, beside its lanes
+and under the same bounds: every one of them at once, since it needs them all. A question that may
+stop at any split, whether a row passes or what the smallest value is, reads its first split alone,
+then two more once it is decoded, then twice as many at each one, so that an answer the first split
+gives costs that split's request and no other. A read ahead that fails is let go, and the split reads
+for itself.
+
 ### 10.2 Bytes land once
 
 Today a range arrives in a buffer the store owns, and each segment is then copied into an aligned

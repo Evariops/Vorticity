@@ -136,25 +136,13 @@ internal sealed class ScanBuilder
             return default;
         }
 
-        QueryMemory memory = question ?? QueryMemory.Start(_file.Session);
-        int ahead = AggregationEngine.TotalAhead(split);
-        while (ahead >= BatchAsyncEnumerator.ReadAheadSplits && !(memory.CanGrow(4 * ahead * split) && memory.TryGrow(ahead * split)))
+        QueryMemory.Reservation reserved = ReadAheadPool.Reserve(question, _file.Session, split, AggregationEngine.ReadAheadMost, out int ahead);
+        if (ahead > 0)
         {
-            ahead /= 2;
+            WithReadAhead(ReadAheadPool.ForRows(ahead));
         }
 
-        if (ahead < BatchAsyncEnumerator.ReadAheadSplits)
-        {
-            if (question is null)
-            {
-                memory.Dispose();
-            }
-
-            return default;
-        }
-
-        WithReadAhead(ReadAheadPool.ForRows(ahead));
-        return new QueryMemory.Reservation(memory, ahead * split, owned: question is null);
+        return reserved;
     }
 
     /// <summary>Lets the decoders deliver dictionary and run-end columns in their encoded form.</summary>

@@ -1,5 +1,6 @@
 using System;
 using System.Threading;
+using Vorticity.Aggregating;
 
 namespace Vorticity.Scanning;
 
@@ -69,6 +70,36 @@ internal sealed class ReadAheadPool : IDisposable
     /// reached as it takes them (<see cref="Reached"/>), where an aggregation's lane reads every split it is given.
     /// </summary>
     internal static int ForRows(int splits) => splits | RowsBit;
+
+    /// <summary>
+    /// Reserves the splits a scan that serves no pass reads ahead, each of <paramref name="split"/> bytes at most: as many as
+    /// a pass's lanes keep in flight together (<see cref="AggregationEngine.TotalAhead"/>), <paramref name="most"/> at most,
+    /// in <paramref name="question"/>'s memory or in one of its own for a scan asked of no question; half as many at a time
+    /// while they would take more than a quarter of what the budget has left. The default, and <paramref name="ahead"/> 0,
+    /// when that leaves fewer than two: the scan then reads what it decodes.
+    /// </summary>
+    internal static QueryMemory.Reservation Reserve(QueryMemory? question, VortexSession session, long split, int most, out int ahead)
+    {
+        QueryMemory memory = question ?? QueryMemory.Start(session);
+        ahead = Math.Min(AggregationEngine.TotalAhead(split), most);
+        while (ahead >= BatchAsyncEnumerator.ReadAheadSplits && !(memory.CanGrow(4 * ahead * split) && memory.TryGrow(ahead * split)))
+        {
+            ahead /= 2;
+        }
+
+        if (ahead >= BatchAsyncEnumerator.ReadAheadSplits)
+        {
+            return new QueryMemory.Reservation(memory, ahead * split, owned: question is null);
+        }
+
+        if (question is null)
+        {
+            memory.Dispose();
+        }
+
+        ahead = 0;
+        return default;
+    }
 
     /// <summary>Whether <see cref="ForRows"/> made the count.</summary>
     internal static bool IsForRows(int carried) => (carried & RowsBit) != 0;

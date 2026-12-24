@@ -67,6 +67,12 @@ internal static class SplitExecution
         segments.VariantKeys = context.VariantKeys;
         segments.ZoneKeys = context.ZoneKeys;
         segments.Granules = context.Granules;
+        Register(segments, in root, in mask, split, take);
+    }
+
+    /// <summary>Registers the split's segments in <paramref name="segments"/>, told already how the scan reads its chunks.</summary>
+    internal static void Register(SegmentRequestSet segments, in LayoutNode root, in FieldMask mask, RowRange split, RowSelection? take)
+    {
         segments.WantedShare = take is null ? Half.One : (Half)Math.Min(1.0, (double)take.CountIn(split) / Math.Max(split.Length, 1));
         try
         {
