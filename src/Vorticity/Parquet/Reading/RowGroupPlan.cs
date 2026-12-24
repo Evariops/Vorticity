@@ -74,6 +74,13 @@ internal sealed class RowGroupPlan
 
             int groupBlocks = (int)((entry.RowCount + batchRows - 1) / batchRows);
             blocks += groupBlocks;
+            if (spec.Take is { } take && !Takes(take.Span, first, end))
+            {
+                // A group that holds none of the rows asked for by their places.
+                prunedBlocks += groupBlocks;
+                continue;
+            }
+
             read[group] = true;
             if (pruning is null)
             {
@@ -98,6 +105,14 @@ internal sealed class RowGroupPlan
         }
 
         return new RowGroupPlan(read, proven, prunedBlocks, blocks);
+    }
+
+    /// <summary>Whether one of the ascending <paramref name="places"/> lies from <paramref name="first"/> to before <paramref name="end"/>.</summary>
+    internal static bool Takes(ReadOnlySpan<long> places, long first, long end)
+    {
+        int at = places.BinarySearch(first);
+        at = at < 0 ? ~at : at;
+        return at < places.Length && places[at] < end;
     }
 }
 

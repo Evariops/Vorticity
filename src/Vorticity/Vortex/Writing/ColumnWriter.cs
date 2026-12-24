@@ -16,7 +16,7 @@ namespace Vorticity.Writing;
 /// and a range whose window does not abut the one before it leaves its block scattered, so a chunk
 /// covering it measures its elements itself.
 /// </summary>
-internal sealed class ColumnWriter
+internal sealed class ColumnWriter : IValuesMemory
 {
     /// <summary>One summary per closed block, in block order, until the zone map is written.</summary>
     private readonly AppendList<BlockStats> _closed = new AppendList<BlockStats>();
@@ -454,6 +454,37 @@ internal sealed class ColumnWriter
             Pinned || (Predicted == 0
                 ? Actual == 0
                 : Math.Abs(Actual - Predicted) * 100 <= Predicted * TolerancePercent);
+
+        /// <summary>
+        /// Whether the next chunk is chosen alike under <paramref name="one"/> and <paramref name="other"/>: the chooser reads a
+        /// memory for a plan to offer again, pinned or held, and passes over one that offers none.
+        /// </summary>
+        internal static bool Alike(in PlanMemory? one, in PlanMemory? other)
+        {
+            PlanMemory? offers = one is { WithinTolerance: true } ? one : null;
+            PlanMemory? others = other is { WithinTolerance: true } ? other : null;
+            return offers?.Scheme == others?.Scheme && offers?.Pinned == others?.Pinned;
+        }
+    }
+
+    /// <summary>
+    /// What a chunk's emission leaves in the column's memory of its plans (<see cref="RememberPlan(in PlanNote, bool)"/>): the
+    /// scheme it was written under, whether it was priced and at what, whether it packed bits whose widths the ingest counts,
+    /// and the bytes it produced.
+    /// </summary>
+    internal readonly record struct PlanNote(ColumnScheme Scheme, bool Priced, long Predicted, bool Widths, long Actual)
+    {
+        internal static PlanNote Of(in ColumnPlan plan, long actualBytes)
+        {
+            // A progression predicts zero buffer bytes and is priced all the same; anything else
+            // predicting zero was never priced at all. The ingest histograms are the raw and the zigzag
+            // widths: a frame of reference wants the framed widths, which are the raw ones exactly when
+            // the reference is zero and something the pack has to walk for otherwise, so counting them
+            // there would pay twice.
+            return new PlanNote(
+                plan.Scheme, plan.PredictedBytes > 0 || plan.Scheme == ColumnScheme.Sequence, plan.PredictedBytes,
+                plan.BitPack is { } packed && (packed.Transform == BitPackTransform.ZigZag || packed.Reference == 0), actualBytes);
+        }
     }
 
     /// <summary>The memory of the last chunk written, or none for the first.</summary>
@@ -461,11 +492,6 @@ internal sealed class ColumnWriter
 
     /// <summary>Chunks between two trials of every candidate on values zstd takes: one in eight.</summary>
     internal const int ValuesTrialEvery = 8;
-
-    // What the trials made of the values of this column's dictionaries and run-ends, and the
-    // chunks since they last tried every candidate on them.
-    private ColumnScheme _valuesScheme;
-    private int _valuesHeld;
 
     /// <summary>
     /// Whether this chunk's dictionary or run-end values go to zstd alone: zstd took the last
@@ -478,14 +504,13 @@ internal sealed class ColumnWriter
     /// every chunk to lose to it, cost a text column's chunk more than zstd does. On the reference
     /// files they never took one.
     /// </remarks>
-    internal bool ValuesHeldByZstd => _valuesScheme == ColumnScheme.Zstd && _valuesHeld < ValuesTrialEvery - 1;
+    public bool ValuesHeldByZstd => ValuesTrial.HeldByZstd;
+
+    /// <summary>What the trials made of the last chunk's values.</summary>
+    internal ValuesTrial ValuesTrial { get; private set; }
 
     /// <summary>Records what the trials made of a chunk's values, and whether they tried every candidate.</summary>
-    internal void NoteValues(ColumnScheme scheme, bool everyCandidate)
-    {
-        _valuesScheme = scheme;
-        _valuesHeld = everyCandidate ? 0 : _valuesHeld + 1;
-    }
+    public void NoteValues(ColumnScheme scheme, bool everyCandidate) => ValuesTrial = ValuesTrial.Then(scheme, everyCandidate);
 
     private int _plansPriced;
     private int _plansHeld;
@@ -508,7 +533,7 @@ internal sealed class ColumnWriter
 
     private long _widthsServed;
 
-    internal void NoteWidthsServed() => _widthsServed++;
+    internal void NoteWidthsServed(int count = 1) => _widthsServed += count;
 
     /// <summary>
     /// What a reader holds of the column at most while it reads its rows in their order: its two heaviest neighbouring
@@ -562,7 +587,7 @@ internal sealed class ColumnWriter
     /// </summary>
     internal void Remember(in ColumnPlan plan, long actualBytes, int firstBlock, int blockCount, bool keeps = false)
     {
-        (byte written, bool live, bool widthsLive) = RememberPlan(in plan, actualBytes, keeps);
+        (byte written, bool live, bool widthsLive) = RememberPlan(PlanNote.Of(in plan, actualBytes), keeps);
         MarkWritten(firstBlock, blockCount, written);
 
         // The table's consumer for the next chunk, decided here and nowhere else, so that the probe
@@ -582,14 +607,10 @@ internal sealed class ColumnWriter
     /// costing more there; remembered, that plan held on every chunk after it, which then priced nothing else, and the
     /// column wrote its chunks as they were, 8 bytes a row where it wrote 2.4 (2026-11-21).
     /// </remarks>
-    internal (byte Written, bool Live, bool WidthsLive) RememberPlan(in ColumnPlan plan, long actualBytes, bool keeps = false)
+    internal (byte Written, bool Live, bool WidthsLive) RememberPlan(in PlanNote plan, bool keeps = false)
     {
         if (!keeps)
         {
-            // A progression predicts zero buffer bytes and is priced all the same; anything else
-            // predicting zero was never priced at all.
-            bool priced = plan.PredictedBytes > 0 || plan.Scheme == ColumnScheme.Sequence;
-
             // The hit is counted against the memory the chunk was chosen under, which is the one being replaced.
             if (Memory is { } previous)
             {
@@ -604,13 +625,10 @@ internal sealed class ColumnWriter
             // chunk written as something else does not withdraw it.
             if (Memory is not { Pinned: true })
             {
-                Memory = priced ? new PlanMemory(plan.Scheme, plan.PredictedBytes, actualBytes) : null;
+                Memory = plan.Priced ? new PlanMemory(plan.Scheme, plan.Predicted, plan.Actual) : null;
             }
 
-            // The ingest histograms are the raw and the zigzag widths. A frame of reference wants the
-            // framed widths, which are the raw ones exactly when the reference is zero and something
-            // the pack has to walk for otherwise, so counting them there would pay twice.
-            _memoryWidths = plan.BitPack is { } packed && (packed.Transform == BitPackTransform.ZigZag || packed.Reference == 0);
+            _memoryWidths = plan.Widths;
         }
 
         bool live = Memory is { WithinTolerance: true, Scheme: ColumnScheme.Dict };

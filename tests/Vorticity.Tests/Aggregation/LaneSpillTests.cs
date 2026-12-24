@@ -19,6 +19,12 @@ public sealed partial class LaneSpillTests
 {
     private const int Rows = 2_000_000;
 
+    /// <summary>The step between two users' numbers: too far apart for a bit each, a lane holds them in a set.</summary>
+    private const int Apart = 1_009;
+
+    /// <summary>A step at which a user's bits weigh half its place in a set: a lane holds them as bits once they are many.</summary>
+    private const int Close = 29;
+
     [Theory]
     [InlineData(1, 200)]
     [InlineData(1, 50)]
@@ -28,10 +34,14 @@ public sealed partial class LaneSpillTests
     [InlineData(14, 200)]
     [InlineData(14, 50)]
     [InlineData(14, 10)]
-    public async Task ADistinctCountOverTheScanItsBudgetCannotHoldSpillsAndEndsExact(int degree, int percent)
+    [InlineData(1, 50, Close)]
+    [InlineData(1, 10, Close)]
+    [InlineData(4, 50, Close)]
+    [InlineData(4, 10, Close)]
+    public async Task ADistinctCountOverTheScanItsBudgetCannotHoldSpillsAndEndsExact(int degree, int percent, int step = Apart)
     {
         // A million and a half values, nulls, and the value of zero bits, which no slot of a set holds.
-        (string path, Row[] rows) = await WriteAsync();
+        (string path, Row[] rows) = await WriteAsync(step);
         string scratch = TestScratch.Create("vorticity-lane-spill-");
         try
         {
@@ -140,13 +150,13 @@ public sealed partial class LaneSpillTests
         return large.PeakBytes;
     }
 
-    private static async Task<(string Path, Row[] Rows)> WriteAsync()
+    private static async Task<(string Path, Row[] Rows)> WriteAsync(int step = Apart)
     {
         Row[] rows = new Row[Rows];
         for (int row = 0; row < Rows; row++)
         {
             ulong mix = Mix((ulong)row);
-            int? user = row % 97 == 0 ? null : row % 101 == 0 ? 0 : (int)(mix % 1_500_000);
+            int? user = row % 97 == 0 ? null : row % 101 == 0 ? 0 : (int)(mix % 1_500_000) * step;
             rows[row] = new Row(user, (long)((mix >> 40) % 1_000));
         }
 

@@ -206,6 +206,10 @@ public sealed partial class DatasetRangedConsolidationTests
             },
             ContentsObjectBytes = 0,
             ChunkBytes = chunkBytes,
+
+            // The delete below writes its objects again: marked, they weigh what they did, and the day passes its lanes'
+            // objects, above which it is consolidated in pieces.
+            MarkedObjectBytes = long.MaxValue,
         }, Ct);
         List<Row> all = [];
         for (int a = 0; a < 8; a++)

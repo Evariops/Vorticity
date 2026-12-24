@@ -496,7 +496,7 @@ internal sealed class ShortTextKeys : GroupKeys
     internal override void ReserveAllNew(int groups)
     {
         _words?.ReserveAllNew(groups);
-        _bytes?.Reserve(groups);
+        _bytes?.ReserveAllNew(groups);
     }
 
     internal override void Keep(ReadOnlySpan<int> groups) => Keep(groups, carry: false);
@@ -656,6 +656,10 @@ internal sealed class ShortTextKeys : GroupKeys
     internal override bool Orders(int component) => true;
 
     internal override int CompareKeys(int a, int b, int component) => Compare(this, a, b);
+
+    internal override bool Texts(int component) => true;
+
+    internal override ReadOnlySpan<byte> TextOf(int group, int component, Span<byte> buffer) => KeyOf(group, buffer);
 
     internal override int CompareKeys(GroupKeys other, int a, int b, int component) => Compare((ShortTextKeys)other, a, b);
 

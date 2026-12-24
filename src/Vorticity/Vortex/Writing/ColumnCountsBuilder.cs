@@ -4,6 +4,7 @@ using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Threading;
 using Vorticity.Aggregating;
 using Vorticity.Arrays;
 using Vorticity.Arrays.Decoders.Canonical;
@@ -44,6 +45,12 @@ internal sealed class MeasureRows
 
     /// <summary>The batch's floats split once into their bins' parts, which every column's entry of a row adds (<see cref="IndexedSum.Split"/>).</summary>
     internal IndexedSum.Split[] Splits = [];
+
+    /// <summary>
+    /// The bucket of each row's value on the sketches' grid, which every column's entry of a row counts
+    /// (<see cref="EntrySketches.Add(int, ReadOnlySpan{int}, ReadOnlySpan{int})"/>): found while a column of the plan builds sketches.
+    /// </summary>
+    internal int[] Buckets = [];
 
     /// <summary>Whether each row of the batch holds a value, 1 or 0; null when every one does.</summary>
     internal byte[]? Valid;
@@ -195,6 +202,12 @@ internal sealed class CountsPlan
     /// </summary>
     internal long RowBound { get; set; }
 
+    // The columns that still build sketches of their measures: once there is none, no batch's buckets are found.
+    private int _sketching;
+
+    /// <summary>Counts a column that builds sketches from now on, or no longer does.</summary>
+    internal void Sketching(bool starts) => Interlocked.Add(ref _sketching, starts ? 1 : -1);
+
     /// <summary>
     /// Settles which text columns stay wide: one whose values hardly repeat is an identifier, whose distinct values in an
     /// entry are the entry's rows, which the counts give, and one of at most <see cref="ColumnCountsBuilder.WideValues"/> values
@@ -269,10 +282,39 @@ internal sealed class CountsPlan
         for (int m = 0; m < Measures.Length; m++)
         {
             CountedMeasure measure = Measures[m];
-            if (measure.Live && !Read(measure, into.Measure(m), arena, fieldNodes[measure.Field], rows))
+            if (!measure.Live)
+            {
+                continue;
+            }
+
+            MeasureRows held = into.Measure(m);
+            if (!Read(measure, held, arena, fieldNodes[measure.Field], rows))
             {
                 measure.Live = false;
             }
+            else if (!held.NoValue && Volatile.Read(ref _sketching) > 0)
+            {
+                Bucket(measure.Kind, held, rows);
+            }
+        }
+    }
+
+    /// <summary>The bucket of each of a batch's values, found once for the entries of every column its row falls in.</summary>
+    private static void Bucket(MeasureKind kind, MeasureRows held, int rows)
+    {
+        if (held.Buckets.Length < rows)
+        {
+            held.Buckets = new int[Math.Max(rows, held.Buckets.Length * 2)];
+        }
+
+        Span<int> buckets = held.Buckets.AsSpan(0, rows);
+        if (kind == MeasureKind.Float)
+        {
+            EntrySketches.Buckets(held.Floats.AsSpan(0, rows), held.ValidOf(0, rows), buckets);
+        }
+        else
+        {
+            EntrySketches.Buckets(held.Integers.AsSpan(0, rows), kind == MeasureKind.Signed, held.ValidOf(0, rows), buckets);
         }
     }
 
@@ -578,6 +620,8 @@ internal sealed class ColumnCountsBuilder : IndexBuilder
             {
                 _sketches[k] = new EntrySketches(SketchBits);
             }
+
+            plan.Sketching(starts: true);
         }
 
         sheet.NumberRows();
@@ -956,6 +1000,7 @@ internal sealed class ColumnCountsBuilder : IndexBuilder
         if (_sketches is { } sketches)
         {
             _sketches = null;
+            _plan.Sketching(starts: false);
             foreach (EntrySketches held in sketches)
             {
                 held.Dispose();
@@ -966,31 +1011,12 @@ internal sealed class ColumnCountsBuilder : IndexBuilder
     /// <summary>Adds the rows' values of each measure to the sketch of their entry, from the batch's row <paramref name="start"/>.</summary>
     private void Sketch(ReadOnlySpan<int> indexes, int start)
     {
-        int count = indexes.Length;
         for (int k = 0; k < _measures.Length; k++)
         {
             MeasureRows held = BatchRows.Measure(_measures[k]);
-            if (held.NoValue)
+            if (!held.NoValue)
             {
-                continue;
-            }
-
-            MeasureKind kind = _kinds[k];
-            EntrySketches sketches = _sketches![k];
-            ReadOnlySpan<byte> valid = held.ValidOf(start, count);
-            for (int i = 0; i < count; i++)
-            {
-                if (!valid.IsEmpty && valid[i] == 0)
-                {
-                    continue;
-                }
-
-                sketches.Add(indexes[i], kind switch
-                {
-                    MeasureKind.Float => held.Floats[start + i],
-                    MeasureKind.Signed => held.Integers[start + i],
-                    _ => (ulong)held.Integers[start + i],
-                });
+                _sketches![k].Add(_entries, indexes, held.Buckets.AsSpan(start, indexes.Length));
             }
         }
     }

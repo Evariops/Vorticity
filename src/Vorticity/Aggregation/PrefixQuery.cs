@@ -461,7 +461,6 @@ internal sealed class PrefixQuery : ResultQuery
                 made.RemoveAt(made.Count - 1);
                 next.Release();
             }
-
             foreach (PathAnswered answered in trees?.Trees ?? [])
             {
                 // The emitter's own node is the question's root: its prefixes are the emitter's paths.
@@ -504,18 +503,36 @@ internal sealed class PrefixQuery : ResultQuery
         private ScratchBlock<Int128> _values;
         private ScratchBlock<byte> _composed;
 
-        // The row of the batch folded last, its lists, and its path's levels, which the next row takes up as far as their
-        // elements agree: a stack met again, or one of the same roots, then neither hashed, probed nor written.
+        // The path's levels, which the next row takes up as far as its elements are those of the row before: a stack met again,
+        // or one of the same roots, then neither hashed, probed nor written.
         private PathStack? _stack;
-        private int _previous;
+
+        // The rows read ahead of their fold and the elements each adds to the path of the row before it, composed end to end,
+        // with the hash of the path each ends: what the table is asked for before the first of them is folded.
+        private readonly (int Row, int Shared, int Elements)[] _rows = new (int, int, int)[AheadRows];
+        private int _ahead;
+        private ScratchBlock<int> _ends;
+        private ScratchBlock<ulong> _hashes;
+        private int _elements;
+
+        // The hash of each prefix of the last row read ahead, the root's first, and the row's lists.
+        private ScratchBlock<ulong> _path;
+        private int _previousCount;
         private (int Start, int Count) _previous0;
         private (int Start, int Count) _previous1;
         private (int Start, int Count) _previous2;
+
+        /// <summary>The rows read ahead at most, and the elements from which a row is the last read ahead.</summary>
+        private const int AheadRows = 128;
+        private const int AheadElements = 256;
 
         internal void Release()
         {
             Scratch.Return(ref _values);
             Scratch.Return(ref _composed);
+            Scratch.Return(ref _ends);
+            Scratch.Return(ref _hashes);
+            Scratch.Return(ref _path);
             _stack?.Release();
         }
 
@@ -543,7 +560,7 @@ internal sealed class PrefixQuery : ResultQuery
             PathStack stack = _stack ??= new PathStack(width);
             stack.Push(0);
             ReadOnlySpan<ulong> selection = batch.SelectionWords;
-            _previous = -1;
+            _previousCount = 0;
             for (int r = 0; r < rows; r++)
             {
                 if (!selection.IsEmpty && ((selection[r >> 6] >> (r & 63)) & 1) == 0)
@@ -551,16 +568,21 @@ internal sealed class PrefixQuery : ResultQuery
                     continue;
                 }
 
-                FoldRow(table, stack, values.Slice(r * width, width), first.Range(r), lists.Length > 1 ? second.Range(r) : default, lists.Length > 2 ? third.Range(r) : default, in first, in second, in third, lists.Length);
-                _previous = r;
+                ReadAhead(r, first.Range(r), lists.Length > 1 ? second.Range(r) : default, lists.Length > 2 ? third.Range(r) : default, in first, in second, in third, lists.Length);
+                if (_ahead == AheadRows || _elements >= AheadElements)
+                {
+                    FoldAhead(table, stack, values, width);
+                }
             }
 
+            FoldAhead(table, stack, values, width);
             stack.CloseTo(table, 0);
         }
 
-        private void FoldRow(
-            PrefixTable table, PathStack stack, ReadOnlySpan<Int128> values, (int Start, int Count) range0, (int Start, int Count) range1,
-            (int Start, int Count) range2, in PrefixList first, in PrefixList second, in PrefixList third, int lists)
+        /// <summary>The elements row <paramref name="row"/> does not share with the row read before it, from the root's end, composed and hashed.</summary>
+        private void ReadAhead(
+            int row, (int Start, int Count) range0, (int Start, int Count) range1, (int Start, int Count) range2,
+            in PrefixList first, in PrefixList second, in PrefixList third, int lists)
         {
             int count = range0.Count;
             if ((lists > 1 && range1.Count != count) || (lists > 2 && range2.Count != count))
@@ -572,28 +594,30 @@ internal sealed class PrefixQuery : ResultQuery
             // The elements this row shares with the last one, from the root's end: their levels stay open.
             bool last = query._end == ListEnd.Last;
             int d = 0;
-            if (_previous >= 0)
+            int shared = Math.Min(count, _previousCount);
+            while (d < shared)
             {
-                int shared = Math.Min(count, stack.Levels - 1);
-                int previousCount = _previous0.Count;
-                while (d < shared)
+                int at = last ? count - 1 - d : d;
+                int was = last ? _previousCount - 1 - d : d;
+                if (!first.Same(range0.Start + at, _previous0.Start + was) || (lists > 1 && !second.Same(range1.Start + at, _previous1.Start + was))
+                    || (lists > 2 && !third.Same(range2.Start + at, _previous2.Start + was)))
                 {
-                    int at = last ? count - 1 - d : d;
-                    int was = last ? previousCount - 1 - d : d;
-                    if (!first.Same(range0.Start + at, _previous0.Start + was) || (lists > 1 && !second.Same(range1.Start + at, _previous1.Start + was))
-                        || (lists > 2 && !third.Same(range2.Start + at, _previous2.Start + was)))
-                    {
-                        break;
-                    }
-
-                    d++;
+                    break;
                 }
+
+                d++;
             }
 
-            stack.CloseTo(table, 1 + d);
+            _previousCount = count;
             _previous0 = range0;
             _previous1 = range1;
             _previous2 = range2;
+            _rows[_ahead++] = (row, d, count - d);
+            Scratch.GrowKeeping(ref _path, count + 1);
+            Scratch.GrowKeeping(ref _hashes, _elements + count - d);
+            Scratch.GrowKeeping(ref _ends, _elements + count - d);
+            _path[0] = 0;
+            int written = _elements == 0 ? 0 : _ends[_elements - 1];
             for (; d < count; d++)
             {
                 int at = last ? count - 1 - d : d;
@@ -605,8 +629,8 @@ internal sealed class PrefixQuery : ResultQuery
                 int size = PrefixTable.Composer.Size(bytes0.Length)
                     + (lists > 1 ? PrefixTable.Composer.Size(bytes1.Length) : 0)
                     + (lists > 2 ? PrefixTable.Composer.Size(bytes2.Length) : 0);
-                Scratch.Grow(ref _composed, size);
-                PrefixTable.Composer composer = new PrefixTable.Composer(_composed.AsSpan(0, size));
+                Scratch.GrowKeeping(ref _composed, checked(written + size));
+                PrefixTable.Composer composer = new PrefixTable.Composer(_composed.AsSpan(written, size));
                 composer.Add(valid0, bytes0);
                 if (lists > 1)
                 {
@@ -618,12 +642,39 @@ internal sealed class PrefixQuery : ResultQuery
                     composer.Add(valid2, bytes2);
                 }
 
-                stack.Push(table.Child(stack.Top, composer.Written));
+                ulong hash = PrefixTable.HashOf(_path[d], composer.Written);
+                _path[d + 1] = hash;
+                _hashes[_elements] = hash;
+                written += composer.Written.Length;
+                _ends[_elements++] = written;
+            }
+        }
+
+        /// <summary>Folds the rows read ahead, in their order, each through every prefix of its lists.</summary>
+        private void FoldAhead(PrefixTable table, PathStack stack, ReadOnlySpan<Int128> values, int width)
+        {
+            table.Fetch(_hashes.AsSpan(0, _elements));
+            int element = 0;
+            int start = 0;
+            foreach ((int row, int shared, int elements) in _rows.AsSpan(0, _ahead))
+            {
+                stack.CloseTo(table, 1 + shared);
+                stack.Reserve(elements);
+                for (int end = element + elements; element < end; element++)
+                {
+                    int until = _ends[element];
+                    stack.Push(table.Child(stack.Top, _hashes[element], _composed.AsSpan(start, until - start)));
+                    start = until;
+                }
+
+                // Through every level, written as each closes, and ending at the deepest.
+                ReadOnlySpan<Int128> measured = values.Slice(row * width, width);
+                stack.Add(measured);
+                table.FoldEnding(stack.Top, measured);
             }
 
-            // Through every level, written as each closes, and ending at the deepest.
-            stack.Add(values);
-            table.FoldEnding(stack.Top, values);
+            _ahead = 0;
+            _elements = 0;
         }
     }
 

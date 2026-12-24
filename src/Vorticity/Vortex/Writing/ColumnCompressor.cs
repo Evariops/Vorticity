@@ -1505,11 +1505,11 @@ internal static class ColumnCompressor
     /// <param name="alp">What it priced, which the trial takes rather than encode the column again; null when ALP did not pay.</param>
     private static ColumnPlan Trials(
         CanonicalArena arena, int nodeIndex, CanonicalNode node, VortexEdition target, long budget,
-        bool gatesOff, ColumnWriter? owner, ArrayBlobWriter.Workspace? workspace, bool alpPriced = false, AlpPlan? alp = null)
+        bool gatesOff, IValuesMemory? owner, ArrayBlobWriter.Workspace? workspace, bool alpPriced = false, AlpPlan? alp = null)
     {
         // Values zstd took the chunk before go to zstd alone, when it prices them; every candidate
         // is tried again one chunk in eight, and on every chunk of a size-first write.
-        ColumnWriter? remembers = gatesOff && workspace is not { SizeFirst: true } ? owner : null;
+        IValuesMemory? remembers = gatesOff && workspace is not { SizeFirst: true } ? owner : null;
         ColumnPlan plan = Candidates(arena, nodeIndex, node, target, budget, gatesOff, remembers is { ValuesHeldByZstd: true }, workspace, out bool everyCandidate, alpPriced, alp);
         remembers?.NoteValues(plan.Scheme, everyCandidate);
         return plan;
@@ -1814,6 +1814,14 @@ internal static class ColumnCompressor
                     MemoryMarshal.Cast<byte, uint>(node.Values.Span)[..length], in validity, entries, buckets, mask, chain, firstRows, codes, minimumEntry, budget, packs),
                 (sizeof(uint), false) => WalkWords<uint, Yes>(
                     MemoryMarshal.Cast<byte, uint>(node.Values.Span)[..length], in validity, entries, buckets, mask, chain, firstRows, codes, minimumEntry, budget, packs),
+                (sizeof(ushort), true) when length >= ShortValues => WalkShorts<ushort, No>(
+                    MemoryMarshal.Cast<byte, ushort>(node.Values.Span)[..length], in validity, firstRows, codes, minimumEntry, budget, packs),
+                (sizeof(ushort), false) when length >= ShortValues => WalkShorts<ushort, Yes>(
+                    MemoryMarshal.Cast<byte, ushort>(node.Values.Span)[..length], in validity, firstRows, codes, minimumEntry, budget, packs),
+                (sizeof(byte), true) => WalkShorts<byte, No>(
+                    node.Values.Span[..length], in validity, firstRows, codes, minimumEntry, budget, packs),
+                (sizeof(byte), false) => WalkShorts<byte, Yes>(
+                    node.Values.Span[..length], in validity, firstRows, codes, minimumEntry, budget, packs),
                 _ => NotWalked,
             };
             if (distinct == Abandoned)
@@ -2031,6 +2039,68 @@ internal static class ColumnCompressor
         finally
         {
             Blocks.Return(keys);
+        }
+    }
+
+    /// <summary>The rows from which a column of two bytes a value is walked over a table of every value: fewer cost less than emptying it.</summary>
+    private const int ShortValues = 1 << 14;
+
+    /// <summary>
+    /// <see cref="WalkWords"/> over values of one or two bytes, whose code each value finds at its own place in a table of
+    /// every value rather than by a hash and a chain: the codes of a text column's tokens, a million a chunk, are such a
+    /// column. The plan is that walk's plan.
+    /// </summary>
+    /// <returns>The distinct values, or <see cref="Abandoned"/>.</returns>
+    private static int WalkShorts<T, TNulls>(
+        ReadOnlySpan<T> values, in ValidityMask validity, Span<int> firstRows, Span<int> codes, int minimumEntry, long budget, bool packs)
+        where T : unmanaged, IBinaryInteger<T>
+        where TNulls : struct, IFlag
+    {
+        int length = values.Length;
+        codes = codes[..length];
+        Block<int> places = Blocks.Rent<int>(1 << (8 * Unsafe.SizeOf<T>()));
+        try
+        {
+            // The code of each value met, less one: zero is a value not met yet.
+            places.AsSpan().Clear();
+            ref int placeAt = ref places.GetReference();
+            int distinct = 0;
+            long codeBytes = 0;
+            int widthHolds = 0;
+            int nullCode = 0;
+            for (int row = 0; row < values.Length; row++)
+            {
+                ref int place = ref TNulls.Value && !validity.IsValid(row)
+                    ? ref nullCode
+                    : ref Unsafe.Add(ref placeAt, int.CreateTruncating(values[row]));
+                int code = place - 1;
+                if (code < 0)
+                {
+                    code = distinct++;
+                    place = distinct;
+                    firstRows[code] = row;
+
+                    // The words' walk's bound, on the same numbers.
+                    if (distinct > widthHolds)
+                    {
+                        codeBytes = CodeBytes(length, distinct, packs);
+                        widthHolds = CodeWidthHolds(distinct, packs);
+                    }
+
+                    if (codeBytes + ((long)distinct * minimumEntry) + DictionaryOverhead >= budget)
+                    {
+                        return Abandoned;
+                    }
+                }
+
+                codes[row] = code;
+            }
+
+            return distinct;
+        }
+        finally
+        {
+            Blocks.Return(places);
         }
     }
 

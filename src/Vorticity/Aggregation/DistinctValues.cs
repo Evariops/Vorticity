@@ -58,12 +58,50 @@ internal sealed class DistinctValues<TValue>
     /// <summary>The bytes of the slots that take <paramref name="capacity"/> values before they double.</summary>
     internal static long FootprintOf(int capacity) => (long)Length(capacity) * Unsafe.SizeOf<TValue>();
 
-    /// <summary>Makes the slots take <paramref name="capacity"/> values before they double, the values held placed again.</summary>
-    internal void Reserve(int capacity)
+    /// <summary>
+    /// Makes the slots take <paramref name="capacity"/> values before they double, the values held placed again; past the
+    /// query's budget when <paramref name="overdraw"/>, for a lane that writes the set to its scratch next.
+    /// </summary>
+    internal void Reserve(int capacity, bool overdraw = false)
     {
         if (Length(capacity) > _slots.Length)
         {
-            Rehash(Length(capacity));
+            Rehash(Length(capacity), overdraw);
+        }
+    }
+
+    /// <summary>The least and the greatest value held, integers, one at least.</summary>
+    internal (long Least, long Most) Extremes()
+    {
+        long least = _zero ? 0 : long.MaxValue;
+        long most = _zero ? 0 : long.MinValue;
+        foreach (TValue slot in _slots)
+        {
+            if (!IsFree(slot))
+            {
+                long value = IntegerValues.AsLong(slot);
+                least = Math.Min(least, value);
+                most = Math.Max(most, value);
+            }
+        }
+
+        return (least, most);
+    }
+
+    /// <summary>Adds every value held, integers <paramref name="bits"/> covers, to its group 0.</summary>
+    internal void AddTo(DistinctBits bits)
+    {
+        if (_zero)
+        {
+            bits.Add(0, 0L);
+        }
+
+        foreach (TValue slot in _slots)
+        {
+            if (!IsFree(slot))
+            {
+                bits.Add(0, IntegerValues.AsLong(slot));
+            }
         }
     }
 
@@ -284,10 +322,10 @@ internal sealed class DistinctValues<TValue>
     /// old slots hold them: by home but for the values of the last homes that probing took to the first
     /// slots, so that the new slots fill from their first to their last, as the old ones are read.
     /// </summary>
-    private void Rehash(int length)
+    private void Rehash(int length, bool overdraw = false)
     {
         Block<TValue> old = _slots;
-        Block<TValue> slots = _account.Rent<TValue>(length, zeroed: true);
+        Block<TValue> slots = _account.Rent<TValue>(length, zeroed: true, overdraw);
         int mask = length - 1;
         int shift = Shift(length);
         foreach (TValue value in old)

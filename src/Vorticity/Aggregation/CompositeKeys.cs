@@ -165,12 +165,8 @@ internal sealed class CompositeKeys : GroupKeys
     internal override void MergeInto(GroupKeys target, ReadOnlySpan<int> groups, Span<int> map)
     {
         CompositeKeys into = (CompositeKeys)target;
-        for (int i = 0; i < groups.Length; i++)
-        {
-            int g = groups[i];
-            map[i] = into.GroupOf(_table.KeyOf(g), HashOf(g));
-        }
-
+        into._table.GetOrAddMany(_table, groups, map);
+        into.Count = into._table.Count;
         MergeSeen(target);
     }
 
@@ -188,6 +184,10 @@ internal sealed class CompositeKeys : GroupKeys
     internal override bool Spills => true;
 
     internal override GroupKeys ForSpill(TableArrays? account) => new CompositeKeys(_parts, account);
+
+    internal override void Reserve(int groups) => _table.Reserve(groups, groups);
+
+    internal override void ReserveAllNew(int groups) => _table.Reserve(groups, groups / 2);
 
     internal override long GrowthFor(int more) => _table.GrowthFor(more);
 

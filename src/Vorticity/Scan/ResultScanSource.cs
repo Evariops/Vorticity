@@ -26,9 +26,12 @@ internal abstract class ResultQuery
 
     /// <summary>
     /// The result's batches as a step of the question whose memory is <paramref name="memory"/>, a scan of the result that
-    /// sorts it: a query that reads its source's rows reads them under it, so that the question counts one memory.
+    /// sorts it: a query that reads its source's rows reads them under it, so that the question counts one memory. They go
+    /// to <paramref name="handover"/>'s consumer when it is given one, which a query that delivers its source's own batches
+    /// has hand them over; any other leaves each borrowed.
     /// </summary>
-    internal virtual IAsyncEnumerator<RecordBatch> BatchesAsync(Aggregating.QueryMemory? memory, CancellationToken cancellationToken) => BatchesAsync(cancellationToken);
+    internal virtual IAsyncEnumerator<RecordBatch> BatchesAsync(Aggregating.QueryMemory? memory, BatchHandover? handover, CancellationToken cancellationToken) =>
+        BatchesAsync(cancellationToken);
 
     /// <summary>The plan of the query's scan.</summary>
     /// <summary>What running the query will do, reading the structures it would consult with <paramref name="analyze"/>.</summary>
@@ -84,5 +87,5 @@ internal sealed class ResultScanSource : StreamScanSource
 
     /// <summary>The result's batches, every column of every row: the query delivers them as it runs.</summary>
     private protected override IAsyncEnumerator<RecordBatch> StreamAsync(ScanSpec spec, int[]? columns, ScanCounters metrics, CancellationToken cancellationToken) =>
-        _query.BatchesAsync(spec.Memory, cancellationToken);
+        _query.BatchesAsync(spec.Memory, spec.Handover, cancellationToken);
 }

@@ -22,7 +22,7 @@ namespace Vorticity.Parquet.Reading;
 /// prove the count of is counted without being read. A count that asks only for rows is the
 /// footer's, read with no request.
 /// </remarks>
-internal sealed class ParquetScanSource(ParquetFile file) : StreamScanSource, IRowsCapability, IStatisticsCapability, ITasksCapability
+internal sealed partial class ParquetScanSource(ParquetFile file) : StreamScanSource, IRowsCapability, IStatisticsCapability, ITasksCapability
 {
     internal override VortexSchema Schema => file.Schema;
 

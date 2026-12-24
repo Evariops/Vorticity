@@ -41,19 +41,19 @@ public class AuditDistinctPairsBenchmarks
 
     /// <summary>Every pair new, into an empty table: a pair.</summary>
     [Benchmark(OperationsPerInvoke = Pairs)]
-    public int New()
+    public long New()
     {
         DistinctPairs<long> pairs = new DistinctPairs<long>();
         pairs.EnsureGroups(Groups);
         Add(pairs);
-        int count = pairs.Count;
+        long count = pairs.Count;
         pairs.Release();
         return count;
     }
 
     /// <summary>Every pair met before: a pair.</summary>
     [Benchmark(OperationsPerInvoke = Pairs)]
-    public int Seen()
+    public long Seen()
     {
         Add(_seen);
         return _seen.Count;

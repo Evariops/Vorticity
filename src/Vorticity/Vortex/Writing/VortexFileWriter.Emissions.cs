@@ -16,15 +16,15 @@ namespace Vorticity;
 /// </summary>
 public sealed partial class VortexFileWriter
 {
-    // By column, its chunks taken to emission and not yet written, oldest first, at most EmissionDepth of them; and the block
-    // bounds a shredded column's chunks count into, free for the next, by column.
+    // By column, its chunks taken to emission and not yet written, oldest first, at most EmissionDepth of them, or ChunkDepth
+    // of a column chunked with the file; and the block bounds a shredded column's chunks count into, free for the next, by column.
     private List<ColumnEmission>?[]? _emissions;
     private List<ChunkBlockBounds>?[]? _emissionBounds;
 
-    // By column whose emissions follow one another, one with a memory of its plans, the last one started, which the next
-    // waits for; and its zstd frames, compressed as items of its emission and kept from one chunk to the next.
-    private ColumnEmission?[]? _lastEmission;
-    private ZstdPlan.Ahead?[]? _emissionFrames;
+    // By column with a memory of its plans, its chunks in emission not settled yet; and whether the trials of the last one
+    // compressed priced zstd on several frames' worth of its values, so that the next's are compressed ahead.
+    private PlanLine?[]? _planLines;
+    private bool[]? _framesReached;
 
     // The leaves of the shredded chunks the writer's own flow writes, reused from one chunk to the next.
     private LeafWork? _leafWork;
@@ -39,9 +39,10 @@ public sealed partial class VortexFileWriter
 
     /// <summary>
     /// A transit context whose buffers the emissions of a chunk of the file read through records of their own, given back
-    /// to the process's once the writer and every one of them let it go: the next chunk's rows go into another.
+    /// to the process's once the writer and every one of them let it go, and with it the batch of a scan its rows lie in,
+    /// if the writer keeps it: the next chunk's rows go into another.
     /// </summary>
-    private sealed class SharedRows(ScanContext context)
+    private sealed class SharedRows(ScanContext context, LentBatch? lent)
     {
         // The writer's hold, and one per emission.
         private int _holds = 1;
@@ -55,6 +56,7 @@ public sealed partial class VortexFileWriter
             if (Interlocked.Decrement(ref _holds) == 0)
             {
                 TransitContexts.Return(context);
+                lent?.Release();
             }
         }
     }
@@ -83,7 +85,6 @@ public sealed partial class VortexFileWriter
         chunk.Blob = default;
         chunk.Offered = false;
         chunk.Taken = null;
-        chunk.Then = null;
         chunk.FreshCount = 0;
         chunk.Cut = 0;
         chunk.Held = 0;
@@ -131,7 +132,13 @@ public sealed partial class VortexFileWriter
         ScanContext own = TransitContexts.Rent(Account);
         if (_sharingFrom is { } from && ReferenceEquals(arena, from.Canonical))
         {
-            SharedRows shared = _sharing ??= new SharedRows(from);
+            if (_sharing is not { } shared)
+            {
+                // The rows it holds over a batch's buffers are the current one's: a write copies those that wait past it.
+                _lent?.Hold();
+                _sharing = shared = new SharedRows(from, _lent);
+            }
+
             shared.Hold();
             chunk.Shared = shared;
             chunk.Node = own.Canonical.ReferenceFrom(arena, node);
@@ -180,8 +187,35 @@ public sealed partial class VortexFileWriter
     /// </summary>
     private const int EmissionDepth = 2;
 
-    /// <summary>What a column's emission that ended leaves for the one after it (<see cref="ColumnEmission.Then"/>).</summary>
-    private static readonly ColumnEmission ChainEnded = new ColumnEmission(null!);
+    /// <summary>The chunks in emission at once of a column chunked with a file whose writer sizes its chunks, at most.</summary>
+    private const int MostChunkDepth = 8;
+
+    /// <summary>
+    /// The chunks in emission at once of a column chunked with the file: as many as keep the file's chunks in emission within
+    /// the bytes of one whose columns are all as wide as they get (<see cref="AutomaticChunkBytes"/>), so eight of a few
+    /// columns, whose lanes would find no other work, and <see cref="EmissionDepth"/> of a wide table's, or of chunks whose
+    /// caller chose their size. The same at any degree, as it says where each chunk is written.
+    /// </summary>
+    /// <remarks>
+    /// Two million texts beside their number, on four lanes: 555 ms with one chunk at a time, 303 with two, 203 with four, 230
+    /// with eight (2026-12-23).
+    /// </remarks>
+    private int ChunkDepth =>
+        _automaticChunks ? (int)Math.Clamp(AutomaticChunkBytes / (AutomaticColumnBytes * Math.Max(_fieldCount, 1)), EmissionDepth, MostChunkDepth) : EmissionDepth;
+
+    /// <summary>
+    /// A column's chunks in emission whose plans are not settled, oldest first: each was compressed, or is, under what it
+    /// assumed of the column's memory of its plans (<see cref="ChunkSnapshot.Assume"/>), and is held to that memory once the
+    /// one before it is settled, whichever thread ended last (<see cref="SettlePlans"/>). Every read and write of the memory
+    /// is made under its lock, but those of a chunk compressed again, which stands first and alone.
+    /// </summary>
+    private sealed class PlanLine
+    {
+        internal readonly List<ColumnEmission> Chunks = [];
+    }
+
+    /// <summary>The chunks of columns compressed again, what they assumed of their column's memory of its plans not being what the chunk before left.</summary>
+    internal int ColumnChunksAgain { get; private set; }
 
     /// <summary>The chunks of the columns that gather emitted by tasks of their own (<see cref="StartEmission"/>).</summary>
     internal int ChunksEmittedApart { get; private set; }
@@ -333,10 +367,19 @@ public sealed partial class VortexFileWriter
         internal TakenChunk? Taken;
 
         /// <summary>
-        /// The column's next emission, which waits for this one's memory of its plans: null while none waits and this one
-        /// runs, <see cref="ChainEnded"/> once it ended, which then offers the one waiting.
+        /// Whether it is compressed under a plan not settled yet: set as it ends, under its column's lock
+        /// (<see cref="PlanLine"/>), its rows kept until then.
         /// </summary>
-        internal ColumnEmission? Then;
+        internal bool Compressed;
+
+        /// <inheritdoc cref="Compressed"/>
+        internal bool Settled;
+
+        /// <summary>Whether what it assumed is not what the chunk before left: the writer's flow compresses it again (<see cref="CompressAgain"/>).</summary>
+        internal bool Again;
+
+        /// <summary>Its zstd frames, compressed as items of its emission or watched for its trial, kept from one chunk to the next.</summary>
+        internal readonly ZstdPlan.Ahead Framed = new ZstdPlan.Ahead();
 
         protected override void Execute() => writer.Compress(this);
     }
@@ -382,7 +425,7 @@ public sealed partial class VortexFileWriter
                 // Past a failed item, the frames are of a column that will not be written: the item only counts itself out.
                 if (!Volatile.Read(ref chunk.FramesFailed))
                 {
-                    writer._emissionFrames![chunk.Field]!.Run(item);
+                    chunk.Framed.Run(item);
                 }
             }
             catch (Exception error)
@@ -557,16 +600,17 @@ public sealed partial class VortexFileWriter
     /// Emits <paramref name="chunk"/>, taken from its column's gathering (<see cref="Detach"/>), as a unit of the writer's crew:
     /// a loop compresses it while the blocks after it go through, or the writer's flow does as it writes the chunk; inline on one
     /// lane. Its blob is written when its column's chunk after next is due, or at a flush, the end of a group or the
-    /// completion (<see cref="LandEmissionsAsync(int, CancellationToken, int)"/>), the column's chunks before it first. A
-    /// column with a memory of its plans emits its chunks one after another, each offered as the one before ends; a
-    /// shredded column's, which has none, at once.
+    /// completion (<see cref="LandEmissionsAsync(int, CancellationToken, int)"/>), the column's chunks before it first.
     /// </summary>
     /// <remarks>
     /// A chunk compressed on the writer's flow kept every block after it waiting: a shredded variant's, 19.9 s of a backlog's
     /// 31.5 s of writing at degree 14. The blob is written at the same place in the file whatever lane compressed it and
     /// whenever it ended, and the plan a column's chunk is chosen under is the one its chunk before left: the file is the
-    /// same at any degree. Compressed against the file's ids as they stand, it makes those it met past them the file's in
-    /// the order it met them when it lands, as a chunk across the writer's threads does.
+    /// same at any degree. A column's chunks are compressed at once all the same, each under the plan it assumes the one
+    /// before will leave, and settled in their order (<see cref="SettlePlans"/>): one after another, as they were, a column
+    /// of text whose compression is most of a table's took as long at any degree. Compressed against the file's ids as they
+    /// stand, it makes those it met past them the file's in the order it met them when it lands, as a chunk across the
+    /// writer's threads does.
     /// </remarks>
     private void StartEmission(ColumnEmission chunk)
     {
@@ -602,13 +646,14 @@ public sealed partial class VortexFileWriter
         ColumnChunksAcross++;
         if (_shredding?[field] is null)
         {
-            // After the column's emission before, which offers it as it ends; at once when it did.
-            ColumnEmission?[] last = _lastEmission ??= new ColumnEmission?[_fieldCount];
-            ColumnEmission? previous = last[field];
-            last[field] = chunk;
-            if (previous is not null && Interlocked.CompareExchange(ref previous.Then, chunk, null) is null)
+            PlanLine line = (_planLines ??= new PlanLine?[_fieldCount])[field] ??= new PlanLine();
+            lock (line)
             {
-                return;
+                chunk.Stats?.Assume(line.Chunks.Count);
+                chunk.Compressed = false;
+                chunk.Settled = false;
+                chunk.Again = false;
+                line.Chunks.Add(chunk);
             }
         }
 
@@ -798,29 +843,22 @@ public sealed partial class VortexFileWriter
     /// <summary>
     /// Compresses <paramref name="chunk"/> of a column that is not shredded, under what its ingest knew of it: its zstd frames
     /// watched for its trial, and compressed beside it as items of a piece of the writer's crew when the column's last trial priced
-    /// zstd on its values, the item that ends last then writing the column (<see cref="WriteFramed"/>). The column's next
-    /// emission is offered once this one ended, whatever became of it.
+    /// zstd on its values, the item that ends last then writing the column (<see cref="WriteFramed"/>).
     /// </summary>
     private void CompressColumn(ColumnEmission chunk)
     {
         CompressionLane? lane = null;
         bool apart = false;
+        bool written = false;
         try
         {
             lane = CompressionLane.Take(this);
-            CanonicalArena rows = chunk.Arena!;
-            lane.Encodings.Reset(chunk.Known.AsSpan(0, chunk.KnownCount));
-            int local = lane.Arena.ReferenceFrom(rows, chunk.Node);
-            if (_mayShareChildren)
-            {
-                local = ChunkCompactor.Compact(lane.Arena, local);
-            }
-
-            lane.Blobs.ColumnLevel = ZstdLevelOf(chunk.Field);
-            ZstdPlan.Ahead? frames = Codes(chunk.Field)
-                ? null
-                : (_emissionFrames ??= new ZstdPlan.Ahead?[_fieldCount])[chunk.Field] ??= new ZstdPlan.Ahead();
-            int items = frames?.Plan(rows, chunk.Node, _rowBlock, LevelOf(chunk.Field), chunk.Inline ? 1 : _lanes) ?? 0;
+            int local = Bring(chunk, lane);
+            ZstdPlan.Ahead frames = chunk.Framed;
+            frames.Reached = _framesReached is { } reached && Volatile.Read(ref reached[chunk.Field]);
+            int items = Codes(chunk.Field)
+                ? 0
+                : frames.Plan(chunk.Arena!, chunk.Node, _rowBlock, LevelOf(chunk.Field), chunk.Inline ? 1 : _lanes);
             if (items > 0)
             {
                 chunk.Lane = lane;
@@ -835,15 +873,30 @@ public sealed partial class VortexFileWriter
                 return;
             }
 
-            WriteColumn(chunk, lane, local);
+            WriteColumn(chunk, lane, local, frames);
+            written = true;
         }
         finally
         {
             if (!apart)
             {
-                EndColumn(chunk, lane);
+                EndColumn(chunk, lane, written);
             }
         }
+    }
+
+    /// <summary>Records of <paramref name="chunk"/>'s rows in <paramref name="lane"/>, made ready to write a column: their node in its arena.</summary>
+    private int Bring(ColumnEmission chunk, CompressionLane lane)
+    {
+        lane.Encodings.Reset(chunk.Known.AsSpan(0, chunk.KnownCount));
+        int local = lane.Arena.ReferenceFrom(chunk.Arena!, chunk.Node);
+        if (_mayShareChildren)
+        {
+            local = ChunkCompactor.Compact(lane.Arena, local);
+        }
+
+        lane.Blobs.ColumnLevel = ZstdLevelOf(chunk.Field);
+        return local;
     }
 
     /// <summary>Writes <paramref name="chunk"/>'s column once its frames' items ended, in the lane its unit prepared; nothing more when one failed.</summary>
@@ -851,16 +904,18 @@ public sealed partial class VortexFileWriter
     {
         CompressionLane lane = chunk.Lane!;
         chunk.Lane = null;
+        bool written = false;
         try
         {
             if (!Volatile.Read(ref chunk.FramesFailed))
             {
-                WriteColumn(chunk, lane, chunk.Local);
+                WriteColumn(chunk, lane, chunk.Local, chunk.Framed);
+                written = true;
             }
         }
         finally
         {
-            EndColumn(chunk, lane);
+            EndColumn(chunk, lane, written);
         }
 
         // The column ended, what failed a frame fails the piece, as the item that failed threw it before.
@@ -870,20 +925,28 @@ public sealed partial class VortexFileWriter
         }
     }
 
-    /// <summary>Writes <paramref name="chunk"/>'s column, node <paramref name="local"/> of <paramref name="lane"/>'s arena, into its blob.</summary>
-    private void WriteColumn(ColumnEmission chunk, CompressionLane lane, int local)
+    /// <summary>
+    /// Writes <paramref name="chunk"/>'s column, node <paramref name="local"/> of <paramref name="lane"/>'s arena, into its
+    /// blob, its trial taking <paramref name="frames"/> when they are what it prices; null to compress them there.
+    /// </summary>
+    private void WriteColumn(ColumnEmission chunk, CompressionLane lane, int local, ZstdPlan.Ahead? frames)
     {
         // A column of an object dictionary's codes gathered its codes, which the statistics of its values do not describe.
         ChunkStats stats = chunk.Stats is { } frozen && !Codes(chunk.Field) ? new ChunkStats(frozen, this, keeps: !chunk.Measures) : default;
-        ZstdPlan.Ahead? frames = _emissionFrames?[chunk.Field];
         lane.Blobs.Ahead = frames;
         try
         {
             chunk.Blob = ArrayBlobWriter.Write(lane.Blobs, lane.Arena, local, lane.Encodings, _compress, stats);
             NoteFresh(chunk, lane);
-            if (frames is { Taken: true })
+            if (frames is not null)
             {
-                Interlocked.Increment(ref _columnChunksFramedAhead);
+                if (frames.Taken)
+                {
+                    Interlocked.Increment(ref _columnChunksFramedAhead);
+                }
+
+                bool[] reached = _framesReached ?? Interlocked.CompareExchange(ref _framesReached, new bool[_fieldCount], null) ?? _framesReached;
+                Volatile.Write(ref reached[chunk.Field], frames.Reached);
             }
         }
         finally
@@ -892,26 +955,103 @@ public sealed partial class VortexFileWriter
         }
     }
 
-    /// <summary>Lets go of what <paramref name="chunk"/>'s column held to compress, then offers the column's next emission.</summary>
-    private void EndColumn(ColumnEmission chunk, CompressionLane? lane)
+    /// <summary>
+    /// Lets go of what <paramref name="chunk"/>'s column held to compress. Its rows go with it, or, written under a plan it
+    /// assumed, once that plan is settled, as those of the column's chunks after it that waited for it are.
+    /// </summary>
+    private void EndColumn(ColumnEmission chunk, CompressionLane? lane, bool written)
     {
-        try
+        if (lane is not null)
         {
-            if (lane is not null)
+            lane.Blobs.ColumnLevel = 0;
+            lane.Give();
+        }
+
+        chunk.Framed.Finish();
+        if (chunk.Inline || !written)
+        {
+            // Failed, it stays first of its column's line, and nothing after it is settled: the writer is given up.
+            Release(chunk);
+            return;
+        }
+
+        PlanLine line = _planLines![chunk.Field]!;
+        lock (line)
+        {
+            chunk.Compressed = true;
+            SettlePlans(line);
+        }
+    }
+
+    /// <summary>
+    /// Settles the plans of the chunks of <paramref name="line"/>, its lock held, from the first and in their order, up to one
+    /// still compressing: a chunk that read of the column's memory what it assumed notes there what it was written as, and
+    /// its rows go; one that did not is compressed again by the writer's flow, and what follows it waits.
+    /// </summary>
+    private void SettlePlans(PlanLine line)
+    {
+        while (line.Chunks is [{ Compressed: true, Again: false } first, ..])
+        {
+            if (first.Stats is { } stats)
             {
-                lane.Blobs.ColumnLevel = 0;
-                lane.Give();
+                if (!stats.Holds())
+                {
+                    first.Again = true;
+                    return;
+                }
+
+                stats.Settle();
             }
 
-            _emissionFrames?[chunk.Field]?.Finish();
+            line.Chunks.RemoveAt(0);
+            first.Settled = true;
+            Release(first);
+        }
+    }
+
+    /// <summary>
+    /// Compresses <paramref name="chunk"/>, ended, again when what it assumed of its column's memory of its plans is not what
+    /// the chunk before left, on the writer's flow and under the memory itself: every chunk before it is settled. Nothing
+    /// when its plan is settled, nor when one before it failed, the writer being given up.
+    /// </summary>
+    private void CompressAgain(ColumnEmission chunk)
+    {
+        PlanLine line = _planLines![chunk.Field]!;
+        lock (line)
+        {
+            if (chunk.Settled || !chunk.Again)
+            {
+                return;
+            }
+        }
+
+        chunk.Blob.Dispose();
+        chunk.Blob = default;
+        chunk.FreshCount = 0;
+        chunk.Stats!.Forget();
+        ColumnChunksAgain++;
+        CompressionLane lane = CompressionLane.Take(this);
+        try
+        {
+            WriteColumn(chunk, lane, Bring(chunk, lane), frames: null);
+        }
+        catch
+        {
             Release(chunk);
+            throw;
         }
         finally
         {
-            if (Interlocked.Exchange(ref chunk.Then, ChainEnded) is { } then)
-            {
-                then.Offer(Crew);
-            }
+            lane.Blobs.ColumnLevel = 0;
+            lane.Give();
+        }
+
+        lock (line)
+        {
+            line.Chunks.RemoveAt(0);
+            chunk.Settled = true;
+            Release(chunk);
+            SettlePlans(line);
         }
     }
 
@@ -1008,28 +1148,31 @@ public sealed partial class VortexFileWriter
                 await chunk.RunOrWaitAsync(Crew).ConfigureAwait(false);
             }
 
-            if (chunk.Piece is not { } piece)
+            if (chunk.Piece is { } piece)
             {
-                return;
+                try
+                {
+                    await piece.ConfigureAwait(false);
+                }
+                catch
+                {
+                    DropPiece(chunk);
+                    throw;
+                }
+
+                if (chunk.Shredding is not null)
+                {
+                    Graft(chunk);
+                }
+                else
+                {
+                    DropPiece(chunk);
+                }
             }
 
-            try
+            if (_shredding?[chunk.Field] is null && !chunk.Inline)
             {
-                await piece.ConfigureAwait(false);
-            }
-            catch
-            {
-                DropPiece(chunk);
-                throw;
-            }
-
-            if (chunk.Shredding is not null)
-            {
-                Graft(chunk);
-            }
-            else
-            {
-                DropPiece(chunk);
+                CompressAgain(chunk);
             }
         }
         finally
@@ -1082,7 +1225,6 @@ public sealed partial class VortexFileWriter
     {
         for (int field = 0; _emissions is not null && field < _emissions.Length; field++)
         {
-            // By index: an emission that ends offers its column's next one, and takes none off the list.
             for (int i = 0; _emissions[field] is { } chunks && i < chunks.Count; i++)
             {
                 await EmittedAsync(chunks[i]).ConfigureAwait(false);
@@ -1224,17 +1366,26 @@ public sealed partial class VortexFileWriter
             _columns[field].Land(stats);
         }
 
-        if (_lastEmission?[field] == chunk)
-        {
-            _lastEmission[field] = null;
-        }
-
         Spare(chunk);
     }
 
-    /// <summary>Writes every column's chunks in emission, in the columns' order.</summary>
+    /// <summary>
+    /// Writes every column's chunks in emission: those of the columns chunked with the file chunk by chunk, as the ones before
+    /// them were, then those of the columns that gather, in the columns' order.
+    /// </summary>
     private async ValueTask LandEmissionsAsync(CancellationToken cancellationToken)
     {
+        for (int keep = ChunkDepth - 1; _emissions is not null && keep >= 0; keep--)
+        {
+            for (int field = 0; field < _emissions.Length; field++)
+            {
+                if (_gathering?[field] is null)
+                {
+                    await LandEmissionsAsync(field, cancellationToken, keep).ConfigureAwait(false);
+                }
+            }
+        }
+
         for (int field = 0; _emissions is not null && field < _emissions.Length; field++)
         {
             await LandEmissionsAsync(field, cancellationToken).ConfigureAwait(false);
@@ -1251,7 +1402,6 @@ public sealed partial class VortexFileWriter
                 continue;
             }
 
-            // Oldest first: a column's emission offers the one after it as it ends.
             foreach (ColumnEmission chunk in chunks)
             {
                 try
@@ -1274,9 +1424,9 @@ public sealed partial class VortexFileWriter
             chunks.Clear();
         }
 
-        if (_lastEmission is { } last)
+        foreach (PlanLine? line in _planLines ?? [])
         {
-            Array.Clear(last);
+            line?.Chunks.Clear();
         }
     }
 }

@@ -139,9 +139,11 @@ internal readonly partial struct ZstdPlan
         private int _level;
         private bool _planned;
 
-        // Whether a trial priced zstd on the planned values, on several frames' worth: the column's next chunk is
-        // compressed ahead.
-        private bool _reached;
+        /// <summary>
+        /// Whether a trial priced zstd on the planned values, on several frames' worth: the column's next chunk is compressed
+        /// ahead, by these or by the frames its owner hands the answer to.
+        /// </summary>
+        internal bool Reached { get; set; }
 
         /// <summary>Whether the frames of the chunk are compressed ahead: the trial reads them once every item has run.</summary>
         internal bool Ready { get; private set; }
@@ -168,8 +170,8 @@ internal readonly partial struct ZstdPlan
         /// <returns>The items to run, <see cref="Items"/>; 0 when the frames are not compressed ahead.</returns>
         internal int Plan(CanonicalArena chunk, int node, int frameRows, int level, int lanes)
         {
-            bool wanted = _reached;
-            _reached = false;
+            bool wanted = Reached;
+            Reached = false;
             Finish();
             CanonicalNode values = chunk.GetNode(node);
             int width;
@@ -279,7 +281,7 @@ internal readonly partial struct ZstdPlan
         /// Notes a trial pricing zstd on the planned values, a stream of <paramref name="streamBytes"/> bytes in
         /// <paramref name="blocks"/> frames: enough of them, and the column's next chunk is compressed ahead.
         /// </summary>
-        internal void Note(long streamBytes, int blocks) => _reached |= streamBytes >= AheadBytes && blocks > 1;
+        internal void Note(long streamBytes, int blocks) => Reached |= streamBytes >= AheadBytes && blocks > 1;
 
         /// <summary>Compresses the frames of item <paramref name="item"/>, a run of <see cref="BlockCount"/> cut in <see cref="Items"/>, on the calling thread.</summary>
         internal void Run(int item)
@@ -349,7 +351,7 @@ internal readonly partial struct ZstdPlan
         internal void Forget()
         {
             Finish();
-            _reached = false;
+            Reached = false;
         }
 
         private static nint Address(ReadOnlySpan<byte> span) => (nint)Unsafe.AsPointer(ref MemoryMarshal.GetReference(span));

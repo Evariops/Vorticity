@@ -185,9 +185,12 @@ internal sealed class ProjectionQuery : ResultQuery
 
     internal override IAsyncEnumerator<RecordBatch> BatchesAsync(CancellationToken cancellationToken) => new ProjectedBatches(this, cancellationToken);
 
-    /// <summary>The projected rows, read under <paramref name="memory"/>, the question's that sorts them, when one is given.</summary>
-    internal override IAsyncEnumerator<RecordBatch> BatchesAsync(Aggregating.QueryMemory? memory, CancellationToken cancellationToken) =>
-        new ProjectedBatches(this, cancellationToken, memory);
+    /// <summary>
+    /// The projected rows, read under <paramref name="memory"/>, the question's that sorts them, when one is given; and handed
+    /// over to <paramref name="handover"/>'s consumer when every column of them lies in the source's own batch.
+    /// </summary>
+    internal override IAsyncEnumerator<RecordBatch> BatchesAsync(Aggregating.QueryMemory? memory, BatchHandover? handover, CancellationToken cancellationToken) =>
+        new ProjectedBatches(this, cancellationToken, memory, Array.TrueForAll(Columns, column => column is ReadColumn) ? handover : null);
 
     internal override ValueTask<ScanPlan> ExplainAsync(bool analyze, CancellationToken cancellationToken) =>
         Host.Source.PlanAsync(SourceSpec(keepEncodings: true, out _), analyze, cancellationToken);
@@ -299,12 +302,14 @@ internal sealed class ProjectedBatches : IAsyncEnumerator<RecordBatch>
     private bool _begun;
     private bool _ended;
 
-    internal ProjectedBatches(ProjectionQuery query, CancellationToken cancellationToken, Aggregating.QueryMemory? memory = null)
+    internal ProjectedBatches(
+        ProjectionQuery query, CancellationToken cancellationToken, Aggregating.QueryMemory? memory = null, BatchHandover? handover = null)
     {
         _query = query;
         _cancellationToken = cancellationToken;
         ScanSpec spec = query.SourceSpec(keepEncodings: true, out bool narrowed);
-        _spec = memory is null ? spec : spec.Under(memory);
+        spec = memory is null ? spec : spec.Under(memory);
+        _spec = handover is null ? spec : spec with { Handover = handover };
         _skip = narrowed ? 0 : query.Skip;
         _end = narrowed || query.Take == long.MaxValue ? long.MaxValue : query.Skip + query.Take;
         _dtype = VortexTypes.ToDType(query.Schema, new DTypeArena());
@@ -322,7 +327,7 @@ internal sealed class ProjectedBatches : IAsyncEnumerator<RecordBatch>
             ScanSource source = _query.Host.Source;
 
             // A window of an order the source reads cheaper late: the places of its rows first, then those rows (spec G, 2).
-            _inner = _spec.OrderPath is { } order && _end != long.MaxValue && source.Rows.ReadsTopLate(new ColumnFieldExpr(order))
+            _inner = _spec.OrderPath is { } order && _end != long.MaxValue && source.Rows.ReadsTopLate(new ColumnFieldExpr(order), _spec.Descending, _end)
                 ? TopRows.BatchesAsync(source, _spec, _end, _query.Counters, _cancellationToken).GetAsyncEnumerator(_cancellationToken)
                 : source.Rows.BatchesAsync(_spec, _query.Counters).GetAsyncEnumerator(_cancellationToken);
         }

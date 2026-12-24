@@ -167,31 +167,14 @@ internal sealed partial class DatasetScanBuilder
             Account = _account ?? QueryMemoryBudget.Process.Account,
         };
         RecordBatch? view = null;
+        using MergedBatches batches = new MergedBatches(merge, merge.Account, _options.BatchRows, drop ? Shown : null);
         await using (merge.ConfigureAwait(false))
         {
             try
             {
-                while (await merge.MoveNextAsync().ConfigureAwait(false))
+                while (await batches.MoveNextAsync().ConfigureAwait(false))
                 {
-                    RecordBatch run = merge.Current;
-                    long firstRow = merge.CurrentFirstRow;
-                    if (!drop)
-                    {
-                        yield return InDataset(run, firstRow, ref view);
-                        continue;
-                    }
-
-                    kept ??= ScanProjection.Parse(run.DType, PathsOf(mask, _version.Schema.DType));
-                    schemas ??= new ProjectedSchemas();
-                    RecordBatch projected = run.Project(kept.Value, schemas);
-                    try
-                    {
-                        yield return InDataset(projected, firstRow, ref view);
-                    }
-                    finally
-                    {
-                        projected.Dispose();
-                    }
+                    yield return InDataset(batches.Current, batches.FirstRow, ref view);
                 }
             }
             finally
@@ -204,6 +187,14 @@ internal sealed partial class DatasetScanBuilder
                     }
                 }
             }
+        }
+
+        // An input's batch without the key's columns the caller did not ask for.
+        RecordBatch Shown(RecordBatch batch)
+        {
+            kept ??= ScanProjection.Parse(batch.DType, PathsOf(mask, _version.Schema.DType));
+            schemas ??= new ProjectedSchemas();
+            return batch.Project(kept.Value, schemas);
         }
     }
 

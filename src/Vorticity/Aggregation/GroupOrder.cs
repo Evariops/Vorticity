@@ -101,7 +101,13 @@ internal abstract class ColumnOrder
     internal virtual bool TryKeys(Span<ulong> into) => false;
 
     /// <summary>
-    /// Whether the keys of <see cref="TryKeys"/> leave the nulls out, a null's key whatever its slot holds: the sort then
+    /// <see cref="TryKeys(Span{ulong})"/>, or, of an order of texts, their ranks (<see cref="TextRanks"/>), sorted in blocks
+    /// <paramref name="memory"/> grants; false when it does not.
+    /// </summary>
+    internal virtual bool TryKeys(Span<ulong> into, QueryMemory? memory, CancellationToken cancellationToken) => TryKeys(into);
+
+    /// <summary>
+    /// Whether the keys of <see cref="TryKeys(Span{ulong})"/> leave the nulls out, a null's key whatever its slot holds: the sort then
     /// moves the nulls after the values in a stable pass of their own, once the keys have ranked the values.
     /// </summary>
     internal virtual bool KeysLeaveNulls => false;
@@ -198,6 +204,11 @@ internal abstract class ColumnOrder
 
         internal override bool TryKeys(Span<ulong> into) => !descending && keys.TryOrderKeys(groups.AsSpan(0, into.Length), component, into);
 
+        internal override bool TryKeys(Span<ulong> into, QueryMemory? memory, CancellationToken cancellationToken) =>
+            keys.Texts(component)
+                ? TextRanks.TryRank(new KeyTexts(keys, groups, component), into, descending, memory, cancellationToken)
+                : TryKeys(into);
+
         internal override void Release()
         {
             if (owns)
@@ -272,7 +283,7 @@ internal abstract class ColumnOrder
     protected bool Nullable => _validity.Length > 0;
 
     /// <summary>
-    /// The keys of <see cref="TryKeys"/> from the ascending keys of the positions' values, <paramref name="bits"/> wide, that
+    /// The keys of <see cref="TryKeys(Span{ulong})"/> from the ascending keys of the positions' values, <paramref name="bits"/> wide, that
     /// <paramref name="into"/> holds: the bits turned for a descending order. The nulls' keys are left as they are, the
     /// order's keys leaving them out (<see cref="KeysLeaveNulls"/>).
     /// </summary>
@@ -457,6 +468,26 @@ internal abstract class ColumnOrder
         protected override int CompareValuesAcross(int a, ColumnOrder other, int b) => Value(a).SequenceCompareTo(((FixedBytesOrder)other).Value(b));
 
         private ReadOnlySpan<byte> Value(int position) => values.Span.Slice(position * size, size);
+
+        internal override bool TryKeys(Span<ulong> into, QueryMemory? memory, CancellationToken cancellationToken) =>
+            TextRanks.TryRank(new Texts(this, values.Span, size), into, _descending, memory, cancellationToken);
+
+        private readonly ref struct Texts(ColumnOrder order, ReadOnlySpan<byte> values, int size) : ITexts
+        {
+            private readonly ReadOnlySpan<byte> _values = values;
+
+            public bool Present(int position) => order.Present(position);
+
+            public ReadOnlySpan<byte> Text(int position, Span<byte> buffer) => _values.Slice(position * size, size);
+        }
+    }
+
+    /// <summary>The texts of component <c>component</c> of the keys of <c>groups</c>, by position.</summary>
+    private readonly struct KeyTexts(GroupKeys keys, Block<int> groups, int component) : ITexts
+    {
+        public bool Present(int position) => !keys.IsNullKey(groups[position], component);
+
+        public ReadOnlySpan<byte> Text(int position, Span<byte> buffer) => keys.TextOf(groups[position], component, buffer);
     }
 
     /// <summary>Text and binary bytewise, the block resolved once: its views and its data buffers, read at each comparison.</summary>
@@ -488,6 +519,18 @@ internal abstract class ColumnOrder
         protected override int CompareValuesAcross(int a, ColumnOrder other, int b) => Block()[a].SequenceCompareTo(((BytesOrder)other).Block()[b]);
 
         private BytesBlock Block() => BytesBlock.Over(_arena, _views.Span, _dataStart, _dataCount, _length);
+
+        internal override bool TryKeys(Span<ulong> into, QueryMemory? memory, CancellationToken cancellationToken) =>
+            TextRanks.TryRank(new Texts(this, Block()), into, _descending, memory, cancellationToken);
+
+        private readonly ref struct Texts(ColumnOrder order, BytesBlock block) : ITexts
+        {
+            private readonly BytesBlock _block = block;
+
+            public bool Present(int position) => order.Present(position);
+
+            public ReadOnlySpan<byte> Text(int position, Span<byte> buffer) => _block[position];
+        }
     }
 }
 
@@ -746,7 +789,8 @@ internal static class GroupSort
 
     /// <summary>
     /// Orders <paramref name="positions"/>, which hold every position from 0 to <paramref name="count"/>, by the chain
-    /// <paramref name="orders"/> when each of them keys its positions (<see cref="ColumnOrder.TryKeys"/>): a radix sort,
+    /// <paramref name="orders"/> when each of them keys its positions
+    /// (<see cref="ColumnOrder.TryKeys(Span{ulong}, QueryMemory?, CancellationToken)"/>): a radix sort,
     /// stable, by the last order's keys first and the first's last, a pass for each byte of a key that differs among the
     /// positions. False, the positions in their first order again, when an order gives no keys, or when the query's budget
     /// does not grant the keys and a second array of positions, twelve bytes a group where comparisons take four: the
@@ -786,7 +830,7 @@ internal static class GroupSort
                 cancellationToken.ThrowIfCancellationRequested();
                 Span<ulong> keyed = keys.AsSpan(0, count);
                 ColumnOrder order = orders[o];
-                if (!order.TryKeys(keyed))
+                if (!order.TryKeys(keyed, memory, cancellationToken))
                 {
                     // The positions back in their first order, which every order before kept them in.
                     for (int i = 0; i < count; i++)
@@ -804,12 +848,16 @@ internal static class GroupSort
                     continue;
                 }
 
-                // The bytes the keys differ in: a pass for each, the others the same for every key.
+                // The bytes the keys differ in: a pass for each, the others the same for every key. None when the positions are
+                // in the order of these keys already, groups numbered by value, which a stable sort leaves as they are.
                 ulong first = keyed[0];
                 ulong differ = 0;
-                foreach (ulong key in keyed)
+                if (!Ascend(keyed, from, present < count ? order : null))
                 {
-                    differ |= key ^ first;
+                    foreach (ulong key in keyed)
+                    {
+                        differ |= key ^ first;
+                    }
                 }
 
                 int digits = 0;
@@ -878,6 +926,33 @@ internal static class GroupSort
             Blocks.Return(memory, keys);
             Blocks.Return(memory, spare);
         }
+    }
+
+    /// <summary>
+    /// Whether the keys of <paramref name="positions"/>, one after the other, never fall, the nulls of
+    /// <paramref name="nulls"/>, an order that holds some, left out: told at the first that does.
+    /// </summary>
+    private static bool Ascend(ReadOnlySpan<ulong> keys, Block<int> positions, ColumnOrder? nulls)
+    {
+        ulong last = 0;
+        for (int i = 0; i < keys.Length; i++)
+        {
+            int position = positions[i];
+            ulong key = keys[position];
+            if (nulls is not null && !nulls.Present(position))
+            {
+                continue;
+            }
+
+            if (key < last)
+            {
+                return false;
+            }
+
+            last = key;
+        }
+
+        return true;
     }
 
     private static void Merge(Block<int> from, int start, int middle, int end, Block<int> into, ChainOrder order)

@@ -279,12 +279,31 @@ public sealed partial class VortexFileWriter
     {
         ArgumentNullException.ThrowIfNull(scan);
         ThrowIfDone();
-        Scan<TRecord>.AsyncEnumerator batches = scan.GetAsyncEnumerator(cancellationToken);
+        LentBatches? lent = KeepsBatches();
+        Scan<TRecord>.AsyncEnumerator batches = scan.Enumerate(lent?.Handover, cancellationToken);
         await using (batches.ConfigureAwait(false))
         {
-            while (await batches.MoveNextAsync().ConfigureAwait(false))
+            try
             {
-                await WriteAsync(batches.Current, cancellationToken).ConfigureAwait(false);
+                while (await batches.MoveNextAsync().ConfigureAwait(false))
+                {
+                    lent?.Take(batches.Batch);
+                    try
+                    {
+                        await WriteAsync(batches.Current, cancellationToken).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        lent?.Written();
+                    }
+                }
+            }
+            finally
+            {
+                if (lent is not null)
+                {
+                    await lent.EndAsync().ConfigureAwait(false);
+                }
             }
         }
     }
@@ -298,12 +317,31 @@ public sealed partial class VortexFileWriter
     {
         ArgumentNullException.ThrowIfNull(scan);
         ThrowIfDone();
-        Scan.AsyncEnumerator batches = scan.GetAsyncEnumerator(cancellationToken);
+        LentBatches? lent = KeepsBatches();
+        Scan.AsyncEnumerator batches = scan.Enumerate(lent?.Handover, cancellationToken);
         await using (batches.ConfigureAwait(false))
         {
-            while (await batches.MoveNextAsync().ConfigureAwait(false))
+            try
             {
-                await WriteAsync(batches.Current, cancellationToken).ConfigureAwait(false);
+                while (await batches.MoveNextAsync().ConfigureAwait(false))
+                {
+                    lent?.Take(batches.Batch);
+                    try
+                    {
+                        await WriteAsync(batches.Current, cancellationToken).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        lent?.Written();
+                    }
+                }
+            }
+            finally
+            {
+                if (lent is not null)
+                {
+                    await lent.EndAsync().ConfigureAwait(false);
+                }
             }
         }
     }
@@ -785,7 +823,10 @@ public sealed partial class VortexFileWriter
         }
     }
 
-    /// <summary>Writes a batch laid out in the scratch arena, which is reset once the rows are taken.</summary>
+    /// <summary>
+    /// Writes a batch laid out in the scratch arena, which is reset once the rows are taken, or, for a batch the writer
+    /// keeps, once nothing reads them (<see cref="LentBatches"/>).
+    /// </summary>
     private async ValueTask PassAsync(CanonicalArena scratch, int root, CancellationToken cancellationToken)
     {
         try
@@ -794,7 +835,10 @@ public sealed partial class VortexFileWriter
         }
         finally
         {
-            scratch.Reset();
+            if (_lent is null)
+            {
+                scratch.Reset();
+            }
         }
     }
 

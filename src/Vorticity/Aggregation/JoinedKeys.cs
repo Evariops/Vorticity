@@ -41,6 +41,31 @@ internal sealed class JoinedKeys : GroupKeys
         return _parts[left].CompareKeys(_parts[right], a - _offsets[left], b - _offsets[right], component);
     }
 
+    internal override bool IsNullKey(int group, int component)
+    {
+        int part = JoinedParts.PartOf(_offsets, group);
+        return _parts[part].IsNullKey(group - _offsets[part], component);
+    }
+
+    internal override bool Texts(int component)
+    {
+        foreach (GroupKeys part in _parts)
+        {
+            if (!part.Texts(component))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    internal override ReadOnlySpan<byte> TextOf(int group, int component, Span<byte> buffer)
+    {
+        int part = JoinedParts.PartOf(_offsets, group);
+        return _parts[part].TextOf(group - _offsets[part], component, buffer);
+    }
+
     /// <summary>Each part's keys, a run of its groups at a time: the groups of a sort's positions come in their parts' order.</summary>
     internal override bool TryOrderKeys(ReadOnlySpan<int> groups, int component, Span<ulong> into)
     {

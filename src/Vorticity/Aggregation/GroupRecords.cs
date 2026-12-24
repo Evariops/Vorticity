@@ -2,6 +2,8 @@ using System;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using Vorticity.Buffers;
 
 namespace Vorticity.Aggregating;
@@ -153,17 +155,42 @@ internal sealed class GroupRecords
     internal void Keep(ReadOnlySpan<int> groups)
     {
         int stride = _layout.Stride;
-        Span<ulong> words = _words.AsSpan(_base);
-        for (int i = 0; i < groups.Length; i++)
+        Span<ulong> words = _words.AsSpan(_base, _groups * stride);
+        switch (stride)
         {
-            if (groups[i] != i)
-            {
-                words.Slice(groups[i] * stride, stride).CopyTo(words.Slice(i * stride, stride));
-            }
+            case 1:
+                Keep(words, groups);
+                break;
+            case 2:
+                Keep(MemoryMarshal.Cast<ulong, Vector128<ulong>>(words), groups);
+                break;
+            case 4:
+                Keep(MemoryMarshal.Cast<ulong, Vector256<ulong>>(words), groups);
+                break;
+            default:
+                for (int i = 0; i < groups.Length; i++)
+                {
+                    if (groups[i] != i)
+                    {
+                        words.Slice(groups[i] * stride, stride).CopyTo(words.Slice(i * stride, stride));
+                    }
+                }
+
+                break;
         }
 
         // The groups past them are seeded again when they are made.
         _groups = groups.Length;
+    }
+
+    /// <summary>The records of one, two or four words, each moved by a load and a store: a call a record cost more than its copy.</summary>
+    private static void Keep<TRecord>(Span<TRecord> records, ReadOnlySpan<int> groups)
+        where TRecord : unmanaged
+    {
+        for (int i = 0; i < groups.Length; i++)
+        {
+            records[i] = records[groups[i]];
+        }
     }
 
     /// <summary>
@@ -192,6 +219,33 @@ internal sealed class GroupRecords
         if (!viewed)
         {
             _account.Return(held);
+        }
+    }
+
+    /// <summary>
+    /// Asks the caches for the records of <paramref name="groups"/>, which a pass over them reads next: as many misses in
+    /// flight as the core holds, where a pass that folds a value into a state of several words waits on a few rows' at once.
+    /// </summary>
+    internal unsafe void Fetch(ReadOnlySpan<int> groups)
+    {
+        if (!Sse.IsSupported)
+        {
+            return;
+        }
+
+        nint stride = _layout.Stride * sizeof(ulong);
+        fixed (ulong* words = _words)
+        {
+            byte* records = (byte*)(words + _base);
+            foreach (int group in groups)
+            {
+                byte* record = records + (group * stride);
+                Sse.Prefetch0(record);
+                for (nint line = Line; line < stride; line += Line)
+                {
+                    Sse.Prefetch0(record + line);
+                }
+            }
         }
     }
 

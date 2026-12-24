@@ -144,13 +144,13 @@ internal readonly struct ChunkStats
     }
 
     /// <summary>The column's memory of its last chunk, or none; none for a dry cursor, which prices in full.</summary>
-    internal ColumnWriter.PlanMemory? Memory => _dry ? null : _column?.Memory;
+    internal ColumnWriter.PlanMemory? Memory => _dry ? null : _frozen is { } frozen ? frozen.Memory : _column?.Memory;
 
     /// <summary>
     /// The column whose dictionary and run-end values the trials remember
     /// (<see cref="ColumnWriter.ValuesHeldByZstd"/>), or none; none for a dry cursor, which prices in full.
     /// </summary>
-    internal ColumnWriter? ValuesOwner => _dry ? null : _column;
+    internal IValuesMemory? ValuesOwner => _dry ? null : _frozen is { } frozen ? frozen : _column;
 
     /// <summary>Whether the file asks for its columns priced by their bytes alone.</summary>
     internal bool SizeFirst => _ledger is { SizeFirst: true };
@@ -158,10 +158,18 @@ internal readonly struct ChunkStats
     /// <summary>Tells the column its bit-packing was priced from the ingested widths.</summary>
     internal void NoteWidthsServed()
     {
-        if (!_dry)
+        if (_dry)
         {
-            _column?.NoteWidthsServed();
+            return;
         }
+
+        if (_frozen is { } frozen)
+        {
+            frozen.NoteWidthsServed();
+            return;
+        }
+
+        _column?.NoteWidthsServed();
     }
 
     /// <summary>
@@ -225,7 +233,11 @@ internal readonly struct ChunkStats
             ChunkSnapshot? elementsOf = _ledger is { ElementsServe: false } || frozen.ChildCount != 1 ? null : frozen.Children[0];
             if (elementsOf is null || elementsOf.Stats.Scattered || elementsOf.Stats.Rows != elements)
             {
-                _ledger?.ElementsUnserved();
+                if (_ledger is { } ledger)
+                {
+                    frozen.ElementsUnserved(ledger);
+                }
+
                 return default;
             }
 

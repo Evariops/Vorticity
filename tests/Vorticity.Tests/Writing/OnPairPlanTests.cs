@@ -17,7 +17,7 @@ namespace Vorticity.Tests.Writing;
 
 public sealed class OnPairPlanTests
 {
-    public static TheoryData<string> Corpora() => ["urls", "paths", "short", "diverse", "edges"];
+    public static TheoryData<string> Corpora() => ["urls", "paths", "short", "diverse", "edges", "words", "zeros", "one"];
 
     [Theory]
     [MemberData(nameof(Corpora))]
@@ -126,6 +126,27 @@ public sealed class OnPairPlanTests
         Assert.Null(OnPairPlan.TryBuild(arena, node, values.Length * 3L));
     }
 
+    /// <summary>The halves the rows are cut in are encoded side by side: their codes together are held to the ceiling, no more and no less.</summary>
+    [Theory]
+    [InlineData("words")]
+    [InlineData("edges")]
+    [InlineData("one")]
+    public void ACeilingItJustMeetsIsMet(string corpus)
+    {
+        CanonicalArena arena = new CanonicalArena();
+        int node = Strings(arena, new DTypeArena(), Build(corpus));
+        OnPairPlan? free = OnPairPlan.TryBuild(arena, node, long.MaxValue);
+        Assert.NotNull(free);
+        OnPairPlan? held = OnPairPlan.TryBuild(arena, node, free.EncodedSize);
+        Assert.NotNull(held);
+        Assert.Equal(free.EncodedSize, held.EncodedSize);
+        Assert.True(free.Codes.SequenceEqual(held.Codes));
+        Assert.True(free.CodeOffsets.SequenceEqual(held.CodeOffsets));
+        Assert.Null(OnPairPlan.TryBuild(arena, node, free.EncodedSize - 1));
+        held.Release();
+        free.Release();
+    }
+
     private static void CheckDictionary(OnPairPlan plan)
     {
         ReadOnlySpan<int> offsets = plan.DictionaryOffsets;
@@ -164,9 +185,18 @@ public sealed class OnPairPlanTests
             "paths" => [.. Enumerable.Range(0, Rows).Select(i => (string?)$"/var/log/app/{services[i % 6]}/2024/{1 + (i % 12):D2}/part-{random.Next(100_000):D5}.log.gz")],
             "short" => [.. Enumerable.Range(0, Rows).Select(i => i % 7 == 0 ? null : (string?)$"FR-{i % 95:D2}")],
             "diverse" => [.. Enumerable.Range(0, Rows).Select(_ => (string?)Convert.ToBase64String(RandomBytes(random, 1 + random.Next(40))))],
+            // Tokens that share their first eight bytes, then their first twelve, and part past them.
+            "words" => [.. Enumerable.Range(0, Rows).Select(_ => (string?)string.Join(' ', Enumerable.Range(0, 1 + random.Next(9)).Select(_ => Words[random.Next(Words.Length)])))],
+
+            // Tokens alike but for the zeros they end with, which their words do not tell apart.
+            "zeros" => [.. Enumerable.Range(0, Rows).Select(_ => (string?)string.Concat(Enumerable.Range(0, random.Next(30)).Select(_ => random.Next(3) == 0 ? 'a' : '\0')))],
+            "one" => ["the only row there is, all of it in one half"],
             _ => [.. Edges()],
         };
     }
+
+    private static readonly string[] Words =
+        ["request", "requests", "requested", "completed", "complete", "timeout", "time", "upstream", "session", "connection", "connect", "retry", "after", "failed"];
 
     private static byte[] RandomBytes(Random random, int length)
     {

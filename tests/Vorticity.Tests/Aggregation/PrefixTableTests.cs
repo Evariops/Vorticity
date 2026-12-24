@@ -13,6 +13,9 @@ namespace Vorticity.Tests.Aggregation;
 /// </summary>
 public sealed class PrefixTableTests
 {
+    /// <summary>The blocks a table is made of: its nodes, their sums, the sums of the rows that end at them, the slots and the bytes.</summary>
+    private const int Blocks = 5;
+
     [Fact]
     public void PathsBuiltToShareTheLowBitsOfTheirHashSpreadTheTable()
     {
@@ -82,10 +85,10 @@ public sealed class PrefixTableTests
     [Fact]
     public void ARefusalWhileTheTableGrowsLeavesNothingCountedOnceItIsReleased()
     {
-        // The first ten takes are the new table's; every one after belongs to a growth, the nodes' arrays, the slots or the
-        // bytes, up to a table of 131 072 nodes.
+        // The first five takes are the new table's; every one after belongs to a growth, the nodes, their sums, the slots or
+        // the bytes, up to a table of 131 072 nodes: seven growths of four, and seven of the bytes.
         int refusals = 0;
-        for (int refuseAt = 11; refuseAt <= 100; refuseAt++)
+        for (int refuseAt = Blocks + 1; refuseAt <= 60; refuseAt++)
         {
             RefusingAccount account = new RefusingAccount(refuseAt);
             PrefixTable table = new PrefixTable(measures: 1, account);
@@ -102,13 +105,13 @@ public sealed class PrefixTableTests
             Assert.True(account.Held == 0, $"A refusal at take {refuseAt} left {account.Held} bytes counted once the table was released.");
         }
 
-        Assert.True(refusals > 60, $"Only {refusals} takes were refused while the table grew.");
+        Assert.True(refusals >= 7 * 4, $"Only {refusals} takes were refused while the table grew.");
     }
 
     [Fact]
     public void ATableAGrowthWasRefusedKeepsItsNodesAndGrowsOnceGranted()
     {
-        for (int refuseAt = 11; refuseAt <= 100; refuseAt++)
+        for (int refuseAt = Blocks + 1; refuseAt <= 60; refuseAt++)
         {
             RefusingAccount account = new RefusingAccount(refuseAt);
             PrefixTable table = new PrefixTable(measures: 1, account);
@@ -167,11 +170,63 @@ public sealed class PrefixTableTests
     [Fact]
     public void ARefusalWhileATableIsMadeLeavesNothingCounted()
     {
-        for (int refuseAt = 1; refuseAt <= 10; refuseAt++)
+        for (int refuseAt = 1; refuseAt <= Blocks; refuseAt++)
         {
             RefusingAccount account = new RefusingAccount(refuseAt);
             Assert.Throws<VortexMemoryException>(() => new PrefixTable(measures: 1, account));
             Assert.True(account.Held == 0, $"A refusal at take {refuseAt} left {account.Held} bytes counted by a table never made.");
+        }
+    }
+
+    /// <summary>
+    /// Two tables of one set of paths and more merged hold every path of either once, its rows those of both, whatever the
+    /// order each made them in; and a path's hash, known from its elements alone, finds the node its parent's gives.
+    /// </summary>
+    [Fact]
+    public void TablesMergedHoldThePathsOfBothUnderTheHashesTheirElementsGive()
+    {
+        PrefixTable left = new PrefixTable(measures: 1, memory: null);
+        PrefixTable right = new PrefixTable(measures: 1, memory: null);
+        try
+        {
+            Dictionary<(int, int), long> expected = [];
+            Fold(left, from: 0, to: 40_000, step: 1);
+            Fold(right, from: 60_000, to: 20_000, step: -1);
+            left.Merge(right);
+            Assert.Equal(1 + 60_000 / 100 + 1 + expected.Count, left.Count);
+            byte[] element = new byte[4];
+            foreach (((int first, int second), long rows) in expected)
+            {
+                BitConverter.TryWriteBytes(element, first);
+                ulong hash = PrefixTable.HashOf(0, element);
+                int parent = left.Find(0, element);
+                Assert.Equal(hash, left.PathHash(parent));
+                BitConverter.TryWriteBytes(element, second);
+                int node = left.Child(parent, PrefixTable.HashOf(hash, element), element);
+                Assert.Equal(node, left.Find(parent, element));
+                Assert.Equal(rows, left.EndingRows(node));
+                Assert.Equal((Int128)(rows * second), left.EndingSums(node)[0]);
+                Assert.True(left.Element(node).SequenceEqual(element));
+            }
+
+            void Fold(PrefixTable table, int from, int to, int step)
+            {
+                byte[] bytes = new byte[4];
+                for (int path = from; path != to + step; path += step)
+                {
+                    (int first, int second) = (path / 100, path % 100);
+                    BitConverter.TryWriteBytes(bytes, first);
+                    int parent = table.Child(0, bytes);
+                    BitConverter.TryWriteBytes(bytes, second);
+                    table.FoldEnding(table.Child(parent, bytes), [second]);
+                    expected[(first, second)] = expected.GetValueOrDefault((first, second)) + 1;
+                }
+            }
+        }
+        finally
+        {
+            left.Release();
+            right.Release();
         }
     }
 

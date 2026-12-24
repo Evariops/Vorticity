@@ -959,6 +959,12 @@ internal sealed class IndexWriter : IDisposable
     /// </summary>
     internal bool AsksNothing => !Asks(_policy) && !_keepsSheets;
 
+    /// <summary>
+    /// Whether an index may be given up for what its column or the file weighs: the policy asks for one. A column's sheet
+    /// is weighed against nothing.
+    /// </summary>
+    internal bool WeighsColumns => Asks(_policy);
+
     /// <summary>Whether a column keeps a sheet (<see cref="AddSheets"/>).</summary>
     private bool _keepsSheets;
 

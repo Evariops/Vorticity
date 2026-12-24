@@ -139,8 +139,11 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
     /// <summary>The pruning of row groups by the dictionaries of the filter's columns, or null when no part of it reads one alone.</summary>
     private readonly DictionaryPruning? _dictionaries;
 
-    /// <summary>The batches of the row group being read the page index leaves, or null when it rules none out.</summary>
+    /// <summary>The batches of the row group being read that the page index and the rows taken leave, or null when they rule none out.</summary>
     private BlockMask? _live;
+
+    /// <summary>The places of the rows the scan takes, ascending, or null for every row its filter keeps.</summary>
+    private readonly ReadOnlyMemory<long>? _take;
     private readonly SegmentRequestSet _offsets = new();
 
     /// <summary>Per reader, what decrypts its column's pages, made the first time a chunk of it is encrypted.</summary>
@@ -192,6 +195,7 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
     {
         _file = file;
         _rows = spec.Rows;
+        _take = spec.Take;
         _read = groups;
         _metrics = metrics;
         _cancellationToken = cancellationToken;
@@ -788,6 +792,7 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
             Array.Clear(read.Locations);
             live = _pruning is null ? null
                 : await PagePruning.LiveAsync(_pruning, _chosen, group.RowCount, _batchRows, _indexes, _metrics, cancellationToken, read.Locations).ConfigureAwait(false);
+            live = Taken(live, group);
             if (live is { LiveCount: 0 })
             {
                 _metrics.AddBlocksPruned(live.BlockCount);
@@ -870,6 +875,27 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
         ScanCounters.Note(_metrics, read.RunSlots.Count, bytes);
         read.Reading = _file.Reader.ReadManyAsync(read.Chunks, cancellationToken).AsTask();
         return true;
+    }
+
+    /// <summary>The batches of <paramref name="live"/>, of every batch when null, that hold a row the scan takes.</summary>
+    private BlockMask? Taken(BlockMask? live, in RowGroupEntry group)
+    {
+        if (_take is not { } take)
+        {
+            return live;
+        }
+
+        BlockMask taken = live ?? new BlockMask(group.RowCount, _batchRows);
+        for (int batch = taken.NextLive(0); batch < taken.BlockCount; batch = taken.NextLive(batch + 1))
+        {
+            RowRange rows = taken.BlockRange(batch);
+            if (!RowGroupPlan.Takes(take.Span, group.FirstRow + rows.Start, group.FirstRow + rows.End))
+            {
+                taken.Kill(batch);
+            }
+        }
+
+        return taken;
     }
 
     /// <summary>

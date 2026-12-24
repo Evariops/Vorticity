@@ -118,12 +118,12 @@ public sealed partial class DistinctValuesTests
     [Fact]
     public void ASlotOfOneGroupReservesTheValuesItsFirstRowsForetell()
     {
-        // 65 536 rows of a column of a million values: about 63 500 distinct, which foretell 865 000
-        // over two million rows. The set takes them at once, and grows no more.
+        // 65 536 rows of a column of a million values, too far apart for a bit each: about 63 500 distinct, which foretell
+        // 865 000 over two million rows. The set takes them at once, and grows no more.
         long[] column = new long[2_000_000];
         for (int row = 0; row < column.Length; row++)
         {
-            column[row] = (long)((((ulong)row * 0x9E37_79B9_7F4A_7C15UL) >> 20) % 1_000_000);
+            column[row] = (long)((((ulong)row * 0x9E37_79B9_7F4A_7C15UL) >> 20) % 1_000_000) * 7_919;
         }
 
         CanonicalArena arena = new CanonicalArena();
@@ -133,7 +133,7 @@ public sealed partial class DistinctValuesTests
             slot.Ungrouped();
             slot.EnsureGroups(1);
             slot.StepRange(Input(arena, column.AsSpan(0, 65_536), 1), 0, 65_536, 0);
-            slot.Foretell(65_536, column.Length, memory: null, lanes: 1);
+            slot.Foretell(65_536, column.Length, groups: 1, memory: null, lanes: 1);
             long reserved = slot.Footprint;
             Assert.True(reserved >= DistinctValues<long>.FootprintOf(800_000), $"{reserved} bytes reserved");
 

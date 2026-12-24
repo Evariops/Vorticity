@@ -385,7 +385,7 @@ internal static class ArrayBlobWriter
         in ColumnPlan plan,
         EncodingDictionary encodings,
         ChunkStats stats,
-        ColumnWriter? owner,
+        IValuesMemory? owner,
         out long dictionaryLayer)
     {
         dictionaryLayer = -1;
@@ -1804,7 +1804,7 @@ internal static class ArrayBlobWriter
         int values,
         in ColumnPlan plan,
         EncodingDictionary encodings,
-        ColumnWriter? owner)
+        IValuesMemory? owner)
     {
         int length = arena.GetNode(nodeIndex).Length;
         PType endsPType = IndexPType(length);
@@ -1843,7 +1843,7 @@ internal static class ArrayBlobWriter
         int values,
         in ColumnPlan plan,
         EncodingDictionary encodings,
-        ColumnWriter? owner)
+        IValuesMemory? owner)
     {
         int entries = arena.GetNode(values).Length;
         PType codesPType = IndexPType(entries);

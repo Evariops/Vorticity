@@ -15,6 +15,7 @@ using Vorticity.Compute;
 using Vorticity.Layouts;
 using Vorticity.Tests.Arrays.Decoders.Canonical;
 using Vorticity.Types;
+using Vorticity.Types.Numerics;
 using Xunit;
 
 namespace Vorticity.Tests.Arrays;
@@ -23,7 +24,7 @@ public sealed class CanonicalRunsTests
 {
     /// <summary>
     /// Sources of every shape a merge's batches take, numbers, booleans, texts with nulls, a constant, a dictionary, an
-    /// extension and a variant, and runs that interleave them a few rows at a time, some rows passed over: the gather by
+    /// extension, a variant, decimals of one storage and another, lists, a map and lists of one size, and runs that interleave them a few rows at a time, some rows passed over: the gather by
     /// runs gives the node the slices, their concatenation, the gather by indices and the sharing copy give.
     /// </summary>
     [Theory]
@@ -62,9 +63,9 @@ public sealed class CanonicalRunsTests
         AssertSame(into, expected, actual, "root");
     }
 
-    /// <summary>A column every source holds as the same constant stays one, and a list is not taken.</summary>
+    /// <summary>A column every source holds as the same constant stays one.</summary>
     [Fact]
-    public void AConstantEverySourceHoldsStaysAConstantAndAListIsNotTaken()
+    public void AConstantEverySourceHoldsStaysAConstant()
     {
         using ScanContext scan = new ScanContext(TestEncodings.Ids);
         DTypeArena types = new DTypeArena();
@@ -82,8 +83,33 @@ public sealed class CanonicalRunsTests
         int actual = CanonicalRuns.Gather<Source>(scan.Decode, text, taken, runs, total);
         Assert.Equal(CanonicalKind.Constant, scan.Canonical.GetNode(actual).Kind);
         AssertSame(scan.Canonical, expected, actual, "constant");
+    }
 
-        Assert.False(CanonicalRuns.Takes(types.List(types.Primitive(PType.I64, Nullability.NonNullable), Nullability.NonNullable)));
+    /// <summary>
+    /// Lists whose rows name the same elements over and over, as the rows of a dictionary do, are left to the slices, which
+    /// share them: copied a row at a time they would take as many times their room.
+    /// </summary>
+    [Fact]
+    public void ListsThatShareTheirElementsAreLeftToTheSlices()
+    {
+        using ScanContext scan = new ScanContext(TestEncodings.Ids);
+        DTypeArena types = new DTypeArena();
+        DType number = types.Primitive(PType.I64, Nullability.NonNullable);
+        DType list = types.List(number, Nullability.NonNullable);
+        List<Source> sources = [];
+        for (int s = 0; s < 3; s++)
+        {
+            CanonicalArena arena = new CanonicalArena();
+            int elements = arena.AddPrimitive(number, 100, Validity.NonNullable, PType.I64, arena.Allocate(800, 8, out _));
+            VortexBuffer offsets = arena.Allocate(50 * sizeof(uint), sizeof(uint), out _);
+            VortexBuffer sizes = arena.Allocate(50 * sizeof(uint), sizeof(uint), out Span<byte> bytes);
+            MemoryMarshal.Cast<byte, uint>(bytes).Fill(100);
+            sources.Add(new Source(arena, arena.AddListView(list, 50, Validity.NonNullable, elements, offsets, PType.U32, sizes, PType.U32), 50));
+        }
+
+        (Source[] taken, CanonicalRuns.Run[] runs, int total) = Interleave(new Random(3), sources, 4);
+        Assert.True(CanonicalRuns.Takes(list));
+        Assert.Equal(-1, CanonicalRuns.Gather<Source>(scan.Decode, list, taken, runs, total));
     }
 
     /// <summary>
@@ -257,6 +283,42 @@ public sealed class CanonicalRunsTests
                 AssertSame(arena, e.StorageIndex, a.StorageIndex, path + " storage");
                 break;
 
+            case CanonicalKind.Decimal:
+                Assert.Equal((e.Storage, e.Precision, e.Scale), (a.Storage, a.Precision, a.Scale));
+                Assert.True(e.Values.Span.SequenceEqual(a.Values.Span), $"{path}: the values differ");
+                break;
+
+            case CanonicalKind.FixedSizeList:
+                Assert.Equal(e.FixedSize, a.FixedSize);
+                AssertSame(arena, e.ElementsIndex, a.ElementsIndex, path + " elements");
+                break;
+
+            case CanonicalKind.ListView:
+                // The slices leave the elements in their sources' order, among others no row names: compared as the gather
+                // lays them, each row's after the row's before it, the offsets counting on.
+                long[] starts = new long[e.Length];
+                long[] lengths = new long[e.Length];
+                long[] ends = new long[e.Length];
+                long[] held = new long[e.Length];
+                CanonicalSupport.ReadIntegers(e.Offsets.Span, e.OffsetPType, 0, starts);
+                CanonicalSupport.ReadIntegers(e.Sizes.Span, e.SizePType, 0, lengths);
+                CanonicalSupport.ReadIntegers(a.Offsets.Span, a.OffsetPType, 0, ends);
+                CanonicalSupport.ReadIntegers(a.Sizes.Span, a.SizePType, 0, held);
+                List<int> places = [];
+                for (int row = 0; row < e.Length; row++)
+                {
+                    Assert.True(ends[row] == places.Count, $"{path}: row {row} starts at {ends[row]}, {places.Count} elements before it");
+                    Assert.True(lengths[row] == held[row], $"{path}: row {row} holds {held[row]} elements where the slices give {lengths[row]}");
+                    for (int j = 0; j < lengths[row]; j++)
+                    {
+                        places.Add((int)starts[row] + j);
+                    }
+                }
+
+                int inOrder = arena.CopyFrom(arena, CanonicalFilter.Apply(arena, e.ElementsIndex, [.. places]), shareRepeats: true);
+                AssertSame(arena, inOrder, arena.GetNode(actual).ElementsIndex, path + " elements");
+                break;
+
             default:
                 Assert.Fail($"{path}: a {e.Kind} node is not one the test compares");
                 break;
@@ -292,6 +354,15 @@ public sealed class CanonicalRunsTests
         private readonly DType _metadata;
         private readonly DType _value;
         private readonly DType _bits;
+        private readonly DType _price;
+        private readonly DType _code;
+        private readonly DType _octet;
+        private readonly DType _tags;
+        private readonly DType _number;
+        private readonly DType _labels;
+        private readonly DType _attributes;
+        private readonly DType _pair;
+        private readonly DType _tree;
 
         // A few texts, long and short, which the batches hold in runs: the same from one batch to the next.
         private static readonly byte[][] Texts =
@@ -317,9 +388,18 @@ public sealed class CanonicalRunsTests
             _metadata = types.Binary(Nullability.NonNullable);
             _value = types.Binary(Nullability.Nullable);
             _bits = types.Bool(Nullability.NonNullable);
+            _price = types.Decimal(9, 2, Nullability.Nullable);
+            _octet = types.Primitive(PType.U8, Nullability.NonNullable);
+            _code = types.FixedSizeList(_octet, 16, Nullability.Nullable);
+            _number = types.Primitive(PType.I64, Nullability.NonNullable);
+            _tags = types.List(_number, Nullability.Nullable);
+            _labels = types.List(_name, Nullability.NonNullable);
+            _pair = types.Struct(["key", "value"], [_tag, _number], Nullability.NonNullable);
+            _attributes = types.Map(_tag, _number, keysSorted: false, Nullability.NonNullable);
+            _tree = types.List(_tags, Nullability.NonNullable);
             Root = types.Struct(
-                ["id", "flag", "name", "tag", "service", "at", "document"],
-                [_id, _flag, _name, _tag, _service, _at, _document],
+                ["id", "flag", "name", "tag", "service", "at", "document", "price", "code", "tags", "labels", "attributes", "tree"],
+                [_id, _flag, _name, _tag, _service, _at, _document, _price, _code, _tags, _labels, _attributes, _tree],
                 Nullability.NonNullable);
         }
 
@@ -359,7 +439,74 @@ public sealed class CanonicalRunsTests
             int value = TextRuns(arena, _value, rows, random, number % 2 == 0 ? Bitmap(arena, rows, random, offset: 1) : Validity.AllValid, padded: true);
             int document = arena.AddStruct(_document, rows, number == 0 ? Bitmap(arena, rows, random, offset: 0) : Validity.AllValid, [metadata, value]);
 
-            return arena.AddStruct(Root, rows, Validity.NonNullable, [id, flag, name, tag, service, at, document]);
+            // Decimals of four, eight and sixteen bytes, some below zero, and a constant of eight.
+            int price = number == 3
+                ? arena.AddConstant(_price, rows, Validity.AllValid, BitConverter.GetBytes(-12_345L))
+                : Decimals(arena, rows, random, number % 3 == 0 ? 4 : number % 3 == 1 ? 8 : 16);
+            VortexBuffer octets = arena.Allocate(rows * 16, 1, out Span<byte> octetBytes);
+            random.NextBytes(octetBytes);
+            int code = arena.AddFixedSizeList(
+                _code, rows, number == 2 ? Validity.AllValid : Bitmap(arena, rows, random, offset: 4), arena.AddPrimitive(_octet, rows * 16, Validity.NonNullable, PType.U8, octets), 16);
+
+            // Lists end to end in a batch and apart in another, of numbers, of texts, of pairs and of lists.
+            int tags = Lists(arena, _tags, rows, random, number, (count, r) => Numbers(arena, _number, count, r));
+            int labels = Lists(arena, _labels, rows, random, number + 1, (count, r) => number == 4
+                ? Dictionary(arena, _name, count, r)
+                : TextRuns(arena, _name, count, r, Bitmap(arena, count, r, offset: 0), padded: true));
+            int attributes = Lists(arena, _attributes, rows, random, number + 2, (count, r) => arena.AddStruct(
+                _pair, count, Validity.NonNullable, [TextRuns(arena, _tag, count, r, Validity.NonNullable, padded: true), Numbers(arena, _number, count, r)]));
+            int tree = Lists(arena, _tree, rows, random, number, (count, r) => Lists(arena, _tags, count, r, number + 1, (inner, q) => Numbers(arena, _number, inner, q)));
+
+            return arena.AddStruct(Root, rows, Validity.NonNullable, [id, flag, name, tag, service, at, document, price, code, tags, labels, attributes, tree]);
+        }
+
+        /// <summary>Decimals stored in <paramref name="width"/> bytes, extended by their sign.</summary>
+        private int Decimals(CanonicalArena arena, int rows, Random random, int width)
+        {
+            VortexBuffer values = arena.Allocate(rows * width, width, out Span<byte> bytes);
+            Span<byte> wide = stackalloc byte[16];
+            for (int row = 0; row < rows; row++)
+            {
+                System.Buffers.Binary.BinaryPrimitives.WriteInt128LittleEndian(wide, random.Next(-999_999_999, 999_999_999));
+                wide[..width].CopyTo(bytes[(row * width)..]);
+            }
+
+            DecimalStorageType storage = width switch { 4 => DecimalStorageType.I32, 8 => DecimalStorageType.I64, _ => DecimalStorageType.I128 };
+            return arena.AddDecimal(_price, rows, Bitmap(arena, rows, random, offset: 6), storage, 9, 2, values);
+        }
+
+        /// <summary>
+        /// Lists of up to four elements, one in four empty, under offsets of one type or another; end to end in the elements
+        /// <paramref name="elements"/> makes, or a few no row names between one and the next.
+        /// </summary>
+        private int Lists(CanonicalArena arena, DType dtype, int rows, Random random, int number, Func<int, Random, int> elements)
+        {
+            long[] starts = new long[rows];
+            long[] lengths = new long[rows];
+            int at = number % 2 == 0 ? 0 : 3;
+            for (int row = 0; row < rows; row++)
+            {
+                starts[row] = at;
+                lengths[row] = random.Next(4) == 0 ? 0 : random.Next(1, 5);
+                at += (int)lengths[row] + (number % 2 == 0 ? 0 : random.Next(3));
+            }
+
+            int child = elements(at + 1, random);
+            (PType offsetType, PType sizeType) = (number % 3) switch { 0 => (PType.U32, PType.U8), 1 => (PType.I64, PType.U32), _ => (PType.U64, PType.I32) };
+            Validity validity = dtype.Nullability == Nullability.NonNullable ? Validity.NonNullable : number == 3 ? Validity.AllValid : Bitmap(arena, rows, random, offset: 1);
+            return arena.AddListView(dtype, rows, validity, child, Integers(arena, starts, offsetType), offsetType, Integers(arena, lengths, sizeType), sizeType);
+        }
+
+        private static VortexBuffer Integers(CanonicalArena arena, long[] values, PType ptype)
+        {
+            int width = ptype.ByteWidth();
+            VortexBuffer buffer = arena.Allocate(values.Length * width, width, out Span<byte> bytes);
+            for (int i = 0; i < values.Length; i++)
+            {
+                BitConverter.GetBytes(values[i]).AsSpan(0, width).CopyTo(bytes[(i * width)..]);
+            }
+
+            return buffer;
         }
 
         private static int Numbers(CanonicalArena arena, DType dtype, int rows, Random random)

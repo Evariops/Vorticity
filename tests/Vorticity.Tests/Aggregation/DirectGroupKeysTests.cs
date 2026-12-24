@@ -104,6 +104,132 @@ public sealed partial class DirectGroupKeysTests
         Assert.Equal(5, keys.NullGroup());
     }
 
+    // Two lanes that number one span whole, each with a null and a value past the bounds: the second's groups past the span are
+    // found in the first's by their keys, its values are met there under the same numbers, a run of words at a time, and the
+    // groups kept are those either lane met.
+    [Fact]
+    public void ASpanTwoLanesNumberIsMergedByItsNumbers()
+    {
+        FixedKeys<int>[] lanes = [new FixedKeys<int>(Shape(VortexType.Int32), sorted: false, new KeyBounds(0, 199)), new FixedKeys<int>(Shape(VortexType.Int32), sorted: false, new KeyBounds(0, 199))];
+        int[][] values = [[3, 70, 500, 199, 64], [70, 0, 600, 130, 500, 63]];
+        for (int lane = 0; lane < 2; lane++)
+        {
+            Assert.False(lanes[lane].HoldsSpan);
+            AssertGroupedAs(lanes[lane], values[lane], [.. Enumerable.Range(0, values[lane].Length)]);
+            Assert.Equal(values[lane].Length, lanes[lane].NullGroup());
+            Assert.True(lanes[lane].TryNumberDense(out Block<int> moved));
+            Blocks.Return(moved);
+            Assert.True(lanes[lane].HoldsSpan);
+        }
+
+        int[] numbers = new int[256];
+        Assert.Equal(2, lanes[0].TakeMet(lanes[1], 1, 2, numbers) + 1);
+        Assert.Equal(70, numbers[0]);
+        Assert.Equal(2, lanes[0].TakeMet(lanes[1], 0, 1, numbers));
+        Assert.Equal([0, 63], numbers[..2]);
+        Assert.Equal(1, lanes[0].TakeMet(lanes[1], 2, 5, numbers));
+        Assert.Equal(130, numbers[0]);
+
+        // The first's groups past the span: 500, then its null; the second's: 600, 500, then its null.
+        lanes[0].TakeRest(lanes[1], out int[] groups, out int[] into);
+        Assert.Equal([200, 201, 202], groups);
+        Assert.Equal([202, 200, 201], into);
+
+        Assert.Equal(10, lanes[0].MetGroups);
+        Block<int> met = lanes[0].Met(out int count);
+        Assert.Equal([0, 3, 63, 64, 70, 130, 199, 200, 201, 202], met.AsSpan(0, count).ToArray());
+        lanes[0].Keep(met.AsSpan(0, count));
+        Blocks.Return(met);
+        Assert.False(lanes[0].HoldsSpan);
+        AssertGroupedAs(lanes[0], [600, 130, 0, 199, 500, 63, 1], [9, 5, 0, 6, 7, 2, 10]);
+        Assert.Equal(8, lanes[0].NullGroup());
+    }
+
+    // 600 000 rows over a span of 300 000 values, a null in seventeen among them, on lanes that each number the span whole: the
+    // groups merged number by number, delivered by runs of the span as they are merged, or whole under an order, are those
+    // of one lane that hashes nothing either and numbers them as they come; under a filter on the groups too, and with a
+    // reader that leaves after its first batch. What the query held of its budget is given back each time.
+    [Fact]
+    public async Task LanesThatNumberOneSpanWholeAnswerAsOneThatDoesNot()
+    {
+        Random random = new Random(11);
+        DenseReading[] rows = new DenseReading[600_000];
+        for (int i = 0; i < rows.Length; i++)
+        {
+            rows[i] = new DenseReading(random.Next(17) == 0 ? null : random.Next(300_000), 0, random.Next(-1_000, 1_000), random.NextDouble());
+        }
+
+        string path = await WriteAsync(rows);
+        try
+        {
+            QueryMemoryBudget budget = new QueryMemoryBudget(1L << 30);
+            Dictionary<string, List<DenseTotal>> expected = [];
+            foreach (int degree in (int[])[1, 2, 4])
+            {
+                await using VortexSession session = VortexSession.Create(options =>
+                {
+                    options.MaxDegreeOfParallelism = degree;
+                    options.MemoryBudget = budget;
+                });
+                await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+                foreach (bool whole in degree == 1 ? (bool[])[false, true] : [true])
+                {
+                    foreach (string shape in (string[])["any", "kept", "by key", "by key down", "by sum"])
+                    {
+                        GroupedScan<DenseReading, Sym<int?>> groups = file.Scan<DenseReading>().GroupBy(r => r.Dense);
+                        Vorticity.Aggregation totals = shape switch
+                        {
+                            "kept" => Totals(groups.Where(g => g.Count() > 2)),
+                            "by key" => Ordered(groups.OrderBy(g => g.Key)),
+                            "by key down" => Ordered(groups.OrderByDescending(g => g.Key)),
+                            "by sum" => Ordered(groups.OrderByDescending(g => g.Sum(r => r.Value))),
+                            _ => Totals(groups),
+                        };
+                        totals.Plan.NumberWhole = whole;
+                        AggregationPartition[] lanes = [];
+                        totals.Plan.Watch = partitions => lanes = partitions;
+                        List<DenseTotal> read = await ListAsync(totals.As<DenseTotal>());
+                        Assert.Equal(whole, Array.Exists(lanes, lane => lane.NumberedDense));
+                        Assert.Equal(0, budget.ReservedBytes);
+                        if (!shape.StartsWith("by", StringComparison.Ordinal))
+                        {
+                            read = [.. read.OrderBy(t => t.Dense ?? -1)];
+                        }
+
+                        if (expected.TryAdd(shape, read))
+                        {
+                            Assert.False(whole);
+                            continue;
+                        }
+
+                        Assert.Equal(expected[shape], read);
+                    }
+                }
+
+                await foreach (SparseTotal first in file.Scan<DenseReading>().GroupBy(r => r.Dense).Select(g => (g.Key, g.Count(), g.Sum(r => r.Value))).As<SparseTotal>().ToRecordsAsync(Ct))
+                {
+                    Assert.True(first.Count > 0);
+                    break;
+                }
+
+                Assert.Equal(0, budget.ReservedBytes);
+            }
+
+            Assert.Equal(rows.GroupBy(r => r.Dense).Count(), expected["any"].Count);
+            Assert.Equal(expected["any"].Where(t => t.Dense is not null).Append(expected["any"][0]), expected["by key"]);
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+
+        static Vorticity.Aggregation Totals(GroupedScan<DenseReading, Sym<int?>> groups) =>
+            groups.Select(g => (g.Key, g.Count(), g.Sum(r => r.Value), g.Min(r => r.Value), g.Max(r => r.Price), g.Average(r => r.Price)));
+
+        static Vorticity.Aggregation Ordered(OrderedGroupedScan<DenseReading, Sym<int?>> groups) =>
+            groups.Select(g => (g.Key, g.Count(), g.Sum(r => r.Value), g.Min(r => r.Value), g.Max(r => r.Price), g.Average(r => r.Price)));
+    }
+
     // 400 000 rows over a span of 300 000 values, past the private cache, a null in seventeen among them: a lane alone numbers
     // the span whole once its first rows say it is dense, and answers as one that never does, on states of each kind a record
     // holds. Not under a filter, which its first rows do not foretell, nor on twenty thousand values spread over the span.

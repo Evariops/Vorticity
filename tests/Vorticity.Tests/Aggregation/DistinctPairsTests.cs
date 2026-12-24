@@ -76,6 +76,48 @@ public sealed partial class DistinctPairsTests
         Assert.Equal(120, target.Count);
     }
 
+    /// <summary>
+    /// The first rows of a count to come foretell pairs that bits hold for less than a table: they are bits from there, for
+    /// values past those the first rows met too, and count what a table counts. A memory without room for them, or rows
+    /// that will give no more pairs, leaves the table.
+    /// </summary>
+    [Theory]
+    [InlineData(4_000_000, 1L << 30, true)]
+    [InlineData(4_000_000, 1L << 20, false)]
+    [InlineData(70_000, 1L << 30, false)]
+    public void TheFirstRowsOfACountChooseTheFormOfItsPairs(long expected, long budget, bool bits)
+    {
+        const int Groups = 100;
+        const int First = 65_536;
+        using QueryMemory memory = new QueryMemory(new QueryMemoryBudget(budget));
+        DistinctPairs<int> pairs = new DistinctPairs<int>();
+        pairs.EnsureGroups(Groups);
+        HashSet<(int Group, int Value)> met = [];
+        for (int row = 0; row < First; row++)
+        {
+            Add(row, 1_000_000);
+        }
+
+        Assert.Null(pairs.Bits);
+        pairs.Foretell(First, expected, Groups, memory, lanes: 1);
+        Assert.Equal(bits, pairs.Bits is not null);
+        Assert.Equal(met.Count, pairs.Count);
+        for (int row = First; row < 2 * First; row++)
+        {
+            Add(row, 1_040_000);
+        }
+
+        Assert.Equal(bits, pairs.Bits is not null);
+        Assert.Equal(met.Count, pairs.Count);
+
+        void Add(int row, int span)
+        {
+            ulong mix = (ulong)row * 0x9E37_79B9_7F4A_7C15UL;
+            (int Group, int Value) pair = ((int)((mix >> 50) % Groups), (int)((mix >> 20) % (ulong)span));
+            Assert.Equal(met.Add(pair), pairs.Add(pair.Group, pair.Value));
+        }
+    }
+
     [Fact]
     public void KeepingGroupsKeepsTheirPairsUnderTheirNewNumbers()
     {

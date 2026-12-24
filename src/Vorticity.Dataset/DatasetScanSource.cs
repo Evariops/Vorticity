@@ -484,7 +484,7 @@ internal sealed partial class DatasetScanSource
             || string.Equals(_version.Schema.ObjectOrder?.Paths[0], column.Path, System.StringComparison.Ordinal));
 
     /// <summary>Any column but the first of the sort key, which the objects lie in the order of (spec G, 2).</summary>
-    public bool ReadsTopLate(FieldExpr column) => !OrdersOnAsking(column, stopsEarly: true);
+    public bool ReadsTopLate(FieldExpr column, bool descending, long keep) => !OrdersOnAsking(column, stopsEarly: true);
 
     /// <summary>
     /// The loosest bounds the summaries of the version's root pages in hand give the column, over
