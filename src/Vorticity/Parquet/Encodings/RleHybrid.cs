@@ -567,8 +567,9 @@ internal static class RleHybridEncoder
     /// repeated, once the values before it are packed in whole groups of eight, borrowing from its
     /// start what completes their last group, and every other value packed. Runs are found where
     /// neighbours differ, a vector of pairs compared at a time: thirty-two levels, eight codes. When a
-    /// run to repeat must be longer than a vector, only the run that ends at a vector's first change
-    /// and the one that starts at its last can be, and the changes between are not visited.
+    /// run to repeat must be as long as a vector at least, as every width past four bits asks of
+    /// codes, only the run that ends at a vector's first change and the one that starts at its last
+    /// can be: those between two changes of one vector are shorter, and the changes are not visited.
     /// </summary>
     private static void Plan<T, TSink>(ReadOnlySpan<T> values, int bitWidth, ref TSink sink)
         where T : unmanaged, IEquatable<T>
@@ -584,7 +585,7 @@ internal static class RleHybridEncoder
         {
             int lanes = Vector256<T>.Count;
             uint all = lanes == 32 ? uint.MaxValue : (1u << lanes) - 1;
-            bool longRuns = minimum > lanes;
+            bool longRuns = minimum >= lanes;
             for (; i <= count - lanes; i += lanes)
             {
                 // Bit k: the value at i + k differs from the one before it.
