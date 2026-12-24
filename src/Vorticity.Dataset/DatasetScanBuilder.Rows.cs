@@ -261,7 +261,7 @@ internal sealed partial class DatasetScanBuilder
     {
         try
         {
-            return held.Entry.Contents is { } contents && _version.Schema.ColumnsOf(contents.SchemaType, held.Entry.Key) is null;
+            return _version.Schema.Holds(held.Entry);
         }
         catch (VortexFormatException)
         {
@@ -275,15 +275,14 @@ internal sealed partial class DatasetScanBuilder
     /// </summary>
     private VortexExpr? LookupFor(in PositionedObject held)
     {
-        if (Lookup is not { } lookup || Covered(held) != held.Entry.Rows || !LooksUp(held)
-            || held.Entry.Contents is not { } contents)
+        if (Lookup is not { } lookup || Covered(held) != held.Entry.Rows || !LooksUp(held))
         {
             return null;
         }
 
         try
         {
-            return _version.Schema.ColumnsOf(contents.SchemaType, held.Entry.Key) is null ? lookup : null;
+            return _version.Schema.Holds(held.Entry) ? lookup : null;
         }
         catch (VortexFormatException)
         {
