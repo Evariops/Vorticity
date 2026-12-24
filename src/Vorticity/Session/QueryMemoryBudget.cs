@@ -396,36 +396,41 @@ public sealed class QueryMemoryBudget
     private void Serve()
     {
         // One turn at a time: a reservation taken in a turn may have the memory kept let go, whose release serves again on
-        // the same thread, and would grant the head twice; a release on another thread meanwhile asks the turn to run again.
-        while (Volatile.Read(ref _waiting) != 0)
+        // the same thread, and would grant the head twice. A release meanwhile, on any thread, is counted by the one that
+        // serves, which leaves only once no release came since its last turn began: asked for beside the mark of the turn,
+        // rather than in one count with it, a turn could be asked for as the last one left, and none came.
+        if (Volatile.Read(ref _waiting) == 0 || Interlocked.Increment(ref _serves) != 1)
         {
-            if (Interlocked.CompareExchange(ref _serving, 1, 0) != 0)
-            {
-                Volatile.Write(ref _serveAgain, 1);
-                return;
-            }
+            return;
+        }
 
-            try
+        int asked = 1;
+        bool served = false;
+        try
+        {
+            int seen;
+            do
             {
+                seen = asked;
                 ServeTurn();
+                asked = Interlocked.CompareExchange(ref _serves, 0, seen);
             }
-            finally
+            while (asked != seen);
+            served = true;
+        }
+        finally
+        {
+            // Left whatever the turn met: a turn that threw and kept the mark kept every turn after it out, and every
+            // reservation waiting for good, with no trace of why.
+            if (!served)
             {
-                // Left whatever the turn met: a turn that threw and kept the mark kept every turn after it out, and every
-                // reservation waiting for good, with no trace of why.
-                Volatile.Write(ref _serving, 0);
-            }
-
-            if (Interlocked.Exchange(ref _serveAgain, 0) == 0)
-            {
-                return;
+                Volatile.Write(ref _serves, 0);
             }
         }
     }
 
-    // Whether a turn serves the waiting reservations now, and whether a release asked for another meanwhile.
-    private int _serving;
-    private int _serveAgain;
+    // The turns asked for since the one that serves the waiting reservations now began, itself counted; 0 when none does.
+    private int _serves;
 
     /// <summary>One turn of <see cref="Serve"/>.</summary>
     /// <remarks>
@@ -460,7 +465,7 @@ public sealed class QueryMemoryBudget
                     try
                     {
                         ServeFault?.Invoke();
-                        granted = CanReserve(head.Bytes) && TryReserve(head.Bytes);
+                        granted = CanReserve(head.Bytes) && TryTake(head.Bytes, kept: false);
                     }
                     catch (Exception failure) when (failure is not OutOfMemoryException)
                     {
@@ -678,6 +683,25 @@ public sealed class QueryMemoryBudget
     /// counts them without weighing them against the rest of its memory (<see cref="TakeKept"/>).
     /// </remarks>
     internal bool TryReserve(long bytes, bool kept = false)
+    {
+        if (TryTake(bytes, kept))
+        {
+            return true;
+        }
+
+        // Counted here until the budget above refused them, the bytes may have had a reservation that waits take this budget
+        // for one whose work will release (ServeTurn), and nothing else wakes it when that work held no other byte: a
+        // compaction refused its first block ended, and the one beside it waited for good.
+        if (_process is not null)
+        {
+            Serve();
+        }
+
+        return false;
+    }
+
+    /// <summary><see cref="TryReserve"/>, which leaves the reservations that wait to its caller.</summary>
+    private bool TryTake(long bytes, bool kept)
     {
         if (_process is null)
         {
