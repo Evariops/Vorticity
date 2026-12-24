@@ -38,6 +38,9 @@ internal sealed class EstimateRun
     /// <summary>The ranges read at once over a source whose reads are round trips: an object store's latency, not its cores, bounds them.</summary>
     private const int RoundTripRanges = 16;
 
+    /// <summary>The parts each lane takes, one after the other, of the rows an exact tier reads: enough for the lanes to end together.</summary>
+    private const int ExactParts = 8;
+
     /// <summary>The sums of a group's rows by stratum: the rows, their squares, their products with the ranges' rows.</summary>
     private const int Rows = 3;
 
@@ -181,14 +184,14 @@ internal sealed class EstimateRun
 
         foreach (double share in _options.Shares)
         {
-            List<(int Stratum, RowRange Range)> drawn = Draw(share);
+            List<(int Stratum, RowRange Range, int Ranges)> drawn = Draw(share);
             if (drawn.Count == 0)
             {
                 continue;
             }
 
-            await ReadAsync(drawn, cancellationToken).ConfigureAwait(false);
             bool whole = Array.TrueForAll(_strata, static s => s.Drawn == s.Ranges.Length);
+            await ReadAsync(drawn, whole, cancellationToken).ConfigureAwait(false);
             yield return Estimate(whole);
             if (whole)
             {
@@ -198,7 +201,7 @@ internal sealed class EstimateRun
 
         if (_options.Exact)
         {
-            await ReadAsync(Draw(1), cancellationToken).ConfigureAwait(false);
+            await ReadAsync(Draw(1), exact: true, cancellationToken).ConfigureAwait(false);
             yield return Estimate(exact: true);
         }
     }
@@ -253,9 +256,9 @@ internal sealed class EstimateRun
     }
 
     /// <summary>The ranges a tier of <paramref name="share"/> adds: each stratum's next in its order, up to the share of its ranges, two at least.</summary>
-    private List<(int Stratum, RowRange Range)> Draw(double share)
+    private List<(int Stratum, RowRange Range, int Ranges)> Draw(double share)
     {
-        List<(int, RowRange)> drawn = [];
+        List<(int, RowRange, int)> drawn = [];
         for (int h = 0; h < _strata.Length; h++)
         {
             Stratum stratum = _strata[h];
@@ -266,7 +269,7 @@ internal sealed class EstimateRun
                 RowRange range = stratum.Ranges[stratum.Order[stratum.Drawn]];
                 stratum.DrawnRows += range.Length;
                 stratum.DrawnSquares += (double)range.Length * range.Length;
-                drawn.Add((h, range));
+                drawn.Add((h, range, 1));
             }
         }
 
@@ -293,12 +296,58 @@ internal sealed class EstimateRun
         _ranges = 1;
     }
 
-    /// <summary>Reads <paramref name="drawn"/>, as many at once as the session's lanes, or <see cref="RoundTripRanges"/> over an object store, each range's states folded as they come.</summary>
-    private async Task ReadAsync(List<(int Stratum, RowRange Range)> drawn, CancellationToken cancellationToken)
+    /// <summary>
+    /// The ranges drawn of an exact tier in the order of their rows, those that follow one another read as one, up to
+    /// <paramref name="rows"/> rows, with the count of ranges each holds. A range read apart gives a line of states for every
+    /// group it holds, merged under one lock: over many groups, as many lines as rows, where a longer range counts a group
+    /// once.
+    /// </summary>
+    private static List<(int Stratum, RowRange Range, int Ranges)> Joined(List<(int Stratum, RowRange Range, int Ranges)> drawn, long rows)
+    {
+        drawn.Sort(static (a, b) => a.Range.Start.CompareTo(b.Range.Start));
+        List<(int Stratum, RowRange Range, int Ranges)> joined = [];
+        foreach ((int stratum, RowRange range, int ranges) in drawn)
+        {
+            if (joined.Count > 0 && joined[^1] is var last && last.Range.End == range.Start && last.Range.Length + range.Length <= rows)
+            {
+                joined[^1] = (last.Stratum, new RowRange(last.Range.Start, range.End), last.Ranges + ranges);
+            }
+            else
+            {
+                joined.Add((stratum, range, ranges));
+            }
+        }
+
+        return joined;
+    }
+
+    /// <summary>
+    /// Reads <paramref name="drawn"/>, as many at once as the session's lanes, or <see cref="RoundTripRanges"/> over an object
+    /// store, each range's states folded as they come; <paramref name="exact"/> when they are all that was left, whose answer
+    /// takes the states alone: their sums by stratum are not made, and those of the tiers before are let go.
+    /// </summary>
+    private async Task ReadAsync(List<(int Stratum, RowRange Range, int Ranges)> drawn, bool exact, CancellationToken cancellationToken)
     {
         ScanSource source = _question.Host.Source;
         int degree = Math.Max(1, source.Session.Options.MaxDegreeOfParallelism);
-        int workers = Math.Min(drawn.Count, source.Cost?.ReadsRoundTrips == true ? Math.Max(degree, RoundTripRanges) : degree);
+        int most = source.Cost?.ReadsRoundTrips == true ? Math.Max(degree, RoundTripRanges) : degree;
+        if (exact)
+        {
+            _exact = true;
+            _sums.Clear();
+            _sums.TrimExcess();
+            _memory.LetGo(_sumsBytes);
+            _sumsBytes = 0;
+            long left = 0;
+            foreach ((_, RowRange range, _) in drawn)
+            {
+                left += range.Length;
+            }
+
+            drawn = Joined(drawn, left / (ExactParts * (long)most));
+        }
+
+        int workers = Math.Min(drawn.Count, most);
 
         // The caller and workers beside it, each on a lane of the session's it holds, as many as are free, each taking the
         // next range drawn as it finishes one.
@@ -314,7 +363,7 @@ internal sealed class EstimateRun
                 while ((at = Interlocked.Increment(ref next[0])) < drawn.Count)
                 {
                     token.ThrowIfCancellationRequested();
-                    (int stratum, RowRange range) = drawn[at];
+                    (int stratum, RowRange range, int ranges) = drawn[at];
                     AggregationQuery part = _question.Ranged(new RangeHost(_question.Host, range, _counters));
                     IAsyncEnumerator<RecordBatch> groups = part.GroupsAsync(token);
                     await using (groups.ConfigureAwait(false))
@@ -331,14 +380,14 @@ internal sealed class EstimateRun
                     lock (_gate)
                     {
                         _read += range.Length;
-                        _ranges++;
+                        _ranges += ranges;
                     }
                 }
             },
             failed).ConfigureAwait(false);
     }
 
-    /// <summary>A batch of the states of a range of <paramref name="length"/> rows: merged into the sample's, and summed by stratum and group.</summary>
+    /// <summary>A batch of the states of a range of <paramref name="length"/> rows: merged into the sample's, and summed by stratum and group unless the tier is exact.</summary>
     private void Fold(RecordBatch batch, int stratum, long length)
     {
         int rows = batch.RowCount;
@@ -348,6 +397,11 @@ internal sealed class EstimateRun
         }
 
         _sample.Process(RecordBatch.OfPartial(batch.Arena, batch.RootIndex, 0));
+        if (_exact)
+        {
+            return;
+        }
+
         ReadOnlySpan<int> groups = _sample.StateGroups(rows);
         if (_rowSums.Length < rows)
         {
@@ -365,6 +419,7 @@ internal sealed class EstimateRun
             long added = _newSums;
             _newSums = 0;
             _memory.Hold(added, "sums of an estimate's groups by stratum");
+            _sumsBytes += added;
         }
 
         CanonicalArena arena = batch.Arena;
@@ -439,6 +494,10 @@ internal sealed class EstimateRun
     // The bytes of the sums' entries the batch being folded added, held once its rows are summed: an entry at a time, a
     // hundred million entries were as many reservations, each a fence.
     private long _newSums;
+
+    // What of the memory held is the sums', and whether the tier being read is exact, which takes none.
+    private long _sumsBytes;
+    private bool _exact;
 
     /// <summary>
     /// What a group's entry of the sums by stratum holds beside its doubles, on a 64-bit runtime: the array's header and
