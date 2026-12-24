@@ -2,6 +2,8 @@ using System;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace Vorticity.Aggregating;
 
@@ -72,6 +74,7 @@ internal struct IndexedSum : IFloatSumState<IndexedSum>
     // top yet and for the tops split scaled, which every value then reaches through the slow path.
     private static readonly double[] Limit = Limits();
 
+    // The bins from the top down, then the word of the count: the order a fold adds the four of them at once in.
     internal long M0;
     internal long M1;
     internal long M2;
@@ -344,15 +347,26 @@ internal struct IndexedSum : IFloatSumState<IndexedSum>
     }
 
     /// <summary>
-    /// Folds a dense span, a chunk at a time: its largest magnitude moves the top once, then its
-    /// values are split in vector lanes with the top's extractors; a chunk holding a NaN or an
-    /// infinity is folded a value at a time. The parts are the ones a value at a time gives.
+    /// Folds a dense span, a chunk at a time: split in vector lanes with the extractors of the sum's top, which
+    /// takes nearly every chunk once the first has set it, or, a value of the chunk calling for a higher top,
+    /// with those its largest magnitude calls for; a chunk holding a NaN or an infinity is folded a value at a
+    /// time. The parts are the ones a value at a time gives.
     /// </summary>
+    /// <remarks>
+    /// Whether the top takes a chunk is met as it is split: its largest magnitude read first, a pass of its own whose
+    /// every step waits for the maximum before it, cost more than the split.
+    /// </remarks>
     public void AddSpan(ReadOnlySpan<double> values)
     {
         for (int start = 0; start < values.Length; start += Chunk)
         {
             ReadOnlySpan<double> chunk = values.Slice(start, Math.Min(Chunk, values.Length - start));
+            if (Top is >= MinTop and < HugeTop and int set && TryDepositSpan(chunk, set))
+            {
+                Counted(chunk.Length);
+                continue;
+            }
+
             if (!TryMagnitude(chunk, out double largest))
             {
                 foreach (double value in chunk)
@@ -375,7 +389,7 @@ internal struct IndexedSum : IFloatSumState<IndexedSum>
                 continue;
             }
 
-            DepositSpan(chunk, top);
+            _ = TryDepositSpan(chunk, top);
         }
     }
 
@@ -669,25 +683,66 @@ internal struct IndexedSum : IFloatSumState<IndexedSum>
     }
 
     /// <summary>
-    /// Splits a chunk in vector lanes. A lane sums the rounded bits themselves, wrapping, and the
+    /// Splits a chunk in vector lanes, unless one of its values lies at or past the limit of <paramref name="top"/>, a NaN or
+    /// an infinity among them: false then, nothing added. A lane sums the rounded bits themselves, wrapping, and the
     /// extractors' bits come off once a chunk: exact modulo 2^64, where each bin's true sum lies.
     /// </summary>
-    private void DepositSpan(ReadOnlySpan<double> values, int top)
+    private bool TryDepositSpan(ReadOnlySpan<double> values, int top)
     {
+        // A magnitude's bits order as the magnitude does, a NaN's past an infinity's: less than the limit's when their
+        // difference is negative, the sign the lanes keep of every value's.
+        double limit = Limit[top];
         int i = 0;
-        if (Vector.IsHardwareAccelerated && values.Length >= Vector<double>.Count)
+        long m0 = 0;
+        long m1 = 0;
+        long m2 = 0;
+        ref double first = ref MemoryMarshal.GetReference(values);
+        if (Vector512.IsHardwareAccelerated && values.Length >= Vector512<double>.Count)
+        {
+            Vector512<double> s0 = Vector512.Create(Sigma[top]);
+            Vector512<double> s1 = Vector512.Create(Sigma[top - 1]);
+            Vector512<double> s2 = Vector512.Create(Sigma[top - 2]);
+            Vector512<long> magnitude = Vector512.Create(long.MaxValue);
+            Vector512<long> limits = Vector512.Create(BitConverter.DoubleToInt64Bits(limit));
+            Vector512<long> below = Vector512<long>.AllBitsSet;
+            Vector512<long> a0 = Vector512<long>.Zero;
+            Vector512<long> a1 = Vector512<long>.Zero;
+            Vector512<long> a2 = Vector512<long>.Zero;
+            for (; i <= values.Length - Vector512<double>.Count; i += Vector512<double>.Count)
+            {
+                Vector512<double> x = Vector512.LoadUnsafe(ref first, (nuint)i);
+                below &= (x.AsInt64() & magnitude) - limits;
+                Vector512<double> y = s0 + x;
+                a0 += y.AsInt64();
+                Vector512<double> r = x - (y - s0);
+                y = s1 + r;
+                a1 += y.AsInt64();
+                r -= y - s1;
+                a2 += (s2 + r).AsInt64();
+            }
+
+            if (Vector512.GreaterThanOrEqualAny(below, Vector512<long>.Zero))
+            {
+                return false;
+            }
+
+            (m0, m1, m2) = (Vector512.Sum(a0), Vector512.Sum(a1), Vector512.Sum(a2));
+        }
+        else if (Vector.IsHardwareAccelerated && values.Length >= Vector<double>.Count)
         {
             Vector<double> s0 = new Vector<double>(Sigma[top]);
             Vector<double> s1 = new Vector<double>(Sigma[top - 1]);
             Vector<double> s2 = new Vector<double>(Sigma[top - 2]);
+            Vector<long> magnitude = new Vector<long>(long.MaxValue);
+            Vector<long> limits = new Vector<long>(BitConverter.DoubleToInt64Bits(limit));
+            Vector<long> below = Vector<long>.AllBitsSet;
             Vector<long> a0 = Vector<long>.Zero;
             Vector<long> a1 = Vector<long>.Zero;
             Vector<long> a2 = Vector<long>.Zero;
-            ref double first = ref MemoryMarshal.GetReference(values);
-            int whole = values.Length - (values.Length % Vector<double>.Count);
-            for (; i < whole; i += Vector<double>.Count)
+            for (; i <= values.Length - Vector<double>.Count; i += Vector<double>.Count)
             {
                 Vector<double> x = Vector.LoadUnsafe(ref first, (nuint)i);
+                below &= (Vector.AsVectorInt64(x) & magnitude) - limits;
                 Vector<double> y = s0 + x;
                 a0 += Vector.AsVectorInt64(y);
                 Vector<double> r = x - (y - s0);
@@ -697,34 +752,51 @@ internal struct IndexedSum : IFloatSumState<IndexedSum>
                 a2 += Vector.AsVectorInt64(s2 + r);
             }
 
-            long n = whole;
-            unchecked
+            if (Vector.GreaterThanOrEqualAny(below, Vector<long>.Zero))
             {
-                M0 += Vector.Sum(a0) - (n * SigmaBits[top]);
-                M1 += Vector.Sum(a1) - (n * SigmaBits[top - 1]);
-                M2 += Vector.Sum(a2) - (n * SigmaBits[top - 2]);
+                return false;
             }
+
+            (m0, m1, m2) = (Vector.Sum(a0), Vector.Sum(a1), Vector.Sum(a2));
+        }
+
+        for (int row = i; row < values.Length; row++)
+        {
+            if (!(Math.Abs(values[row]) < limit))
+            {
+                return false;
+            }
+        }
+
+        unchecked
+        {
+            M0 += m0 - (i * SigmaBits[top]);
+            M1 += m1 - (i * SigmaBits[top - 1]);
+            M2 += m2 - (i * SigmaBits[top - 2]);
         }
 
         for (; i < values.Length; i++)
         {
             Deposit(values[i], top);
         }
+
+        return true;
     }
 
     /// <summary>
     /// Folds the rows [<paramref name="start"/>, <paramref name="end"/>) of <paramref name="values"/> into the
     /// sums of their groups, <paramref name="states"/>: the window's largest magnitude calls for a top, whose
-    /// extractors stay in registers. A row whose group sits at that top is split with them, its group read
-    /// for its bins alone; a group that holds no value yet takes its first at the top the value calls for;
-    /// any other row is folded as <see cref="Add(double)"/> folds it. A window with a NaN or an infinity, or that
-    /// calls for a top split scaled, is folded a row at a time. The parts are those Add gives.
+    /// extractors stay in registers. A row whose group sits at that top is split with them, four rows at once with
+    /// AVX2, its group read for its bins alone; a group that holds no value yet takes its first at the top the value
+    /// calls for; any other row is folded as <see cref="Add(double)"/> folds it. A window with a NaN or an infinity, or
+    /// that calls for a top split scaled, is folded a row at a time. The parts are those Add gives.
     /// </summary>
     /// <remarks>
     /// Add reads the group's top, then its extractors by it, then splits the value: a chain from the group's
     /// state through seven additions to its bins, which a row whose group a row still in flight holds
     /// waits for whole. A hundred groups took ≈ 12 cycles a value (vortex-queries --micro floatsum). Here
-    /// the split does not wait on the group: only the three bins and the count do.
+    /// the split does not wait on the group: only the three bins and the count do, one vector of the four
+    /// words a sum is, loaded, added to and stored once a row.
     /// </remarks>
     /// <returns>The rows folded as Add folds them: groups at another top than the window's.</returns>
     internal static int Fold(StateView<IndexedSum> states, ReadOnlySpan<int> groups, ReadOnlySpan<double> values, int start, int end)
@@ -755,13 +827,55 @@ internal struct IndexedSum : IFloatSumState<IndexedSum>
         ref int groupOf = ref MemoryMarshal.GetReference(groups);
         ref double valueOf = ref MemoryMarshal.GetReference(values);
         int added = 0;
-        for (int row = start; row < end; row++)
+        int at = start;
+        if (Avx2.IsSupported)
         {
-            double value = Unsafe.Add(ref valueOf, row);
-            double magnitude = Math.Abs(value);
-            ref IndexedSum sum = ref Unsafe.As<byte, IndexedSum>(ref Unsafe.AddByteOffset(ref states.Record(Unsafe.Add(ref groupOf, row)), offset));
+            Vector256<double> v0 = Vector256.Create(s0);
+            Vector256<double> v1 = Vector256.Create(s1);
+            Vector256<double> v2 = Vector256.Create(s2);
+            Vector256<long> w0 = Vector256.Create(b0);
+            Vector256<long> w1 = Vector256.Create(b1);
+            Vector256<long> w2 = Vector256.Create(b2);
+            Vector256<double> limits = Vector256.Create(limit);
+            for (; at <= end - Vector256<double>.Count; at += Vector256<double>.Count)
+            {
+                Vector256<double> x = Vector256.LoadUnsafe(ref valueOf, (nuint)at);
+                if (!Vector256.LessThanAll(Vector256.Abs(x), limits))
+                {
+                    for (int row = at; row < at + Vector256<double>.Count; row++)
+                    {
+                        added += AddApart(ref Unsafe.As<byte, IndexedSum>(ref Unsafe.AddByteOffset(ref states.Record(Unsafe.Add(ref groupOf, row)), offset)), Unsafe.Add(ref valueOf, row), top);
+                    }
+
+                    continue;
+                }
+
+                Vector256<double> y = v0 + x;
+                Vector256<long> p0 = y.AsInt64() - w0;
+                Vector256<double> r = x - (y - v0);
+                y = v1 + r;
+                Vector256<long> p1 = y.AsInt64() - w1;
+                r -= y - v1;
+                Vector256<long> p2 = (v2 + r).AsInt64() - w2;
+
+                // Each row's parts and its count of one side by side, as its group's sum holds them.
+                Vector256<long> even = Avx2.UnpackLow(p0, p1);
+                Vector256<long> odd = Avx2.UnpackHigh(p0, p1);
+                Vector256<long> evenOne = Avx2.UnpackLow(p2, Vector256<long>.One);
+                Vector256<long> oddOne = Avx2.UnpackHigh(p2, Vector256<long>.One);
+                added += AddParts(ref states.Record(Unsafe.Add(ref groupOf, at)), offset, Avx2.Permute2x128(even, evenOne, 0x20), topBits, ref valueOf, at, top);
+                added += AddParts(ref states.Record(Unsafe.Add(ref groupOf, at + 1)), offset, Avx2.Permute2x128(odd, oddOne, 0x20), topBits, ref valueOf, at + 1, top);
+                added += AddParts(ref states.Record(Unsafe.Add(ref groupOf, at + 2)), offset, Avx2.Permute2x128(even, evenOne, 0x31), topBits, ref valueOf, at + 2, top);
+                added += AddParts(ref states.Record(Unsafe.Add(ref groupOf, at + 3)), offset, Avx2.Permute2x128(odd, oddOne, 0x31), topBits, ref valueOf, at + 3, top);
+            }
+        }
+
+        for (; at < end; at++)
+        {
+            double value = Unsafe.Add(ref valueOf, at);
+            ref IndexedSum sum = ref Unsafe.As<byte, IndexedSum>(ref Unsafe.AddByteOffset(ref states.Record(Unsafe.Add(ref groupOf, at)), offset));
             long meta = sum.Meta;
-            if (((ulong)((meta & (TopMask | CountMask)) - topBits) < Endurance) & (magnitude < limit))
+            if (((ulong)((meta & (TopMask | CountMask)) - topBits) < Endurance) & (Math.Abs(value) < limit))
             {
                 sum.Meta = meta + 1;
                 double y = s0 + value;
@@ -772,21 +886,54 @@ internal struct IndexedSum : IFloatSumState<IndexedSum>
                 r -= y - s1;
                 sum.M2 += BitConverter.DoubleToInt64Bits(s2 + r) - b2;
             }
-            else if (meta == 0 && magnitude < double.PositiveInfinity && Needed(magnitude) is int own && own < HugeTop)
-            {
-                // A group's first value, which no NaN came before: counted, its top the value's, as AddSlow
-                // does with no bin to move.
-                sum.Meta = ((long)own << TopShift) + 1;
-                sum.Deposit(value, own);
-            }
             else
             {
-                sum.Add(value);
-                added++;
+                added += AddApart(ref sum, value, top);
             }
         }
 
         return added;
+    }
+
+    /// <summary>
+    /// Adds a row's parts and its count, the four words a sum is, to the sum <paramref name="offset"/> bytes into
+    /// <paramref name="record"/> when it sits at the top they were split at, and folds the value apart otherwise.
+    /// </summary>
+    /// <returns>1 when the sum sat at another top (<see cref="AddApart"/>), 0 otherwise.</returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int AddParts(ref byte record, nint offset, Vector256<long> parts, long topBits, ref double values, int row, int top)
+    {
+        ref IndexedSum sum = ref Unsafe.As<byte, IndexedSum>(ref Unsafe.AddByteOffset(ref record, offset));
+        if ((ulong)((sum.Meta & (TopMask | CountMask)) - topBits) < Endurance)
+        {
+            (Vector256.LoadUnsafe(ref sum.M0) + parts).StoreUnsafe(ref sum.M0);
+            return 0;
+        }
+
+        return AddApart(ref sum, Unsafe.Add(ref values, row), top);
+    }
+
+    /// <summary>
+    /// Folds a value the window's extractors do not split for its sum: a sum's first value at the top the value calls
+    /// for, any other as <see cref="Add(double)"/> folds it.
+    /// </summary>
+    /// <returns>1 when Add folded it, 0 for a first value.</returns>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int AddApart(ref IndexedSum sum, double value, int top)
+    {
+        double magnitude = Math.Abs(value);
+        if (sum.Meta == 0 && magnitude < double.PositiveInfinity && Needed(magnitude) is int own && own < HugeTop)
+        {
+            // A group's first value, which no NaN came before: counted, its top the value's, as AddSlow
+            // does with no bin to move.
+            sum.Meta = ((long)own << TopShift) + 1;
+            sum.Deposit(value, own);
+            return 0;
+        }
+
+        int apart = sum.Top == top && magnitude < Limit[top] ? 0 : 1;
+        sum.Add(value);
+        return apart;
     }
 
     /// <summary>
