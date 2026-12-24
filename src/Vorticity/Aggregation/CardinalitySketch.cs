@@ -3,6 +3,9 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using Vorticity.Buffers;
 using Vorticity.Serialization;
 
@@ -97,6 +100,57 @@ internal sealed class CardinalitySketch : IGroupSketch<CardinalitySketch>
         Set(hash);
     }
 
+    /// <summary>Whether the sketch holds every register, its last form: what it holds then grows by no value.</summary>
+    internal bool IsDense => _dense is not null;
+
+    /// <summary>Adds values' hashes to a sketch that holds every register (<see cref="IsDense"/>).</summary>
+    internal void RaiseAll(ReadOnlySpan<ulong> hashes)
+    {
+        Span<byte> dense = _dense!.AsSpan(0, Registers);
+        ref byte registers = ref MemoryMarshal.GetReference(dense);
+        foreach (ulong hash in hashes)
+        {
+            // An index of Precision bits, below the registers by its width.
+            ref byte held = ref Unsafe.Add(ref registers, (nint)(hash >> (64 - Precision)));
+            int rank = Rank(hash);
+            if (rank > held)
+            {
+                held = (byte)rank;
+            }
+        }
+    }
+
+    /// <summary>The leading zeros of a hash past its index, plus one: the bit set under them stops the count at <see cref="MaxRank"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int Rank(ulong hash) => BitOperations.LeadingZeroCount((hash << Precision) | (1UL << (Precision - 1))) + 1;
+
+    /// <summary>Each of <paramref name="into"/>'s registers, <see cref="Registers"/> of them, raised to its fellow of <paramref name="other"/>.</summary>
+    internal static void Greatest(Span<byte> into, ReadOnlySpan<byte> other)
+    {
+        ref byte to = ref MemoryMarshal.GetReference(into[..Registers]);
+        ref byte from = ref MemoryMarshal.GetReference(other[..Registers]);
+        nuint i = 0;
+        if (Vector256.IsHardwareAccelerated)
+        {
+            for (; i < Registers; i += (nuint)Vector256<byte>.Count)
+            {
+                Vector256.Max(Vector256.LoadUnsafe(ref to, i), Vector256.LoadUnsafe(ref from, i)).StoreUnsafe(ref to, i);
+            }
+        }
+        else if (Vector128.IsHardwareAccelerated)
+        {
+            for (; i < Registers; i += (nuint)Vector128<byte>.Count)
+            {
+                Vector128.Max(Vector128.LoadUnsafe(ref to, i), Vector128.LoadUnsafe(ref from, i)).StoreUnsafe(ref to, i);
+            }
+        }
+
+        for (; i < Registers; i++)
+        {
+            Unsafe.Add(ref to, i) = Math.Max(Unsafe.Add(ref to, i), Unsafe.Add(ref from, i));
+        }
+    }
+
     /// <summary>Merges <paramref name="other"/>: the union of their hashes, or each register's maximum.</summary>
     public void Merge(CardinalitySketch other)
     {
@@ -113,14 +167,7 @@ internal sealed class CardinalitySketch : IGroupSketch<CardinalitySketch>
         Registered();
         if (other._dense is { } dense)
         {
-            for (int i = 0; i < dense.Length; i++)
-            {
-                if (dense[i] != 0)
-                {
-                    Raise(i, dense[i]);
-                }
-            }
-
+            RaiseTo(dense);
             return;
         }
 
@@ -145,9 +192,21 @@ internal sealed class CardinalitySketch : IGroupSketch<CardinalitySketch>
         Span<int> counts = stackalloc int[MaxRank + 1];
         if (_dense is { } dense)
         {
-            foreach (byte rank in dense)
+            // Neighbours of one rank, most of them, each to a count of its own: one count waits for its store before it is read again.
+            Span<int> second = stackalloc int[MaxRank + 1];
+            Span<int> third = stackalloc int[MaxRank + 1];
+            Span<int> fourth = stackalloc int[MaxRank + 1];
+            for (int i = 0; i + 4 <= dense.Length; i += 4)
             {
-                counts[rank]++;
+                counts[dense[i]]++;
+                second[dense[i + 1]]++;
+                third[dense[i + 2]]++;
+                fourth[dense[i + 3]]++;
+            }
+
+            for (int rank = 0; rank < counts.Length; rank++)
+            {
+                counts[rank] += second[rank] + third[rank] + fourth[rank];
             }
         }
         else
@@ -407,21 +466,15 @@ internal sealed class CardinalitySketch : IGroupSketch<CardinalitySketch>
                     throw new VortexFormatException($"A dense distinct sketch of {bytes.Length - 1} bytes, not {Registers}.");
                 }
 
-                Registered();
-                for (int index = 0; index < Registers; index++)
+                ReadOnlySpan<byte> ranks = bytes[1..];
+                int wrong = ranks.IndexOfAnyExceptInRange((byte)0, (byte)MaxRank);
+                if (wrong >= 0)
                 {
-                    byte rank = bytes[1 + index];
-                    if (rank > MaxRank)
-                    {
-                        throw new VortexFormatException($"A distinct sketch's register {index} has rank {rank}, past {MaxRank}.");
-                    }
-
-                    if (rank != 0)
-                    {
-                        Raise(index, rank);
-                    }
+                    throw new VortexFormatException($"A distinct sketch's register {wrong} has rank {ranks[wrong]}, past {MaxRank}.");
                 }
 
+                Registered();
+                RaiseTo(ranks);
                 return;
             }
 
@@ -475,6 +528,33 @@ internal sealed class CardinalitySketch : IGroupSketch<CardinalitySketch>
     /// <summary>Adds a register entry read back, <c>(index &lt;&lt; 8) | rank</c>, after <see cref="Registered"/>.</summary>
     internal void RaiseEntry(long entry) => Raise(checked((int)(entry >> 8)), (byte)entry);
 
+    /// <summary>
+    /// Every register raised to its fellow of <paramref name="ranks"/>, none past <see cref="MaxRank"/>, in a sketch that holds
+    /// registers: a register's maximum where it holds them all, or will, <paramref name="ranks"/> setting more than its table
+    /// takes; one set register at a time else, so that its form still depends on its content alone.
+    /// </summary>
+    private void RaiseTo(ReadOnlySpan<byte> ranks)
+    {
+        if (_dense is null && Registers - ranks.Count((byte)0) > SparseLimit)
+        {
+            Densify();
+        }
+
+        if (_dense is { } dense)
+        {
+            Greatest(dense, ranks);
+            return;
+        }
+
+        for (int i = 0; i < Registers; i++)
+        {
+            if (ranks[i] != 0)
+            {
+                Raise(i, ranks[i]);
+            }
+        }
+    }
+
     /// <summary>Moves the exact hashes into registers, once: a sketch read back in registers, before its entries.</summary>
     private void Registered()
     {
@@ -496,10 +576,7 @@ internal sealed class CardinalitySketch : IGroupSketch<CardinalitySketch>
 
     private void Set(ulong hash)
     {
-        int index = (int)(hash >> (64 - Precision));
-        ulong rest = hash << Precision;
-        int rank = Math.Min(BitOperations.LeadingZeroCount(rest) + 1, MaxRank);
-        Raise(index, (byte)rank);
+        Raise((int)(hash >> (64 - Precision)), (byte)Rank(hash));
     }
 
     private void Raise(int index, byte rank)

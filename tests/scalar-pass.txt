@@ -21,6 +21,7 @@ Vorticity.Tests.Arrays.*
 Vorticity.Tests.Compute.*
 Vorticity.Tests.RowEncoding.*
 Vorticity.Tests.Parquet.*
+Vorticity.Tests.Aggregation.ApproximateDistinctTests
 Vorticity.Tests.Aggregation.DirectGroupKeysTests
 Vorticity.Tests.Aggregation.GrowthKernelTests
 Vorticity.Tests.Aggregation.GrowthTests
