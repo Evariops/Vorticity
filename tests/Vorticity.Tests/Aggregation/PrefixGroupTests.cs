@@ -46,6 +46,41 @@ public sealed partial class PrefixGroupTests
         });
     }
 
+    /// <summary>
+    /// Paths of up to forty elements that share all but a few with the row's before, from the root's end, short names and long:
+    /// each cut where it leaves the last, whether both lists leave it at one element or not.
+    /// </summary>
+    [Theory]
+    [InlineData(1, ListEnd.Last)]
+    [InlineData(4, ListEnd.Last)]
+    [InlineData(1, ListEnd.First)]
+    [InlineData(4, ListEnd.First)]
+    public async Task PathsThatShareMostOfTheLastRowsAreCutWhereTheyLeaveIt(int degree, ListEnd from)
+    {
+        Sample[] rows = Successive(19, from);
+        await WithFileAsync(rows, degree, async file =>
+        {
+            Dictionary<string, Frame> expected = Oracle(rows, from, r => r.Stack);
+            List<Frame> frames = await file.Scan<Sample>().GroupByPrefixes(r => r.Stack, from)
+                .Select(g => (g.Key, g.Count(), g.Sum(r => r.Value), g.Ending.Count(), g.Ending.Sum(r => r.Value)))
+                .As<Frame>().ToRecordsAsync(Ct).ToListAsync(Ct);
+            Assert.Equal(expected.Count, frames.Count);
+            Assert.All(frames, frame => Assert.Equal(expected[Name(frame.Path)] with { Path = frame.Path }, frame));
+
+            Dictionary<string, Frame> pairs = Oracle(rows, from, r => Paired(r));
+            List<PairedFrame> paired = await file.Scan<Sample>().GroupByPrefixes(r => (r.Stack, r.Files), from)
+                .Select(g => (g.Key.Stack, g.Key.Files, g.Sum(r => r.Value), g.Ending.Sum(r => r.Value)))
+                .As<PairedFrame>().ToRecordsAsync(Ct).ToListAsync(Ct);
+            Assert.Equal(pairs.Count, paired.Count);
+            foreach (PairedFrame frame in paired)
+            {
+                string[] path = [.. frame.Path.ToArray().Zip(frame.Files.ToArray(), static (f, file) => $"{f}@{file}")];
+                Frame known = pairs[Name(path)];
+                Assert.Equal((known.Total, known.Self), (frame.Total, frame.Self));
+            }
+        });
+    }
+
     /// <summary>The empty prefix is every row's, the rows of an empty list ending there.</summary>
     [Fact]
     public async Task TheEmptyPrefixHoldsEveryRow()
@@ -210,6 +245,44 @@ public sealed partial class PrefixGroupTests
             }
 
             rows[i] = new Sample(stack, files, 1 + random.Next(1_000));
+        }
+
+        return rows;
+    }
+
+    /// <summary>Rows whose lists keep, from the end <paramref name="from"/>, all but a few of the last one's elements, or of one list's alone.</summary>
+    private static Sample[] Successive(int seed, ListEnd from)
+    {
+        Random random = new Random(seed);
+        Sample[] rows = new Sample[4_000];
+        List<string> stack = [];
+        List<string> files = [];
+        for (int i = 0; i < rows.Length; i++)
+        {
+            int kept = random.Next(50) == 0 ? random.Next(stack.Count + 1) : Math.Max(0, stack.Count - random.Next(5));
+            stack.RemoveRange(kept, stack.Count - kept);
+            files.RemoveRange(kept, files.Count - kept);
+            for (int more = random.Next(5); more > 0 && stack.Count < 40; more--)
+            {
+                int name = random.Next(6);
+                stack.Add(name < 3 ? $"f{name}" : $"Company.Product.Function{name}");
+                files.Add($"file{random.Next(2)}.go");
+            }
+
+            if (files.Count > 0 && random.Next(10) == 0)
+            {
+                files[random.Next(files.Count)] = "moved.go";
+            }
+
+            string[] names = [.. stack];
+            string[] places = [.. files];
+            if (from == ListEnd.Last)
+            {
+                Array.Reverse(names);
+                Array.Reverse(places);
+            }
+
+            rows[i] = new Sample(names, places, 1 + random.Next(1_000));
         }
 
         return rows;

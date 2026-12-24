@@ -4,6 +4,7 @@ using System.IO.Hashing;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
@@ -888,6 +889,48 @@ internal ref struct PrefixList
         // Equal views, as a dictionary decoded makes of a value met again, are equal values with no byte read.
         bool valid = Element(left, out ReadOnlySpan<byte> a);
         return valid == Element(right, out ReadOnlySpan<byte> b) && ((_width == 0 && valid && _texts.SameView(left, right)) || a.SequenceEqual(b));
+    }
+
+    /// <summary>
+    /// How many of the <paramref name="count"/> elements from <paramref name="left"/> are, one after the other, those from
+    /// <paramref name="right"/>, their views or their numbers compared several at once; or, with <paramref name="last"/>, of the
+    /// elements before <paramref name="left"/> and before <paramref name="right"/>, from the last back. The element that ends
+    /// the run may still be equal, under another view (<see cref="Same"/>). None where some elements may be null.
+    /// </summary>
+    internal readonly int Alike(int left, int right, int count, bool last)
+    {
+        if (!_elementValidity.IsEmpty)
+        {
+            return 0;
+        }
+
+        if (left == right)
+        {
+            return count;
+        }
+
+        int width = _width == 0 ? 16 : _width;
+        ReadOnlySpan<byte> values = _width == 0 ? _texts.Views : _numbers;
+        if (!last)
+        {
+            return values.Slice(left * width, count * width).CommonPrefixLength(values.Slice(right * width, count * width)) / width;
+        }
+
+        ReadOnlySpan<byte> a = values.Slice((left - count) * width, count * width);
+        ReadOnlySpan<byte> b = values.Slice((right - count) * width, count * width);
+        int end = a.Length;
+        while (end >= Vector256<byte>.Count
+            && Vector256.Create(a.Slice(end - Vector256<byte>.Count, Vector256<byte>.Count)) == Vector256.Create(b.Slice(end - Vector256<byte>.Count, Vector256<byte>.Count)))
+        {
+            end -= Vector256<byte>.Count;
+        }
+
+        while (end > 0 && a.Slice(end - width, width).SequenceEqual(b.Slice(end - width, width)))
+        {
+            end -= width;
+        }
+
+        return (a.Length - end) / width;
     }
 
     /// <summary>Element <paramref name="element"/>: whether it is valid, and its bytes.</summary>

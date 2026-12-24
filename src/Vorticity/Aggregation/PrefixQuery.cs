@@ -592,11 +592,29 @@ internal sealed class PrefixQuery : ResultQuery
             }
 
             // The elements this row shares with the last one, from the root's end: their levels stay open.
+            // Those of equal views or numbers told several at once, the others one at a time, from where those end.
             bool last = query._end == ListEnd.Last;
             int d = 0;
             int shared = Math.Min(count, _previousCount);
             while (d < shared)
             {
+                int alike = first.Alike(range0.Start + (last ? count - d : d), _previous0.Start + (last ? _previousCount - d : d), shared - d, last);
+                if (lists > 1 && alike > 0)
+                {
+                    alike = second.Alike(range1.Start + (last ? count - d : d), _previous1.Start + (last ? _previousCount - d : d), alike, last);
+                }
+
+                if (lists > 2 && alike > 0)
+                {
+                    alike = third.Alike(range2.Start + (last ? count - d : d), _previous2.Start + (last ? _previousCount - d : d), alike, last);
+                }
+
+                d += alike;
+                if (d == shared)
+                {
+                    break;
+                }
+
                 int at = last ? count - 1 - d : d;
                 int was = last ? _previousCount - 1 - d : d;
                 if (!first.Same(range0.Start + at, _previous0.Start + was) || (lists > 1 && !second.Same(range1.Start + at, _previous1.Start + was))

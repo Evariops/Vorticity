@@ -461,6 +461,9 @@ internal readonly ref struct BytesBlock
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal UInt128 ViewAt(int row) => MemoryMarshal.Read<UInt128>(_views.Slice(row * ViewSize, ViewSize));
 
+    /// <summary>The views of every row, one after the other, compared several at once.</summary>
+    internal ReadOnlySpan<byte> Views => _views;
+
     /// <summary>The length row <paramref name="row"/>'s view states, read alone; undefined for a null row.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal int SizeOf(int row) => (int)BinaryPrimitives.ReadUInt32LittleEndian(_views.Slice(row * ViewSize, sizeof(uint)));
