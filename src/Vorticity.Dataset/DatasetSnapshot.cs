@@ -243,6 +243,57 @@ internal sealed class DatasetSnapshot
     }
 
     /// <summary>
+    /// The objects of every level that <paramref name="settled"/> says no answer of, one level after the other, for a question
+    /// their places in the version do not matter to: it is told the summary of a page's objects before the page is read, and
+    /// passes over the page, then that of an object before its entry is parsed. An object's rows are placed in its level's.
+    /// </summary>
+    /// <param name="settled">Whether summaries answer for the rows they cover: a page's, out of its parent, or an object's.</param>
+    /// <param name="metrics">Where the objects considered and the pages passed over are counted.</param>
+    /// <param name="cancellationToken">Cancels the reads of the trees' pages.</param>
+    internal async IAsyncEnumerable<PositionedObject> WalkLevelsAsync(
+        Func<ReadOnlyMemory<byte>, bool, bool> settled, DatasetScanCounters? metrics, [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        List<(int Level, DatasetTree Tree)> levels = [.. Levels.Occupied()];
+        await ReadTopsAsync(levels.ConvertAll(static level => level.Tree), cancellationToken).ConfigureAwait(false);
+        bool Descends(InternalEntry node)
+        {
+            if (!settled(node.Summary, true))
+            {
+                return true;
+            }
+
+            if (metrics is { } counters)
+            {
+                lock (counters)
+                {
+                    counters.SubtreesSkipped++;
+                }
+            }
+
+            return false;
+        }
+
+        foreach ((int level, DatasetTree tree) in levels)
+        {
+            await foreach (PositionedLeaf leaf in tree.WalkLeavesAsync(Pages, 0, long.MaxValue, Descends, cancellationToken).ConfigureAwait(false))
+            {
+                TreePage.LeafReader entries = new TreePage.LeafReader(leaf.Page);
+                ObjectEntry?[]? slots = _objects.Entries.SlotsOf(leaf.Page, entries.Count);
+                long row = leaf.FirstRow;
+                for (int index = 0; entries.TryRead(out TreeEntry held); index++)
+                {
+                    if (Keeps(held, null, null, metrics) && held.Rows > 0 && !settled(ObjectEntry.SummaryOf(held.Value), false))
+                    {
+                        yield return new PositionedObject(EntryMemo.Of(slots, index, held.Value), row) { Level = level, TreeKey = held.Key };
+                    }
+
+                    row += held.Rows;
+                }
+            }
+        }
+    }
+
+    /// <summary>
     /// The tops of the levels the handle does not hold yet, read side by side before the walks start. A header carries
     /// none of the pages an earlier version wrote, so each level the version's commit did not change would otherwise cost
     /// a cold walk a round trip of its own, one after the other; every walk reads its top first, so none is read for
@@ -512,7 +563,7 @@ internal sealed class DatasetSnapshot
 
     private async ValueTask<ParsedPage?> ReadRootAsync(ParsedPage?[] roots, int level, DatasetTree tree, CancellationToken cancellationToken)
     {
-        ParsedPage root = await ParsedPage.ReadAsync(Pages, tree.Root, cancellationToken).ConfigureAwait(false);
+        ParsedPage root = await ParsedPage.ReadAsync(Pages, _objects.Entries, tree.Root, cancellationToken).ConfigureAwait(false);
         return Interlocked.CompareExchange(ref roots[level], root, null) ?? root;
     }
 

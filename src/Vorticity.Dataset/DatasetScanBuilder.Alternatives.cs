@@ -297,7 +297,8 @@ internal sealed partial class DatasetScanBuilder
     /// </summary>
     private bool EntryAnswers(in PositionedObject held) => _shape switch
     {
-        ExtremeShape extreme => _summaries && _filter is null && Whole(held) && Exact(held.Entry.Summaries, extreme.Path, extreme.Min, out _),
+        ExtremeShape extreme => _summaries && _filter is null && Whole(held) && held.Entry.Summaries.TryGet(extreme.Path, out ColumnSummary column)
+            && Exact(column, extreme.Min, out _),
         { ReadsColumns: false } and not AggregateShape and not KeysShape => Settled(held, _countRange ??= CountRange()),
         _ => false,
     };
