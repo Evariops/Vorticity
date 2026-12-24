@@ -21,6 +21,13 @@ public sealed partial class DistinctCoreTests
 {
     private const int Values = 150_000;
 
+    /// <summary>The values of <paramref name="keys"/> on the core's path from the first row: so few values, judged from the first rows, would be the reader's thread's.</summary>
+    private static Aggregation<long?> OnCore(Aggregation<long?> keys)
+    {
+        ((DistinctQuery)keys.Query).Plan.DistinctLanesFrom = long.MaxValue;
+        return keys;
+    }
+
     [Theory]
     [InlineData(1)]
     [InlineData(4)]
@@ -33,7 +40,7 @@ public sealed partial class DistinctCoreTests
             await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = degree);
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             HashSet<long?> expected = [.. rows.Select(r => r.Key)];
-            Aggregation<long?> keys = file.Scan<Row>().With(new ScanOptions { BatchRows = 4_096 }).Select(r => r.Key).Distinct();
+            Aggregation<long?> keys = OnCore(file.Scan<Row>().With(new ScanOptions { BatchRows = 4_096 }).Select(r => r.Key).Distinct());
             List<long?> read = await keys.ToListAsync(Ct);
             Assert.Equal(expected.Count, read.Count);
             Assert.True(expected.SetEquals(read));
@@ -48,7 +55,7 @@ public sealed partial class DistinctCoreTests
             List<KeySmall> pairsRead = await ListAsync(file.Scan<Row>().Select(r => (r.Key, r.Small)).Distinct().As<KeySmall>());
             Assert.Equal(pairs.Count, pairsRead.Count);
             Assert.True(pairs.SetEquals(pairsRead.Select(p => (p.Key, p.Small))));
-            List<long?> skipped = await file.Scan<Row>().Select(r => r.Key).Distinct().Skip(1_000).ToListAsync(Ct);
+            List<long?> skipped = await OnCore(file.Scan<Row>().Select(r => r.Key).Distinct().Skip(1_000)).ToListAsync(Ct);
             Assert.Equal(expected.Count - 1_000, skipped.Count);
             Assert.Equal(skipped.Count, skipped.Distinct().Count());
             Assert.True(skipped.All(expected.Contains));
@@ -78,7 +85,7 @@ public sealed partial class DistinctCoreTests
             });
 
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
-            Aggregation<long?> keys = file.Scan<Row>().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.Key).Distinct();
+            Aggregation<long?> keys = OnCore(file.Scan<Row>().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.Key).Distinct());
             List<long?> read = await keys.ToListAsync(Ct);
             HashSet<long?> expected = [.. rows.Select(r => r.Key)];
             Assert.Equal(expected.Count, read.Count);
@@ -133,7 +140,7 @@ public sealed partial class DistinctCoreTests
                 });
 
                 await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
-                Aggregation<long?> keys = file.Scan<Row>().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.Key).Distinct();
+                Aggregation<long?> keys = OnCore(file.Scan<Row>().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.Key).Distinct());
                 List<long?> read = await keys.ToListAsync(Ct);
                 Assert.Equal(expected.Count, read.Count);
                 Assert.True(expected.SetEquals(read));
@@ -162,7 +169,7 @@ public sealed partial class DistinctCoreTests
             });
 
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
-            await foreach (long? _ in file.Scan<Row>().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.Key).Distinct().WithCancellation(Ct))
+            await foreach (long? _ in OnCore(file.Scan<Row>().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.Key).Distinct()).WithCancellation(Ct))
             {
                 break;
             }
@@ -196,7 +203,7 @@ public sealed partial class DistinctCoreTests
 
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             const long Bound = 64 << 10;
-            Aggregation<long?> keys = file.Scan<Row>().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.Key).Distinct();
+            Aggregation<long?> keys = OnCore(file.Scan<Row>().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.Key).Distinct());
             DistinctQuery query = (DistinctQuery)keys.Query;
             query.Plan.EmittedBytes = Bound;
             HashSet<long?> read = [];
@@ -238,7 +245,7 @@ public sealed partial class DistinctCoreTests
             });
 
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
-            Aggregation<long?> keys = file.Scan<Row>().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.Key).Distinct();
+            Aggregation<long?> keys = OnCore(file.Scan<Row>().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.Key).Distinct());
             DistinctQuery query = (DistinctQuery)keys.Query;
             query.Plan.EmittedBytes = 16 << 10;
             await foreach (long? _ in keys.WithCancellation(Ct))
@@ -268,7 +275,7 @@ public sealed partial class DistinctCoreTests
         });
 
         await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
-        await file.Scan<Row>().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.Key).Distinct().ToListAsync(Ct);
+        await OnCore(file.Scan<Row>().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.Key).Distinct()).ToListAsync(Ct);
         return large.PeakBytes;
     }
 

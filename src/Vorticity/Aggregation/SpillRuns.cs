@@ -564,6 +564,11 @@ internal sealed class SpillBuffer
         Grow(Page);
     }
 
+    private SpillBuffer(QueryMemory memory) => _memory = memory;
+
+    /// <summary>A buffer that takes its bytes as they are written, for what stays in memory and is never cut in pages for a file.</summary>
+    internal static SpillBuffer Growing(QueryMemory memory) => new SpillBuffer(memory);
+
     /// <summary>
     /// The bytes a lane writes or reads at a time: a 64th of the budget's ceiling shared by the lanes, a
     /// power of two from 4 KiB to a megabyte. Taken past the budget while the lane gives back what it

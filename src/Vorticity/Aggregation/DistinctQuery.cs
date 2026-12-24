@@ -6,6 +6,8 @@ using System.Threading.Channels;
 using System.Threading.Tasks;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
+using Vorticity.Compute;
+using Vorticity.Expressions;
 using Vorticity.Layouts;
 using Vorticity.Scanning;
 using Vorticity.Types;
@@ -81,6 +83,9 @@ internal sealed class DistinctQuery : ResultQuery
 
     /// <summary>What the core did on the last run's path through it; null when the run took the values on the reader's thread, or no lane's cache filled.</summary>
     internal CoreRun? LastCore { get; set; }
+
+    /// <summary>The lanes the last run met the values on, each with an index of its own (<see cref="DistinctLanes"/>), the reader's thread apart; none when it took no such lanes.</summary>
+    internal int LastLanes { get; set; }
 
     /// <summary>The most bytes of batches the core's path handed on and the reader had not given back, at once.</summary>
     internal long PeakEmitted { get; set; }
@@ -214,6 +219,22 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
     private TableArrays? _setAccount;
     private int _next;
 
+    // The numbers of the values met and not told yet, and the first one's place in the window.
+    private int _tellNext;
+    private int _tellEnd;
+    private long _tellAt;
+    private bool _forgets;
+
+    // The lanes' path: the scan as one stream reads it; the ranges after the first rows, null once judged; those of the first
+    // rows its filter kept; whether their values wait for the judgement to be told; the index a lane starts with; the lanes, and how many were admitted.
+    private ScanSpec? _spec;
+    private RowRange[]? _rest;
+    private long _read;
+    private bool _untold;
+    private Func<AggregationPartition>? _index;
+    private DistinctLanes? _lanes;
+    private int _admitted;
+
     // The core's path: the pass on its own task, on several lanes, each
     // value told as it enters its part's set; the batch delivered, whose store goes back once the next
     // is; the values passed, in the window or not; the arena a batch the window cuts is cut into.
@@ -236,81 +257,73 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
     public async ValueTask<bool> MoveNextAsync()
     {
         long end = _query.Take == long.MaxValue ? long.MaxValue : _query.Skip + _query.Take;
-        if (_emitter is not null)
+        if (!_begun)
         {
-            return await NextEmittedAsync().ConfigureAwait(false);
+            await StartAsync().ConfigureAwait(false);
         }
 
-        if (_inner is null)
+        while (_emitter is null)
         {
-            ProjectionQuery projection = _query.Projection;
-            projection.Host.Begin();
-            _begun = true;
-
-            // A group by with no aggregate; on a column the statistics say is sorted, a value
-            // below the last one met never comes back, so the index forgets it.
-            AggregationPlan plan = _query.Plan;
-            for (int c = 0; c < plan.Keys.Length && _streaming < 0; c++)
+            if (_tellNext < _tellEnd)
             {
-                _streaming = AggregationEngine.IsSorted(projection.Host.Source, plan.Keys[c]) ? c : -1;
+                Tell();
+                return true;
             }
 
-            if (StartCore(projection))
+            // Once the values asked for are met the scan is asked for nothing more.
+            if (_part >= 0 || _met >= end)
             {
-                return await NextEmittedAsync().ConfigureAwait(false);
+                break;
             }
 
-            // The key's columns in the form they arrive in: a dictionary groups by code.
-            ScanSpec spec = projection.SourceSpec(keepEncodings: true, out _) with
+            if (_lanes is { } lanes)
             {
-                SinkDecodes = true,
-                PositionsUnread = true,
-                Options = projection.Host.Spec().Options with { Compact = false },
-            };
+                if (!await FollowAsync(lanes, end).ConfigureAwait(false))
+                {
+                    break;
+                }
 
-            (ColumnShape[] columns, int[] inputs) = AggregationEngine.Columns(plan, []);
-            _memory = QueryMemory.Start(projection.Host.Source.Session);
+                continue;
+            }
 
-            // Under a budget that would cut them, batches of new values a sixteenth of its ceiling at most,
-            // which the index takes past it before it goes to the scratch.
-            spec = AggregationEngine.Batched(spec, _memory, 1, plan.LanesSpill && _streaming < 0 ? AggregationEngine.LaneRowBytes : 0);
-            await AggregationEngine.AdmitAsync(_memory, 1, spec.Options.BatchRows, _cancellationToken).ConfigureAwait(false);
-
-            // The statistics' bounds, as a group by takes them: an integer they bound is numbered by its
-            // value, in pages, where without them it was hashed, twice as long at a million values
-            // A sorted column keeps the index that forgets.
-            KeyFacts? facts = _streaming < 0 ? await AggregationEngine.FactsAsync(projection.Host.Source, plan.Keys, _cancellationToken).ConfigureAwait(false) : null;
-            _spill = plan.LanesSpill ? new SpillScope(projection.Host.Source.Session.Options, _memory) : null;
-            _partition = new AggregationPartition(plan, [], columns, inputs, sorted: _streaming == 0 && plan.Keys.Length == 1, _streaming, facts: facts, memory: _memory)
+            if (!await _inner!.MoveNextAsync().ConfigureAwait(false))
             {
-                Spill = _spill,
-            };
-            plan.Watch?.Invoke([_partition]);
-            _outcome = new AggregationOutcome(plan, _partition.Slots, _partition.Keys, default);
-            _inner = projection.Host.Source.Rows.BatchesAsync(spec, projection.Counters).GetAsyncEnumerator(_cancellationToken);
-        }
+                if (_rest is null)
+                {
+                    break;
+                }
 
-        // Once the values asked for are met the scan is asked for nothing more.
-        while (_part < 0 && _met < end && await _inner.MoveNextAsync().ConfigureAwait(false))
-        {
+                await JudgeAsync(end).ConfigureAwait(false);
+                continue;
+            }
+
             RecordBatch batch = _inner.Current;
             if (_partition!.MustEvict(batch.SelectedRows))
             {
+                if (_untold)
+                {
+                    // The budget cannot hold the first rows' values, which the core spills as it tells them.
+                    await TakeCoreAsync().ConfigureAwait(false);
+                    continue;
+                }
+
                 // Its values were told as they were met; those met from now on are told at the end.
                 await _partition.EvictAsync(_cancellationToken).ConfigureAwait(false);
                 _silent |= _partition.Evicted;
             }
 
-            if (_silent)
+            int before = _partition.Keys!.Count;
+            _read += _rest is null ? 0 : batch.SelectedRows;
+            _partition.Process(batch);
+            if (!_silent && !_untold)
             {
-                _partition.Process(batch);
-                continue;
+                Met(before, end);
             }
+        }
 
-            if (Meet(batch, end))
-            {
-                return true;
-            }
+        if (_emitter is not null)
+        {
+            return await NextEmittedAsync().ConfigureAwait(false);
         }
 
         if (_silent && await NextToldAsync(end).ConfigureAwait(false))
@@ -318,8 +331,317 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
             return true;
         }
 
+        if (_lanes is { } done)
+        {
+            _lanes = null;
+            await done.DisposeAsync().ConfigureAwait(false);
+        }
+
         Release();
         return false;
+    }
+
+    /// <summary>The question begun: the core's pass, or the scan of the rows, the first of them alone when the lanes may be worth the rest.</summary>
+    private async ValueTask StartAsync()
+    {
+        ProjectionQuery projection = _query.Projection;
+        ScanSource source = projection.Host.Source;
+        projection.Host.Begin();
+        _begun = true;
+
+        // A group by with no aggregate; on a column the statistics say is sorted, a value
+        // below the last one met never comes back, so the index forgets it.
+        AggregationPlan plan = _query.Plan;
+        for (int c = 0; c < plan.Keys.Length && _streaming < 0; c++)
+        {
+            _streaming = AggregationEngine.IsSorted(source, plan.Keys[c]) ? c : -1;
+        }
+
+        // The key's columns in the form they arrive in: a dictionary groups by code.
+        ScanSpec spec = projection.SourceSpec(keepEncodings: true, out _) with
+        {
+            SinkDecodes = true,
+            PositionsUnread = true,
+            Options = projection.Host.Spec().Options with { Compact = false },
+        };
+
+        bool core = CoreTakes(projection);
+        RowRange[]? ranges = await RangesAsync(source, spec, core).ConfigureAwait(false);
+        if (core && ranges is null)
+        {
+            StartCore(projection);
+            return;
+        }
+
+        (ColumnShape[] columns, int[] inputs) = AggregationEngine.Columns(plan, []);
+        _memory = QueryMemory.Start(source.Session);
+
+        // Under a budget that would cut them, batches of new values a sixteenth of its ceiling at most,
+        // which the index takes past it before it goes to the scratch.
+        spec = AggregationEngine.Batched(spec, _memory, 1, plan.LanesSpill && _streaming < 0 ? AggregationEngine.LaneRowBytes : 0);
+        await AggregationEngine.AdmitAsync(_memory, 1, spec.Options.BatchRows, _cancellationToken).ConfigureAwait(false);
+
+        // The statistics' bounds, as a group by takes them: an integer they bound is numbered by its
+        // value, in pages, where without them it was hashed, twice as long at a million values
+        // A sorted column keeps the index that forgets.
+        KeyFacts? facts = _streaming < 0 ? await AggregationEngine.FactsAsync(source, plan.Keys, _cancellationToken).ConfigureAwait(false) : null;
+        _spill = plan.LanesSpill ? new SpillScope(source.Session.Options, _memory) : null;
+        _partition = new AggregationPartition(plan, [], columns, inputs, sorted: _streaming == 0 && plan.Keys.Length == 1, _streaming, facts: facts, memory: _memory)
+        {
+            Spill = _spill,
+        };
+        plan.Watch?.Invoke([_partition]);
+        _outcome = new AggregationOutcome(plan, _partition.Slots, _partition.Keys, default);
+        _spec = spec;
+        if (ranges is not null && _partition.Keys!.Spills)
+        {
+            // The first rows on this thread, which answer as soon as one stream's would and show the values the column holds;
+            // those the core may take are told once it is known not to.
+            _index = () => new AggregationPartition(plan, [], columns, inputs, sorted: false, facts: facts, memory: _memory);
+            _rest = ranges[1..];
+            _untold = core;
+            spec = spec with { Rows = ranges[0] };
+        }
+
+        _inner = source.Rows.BatchesAsync(spec, projection.Counters).GetAsyncEnumerator(_cancellationToken);
+    }
+
+    /// <summary>
+    /// The rows of <paramref name="spec"/> cut into the ranges lanes would take, in their order, after a first one of an
+    /// eighth of <see cref="AggregationPlan.DistinctLanesFrom"/> rows, which says whether they do, a sixty-fourth for a key
+    /// the <paramref name="core"/> may take, which reads them again; null for a question of one lane, of too few rows, of a
+    /// sorted column, which one index forgets as it goes, or over a store whose reads are round trips, whose one stream
+    /// reads ahead of its decode.
+    /// </summary>
+    private async ValueTask<RowRange[]?> RangesAsync(ScanSource source, ScanSpec spec, bool core)
+    {
+        long least = _query.Plan.DistinctLanesFrom;
+        int degree = Degree(source, spec);
+        if (degree <= 1 || _streaming >= 0 || spec.Take is not null || spec.MatchesNothing || source.Statistics?.RowBound is long bound and >= 0 && bound < least
+            || source.Cost?.ReadsRoundTrips == true)
+        {
+            return null;
+        }
+
+        RowRange[]? cuts = AggregationEngine.StreamingRanges(source, spec, degree)
+            ?? (source is not FileScanSource && source.Tasks is { } tasks ? await tasks.PiecesAsync(spec, degree, _cancellationToken).ConfigureAwait(false) : null);
+        if (cuts is null)
+        {
+            return null;
+        }
+
+        long rows = 0;
+        for (int i = 0; i < cuts.Length; i++)
+        {
+            if (i > 0 && cuts[i].Start < cuts[i - 1].End)
+            {
+                return null;
+            }
+
+            rows += cuts[i].Length;
+        }
+
+        if (rows < least)
+        {
+            return null;
+        }
+
+        // The first range: the cuts up to the first rows asked for, the one they end in cut there when it goes far past them.
+        long first = Math.Max(1, core ? least / 64 : least / 8);
+        List<RowRange> ranges = [];
+        int next = 0;
+        long end = cuts[0].Start;
+        for (long read = 0; read < first && next < cuts.Length; next++)
+        {
+            RowRange cut = cuts[next];
+            long left = first - read;
+            if (cut.Length > 2 * left)
+            {
+                end = cut.Start + left;
+                ranges.Add(new RowRange(end, cut.End));
+                next++;
+                break;
+            }
+
+            read += cut.Length;
+            end = cut.End;
+        }
+
+        ranges.Insert(0, new RowRange(cuts[0].Start, end));
+        ranges.AddRange(cuts.AsSpan(next));
+        return ranges.Count > 1 ? [.. ranges] : null;
+    }
+
+    private static int Degree(ScanSource source, ScanSpec spec) =>
+        spec.Options.DegreeOfParallelism > 0 ? spec.Options.DegreeOfParallelism : source.Session.Options.MaxDegreeOfParallelism;
+
+    /// <summary>
+    /// The first rows read: the rest goes to lanes with an index each when the values met say that they spare this thread
+    /// most of its rows, else to the core when it takes the key and its values are too many for one thread's index, the
+    /// first rows read again there, else to this thread.
+    /// </summary>
+    private async ValueTask JudgeAsync(long end)
+    {
+        RowRange[] rest = _rest!;
+        _rest = null;
+        await _inner!.DisposeAsync().ConfigureAwait(false);
+        _inner = null;
+        ProjectionQuery projection = _query.Projection;
+        ScanSource source = projection.Host.Source;
+        ScanSpec spec = _spec!;
+        AggregationPartition partition = _partition!;
+        RowRange rows = new RowRange(rest[0].Start, rest[^1].End);
+        int lanes = _silent ? 1 : LanesFor(rows, partition, Degree(source, spec), end);
+        if (lanes == 1 && _untold && !FitsReader(partition))
+        {
+            await TakeCoreAsync().ConfigureAwait(false);
+            return;
+        }
+
+        if (_untold)
+        {
+            _untold = false;
+            Met(0, end);
+        }
+
+        if (lanes > 1)
+        {
+            // The structures of the source are read once for all the ranges.
+            if (spec.Filter is { } filter && spec.Options.UseStatistics && source is FileScanSource file)
+            {
+                BlockMask? live = await ZonePruningPlan
+                    .RefineAsync(file.File, file.File.LayoutTree, FunctionFieldExpr.Ranges(filter), _cancellationToken, steps: null, projection.Counters, spec.Options.UseIndexes)
+                    .ConfigureAwait(false);
+                spec = spec with { Analysis = new ScanAnalysis(live) };
+            }
+
+            try
+            {
+                _admitted = AggregationEngine.Admit(_memory!, lanes, spec.Options.BatchRows);
+            }
+            catch (VortexMemoryException)
+            {
+                // The budget is another query's meanwhile: this thread goes on with the lane it holds.
+                lanes = 1;
+            }
+        }
+
+        if (lanes > 1)
+        {
+            _lanes = new DistinctLanes(source, spec, projection.Counters, _memory!, _index!, rest, _admitted, _cancellationToken);
+            _query.LastLanes = _admitted;
+            return;
+        }
+
+        _inner = source.Rows.BatchesAsync(spec with { Rows = rows }, projection.Counters).GetAsyncEnumerator(_cancellationToken);
+    }
+
+    /// <summary>The lanes worth taking for <paramref name="rest"/>, or for the rows of it a window would read, from what the rows <paramref name="partition"/> met hold.</summary>
+    private int LanesFor(RowRange rest, AggregationPartition partition, int degree, long end)
+    {
+        long read = _read;
+        int met = partition.Keys!.Count;
+        if (read == 0)
+        {
+            return 1;
+        }
+
+        // The filter keeps as many of the rows to come as it kept of the first.
+        double rows = rest.Length * Math.Min(1, (double)read / rest.Start);
+        if (end != long.MaxValue)
+        {
+            rows = Math.Min(rows, DistinctLanes.RowsBefore(DistinctLanes.Values(read, met), end) - read);
+        }
+
+        return rows < _query.Plan.DistinctLanesFrom / 2 ? 1 : DistinctLanes.Worth(read, met, partition.Footprint, rows, degree, _memory!);
+    }
+
+    /// <summary>
+    /// Whether the values the first rows show the column to hold stay few enough for this thread's index, as those statistics
+    /// bound do (<see cref="Bounded"/>): fewer than the rows read tell from a new value a row, 200 000 from 8 192 rows, in
+    /// half the room the budget leaves. Measured on 2M rows of 100 000 decimals at four lanes: 22 ms here, 33 on the core.
+    /// </summary>
+    private bool FitsReader(AggregationPartition partition)
+    {
+        int met = partition.Keys!.Count;
+        double values = DistinctLanes.Values(_read, met);
+        return values < CoreValues && _memory!.CanGrow((long)(4 * values * partition.Footprint / Math.Max(met, 1)));
+    }
+
+    /// <summary>
+    /// The values of the next range of rows taken into the index of those met, in their order; false after the last range.
+    /// When a lane is refused its memory, or the index would be, the lanes go and this thread reads the rest.
+    /// </summary>
+    private async ValueTask<bool> FollowAsync(DistinctLanes lanes, long end)
+    {
+        GivenValues? given;
+        try
+        {
+            given = await lanes.NextAsync().ConfigureAwait(false);
+        }
+        catch (VortexMemoryException)
+        {
+            await ReadAloneAsync(lanes).ConfigureAwait(false);
+            return true;
+        }
+
+        if (given is null)
+        {
+            return false;
+        }
+
+        if (given.Buffer is not { } buffer)
+        {
+            lanes.Took(given);
+            return true;
+        }
+
+        AggregationPartition partition = _partition!;
+        if (partition.MustEvict(given.Count))
+        {
+            buffer.Release();
+            await ReadAloneAsync(lanes).ConfigureAwait(false);
+            return true;
+        }
+
+        int before = partition.Keys!.Count;
+        partition.Learn(buffer.Written.Span, given.Count);
+        lanes.Took(given);
+        Met(before, end);
+        return true;
+    }
+
+    /// <summary>The lanes let go with what they hold, and the rows from the first range not taken on read on this thread.</summary>
+    private async ValueTask ReadAloneAsync(DistinctLanes lanes)
+    {
+        RowRange rest = lanes.Rest;
+        _lanes = null;
+        await lanes.DisposeAsync().ConfigureAwait(false);
+        ScanSpec spec = _spec!;
+        AggregationEngine.Dismiss(_memory!, _admitted, spec.Options.BatchRows);
+        _inner = _query.Projection.Host.Source.Rows.BatchesAsync(spec with { Rows = rest }, _query.Projection.Counters).GetAsyncEnumerator(_cancellationToken);
+    }
+
+    /// <summary>The first rows' values, told to no one, let go with what they held of the budget, and the core's pass started over every row.</summary>
+    private async ValueTask TakeCoreAsync()
+    {
+        _untold = false;
+        _rest = null;
+        if (_inner is { } inner)
+        {
+            _inner = null;
+            await inner.DisposeAsync().ConfigureAwait(false);
+        }
+
+        _partition!.LetGo();
+        _partition = null;
+        _outcome = null;
+        _index = null;
+        _spill?.Dispose();
+        _spill = null;
+        _memory!.Dispose();
+        _memory = null;
+        StartCore(_query.Projection);
     }
 
     /// <summary>
@@ -498,6 +820,12 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
     public async ValueTask DisposeAsync()
     {
         await StopCoreAsync().ConfigureAwait(false);
+        if (_lanes is not null)
+        {
+            await _lanes.DisposeAsync().ConfigureAwait(false);
+            _lanes = null;
+        }
+
         Release();
         if (_inner is not null)
         {
@@ -506,25 +834,29 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
     }
 
     /// <summary>
-    /// The core's path, when the values are many lanes' work and need no early stop: a key the core
-    /// holds, no component the statistics say is sorted,
-    /// no window but a skip, several lanes. The pass runs on its own task, on the lean core: α at 1, a
+    /// Whether the core's path takes the question, when the values are many lanes' work and need no early stop: a key the core
+    /// holds, no component the statistics say is sorted, no window but a skip, several lanes.
+    /// </summary>
+    private bool CoreTakes(ProjectionQuery projection)
+    {
+        ScanSource source = projection.Host.Source;
+        return _query.Plan.CoreDistinct && _streaming < 0 && _query.Take == long.MaxValue
+            && Degree(source, projection.SourceSpec(keepEncodings: false, out _)) > 1
+            && _query.Plan.CreateKeys(sorted: false, facts: null).EntryBytes != 0
+            && !Bounded(AggregationEngine.Facts(source, _query.Keys), QueryMemoryBudget.Of(source.Session).CeilingBytes);
+    }
+
+    /// <summary>
+    /// The core's path started. The pass runs on its own task, on the lean core: α at 1, a
     /// part's floor at 256 entries and its batches at a kilobyte, so that a part takes its values in as
     /// soon as it has a few (at the floor of 4 096 and batches of their default size, a part of 150 000
     /// values over 256 parts got its first entry at the end), its caches and batches sized on the
     /// budget, which it spills under. Each value is told as it enters its part's set, once.
     /// </summary>
-    /// <returns>Whether the pass started; false to take the values on this thread, as they are met.</returns>
-    private bool StartCore(ProjectionQuery projection)
+    private void StartCore(ProjectionQuery projection)
     {
         ScanSpec spec = projection.SourceSpec(keepEncodings: false, out _);
-        int degree = spec.Options.DegreeOfParallelism > 0 ? spec.Options.DegreeOfParallelism : projection.Host.Source.Session.Options.MaxDegreeOfParallelism;
-        if (!_query.Plan.CoreDistinct || _streaming >= 0 || _query.Take != long.MaxValue || degree <= 1
-            || _query.Plan.CreateKeys(sorted: false, facts: null).EntryBytes == 0
-            || Bounded(AggregationEngine.Facts(projection.Host.Source, _query.Keys), QueryMemoryBudget.Of(projection.Host.Source.Session).CeilingBytes))
-        {
-            return false;
-        }
+        int degree = Degree(projection.Host.Source, spec);
 
         // The reader counts in the degree: its continuation goes through the pool's queue, which lanes
         // as many as its threads would hold until the pass is over.
@@ -548,7 +880,6 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
         // The pass on a lane of the session's it holds, waited for holding none, its scan on the degree's other lanes: the
         // reader awaits what it emits.
         _pass = Execution.Lanes.RunHeldAsync(projection.Host.Source.Session.Lanes, () => new ValueTask(PassAsync(projection, spec, plan, token)), token);
-        return true;
     }
 
     /// <summary>The values the statistics allow the key at most, when they bound every component, past which the core's path pays.</summary>
@@ -703,32 +1034,36 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
         _cut?.Reset();
     }
 
-    /// <summary>The values <paramref name="batch"/> is the first to hold, inside the window, as the current batch; false when there are none.</summary>
-    private bool Meet(RecordBatch batch, long end)
+    /// <summary>The values from number <paramref name="before"/> on met, those inside the window to tell.</summary>
+    private void Met(int before, long end)
     {
-        AggregationPartition partition = _partition!;
-        GroupKeys index = partition.Keys!;
-        int before = index.Count;
-        partition.Process(batch);
-        int after = index.Count;
+        int after = _partition!.Keys!.Count;
         _query.PeakValues = Math.Max(_query.PeakValues, after);
         long first = _met;
         _met += after - before;
         long low = Math.Max(_query.Skip, first);
         long high = Math.Min(end, _met);
+        _forgets = after > before;
         if (high <= low)
         {
-            Forget(after > before);
-            return false;
+            Forget();
+            return;
         }
 
         // The groups are numbered as they are met: the new ones are a run of numbers.
-        int count = (int)(high - low);
+        _tellNext = before + (int)(low - first);
+        _tellEnd = _tellNext + (int)(high - low);
+        _tellAt = low - _query.Skip;
+    }
+
+    /// <summary>The next of the values to tell, a batch of them at most, as the current batch.</summary>
+    private void Tell()
+    {
+        int count = Math.Min(_tellEnd - _tellNext, Math.Max(_spec!.Options.BatchRows, GroupBatches.BatchRows));
         Scratch.Grow(ref _groups, count);
-        int start = before + (int)(low - first);
         for (int i = 0; i < count; i++)
         {
-            _groups[i] = start + i;
+            _groups[i] = _tellNext + i;
         }
 
         StructStore store = Store();
@@ -743,9 +1078,13 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
         CanonicalArena own = _arena!;
         own.ResetKeepingBlocks();
         int result = store.Build(own, count);
-        _current = RecordBatch.Over(own, result, low - _query.Skip, _current);
-        Forget(after > before);
-        return true;
+        _current = RecordBatch.Over(own, result, _tellAt, _current);
+        _tellNext += count;
+        _tellAt += count;
+        if (_tellNext == _tellEnd)
+        {
+            Forget();
+        }
     }
 
     /// <summary>
@@ -753,9 +1092,9 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
     /// every one but the last met of the sorted component, and its null. The memory is then the
     /// values of one value of it, not every value met.
     /// </summary>
-    private void Forget(bool met)
+    private void Forget()
     {
-        if (_streaming < 0 || !met)
+        if (_streaming < 0 || !_forgets)
         {
             return;
         }

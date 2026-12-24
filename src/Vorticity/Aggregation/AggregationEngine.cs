@@ -459,6 +459,13 @@ internal sealed class AggregationPlan
     internal bool CoreDistinct { get; set; } = true;
 
     /// <summary>
+    /// The rows from which a <c>Distinct</c> of this plan, on several lanes, reads its first rows on the reader's thread and
+    /// judges from the values they hold whether lanes with an index each are worth the rest (<see cref="DistinctLanes"/>). A
+    /// setting for the tests to take the lanes over a few rows, and the reader's thread over many.
+    /// </summary>
+    internal long DistinctLanesFrom { get; set; } = 1L << 19;
+
+    /// <summary>
     /// The most bytes of a <c>Distinct</c>'s batches its core hands on ahead of the reader, held under the budget; past
     /// them, its appliers wait for the reader. A setting for the tests to meet that wait.
     /// </summary>
@@ -3071,6 +3078,29 @@ internal sealed class AggregationPartition
         }
 
         return column.Values.Cast<long>();
+    }
+
+    /// <summary>
+    /// The <paramref name="count"/> values <paramref name="written"/> holds, as another index wrote them
+    /// <see cref="DistinctLanes.Slice"/> at a time, looked up in this partition's, the new ones added in their order.
+    /// </summary>
+    internal void Learn(ReadOnlySpan<byte> written, int count)
+    {
+        SpillReader reader = new SpillReader(written);
+        ScratchBlock<int> groups = ScratchBlock<int>.Rent(Math.Min(count, DistinctLanes.Slice));
+        try
+        {
+            for (int left = count; left > 0; left -= DistinctLanes.Slice)
+            {
+                Keys!.ReadKeys(ref reader, groups.AsSpan(0, Math.Min(left, DistinctLanes.Slice)));
+            }
+        }
+        finally
+        {
+            Scratch.Return(ref groups);
+        }
+
+        Recount();
     }
 
     /// <summary>Reserves what the partition's groups grew to through a merge into it.</summary>
