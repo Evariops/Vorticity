@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Parquet;
 using Vorticity.Parquet.Metadata;
+using Vorticity.Parquet.Reading;
 using Xunit;
 
 namespace Vorticity.Tests.Parquet;
@@ -18,7 +19,7 @@ namespace Vorticity.Tests.Parquet;
 public sealed partial class ByteArrayStagingTests
 {
     [VortexRecord]
-    public partial record struct Text(string Few, string? Sparse, string Many, string Turning, string? Mixed, string Long, byte[] Raw, string?[] Words);
+    public partial record struct Text(string Few, string? Sparse, string Many, string Turning, string? Mixed, string Long, string Spread, byte[] Raw, string?[] Words);
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
@@ -45,7 +46,7 @@ public sealed partial class ByteArrayStagingTests
     {
         Random random = new(41);
         Text[] rows = Rows(random, 9_000);
-        string[] columns = ["Few", "Sparse", "Many", "Turning", "Mixed", "Long", "Raw"];
+        string[] columns = ["Few", "Sparse", "Many", "Turning", "Mixed", "Long", "Spread", "Raw"];
         ParquetWriteOptions options = new()
         {
             Profile = profile,
@@ -96,6 +97,81 @@ public sealed partial class ByteArrayStagingTests
                 const uint Delta = (1u << (int)ParquetEncoding.DeltaLengthByteArray) | (1u << (int)ParquetEncoding.DeltaByteArray);
                 uint[] turning = [.. Enumerable.Range(0, file.Metadata.RowGroups.Count).Select(group => file.Footer.Chunk(group, 3).Encodings)];
                 Assert.Contains(turning, encodings => (encodings & Coded) != 0 && (encodings & Delta) != 0);
+            }
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
+    [VortexRecord]
+    public partial record struct Texts(string? Value, string[] Listed);
+
+    /// <summary>
+    /// A column whose pages are staged PLAIN and one whose bytes are staged apart from their lengths: the same pages cut at the same
+    /// rows, the same bounds and the same filter.
+    /// </summary>
+    [Theory]
+    [InlineData(ParquetEncodingHint.DeltaLengthByteArray)]
+    [InlineData(ParquetEncodingHint.DeltaByteArray)]
+    public async Task PagesAreCutBoundedAndFilteredHoweverTheyAreStaged(ParquetEncodingHint hint)
+    {
+        Random random = new(43);
+        Texts[] rows = new Texts[5_000];
+        for (int i = 0; i < rows.Length; i++)
+        {
+            // Values past a page among them, on their own and in a row's list.
+            int most = random.Next(400) == 0 ? 30_000 : 90;
+            rows[i] = new Texts(random.Next(6) == 0 ? null : Spread(random, most), [.. Enumerable.Range(0, random.Next(4)).Select(_ => Spread(random, most))]);
+        }
+
+        string path = Path.Combine(Path.GetTempPath(), $"vorticity-bytes-{Guid.NewGuid():N}.parquet");
+        try
+        {
+            string plain = await Describe(ParquetEncodingHint.Plain);
+            Assert.Equal(plain, await Describe(hint));
+
+            async Task<string> Describe(ParquetEncodingHint pinned)
+            {
+                ParquetWriteOptions options = new()
+                {
+                    Hints = new Dictionary<string, ParquetEncodingHint> { ["Value"] = pinned, ["Listed.list.element"] = pinned },
+                    BloomFilters = new Dictionary<string, double> { ["Value"] = 0.01, ["Listed.list.element"] = 0.01 },
+                    Compression = ParquetCompression.Uncompressed,
+                    BlockRows = 1_024,
+                    RowGroupRows = 2_048,
+                    PageBytes = 16 << 10,
+                };
+                await using (ParquetFileWriter writer = VortexSession.Default.CreateParquetWriter<Texts>(path, options))
+                {
+                    await writer.WriteAsync<Texts>(rows, Ct);
+                    await writer.CompleteAsync(Ct);
+                }
+
+                await using ParquetFile file = await ParquetFile.OpenAsync(path, Ct);
+                Assert.Empty(await file.VerifyAsync(Ct));
+                WrittenFile written = new(await System.IO.File.ReadAllBytesAsync(path, Ct));
+                System.Text.StringBuilder described = new();
+                for (int group = 0; group < file.Metadata.RowGroups.Count; group++)
+                {
+                    for (int column = 0; column < 2; column++)
+                    {
+                        ColumnChunkMetadata chunk = file.Footer.Chunk(group, column);
+                        Assert.True(chunk.BloomFilterLength > 0);
+                        PageLocation[] pages = written.Pages(group, column);
+                        Assert.True(pages.Length > 2, "a block of the column takes pages of its own");
+                        ColumnIndex index = ColumnIndex.Read(written.Bytes.AsMemory((int)chunk.ColumnIndexOffset, chunk.ColumnIndexLength), pages.Length);
+                        described.Append(Convert.ToHexString(written.Bytes.AsSpan((int)chunk.BloomFilterOffset, chunk.BloomFilterLength)));
+                        for (int page = 0; page < pages.Length; page++)
+                        {
+                            described.Append('\n').Append(written.Header(pages[page]).ValueCount).Append(' ')
+                                .Append(Convert.ToHexString(index.Min(page))).Append(' ').Append(Convert.ToHexString(index.Max(page)));
+                        }
+                    }
+                }
+
+                return described.ToString();
             }
         }
         finally
@@ -171,11 +247,24 @@ public sealed partial class ByteArrayStagingTests
                 turning,
                 random.Next(5) switch { 0 => null, 1 => "", 2 => new string((char)('a' + random.Next(26)), random.Next(1, 90)), 3 => "abcdefgh" + random.Next(4), _ => $"mixed {i}" },
                 $"https://example.org/a/path/that/many/share/{random.Next(100_000)}/{new string('x', random.Next(120))}",
+                Spread(random, 140),
                 RawOf(random),
                 [.. Enumerable.Range(0, random.Next(5)).Select(_ => random.Next(6) == 0 ? null : "tag " + random.Next(300))]);
         }
 
         return rows;
+    }
+
+    /// <summary>Text of any length up to <paramref name="most"/>, held in its view or out of it, of one copy's size or past it.</summary>
+    private static string Spread(Random random, int most)
+    {
+        char[] text = new char[random.Next(most)];
+        foreach (ref char unit in text.AsSpan())
+        {
+            unit = (char)('a' + random.Next(26));
+        }
+
+        return new string(text);
     }
 
     private static byte[] RawOf(Random random)
@@ -186,5 +275,5 @@ public sealed partial class ByteArrayStagingTests
     }
 
     private static string Render(Text row) =>
-        $"{row.Few}|{row.Sparse ?? "null"}|{row.Many}|{row.Turning}|{row.Mixed ?? "null"}|{row.Long}|{Convert.ToHexString(row.Raw)}|{string.Join(',', row.Words.Select(word => word ?? "null"))}";
+        $"{row.Few}|{row.Sparse ?? "null"}|{row.Many}|{row.Turning}|{row.Mixed ?? "null"}|{row.Long}|{row.Spread}|{Convert.ToHexString(row.Raw)}|{string.Join(',', row.Words.Select(word => word ?? "null"))}";
 }

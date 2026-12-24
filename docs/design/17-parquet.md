@@ -662,6 +662,11 @@ entries its codes name and bounded by the entries it takes, marked in one pass o
 the dictionary stops at, or one a flush carries into the next row group, takes its values from the
 entries before they go.
 
+A byte array page that takes one of the delta encodings is staged as they lay it out: its values' bytes
+back to back, their lengths beside them, so that no PLAIN form is built and taken apart again. Bounds,
+filters and page cuts read the two as they lie, and a page neither encoding shrinks, a few values at
+most, has each value put behind its length.
+
 **Why no plan memory.** The core remembers a column's plan from one chunk to the next; this writer
 re-weighs each row group. What a row group re-weighs is the dictionary on its first page and a trial
 of one page, about one page in 128 of a row group of 1 048 576 rows, and every other price is the

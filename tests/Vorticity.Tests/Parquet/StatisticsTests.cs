@@ -293,6 +293,23 @@ public sealed class StatisticsTests : IDisposable
             (byte[] min, byte[] max) = Bounds(page, StatisticsDomain.Binary);
             Assert.Equal(sorted[0], min);
             Assert.Equal(sorted[^1], max);
+
+            // Values that tie for up to sixty bytes, past the prefix and past each step of the comparison after it.
+            for (int i = 0; i < page.Length; i++)
+            {
+                page[i] = new byte[random.Next(60)];
+                Array.Fill(page[i], (byte)0x61);
+                for (int change = random.Next(3); change > 0 && page[i].Length > 0; change--)
+                {
+                    page[i][random.Next(page[i].Length)] = (byte)random.Next(0x60, 0x100);
+                }
+            }
+
+            sorted = [.. page];
+            Array.Sort(sorted, order);
+            (min, max) = Bounds(page, StatisticsDomain.Binary);
+            Assert.Equal(sorted[0], min);
+            Assert.Equal(sorted[^1], max);
         }
     }
 
@@ -353,6 +370,12 @@ public sealed class StatisticsTests : IDisposable
 
         statistics.AddPage(plain.ToArray(), page.Length, 0);
         WrittenStatistics written = statistics.Close();
+
+        // The same values apart from their lengths.
+        statistics.AddPage([.. page.SelectMany(value => value)], (ReadOnlySpan<int>)[.. page.Select(value => value.Length)], 0);
+        WrittenStatistics apart = statistics.Close();
+        Assert.Equal(written.Min, apart.Min);
+        Assert.Equal(written.Max, apart.Max);
         return (written.Min, written.Max);
     }
 

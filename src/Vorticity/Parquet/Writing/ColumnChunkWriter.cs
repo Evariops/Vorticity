@@ -252,6 +252,7 @@ internal sealed class ColumnChunkWriter : IDisposable
             {
                 _eligible = value == ParquetEncodingHint.Dictionary;
                 _dictionary = _eligible;
+                StageApart(value is ParquetEncodingHint.DeltaLengthByteArray or ParquetEncodingHint.DeltaByteArray);
             }
         }
     }
@@ -283,6 +284,12 @@ internal sealed class ColumnChunkWriter : IDisposable
     /// copied as it is staged.
     /// </summary>
     private readonly bool _codesStand;
+
+    /// <summary>
+    /// The lengths of the staged values, an int each, when <see cref="_values"/> holds their bytes alone, back to back: a
+    /// byte array column's whose pages the delta encodings take, which want them so. Null when it holds them PLAIN.
+    /// </summary>
+    private BlockBytes? _stagedLengths;
 
     /// <summary>Where the dictionary's entries start in its PLAIN bytes, an int each, and where the last ends, when the codes stand for the values.</summary>
     private readonly BlockBytes? _entryStarts;
@@ -335,7 +342,18 @@ internal sealed class ColumnChunkWriter : IDisposable
         _dictionary = _eligible;
         _codesStand = column.Conversion == ValueConversion.ByteArray && _statistics.BoundsByEntries;
         _entryStarts = _codesStand ? new BlockBytes(account) : null;
+        StageApart(_encodings && !_trials);
     }
+
+    /// <summary>Has a byte array column's values staged apart from their lengths when <paramref name="deltas"/> says its pages take the delta encodings, and PLAIN otherwise.</summary>
+    private void StageApart(bool deltas)
+    {
+        _stagedLengths?.Dispose();
+        _stagedLengths = deltas && _codesStand ? new BlockBytes(_account) : null;
+    }
+
+    /// <summary>The bytes the staged values take in their PLAIN form.</summary>
+    private long StagedBytes => (long)_values.Length + (_stagedLengths?.Length ?? 0);
 
     internal WriteColumn Column => _column;
 
@@ -343,7 +361,7 @@ internal sealed class ColumnChunkWriter : IDisposable
     /// The bytes of the pages closed so far, waiting for the row group to close, once those
     /// compressing ahead are stored: see <see cref="SettleAsync"/>.
     /// </summary>
-    internal long BufferedBytes => _chunk.Length + _values.Length + _entries.Length;
+    internal long BufferedBytes => _chunk.Length + StagedBytes + _entries.Length;
 
     /// <summary>The bytes of the pages closed so far, those compressing ahead at the most they can store.</summary>
     internal long BufferedBound => BufferedBytes + _pendingBound;
@@ -468,7 +486,7 @@ internal sealed class ColumnChunkWriter : IDisposable
 
         // The dictionary weighs the whole page first: a page it codes is never cut.
         Coding coding = Coding.Plain;
-        long staged = _values.Length;
+        long staged = StagedBytes;
         if (_dictionary && _pageFirstCode >= 0)
         {
             coding = EncodeCodes(_pageRows, ref staged);
@@ -476,12 +494,12 @@ internal sealed class ColumnChunkWriter : IDisposable
             {
                 StageCodes(_pageRows);
                 GiveUpDictionary();
-                staged = _values.Length;
+                staged = StagedBytes;
             }
         }
 
         int entries = nested ? _pageEntries : rows;
-        if (coding == Coding.Codes || _values.Length <= PageBytes || _column.Conversion == ValueConversion.Bool)
+        if (coding == Coding.Codes || staged <= PageBytes || _column.Conversion == ValueConversion.Bool)
         {
             WritePage(new PageRange(0, rows, 0, entries, 0, _pageValues, 0, _values.Length), coding, staged);
         }
@@ -496,6 +514,7 @@ internal sealed class ColumnChunkWriter : IDisposable
         _boolBits = 0;
         _pageFirstCode = -1;
         _values.Clear();
+        _stagedLengths?.Clear();
         if (nested)
         {
             _pageNestedRows = 0;
@@ -596,10 +615,19 @@ internal sealed class ColumnChunkWriter : IDisposable
         ReadOnlySpan<byte> body = _column.Conversion == ValueConversion.Bool
             ? _values.WrittenSpan[..((_boolBits + 7) / 8)]
             : _values.WrittenSpan[range.FirstByte..range.EndByte];
+
+        // A byte array page's lengths, when they lie apart from its bytes.
+        ReadOnlySpan<int> lengths = _stagedLengths is { Length: > 0 } apart
+            ? MemoryMarshal.Cast<byte, int>(apart.WrittenSpan)[range.FirstValue..range.EndValue]
+            : default;
         if (coding == Coding.Codes && _codesStand)
         {
             // The page's distinct values bound it as its values do.
             _statistics.AddEntries(_entries.WrittenSpan, MemoryMarshal.Cast<byte, int>(_entryStarts!.WrittenSpan), EntriesSeen(), nulls);
+        }
+        else if (_stagedLengths is not null)
+        {
+            _statistics.AddPage(body, lengths, nulls);
         }
         else
         {
@@ -624,12 +652,23 @@ internal sealed class ColumnChunkWriter : IDisposable
         // A page of codes holds the dictionary's entries, which the filter takes as the chunk closes.
         if (encoding != ParquetEncoding.RleDictionary)
         {
-            _bloom?.AddPage(body, values);
+            if (_stagedLengths is not null)
+            {
+                _bloom?.AddPage(body, lengths);
+            }
+            else
+            {
+                _bloom?.AddPage(body, values);
+            }
         }
 
         if (encoding == ParquetEncoding.Plain && values > 0)
         {
-            if (_hint is ParquetEncodingHint.Auto)
+            if (_stagedLengths is not null)
+            {
+                encoding = EncodeText(ref body, lengths);
+            }
+            else if (_hint is ParquetEncodingHint.Auto)
             {
                 encoding = _trials ? Smallest(ref body, values) : _encodings ? Choose(ref body, values) : encoding;
             }
@@ -878,10 +917,13 @@ internal sealed class ColumnChunkWriter : IDisposable
         /// <summary>Per entry, and one past the last, the values before it.</summary>
         private readonly Block<int> _values;
 
-        /// <summary>Per value of a byte array, and one past the last, its first byte; empty for a fixed width.</summary>
+        /// <summary>Per value of a byte array, and one past the last, its first byte in the PLAIN form; empty for a fixed width.</summary>
         private readonly Block<int> _bytes;
 
         private readonly int _width;
+
+        /// <summary>The bytes of a value's PLAIN form that are not staged beside it: its length's, when the lengths lie apart.</summary>
+        private readonly int _apart;
 
         internal PageCuts(ColumnChunkWriter writer, int rows, int entries)
         {
@@ -950,12 +992,25 @@ internal sealed class ColumnChunkWriter : IDisposable
             {
                 int values = writer._pageValues;
                 _bytes = Blocks.Rent<int>(values + 1);
-                ReadOnlySpan<byte> plain = writer._values.WrittenSpan;
                 int at = 0;
-                for (int value = 0; value < values; value++)
+                if (writer._stagedLengths is { } lengths)
                 {
-                    _bytes[value] = at;
-                    at += sizeof(int) + BinaryPrimitives.ReadInt32LittleEndian(plain[at..]);
+                    _apart = sizeof(int);
+                    ReadOnlySpan<int> apart = MemoryMarshal.Cast<byte, int>(lengths.WrittenSpan);
+                    for (int value = 0; value < values; value++)
+                    {
+                        _bytes[value] = at;
+                        at = checked(at + sizeof(int) + apart[value]);
+                    }
+                }
+                else
+                {
+                    ReadOnlySpan<byte> plain = writer._values.WrittenSpan;
+                    for (int value = 0; value < values; value++)
+                    {
+                        _bytes[value] = at;
+                        at += sizeof(int) + BinaryPrimitives.ReadInt32LittleEndian(plain[at..]);
+                    }
                 }
 
                 _bytes[values] = at;
@@ -966,17 +1021,17 @@ internal sealed class ColumnChunkWriter : IDisposable
             }
         }
 
-        /// <summary>The staged bytes of the values of rows <paramref name="from"/> to <paramref name="to"/>.</summary>
+        /// <summary>The bytes the values of rows <paramref name="from"/> to <paramref name="to"/> take in their PLAIN form.</summary>
         internal long Bytes(int from, int to) => (long)ByteOf(_values[_entries[to]]) - ByteOf(_values[_entries[from]]);
 
-        /// <summary>The page of rows <paramref name="from"/> to <paramref name="to"/>.</summary>
+        /// <summary>The page of rows <paramref name="from"/> to <paramref name="to"/>, its bytes where they are staged.</summary>
         internal PageRange Range(int from, int to)
         {
             int firstEntry = _entries[from];
             int endEntry = _entries[to];
             int firstValue = _values[firstEntry];
             int endValue = _values[endEntry];
-            return new PageRange(from, to, firstEntry, endEntry, firstValue, endValue, ByteOf(firstValue), ByteOf(endValue));
+            return new PageRange(from, to, firstEntry, endEntry, firstValue, endValue, ByteOf(firstValue) - (firstValue * _apart), ByteOf(endValue) - (endValue * _apart));
         }
 
         public void Dispose()
@@ -1242,6 +1297,7 @@ internal sealed class ColumnChunkWriter : IDisposable
         _dictionaryPage.Dispose();
         _firstHeader.Dispose();
         _plain?.Dispose();
+        _stagedLengths?.Dispose();
         _entryStarts?.Dispose();
         _entriesSeen?.Dispose();
         _measured.Dispose();
@@ -1578,6 +1634,13 @@ internal sealed class ColumnChunkWriter : IDisposable
             int entry = code - (code > nullCode ? 1 : 0);
             int start = starts[entry];
             int length = starts[entry + 1] - start;
+            if (_stagedLengths is { } lengths)
+            {
+                start += sizeof(int);
+                length -= sizeof(int);
+                BinaryPrimitives.WriteInt32LittleEndian(lengths.Reserve(sizeof(int)), length);
+            }
+
             if (length <= Vector128<byte>.Count && start + Vector128<byte>.Count <= entries.Length)
             {
                 // The vector's bytes past the value fall where the next goes, or in the slack.
@@ -1597,7 +1660,7 @@ internal sealed class ColumnChunkWriter : IDisposable
     /// <summary>Throws when a page's values take more than one buffer holds.</summary>
     private static void RequirePageRoom(long bytes)
     {
-        if (bytes > Array.MaxLength - Vector128<byte>.Count)
+        if (bytes > Array.MaxLength - ShortText)
         {
             throw new InvalidOperationException($"The page's values take {bytes} bytes, past what one buffer can hold.");
         }
@@ -1805,7 +1868,7 @@ internal sealed class ColumnChunkWriter : IDisposable
             {
                 ReadOnlySpan<byte> data = Unprefix(body, count);
                 ReadOnlySpan<int> lengths = Held<int>(_lengths)[..count];
-                DeltaByteArrays.EncodeLengths(lengths, data, _encoded.Reserve(DeltaByteArrays.SizeLengths(lengths, data.Length)));
+                EncodeLengths(data, lengths);
                 break;
             }
 
@@ -1978,36 +2041,108 @@ internal sealed class ColumnChunkWriter : IDisposable
         return ParquetEncoding.DeltaByteArray;
     }
 
-    /// <summary>
-    /// A byte array page's encoding: DELTA_LENGTH_BYTE_ARRAY, its lengths delta-encoded ahead of its
-    /// bytes, which the standard prefers to PLAIN, or DELTA_BYTE_ARRAY when the prefixes values share
-    /// save an eighth more, its rebuild costing a copy per value on read.
-    /// </summary>
+    /// <summary>The encoding of a PLAIN byte array page, as <see cref="ChooseText"/> chooses it.</summary>
     private ParquetEncoding ChooseBytes(ref ReadOnlySpan<byte> body, int count)
     {
         ReadOnlySpan<byte> data = Unprefix(body, count);
-        Span<int> lengths = Held<int>(_lengths)[..count];
-        int byLength = DeltaByteArrays.SizeLengths(lengths, data.Length);
-        Span<int> prefixes = Scratch<int>(ref _prefixes, count);
-        Span<int> suffixes = Scratch<int>(ref _suffixes, count);
-        int rest = DeltaByteArrays.Prefixes(data, lengths, prefixes, suffixes);
-        int byPrefix = DeltaByteArrays.SizePrefixes(prefixes, suffixes, rest);
-        _encoded.Clear();
-        if (byPrefix <= byLength - (byLength / 8))
+        ParquetEncoding encoding = ChooseText(data, Held<int>(_lengths)[..count]);
+        if (encoding != ParquetEncoding.Plain)
         {
-            DeltaByteArrays.EncodePrefixes(data, lengths, prefixes, suffixes, _encoded.Reserve(byPrefix));
             body = _encoded.WrittenSpan;
+        }
+
+        return encoding;
+    }
+
+    /// <summary>
+    /// The page of byte arrays of <paramref name="lengths"/> that lie back to back in <paramref name="body"/>, in the
+    /// encoding its column is pinned to or the one that pays, <paramref name="body"/> then its bytes.
+    /// </summary>
+    private ParquetEncoding EncodeText(ref ReadOnlySpan<byte> body, ReadOnlySpan<int> lengths)
+    {
+        ParquetEncoding encoding = _hint switch
+        {
+            ParquetEncodingHint.DeltaLengthByteArray => EncodeLengths(body, lengths),
+            ParquetEncodingHint.DeltaByteArray => EncodePrefixes(body, lengths, long.MaxValue),
+            _ => ChooseText(body, lengths),
+        };
+        if (encoding == ParquetEncoding.Plain)
+        {
+            // Values too few for their lengths to shrink: each behind its length.
+            _encoded.Clear();
+            Span<byte> plain = _encoded.Reserve(checked(body.Length + (lengths.Length * sizeof(int))));
+            foreach (int length in lengths)
+            {
+                BinaryPrimitives.WriteInt32LittleEndian(plain, length);
+                body[..length].CopyTo(plain[sizeof(int)..]);
+                body = body[length..];
+                plain = plain[(sizeof(int) + length)..];
+            }
+        }
+
+        body = _encoded.WrittenSpan;
+        return encoding;
+    }
+
+    /// <summary>
+    /// The encoding of byte arrays of <paramref name="lengths"/> that lie back to back in <paramref name="data"/>, laid out in
+    /// <see cref="_encoded"/>: DELTA_LENGTH_BYTE_ARRAY, its lengths delta-encoded ahead of its bytes, which the standard
+    /// prefers to PLAIN, or DELTA_BYTE_ARRAY when the prefixes values share save an eighth more, its rebuild costing a copy per
+    /// value on read. PLAIN, nothing laid out, when the encoded lengths are no shorter than they were.
+    /// </summary>
+    private ParquetEncoding ChooseText(ReadOnlySpan<byte> data, ReadOnlySpan<int> lengths)
+    {
+        // Priced by writing the lengths, which most pages keep, with room for the values behind them.
+        _encoded.Clear();
+        long room = Math.Min(Array.MaxLength, (long)DeltaBinaryPacked.MaxSize32(lengths.Length) + data.Length);
+        _encoded.Advance(DeltaBinaryPacked.Encode32(lengths, _encoded.GetSpan((int)room)));
+        int byLength = checked(_encoded.Length + data.Length);
+        if (EncodePrefixes(data, lengths, byLength - (byLength / 8)) == ParquetEncoding.DeltaByteArray)
+        {
             return ParquetEncoding.DeltaByteArray;
         }
 
-        if (byLength >= body.Length)
+        if (byLength >= data.Length + ((long)lengths.Length * sizeof(int)))
         {
             return ParquetEncoding.Plain;
         }
 
-        DeltaByteArrays.EncodeLengths(lengths, data, _encoded.Reserve(byLength));
-        body = _encoded.WrittenSpan;
+        _encoded.Write(data);
         return ParquetEncoding.DeltaLengthByteArray;
+    }
+
+    /// <summary>The byte arrays of <paramref name="lengths"/> in <paramref name="data"/> as DELTA_LENGTH_BYTE_ARRAY, in <see cref="_encoded"/>.</summary>
+    private ParquetEncoding EncodeLengths(ReadOnlySpan<byte> data, ReadOnlySpan<int> lengths)
+    {
+        _encoded.Clear();
+        DeltaByteArrays.EncodeLengths(lengths, data, _encoded.Reserve(DeltaByteArrays.SizeLengths(lengths, data.Length)));
+        return ParquetEncoding.DeltaLengthByteArray;
+    }
+
+    /// <summary>
+    /// The byte arrays of <paramref name="lengths"/> in <paramref name="data"/> as DELTA_BYTE_ARRAY, in <see cref="_encoded"/>, when
+    /// that takes <paramref name="most"/> bytes at most; PLAIN, nothing changed, when it takes more.
+    /// </summary>
+    private ParquetEncoding EncodePrefixes(ReadOnlySpan<byte> data, ReadOnlySpan<int> lengths, long most)
+    {
+        Span<int> prefixes = Scratch<int>(ref _prefixes, lengths.Length);
+        Span<int> suffixes = Scratch<int>(ref _suffixes, lengths.Length);
+        int rest = DeltaByteArrays.Prefixes(data, lengths, prefixes, suffixes);
+        if (rest > most)
+        {
+            // The values' rests alone pass it: their lengths need no pricing.
+            return ParquetEncoding.Plain;
+        }
+
+        int size = DeltaByteArrays.SizePrefixes(prefixes, suffixes, rest);
+        if (size > most)
+        {
+            return ParquetEncoding.Plain;
+        }
+
+        _encoded.Clear();
+        DeltaByteArrays.EncodePrefixes(data, lengths, prefixes, suffixes, _encoded.Reserve(size));
+        return ParquetEncoding.DeltaByteArray;
     }
 
     /// <summary>The checksum of a page whose bytes past its header are <paramref name="levels"/> then <paramref name="stored"/>.</summary>
@@ -2259,6 +2394,12 @@ internal sealed class ColumnChunkWriter : IDisposable
                 StageBits(node, start, count, dense, first);
                 return;
             case ValueConversion.ByteArray:
+                if (_stagedLengths is { } lengths && target == _values)
+                {
+                    StageTexts(node, start, count, values, dense, first, lengths);
+                    return;
+                }
+
                 StageBytes(node, start, count, dense, first, target);
                 return;
             case ValueConversion.Same:
@@ -2460,6 +2601,110 @@ internal sealed class ColumnChunkWriter : IDisposable
         }
 
         target.Advance((int)bytes);
+    }
+
+    /// <summary>
+    /// The byte arrays of the rows that hold one, back to back into the page's values, and their lengths into
+    /// <paramref name="lengths"/>: read from the views first, then what the copies of the values go by.
+    /// </summary>
+    private void StageTexts(CanonicalNode node, int start, int count, int values, bool dense, int first, BlockBytes lengths)
+    {
+        const int ViewSize = CanonicalSupport.ViewSize;
+        ReadOnlySpan<byte> raw = node.Views.Span.Slice(start * ViewSize, count * ViewSize);
+        ReadOnlySpan<ulong> mask = dense ? default : ValidWords(first, count);
+        int made = dense ? count : SetBits(mask);
+        RequireRoom(made, values, made, values);
+        Span<int> sizes = MemoryMarshal.Cast<byte, int>(lengths.GetSpan(values * sizeof(int)))[..values];
+        ref byte view = ref MemoryMarshal.GetReference(raw);
+        ref int size = ref MemoryMarshal.GetReference(sizes);
+        long bytes = 0;
+        if (dense)
+        {
+            for (int row = 0; row < count; row++)
+            {
+                uint length = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref view, row * ViewSize));
+                Unsafe.Add(ref size, row) = (int)length;
+                bytes += length;
+            }
+        }
+        else
+        {
+            int next = 0;
+            for (int w = 0; w < mask.Length; w++)
+            {
+                for (ulong word = mask[w]; word != 0; word &= word - 1)
+                {
+                    int row = (w << 6) + BitOperations.TrailingZeroCount(word);
+                    uint length = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref view, row * ViewSize));
+                    Unsafe.Add(ref size, next++) = (int)length;
+                    bytes += length;
+                }
+            }
+        }
+
+        RequirePageRoom(StagedBytes + bytes + ((long)values * sizeof(int)));
+        ViewValues views = new(node);
+        ReadOnlySpan<VortexBuffer> buffers = node.DataBuffers;
+        ReadOnlySpan<byte> heap = buffers.Length == 1 ? buffers[0].Span : default;
+        Span<byte> into = _values.GetSpan((int)bytes + ShortText);
+        int at = 0;
+        if (dense)
+        {
+            for (int row = 0; row < count; row++)
+            {
+                int length = Unsafe.Add(ref size, row);
+                CopyText(views, heap, ref Unsafe.Add(ref view, row * ViewSize), start + row, length, into[at..]);
+                at += length;
+            }
+        }
+        else
+        {
+            int next = 0;
+            for (int w = 0; w < mask.Length; w++)
+            {
+                for (ulong word = mask[w]; word != 0; word &= word - 1)
+                {
+                    int row = (w << 6) + BitOperations.TrailingZeroCount(word);
+                    int length = Unsafe.Add(ref size, next++);
+                    CopyText(views, heap, ref Unsafe.Add(ref view, row * ViewSize), start + row, length, into[at..]);
+                    at += length;
+                }
+            }
+        }
+
+        lengths.Advance(values * sizeof(int));
+        _values.Advance((int)bytes);
+    }
+
+    /// <summary>The bytes a value of up to as many is copied with whatever its length, those past it where the next goes or in the page's slack.</summary>
+    private const int ShortText = 64;
+
+    /// <summary>
+    /// Copies the value of <paramref name="length"/> bytes that <paramref name="view"/>, row <paramref name="row"/>'s, holds or
+    /// names, to the start of <paramref name="into"/>, which has <see cref="ShortText"/> bytes and the value's at least.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void CopyText(scoped in ViewValues views, ReadOnlySpan<byte> heap, ref byte view, int row, int length, Span<byte> into)
+    {
+        ref byte to = ref MemoryMarshal.GetReference(into);
+        if (length <= CanonicalSupport.MaxInlineViewLength)
+        {
+            Unsafe.WriteUnaligned(ref to, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref view, sizeof(int))));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref to, sizeof(ulong)), Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref view, sizeof(int) + sizeof(ulong))));
+            return;
+        }
+
+        uint buffer = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref view, 8));
+        uint offset = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref view, 12));
+        if (length <= ShortText && buffer == 0 && offset + (long)ShortText <= heap.Length)
+        {
+            ref byte from = ref Unsafe.Add(ref MemoryMarshal.GetReference(heap), (nint)offset);
+            Unsafe.WriteUnaligned(ref to, Unsafe.ReadUnaligned<Vector256<byte>>(ref from));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref to, 32), Unsafe.ReadUnaligned<Vector256<byte>>(ref Unsafe.Add(ref from, 32)));
+            return;
+        }
+
+        views.At(row).CopyTo(into);
     }
 
     /// <summary>
