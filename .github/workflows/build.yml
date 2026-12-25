@@ -238,8 +238,8 @@ jobs:
               --filter-not-trait Category=RunsAlone
               --filter-class Vorticity.Tests.Compute.CodeAnswersTests
           # The library in a 32-bit process, x86's: its own choices of a codec and of reads that map nothing, and every
-          # size that would be a pointer's. The kernels', the codecs', the formats' and the files' namespaces, their classes
-          # that run alone left out, since the ceilings of those are a 64-bit process's.
+          # size that would be a pointer's. The whole suite, but the classes that run alone, whose ceilings are a 64-bit
+          # process's.
           - name: Vorticity in a 32-bit process on Windows
             key: x86-windows
             os: windows-latest
@@ -247,15 +247,6 @@ jobs:
             runtime: win-x86
             filters: >-
               --filter-not-trait Category=RunsAlone
-              --filter-namespace Vorticity.Tests.Arrays*
-              --filter-namespace Vorticity.Tests.Buffers*
-              --filter-namespace Vorticity.Tests.Codecs*
-              --filter-namespace Vorticity.Tests.Compute*
-              --filter-namespace Vorticity.Tests.File*
-              --filter-namespace Vorticity.Tests.IO*
-              --filter-namespace Vorticity.Tests.Parquet*
-              --filter-namespace Vorticity.Tests.Serialization*
-              --filter-namespace Vorticity.Tests.Writing*
           - name: the conformance corpus
             key: conformance
             projects: tests/Vorticity.Conformance

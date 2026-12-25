@@ -49,8 +49,8 @@ pointer. What such a process cannot do is decided in one place each:
 | 64-bit words | an array of bytes starts on a multiple of four, and a 32-bit Arm processor faults on an interlocked access or a load of a double that does not start on its own: words shared between lanes are 32 bits wide, and doubles at any offset of a page are read unaligned | `Slots`, `WkbBounds` |
 
 The choice of a codec is a test of `IntPtr.Size`, a constant to the JIT and to Native AOT: a 64-bit
-process runs what it would without it. CI runs the kernels, the codecs, the reads and the writes in
-an x86 process on Windows.
+process runs what it would without it. CI runs the test suite in an x86 process on Windows, but for
+the classes that hold a 64-bit process to its allocations.
 
 ## 2. Where things are
 
