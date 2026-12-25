@@ -111,6 +111,15 @@ internal static class Alignment
         (int)(AlignUp(position, alignment) - position);
 
     /// <summary>
+    /// The bytes from <paramref name="address"/> to the first multiple of <paramref name="alignment"/> at or after it. An
+    /// address is no position: half of those of a 32-bit process are negative as a signed integer, and are rounded all the same.
+    /// </summary>
+    /// <param name="address">The address of a pinned array's first byte.</param>
+    /// <param name="alignment">A positive power of two.</param>
+    /// <returns>A value in <c>[0, alignment)</c>.</returns>
+    internal static int LeadOf(nint address, int alignment) => (int)(-address & (alignment - 1));
+
+    /// <summary>
     /// Returns <see langword="true"/> when <paramref name="pointer"/> is a multiple of
     /// <paramref name="alignment"/>.
     /// </summary>
