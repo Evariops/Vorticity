@@ -192,7 +192,14 @@ internal static class ChunkReads
         long bytes = 0;
         foreach (int leaf in leaves)
         {
-            bytes += file.ChunkRange(file.Footer.Chunk(group, leaf)).Length;
+            ColumnChunkMetadata chunk = file.Footer.Chunk(group, leaf);
+            if (chunk.Hidden)
+            {
+                // Its key is not given: the read refuses it, with its column's name.
+                return false;
+            }
+
+            bytes += file.ChunkRange(chunk).Length;
         }
 
         return bytes > file.Options.WindowedBytes;
