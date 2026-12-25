@@ -282,38 +282,17 @@ public sealed partial class DirectGroupKeysTests
                 Vorticity.Aggregation totals = file.Scan<DenseReading>().GroupBy(r => r.Dense).Select(g => (g.Key, g.Count(), g.Sum(r => r.Value)));
                 totals.Plan.Core = false;
                 totals.Plan.CoreUnderPressure = true;
-                AggregationPartition[] lanes = [];
-                totals.Plan.Watch = partitions => Volatile.Write(ref lanes, partitions);
                 bool held = false;
-                using CancellationTokenSource read = new CancellationTokenSource();
-                Thread turning = new Thread(() =>
+                totals.Plan.WatchEnd = lane =>
                 {
-                    while (!read.IsCancellationRequested && !Array.Exists(Volatile.Read(ref lanes), lane => lane.HasEnded))
+                    // Asked for, the core is made, and the lanes that end from then on merge their tables, this one's first.
+                    _ = lane.Pressure!.Core;
+                    if (lane.HoldsRowGroups)
                     {
-                        Thread.SpinWait(20);
+                        Volatile.Write(ref held, true);
                     }
-
-                    // Asked for, the core is made, and every lane that ends from then on merges its table with the others'.
-                    _ = Array.Find(Volatile.Read(ref lanes), lane => lane.Pressure is not null)?.Pressure!.Core;
-                    while (!read.IsCancellationRequested)
-                    {
-                        held |= Array.Exists(Volatile.Read(ref lanes), lane => lane.HasEnded && lane.HoldsRowGroups);
-                        Thread.SpinWait(20);
-                    }
-                });
-                turning.Start();
-                List<SparseTotal> answer;
-                try
-                {
-                    answer = await ListAsync(totals.As<SparseTotal>());
-                }
-                finally
-                {
-                    await read.CancelAsync();
-                    turning.Join();
-                }
-
-                Assert.Equal(expected, answer.OrderBy(t => t.Sparse));
+                };
+                Assert.Equal(expected, (await ListAsync(totals.As<SparseTotal>())).OrderBy(t => t.Sparse));
                 Assert.False(held);
             }
         }

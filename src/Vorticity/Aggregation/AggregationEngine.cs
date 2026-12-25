@@ -252,6 +252,9 @@ internal sealed class AggregationPlan
     /// <summary>Called with the lanes' partitions once made, before the pass: what a test watches their tables by. Null but in tests.</summary>
     internal Action<AggregationPartition[]>? Watch { get; set; }
 
+    /// <summary>Called with each lane under pressure as it is told ended, before its table is merged or left to another lane. Null but in tests.</summary>
+    internal Action<AggregationPartition>? WatchEnd { get; set; }
+
     /// <summary>
     /// Whether the lanes' groups merge in parts (true) or in series (false), or as the merge weighs
     /// them (null, the default): the switch the tests force each merge with, whichever lane the
@@ -2238,6 +2241,7 @@ internal sealed class AggregationPartition
         }
 
         Volatile.Write(ref _ended, true);
+        _plan.WatchEnd?.Invoke(this);
         GroupCore? core = pressure.Turned ? pressure.Core : null;
         if (core is not null)
         {
