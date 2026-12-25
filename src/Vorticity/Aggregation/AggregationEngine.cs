@@ -4950,25 +4950,25 @@ internal static class AggregationEngine
     /// <returns>The largest, which holds their groups; null when every lane turned.</returns>
     internal static AggregationPartition? MergeUnturned(AggregationPartition[] partitions, bool ended = false)
     {
+        // Which lanes ran out of rows is read once: one that does while the others are merged would join them with the values
+        // no row met still among its groups. It merges its own table in its turn.
+        AggregationPartition[] unturned = Array.FindAll(partitions, partition => partition.Core is null && partition.Keys is not null && (!ended || partition.HasEnded));
         AggregationPartition? largest = null;
-        foreach (AggregationPartition partition in partitions)
+        foreach (AggregationPartition partition in unturned)
         {
-            if (partition.Core is null && partition.Keys is { } keys && (!ended || partition.HasEnded))
+            // A lane whose key numbers its span whole still holds the values no row met, which are no groups.
+            partition.DropUnmet();
+            partition.Trim();
+            if (largest is null || partition.Keys!.Count > largest.Keys!.Count)
             {
-                // A lane whose key numbers its span whole still holds the values no row met, which are no groups.
-                partition.DropUnmet();
-                partition.Trim();
-                if (largest is null || keys.Count > largest.Keys!.Count)
-                {
-                    largest = partition;
-                }
+                largest = partition;
             }
         }
 
         int[]? numbers = null;
-        foreach (AggregationPartition partition in partitions)
+        foreach (AggregationPartition partition in unturned)
         {
-            if (partition.Core is null && partition.Keys is not null && (!ended || partition.HasEnded) && !ReferenceEquals(partition, largest))
+            if (!ReferenceEquals(partition, largest))
             {
                 largest!.MergeFrom(partition, ref numbers);
                 largest.Recount();

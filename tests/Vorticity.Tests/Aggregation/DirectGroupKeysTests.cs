@@ -256,6 +256,65 @@ public sealed partial class DirectGroupKeysTests
             groups.Select(g => (g.Key, g.Count(), g.Sum(r => r.Value), g.Min(r => r.Value), g.Max(r => r.Price), g.Average(r => r.Price)));
     }
 
+    // Lanes that number one span whole, a value in five on no row, and the query turned to the core as the first of them runs
+    // out of rows: the others end while those that did are merged, and none brings the values no row met. Asked thirty times,
+    // the lanes ending in another order each: about half of them held such values when a lane was merged as it ended.
+    [Fact]
+    public async Task LanesThatEndWhileOthersAreMergedBringOnlyTheValuesMet()
+    {
+        Random random = new Random(12);
+        DenseReading[] rows = new DenseReading[600_000];
+        for (int i = 0; i < rows.Length; i++)
+        {
+            int key = random.Next(60_000);
+            rows[i] = new DenseReading(key % 5 == 3 ? key - 1 : key, 0, random.Next(-1_000, 1_000), random.NextDouble());
+        }
+
+        string path = await WriteAsync(rows);
+        try
+        {
+            SparseTotal[] expected = [.. rows.GroupBy(r => r.Dense).Select(g => new SparseTotal(g.Key, g.Count(), g.Sum(r => r.Value))).OrderBy(t => t.Sparse)];
+            await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = 4);
+            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+            for (int round = 0; round < 30; round++)
+            {
+                Vorticity.Aggregation totals = file.Scan<DenseReading>().GroupBy(r => r.Dense).Select(g => (g.Key, g.Count(), g.Sum(r => r.Value)));
+                totals.Plan.Core = false;
+                totals.Plan.CoreUnderPressure = true;
+                AggregationPartition[] lanes = [];
+                totals.Plan.Watch = partitions => Volatile.Write(ref lanes, partitions);
+                using CancellationTokenSource read = new CancellationTokenSource();
+                Thread turning = new Thread(() =>
+                {
+                    while (!read.IsCancellationRequested && !Array.Exists(Volatile.Read(ref lanes), lane => lane.HasEnded))
+                    {
+                        Thread.SpinWait(20);
+                    }
+
+                    // Asked for, the core is made, and every lane that ends from then on merges its table with the others'.
+                    _ = Array.Find(Volatile.Read(ref lanes), lane => lane.Pressure is not null)?.Pressure!.Core;
+                });
+                turning.Start();
+                List<SparseTotal> answer;
+                try
+                {
+                    answer = await ListAsync(totals.As<SparseTotal>());
+                }
+                finally
+                {
+                    await read.CancelAsync();
+                    turning.Join();
+                }
+
+                Assert.Equal(expected, answer.OrderBy(t => t.Sparse));
+            }
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
     // 400 000 rows over a span of 300 000 values, past the private cache, a null in seventeen among them: a lane alone numbers
     // the span whole once its first rows say it is dense, and answers as one that never does, on states of each kind a record
     // holds. Not under a filter, which its first rows do not foretell, nor on twenty thousand values spread over the span.
