@@ -302,7 +302,7 @@ public sealed partial class ShreddedVariantHollowTests
         Doc[] docs = new Doc[Rows];
         for (int row = 0; row < Rows; row++)
         {
-            docs[row] = new Doc(row, NextSteady(random, ref fields), random.Next(10) == 0 ? null : NextSteady(random, ref extra));
+            docs[row] = new Doc(row, NextSteady(random, ref fields), random.Next(10) == 0 ? default(Variant?) : NextSteady(random, ref extra));
         }
 
         return docs;
