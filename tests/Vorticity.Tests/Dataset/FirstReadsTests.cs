@@ -64,6 +64,51 @@ public sealed partial class FirstReadsTests
         Assert.Equal(2 * Objects, counted.Requests - before);
     }
 
+    /// <summary>A record of a dataset sorted by time, whose objects of more than a granule say where each granule of a chunk lies.</summary>
+    [VortexRecord]
+    public partial record struct Sale(DateTime At, double Price);
+
+    /// <summary>
+    /// A count asked again, of objects whose segments the cache holds, finds nothing to read ahead before it makes what a read
+    /// ahead takes: a plan of its granules, a reservation and two sets of requests a split took 25 KB an object, where the
+    /// count takes 4.
+    /// </summary>
+    [Fact]
+    public async Task ACountAskedAgainMakesNothingToReadAhead()
+    {
+        await using MemoryObjectStore store = new MemoryObjectStore();
+        DatasetLayout byTime = new DatasetLayout { SortKey = [LayoutValue.Column(nameof(Sale.At))] };
+        DateTime start = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        Random random = new Random(26);
+        int expected = 0;
+        await using (VortexDataset written = await VortexDataset.CreateAsync(store, Sale.Schema, new DatasetOptions { Layout = byTime }, Ct))
+        {
+            for (int o = 0; o < Objects; o++)
+            {
+                Sale[] sales = [.. Enumerable.Range(0, 40_000).Select(i => new Sale(start.AddHours(o).AddMilliseconds(i), Math.Round(random.NextDouble() * 100, 2)))];
+                expected += sales.Count(s => s.Price < 50);
+                await using ObjectDraft draft = written.StartObject();
+                await draft.Writer.WriteAsync<Sale>(sales, Ct);
+                await written.AppendAsync(draft, Ct);
+            }
+        }
+
+        await using VortexSession session = VortexSession.Create(o => (o.MaxDegreeOfParallelism, o.SegmentCache) = (1, new SegmentCache(64L << 20)));
+        await using CountingObjectStore counted = new CountingObjectStore(store);
+        await using VortexDataset dataset = await VortexDataset.OpenAsync(
+            counted, new DatasetOptions { Layout = byTime, CostProfile = CostProfile.Memory, Session = session }, Ct);
+        long least = long.MaxValue;
+        for (int i = 0; i < 12; i++)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            int thread = Environment.CurrentManagedThreadId;
+            Assert.Equal(expected, await dataset.Scan<Sale>().Where(s => s.Price < 50).CountAsync(Ct));
+            least = i > 1 && Environment.CurrentManagedThreadId == thread ? Math.Min(least, GC.GetAllocatedBytesForCurrentThread() - before) : least;
+        }
+
+        Assert.True(least < Objects * (8L << 10), $"{least:N0} bytes for a count of {Objects} objects asked again");
+    }
+
     private static async Task AskedAsync(MemoryObjectStore store, int degree, Func<VortexDataset, Task<long>> ask, long expected, int[]? sizes)
     {
         await using VortexSession session = VortexSession.Create(o => (o.MaxDegreeOfParallelism, o.SegmentCache) = (degree, new SegmentCache(64L << 20)));
@@ -80,7 +125,7 @@ public sealed partial class FirstReadsTests
     {
         Random random = new Random(26);
         Reading[] rows = [.. Enumerable.Range(0, Objects * ObjectRows).Select(_ => new Reading(random.NextInt64(), random.Next(0, 50), random.NextInt64()))];
-        await using VortexDataset written = await VortexDataset.CreateAsync(store, Reading.Schema, Options(null), Ct);
+        await using VortexDataset written = await VortexDataset.CreateAsync(store, Reading.Schema, new DatasetOptions { CostProfile = CostProfile.Remote }, Ct);
         for (int o = 0; o < Objects; o++)
         {
             await using ObjectDraft draft = written.StartObject();
@@ -91,6 +136,5 @@ public sealed partial class FirstReadsTests
         return rows;
     }
 
-    private static DatasetOptions Options(VortexSession? session) =>
-        session is null ? new DatasetOptions { CostProfile = CostProfile.Remote } : new DatasetOptions { CostProfile = CostProfile.Remote, Session = session };
+    private static DatasetOptions Options(VortexSession session) => new DatasetOptions { CostProfile = CostProfile.Remote, Session = session };
 }

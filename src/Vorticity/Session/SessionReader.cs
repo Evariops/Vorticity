@@ -53,17 +53,20 @@ internal sealed class SessionReader : ISegmentReader, Indexes.IIndexRegionReader
     internal static bool Keeps(ISegmentReader reader) =>
         reader is SessionReader { _cache: { CapacityBytes: >= LeastKeeping } } && !reader.CostsNoRoundTrip && !SegmentCache.Passing;
 
+    /// <summary>Whether the session's cache holds the segment <paramref name="spec"/> of <paramref name="reader"/>; false for a reader with none.</summary>
+    internal static bool Holds(ISegmentReader reader, in SegmentSpec spec) =>
+        reader is SessionReader { _cache: { } cache } session && cache.Holds(session._key, (long)spec.Offset, (int)spec.Length);
+
     /// <summary>The bytes of the slots of <paramref name="requests"/> not filled, whose segments the session's cache does not hold for <paramref name="reader"/>.</summary>
     internal static long Unheld(ISegmentReader reader, SegmentRequestSet requests)
     {
-        SessionReader session = (SessionReader)reader;
         long bytes = 0;
         for (int slot = 0; slot < requests.Count; slot++)
         {
             if (!requests.IsFilled(slot))
             {
                 SegmentSpec spec = requests.GetSpec(slot);
-                bytes += session._cache!.Holds(session._key, (long)spec.Offset, (int)spec.Length) ? 0 : spec.Length;
+                bytes += Holds(reader, in spec) ? 0 : spec.Length;
             }
         }
 

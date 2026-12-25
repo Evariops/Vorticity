@@ -271,16 +271,39 @@ internal sealed partial class TerminalScan
 
     /// <summary>
     /// The most bytes one of the first <paramref name="count"/> of <paramref name="splits"/>, cut by <paramref name="plan"/>,
-    /// asks of the source that no split before it does; 0 when only the first does, and nothing is read ahead of the others.
+    /// asks of the source that no split before it does; 0 when only the first does, and nothing is read ahead of the others,
+    /// nor when the session's cache holds what they ask for, as it does for a question asked again.
     /// </summary>
+    /// <remarks>
+    /// In the segment set of a context lent, which the first lane then takes, and the chunks looked for whole before their
+    /// granules are planned: a count asked again over 96 objects, a set and a plan made for each, allocated 0.9 MB to find
+    /// nothing to read (2026-12-25).
+    /// </remarks>
+    private long LargestReadAhead(SplitPlan plan, Block<RowRange> splits, int count, BlockMask? live, Indexes.VariantKeyReads? keys)
+    {
+        using LentContext lent = new LentContext(Rent(live));
+        SegmentRequestSet requests = lent.Context.Segments;
+        (requests.VariantKeys, requests.ZoneKeys, requests.Granules) = (keys, null, null);
+        long largest = Largest(requests, plan, splits, count);
+        if (largest > 0 && _granules is not null)
+        {
+            requests.Release();
+            Describe(requests, live, keys);
+            largest = Largest(requests, plan, splits, count);
+            requests.Granules = null;
+        }
+
+        requests.VariantKeys = null;
+        return largest;
+    }
+
+    /// <summary><see cref="LargestReadAhead"/>, the splits registered in <paramref name="requests"/> as it was told they are read.</summary>
     /// <remarks>
     /// By the first split of each run that lies in one window: a chunk larger than a split is asked for by all of them alike,
     /// and a day's object cut into 132 000 splits holds a few thousand windows.
     /// </remarks>
-    private long LargestReadAhead(SplitPlan plan, Block<RowRange> splits, int count, BlockMask? live, Indexes.VariantKeyReads? keys)
+    private long Largest(SegmentRequestSet requests, SplitPlan plan, Block<RowRange> splits, int count)
     {
-        using SegmentRequestSet requests = new SegmentRequestSet { Account = Account };
-        Describe(requests, live, keys);
         long largest = 0;
         long window = -1;
         bool further = false;
@@ -290,7 +313,7 @@ internal sealed partial class TerminalScan
             if (splits[i].Start - lead == window)
             {
                 // Read by its granules, a chunk gives each split of a window its own ranges.
-                further |= requests.Granules is not null;
+                further |= _granules is not null;
                 continue;
             }
 
@@ -301,7 +324,7 @@ internal sealed partial class TerminalScan
             for (int slot = before; slot < requests.Count; slot++)
             {
                 SegmentSpec spec = requests.GetSpec(slot);
-                bytes += requests.IsFilled(slot) || _file.Holds(in spec) ? 0 : spec.Length;
+                bytes += requests.IsFilled(slot) || _file.Holds(in spec) || SessionReader.Holds(_file.Source, in spec) ? 0 : spec.Length;
             }
 
             further |= i > 0 && bytes > 0;
