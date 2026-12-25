@@ -2384,7 +2384,8 @@ internal sealed class FixedKeys<TValue> : GroupKeys
                     _account.Return(Block<int>.Over(_pages[at], _pages[at].Length / sizeof(int)));
                 }
 
-                _pages[at] = Unmet;
+                // The page every number reads until its own is made starts at its array's first number.
+                (_pages[at], _pageStarts![at]) = (Unmet, 0);
             }
 
             _slab = null;

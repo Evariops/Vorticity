@@ -104,6 +104,32 @@ public sealed partial class DirectGroupKeysTests
         Assert.Equal(5, keys.NullGroup());
     }
 
+    // A span of ten pages numbered whole, then its unmet values dropped while rows still come, as a lane that keeps its table
+    // under pressure does: its pages given back start where they did before, and are read from there until made again. The
+    // values kept are found under their ranks, the others numbered as they come.
+    [Fact]
+    public void ASpanNumberedWholeIsFollowedByPagesMadeAgain()
+    {
+        const int Span = 40_000;
+        FixedKeys<int> keys = new FixedKeys<int>(Shape(VortexType.Int32), sorted: false, new KeyBounds(0, Span - 1), probeAhead: 0);
+        int[] odd = [.. Enumerable.Range(0, Span / 2).Select(i => (2 * i) + 1)];
+        new Random(3).Shuffle(odd);
+        AssertGroupedAs(keys, odd, [.. Enumerable.Range(0, odd.Length)]);
+
+        // Met once more, so that the next rows are looked for in the pages before they are taken for new values.
+        AssertGroupedAs(keys, odd, [.. Enumerable.Range(0, odd.Length)]);
+        Assert.True(keys.TryNumberDense(out Block<int> numbers));
+        Blocks.Return(numbers);
+        Block<int> met = keys.Met(out int count);
+        keys.Keep(met.AsSpan(0, count));
+        Blocks.Return(met);
+        Assert.Equal(odd.Length, keys.Count);
+
+        AssertGroupedAs(keys, odd, [.. odd.Select(value => value / 2)]);
+        int[] even = [.. Enumerable.Range(0, Span / 2).Select(i => 2 * i)];
+        AssertGroupedAs(keys, even, [.. Enumerable.Range(odd.Length, even.Length)]);
+    }
+
     // Two lanes that number one span whole, each with a null and a value past the bounds: the second's groups past the span are
     // found in the first's by their keys, its values are met there under the same numbers, a run of words at a time, and the
     // groups kept are those either lane met.
