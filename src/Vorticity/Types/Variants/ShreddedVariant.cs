@@ -48,7 +48,7 @@ namespace Vorticity.Types.Variants;
 /// an object beside a typed object, whether or not the object defines a field.
 /// </para>
 /// </remarks>
-internal sealed class ShreddedVariant
+internal sealed partial class ShreddedVariant
 {
     private const string Id = "vortex.parquet.variant";
 
@@ -215,7 +215,6 @@ internal sealed class ShreddedVariant
 
         // The written values' buffer follows the value column's, whose views a row taking its value keeps.
         ReadOnlySpan<byte> values = root.Value >= 0 ? root.ValueViews.Span : default;
-        List(root);
         try
         {
             WriteRows(root, node.Length, into, values, metadataViews, metadataBuffers, root.Value >= 0 ? root.ValueBufferCount : 0);
@@ -392,6 +391,7 @@ internal sealed class ShreddedVariant
         _lastUsed = _used;
         _used = 0;
         _busy = false;
+        EndBlocks();
     }
 
     /// <summary>
@@ -493,13 +493,7 @@ internal sealed class ShreddedVariant
         int words = (rows + 63) >> 6;
         foreach (Shred field in root.Fields)
         {
-            int fixedSize = field.Kind switch
-            {
-                ShredKind.Bool => 1,
-                ShredKind.Fixed => 1 + field.Width,
-                ShredKind.Decimal => 2 + field.Width,
-                _ => 0,
-            };
+            int fixedSize = FixedSize(field);
             bool text = field.Kind == ShredKind.String;
             ReadOnlySpan<byte> typedViews = field.Typed >= 0 && fixedSize == 0 ? field.Data.Span : default;
             ReadOnlySpan<byte> valueViews = field.Value >= 0 ? field.ValueViews.Span : default;
@@ -551,6 +545,15 @@ internal sealed class ShreddedVariant
         return true;
     }
 
+    /// <summary>The bytes every typed value of the leaf <paramref name="field"/> takes in an object, 0 for a text or bytes, whose length counts.</summary>
+    private static int FixedSize(Shred field) => field.Kind switch
+    {
+        ShredKind.Bool => 1,
+        ShredKind.Fixed => 1 + field.Width,
+        ShredKind.Decimal => 2 + field.Width,
+        _ => 0,
+    };
+
     /// <summary>
     /// Each row's view into <paramref name="into"/> as <see cref="WriteRows"/> writes it, a row rebuilt there sized here
     /// from <paramref name="sizes"/> and <paramref name="counts"/> (<see cref="SizeLeaves"/>) and from the object its
@@ -573,7 +576,7 @@ internal sealed class ShreddedVariant
         {
             if ((row & 63) == 0)
             {
-                same = SameWord(root, row >> 6, rows, metadataViews);
+                same = SameWord(root, row >> 6, rows, metadataViews, out _);
             }
 
             Span<byte> view = into.Slice(row * ViewSize, ViewSize);
@@ -781,55 +784,83 @@ internal sealed class ShreddedVariant
         }
     }
 
-    /// <summary>Each row's view into <paramref name="into"/>, its value written into the scratch where the row is rebuilt.</summary>
+    /// <summary>
+    /// Each row's view into <paramref name="into"/>, its value written into the scratch where the row is rebuilt: a block of
+    /// rows at a time, a key after the other where the block allows it (<see cref="WriteBlock"/>), a row after the other
+    /// otherwise.
+    /// </summary>
+    /// <remarks>
+    /// A row whose metadata and every node's slot are the row before's, rebuilt or viewed so itself, views the value rebuilt
+    /// for that one. A metric's series holds the same attributes row after row, which were rebuilt each, a twelfth of a
+    /// consolidation of shredded metric records (2026-11-16). Which rows hold what the row before holds is told a word of 64
+    /// rows at a time (<see cref="SameWord"/>).
+    /// </remarks>
     private void WriteRows(
         Shred root, int rows, Span<byte> into, ReadOnlySpan<byte> values, ReadOnlySpan<byte> metadataViews,
         ReadOnlySpan<VortexBuffer> metadataBuffers, int own)
+    {
+        Span<ulong> rebuiltWords = stackalloc ulong[BlockWords];
+        Span<ulong> sameWords = stackalloc ulong[BlockWords];
+        bool blocks = Sizes && root.Fields.Length <= MostBlockKeys;
+        bool listed = false;
+        for (int from = 0; from < rows; from += BlockRows)
+        {
+            int count = Math.Min(BlockRows, rows - from);
+            int words = (count + 63) >> 6;
+            Span<ulong> rebuilt = rebuiltWords[..words];
+            Span<ulong> same = sameWords[..words];
+            int wanted = 0;
+            for (int w = 0; w < words; w++)
+            {
+                same[w] = SameWord(root, (from >> 6) + w, rows, metadataViews, out ulong held);
+                rebuilt[w] = held & ~same[w];
+                wanted += BitOperations.PopCount(rebuilt[w]);
+            }
+
+            if (blocks && wanted >= LeastRows
+                && WriteBlock(root, from, count, rows, rebuilt, same, into, values, metadataViews, metadataBuffers, own))
+            {
+                continue;
+            }
+
+            if (!listed && wanted >= (blocks ? RowsListed : 1))
+            {
+                List(root);
+                listed = true;
+            }
+
+            WriteOneByOne(root, from, count, rebuilt, same, into, values, metadataViews, metadataBuffers, own);
+        }
+    }
+
+    /// <summary>
+    /// The views and the values of the <paramref name="count"/> rows from <paramref name="from"/>, a row at a time:
+    /// <paramref name="rebuilt"/> tells those to rebuild, <paramref name="same"/> those that view the value of the row before.
+    /// </summary>
+    private void WriteOneByOne(
+        Shred root, int from, int count, ReadOnlySpan<ulong> rebuilt, ReadOnlySpan<ulong> same, Span<byte> into,
+        ReadOnlySpan<byte> values, ReadOnlySpan<byte> metadataViews, ReadOnlySpan<VortexBuffer> metadataBuffers, int own)
     {
         VariantDictionary dictionary = default;
         ulong lastLow = 0;
         ulong lastHigh = 0;
         bool seen = false;
-
-        // The last row rebuilt, -1 after any other: a row whose metadata and every node's slot are that row's views the
-        // value rebuilt for it. A metric's series holds the same attributes row after row, which were rebuilt each, a twelfth
-        // of a consolidation of shredded metric records (2026-11-16). Which rows hold what the row before holds is told a
-        // word of 64 rows at a time, as the rows come to it (SameWord).
-        int rebuilt = -1;
-        ulong same = 0;
-        for (int row = 0; row < rows; row++)
+        for (int i = 0; i < count; i++)
         {
-            if ((row & 63) == 0)
-            {
-                same = SameWord(root, row >> 6, rows, metadataViews);
-            }
-
+            int row = from + i;
             Span<byte> view = into.Slice(row * ViewSize, ViewSize);
-            if (!root.Group[row])
+            if (((same[i >> 6] >> (i & 63)) & 1) != 0)
             {
-                view.Clear();
-                rebuilt = -1;
+                into.Slice((row - 1) * ViewSize, ViewSize).CopyTo(view);
                 continue;
             }
 
-            if (root.Typed < 0 || !root.TypedPresent[row])
+            if (((rebuilt[i >> 6] >> (i & 63)) & 1) == 0)
             {
-                if (root.Value >= 0 && root.ValuePresent[row])
-                {
-                    values.Slice(row * ViewSize, ViewSize).CopyTo(view);
-                }
-                else
-                {
-                    // Missing where a value is required: the variant null, one byte, inline.
-                    view.Clear();
-                    view[0] = 1;
-                }
-
-                rebuilt = -1;
+                AsItIs(root, row, view, values);
                 continue;
             }
 
-            bool sameMetadata = true;
             if (_objects)
             {
                 // A view equal to the last row's views the same bytes: a column of one metadata,
@@ -841,42 +872,56 @@ internal sealed class ShreddedVariant
                 {
                     dictionary = Dictionary(BlockStatsPass.Value(metadataBuffers, metadataViews, row));
                     (lastLow, lastHigh, seen) = (low, high, true);
-                    sameMetadata = false;
                 }
-            }
-
-            if (rebuilt == row - 1 && sameMetadata && rebuilt >= 0 && ((same >> (row & 63)) & 1) != 0)
-            {
-                into.Slice(rebuilt * ViewSize, ViewSize).CopyTo(view);
-                rebuilt = row;
-                continue;
             }
 
             int start = _used;
             Write(root, row, in dictionary);
             CanonicalSupport.WriteView(ref MemoryMarshal.GetReference(view), ref _scratch[start], _used - start, own, start);
-            rebuilt = row;
+        }
+    }
+
+    /// <summary>
+    /// The view of row <paramref name="row"/>, which holds no typed value: none for a null row, the value column's, or the
+    /// variant null where a value is required and none is there.
+    /// </summary>
+    private static void AsItIs(Shred root, int row, Span<byte> view, ReadOnlySpan<byte> values)
+    {
+        bool grouped = root.Group[row];
+        if (grouped && root.Value >= 0 && root.ValuePresent[row])
+        {
+            values.Slice(row * ViewSize, ViewSize).CopyTo(view);
+            return;
+        }
+
+        view.Clear();
+        if (grouped)
+        {
+            // Missing where a value is required: the variant null, one byte, inline.
+            view[0] = 1;
         }
     }
 
     /// <summary>
     /// The rows of word <paramref name="word"/> of the <paramref name="rows"/>, a bit a row, the first lowest, that view the
     /// value rebuilt for the row before them: those that hold a typed value as the row before does, under the same view of
-    /// metadata, and whose every node holds what it holds at the row before (<see cref="SameSlots"/>).
+    /// metadata, and whose every node holds what it holds at the row before (<see cref="SameSlots"/>). The rows that hold a
+    /// typed value in <paramref name="held"/>.
     /// </summary>
     /// <remarks>
     /// Asked a row at a time of every node, the presences read a bit each and a call a node, this was the first function of
     /// a consolidation of metric records, 3.9 of its 67 billion cycles, on the lanes that decode its inputs (2026-11-19). A
     /// word of rows reads each presence once and compares a node's slots in one loop.
     /// </remarks>
-    private ulong SameWord(Shred root, int word, int rows, ReadOnlySpan<byte> metadataViews)
+    private ulong SameWord(Shred root, int word, int rows, ReadOnlySpan<byte> metadataViews, out ulong held)
     {
+        held = 0;
         if (root.Typed < 0)
         {
             return 0;
         }
 
-        ulong held = root.Group.Word(word, rows, out ulong heldBefore) & root.TypedPresent.Word(word, rows, out ulong typedBefore);
+        held = root.Group.Word(word, rows, out ulong heldBefore) & root.TypedPresent.Word(word, rows, out ulong typedBefore);
         ulong candidates = held & heldBefore & typedBefore;
         if (candidates != 0 && _objects)
         {
@@ -1602,15 +1647,25 @@ internal sealed class ShreddedVariant
     /// </summary>
     private static void Unscaled(Shred shred, int slot, Span<byte> destination)
     {
+        if (!TryUnscaled(shred, slot, destination, out Int128 value))
+        {
+            throw new VortexFormatException($"{Name(shred.Path)} holds the decimal {value}, past the {destination.Length} bytes its precision allows.");
+        }
+    }
+
+    /// <summary><see cref="Unscaled"/>; false, and nothing written, for a <paramref name="value"/> past the width.</summary>
+    private static bool TryUnscaled(Shred shred, int slot, Span<byte> destination, out Int128 value)
+    {
+        value = default;
         int storage = shred.Storage;
         ReadOnlySpan<byte> stored = shred.Data.Span.Slice(slot * storage, storage);
         if (storage == destination.Length)
         {
             stored.CopyTo(destination);
-            return;
+            return true;
         }
 
-        Int128 value = storage switch
+        value = storage switch
         {
             1 => (sbyte)stored[0],
             2 => BinaryPrimitives.ReadInt16LittleEndian(stored),
@@ -1626,12 +1681,13 @@ internal sealed class ShreddedVariant
         };
         if (kept != value)
         {
-            throw new VortexFormatException($"{Name(shred.Path)} holds the decimal {value}, past the {destination.Length} bytes its precision allows.");
+            return false;
         }
 
         Span<byte> wide = stackalloc byte[16];
         BinaryPrimitives.WriteInt128LittleEndian(wide, value);
         wide[..destination.Length].CopyTo(destination);
+        return true;
     }
 
     /// <summary>
@@ -1660,6 +1716,9 @@ internal sealed class ShreddedVariant
 
     /// <summary>The fields from which an object lists those each slot defines rather than testing each one a slot.</summary>
     private const int ListedFields = 32;
+
+    /// <summary>The rows of a block written one by one from which the slice's fields are listed: fewer test each field sooner than the list is made.</summary>
+    private const int RowsListed = 4;
 
     /// <summary>An id of <see cref="Shred.Ids"/> not looked up in the row's metadata yet.</summary>
     private const int Unresolved = int.MinValue;

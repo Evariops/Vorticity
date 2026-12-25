@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 
 namespace Vorticity.Types.Variants;
 
@@ -40,38 +41,64 @@ internal readonly ref struct VariantDictionary
     /// <exception cref="VortexUnsupportedException">The version is not 1.</exception>
     internal static VariantDictionary Read(ReadOnlySpan<byte> metadata)
     {
+        if (!TryLayout(metadata, out int width, out int count, out int strings))
+        {
+            throw Malformed(metadata);
+        }
+
+        return new VariantDictionary(metadata[(1 + width)..strings], metadata[strings..], width, count, IsSorted(metadata));
+    }
+
+    /// <summary>
+    /// Where the parts of <paramref name="metadata"/> lie: the bytes of an offset, how many strings there are, and where
+    /// their bytes start, past the offsets, themselves past the header and the count. False for metadata that is malformed
+    /// or of another version, which <see cref="Read"/> refuses.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool TryLayout(ReadOnlySpan<byte> metadata, out int width, out int count, out int strings)
+    {
+        width = metadata.IsEmpty ? 0 : (metadata[0] >> 6) + 1;
+        count = 0;
+        strings = 0;
+        if (metadata.Length < 1 + width || width == 0 || (metadata[0] & 0x0F) != Version)
+        {
+            return false;
+        }
+
+        uint declared = width == 1 ? metadata[1] : ParquetVariant.Unsigned(metadata.Slice(1, width));
+        long end = 1L + width + ((declared + 1L) * width);
+        count = (int)declared;
+        strings = (int)end;
+        return end <= metadata.Length;
+    }
+
+    /// <summary>Whether <paramref name="metadata"/>, not empty, declares its strings unique and sorted.</summary>
+    internal static bool IsSorted(ReadOnlySpan<byte> metadata) => (metadata[0] & 0x10) != 0;
+
+    /// <summary>What is wrong of metadata <see cref="TryLayout"/> does not read.</summary>
+    private static VortexException Malformed(ReadOnlySpan<byte> metadata)
+    {
         if (metadata.IsEmpty)
         {
-            throw new VortexFormatException("A variant's metadata is empty.");
+            return new VortexFormatException("A variant's metadata is empty.");
         }
 
         byte header = metadata[0];
         int version = header & 0x0F;
         if (version != Version)
         {
-            throw new VortexUnsupportedException(
+            return new VortexUnsupportedException(
                 "vortex.parquet.variant",
                 VortexComponentKind.Array,
                 $"the variant metadata declares version {version}; only version 1 is defined.");
         }
 
-        int width = ((header >> 6) & 0x03) + 1;
-        if (metadata.Length < 1 + width)
-        {
-            throw new VortexFormatException(
-                $"A variant's metadata is {metadata.Length} bytes; its {width}-byte dictionary size does not fit.");
-        }
-
-        long count = ParquetVariant.Unsigned(metadata.Slice(1, width));
-        long strings = 1L + width + ((count + 1) * width);
-        if (strings > metadata.Length)
-        {
-            throw new VortexFormatException(
-                $"A variant's metadata declares {count} dictionary entries, whose offsets do not fit in {metadata.Length} bytes.");
-        }
-
-        return new VariantDictionary(
-            metadata[(1 + width)..(int)strings], metadata[(int)strings..], width, (int)count, (header & 0x10) != 0);
+        int width = (header >> 6) + 1;
+        return metadata.Length < 1 + width
+            ? new VortexFormatException(
+                $"A variant's metadata is {metadata.Length} bytes; its {width}-byte dictionary size does not fit.")
+            : new VortexFormatException(
+                $"A variant's metadata declares {ParquetVariant.Unsigned(metadata.Slice(1, width))} dictionary entries, whose offsets do not fit in {metadata.Length} bytes.");
     }
 
     /// <summary>String <paramref name="id"/>, as the UTF-8 bytes the metadata holds.</summary>
