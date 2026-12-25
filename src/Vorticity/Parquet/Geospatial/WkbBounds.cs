@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using Vorticity.Parquet.Metadata;
@@ -265,16 +266,18 @@ internal sealed class WkbBounds
         at += bytes;
         if (little && BitConverter.IsLittleEndian)
         {
-            ReadOnlySpan<double> values = MemoryMarshal.Cast<byte, double>(coordinates);
             if (width == 2 && Vector128.IsHardwareAccelerated && _gapLow > _gapHigh)
             {
-                Pairs(values);
+                Pairs(MemoryMarshal.Cast<byte, double>(coordinates));
                 return true;
             }
 
-            for (int i = 0; i < values.Length; i += width)
+            // Coordinates start five bytes into a value at the least: loads of doubles that say so, since a 32-bit Arm
+            // processor faults on one whose address is no multiple of four.
+            ref byte first = ref MemoryMarshal.GetReference(coordinates);
+            for (int i = 0; i < bytes; i += width * sizeof(double))
             {
-                Point(values[i], values[i + 1], z ? values[i + 2] : double.NaN, m ? values[i + width - 1] : double.NaN);
+                Point(Coordinate(ref first, i, 0), Coordinate(ref first, i, 1), z ? Coordinate(ref first, i, 2) : double.NaN, m ? Coordinate(ref first, i, width - 1) : double.NaN);
             }
 
             return true;
@@ -292,6 +295,9 @@ internal sealed class WkbBounds
 
         return true;
     }
+
+    private static double Coordinate(ref byte first, int point, int number) =>
+        Unsafe.ReadUnaligned<double>(ref Unsafe.Add(ref first, point + (number * sizeof(double))));
 
     private static double Double(ReadOnlySpan<byte> bytes, bool little) =>
         little ? BinaryPrimitives.ReadDoubleLittleEndian(bytes) : BinaryPrimitives.ReadDoubleBigEndian(bytes);

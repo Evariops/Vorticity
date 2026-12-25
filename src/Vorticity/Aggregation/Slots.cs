@@ -1,6 +1,7 @@
 using System;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Arrays;
@@ -903,15 +904,17 @@ internal static class PairedParts
                 all.Length,
                 p =>
                 {
-                    Span<ulong> bits = words.AsSpan();
+                    // Set 32 bits at a time: a word of 64 may straddle two lines of the cache in a 32-bit process, whose arrays
+                    // of bytes start on a multiple of four, and a 32-bit Arm processor sets none that starts so.
+                    Span<uint> bits = MemoryMarshal.Cast<ulong, uint>(words.AsSpan());
                     int[] map = maps[p];
                     int[]? number = numbers?[p];
                     DistinctPairs<TValue>.Walk walk = all[p].All();
                     while (walk.Next(out int group, out TValue value))
                     {
                         long offset = number is null ? IntegerValues.AsLong(value) - low : number[(int)IntegerValues.AsLong(value)];
-                        ref ulong word = ref bits[(map[group] * stride) + (int)(offset >> 6)];
-                        ulong bit = 1UL << (int)offset;
+                        ref uint word = ref bits[(map[group] * stride * 2) + (int)(offset >> 5)];
+                        uint bit = 1u << (int)offset;
 
                         // A bit another lane set is read alone: the line stays shared between the cores.
                         if ((Volatile.Read(ref word) & bit) == 0)
