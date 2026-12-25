@@ -843,6 +843,21 @@ public sealed class QueryMemoryBudget
     }
 
     /// <summary>
+    /// What each query holds without fail beside others: its part of the last eighth of the ceiling, the one the threshold
+    /// keeps for the queries within their share (<see cref="Fair"/>). The lanes of the others may have taken it past the
+    /// ceiling (<see cref="Force"/>); a query within its part takes it past the ceiling then, by an eighth for them all. Zero
+    /// for a query alone, whose memory no other took.
+    /// </summary>
+    internal long PartOfTheLastEighth
+    {
+        get
+        {
+            int active = Volatile.Read(ref _active);
+            return active <= 1 ? 0 : Math.Max(0, CeilingBytes) / 8 / active;
+        }
+    }
+
+    /// <summary>
     /// Reserves <paramref name="bytes"/> past this budget's ceiling: what a lane takes in the middle of a
     /// batch when the budget refuses it, or emptying its table into the core, counted all the same,
     /// before it gives back its table. The process's ceiling it

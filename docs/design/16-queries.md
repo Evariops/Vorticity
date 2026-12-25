@@ -1266,6 +1266,12 @@ would hold more than its share (the ceiling divided by the active queries) is to
 grow, and they turn to the core first. A reservation itself is never refused for the share alone,
 since a query with nothing to give back would then fail where it fit.
 
+The last eighth is what the queries within their share live on, and the lanes of the others may have
+taken it: a lane turning to the core passes the ceiling before it gives its table back. A query that
+holds no more than its part of that eighth (the ceiling over eight, divided by the active queries)
+therefore takes past the ceiling what a step cannot do without, its order's positions or its result's
+blocks, by an eighth of the ceiling for them all; the process's limit still bounds it.
+
 #### The spill
 
 When nothing is left to give back, the core writes the parts holding the most (their groups and their

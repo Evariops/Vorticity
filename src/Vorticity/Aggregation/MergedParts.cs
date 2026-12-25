@@ -199,7 +199,7 @@ internal sealed class PartMerge : PartSource
         // The part's table reserved before it is built, twice what its groups cost the lanes: a
         // doubling's room, as a lane's table keeps.
         long ahead = 2L * reserve * _perGroup;
-        if (!_memory.TryGrow(ahead))
+        if (!_memory.TryGrowNeeded(ahead))
         {
             throw _memory.Exceeded("merge of a group by", reserve, ahead);
         }
@@ -265,7 +265,7 @@ internal sealed class PartMerge : PartSource
             built = keys.Footprint + AggregateSlot.FootprintOf(slots);
             _memory.Measure(built);
             long more = (2 * built) - ahead;
-            if (more > 0 && !_memory.TryGrow(more))
+            if (more > 0 && !_memory.TryGrowNeeded(more))
             {
                 throw _memory.Exceeded("merge of a group by", keys.Count, more);
             }

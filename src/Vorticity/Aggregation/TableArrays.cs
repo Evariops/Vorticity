@@ -413,7 +413,7 @@ internal sealed class TableArrays
             }
         }
 
-        if (!memory.TryGrow(bytes))
+        if (!memory.TryGrowNeeded(bytes))
         {
             if (!overdraw && !Overdraws && Pressure is not { Owed: true })
             {
@@ -463,7 +463,7 @@ internal sealed class TableArrays
                 // What it reserves ahead may be what does not fit: the block alone, before failing, or before taking it past
                 // the budget when the lane turns to the core at the next batch.
                 more = bytes - _credit;
-                if (!memory.TryGrow(more))
+                if (!memory.TryGrowNeeded(more))
                 {
                     if (!Overdraws)
                     {

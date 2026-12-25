@@ -809,7 +809,7 @@ internal sealed class RunMerge(
 
             // The table as its account counts it, and as much again for the batches its builder makes of it.
             room = account.Out;
-            if (!memory.TryGrow(room))
+            if (!memory.TryGrowNeeded(room))
             {
                 room = 0;
                 throw memory.Exceeded("merge of a spilled group by", keys.Count, account.Out);

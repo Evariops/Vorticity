@@ -3221,7 +3221,7 @@ internal sealed class AggregationPartition
         if (!memory.TryGrow(grow))
         {
             // The megabyte ahead may be what does not fit: the need alone, before failing.
-            if (grow == need || !memory.TryGrow(need))
+            if (!(grow == need ? memory.TryGrowPart(need) : memory.TryGrowNeeded(need)))
             {
                 // A lane on the core folds a batch into its cache before it measures it: a batch of new
                 // groups past the cache's capacity, at most, which the next flush empties. It is counted
@@ -5217,7 +5217,7 @@ internal static class AggregationEngine
         // Each partition's groups by part, a task each: hashed, counted, placed. The places, an int a
         // group, and its part, a byte, reserved before.
         long cut = laneGroups * (sizeof(int) + sizeof(byte));
-        if (!memory.TryGrow(cut))
+        if (!memory.TryGrowNeeded(cut))
         {
             throw memory.Exceeded("merge of a group by", laneGroups, cut);
         }

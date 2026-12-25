@@ -243,13 +243,18 @@ internal static class Blocks
     /// <exception cref="VortexMemoryException">The query's budget does not grant the block.</exception>
     internal static Block<T> Rent<T>(QueryMemory? memory, int length, string what)
         where T : unmanaged =>
-        TryRent(memory, length, out Block<T> block) ? block : throw memory!.Exceeded(what, -1, BytesFor<T>(length));
+        TryRent(memory, length, needed: true, out Block<T> block) ? block : throw memory!.Exceeded(what, -1, BytesFor<T>(length));
 
     /// <summary>
     /// <see cref="Rent{T}(QueryMemory?, int, string)"/> for a caller that has a way of its own when the
     /// budget does not grant the block: false then, nothing reserved and <paramref name="block"/> empty.
     /// </summary>
     internal static bool TryRent<T>(QueryMemory? memory, int length, out Block<T> block)
+        where T : unmanaged =>
+        TryRent(memory, length, needed: false, out block);
+
+    /// <summary><see cref="TryRent{T}(QueryMemory?, int, out Block{T})"/>, whose caller fails without the block when <paramref name="needed"/>.</summary>
+    private static bool TryRent<T>(QueryMemory? memory, int length, bool needed, out Block<T> block)
         where T : unmanaged
     {
         long bytes = BytesFor<T>(length);
@@ -259,7 +264,7 @@ internal static class Blocks
             return true;
         }
 
-        if (!memory.TryGrow(bytes))
+        if (!(needed ? memory.TryGrowNeeded(bytes) : memory.TryGrow(bytes)))
         {
             block = default;
             return false;
