@@ -141,9 +141,11 @@ public sealed partial class PruningTests : IDisposable
     public partial record struct Tagged(long Id, ReadOnlyMemory<long> Tags, string? Note);
 
     [Theory]
-    [InlineData(0)]
-    [InlineData(3_000)]
-    public async Task SkipsThePagesItsIndexRulesOutInsideARowGroup(int batchRows)
+    [InlineData(0, true)]
+    [InlineData(3_000, true)]
+    [InlineData(0, false)]
+    [InlineData(3_000, false)]
+    public async Task SkipsThePagesItsIndexRulesOutInsideARowGroup(int batchRows, bool mapped)
     {
         // One row group of a hundred thousand rows, a page every 8 192: the index bounds each page.
         Tagged[] rows = new Tagged[Rows];
@@ -165,7 +167,9 @@ public sealed partial class PruningTests : IDisposable
             await writer.CompleteAsync(Ct);
         }
 
-        await using ParquetFile file = await ParquetFile.OpenAsync(_path, Ct);
+        // Read positionally, the pages no batch needs are not read: a step over them that decoded one would fail.
+        await using VortexSession session = VortexSession.Create(options => options.MapFiles = mapped);
+        await using ParquetFile file = await session.OpenParquetAsync(_path, ParquetOpenOptions.Default, Ct);
         Assert.Equal(1, file.RowGroupCount);
         ScanOptions options = batchRows > 0 ? new ScanOptions { BatchRows = batchRows } : new ScanOptions();
         Func<Probe<Tagged>, Predicate>[] filters =
