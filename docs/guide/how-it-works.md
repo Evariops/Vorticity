@@ -129,6 +129,23 @@ nothing but `System.IO.Hashing`, and `ManagedCompressions.Zstd` and `ManagedComp
 managed codecs of [ManagedCompressions](https://github.com/Evariops/ManagedCompressions), which are
 also usable on their own.
 
+## In a 32-bit process
+
+The library reads and writes the same files in a 32-bit process (`win-x86`, `linux-arm`), and answers
+the same questions. Such a process addresses two to four gigabytes, which changes four things:
+
+* Zstandard is .NET's own, `System.IO.Compression`'s libzstd, and LZ4 a codec of the library that
+  is slower than ManagedCompressions', which refuses a 32-bit process. Either reads what the other
+  wrote, but a file written by a 32-bit process is not byte for byte the one a 64-bit process
+  writes. libzstd's working memory is native, so no budget of the library counts it.
+* A file opened from a path is read positionally, as with `MapFiles = false`: whole files mapped
+  would take the addresses the heap needs. A put spooled to disk is still mapped to be sent, and is
+  refused with an `ObjectStoreException` when it is too large to map.
+* The library's memory is held to 2 GiB of heap at most, whatever the machine has. `VortexMemory.SetLimit`
+  holds the library's own work to less, not the collector's heap, whose limit a running 32-bit process
+  cannot change.
+* `nint` and `nuint` members are refused, since their column is of 64-bit integers.
+
 ## Where to read further
 
 The design documents next to this guide explain the why, in far more depth than a guide page should.
