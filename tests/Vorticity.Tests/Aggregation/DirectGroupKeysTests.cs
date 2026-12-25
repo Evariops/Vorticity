@@ -174,7 +174,9 @@ public sealed partial class DirectGroupKeysTests
     // 600 000 rows over a span of 300 000 values, a null in seventeen among them, on lanes that each number the span whole: the
     // groups merged number by number, delivered by runs of the span as they are merged, or whole under an order, are those
     // of one lane that hashes nothing either and numbers them as they come; under a filter on the groups too, and with a
-    // reader that leaves after its first batch. What the query held of its budget is given back each time.
+    // reader that leaves after its first batch. What the query held of its budget is given back each time. Some lanes are held
+    // by other work, their partitions left without a row; and of seven lanes, those that start late meet too few rows to number
+    // the span, and bring their groups to the others'.
     [Fact]
     public async Task LanesThatNumberOneSpanWholeAnswerAsOneThatDoesNot()
     {
@@ -190,7 +192,7 @@ public sealed partial class DirectGroupKeysTests
         {
             QueryMemoryBudget budget = new QueryMemoryBudget(1L << 30);
             Dictionary<string, List<DenseTotal>> expected = [];
-            foreach (int degree in (int[])[1, 2, 4])
+            foreach ((int degree, int taken) in ((int, int)[])[(1, 0), (2, 0), (4, 0), (4, 1), (4, 2), (4, 4), (7, 0)])
             {
                 await using VortexSession session = VortexSession.Create(options =>
                 {
@@ -198,6 +200,12 @@ public sealed partial class DirectGroupKeysTests
                     options.MemoryBudget = budget;
                 });
                 await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+                List<long> held = [];
+                while (held.Count < taken && session.Lanes.TryEnter(out long entered))
+                {
+                    held.Add(entered);
+                }
+
                 foreach (bool whole in degree == 1 ? (bool[])[false, true] : [true])
                 {
                     foreach (string shape in (string[])["any", "kept", "by key", "by key down", "by sum"])
@@ -215,7 +223,9 @@ public sealed partial class DirectGroupKeysTests
                         AggregationPartition[] lanes = [];
                         totals.Plan.Watch = partitions => lanes = partitions;
                         List<DenseTotal> read = await ListAsync(totals.As<DenseTotal>());
-                        Assert.Equal(whole, Array.Exists(lanes, lane => lane.NumberedDense));
+
+                        // Seven lanes may each meet too few rows to number the span.
+                        Assert.True(degree == 7 || whole == Array.Exists(lanes, lane => lane.NumberedDense));
                         Assert.Equal(0, budget.ReservedBytes);
                         if (!shape.StartsWith("by", StringComparison.Ordinal))
                         {
@@ -238,6 +248,7 @@ public sealed partial class DirectGroupKeysTests
                     break;
                 }
 
+                held.ForEach(session.Lanes.Exit);
                 Assert.Equal(0, budget.ReservedBytes);
             }
 

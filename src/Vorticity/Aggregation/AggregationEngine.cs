@@ -2799,6 +2799,12 @@ internal sealed class AggregationPartition
         }
     }
 
+    /// <summary>
+    /// Whether the partition met too few rows to judge whether its key's span is worth numbering whole, those of a lane that
+    /// started late, or none, the session having had no lane left for it: its groups, no more than those rows, are all in its table.
+    /// </summary>
+    internal bool MetFewRows => !_denseJudged && !Evicted && Keys is { } keys && (_rowsFolded > 0 || keys.Count == 0);
+
     /// <summary>Whether the partition's key still numbers its span whole, the values no row met among its groups (<see cref="GroupKeys.HoldsSpan"/>).</summary>
     internal bool HoldsSpan => Keys is { HoldsSpan: true };
 
@@ -4345,16 +4351,17 @@ internal static class AggregationEngine
             // The lanes that retired under pressure left their groups in a table of their own, merged with
             // the lanes' at the end.
             AggregationPartition[] tables = spill?.Retirement.Retired is { } retired ? [.. partitions, retired] : partitions;
-            if (parted && builder is not null && pressure is not { Turned: true } && SpanMerge.Takes(tables))
+            if (parted && builder is not null && pressure is not { Turned: true } && SpanMerge.Of(tables) is { } spanned)
             {
                 // Every lane numbers the key's span whole: merged a run of the span at a time, each run built into its
                 // batches by whoever merged it.
                 pressure?.Settle();
                 spill?.Dispose();
                 plan.LastKeyBlocks = KeyBlocks(tables);
-                SpanMerge spans = new SpanMerge(tables, plan, settled, source);
-                AggregationRun run = Gathered(partitions, Stopwatch.GetTimestamp() - merging, tables.Length > 1 ? spans.Parts : 0, 0);
-                plan.LastRun = run with { MergeEntries = tables.Length > 1 ? Entries(run) : 0 };
+                JoinFew(tables, spanned[0]);
+                SpanMerge spans = new SpanMerge(spanned, plan, settled, source);
+                AggregationRun run = Gathered(partitions, Stopwatch.GetTimestamp() - merging, spanned.Length > 1 ? spans.Parts : 0, 0);
+                plan.LastRun = run with { MergeEntries = spanned.Length > 1 ? Entries(run) : 0 };
                 plan.LastGroups = 0;
                 (GroupKeys none, AggregateSlot[] noSlots) = spans.Empty();
                 memory.LetGo(partitions.Length * Working(pass.Options.BatchRows));
@@ -5002,6 +5009,27 @@ internal static class AggregationEngine
         }
 
         return entries;
+    }
+
+    /// <summary>The groups of the <paramref name="tables"/> whose lanes met too few rows to number their span whole, merged into <paramref name="first"/>, whose key does, and each let go.</summary>
+    private static void JoinFew(AggregationPartition[] tables, AggregationPartition first)
+    {
+        int[]? numbers = null;
+        foreach (AggregationPartition table in tables)
+        {
+            if (table.HoldsSpan)
+            {
+                continue;
+            }
+
+            if (table.Keys!.Count > 0)
+            {
+                first.MergeFrom(table, ref numbers);
+                first.Recount();
+            }
+
+            table.LetGo();
+        }
     }
 
     /// <summary>
