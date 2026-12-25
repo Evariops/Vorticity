@@ -332,7 +332,7 @@ internal sealed class BlockOwner : SegmentOwner
 
         byte[] array = GC.AllocateUninitializedArray<byte>((int)padded, pinned: true);
         nint address = (nint)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(array));
-        int offset = (int)(Alignment.AlignUp(address, alignment) - address);
+        int offset = Alignment.LeadOf(address, alignment);
         return (array, offset, fills ? array.Length - offset : 0);
     }
 
