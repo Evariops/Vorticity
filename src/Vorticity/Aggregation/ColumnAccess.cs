@@ -20,7 +20,7 @@ internal enum StorageKind : byte
     /// <summary>A primitive, or a date, time, timestamp or extension stored as one.</summary>
     Primitive,
 
-    /// <summary>A decimal of at most 38 digits, read as its unscaled value in 128 bits whatever width a block stores.</summary>
+    /// <summary>A decimal of 19 to 38 digits, read as its unscaled value in 128 bits whatever width a block stores.</summary>
     Decimal,
 
     /// <summary>A uuid, read as its sixteen bytes in big-endian order, so that the numeric order is the byte order.</summary>
@@ -33,6 +33,12 @@ internal enum StorageKind : byte
 
     /// <summary>A decimal of more than 38 digits, read as its unscaled value in 256 bits whatever width a block stores.</summary>
     Decimal256,
+
+    /// <summary>
+    /// A decimal of at most 18 digits, read as its unscaled value in 64 bits whatever width a block stores: the width a
+    /// block of ten digits or more has, which is then read where it lies, and the integers' own loops fold it.
+    /// </summary>
+    ShortDecimal,
 }
 
 /// <summary>A column an aggregate or a key reads, with what its type makes of it.</summary>
@@ -62,8 +68,11 @@ internal sealed class ColumnShape
 
     internal StorageKind Kind { get; }
 
-    /// <summary>The primitive type of a <see cref="StorageKind.Primitive"/> column.</summary>
+    /// <summary>The primitive type of a <see cref="StorageKind.Primitive"/> column; of a <see cref="StorageKind.ShortDecimal"/> one, the 64-bit integer its values are read as.</summary>
     internal PType PType { get; }
+
+    /// <summary>Whether a value is an integer of 64 bits at most as it is read: an integer's own, or the unscaled one of a decimal of so few digits.</summary>
+    internal bool Integral => Kind == StorageKind.ShortDecimal || (Kind == StorageKind.Primitive && PType.IsInteger());
 
     internal FieldExpr Field => Column.Field;
 
@@ -77,6 +86,9 @@ internal sealed class ColumnShape
 
     internal VortexUnsupportedException Unsupported(string what) =>
         new VortexUnsupportedException(Type.ToString(), ComponentKind.Feature, $"'{Path}' is {Type}, which {what} does not read.");
+
+    /// <summary>The digits a decimal read in 64 bits has at most: any value of so many is below 2^63.</summary>
+    private const int ShortDigits = 18;
 
     private static (StorageKind Kind, PType PType) Classify(VortexType type)
     {
@@ -98,6 +110,7 @@ internal sealed class ColumnShape
         return type.Kind switch
         {
             VortexTypeKind.Primitive => (StorageKind.Primitive, type.PrimitiveType),
+            VortexTypeKind.Decimal when type.Precision <= ShortDigits => (StorageKind.ShortDecimal, PType.I64),
             VortexTypeKind.Decimal => (type.Precision <= 38 ? StorageKind.Decimal : StorageKind.Decimal256, default),
             VortexTypeKind.Bool => (StorageKind.Bool, default),
             VortexTypeKind.Utf8 or VortexTypeKind.Binary => (StorageKind.Bytes, default),
@@ -109,7 +122,7 @@ internal sealed class ColumnShape
 /// <summary>
 /// The values of a node as a reader's storage type, for a reader that reads the same node at every
 /// range a batch is folded in: read once a batch, the view onto the node kept, or the copy when the
-/// node has to be widened, a decimal narrower than 128 bits or a uuid, and read from there at the
+/// node has to be widened, a decimal of another width than its kind reads or a uuid, and read from there at the
 /// batch's other ranges. A copy of retained values also serves the later batches that view them.
 /// </summary>
 internal struct ValuesCache<TValue>
@@ -193,6 +206,18 @@ internal static class FixedReader
         int length = record.Length;
         switch (kind)
         {
+            case StorageKind.ShortDecimal:
+            {
+                if (record.Storage == DecimalStorageType.I64)
+                {
+                    return MemoryMarshal.Cast<byte, TValue>(record.BufferA.Span)[..length];
+                }
+
+                Scratch.Grow(ref scratch, length);
+                ShortDecimals(record.BufferA.Span, record.Storage, validity, MemoryMarshal.Cast<TValue, long>(scratch.AsSpan(0, length)));
+                return scratch.AsSpan(0, length);
+            }
+
             case StorageKind.Decimal:
             {
                 if (record.Storage == DecimalStorageType.I128)
@@ -238,6 +263,7 @@ internal static class FixedReader
     /// <summary>Whether <see cref="Values{TValue}"/> copies <paramref name="node"/> into a wider type rather than viewing it.</summary>
     internal static bool Widens(CanonicalArena arena, int node, StorageKind kind) =>
         kind == StorageKind.Uuid
+        || (kind == StorageKind.ShortDecimal && arena.RecordRef(EncodedForms.Canonical(arena, node)).Storage != DecimalStorageType.I64)
         || (kind == StorageKind.Decimal && arena.RecordRef(EncodedForms.Canonical(arena, node)).Storage != DecimalStorageType.I128)
         || (kind == StorageKind.Decimal256 && arena.RecordRef(EncodedForms.Canonical(arena, node)).Storage != DecimalStorageType.I256);
 
@@ -253,13 +279,19 @@ internal static class FixedReader
             return Unsafe.As<Int256, TValue>(ref wide);
         }
 
-        if (kind != StorageKind.Decimal)
+        if (kind is not (StorageKind.Decimal or StorageKind.ShortDecimal))
         {
             return MemoryMarshal.Read<TValue>(element);
         }
 
         Int128 value = Narrow(element);
-        return Unsafe.As<Int128, TValue>(ref value);
+        if (kind == StorageKind.Decimal)
+        {
+            return Unsafe.As<Int128, TValue>(ref value);
+        }
+
+        long narrow = (long)value;
+        return narrow == value ? Unsafe.As<long, TValue>(ref narrow) : throw PastShort(value);
     }
 
     /// <summary>A decimal element of at most 128 bits, sign-extended.</summary>
@@ -276,6 +308,53 @@ internal static class FixedReader
     /// <summary>Whether a block's encoded form may be read directly for this kind of column.</summary>
     internal static ColumnEncoding EncodingOf(CanonicalArena arena, int node, StorageKind kind) =>
         kind == StorageKind.Uuid ? ColumnEncoding.Canonical : EncodedForms.EncodingOf(arena, node);
+
+    /// <summary>
+    /// The unscaled values of a block of decimals of at most 18 digits, in 64 bits: extended from a narrower block, or the
+    /// low halves of one of 128 bits, which another writer may keep whatever the digits. A value such a block holds past
+    /// 64 bits is refused, a null row's excepted, which nothing reads.
+    /// </summary>
+    private static void ShortDecimals(ReadOnlySpan<byte> bytes, DecimalStorageType storage, ReadOnlySpan<ulong> validity, Span<long> into)
+    {
+        switch (storage)
+        {
+            case DecimalStorageType.I8:
+                Arrays.Kernels.NumberWidening.Widen(MemoryMarshal.Cast<byte, sbyte>(bytes)[..into.Length], into);
+                return;
+            case DecimalStorageType.I16:
+                Arrays.Kernels.NumberWidening.Widen(MemoryMarshal.Cast<byte, short>(bytes)[..into.Length], into);
+                return;
+            case DecimalStorageType.I32:
+                Arrays.Kernels.NumberWidening.Widen(MemoryMarshal.Cast<byte, int>(bytes)[..into.Length], into);
+                return;
+            case DecimalStorageType.I128:
+            {
+                ReadOnlySpan<Int128> values = MemoryMarshal.Cast<byte, Int128>(bytes)[..into.Length];
+                bool fits = true;
+                for (int i = 0; i < into.Length; i++)
+                {
+                    into[i] = (long)values[i];
+                    fits &= into[i] == values[i];
+                }
+
+                for (int i = 0; !fits && i < into.Length; i++)
+                {
+                    if (into[i] != values[i] && StorageValues.IsValid(validity, i))
+                    {
+                        throw PastShort(values[i]);
+                    }
+                }
+
+                return;
+            }
+
+            default:
+                throw new VortexFormatException($"A decimal of at most 18 digits is not stored as {storage}.");
+        }
+    }
+
+    private static VortexFormatException PastShort(Int128 value) =>
+        new VortexFormatException($"A decimal of at most 18 digits holds {value} unscaled, past the digits it declares.");
 
     [SkipLocalsInit]
     private static void WidenDecimals(ReadOnlySpan<byte> bytes, DecimalStorageType storage, Span<Int256> into)
@@ -381,6 +460,9 @@ internal readonly ref struct BytesBlock
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal UInt128 ViewAt(int row) => MemoryMarshal.Read<UInt128>(_views.Slice(row * ViewSize, ViewSize));
+
+    /// <summary>The views of every row, one after the other, compared several at once.</summary>
+    internal ReadOnlySpan<byte> Views => _views;
 
     /// <summary>The length row <paramref name="row"/>'s view states, read alone; undefined for a null row.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -591,9 +673,11 @@ internal static class StorageValues
         // A decimal as a VortexDecimal, built from its unscaled value: a literal would pass it
         // through a BigInteger, one allocation per group of a grouped aggregate.
         if ((typeof(T) == typeof(VortexDecimal) || typeof(T) == typeof(VortexDecimal?))
-            && (typeof(TValue) == typeof(Int128) || typeof(TValue) == typeof(Int256)))
+            && (typeof(TValue) == typeof(long) || typeof(TValue) == typeof(Int128) || typeof(TValue) == typeof(Int256)))
         {
-            Int256 unscaled = typeof(TValue) == typeof(Int128) ? new Int256(Unsafe.As<TValue, Int128>(ref value)) : Unsafe.As<TValue, Int256>(ref value);
+            Int256 unscaled = typeof(TValue) == typeof(long) ? new Int256((Int128)Unsafe.As<TValue, long>(ref value))
+                : typeof(TValue) == typeof(Int128) ? new Int256(Unsafe.As<TValue, Int128>(ref value))
+                : Unsafe.As<TValue, Int256>(ref value);
             VortexDecimal wide = new VortexDecimal(unscaled, (byte)shape.Type.Precision, (sbyte)shape.Type.Scale);
             if (typeof(T) == typeof(VortexDecimal))
             {
@@ -616,9 +700,10 @@ internal static class StorageValues
             }
         }
 
-        if (typeof(TValue) == typeof(Int128) && LiteralValues.Is<decimal, T>())
+        if ((typeof(TValue) == typeof(Int128) || typeof(TValue) == typeof(long)) && LiteralValues.Is<decimal, T>())
         {
-            return LiteralValues.Wrap<decimal, T>(LiteralValues.Decimal(Unsafe.As<TValue, Int128>(ref value), shape.Type));
+            Int128 unscaled = typeof(TValue) == typeof(long) ? Unsafe.As<TValue, long>(ref value) : Unsafe.As<TValue, Int128>(ref value);
+            return LiteralValues.Wrap<decimal, T>(LiteralValues.Decimal(unscaled, shape.Type));
         }
 
         if (typeof(TValue) == typeof(UInt128) && LiteralValues.Is<Guid, T>())

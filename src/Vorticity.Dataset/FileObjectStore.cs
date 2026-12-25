@@ -198,7 +198,9 @@ public sealed class FileObjectStore : IObjectStore
     /// How many objects the store keeps open after reading them, the most recently read: a later read that names an
     /// object's token reads the file already open, where each read opened, queried and closed it, a tenth of a millisecond
     /// on the reading thread. A read with no token, as an object's first is, opens the file again and holds that one. A put
-    /// or a delete of a key by this store lets its file go first. 64 by default; 0 opens the file at every read.
+    /// or a delete of a key by this store lets its file go first. 512 by default, half the files a Linux process may open
+    /// where nothing raised its limit; 0 opens the file at every read. Over more objects than that, read again in the same
+    /// order as a scan reads them, no read finds its file: at 64, that was any dataset past 64 objects.
     /// </summary>
     public int HeldFiles
     {
@@ -210,7 +212,7 @@ public sealed class FileObjectStore : IObjectStore
         }
     }
 
-    private readonly int _heldFiles = 64;
+    private readonly int _heldFiles = 512;
 
     /// <summary>
     /// Reads suffixes, lists in order, creates a key only while it is free by the file system's

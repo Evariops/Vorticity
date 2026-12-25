@@ -1,6 +1,7 @@
 using System;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics.X86;
 using Vorticity.Buffers;
 using Vorticity.Writing;
 
@@ -174,6 +175,70 @@ internal sealed class DistinctValues<TValue>
         }
 
         return Insert(value, HashOf(value));
+    }
+
+    /// <summary>The bytes of the slots from which <see cref="AddMany"/> asks for the slots of the values to come: past a lane's share of its second level of cache.</summary>
+    private const long AheadBytes = 1 << 20;
+
+    /// <summary>The values <see cref="AddMany"/> hashes at a time, and how many of them ahead it asks for a slot.</summary>
+    private const int Hashed = 128;
+    private const int Ahead = 16;
+
+    /// <summary>
+    /// Adds <paramref name="values"/> one after the other; those that were new. Past <see cref="AheadBytes"/> of slots, where a
+    /// value's slot is a miss of the caches, their hashes are taken first and each slot asked for <see cref="Ahead"/> values
+    /// before it is read.
+    /// </summary>
+    internal long AddMany(ReadOnlySpan<TValue> values)
+    {
+        long added = 0;
+        while (!values.IsEmpty && Sse.IsSupported && Footprint >= AheadBytes)
+        {
+            int count = Math.Min(values.Length, Hashed);
+            added += AddAhead(values[..count]);
+            values = values[count..];
+        }
+
+        foreach (TValue value in values)
+        {
+            added += Add(value) ? 1 : 0;
+        }
+
+        return added;
+    }
+
+    /// <summary>Adds <paramref name="values"/>, <see cref="Hashed"/> at most, each value's slot asked for ahead.</summary>
+    [SkipLocalsInit]
+    private unsafe long AddAhead(ReadOnlySpan<TValue> values)
+    {
+        Span<ulong> hashes = stackalloc ulong[Hashed];
+        for (int i = 0; i < values.Length; i++)
+        {
+            hashes[i] = HashOf(Canonical(values[i]));
+        }
+
+        long added = 0;
+        for (int i = 0; i < values.Length; i++)
+        {
+            // The slots as they are now: a value may have doubled them.
+            if (i + Ahead < values.Length)
+            {
+                Sse.Prefetch0(Unsafe.AsPointer(ref _slots[Home(hashes[i + Ahead], Shift(_slots.Length))]));
+            }
+
+            TValue value = Canonical(values[i]);
+            if (IsFree(value))
+            {
+                added += _zero ? 0 : 1;
+                _zero = true;
+            }
+            else
+            {
+                added += Insert(value, hashes[i]) ? 1 : 0;
+            }
+        }
+
+        return added;
     }
 
     /// <summary>Adds every value of <paramref name="other"/>, in the order its slots hold them.</summary>

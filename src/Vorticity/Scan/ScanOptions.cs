@@ -75,7 +75,9 @@ public sealed record ScanOptions
     /// The batches ahead are decoded within the degree of parallelism, of which the caller's thread is one: at a degree of
     /// <c>N</c>, on <c>N − 1</c> threads of the pool at most beside it, each on a lane of the session's free at the time,
     /// and at a degree of 1 on the caller's thread alone, a batch when it asks for it. A source with latency to hide is
-    /// where it pays; the reads it issues ahead go on whatever the degree.
+    /// where it pays; the reads it issues ahead go on whatever the degree. At the default of 1, over a store whose read is
+    /// a round trip, the scan reads further than it decodes: up to sixteen batches or more ahead, as many as its session's
+    /// memory budget grants, reached over the first batches the caller takes.
     /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">The value is negative.</exception>
     public int Prefetch

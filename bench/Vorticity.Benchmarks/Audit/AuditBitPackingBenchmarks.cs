@@ -68,7 +68,11 @@ public class AuditBitPackingBenchmarks
         return _unpacked[Count / 2];
     }
 
-    /// <summary>64-bit deltas unpacked and summed: a value.</summary>
+    /// <summary>64-bit deltas unpacked, then summed: a value.</summary>
     [Benchmark(OperationsPerInvoke = Count)]
-    public ulong UnpackSum64() => BitPacking.UnpackSum64(_packed64, Math.Min(Width, 57), 3, 0, _sums);
+    public ulong UnpackSum64()
+    {
+        BitPacking.Unpack64(_packed64, Width, _unpacked);
+        return DeltaBinaryPacked.RunningSums(_unpacked, 3, 0, _sums);
+    }
 }

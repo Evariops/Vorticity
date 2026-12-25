@@ -73,6 +73,24 @@ internal sealed class BloomCollector : IDisposable
         }
     }
 
+    /// <summary>Inserts the byte arrays of <paramref name="lengths"/>, back to back in <paramref name="data"/>, a page's.</summary>
+    internal void AddPage(ReadOnlySpan<byte> data, ReadOnlySpan<int> lengths)
+    {
+        if (lengths.IsEmpty)
+        {
+            return;
+        }
+
+        Span<uint> words = Words();
+        foreach (int length in lengths)
+        {
+            SplitBlockBloom.Insert(words, SplitBlockBloom.Hash(data[..length], BloomHash.XxHash64));
+            data = data[length..];
+        }
+
+        _values += lengths.Length;
+    }
+
     /// <summary>
     /// Closes the chunk's filter: the dictionary's <paramref name="entryCount"/> PLAIN
     /// <paramref name="entries"/> hashed, the filter folded to the blocks its values need, and its

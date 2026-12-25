@@ -249,6 +249,32 @@ public sealed partial class DatasetKeyPruningTests
     }
 
     /// <summary>
+    /// A set of two hundred and forty values asked of an index that holds a few of the last: the values below its first key are passed
+    /// over by one bisection, where each took its own searches of the index, and the granules kept are the same.
+    /// </summary>
+    [Fact]
+    public async Task TheValuesOfASetBelowTheObjectsFirstKeyArePassedOverTogether()
+    {
+        DatasetSchema schema = await SchemaAsync(new DatasetLayout { SortKey = [LayoutValue.Column(nameof(Row.Service))] });
+        List<FilterLiteral[]> keys = [.. Enumerable.Range(0, 400).Select(static at => new[] { FilterLiteral.From($"svc-{550 + (at / 8):D4}") })];
+        using GranuleKeys index = Index(schema, keys, [FilterLiteral.From("svc-0599")]);
+        List<(int First, int End)> Kept(IEnumerable<int> services, out int compared)
+        {
+            KeyPruning pruning = KeyPruning.Of(schema, Expr.In(Expr.Field(nameof(Row.Service)), [.. services.Select(static at => FilterLiteral.From($"svc-{at:D4}"))]))!;
+            List<(int First, int End)> kept = pruning.Granules(index, default);
+            Assert.Equal(0, pruning.Judgments);
+            compared = pruning.Comparisons;
+            return kept;
+        }
+
+        List<(int First, int End)> all = Kept(Enumerable.Range(60, 240).Select(static at => at * 2), out int among);
+        List<(int First, int End)> few = Kept(Enumerable.Range(275, 25).Select(static at => at * 2), out int alone);
+        Assert.NotEmpty(few);
+        Assert.Equal(few, all);
+        Assert.True(among <= alone + 16, $"{among} keys compared for 240 values, {alone} for the 25 the object may hold");
+    }
+
+    /// <summary>
     /// The granules kept hold every granule a kept row lies in, and with <paramref name="edges"/> at most one more at each end
     /// of each range.
     /// </summary>

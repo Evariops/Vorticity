@@ -63,6 +63,56 @@ public sealed class CorpusDecoderTests
         }
     }
 
+    /// <summary>
+    /// The rows of a node decoded as ranges of it, where its encoding decodes a range, and as selections of it, are the
+    /// rows of the node: the first and the last, both sides of a FastLanes block, and rows drawn between.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Entries))]
+    public async Task RangesAndSelectionsOfANodeAreItsRows(string entry)
+    {
+        Sidecar? sidecar = Sidecar.TryLoad(entry);
+        Assert.NotNull(sidecar);
+        await using DecodedCorpusFile file = await DecodedCorpusFile.OpenAsync(entry, sidecar);
+        int length = checked((int)file.RowCount);
+        Random random = new Random(length);
+        List<(int Start, int Count)> ranges = [(0, length), (0, 1), (length - 1, 1), (length / 2, length - (length / 2))];
+        for (int i = 0; i < 12; i++)
+        {
+            int count = random.Next(1, length + 1);
+            ranges.Add((random.Next(length - count + 1), count));
+        }
+
+        foreach ((int start, int count) in ranges)
+        {
+            if (file.Scan.Decode.DecodesRange(file.Scan.Nodes.Root))
+            {
+                int range = file.Scan.Decode.DecodeRootRange(file.Scan.Nodes.Root, file.Schema, length, start, count, keepEncoding: false);
+                AssertRows(range, [.. System.Linq.Enumerable.Range(start, count)]);
+            }
+
+            List<int> wanted = [];
+            int every = random.Next(1, 40);
+            for (int row = start; row < start + count; row += random.Next(1, every + 1))
+            {
+                wanted.Add(row);
+            }
+
+            int selected = file.Scan.Decode.DecodeRootSelected(
+                file.Scan.Nodes.Root, file.Schema, length, [.. wanted], keepEncoding: false);
+            AssertRows(selected, wanted);
+        }
+
+        void AssertRows(int node, List<int> rows)
+        {
+            Assert.Equal(rows.Count, file.Scan.Canonical.GetNode(node).Length);
+            for (int i = 0; i < rows.Count; i++)
+            {
+                CanonicalValueAssert.AssertRow(file.Scan, node, file.Schema, i, sidecar.Rows[rows[i]]);
+            }
+        }
+    }
+
     [Fact]
     public async Task AllNullColumnCollapsesToAllInvalid()
     {

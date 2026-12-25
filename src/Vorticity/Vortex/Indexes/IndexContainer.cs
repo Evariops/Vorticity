@@ -85,7 +85,8 @@ internal static class IndexContainer
             return (null, stale);
         }
 
-        return directory!.ArrayEncodings is null
+        // One that lists no index has no payload to decode.
+        return directory!.ArrayEncodings is null && directory.Entries.Count > 0
             ? (null, "the fragment carries no encoding table for its payloads")
             : (directory, null);
     }

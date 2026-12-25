@@ -82,8 +82,10 @@ internal sealed class StructDecoder : ArrayDecoder
     public override bool SelectsWithoutFullDecode => true;
 
     /// <summary>
-    /// Every child selects, the validity child included: a child that does not is decoded whole
-    /// once by the reader's retained chunk rather than once by every batch of a take.
+    /// Where the validity selects and every field does, or some of them and the others can be decoded whole once for every
+    /// batch of the chunk (<see cref="ArrayDecodeContext.DecodeWholeChild"/>), which only a reader's scope over the node
+    /// allows. A struct whose every field decodes a range, and not every one selects, is left to its ranges, which decode a
+    /// few blocks of a field where its whole would be every one.
     /// </summary>
     /// <inheritdoc/>
     public override bool SelectsWithoutFullDecodeOf(ArrayDecodeContext context, in ArrayNode node, DType dtype)
@@ -97,15 +99,20 @@ internal sealed class StructDecoder : ArrayDecoder
             return false;
         }
 
+        int selecting = 0;
         for (int i = 0; i < fieldCount; i++)
         {
-            if (!context.ChildSelectsWithoutFullDecode(in node, fieldBase + i, dtype.GetField(i)))
+            if (context.ChildSelectsWithoutFullDecode(in node, fieldBase + i, dtype.GetField(i)))
+            {
+                selecting++;
+            }
+            else if (!context.SharesWholeChildren)
             {
                 return false;
             }
         }
 
-        return true;
+        return selecting == fieldCount || (selecting > 0 && !context.ChildrenDecodeRange(in node));
     }
 
     /// <inheritdoc/>
@@ -116,8 +123,8 @@ internal sealed class StructDecoder : ArrayDecoder
     public override bool SelectsByRow => false;
 
     /// <summary>
-    /// The wanted rows of every field, and of the validity, each selected by its own encoding: no
-    /// field is decoded whole to have a few of its rows gathered out of it.
+    /// The wanted rows of every field, and of the validity, each selected by its own encoding; a field whose encoding does
+    /// not select is decoded whole once for every batch of the chunk, and its wanted rows gathered out of it.
     /// </summary>
     /// <inheritdoc/>
     public override int DecodeSelected(
@@ -134,6 +141,20 @@ internal sealed class StructDecoder : ArrayDecoder
         {
             context.KeepEncodingInNext();
         }
+    }
+
+    /// <summary>One field's rows as <paramref name="rows"/> asks for them.</summary>
+    private static int Field(
+        ArrayDecodeContext context, in ArrayNode node, int child, DType type, int length, int start, int count,
+        ReadOnlySpan<int> wanted, ChildRows rows)
+    {
+        if (rows != ChildRows.Selected || context.ChildSelectsWithoutFullDecode(in node, child, type))
+        {
+            return context.DecodeChildRows(in node, child, type, length, start, count, wanted, rows);
+        }
+
+        int whole = context.DecodeWholeChild(in node, child, type, length);
+        return Compute.CanonicalFilter.Apply(context.Canonical, whole, wanted);
     }
 
     private static int Core(
@@ -199,7 +220,7 @@ internal sealed class StructDecoder : ArrayDecoder
             for (int i = 0; i < fieldCount; i++)
             {
                 Grant(context, encoded, i);
-                indices[i] = context.DecodeChildRows(in node, fieldBase + i, dtype.GetField(i), length, start, count, wanted, rows);
+                indices[i] = Field(context, in node, fieldBase + i, dtype.GetField(i), length, start, count, wanted, rows);
             }
 
             return context.Canonical.AddStruct(dtype, count, validity, indices);
@@ -274,7 +295,7 @@ internal sealed class StructDecoder : ArrayDecoder
             {
                 int i = projection.SelectedField(s);
                 Grant(context, encoded, i);
-                int child = context.DecodeChildRows(in node, fieldBase + i, dtype.GetField(i), length, start, count, wanted, rows);
+                int child = Field(context, in node, fieldBase + i, dtype.GetField(i), length, start, count, wanted, rows);
                 childSpan[s] = child;
                 nameSpan[s] = context.Types.InternName(dtype.GetFieldNameUtf8(i));
 

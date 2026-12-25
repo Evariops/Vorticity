@@ -59,6 +59,66 @@ public sealed partial class StreamingGroupTests
         }
     }
 
+    /// <summary>
+    /// The groups of rows read a range a lane, against the same rows read by one: a key that changes where a range ends and
+    /// one that runs on past it, a number with nulls and a text, every row or a few of them, a range then holding fewer
+    /// groups than are open before it, or none.
+    /// </summary>
+    [Theory]
+    [InlineData(8, 1)]
+    [InlineData(3, 1)]
+    [InlineData(5_000, 1)]
+    [InlineData(8, 7_919)]
+    [InlineData(8, 60_000)]
+    public async Task TheGroupOpenBetweenTwoRangesGoesOutOnceInItsPlace(int each, int oneIn)
+    {
+        string directory = Path.Combine(AppContext.BaseDirectory, "streaming-groups");
+        Directory.CreateDirectory(directory);
+        string path = Path.Combine(directory, $"edges-{Environment.ProcessId}-{Guid.NewGuid():N}.vortex");
+        Random random = new Random(each + oneIn);
+        Edge[] rows = new Edge[Rows];
+        for (int row = 0; row < Rows; row++)
+        {
+            rows[row] = new Edge(row < Nulls ? null : row / each, $"t{row / each:D6}", random.Next(-1_000, 1_000), random.NextDouble() * Math.Pow(10, random.Next(-3, 7)), row % oneIn);
+        }
+
+        try
+        {
+            await using (VortexFileWriter writer = VortexSession.Default.CreateWriter<Edge>(path))
+            {
+                await writer.WriteAsync<Edge>(rows, Ct);
+                await writer.CompleteAsync(Ct);
+            }
+
+            (string[] numbers, string[] texts) = await AnswersAsync(1);
+            (string[] ranged, string[] rangedTexts) = await AnswersAsync(4);
+            Assert.Equal(numbers, ranged);
+            Assert.Equal(texts, rangedTexts);
+            Edge[] kept = [.. rows.Where(r => r.Turn == 0)];
+            Assert.Equal(
+                kept.GroupBy(r => r.Key).OrderBy(g => g.Key is null ? 1 : 0).ThenBy(g => g.Key).Select(g => $"{g.Key}:{g.Count()}:{g.Sum(r => r.Value)}"),
+                ranged.Select(text => string.Join(':', text.Split(':')[..3])));
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+
+        async Task<(string[] Numbers, string[] Texts)> AnswersAsync(int degree)
+        {
+            await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = degree);
+            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+            Scan<Edge> Kept() => oneIn == 1 ? file.Scan<Edge>() : file.Scan<Edge>().Where(r => r.Turn == 0);
+            Vorticity.Aggregation byNumber = Kept().GroupBy(r => r.Key).Select(g =>
+                (g.Key, g.Count(), g.Sum(r => r.Value), g.Sum(r => r.Price), g.First().Value, g.Last().Value, g.CountDistinct(r => r.Value)));
+            Vorticity.Aggregation byText = Kept().GroupBy(r => r.Text).Select(g =>
+                (g.Key, g.Average(r => r.Price), g.Max(r => r.Price), g.Quantile(r => r.Price, 0.5)));
+            string[] numbers = [.. (await byNumber.As<EdgeNumbers>().ToRecordsAsync(Ct).ToListAsync(Ct)).Select(g => $"{g.Key}:{g.Count}:{g.Sum}:{g.Prices:R}:{g.First}:{g.Last}:{g.Distinct}")];
+            string[] texts = [.. (await byText.As<EdgeTexts>().ToRecordsAsync(Ct).ToListAsync(Ct)).Select(g => $"{g.Text}:{g.Average:R}:{g.Most:R}:{g.Median:R}")];
+            return (numbers, texts);
+        }
+    }
+
     [Fact]
     public async Task ItHoldsTheOpenGroupsWhateverTheNumberItDelivers()
     {
@@ -318,6 +378,15 @@ public sealed partial class StreamingGroupTests
 
     [VortexRecord]
     public partial record struct Tick(int? Hour, int Second, string Name, double Price, int Shuffled, string Desk);
+
+    [VortexRecord]
+    public partial record struct Edge(int? Key, string Text, long Value, double Price, int Turn);
+
+    [VortexRecord]
+    public partial record struct EdgeNumbers(int? Key, long Count, long Sum, double Prices, long First, long Last, long Distinct);
+
+    [VortexRecord]
+    public partial record struct EdgeTexts(string Text, double? Average, double? Most, double? Median);
 
     [VortexRecord]
     public partial record struct HourDesk(int? Hour, string Desk, long Count);

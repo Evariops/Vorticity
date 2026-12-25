@@ -634,27 +634,8 @@ internal sealed class BitPackedDecoder : ArrayDecoder
 
         ReadOnlySpan<T> words = packed.Slice(firstWhole * elementsPerBlock, wholeBlocks * elementsPerBlock);
         Span<T> run = destination.Slice((firstWhole * FastLanes.BlockSize) - offset, wholeBlocks * FastLanes.BlockSize);
-        if (reference == T.Zero)
-        {
-            FastLanes.UnpackBlocks(words, bitWidth, run, wholeBlocks);
-            return;
-        }
-
-        // The reference is added to each group of blocks while the group is in the first-level
-        // cache, just unpacked: a second pass over the whole run would read it back from wherever
-        // the run has gone by then, and a frame of reference's own add read it into a buffer of its own.
-        int group = Math.Max(1, AddGroupBytes / (FastLanes.BlockSize * Unsafe.SizeOf<T>()));
-        for (int block = 0; block < wholeBlocks; block += group)
-        {
-            int blocks = Math.Min(group, wholeBlocks - block);
-            Span<T> values = run.Slice(block * FastLanes.BlockSize, blocks * FastLanes.BlockSize);
-            FastLanes.UnpackBlocks(words.Slice(block * elementsPerBlock, blocks * elementsPerBlock), bitWidth, values, blocks);
-            AddInPlace(values, reference);
-        }
+        FastLanes.UnpackBlocks(words, bitWidth, run, wholeBlocks, reference);
     }
-
-    /// <summary>The bytes of blocks a reference is added to at a time: half the first-level cache.</summary>
-    private const int AddGroupBytes = 16 * 1024;
 
     /// <summary><paramref name="reference"/> added to every one of <paramref name="values"/>, wrapping.</summary>
     private static void AddInPlace<T>(Span<T> values, T reference)

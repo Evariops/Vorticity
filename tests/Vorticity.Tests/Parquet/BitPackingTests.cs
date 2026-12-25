@@ -95,11 +95,19 @@ public sealed class BitPackingTests
             {
                 ulong[] values = RandomValues(random, count, width);
                 byte[] packed = ReferencePack(values, width);
-                byte[] read = new byte[count];
-                BitPacking.Unpack8(packed, width, read);
-                for (int i = 0; i < count; i++)
+
+                // The run alone, whose last values no wide load may read, then as many bytes after it as let every load read.
+                foreach (int after in (int[])[0, 1, 9, 64])
                 {
-                    Assert.True(values[i] == read[i], $"width {width}, count {count}, value {i}");
+                    byte[] source = new byte[packed.Length + after];
+                    source.AsSpan().Fill(0xFF);
+                    packed.CopyTo(source.AsSpan());
+                    byte[] read = new byte[count];
+                    BitPacking.Unpack8(source, width, read);
+                    for (int i = 0; i < count; i++)
+                    {
+                        Assert.True(values[i] == read[i], $"width {width}, count {count}, {after} bytes after, value {i}");
+                    }
                 }
             }
         }

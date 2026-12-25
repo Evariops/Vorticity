@@ -358,9 +358,16 @@ held to the group's end took 6.06; groups sixteen times smaller, each read whole
 batch in 328 µs.
 
 The
-predicate's columns are decoded first for each batch; the other columns are decoded only for the
-rows the filter keeps — a skipped run of a page is stepped over, not decoded, where its encoding
-lets it be: plain values by arithmetic, RLE runs by their lengths, whole pages by the offset index.
+predicate's columns are decoded first for each batch, and the filter judged on them: a batch it keeps
+no row of is stepped over in every other column, whose pages are neither decoded nor, where the batches
+ruled out cover them whole, decompressed. A skipped run of a page is stepped over where its encoding
+lets it be: plain values by arithmetic, RLE runs by their lengths, whole pages by the offset index. The
+pages of the other columns are then not decompressed ahead until the filter keeps half of the batches,
+and the batch's truths go to the scan with it, which does not judge its rows again. A batch the filter
+keeps a row of is decoded whole. Where the fields decode ahead (§5.8), one chain decodes the
+predicate's fields and judges each batch, and the others' chains take the batches it kept, unless the
+predicate's columns hold more bytes than the others together: the wait for the one chain would then
+cost more than what it lets the others skip.
 
 ### 5.4 Pages: decompression into place
 
@@ -523,7 +530,7 @@ page, while the others idle, and so they take six lanes at most: past six, each 
 more than the lanes share, a file of 22 fields and six lists scanning in 31 ms on 32 lanes against
 24 on six.
 
-So a row group whose fields are all flat and whose rows are read in place decodes ahead of the read a field at a time: each field's batches one after the other, those the page index leaves, each after the rows it rules out before it, which the field steps over, up to two past the last the read released, each into a context of its own. The decode is a work of the scan's crew, offered for as many turns as fields may run, and a loop's turn decodes fields while one may run. A turn takes first a field its thread decoded last, of the earliest batch it has one of, else the field of the earliest batch that may run: a field's dictionary and the blocks its contexts keep from batch to batch stay in one core's cache, where on 32 lanes a gather of views out of a small dictionary cost 5.3 ns a row taking whichever field came, against 0.31 on one lane. The fields decode on as many turns at once as the degree, one for two of the machine's threads at most: the read waits on the chains of its slowest fields, not on the sum of their work, and a chain whose lane shares its core runs slower, ClickBench's timestamps taking 8.5 ms of each scan on 32 lanes of sixteen cores against 3.7 on 10. The read decodes itself the fields of the batch it asks for that no loop took, and awaits the others, each a loop's that holds a lane. It goes on on the pool once the loop that completes the batch gave its lane back, never on that loop's stack, where the code that consumes the batch would hold the loop and the fields of the next batch with it, and releases each batch as it asks for the next, which frees its slot for the batch two on; a reader holds the pages a batch retires until the read releases it, and a row group ends with every batch released. A field whose next batch begins in a page a loop still decompresses is put aside, holding no lane, and the loop that finishes the page makes it runnable again and takes its turn with the lane it holds, on the thread that has the page in its cache. A row group read in windows (§5.3), a take's among them, decodes a batch at a time.
+So a row group whose rows are read in place decodes ahead of the read a field at a time, a field of lists, maps or structs one chain like a flat one, the columns under it read together: each field's batches one after the other, those the page index leaves, each after the rows it rules out before it, which the field steps over, up to two past the last the read released, each into a context of its own. The decode is a work of the scan's crew, offered for as many turns as fields may run, and a loop's turn decodes fields while one may run. A turn takes first a field its thread decoded last, of the earliest batch it has one of, else the field of the earliest batch that may run: a field's dictionary and the blocks its contexts keep from batch to batch stay in one core's cache, where on 32 lanes a gather of views out of a small dictionary cost 5.3 ns a row taking whichever field came, against 0.31 on one lane. The fields decode on as many turns at once as the degree, one for two of the machine's threads at most: the read waits on the chains of its slowest fields, not on the sum of their work, and a chain whose lane shares its core runs slower, ClickBench's timestamps taking 8.5 ms of each scan on 32 lanes of sixteen cores against 3.7 on 10. The read decodes itself the fields of the batch it asks for that no loop took, and awaits the others, each a loop's that holds a lane. It goes on on the pool once the loop that completes the batch gave its lane back, never on that loop's stack, where the code that consumes the batch would hold the loop and the fields of the next batch with it, and releases each batch as it asks for the next, which frees its slot for the batch two on; a reader holds the pages a batch retires until the read releases it, and a row group ends with every batch released. A field whose next batch begins in a page a loop still decompresses is put aside, holding no lane, and the loop that finishes the page makes it runnable again and takes its turn with the lane it holds, on the thread that has the page in its cache. A row group read in windows (§5.3), a take's among them, decodes a batch at a time.
 
 The pages go ahead of the fields in the crew's queue, and a turn leaves room for the pages that wait between two of its fields: the loops would otherwise decode fields while the pages the longest fields wait for queue behind them. A flat column's page of PLAIN byte arrays is cut into views by the lane that decompresses it, while its bytes lie in that lane's cache: cut on another core, each length of the cut's chain waits for its line, and ClickBench's `Title`, a third of its file's bytes, cut its views in 17 ms of each scan on 32 lanes against 0.5. The read takes the lane's views where they are its page's values whole, and cuts the values again where they are not, which says what is wrong with them. The January 2023 yellow taxi trips, every page GZIP's, scan in 18.6 ms on 32 lanes, 27.5 on 8 and 155 on one; ClickBench's first file, 105 columns under SNAPPY, in 27 to 29 on 8 to 32 lanes, against 38 to 41 with its views cut where they are read, and 125 on one, 65 of which inflate its pages.
 
@@ -649,10 +656,16 @@ the worst case, and dropped when they do not pay, so that nothing priced is walk
 A column chunk keeps one distinct table, codes assigned as rows arrive. While the dictionary holds —
 it wins on the formulas and its page stays under `DictionaryPageBytes`, 1 MiB — the chunk's pages are
 RLE_DICTIONARY; once it stops holding, the rest of the chunk's pages take the best other encoding,
-and the dictionary page holds the values coded so far. A page of byte arrays coded into a dictionary
-of 64 entries or fewer is bounded by the entries it takes, a bit each in one pass over its codes,
-rather than by each of its values: on the report's label column, one of five short strings, its
-bounds no longer take a measurable time, where every value's took 1.85 ms a million rows.
+and the dictionary page holds the values coded so far. While it holds, the rows of a byte array column
+are staged as their codes alone, and no value is copied: a page is priced by the lengths of the
+entries its codes name and bounded by the entries it takes, marked in one pass over its codes. A page
+the dictionary stops at, or one a flush carries into the next row group, takes its values from the
+entries before they go.
+
+A byte array page that takes one of the delta encodings is staged as they lay it out: its values' bytes
+back to back, their lengths beside them, so that no PLAIN form is built and taken apart again. Bounds,
+filters and page cuts read the two as they lie, and a page neither encoding shrinks, a few values at
+most, has each value put behind its length.
 
 **Why no plan memory.** The core remembers a column's plan from one chunk to the next; this writer
 re-weighs each row group. What a row group re-weighs is the dictionary on its first page and a trial
@@ -701,9 +714,10 @@ package's own decoder (§7).
 
 At a degree above one, the columns of a block stage their rows side by side on the writer's
 threads, eight at most, each closing its own page; rows too few to pay for the threads stage on the
-writing one. Past eight threads, a block's wake-ups and its wait for its last column cost more than
-the staging they share: ClickBench's first file wrote back in 381 ms on 32 lanes against 292 on
-eight.
+writing one. A nested column shreds its rows there too, once the writing thread has laid out what
+it reads of the batch. Past eight threads, a block's wake-ups and its wait for its last column cost
+more than the staging they share: ClickBench's first file wrote back in 381 ms on 32 lanes against
+292 on eight.
 A page then compresses on a lane of the writer's while its column encodes the next, its levels and
 values copied out of the column's buffers into a block of its own, and goes into its chunk in page
 order. A row group closes on its bytes as they are once stored, which are awaited only when the
@@ -797,12 +811,12 @@ again with hardware intrinsics disabled and compares bit for bit
 | levels to validity | maximum definition level 1 | bit-packed runs copied as bitmaps with a shift, RLE runs filled by words, population count |
 | levels to offsets and validity | nesting | comparison masks per level, positions compressed out of them, prefix sums |
 | expand | dense values to the rows' slots | the core's: a word of 64 rows at a time, all valid a copy, all null nothing, a mixed one by `VPEXPAND` under AVX-512, a branch-free scatter otherwise |
-| delta decode | DELTA_BINARY_PACKED, the lengths of the delta byte arrays | unpack, add the minimum delta, an in-register prefix sum with a carried lane, wrapping |
+| delta decode | DELTA_BINARY_PACKED, the lengths of the delta byte arrays | each run of miniblocks of one width unpacked in one call, then the block summed in one: the minimum delta added, an in-register prefix sum, the sum of the values before added apart so that one add is the chain from a register to the next, wrapping |
 | delta encode | the same | deltas by a shifted subtraction, minimum and width by reductions and a leading-zero count |
 | stream split | BYTE_STREAM_SPLIT | 16 values a step for 2, 4 and 8 streams: byte interleaves (`PUNPCK`, `ZIP`) to decode, even bytes pulled from odd ones (`PACKUSWB` over a mask or a shift, `UZP`) to encode, at 25 GB/s and more either way |
 | ALP | FLOAT, DOUBLE | unpack, add the frame, convert (`VCVTQQ2PD` under AVX-512DQ), two multiplications never fused, exceptions patched |
 | plain byte arrays | PLAIN BYTE_ARRAY | serial, since each length gives the next value's place; unrolled, values inlined into views by 16-byte loads within the slack |
-| big-endian decimals | DECIMAL on fixed and variable byte arrays | in 16 bytes, a value a register: a byte shuffle that reverses its bytes and repeats its first, whose sign a comparison spreads over the bytes past it; in 4 or 8, and a length-prefixed value in 16, a big-endian load and an arithmetic shift. A page with no null widens into its slots, nothing copied after: a column of four million decimal(28, 4) values reads in 3.24 ms, against 43.3 a byte at a time |
+| big-endian decimals | DECIMAL on fixed and variable byte arrays | a fixed length in 4, 8 or 16 bytes, a register of values a step, from AVX-512 VBMI's 64 bytes down to 16: a byte shuffle that reverses each value's bytes and repeats its first, whose sign a comparison spreads over the bytes past it; a length-prefixed value, a big-endian load and an arithmetic shift. A million decimal(9, 2) values read in 0.57 ms, against 2.73 a value at a time. A page with no null widens into its slots, nothing copied after: a column of four million decimal(28, 4) values reads in 3.24 ms, against 43.3 a byte at a time |
 | checked narrowing | `INT(8)`, `INT(16)` | the core's kernels: the page's extremes against the annotation's range, two accumulators a register, then truncation by vector narrowing: four million values in 0.62 ms against 2.2 |
 | dictionary gather | materializing a dictionary column | gathers of 4 and 8 bytes, views by pairs of 8; codes 8 bits wide or narrower unpacked a byte each, through which a dictionary of up to 128 bytes of values is permuted in registers, 64 bytes of output an instruction (`VPERMI2B`): ClickBench's first file, mostly such columns, scans in 127 ms on one lane against 146 through codes of four bytes |
 | UTF-8 | text of the delta encodings (§5.5) | `System.Text.Unicode.Utf8.IsValid` |

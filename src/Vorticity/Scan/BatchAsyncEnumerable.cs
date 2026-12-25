@@ -187,7 +187,8 @@ internal sealed class BatchAsyncEnumerable : IAsyncEnumerable<RecordBatch>
 
     /// <summary>
     /// The splits a scan of one lane that decodes nothing ahead reads ahead of the one it decodes, over a
-    /// source whose read is a round trip, an aggregation's lanes: held in <see cref="Prefetch"/>, negated.
+    /// source whose read is a round trip, an aggregation's lanes; or those a scan of rows on several lanes has in flight
+    /// at most, read or decoded (<see cref="ReadAheadPool.ForRows"/>): held in <see cref="Prefetch"/>, negated.
     /// </summary>
     private int ReadsAhead => Prefetch < 0 ? -Prefetch : 0;
 
@@ -218,9 +219,13 @@ internal sealed class BatchAsyncEnumerable : IAsyncEnumerable<RecordBatch>
 
     /// <summary>
     /// The splits the scan keeps going at once: the degree, widened by the read-ahead; two at least for a consumer that takes
-    /// batches over, whose lanes the scan cannot reuse at the next step.
+    /// batches over, whose lanes the scan cannot reuse at the next step. One for a scan of one split, which a second lane has
+    /// nothing to do in: sent through the lanes, it cost their hand-over to a scan that waits for it all the same.
     /// </summary>
-    private int Lanes => _reverse ? 1 : Math.Max(Handover is null ? 1 : 2 + (Handover.Ahead?.PerInput ?? 0), Math.Max(_degree, Prefetch > 0 ? Prefetch + 1 : 1));
+    private int Lanes => _reverse || IsOne ? 1 : Math.Max(Handover is null ? 1 : 2 + (Handover.Ahead?.PerInput ?? 0), Math.Max(_degree, Prefetch > 0 ? Prefetch + 1 : 1));
+
+    /// <summary>Whether the scan reads one split at most, for a consumer done with each batch at the next. A take cuts its own splits.</summary>
+    private bool IsOne => _take is null && Handover is null && _plan.IsOne;
 
     /// <summary>
     /// The splits of those that may decode at once beside the consumer, each on a lane of the session's: the degree but the
@@ -228,7 +233,7 @@ internal sealed class BatchAsyncEnumerable : IAsyncEnumerable<RecordBatch>
     /// alone; every split but the consumer's for a consumer that holds a lane of the session's itself. A split reads on
     /// no lane: its reads wait for the store, not for a core.
     /// </summary>
-    private int Decoders => _reverse ? 0 : ConsumerHoldsLane ? Lanes - 1 : Math.Max(_degree, 1) - 1;
+    private int Decoders => _reverse || IsOne ? 0 : ConsumerHoldsLane ? Lanes - 1 : Math.Max(_degree, 1) - 1;
 
     /// <summary>
     /// The splits a scan keeps in flight, decoding or decoded and waiting for the consumer: its
@@ -611,8 +616,14 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         int splits = Math.Max(1, plan.BoundaryCount - 1);
         int own = ReadAheadPool.SplitsOf(readAhead);
         ReadAheadPool? pool = ReadAheadPool.Of(readAhead);
+
+        // A scan of rows on several lanes reads past the splits its lanes decode: how many it reads at once follows from
+        // the round trip its reads take, and how many it decodes from its lanes.
+        int decoded = window;
+        int further = window > 1 && ReadAheadPool.IsForRows(readAhead) && handover is null && !file.Source.CostsNoRoundTrip ? own : 0;
+        window = Math.Max(window, further);
         _extras = own > 0 && window == 1 && !file.Source.ReadsInPlace
-            ? new AheadReads(Math.Min(own, splits), pool is null ? 0 : Math.Max(0, Math.Min(ReadAheadPool.Most, splits) - own), pool)
+            ? new AheadReads(Math.Min(own, splits), pool is null ? 0 : Math.Max(0, Math.Min(ReadAheadPool.Most, splits) - own), pool, ReadAheadPool.IsForRows(readAhead))
             : window > 1 ? NewWindow(file, schema, plan, window) : null;
         // Every split of the window reads at once, a take's window wider than the degree: each may wait for a segment.
         _segments = new ScanSegments(Ahead is { } ahead ? ahead.Lanes.Length : window);
@@ -642,7 +653,9 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         if (_extras is LaneWindow lanes)
         {
             lanes.SessionLanes = file.Session.Lanes;
-            lanes.ReadSlots = Math.Max(1, degree);
+            lanes.ReadSlots = Math.Max(Math.Max(1, degree), further);
+            lanes.Decoded = decoded;
+            lanes.ReadAhead = further;
             lanes.Template = _lanes[0];
             lanes.Return(lanes.Add(_lanes[0]!));
             if (handover is not null)
@@ -1033,17 +1046,19 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
     {
         // The lanes its own reads take, made at the first, so that no split read ahead makes one: a lane is made
         // as the first's, its variant keys among what it copies, set by then. A read taken from the pool makes one
-        // when none is free.
+        // when none is free, and so does each of a scan of rows, which may stop before it has as many in flight.
         if (!ahead.Made)
         {
             ahead.Made = true;
-            while (ahead.MadeCount < ahead.Base + 1)
+            while (!ahead.ForRows && ahead.MadeCount < ahead.Base + 1)
             {
                 ahead.Keep(NextLane());
             }
         }
 
-        while (!_drained && ahead.MayStart())
+        // The split the consumer asks for now, its read landed, which a scan of rows counts in flight until it is delivered.
+        int asked = _currentLane is null ? 0 : 1;
+        while (!_drained && ahead.MayStart(asked, _started - ahead.Count - asked))
         {
             if (!TryNextSplit(out RowRange split))
             {
@@ -1168,6 +1183,24 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         /// its degree says; under the lock of the splits in flight.
         /// </summary>
         internal int ReadSlots;
+
+        /// <summary>
+        /// The splits in flight at most that may be decoded, which their lanes' blocks bound further (<see cref="Budget"/>):
+        /// every one, but for a scan that reads further than it decodes.
+        /// </summary>
+        internal int Decoded;
+
+        /// <summary>
+        /// The splits a scan of rows over a source whose read is a round trip has in flight at most, read or decoded, reached
+        /// as its consumer takes batches (<see cref="ReadAheadPool.Reached"/>); 0 for a scan that reads those it decodes.
+        /// </summary>
+        internal int ReadAhead;
+
+        /// <summary>
+        /// The first split too far ahead of the consumer to be decoded: read, it waits for the consumer to come nearer, since
+        /// its bytes as read take a fraction of what its decoded blocks would. Under the lock of the splits in flight.
+        /// </summary>
+        internal long Decodable = long.MaxValue;
 
         /// <summary>The splits assigned and waiting for a read slot, the last ones started; under the lock of the splits in flight.</summary>
         internal int Queued;
@@ -1352,9 +1385,10 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         private int _idleCount;
         private int _first;
 
-        internal AheadReads(int depth, int borrowable, ReadAheadPool? pool)
+        internal AheadReads(int depth, int borrowable, ReadAheadPool? pool, bool forRows)
         {
             Base = depth;
+            ForRows = forRows;
             Pool = borrowable > 0 ? pool : null;
             int most = depth + (Pool is null ? 0 : borrowable);
             Lanes = new Lane?[most + 1];
@@ -1373,6 +1407,13 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
 
         /// <summary>The reads the scan has in flight of its own.</summary>
         internal int Base { get; }
+
+        /// <summary>
+        /// Whether the scan's rows go to its consumer: its reads in flight then grow as it takes batches
+        /// (<see cref="ReadAheadPool.Reached"/>), and a lane whose batch it is done with keeps none of its blocks, which the
+        /// lanes of the other splits would each hold as many of.
+        /// </summary>
+        internal bool ForRows { get; }
 
         /// <summary>The splits the pass's lanes that finished gave up; null for none.</summary>
         internal ReadAheadPool? Pool { get; }
@@ -1412,10 +1453,13 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         /// <summary>Takes <paramref name="lane"/> back, holding no split.</summary>
         internal void Free(Lane lane) => _idle[_idleCount++] = lane;
 
-        /// <summary>Whether another read may start: one of its own, or one taken from the pool.</summary>
-        internal bool MayStart()
+        /// <summary>
+        /// Whether another read may start, one of its own or one taken from the pool, once the consumer took
+        /// <paramref name="delivered"/> batches, <paramref name="asked"/> more being read and decoded for it.
+        /// </summary>
+        internal bool MayStart(int asked, long delivered)
         {
-            if (Count < Base)
+            if (ForRows ? Count + asked < ReadAheadPool.Reached(Base, delivered) : Count < Base)
             {
                 return true;
             }
@@ -3227,7 +3271,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         int window = _lanes.Length;
         long assigned = _started;
         LaneWindow lanes = Window;
-        int budget = lanes.Budget(window);
+        int budget = lanes.Budget(lanes.Decoded);
 
         // The batches the consumer still holds past its current one take places of the window, so that it holds what it
         // held before it kept them: the window's splits ahead start again as it gives them back (TakeBack).
@@ -3242,6 +3286,13 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         if (handover is { Borrowed: > 0 })
         {
             GiveBackAhead(handover, Math.Max(0, (int)(assigned - _delivered) - handover.Own));
+        }
+
+        // The splits decoded ahead are held to the budget; those read and not decoded, to what the scan reads ahead.
+        int decoded = budget;
+        if (lanes.ReadAhead > 0)
+        {
+            budget = Math.Max(budget, ReadAheadPool.Reached(lanes.ReadAhead, _delivered));
         }
 
         try
@@ -3288,7 +3339,39 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
                 lanes.Queued += (int)(assigned - _started);
                 _started = assigned;
                 StartReads(lanes);
+                if (lanes.ReadAhead > 0)
+                {
+                    lanes.Decodable = _delivered + decoded;
+                    DecodeParked(lanes);
+                }
             }
+        }
+    }
+
+    /// <summary>
+    /// Has the splits read, and now near enough the consumer, decoded on as many lanes as are free, oldest first, past the
+    /// one it takes next, which it decodes itself when none did; under the lock.
+    /// </summary>
+    private void DecodeParked(LaneWindow lanes)
+    {
+        long end = Math.Min(_started, lanes.Decodable);
+        for (long split = _delivered + 1; split < end && _free > 0; split++)
+        {
+            if (_lanes[(int)(split % _lanes.Length)] is not { Parked: true } parked)
+            {
+                continue;
+            }
+
+            if (!Execution.Lanes.TryTake(lanes.SessionLanes, out long entered))
+            {
+                return;
+            }
+
+            _free--;
+            parked.Parked = false;
+            parked.Entered = entered;
+            parked.Decodes = true;
+            parked.Go();
         }
     }
 
@@ -3323,7 +3406,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
             LaneWindow lanes = Window;
             lanes.ReadSlots++;
             StartReads(lanes);
-            if (_free > 0 && Execution.Lanes.TryTake(lanes.SessionLanes, out long entered))
+            if (_free > 0 && lane.Sequence < lanes.Decodable && Execution.Lanes.TryTake(lanes.SessionLanes, out long entered))
             {
                 _free--;
                 lane.Entered = entered;
@@ -3352,7 +3435,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         using (EnterLanes())
         {
             Lane? next = null;
-            for (long split = _delivered; split < _started; split++)
+            for (long split = _delivered; split < Math.Min(_started, Window.Decodable); split++)
             {
                 if (_lanes[(int)(split % _lanes.Length)] is { Parked: true } parked)
                 {
@@ -3924,15 +4007,29 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         _metrics.AddBlocksDecoded(_decodedBlocks.Add(lane.Rows, Wanted, _live, Proven));
     }
 
-    /// <summary>Puts a lane that holds no split on top of the idle ones, on the lanes.</summary>
+    /// <summary>
+    /// Puts a lane that holds no split on top of the idle ones, on the lanes. One of a scan that reads further than it
+    /// decodes gives its blocks back to the pool first: each of its splits in flight is on a lane, and the blocks of those
+    /// that are only read would lie idle.
+    /// </summary>
     private void ReturnLane(Lane lane)
     {
         if (_extras is LaneWindow lanes)
         {
+            if (lanes.ReadAhead > 0)
+            {
+                lane.Context.Canonical.Reset();
+            }
+
             lanes.Return(lane);
         }
         else if (Ahead is { } ahead)
         {
+            if (ahead.ForRows)
+            {
+                lane.Context.Canonical.Reset();
+            }
+
             ahead.Free(lane);
         }
     }

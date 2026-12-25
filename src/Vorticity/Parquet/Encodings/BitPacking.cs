@@ -18,7 +18,8 @@ namespace Vorticity.Parquet.Encodings;
 /// <para>
 /// Eight values of width <c>w</c> take exactly <c>w</c> bytes, a group, which is the unit every
 /// path walks. The scalar path reads a 64-bit word per value; for widths up to 8 a group is one
-/// word, which <c>PDEP</c> spreads into eight bytes and <c>PEXT</c> gathers back. The vector paths
+/// word, which <c>PDEP</c> spreads into eight bytes and <c>PEXT</c> gathers back, but for the long
+/// runs, which vectors unpack, and every run where <c>PDEP</c> is missing or slow. The vector paths
 /// gather the bytes each value spans into its lane with a byte shuffle and shift each lane by its
 /// own amount, which depends on the width alone and is laid out once per width.
 /// </para>
@@ -33,6 +34,9 @@ internal static class BitPacking
     /// <summary>The bytes <paramref name="count"/> values of <paramref name="bitWidth"/> bits take.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static long PackedBytes(long count, int bitWidth) => (count * bitWidth + 7) >> 3;
+
+    /// <summary>The values from which a run of 8 bits or less goes to the vectors: a step of the widest.</summary>
+    internal const int LongRun = 64;
 
     /// <summary>The widest a value of the vector paths may be: its bits, shifted by at most 7, stay within its 32-bit lane.</summary>
     private const int VectorWidth32 = 25;
@@ -121,9 +125,9 @@ internal static class BitPacking
         }
 
         // A group of eight values is bitWidth bytes, at most seven: one word holds it, and PDEP lays
-        // each value in a byte of its own.
+        // each value in a byte of its own, after the vectors, which take the most of a long run.
         int groups = count >> 3;
-        int group = 0;
+        int group = count < (Avx512Vbmi.IsSupported ? LongRun : Vector128<byte>.Count) ? 0 : Unpack8Vectors(source, bitWidth, destination) >> 3;
         ref byte input = ref MemoryMarshal.GetReference(source);
         ref byte output = ref MemoryMarshal.GetReference(destination);
         if (Vorticity.Arrays.Kernels.FastBitDeposits.IsSupported && BitConverter.IsLittleEndian)
@@ -159,6 +163,61 @@ internal static class BitPacking
                 Unsafe.Add(ref output, groups * 8 + j) = (byte)((word >> (j * bitWidth)) & mask);
             }
         }
+    }
+
+    /// <summary>
+    /// The values of <paramref name="bitWidth"/> bits, 1 to 7, that vectors unpack into a byte each: a multiple of eight.
+    /// </summary>
+    /// <remarks>
+    /// AVX-512 VBMI unpacks eight groups at a time: a byte permute brings each group's bytes, eight from its first, into a
+    /// 64-bit lane, and one multishift takes the eight bits from each value's first into its byte. Where no fast PDEP
+    /// spreads a group's word, sixteen values at a time: a byte shuffle brings the two bytes that span each value into a
+    /// 16-bit lane, a product moves the value to the lane's high byte, whatever bit it starts at, and the high bytes narrow
+    /// into one vector. The steps stop where a load would pass the source.
+    /// </remarks>
+    private static int Unpack8Vectors(ReadOnlySpan<byte> source, int bitWidth, Span<byte> destination)
+    {
+        int count = destination.Length;
+        int i = 0;
+        if (!BitConverter.IsLittleEndian)
+        {
+            return 0;
+        }
+
+        ref byte from = ref MemoryMarshal.GetReference(source);
+        ref byte to = ref MemoryMarshal.GetReference(destination);
+        byte mask = (byte)((1 << bitWidth) - 1);
+        if (Avx512Vbmi.IsSupported)
+        {
+            Vector512<byte> index = Bytes512.Index[bitWidth];
+            Vector512<byte> shifts = Bytes512.Shifts[bitWidth];
+            Vector512<byte> keep = Vector512.Create(mask);
+            for (; i + 64 <= count && ((i >> 3) * (long)bitWidth) + 64 <= source.Length; i += 64)
+            {
+                Vector512<byte> groups = Avx512Vbmi.PermuteVar64x8(Vector512.LoadUnsafe(ref from, (nuint)((i >> 3) * bitWidth)), index);
+                (Avx512Vbmi.MultiShift(shifts, groups.AsUInt64()) & keep).StoreUnsafe(ref to, (nuint)i);
+            }
+
+            return i;
+        }
+
+        if (!Vorticity.Arrays.Kernels.FastBitDeposits.IsSupported && (Ssse3.IsSupported || AdvSimd.Arm64.IsSupported))
+        {
+            Vector128<byte> low = Bytes128.Index[bitWidth * 2];
+            Vector128<byte> high = Bytes128.Index[(bitWidth * 2) + 1];
+            Vector128<ushort> lowScale = Bytes128.Scale[bitWidth * 2];
+            Vector128<ushort> highScale = Bytes128.Scale[(bitWidth * 2) + 1];
+            Vector128<byte> keep = Vector128.Create(mask);
+            for (; i + 16 <= count && ((i >> 3) * (long)bitWidth) + 16 <= source.Length; i += 16)
+            {
+                Vector128<byte> groups = Vector128.LoadUnsafe(ref from, (nuint)((i >> 3) * bitWidth));
+                Vector128<ushort> first = (Vector128.ShuffleNative(groups, low).AsUInt16() * lowScale) >>> 8;
+                Vector128<ushort> second = (Vector128.ShuffleNative(groups, high).AsUInt16() * highScale) >>> 8;
+                (Vector128.Narrow(first, second) & keep).StoreUnsafe(ref to, (nuint)i);
+            }
+        }
+
+        return i;
     }
 
     /// <summary>
@@ -312,76 +371,6 @@ internal static class BitPacking
         }
 
         return i;
-    }
-
-    /// <summary>
-    /// Unpacks <c>destination.Length</c> deltas of <paramref name="bitWidth"/> bits, 1 to 57, and
-    /// writes their running sum from <paramref name="last"/>, each delta raised by
-    /// <paramref name="minimum"/>, wrapping: DELTA_BINARY_PACKED's INT64 miniblock in one pass, no
-    /// delta stored between the unpack and the sum. Returns the last value written.
-    /// </summary>
-    /// <remarks>
-    /// A value starts at most 7 bits into its first byte, so one 64-bit load holds it wherever eight
-    /// bytes remain; a caller that passes the rest of its page keeps every value but the page's last
-    /// few on that load.
-    /// </remarks>
-    internal static ulong UnpackSum64(ReadOnlySpan<byte> source, int bitWidth, ulong minimum, ulong last, Span<long> destination)
-    {
-        int count = destination.Length;
-        if ((uint)(bitWidth - 1) > 56)
-        {
-            ThrowWidth(bitWidth, 57);
-        }
-
-        if (source.Length < PackedBytes(count, bitWidth))
-        {
-            ParquetThrow.Truncated("bit-packed run");
-        }
-
-        // Where vectors unpack the deltas, they are unpacked first, a block of eight at a time, then summed four a vector.
-        if (Unpack64Vectors(source, bitWidth, MemoryMarshal.Cast<long, ulong>(destination)) is int unpacked && unpacked > 0)
-        {
-            Span<ulong> deltas = MemoryMarshal.Cast<long, ulong>(destination);
-            if (unpacked < count)
-            {
-                Unpack64(source[(int)PackedBytes(unpacked, bitWidth)..], bitWidth, deltas[unpacked..]);
-            }
-
-            return DeltaBinaryPacked.RunningSums(deltas, minimum, last, destination);
-        }
-
-        ulong mask = (1UL << bitWidth) - 1;
-        ref byte input = ref MemoryMarshal.GetReference(source);
-        ref long output = ref MemoryMarshal.GetReference(destination);
-        int i = 0;
-        if (BitConverter.IsLittleEndian)
-        {
-            long limit = source.Length - 8;
-            for (; i < count; i++)
-            {
-                long bit = (long)i * bitWidth;
-                long at = bit >> 3;
-                if (at > limit)
-                {
-                    break;
-                }
-
-                ulong word = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref input, (nint)at));
-                last += minimum + ((word >> (int)(bit & 7)) & mask);
-                Unsafe.Add(ref output, i) = (long)last;
-            }
-        }
-
-        Span<byte> padded = stackalloc byte[8];
-        for (; i < count; i++)
-        {
-            long bit = (long)i * bitWidth;
-            ulong word = Word(source, (int)(bit >> 3), padded);
-            last += minimum + ((word >> (int)(bit & 7)) & mask);
-            Unsafe.Add(ref output, i) = (long)last;
-        }
-
-        return last;
     }
 
     /// <summary>
@@ -886,6 +875,62 @@ internal static class BitPacking
 
                 Shuffle[width] = shuffle;
                 Shifts[width] = shifts;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Per width up to 7, the AVX-512 tables of values unpacked a byte each: the eight bytes from each group's first, a group
+    /// a 64-bit lane, and the bit each value starts at in its lane.
+    /// </summary>
+    private static class Bytes512
+    {
+        internal static readonly Vector512<byte>[] Index = new Vector512<byte>[8];
+        internal static readonly Vector512<byte>[] Shifts = new Vector512<byte>[8];
+
+        static Bytes512()
+        {
+            byte[] index = new byte[64];
+            byte[] shifts = new byte[64];
+            for (int width = 1; width < 8; width++)
+            {
+                for (int i = 0; i < 64; i++)
+                {
+                    index[i] = (byte)(((i >> 3) * width) + (i & 7));
+                    shifts[i] = (byte)((i & 7) * width);
+                }
+
+                Index[width] = Vector512.Create(index);
+                Shifts[width] = Vector512.Create(shifts);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Per width up to 7, two tables of eight values each: the two bytes from the one each value starts in, and the power of
+    /// two that brings its first bit to bit 8.
+    /// </summary>
+    private static class Bytes128
+    {
+        internal static readonly Vector128<byte>[] Index = new Vector128<byte>[16];
+        internal static readonly Vector128<ushort>[] Scale = new Vector128<ushort>[16];
+
+        static Bytes128()
+        {
+            byte[] index = new byte[16];
+            ushort[] scale = new ushort[8];
+            for (int table = 2; table < 16; table++)
+            {
+                for (int j = 0; j < 8; j++)
+                {
+                    int bit = (((table & 1) * 8) + j) * (table >> 1);
+                    index[2 * j] = (byte)(bit >> 3);
+                    index[(2 * j) + 1] = (byte)((bit >> 3) + 1);
+                    scale[j] = (ushort)(1 << (8 - (bit & 7)));
+                }
+
+                Index[table] = Vector128.Create(index);
+                Scale[table] = Vector128.Create(scale);
             }
         }
     }

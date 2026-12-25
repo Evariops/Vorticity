@@ -20,41 +20,15 @@ namespace Vorticity.Dataset;
 internal sealed partial class DatasetScanBuilder
 {
     /// <summary>
-    /// Has the scan of one lane of an object read ahead, over a store whose read is a round trip, as many of its splits as
-    /// a pass's lanes keep in flight together (<see cref="AggregationEngine.TotalAhead"/>), reserved in the session's
-    /// budget as a pass reserves them: half as many at a time as the budget grants fewer, and none below two, the scan
-    /// then decoding a batch ahead as before. The reservation, held while the scan reads; null when it reads none ahead:
-    /// an aggregation's lane, granted its own, a scan of several lanes, of a take, or of a file that costs no round trip.
+    /// Has the scan of an object's rows read ahead (<see cref="ScanBuilder.ReserveReadsAhead"/>), reserved in the question's
+    /// memory. The reservation, held while the scan reads; null when it reads none ahead: an aggregation's lane, granted its
+    /// own, one of objects answered side by side, a scan of a take or in the key's order, or one asked to read nothing ahead,
+    /// or to decode several batches ahead, whose reads go as far.
     /// </summary>
-    private QueryMemory.Reservation ReadsAhead(ScanBuilder scan, VortexFile file)
-    {
-        if (_readAheadGranted || ScanDegree > 1 || _options.Prefetch > 1 || _take is not null || _orderPaths is not null
-            || file.Source.CostsNoRoundTrip || scan.LargestSplitBytes() is not (> 0 and var split))
-        {
-            return default;
-        }
-
-        // In the question's memory: a memory of its own only for a scan asked of no question.
-        QueryMemory memory = _memory ?? QueryMemory.Start(_dataset.Session);
-        int ahead = AggregationEngine.TotalAhead(split);
-        while (ahead >= BatchAsyncEnumerator.ReadAheadSplits && !memory.TryGrow(ahead * split))
-        {
-            ahead /= 2;
-        }
-
-        if (ahead < BatchAsyncEnumerator.ReadAheadSplits)
-        {
-            if (_memory is null)
-            {
-                memory.Dispose();
-            }
-
-            return default;
-        }
-
-        scan.WithReadAhead(ahead);
-        return new QueryMemory.Reservation(memory, (long)ahead * split, owned: _memory is null);
-    }
+    private QueryMemory.Reservation ReadsAhead(ScanBuilder scan) =>
+        _readAheadGranted || _fannedOut || _options.Prefetch != 1 || _take is not null || _orderPaths is not null
+            ? default
+            : scan.ReserveReadsAhead(_memory);
 
     /// <summary>
     /// A lease of <paramref name="held"/>: for a scan that reads keys of variant columns, an object of level 0
@@ -71,7 +45,15 @@ internal sealed partial class DatasetScanBuilder
         if (!_memoChecked)
         {
             _memoChecked = true;
-            await _dataset.LevelZero.ForgetMovedAsync(_version, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await _dataset.LevelZero.ForgetMovedAsync(_version, cancellationToken).ConfigureAwait(false);
+            }
+            catch when (opened is not null)
+            {
+                await ObjectOpener.GiveBackAsync(opened).ConfigureAwait(false);
+                throw;
+            }
         }
 
         ObjectLease lease = ThroughMemo(held, _variantKeys)
@@ -287,7 +269,7 @@ internal sealed partial class DatasetScanBuilder
     {
         try
         {
-            return held.Entry.Contents is { } contents && _version.Schema.ColumnsOf(contents.SchemaType, held.Entry.Key) is null;
+            return _version.Schema.Holds(held.Entry);
         }
         catch (VortexFormatException)
         {
@@ -301,15 +283,14 @@ internal sealed partial class DatasetScanBuilder
     /// </summary>
     private VortexExpr? LookupFor(in PositionedObject held)
     {
-        if (Lookup is not { } lookup || Covered(held) != held.Entry.Rows || !LooksUp(held)
-            || held.Entry.Contents is not { } contents)
+        if (Lookup is not { } lookup || Covered(held) != held.Entry.Rows || !LooksUp(held))
         {
             return null;
         }
 
         try
         {
-            return _version.Schema.ColumnsOf(contents.SchemaType, held.Entry.Key) is null ? lookup : null;
+            return _version.Schema.Holds(held.Entry) ? lookup : null;
         }
         catch (VortexFormatException)
         {
@@ -322,7 +303,8 @@ internal sealed partial class DatasetScanBuilder
     /// looked up together, <see cref="LookupsAhead"/> ahead of the one given at most, as many reads in flight as the session
     /// lets be, and the objects' rows given in the tree's order;
     /// an object that does not take it, a small one whose footer an open reads in a request, read as the scan reads any,
-    /// <see cref="LookupReads"/> of them at once, the rows they keep copied. A lookup takes four round trips whatever the
+    /// <see cref="LookupReads"/> of them at once, or more that a request each reads (<see cref="ObjectsAhead"/>), the rows they
+    /// keep copied. A lookup takes four round trips whatever the
     /// object holds, and an open and a read of a small object two or three: thirty objects one after the other would wait
     /// for 120, or for 60 to 90.
     /// </summary>
@@ -414,7 +396,7 @@ internal sealed partial class DatasetScanBuilder
                 // every partition's were, the read of the one object of a request's rows over a week waited on the
                 // slowest page, two round trips more.
                 objects[kept] = (held, null, reads[kept].Kind != ReadKind.Rows);
-                if (reads[kept].Kind != ReadKind.Rows && kept <= LookupsAhead && (kept == 0 || ahead + reads[kept].Rows <= LookupRowsAhead))
+                if (reads[kept].Kind != ReadKind.Rows && kept <= ObjectsAhead(held, LookupsAhead) && (kept == 0 || ahead + reads[kept].Rows <= LookupRowsAhead))
                 {
                     objects[kept] = (held, StartAsync(reads[kept], held, lookup, columns, reading, stopped.Token), true);
                     ahead += reads[kept].Rows;
@@ -454,10 +436,10 @@ internal sealed partial class DatasetScanBuilder
                     }
                 }
 
-                // The objects after this one started while they are within LookupsAhead of it and the rows they may hold,
+                // The objects after this one started while they are within ObjectsAhead of it and the rows they may hold,
                 // with those of the ones started before, within LookupRowsAhead; this one whatever it holds. Each holds what
                 // it finds until its turn.
-                for (; started < count && started <= o + LookupsAhead; started++)
+                for (; started < count && started <= o + ObjectsAhead(objects[started].Held, LookupsAhead); started++)
                 {
                     if (objects[started].Found is not null || reads[started].Kind is ReadKind.Rows or ReadKind.AtTurn)
                     {
@@ -585,8 +567,19 @@ internal sealed partial class DatasetScanBuilder
             _ => throw new InvalidOperationException($"An object read {read.Kind} is read at its turn."),
         };
 
-    /// <summary>The objects a lookup's scan reads as rows at once, those that do not take the lookup.</summary>
+    /// <summary>The objects a lookup's scan reads as rows at once, those that do not take the lookup, past the small ones.</summary>
     private const int LookupReads = 16;
+
+    /// <summary>
+    /// How far ahead of the object given <paramref name="held"/> may be read: <paramref name="most"/> objects, or as many as a
+    /// walk asks small reads of (<see cref="SmallReads"/>) for one a single request reads whole, its open and its rows
+    /// (<see cref="ReadWhole"/>), which holds little while it waits. A row sought by an identifier among 1 108 objects of 16
+    /// to 24 KB waited 78 round trips at sixteen objects at once.
+    /// </summary>
+    private int ObjectsAhead(in PositionedObject held, int most) => ReadWhole(held) ? Math.Max(most, SmallReads.Of(_dataset)) : most;
+
+    /// <summary>Whether an open for its rows reads the object <paramref name="held"/> whole, in one request (<see cref="ObjectCache.WholeBytesUnder"/>).</summary>
+    private bool ReadWhole(in PositionedObject held) => held.Entry.Bytes <= ObjectCache.WholeBytesUnder(_dataset.Profile);
 
     /// <summary>How a lookup's scan reads an object it keeps.</summary>
     internal enum ReadKind : byte
@@ -647,7 +640,8 @@ internal sealed partial class DatasetScanBuilder
 
     /// <summary>
     /// The rows of a take of a few places, compacted (<see cref="TakeAheadPlaces"/> at most), its objects read ahead together,
-    /// <see cref="LookupReads"/> at once, each one's rows copied, and given in the tree's order: a top's rows lie in many
+    /// <see cref="LookupReads"/> at once, or more small ones (<see cref="ObjectsAhead"/>), each one's rows copied, and given
+    /// in the tree's order: a top's rows lie in many
     /// objects, a few each, and one object after another waited on its open, then its granules, two round trips an object,
     /// 100 for the 100 slowest of a month of requests. An object alone is read as a scan reads it.
     /// </summary>
@@ -690,7 +684,7 @@ internal sealed partial class DatasetScanBuilder
             // A window of reads ahead of the object the scan yields, the next begun as each is yielded: begun all at once,
             // a task an object waited on the semaphore, and every object's rows read ahead stayed held until their turn.
             int begun = 0;
-            for (; begun < Math.Min(LookupReads, objects.Count) && MayReadAhead(begun, 0, ahead); begun++)
+            for (; begun < objects.Count && begun < ObjectsAhead(objects[begun], LookupReads) && MayReadAhead(begun, 0, ahead); begun++)
             {
                 found.Add(ReadAheadAsync(objects[begun], reading, ahead, stopped.Token));
             }
@@ -714,7 +708,7 @@ internal sealed partial class DatasetScanBuilder
                 }
 
                 giving = null;
-                for (; begun < objects.Count && begun <= o + LookupReads && MayReadAhead(begun, o + 1, ahead); begun++)
+                for (; begun < objects.Count && begun <= o + ObjectsAhead(objects[begun], LookupReads) && MayReadAhead(begun, o + 1, ahead); begun++)
                 {
                     found.Add(ReadAheadAsync(objects[begun], reading, ahead, stopped.Token));
                 }
@@ -756,12 +750,17 @@ internal sealed partial class DatasetScanBuilder
 
     /// <summary>
     /// The rows of <paramref name="held"/> the scan keeps, read as the scan reads any object once <paramref name="reading"/>
-    /// lets one more be read, each batch that keeps a row copied under the question's account and counted in
+    /// lets one more be read, or at once when a request reads it whole, each batch that keeps a row copied under the question's account and counted in
     /// <paramref name="ahead"/> when given one, the scan's own batches being let go as it moves on.
     /// </summary>
     private async Task<List<RecordBatch>?> ReadAheadAsync(PositionedObject held, SemaphoreSlim reading, CopiedAhead? ahead, CancellationToken cancellationToken)
     {
-        await reading.WaitAsync(cancellationToken).ConfigureAwait(false);
+        bool gated = !ReadWhole(held);
+        if (gated)
+        {
+            await reading.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         List<RecordBatch> kept = [];
         try
         {
@@ -790,7 +789,10 @@ internal sealed partial class DatasetScanBuilder
         }
         finally
         {
-            reading.Release();
+            if (gated)
+            {
+                reading.Release();
+            }
         }
     }
 
@@ -890,7 +892,28 @@ internal sealed partial class DatasetScanBuilder
             return;
         }
 
-        int[] fields = judged ? FieldsJudged() : FieldsRead();
+        Reads.KeepGeometry(file, await ChunksAsync(file, held, judged ? FieldsJudged() : FieldsRead(), marks, cancellationToken).ConfigureAwait(false));
+    }
+
+    /// <summary>
+    /// The geometry of the chunks of every column of the object <paramref name="held"/>, open as <paramref name="file"/>, for a
+    /// change that reads a few of its granules (<see cref="GranulesOf"/>); null where <see cref="GeometryAsync"/> reads none.
+    /// </summary>
+    internal async ValueTask<Indexes.GranuleGeometry?> EveryChunkAsync(VortexFile file, PositionedObject held, CancellationToken cancellationToken)
+    {
+        if (!WantsGeometry(held) || Copied(held.Entry.Uid) || _version.Schema.DType.IsDefault)
+        {
+            return null;
+        }
+
+        int[] fields = [.. System.Linq.Enumerable.Range(0, _version.Schema.DType.FieldCount)];
+        return await ChunksAsync(file, held, fields, null, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>The geometry of the chunks of <paramref name="fields"/> of the object <paramref name="held"/>, by their marks; null over another version's columns.</summary>
+    private async ValueTask<Indexes.GranuleGeometry?> ChunksAsync(
+        VortexFile file, PositionedObject held, int[] fields, Task<Indexes.ColumnMarks?[]>? marks, CancellationToken cancellationToken)
+    {
         Indexes.ColumnMarks?[] read = await (marks ?? _dataset.ReadMarksAsync(held.Entry, fields, cancellationToken, file).AsTask()).ConfigureAwait(false);
         Indexes.ColumnMarks?[] byField = new Indexes.ColumnMarks?[_version.Schema.DType.IsDefault ? 0 : _version.Schema.DType.FieldCount];
         for (int i = 0; i < fields.Length; i++)
@@ -898,8 +921,7 @@ internal sealed partial class DatasetScanBuilder
             byField[fields[i]] = read[i];
         }
 
-        Reads.KeepGeometry(
-            file, ColumnsOfFile(file, held.Entry) ? Indexes.GranuleGeometry.Of(file.LayoutTree, byField, _version.Costs.Profile.RequestBytes) : null);
+        return ColumnsOfFile(file, held.Entry) ? Indexes.GranuleGeometry.Of(file.LayoutTree, byField, _version.Costs.Profile.RequestBytes) : null;
     }
 
     /// <summary>
@@ -958,9 +980,12 @@ internal sealed partial class DatasetScanBuilder
     private Indexes.GranuleGeometry? GeometryOf(VortexFile file) =>
         Reads.TryGetGeometry(file, out Indexes.GranuleGeometry? geometry) ? geometry : null;
 
-    /// <summary>One object's rows as the dataset's, its lease held until the last is read.</summary>
+    /// <summary>
+    /// One object's rows as the dataset's, its lease held until the last is read: the one <paramref name="opened"/> rents, taken
+    /// over from the scan's opener by the caller, or one of its own.
+    /// </summary>
     private async IAsyncEnumerable<RecordBatch> RowsAsync(
-        PositionedObject held, int open, [EnumeratorCancellation] CancellationToken cancellationToken)
+        PositionedObject held, int open, [EnumeratorCancellation] CancellationToken cancellationToken, Task<ObjectLease>? opened = null)
     {
         // The marks of the columns read, beside the object's open, when a read of a part of it may ask them (under a filter,
         // a take, the granules of the key's index or a range of the scan) and the tail the open reads does not hold them all;
@@ -972,7 +997,7 @@ internal sealed partial class DatasetScanBuilder
             : null;
         try
         {
-            await foreach (RecordBatch batch in OpenedRowsAsync(held, open, marks, cancellationToken).ConfigureAwait(false))
+            await foreach (RecordBatch batch in OpenedRowsAsync(held, open, marks, opened, cancellationToken).ConfigureAwait(false))
             {
                 yield return batch;
             }
@@ -988,9 +1013,10 @@ internal sealed partial class DatasetScanBuilder
 
     /// <summary>One object's rows as the dataset's, its lease held until the last is read, the marks of its columns on their way.</summary>
     private async IAsyncEnumerable<RecordBatch> OpenedRowsAsync(
-        PositionedObject held, int open, Task<Indexes.ColumnMarks?[]>? marks, [EnumeratorCancellation] CancellationToken cancellationToken)
+        PositionedObject held, int open, Task<Indexes.ColumnMarks?[]>? marks, Task<ObjectLease>? opened,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        ObjectLease lease = await RentAsync(held, cancellationToken, rows: true).ConfigureAwait(false);
+        ObjectLease lease = await RentAsync(held, cancellationToken, rows: true, opened).ConfigureAwait(false);
         await using (lease.ConfigureAwait(false))
         {
             RecordOpen(lease, open);
@@ -1039,7 +1065,7 @@ internal sealed partial class DatasetScanBuilder
                         ?? throw new InvalidOperationException($"The granules of '{held.Entry.Key}' its statistics leave are not the blocks of its scan."));
                 }
 
-                using QueryMemory.Reservation ahead = ReadsAhead(scan, lease.File);
+                using QueryMemory.Reservation ahead = ReadsAhead(scan);
                 await foreach (RecordBatch batch in scan.ExecuteAsync()
                     .WithCancellation(cancellationToken).ConfigureAwait(false))
                 {
@@ -1116,7 +1142,7 @@ internal sealed partial class DatasetScanBuilder
         ScanBuilder? scan = held.Entry.HasDeletions
             ? null
             : Of(file, held).WithPruned(settling.Live).WithMaxBatchRows(BlockBatch(settling.Live)).WithGranules(GeometryOf(file));
-        using QueryMemory.Reservation ahead = scan is null ? default : ReadsAhead(scan, file);
+        using QueryMemory.Reservation ahead = scan is null ? default : ReadsAhead(scan);
         IAsyncEnumerable<RecordBatch> rows = scan?.ExecuteAsync()
             ?? LiveAsync(file, held, _filter, _mask, held.FirstRow, _options.Compact, reshaped: false, cancellationToken, pruned: settling.Live);
         RecordBatch? view = null;
@@ -1205,17 +1231,11 @@ internal sealed partial class DatasetScanBuilder
         SynopsisCache? cache = _dataset.PlaintextDisk;
         long rows = held.Entry.PhysicalRows;
         long granuleRows = Scanning.SplitPlan.NaturalBatchRows(file.LayoutTree);
-        int granules = granuleRows <= 0 ? 0 : (int)((rows + granuleRows - 1) / granuleRows);
+        int granules = GranuleCount(rows, granuleRows);
         long blocks = (rows + TwoPhaseReads.BlockRows - 1) / TwoPhaseReads.BlockRows;
         bool whole = Covered(held) == held.Entry.Rows;
         UInt128 predicate = granules > 0 ? PredicateKey : default;
-
-        // The granules a kept row may lie in: where the filter's values lie, and where it kept one before.
-        ulong[]? may = Volatile.Read(ref _narrowed) is { } narrowed && narrowed.TryGetValue(held.Entry.Uid, out ulong[]? located) ? located : null;
-        if (predicate != default && await _dataset.Predicates.OfAsync(held.Entry.Uid, predicate, granules, cache).ConfigureAwait(false) is { } pages)
-        {
-            may = may is null || may.Length != pages.Length ? pages : Both(may, pages);
-        }
+        ulong[]? may = await MayKeepAsync(held, predicate, granules).ConfigureAwait(false);
 
         // A part that reads the granules its statistics leave reads them alone, and notes nothing: the others hold rows too.
         if (UnsettledOf(held) is { } only)
@@ -1249,7 +1269,7 @@ internal sealed partial class DatasetScanBuilder
             ScanBuilder second = first.ByPlaces
                 ? Configure(file.ScanBuilder(), null, _mask, canonical: false).Take(first.Rows).WithGranules(GeometryOf(file))
                 : Of(file, held).WithGranuleMask(Masked(file, first.Granules)).WithGranules(GeometryOf(file));
-            using QueryMemory.Reservation reads = ReadsAhead(second, file);
+            using QueryMemory.Reservation reads = ReadsAhead(second);
             await foreach (RecordBatch batch in second.ExecuteAsync().WithCancellation(cancellationToken).ConfigureAwait(false))
             {
                 yield return InDataset(batch, held.FirstRow, ref view);
@@ -1265,7 +1285,7 @@ internal sealed partial class DatasetScanBuilder
         ulong[]? blocked = notes ? new ulong[(blocks + 63) / 64] : null;
         long keptBlocks = 0;
         long selected = 0;
-        using QueryMemory.Reservation ahead = ReadsAhead(scan, file);
+        using QueryMemory.Reservation ahead = ReadsAhead(scan);
         await foreach (RecordBatch batch in scan.ExecuteAsync().WithCancellation(cancellationToken).ConfigureAwait(false))
         {
             if (noted is not null)
@@ -1288,6 +1308,93 @@ internal sealed partial class DatasetScanBuilder
         {
             _dataset.Advisor.Read(credited, _version.Costs.Rows(held.Entry, FieldsRead()).Bytes, selected, held.Entry.Rows);
         }
+    }
+
+    /// <summary>The granules of <paramref name="granuleRows"/> rows that <paramref name="rows"/> rows fill; none when the layout has no such.</summary>
+    private static int GranuleCount(long rows, long granuleRows) => granuleRows <= 0 ? 0 : (int)((rows + granuleRows - 1) / granuleRows);
+
+    /// <summary>
+    /// The granules of the object <paramref name="held"/> a row the scan's filter keeps may lie in, a bit a granule: where the
+    /// filter's values lie, as the walk found them, and where it kept one before, its pages; null when neither says.
+    /// </summary>
+    private async ValueTask<ulong[]?> MayKeepAsync(PositionedObject held, UInt128 predicate, int granules)
+    {
+        ulong[]? may = Volatile.Read(ref _narrowed) is { } narrowed && narrowed.TryGetValue(held.Entry.Uid, out ulong[]? located) ? located : null;
+        return predicate != default
+            && await _dataset.Predicates.OfAsync(held.Entry.Uid, predicate, granules, _dataset.PlaintextDisk).ConfigureAwait(false) is { } pages
+            ? may is null || may.Length != pages.Length ? pages : Both(may, pages)
+            : may;
+    }
+
+    /// <summary>The bytes of an object read along its open at most (<see cref="FirstReadAsync"/>): the scan of a larger one reads the rest ahead itself.</summary>
+    private const long FirstBytes = 4 << 20;
+
+    /// <summary>
+    /// What a count of the rows the filter keeps reads first of the object <paramref name="held"/>, once open as
+    /// <paramref name="lease"/> says: its filter's columns, as <see cref="LiveCountAsync"/> reads them. Null for a take, or an
+    /// object of another schema.
+    /// </summary>
+    private async ValueTask<Scanning.FirstReads?> FirstCountedAsync(PositionedObject held, ObjectLease lease, CancellationToken cancellationToken)
+    {
+        VortexFile file = lease.File;
+        if (_take is not null || _filter is not { } filter || lease.IsCopy || !ColumnsOfFile(file, held.Entry))
+        {
+            return null;
+        }
+
+        lease.HeldBy(Reads);
+        await GeometryAsync(file, held, null, cancellationToken, judged: true).ConfigureAwait(false);
+        return await Of(file, held, filter, null, canonical: false).WithGranules(GeometryOf(file)).FirstReadsAsync(FirstBytes, terminal: true, extreme: null, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// What the extreme of the column <paramref name="path"/> among the rows the filter keeps reads first of the object
+    /// <paramref name="held"/>, once open as <paramref name="lease"/> says, as <see cref="ObjectExtremeAsync"/> reads it. Null
+    /// for a take, an object with a row marked, or one of another schema.
+    /// </summary>
+    private async ValueTask<Scanning.FirstReads?> FirstExtremeAsync(PositionedObject held, ObjectLease lease, string path, CancellationToken cancellationToken) =>
+        _take is not null || _filter is not { } filter || lease.IsCopy || held.Entry.HasDeletions || !ColumnsOfFile(lease.File, held.Entry)
+            ? null
+            : await Of(lease.File, held, filter, null, canonical: false).FirstReadsAsync(FirstBytes, terminal: true, extreme: path, cancellationToken)
+                .ConfigureAwait(false);
+
+    /// <summary>
+    /// What a read of the rows the filter keeps reads first of the object <paramref name="held"/>, once open as
+    /// <paramref name="lease"/> says, as <see cref="OpenedRowsAsync"/> reads it: its columns, or its filter's when it is read in
+    /// two passes, from the granules a kept row may lie in. Null for a take, an object of another schema, or one whose blocks
+    /// may settle, which are not read.
+    /// </summary>
+    internal async ValueTask<Scanning.FirstReads?> FirstReadAsync(PositionedObject held, ObjectLease lease, CancellationToken cancellationToken)
+    {
+        VortexFile file = lease.File;
+        if (_take is not null || _unsettled is not null || lease.IsCopy || !ColumnsOfFile(file, held.Entry) || (_settles is not null && MaySettle(held)))
+        {
+            return null;
+        }
+
+        lease.HeldBy(Reads);
+        FieldMask? mask = _mask;
+        Compute.BlockMask? granted = null;
+        bool filtered = _filter is not null && !held.Entry.HasDeletions;
+        if (filtered)
+        {
+            int granules = GranuleCount(held.Entry.PhysicalRows, Scanning.SplitPlan.NaturalBatchRows(file.LayoutTree));
+            UInt128 predicate = granules > 0 ? PredicateKey : default;
+            granted = await MayKeepAsync(held, predicate, granules).ConfigureAwait(false) is { } may ? Masked(file, may) : null;
+            if (granules >= TwoPhaseReads.LeastGranules && await TwoPassesAsync(held, _filter!, predicate, cancellationToken).ConfigureAwait(false) is not null)
+            {
+                mask = FieldMask.Empty;
+            }
+        }
+
+        if (filtered || held.Granules is not null || Covered(held) < held.Entry.Rows)
+        {
+            await GeometryAsync(file, held, null, cancellationToken).ConfigureAwait(false);
+        }
+
+        return await Of(file, held, _filter, mask, canonical: false).WithGranuleMask(granted).WithGranules(GeometryOf(file))
+            .FirstReadsAsync(FirstBytes, terminal: false, extreme: null, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>The granules both <paramref name="left"/> and <paramref name="right"/> keep, a bit a granule.</summary>

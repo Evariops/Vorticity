@@ -41,7 +41,7 @@ public sealed partial class ShreddedVariantWriteTests
         while (rows.Count < 3_000)
         {
             Variant attributes = random.Next(4) == 0 ? Measured(random) : Document(random);
-            Variant? extra = random.Next(10) == 0 ? null : Document(random);
+            Variant? extra = random.Next(10) == 0 ? default(Variant?) : Document(random);
             // A run of rows of one document, some of them null in the second column: a row that repeats one a null row away.
             for (int run = random.Next(5) == 0 ? 1 + random.Next(6) : 1; run > 0; run--)
             {
@@ -192,7 +192,7 @@ public sealed partial class ShreddedVariantWriteTests
         while (rows.Count < 3_000)
         {
             Variant attributes = random.Next(4) == 0 ? Measured(random) : Document(random);
-            Variant? extra = random.Next(10) == 0 ? null : Document(random);
+            Variant? extra = random.Next(10) == 0 ? default(Variant?) : Document(random);
             for (int run = random.Next(3) == 0 ? 1 + random.Next(40) : 1; run > 0; run--)
             {
                 rows.Add(new Doc(rows.Count, attributes, random.Next(4) == 0 ? null : extra));
@@ -218,7 +218,7 @@ public sealed partial class ShreddedVariantWriteTests
     public async Task AShreddingTakenFromAnotherAsItLiesIsTheShreddingOfItsRowsPutBack(int seed)
     {
         Random random = new Random(seed);
-        Doc[] rows = [.. Enumerable.Range(0, 3_000).Select(i => new Doc(i, Flat(random), random.Next(10) == 0 ? null : Flat(random)))];
+        Doc[] rows = [.. Enumerable.Range(0, 3_000).Select(i => new Doc(i, Flat(random), random.Next(10) == 0 ? default(Variant?) : Flat(random)))];
 
         // "m" holds integers and texts, "t" lists of integers and others: the file keeps each as a variant of its own.
         VariantShredding written = VariantShredding.Object(
@@ -353,7 +353,7 @@ public sealed partial class ShreddedVariantWriteTests
         {
             // A run of rows of one document now and then: a read of the rows takes the run at once, a range each row whole.
             Variant attributes = Flat(random);
-            Variant? extra = random.Next(10) == 0 ? null : Flat(random);
+            Variant? extra = random.Next(10) == 0 ? default(Variant?) : Flat(random);
             for (int run = random.Next(6) == 0 ? 1 + random.Next(5) : 1; run > 0; run--)
             {
                 rows.Add(new Doc(rows.Count, attributes, extra));

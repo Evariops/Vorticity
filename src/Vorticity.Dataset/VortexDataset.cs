@@ -2393,6 +2393,7 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
     {
         List<CompactionResult> results = [];
         JobStopped? stopped = null;
+        bool pieces = false;
         while (true)
         {
             // A partition whose level 0 the jobs' budget does not hold at once is merged by size class first, a pass at a
@@ -2433,29 +2434,20 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
 
             // A job the jobs' budget refuses sends the loop back to its plan, which takes fewer inputs since: a consolidation
             // then no longer fits, and its partition is merged by size class first.
-            JobStopped? now = null;
+            JobStopped? now;
             if (merges.Count == 0)
             {
-                // A consolidation too large for one commit ran its first piece: the loop plans the next, until none is left.
-                bool pieces = false;
+                List<CompactionJob> consolidations = [];
                 foreach (CompactionJob job in plan.Jobs)
                 {
-                    if (job.Trigger != CompactionTrigger.Consolidation)
+                    if (job.Trigger == CompactionTrigger.Consolidation)
                     {
-                        continue;
+                        consolidations.Add(job);
                     }
-
-                    JobRun run = await DatasetCompactor.RunAsync(this, job, cancellationToken).ConfigureAwait(false);
-                    if (run.Stopped is { } ended)
-                    {
-                        now = ended;
-                        break;
-                    }
-
-                    results.Add(run.Compacted!);
-                    pieces |= run.Compacted!.Piece && run.Compacted.Outcome == OperationOutcome.Applied;
                 }
 
+                // A consolidation too large for one commit ran its first piece: the loop plans the next, until none is left.
+                now = await RunAsync(consolidations).ConfigureAwait(false);
                 if (now is null && !pieces)
                 {
                     return results;
@@ -2463,17 +2455,7 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
             }
             else
             {
-                foreach (CompactionJob merge in merges)
-                {
-                    JobRun run = await DatasetCompactor.RunAsync(this, merge, cancellationToken).ConfigureAwait(false);
-                    if (run.Stopped is { } ended)
-                    {
-                        now = ended;
-                        break;
-                    }
-
-                    results.Add(run.Compacted!);
-                }
+                now = await RunAsync(merges).ConfigureAwait(false);
             }
 
             if (now is not null)
@@ -2483,6 +2465,27 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
                 StoppedShort(stopped, now);
                 stopped = now;
             }
+        }
+
+        // The jobs of a turn, a partition each, side by side: the first that ended short of room, none when each committed.
+        async ValueTask<JobStopped?> RunAsync(List<CompactionJob> jobs)
+        {
+            pieces = false;
+            JobStopped? first = null;
+            JobRun?[] runs = new JobRun?[jobs.Count];
+            await DatasetCompactor.RunTogetherAsync(this, jobs, runs, cancellationToken).ConfigureAwait(false);
+            foreach (JobRun? run in runs)
+            {
+                if (run is { Compacted: { } compacted })
+                {
+                    results.Add(compacted);
+                    pieces |= compacted.Piece && compacted.Outcome == OperationOutcome.Applied;
+                }
+
+                first ??= run?.Stopped;
+            }
+
+            return first;
         }
     }
 
@@ -2804,16 +2807,18 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
         {
             // A tier merge is cut to the budget, its fan-out at least, rather than left to another driver.
             CompactionPlan plan = await CompactionPolicy.PlanAsync(this, null, tiered ? int.MaxValue : 1, cancellationToken, inputBytes: budget).ConfigureAwait(false);
+            List<CompactionJob> due = [];
             foreach (CompactionJob job in plan.Jobs)
             {
-                if (job.Trigger is CompactionTrigger.LevelZeroCeiling or CompactionTrigger.Tier && job.Bytes <= budget
-                    && (await DatasetCompactor.RunAsync(this, job, cancellationToken).ConfigureAwait(false)).Stopped is not null)
+                if (job.Trigger is CompactionTrigger.LevelZeroCeiling or CompactionTrigger.Tier && job.Bytes <= budget)
                 {
-                    // Ended short of room with nothing to commit: not a failure, the next commit plans a merge by what this
-                    // one read of its inputs.
-                    break;
+                    due.Add(job);
                 }
             }
+
+            // A partition each, side by side. One that ended short of room with nothing to commit is no failure: the next
+            // commit plans a merge by what this one read of its inputs.
+            await DatasetCompactor.RunTogetherAsync(this, due, new JobRun?[due.Count], cancellationToken).ConfigureAwait(false);
         }
         catch (Exception failed) when (failed is not OutOfMemoryException)
         {
@@ -3902,6 +3907,30 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
     }
 
     /// <summary>
+    /// Whether this handle has read what tells of the values of columns <paramref name="fields"/> in the object
+    /// <paramref name="entry"/> names, where they lie when it keeps that index for each, else their sheets: asked again, they
+    /// are read from memory.
+    /// </summary>
+    internal bool HoldsSheets(ObjectEntry entry, List<int> fields)
+    {
+        if (entry.Contents is not { } contents)
+        {
+            return true;
+        }
+
+        bool lies = SheetPruning.Locates(entry, fields);
+        foreach (int field in fields)
+        {
+            if ((lies ? contents.LocateOf(field) : contents.SheetOf(field)) is { } region && !_synopses.Holds(entry.Uid, region.Offset))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
     /// Where the values of columns <paramref name="fields"/> of the object <paramref name="entry"/> names lie, granule by
     /// granule (spec D, 3), by their position in <paramref name="fields"/>: the regions its entry's table of contents names,
     /// read with no open of the object in one round trip, none once this handle read them. A column the object keeps no
@@ -4786,15 +4815,14 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
 
     /// <summary>
     /// The object dictionaries the object <paramref name="entry"/> names writes its columns against, read with no open of
-    /// it: each column's values' segment, a request each, null for a column whose chunks hold its values.
+    /// it: each column's values' segment, all asked together, null for a column whose chunks hold its values.
     /// </summary>
     internal async ValueTask<Writing.ObjectDictionary?[]> DictionariesAsync(
         ObjectEntry entry, Indexes.ObjectContents contents, CancellationToken cancellationToken)
     {
-        Writing.ObjectDictionary?[] dictionaries = new Writing.ObjectDictionary?[contents.Dictionaries.Count];
-        if (dictionaries.Length == 0)
+        if (contents.Dictionaries.Count == 0)
         {
-            return dictionaries;
+            return [];
         }
 
         ISegmentReader source = await OpenFooterlessAsync(entry, contents, cancellationToken).ConfigureAwait(false);
@@ -4802,13 +4830,8 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
         {
             using Indexes.SpanReader reader = Indexes.SpanReader.Open(Footerless(source, entry, contents), null, contents)
                 ?? throw new VortexFormatException($"The table of contents of object {entry.Key} names no chunk directory.");
-            for (int field = 0; field < dictionaries.Length; field++)
-            {
-                dictionaries[field] = await reader.DictionaryAsync(field, cancellationToken).ConfigureAwait(false);
-            }
+            return await reader.DictionariesAsync(contents.Dictionaries.Count, cancellationToken).ConfigureAwait(false);
         }
-
-        return dictionaries;
     }
 
     /// <summary>
@@ -5075,7 +5098,7 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
                 return;
             }
 
-            next ??= new DatasetSnapshot(commit, PagesOf(version, commit), _objects, knownAt, Costs, current.Schema);
+            next ??= new DatasetSnapshot(commit, PagesOf(version, commit), _objects, knownAt, Costs, current);
             if (ReferenceEquals(Interlocked.CompareExchange(ref _snapshot, next, current), current))
             {
                 return;
@@ -5122,6 +5145,16 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
     /// </summary>
     internal async ValueTask<WrittenObject?> CompleteAsync(ObjectOutput output, long firstRow, CancellationToken cancellationToken)
     {
+        await EndWritingAsync(output, cancellationToken).ConfigureAwait(false);
+        return await SealAsync(output, output.Writer.RowCount, firstRow, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Completes an object's writer and releases it, or gives the object up when that fails: what is left of it is its bytes,
+    /// which <see cref="SealAsync"/> puts, beside whatever its writer's owner writes next.
+    /// </summary>
+    internal static async ValueTask EndWritingAsync(ObjectOutput output, CancellationToken cancellationToken)
+    {
         try
         {
             // A writer that took no row is not completed: an object of no row is not put.
@@ -5131,7 +5164,6 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
             }
 
             await output.Writer.DisposeAsync().ConfigureAwait(false);
-            return await SealAsync(output, output.Writer.RowCount, firstRow, cancellationToken).ConfigureAwait(false);
         }
         catch
         {

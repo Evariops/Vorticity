@@ -560,8 +560,9 @@ rows itself, and the answer is the same bits whatever the cut between what was k
 
 A question can run in parts, on several nodes, and merge to the bits the whole question gives. A part
 is a range of the source's rows. `PartsAsync` takes the pieces a pass would hand its lanes: a dataset
-cuts at its objects and inside a large one at its chunks (`ScanSource.PiecesAsync`), and a file at
-its chunks (`AggregationEngine.Ranges`). It gathers them, in row order, into as many ranges as asked
+cuts at its objects and inside a large one at its chunks, small objects that follow one another in one
+piece up to a quarter of a lane's share (`ScanSource.PiecesAsync`), and a file at its chunks
+(`AggregationEngine.Ranges`). It gathers them, in row order, into as many ranges as asked
 at most, each about the same number of rows. The ranges follow one another from the start of the
 question's rows to their end, so the rows no piece holds, which the question keeps none of, still lie
 in a part.
@@ -1264,6 +1265,12 @@ A budget counts the queries that hold memory under it. Past seven eighths of its
 would hold more than its share (the ceiling divided by the active queries) is told its lanes cannot
 grow, and they turn to the core first. A reservation itself is never refused for the share alone,
 since a query with nothing to give back would then fail where it fit.
+
+The last eighth is what the queries within their share live on, and the lanes of the others may have
+taken it: a lane turning to the core passes the ceiling before it gives its table back. A query that
+holds no more than its part of that eighth (the ceiling over eight, divided by the active queries)
+therefore takes past the ceiling what a step cannot do without, its order's positions or its result's
+blocks, by an eighth of the ceiling for them all; the process's limit still bounds it.
 
 #### The spill
 

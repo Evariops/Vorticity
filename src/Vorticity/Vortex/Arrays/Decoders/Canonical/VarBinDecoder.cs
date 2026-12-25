@@ -213,33 +213,12 @@ internal sealed class VarBinDecoder : ArrayDecoder
         ReadOnlySpan<int> wanted, VortexBuffer bytes, DType dtype, Validity validity, in ValidityMask mask,
         out int produced)
     {
-        // Wanted rows ascend, so each row's first offset is the one the row before it ended at or
-        // a new one, and its second always follows its first: row k spans offsets pairs[k] and
-        // pairs[k] + 1 of those decoded, which is the selection the child is asked for.
         int count = wanted.Length;
-        Span<int> neededStack = stackalloc int[129];
         Span<int> pairsStack = stackalloc int[64];
-        using Scratch<int> needed = new Scratch<int>((2 * count) + 1, neededStack);
         using Scratch<int> pairs = new Scratch<int>(count, pairsStack);
-        Span<int> rows = needed.Span;
         Span<int> starts = pairs.Span;
-        int used = 1;
-        rows[0] = 0;
-        for (int k = 0; k < count; k++)
-        {
-            int row = wanted[k];
-            if (row != rows[used - 1])
-            {
-                rows[used++] = row;
-            }
-
-            starts[k] = used - 1;
-            rows[used++] = row + 1;
-        }
-
-        int offsetsIndex = context.DecodeChildSelected(in node, 0, offsetsDType, offsetCount, rows[..used]);
-        CanonicalNode offsets = CanonicalSupport.RequirePrimitiveChild(
-            context, offsetsIndex, offsetsPType, used, Id + " offsets");
+        CanonicalNode offsets = OffsetPairs.Decode(
+            context, in node, 0, offsetsDType, offsetCount, wanted, starts, first: true, Id + " offsets");
         ReadOnlySpan<byte> offsetBytes = offsets.Values.Span;
         RequireZeroStart(offsetBytes, offsetsPType);
 

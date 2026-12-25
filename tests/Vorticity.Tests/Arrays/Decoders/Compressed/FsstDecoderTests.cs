@@ -180,6 +180,78 @@ public sealed class FsstDecoderTests
 
     // ------------------------------------------------------------------------------- fixtures
 
+    [Fact]
+    public void ATakeOfAFewRowsReadsWhatTheWholeHolds()
+    {
+        // Row i is i % 4 codes, so that its text differs from its neighbours'; the takes ask for neighbours, for rows of no
+        // code, for both ends, and for enough rows that the offsets are read whole.
+        const int rows = 4096;
+        (TestNode root, byte[][] buffers, string[] expected) = Rows(rows);
+        using DecodeHarness harness = DecodeHarness.Load(root, buffers);
+        DType dtype = harness.Types.Utf8(Nullability.NonNullable);
+
+        foreach (int[] wanted in new int[][] { [0], [4095], [0, 1, 2, 3, 1001, 4095], [1002, 1003, 1004], [.. Every(rows, 13)] })
+        {
+            CanonicalNode taken = harness.Node(harness.DecodeRootSelected(dtype, rows, wanted));
+
+            Assert.Equal(wanted.Length, taken.Length);
+            for (int k = 0; k < wanted.Length; k++)
+            {
+                Assert.Equal(expected[wanted[k]], Text(taken, k));
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(7, 9u, 8u)]
+    [InlineData(4095, 0u, uint.MaxValue)]
+    public void ATakeOfAFewRowsRefusesOffsetsOutsideTheCodes(int row, uint start, uint end)
+    {
+        const int rows = 4096;
+        (TestNode root, byte[][] buffers, _) = Rows(rows);
+        BinaryPrimitives.WriteUInt32LittleEndian(buffers[4].AsSpan(row * 4), start);
+        BinaryPrimitives.WriteUInt32LittleEndian(buffers[4].AsSpan((row + 1) * 4), end);
+        using DecodeHarness harness = DecodeHarness.Load(root, buffers);
+
+        Assert.Throws<VortexFormatException>(
+            () => harness.DecodeRootSelected(harness.Types.Utf8(Nullability.NonNullable), rows, [row]));
+    }
+
+    private static System.Collections.Generic.IEnumerable<int> Every(int rows, int step)
+    {
+        for (int row = 0; row < rows; row += step)
+        {
+            yield return row;
+        }
+    }
+
+    private static (TestNode Root, byte[][] Buffers, string[] Expected) Rows(int rows)
+    {
+        string[] symbols = ["connect", "-", "request "];
+        string[] expected = new string[rows];
+        uint[] lengths = new uint[rows];
+        uint[] offsets = new uint[rows + 1];
+        System.Collections.Generic.List<byte> codes = [];
+        for (int i = 0; i < rows; i++)
+        {
+            StringBuilder text = new StringBuilder();
+            for (int c = 0; c < i % 4; c++)
+            {
+                int code = (i + c) % symbols.Length;
+                codes.Add((byte)code);
+                text.Append(symbols[code]);
+            }
+
+            expected[i] = text.ToString();
+            lengths[i] = (uint)text.Length;
+            offsets[i + 1] = (uint)codes.Count;
+        }
+
+        byte[][] buffers =
+            [Symbols(symbols), Lengths(symbols), [.. codes], TestBuffers.UInt32(lengths), TestBuffers.UInt32(offsets)];
+        return (Root(PType.U32, PType.U32, -1), buffers, expected);
+    }
+
     private static string[] Decode(string[] symbols, byte[] codes, int[] uncompressedLengths) =>
         DecodeRaw(Symbols(symbols), Lengths(symbols), codes, uncompressedLengths);
 

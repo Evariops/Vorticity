@@ -91,25 +91,21 @@ public sealed partial class AzureBlobObjectStore
         }
 
         ThrowIfDisposed();
-        for (int start = 0; start < keys.Count; start += MaxBatch)
-        {
-            string[] batch = new string[Math.Min(MaxBatch, keys.Count - start)];
-            for (int i = 0; i < batch.Length; i++)
-            {
-                batch[i] = keys[start + i];
-            }
+        await DeleteBatches.SendAsync(keys, MaxBatch, DeleteBatchAsync, cancellationToken).ConfigureAwait(false);
+    }
 
-            string failed = await _transport.SendAsync(
-                "BlobBatch",
-                new BatchRequest(this, batch, $"batch_{Guid.NewGuid():D}"),
-                static (s, ct) => s.Store.BuildBatchAsync(s, ct),
-                static (response, s, ct) => s.Store.ConsumeBatchAsync(response, s, ct),
-                idempotent: true,
-                cancellationToken).ConfigureAwait(false);
-            if (failed.Length > 0)
-            {
-                throw new ObjectStoreException($"Blob Batch left blobs in place: {failed}");
-            }
+    private async ValueTask DeleteBatchAsync(string[] batch, CancellationToken cancellationToken)
+    {
+        string failed = await _transport.SendAsync(
+            "BlobBatch",
+            new BatchRequest(this, batch, $"batch_{Guid.NewGuid():D}"),
+            static (s, ct) => s.Store.BuildBatchAsync(s, ct),
+            static (response, s, ct) => s.Store.ConsumeBatchAsync(response, s, ct),
+            idempotent: true,
+            cancellationToken).ConfigureAwait(false);
+        if (failed.Length > 0)
+        {
+            throw new ObjectStoreException($"Blob Batch left blobs in place: {failed}");
         }
     }
 

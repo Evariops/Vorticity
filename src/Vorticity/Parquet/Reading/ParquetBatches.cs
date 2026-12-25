@@ -29,9 +29,11 @@ namespace Vorticity.Parquet.Reading;
 /// A batch holds <see cref="BatchRows"/> rows, or fewer at the end of a row group, which a batch never
 /// crosses: on a file this package wrote, that is one page of every column. The batches go through
 /// one context, whose arena holds what a batch copies and whose caps bound what it decodes. A field
-/// of lists, maps or structs is read by every column under it, and assembled from their levels.
+/// of lists, maps or structs is read by every column under it, and assembled from their levels. A
+/// scan whose filter reads some of its fields alone decodes those first, and the others for the
+/// batches the filter keeps a row of (<see cref="FilterFirst"/>).
 /// </remarks>
-internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
+internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>, IFilteredBatches
 {
     /// <summary>The rows of a batch: the block the writer cuts its pages on.</summary>
     internal const int BatchRows = 8_192;
@@ -63,12 +65,30 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
     /// <summary>Every column the scan reads: a flat field's own, and those under a nested field.</summary>
     private readonly ColumnChunkReader[] _readers;
 
-    /// <summary>A field's assembler when it nests, else null.</summary>
-    private readonly NestedFieldReader?[] _nested;
-
-    /// <summary>A flat field's reader.</summary>
-    private readonly int[] _flat;
+    /// <summary>The fields a batch holds, each the readers of its columns.</summary>
+    private readonly FieldReader[] _fields;
     private readonly int[] _nodes;
+
+    /// <summary>Every field of a batch, in its order.</summary>
+    private readonly int[] _every;
+
+    /// <summary>The filter, judged on its own fields before the others decode; null when the scan has none, or reads no field past them.</summary>
+    private readonly FilterFirst? _first;
+
+    /// <summary>Whether the batches of the row group being read are judged by <see cref="_first"/>.</summary>
+    private bool _judges;
+
+    /// <summary>
+    /// The rows before the first batch the scan reaches of the group being read, which the columns have yet to step over, when
+    /// the page index rules that batch out.
+    /// </summary>
+    private int _before;
+
+    /// <summary>The rows the fields past the filter's have yet to step over, those of the batches it kept no row of.</summary>
+    private int _owed;
+
+    /// <summary>The slot <see cref="_first"/> keeps the truths of the current batch in, or -1 when it did not judge it.</summary>
+    private int _truths = -1;
 
     /// <summary>
     /// Per field, the context its readers decode into when a batch's fields decode side by side on
@@ -92,6 +112,9 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
     private LaneCrew? _crew;
     private CrewPiece? _fan;
     private FieldDecoding? _decoding;
+
+    /// <summary>The decode of the fields past the filter's, side by side; <see cref="_decoding"/> every field's.</summary>
+    private FieldDecoding? _others;
 
     /// <summary>The fields from which a batch's fields decode side by side whatever the batches before took.</summary>
     private const int AcrossFields = 8;
@@ -126,8 +149,8 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
     /// <summary>The row group's batch the pipeline hands out next, or -1 while the group's batches decode as they are asked for.</summary>
     private int _piped = -1;
 
-    /// <summary>The batches the pipeline decodes, each the rows its fields step over first and its own.</summary>
-    private readonly List<(int Skip, int Rows)> _steps = [];
+    /// <summary>The batches the pipeline decodes, those the page index leaves.</summary>
+    private readonly List<BatchStep> _steps = [];
 
     /// <summary>The filter's columns the page index may bound, or null when the scan prunes nothing.</summary>
     private readonly FilterColumns? _pruning;
@@ -231,22 +254,21 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
         MemoryAccount pool = _account;
         _context = new ScanContext([], new VortexReadOptions { MaxDecompressedBytes = cap }) { Account = _account };
         List<ColumnChunkReader> readers = [];
-        _nested = new NestedFieldReader?[fields.Length];
-        _flat = new int[fields.Length];
+        _fields = new FieldReader[fields.Length];
         for (int i = 0; i < fields.Length; i++)
         {
             ParquetField field = schema.Fields[fields[i]];
             if (field.Column >= 0)
             {
-                _flat[i] = readers.Count;
-                readers.Add(new ColumnChunkReader(schema.Columns[field.Column], _struct.GetField(i), validity, pool, cap));
+                // A scan that keeps encodings reads a flat column's dictionary pages as dictionary nodes.
+                _fields[i] = new FieldReader(new ColumnChunkReader(schema.Columns[field.Column], _struct.GetField(i), validity, pool, cap) { KeepEncodings = spec.KeepEncodings });
             }
             else
             {
-                NestedFieldReader nested = new(field, _struct.GetField(i), schema, types, validity, pool, cap, storage);
-                _nested[i] = nested;
-                readers.AddRange(nested.Readers);
+                _fields[i] = new FieldReader(new NestedFieldReader(field, _struct.GetField(i), schema, types, validity, pool, cap, storage));
             }
+
+            readers.AddRange(_fields[i].Columns);
         }
 
         _readers = readers.ToArray();
@@ -266,15 +288,6 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
             reader.Lanes = lanes;
         }
 
-        // A scan that keeps encodings reads a flat column's dictionary pages as dictionary nodes.
-        for (int i = 0; i < fields.Length; i++)
-        {
-            if (_nested[i] is null)
-            {
-                _readers[_flat[i]].KeepEncodings = spec.KeepEncodings;
-            }
-        }
-
         _leaves = new int[_readers.Length];
         for (int i = 0; i < _readers.Length; i++)
         {
@@ -289,6 +302,8 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
         _spare.Chunks.Account = _account;
         _readsAhead = !file.Reader.ReadsInPlace && spec.Take is null;
         _nodes = new int[fields.Length];
+        _every = Every(fields.Length);
+        _first = FilterFirst.For(spec.Filter, _struct, types);
         _pruning = FilterColumns.For(file, spec);
         _bloom = _pruning is not null && spec.Options.UseIndexes && BloomPruning.Asks(spec.Filter!);
 
@@ -298,18 +313,14 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
 
     public RecordBatch Current => _current ?? throw new InvalidOperationException("The stream has no current batch.");
 
+    /// <inheritdoc/>
+    public Span<byte> Truths => _truths < 0 ? default : _first!.Truths(_truths, _current!.RowCount);
+
     public async ValueTask<bool> MoveNextAsync()
     {
         // The batch handed out last is dead: what it read goes back before the next is cut.
         _current?.Dispose();
-        _context.ResetBatch();
-        if (_across)
-        {
-            foreach (ScanContext context in _fieldContexts!)
-            {
-                context.ResetBatch();
-            }
-        }
+        ResetContexts();
 
         // The batch just dead frees its slot of the pipeline for the batch a pipeline's depth on.
         if (_piped > 0)
@@ -317,16 +328,15 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
             _pipeline!.Release(_piped - 1);
         }
 
-        // The windows every reader is past go back as soon as the batch that held their last pages
-        // is dead: a group holds a few windows of its reads, not all of them.
-        if (_released < _window)
-        {
-            ReleasePassed();
-        }
-
-        int rows;
         while (true)
         {
+            // The windows every reader is past go back as soon as the batch that held their last pages
+            // is dead: a group holds a few windows of its reads, not all of them.
+            if (_released < _window)
+            {
+                ReleasePassed();
+            }
+
             while (_groupRead == _groupRows)
             {
                 if (_piped >= 0)
@@ -343,94 +353,276 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
                 Pipe();
             }
 
-            rows = (int)Math.Min(_batchRows, _groupRows - _groupRead);
+            if (_piped >= 0 && _judges)
+            {
+                // The next batch the filter keeps a row of, judged and decoded ahead; the group ends when it keeps no more.
+                int kept = await _pipeline!.WaitAsync(_piped, _cancellationToken).ConfigureAwait(false);
+                if (!_pipeline.TryBatch(_piped, out BatchStep step))
+                {
+                    Passed(_groupRows);
+                    continue;
+                }
+
+                Passed(step.Start);
+                _piped++;
+                Reference(kept);
+                _truths = kept;
+                Deliver(step.Rows);
+                return true;
+            }
+
+            int rows = (int)Math.Min(_batchRows, _groupRows - _groupRead);
+            if (_live is not null && !_live.IsLive((int)(_groupRead / _batchRows)))
+            {
+                // The batches the page index rules out, as many as follow one another: every column steps
+                // over their rows at once, so that a page they cover whole, which a sparse read did not
+                // read, is stepped over whole.
+                long from = _groupRead;
+                int pruned = 0;
+                while (_groupRead < _groupRows && !_live.IsLive((int)(_groupRead / _batchRows)))
+                {
+                    _groupRead += Math.Min(_batchRows, _groupRows - _groupRead);
+                    pruned++;
+                }
+
+                // A skip that ends inside a page reads it: the windows up to the batch it ends at come first.
+                int given = _window;
+                if (_window < _group.Windows.Count && _groupRead < _groupRows)
+                {
+                    await WindowsAsync((int)(_groupRead / _batchRows)).ConfigureAwait(false);
+                }
+
+                // Fields that decode ahead step over the batches pruned before each of theirs themselves. None steps to the
+                // group's end, where nothing is left to read: the end of the scan's rows may lie inside a page no batch needs.
+                if (_piped < 0 && _groupRead < _groupRows)
+                {
+                    SkipRows(checked((int)(_groupRead - from) + _before));
+                    _before = 0;
+                }
+
+                if (given != _window)
+                {
+                    StepOver();
+                }
+
+                _metrics.AddBlocksPruned(pruned);
+                continue;
+            }
+
+            if (_window < _group.Windows.Count)
+            {
+                int given = _window;
+                await WindowsAsync((int)(_groupRead / _batchRows)).ConfigureAwait(false);
+                if (given != _window)
+                {
+                    // The fields past the filter's catch up with it once a window, so that the windows behind go back.
+                    StepOver();
+                }
+            }
+
+            _truths = -1;
+            if (_piped >= 0)
+            {
+                // Decoded ahead, a field at a time: the batch's arena references their nodes where they lie.
+                long asked = Stopwatch.GetTimestamp();
+                Reference(await _pipeline!.WaitAsync(_piped++, _cancellationToken).ConfigureAwait(false));
+                Took(asked);
+                Deliver(rows);
+                return true;
+            }
+
+            // The filter's fields first, and the filter judged on them, unless the fields may decode side by side and the
+            // filter keeps most batches: the others would then wait for it for nothing, and it is judged past them all.
+            bool ahead = _judges && !(_mayDecodeAcross && _first!.MostlyKeeps);
+            if (ahead)
+            {
+                int[] filter = _first!.Fields;
+                await PagesReadyAsync(filter, rows, running: false).ConfigureAwait(false);
+                foreach (int field in filter)
+                {
+                    _nodes[field] = _fields[field].Read(_context, rows);
+                }
+
+                if (!_first.Judge(_context.Canonical, _nodes, rows, 0))
+                {
+                    _owed = checked(_owed + rows);
+                    RuledOut(rows);
+                    continue;
+                }
+            }
+
+            long began = Stopwatch.GetTimestamp();
+            int[] fields = ahead ? _first!.Others : _every;
+            if (_first is not null)
+            {
+                // The others' next pages decompress ahead while the filter keeps most batches, or no filter is judged.
+                ReadOthersAhead();
+            }
+
+            if (_mayDecodeAcross && fields.Length > 1 && (fields.Length >= AcrossFields || _decoded >= AcrossTicks))
+            {
+                ScanContext[] fieldContexts = _fieldContexts ??= FieldContexts();
+                // The fields side by side, each into its own arena, whose nodes the batch's then
+                // references: their bytes stay where they were decoded, until the batch is dead.
+                CrewPiece fan = _fan ??= CrewPiece.Rent(_crew, Math.Min(_degree, FanLanes));
+                FieldDecoding decoding = fields.Length == _every.Length ? _decoding ??= new FieldDecoding(this, fields) : _others ??= new FieldDecoding(this, fields);
+                await PagesReadyAsync(fields, rows, running: true).ConfigureAwait(false);
+                decoding.Order(fan.Items(fields.Length));
+                await fan.RunAsync(decoding, fields.Length, null, rows).ConfigureAwait(false);
+                foreach (int field in fields)
+                {
+                    _nodes[field] = _context.Canonical.ReferenceFrom(fieldContexts[field].Canonical, _nodes[field]);
+                }
+
+                _across = true;
+            }
+            else
+            {
+                await PagesReadyAsync(fields, rows, running: false).ConfigureAwait(false);
+                foreach (int field in fields)
+                {
+                    _nodes[field] = Read(_context, field, rows);
+                }
+            }
+
+            _owed = 0;
+            Took(began);
+            if (_judges)
+            {
+                if (!ahead && !_first!.Judge(_context.Canonical, _nodes, rows, 0))
+                {
+                    RuledOut(rows);
+                    continue;
+                }
+
+                _truths = 0;
+            }
+
+            Deliver(rows);
+            return true;
+        }
+    }
+
+    /// <summary>Resets the contexts the batch decoded last filled, dead.</summary>
+    private void ResetContexts()
+    {
+        _context.ResetBatch();
+        if (_across)
+        {
+            foreach (ScanContext context in _fieldContexts!)
+            {
+                context.ResetBatch();
+            }
+
+            _across = false;
+        }
+    }
+
+    /// <summary>The nodes of the batch decoded ahead into <paramref name="slot"/>, referenced where they lie.</summary>
+    private void Reference(int slot)
+    {
+        _file.Counters.AddPiped();
+        for (int i = 0; i < _nodes.Length; i++)
+        {
+            int node = _pipeline!.Node(i, slot, out ScanContext context);
+            _nodes[i] = _context.Canonical.ReferenceFrom(context.Canonical, node);
+        }
+    }
+
+    /// <summary>Counts a batch's decode, begun at <paramref name="began"/>, among those before it.</summary>
+    private void Took(long began) => _decoded += (Stopwatch.GetTimestamp() - began - _decoded) / 8;
+
+    /// <summary>The batch whose fields' nodes are decoded, its <paramref name="rows"/> rows the group's next, as the current one.</summary>
+    private void Deliver(int rows)
+    {
+        // A batch is a block: what a pruned one is not.
+        _metrics.AddBlocksDecoded(1);
+        int root = _context.Canonical.AddStruct(_struct, rows, Validity.NonNullable, _nodes);
+        _current = RecordBatch.Over(_context.Canonical, root, _groupStart + _groupRead, _current);
+        _groupRead += rows;
+    }
+
+    /// <summary>The group's next batch, of <paramref name="rows"/> rows, holds none the filter keeps: read past, its filter's fields decoded.</summary>
+    private void RuledOut(int rows)
+    {
+        _cancellationToken.ThrowIfCancellationRequested();
+        ResetContexts();
+        _metrics.AddBlocksDecoded(1);
+        _file.Counters.AddRuledOut();
+        _groupRead += rows;
+    }
+
+    /// <summary>
+    /// Counts the group's batches from the next one to the one that starts at row <paramref name="to"/>, which the pipeline
+    /// passed: those the page index rules out, and those the filter kept no row of.
+    /// </summary>
+    private void Passed(long to)
+    {
+        int pruned = 0;
+        int judged = 0;
+        for (; _groupRead < to; _groupRead += Math.Min(_batchRows, _groupRows - _groupRead))
+        {
             if (_live is null || _live.IsLive((int)(_groupRead / _batchRows)))
             {
-                break;
+                judged++;
+                _file.Counters.AddRuledOut();
             }
-
-            // The batches the page index rules out, as many as follow one another: every column steps
-            // over their rows at once, so that a page they cover whole, which a sparse read did not
-            // read, is stepped over whole.
-            long from = _groupRead;
-            int pruned = 0;
-            while (_groupRead < _groupRows && !_live.IsLive((int)(_groupRead / _batchRows)))
+            else
             {
-                _groupRead += Math.Min(_batchRows, _groupRows - _groupRead);
                 pruned++;
             }
+        }
 
-            // A skip that ends inside a page reads it: the windows up to the batch it ends at come first.
-            if (_window < _group.Windows.Count && _groupRead < _groupRows)
-            {
-                await WindowsAsync((int)(_groupRead / _batchRows)).ConfigureAwait(false);
-            }
-
-            // Fields that decode ahead step over the batches pruned before each of theirs themselves.
-            if (_piped < 0)
-            {
-                SkipRows(checked((int)(_groupRead - from)));
-            }
-
+        if (pruned > 0)
+        {
             _metrics.AddBlocksPruned(pruned);
         }
 
-        if (_window < _group.Windows.Count)
+        if (judged > 0)
         {
-            await WindowsAsync((int)(_groupRead / _batchRows)).ConfigureAwait(false);
+            _metrics.AddBlocksDecoded(judged);
+        }
+    }
+
+    /// <summary>
+    /// Field <paramref name="field"/>'s next <paramref name="rows"/> rows, decoded into <paramref name="context"/>, past those
+    /// it owes when the filter was judged before it.
+    /// </summary>
+    private int Read(ScanContext context, int field, int rows)
+    {
+        if (_owed > 0 && !_first!.Reads(field))
+        {
+            _fields[field].Skip(context, _owed);
         }
 
-        CanonicalArena arena = _context.Canonical;
-        long began = Stopwatch.GetTimestamp();
-        if (_piped >= 0)
+        return _fields[field].Read(context, rows);
+    }
+
+    /// <summary>Has the fields past the filter's step over the rows they owe.</summary>
+    private void StepOver()
+    {
+        if (_owed > 0)
         {
-            // Decoded ahead, a field at a time: the batch's arena references their nodes where they lie.
-            int slot = await _pipeline!.WaitAsync(_piped++, _cancellationToken).ConfigureAwait(false);
-            _file.Counters.AddPiped();
-            for (int i = 0; i < _nodes.Length; i++)
+            foreach (int field in _first!.Others)
             {
-                int node = _pipeline.Node(i, slot, out ScanContext context);
-                _nodes[i] = arena.ReferenceFrom(context.Canonical, node);
+                _fields[field].Skip(_context, _owed);
             }
 
-            _across = false;
+            _owed = 0;
         }
-        else if (_mayDecodeAcross && (_nodes.Length >= AcrossFields || _decoded >= AcrossTicks))
+    }
+
+    /// <summary>
+    /// Has the fields past the filter's decompress their next pages ahead of their read, unless the filter is judged before
+    /// them and mostly keeps no row: they step over most of their pages then, and read each as they come to it.
+    /// </summary>
+    private void ReadOthersAhead()
+    {
+        bool ahead = !_judges || _first!.MostlyKeeps;
+        foreach (int field in _first!.Others)
         {
-            ScanContext[] fieldContexts = _fieldContexts ??= FieldContexts();
-            // The fields side by side, each into its own arena, whose nodes the batch's then
-            // references: their bytes stay where they were decoded, until the batch is dead.
-            CrewPiece fan = _fan ??= CrewPiece.Rent(_crew, Math.Min(_degree, FanLanes));
-            FieldDecoding decoding = _decoding ??= new FieldDecoding(this);
-            await PagesReadyAsync(rows, running: true).ConfigureAwait(false);
-            decoding.Order(fan.Items(_nodes.Length));
-            await fan.RunAsync(decoding, _nodes.Length, null, rows).ConfigureAwait(false);
-            for (int i = 0; i < _nodes.Length; i++)
-            {
-                _nodes[i] = arena.ReferenceFrom(fieldContexts[i].Canonical, _nodes[i]);
-            }
-
-            _across = true;
+            _fields[field].ReadAhead(ahead);
         }
-        else
-        {
-            await PagesReadyAsync(rows, running: false).ConfigureAwait(false);
-            for (int i = 0; i < _nodes.Length; i++)
-            {
-                _nodes[i] = Read(_context, i, rows);
-            }
-
-            _across = false;
-        }
-
-        _decoded += (Stopwatch.GetTimestamp() - began - _decoded) / 8;
-
-        // A batch is a block: what a pruned one is not.
-        _metrics.AddBlocksDecoded(1);
-        int root = arena.AddStruct(_struct, rows, Validity.NonNullable, _nodes);
-        _current = RecordBatch.Over(arena, root, _groupStart + _groupRead, _current);
-        _groupRead += rows;
-        return true;
     }
 
     public async ValueTask DisposeAsync()
@@ -447,6 +639,7 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
         }
 
         _pipeline?.Dispose();
+        _first?.Dispose();
         foreach (ColumnChunkReader reader in _readers)
         {
             await reader.QuiesceAsync().ConfigureAwait(false);
@@ -514,26 +707,26 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
 
     /// <summary>
     /// Starts the row group's batches decoding ahead of the read, a field at a time, when its fields
-    /// would decode side by side and are all flat, and its rows are read in place: the batches the
-    /// page index leaves, each field stepping over those it rules out before each of its own.
+    /// would decode side by side and its rows are read in place: the batches the page index leaves,
+    /// each field stepping over those it rules out before each of its own.
     /// </summary>
     private void Pipe()
     {
         if (!_mayDecodeAcross || _group.Windowed || _groupRead == _groupRows
-            || !(_nodes.Length >= AcrossFields || _decoded >= AcrossTicks) || Array.Exists(_nested, nested => nested is not null))
+            || !(_nodes.Length >= AcrossFields || _decoded >= AcrossTicks))
         {
             return;
         }
 
         // The batches as the read will ask for them, each after the rows pruned before it.
         _steps.Clear();
-        int skip = 0;
+        int skip = _before;
         for (long at = _groupRead; at < _groupRows;)
         {
             int rows = (int)Math.Min(_batchRows, _groupRows - at);
             if (_live is null || _live.IsLive((int)(at / _batchRows)))
             {
-                _steps.Add((skip, rows));
+                _steps.Add(new BatchStep(skip, rows, at));
                 skip = 0;
             }
             else
@@ -549,18 +742,10 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
             return;
         }
 
-        if (_pipeline is null)
-        {
-            ColumnChunkReader[] readers = new ColumnChunkReader[_nodes.Length];
-            for (int i = 0; i < readers.Length; i++)
-            {
-                readers[i] = _readers[_flat[i]];
-            }
-
-            _pipeline = new FieldPipeline(readers, _context.Options, PipelineLanes(_degree), _lanes, _crew!, _account);
-        }
-
-        _pipeline.Start(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_steps));
+        _pipeline ??= new FieldPipeline(_fields, _context.Options, PipelineLanes(_degree), _lanes, _crew!, _account);
+        _pipeline.Start(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_steps), _judges ? _first : null, _owed);
+        _owed = 0;
+        _before = 0;
         _piped = 0;
     }
 
@@ -585,25 +770,21 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
         return contexts;
     }
 
-    /// <summary>Field <paramref name="field"/>'s next <paramref name="rows"/> rows, decoded into <paramref name="context"/>.</summary>
-    private int Read(ScanContext context, int field, int rows) =>
-        _nested[field] is { } nested ? nested.Read(context, rows) : _readers[_flat[field]].Read(context, rows);
-
     /// <summary>
-    /// Joins the pages decompressing ahead that the batch's reads of <paramref name="rows"/> rows take first: a read
+    /// Joins the pages decompressing ahead that the reads of <paramref name="fields"/> for a batch of <paramref name="rows"/> rows take first: a read
     /// cannot await a lane, and would decompress such a page again. When <paramref name="running"/>, the fields decoding
     /// side by side, those a lane runs alone, each other one left to the thread that decodes its field; else every one
     /// not yet decompressed, here, as the read on this thread would.
     /// </summary>
-    private ValueTask PagesReadyAsync(int rows, bool running)
+    private ValueTask PagesReadyAsync(int[] fields, int rows, bool running)
     {
         if (_lanes is not null)
         {
-            for (int i = 0; i < _nodes.Length; i++)
+            foreach (int field in fields)
             {
-                if (PageToJoin(i, rows, running) is not null)
+                if (PageToJoin(field, rows, running) is not null)
                 {
-                    return JoinPagesAsync(rows, running);
+                    return JoinPagesAsync(fields, rows, running);
                 }
             }
         }
@@ -611,11 +792,11 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
         return default;
     }
 
-    private async ValueTask JoinPagesAsync(int rows, bool running)
+    private async ValueTask JoinPagesAsync(int[] fields, int rows, bool running)
     {
-        for (int i = 0; i < _nodes.Length; i++)
+        foreach (int field in fields)
         {
-            while (PageToJoin(i, rows, running) is { } page)
+            while (PageToJoin(field, rows, running) is { } page)
             {
                 if (page.Running)
                 {
@@ -633,7 +814,7 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
     /// </summary>
     private LaneWork? PageToJoin(int field, int rows, bool running)
     {
-        LaneWork? page = _nested[field] is { } nested ? nested.Unready() : _readers[_flat[field]].Unready(rows);
+        LaneWork? page = _fields[field].Unready(_owed > 0 && !_first!.Reads(field) ? _owed + rows : rows);
         return page is null || (running && !page.Running) ? null : page;
     }
 
@@ -646,22 +827,23 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
     /// claims the first while the others wake, and the field that holds every batch is not the one
     /// that waits for a thread.
     /// </remarks>
-    private sealed class FieldDecoding(ParquetBatches batches) : IPieceWork
+    private sealed class FieldDecoding(ParquetBatches batches, int[] fields) : IPieceWork
     {
         /// <summary>Per field, the ticks its item took the last time it ran.</summary>
-        private readonly long[] _took = new long[batches._nodes.Length];
+        private readonly long[] _took = new long[fields.Length];
 
-        private readonly Execution.LongestFirst _order = new(batches._nodes.Length);
+        private readonly Execution.LongestFirst _order = new(fields.Length);
 
         /// <summary>Lays the fields out in <paramref name="order"/>, longest first.</summary>
         internal void Order(Span<int> order) => _order.Order(_took, order);
 
         public void Run(CrewPiece fan, int item)
         {
-            int field = fan.Item(item);
+            int at = fan.Item(item);
+            int field = fields[at];
             long began = Stopwatch.GetTimestamp();
             batches._nodes[field] = batches.Read(batches._fieldContexts![field], field, fan.Value);
-            _took[field] = Stopwatch.GetTimestamp() - began;
+            _took[at] = Stopwatch.GetTimestamp() - began;
         }
     }
 
@@ -705,6 +887,13 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
         Task reading = read.Reading!;
         read.Reading = null;
         await reading.ConfigureAwait(false);
+        _judges = Judges();
+        _owed = 0;
+        if (_first is not null)
+        {
+            ReadOthersAhead();
+        }
+
         int next = 0;
         for (int i = 0; i < _readers.Length; i++)
         {
@@ -747,11 +936,17 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
 
         _groupStart = read.Group.FirstRow;
         _groupRows = read.End;
-        _groupRead = 0;
-        if (read.First > 0)
+        _groupRead = read.First;
+        _before = 0;
+        if (_live is not null && !_live.IsLive((int)(read.First / _batchRows)))
+        {
+            // The first batch may start inside a page only batches the page index rules out touch, which was not read: the
+            // rows before it are stepped over with theirs.
+            _before = (int)read.First;
+        }
+        else if (read.First > 0)
         {
             SkipRows((int)read.First);
-            _groupRead = read.First;
         }
 
         return true;
@@ -1095,20 +1290,54 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>
         return decryption;
     }
 
-    /// <summary>Steps every column over its next <paramref name="rows"/> rows: a page they cover whole by its header alone.</summary>
+    /// <summary>
+    /// Steps every column over its next <paramref name="rows"/> rows, a page they cover whole by its header alone; those past
+    /// the filter's, where it is judged before them, when a batch it keeps a row of has them read on.
+    /// </summary>
     private void SkipRows(int rows)
     {
-        for (int i = 0; i < _nodes.Length; i++)
+        foreach (int field in _judges ? _first!.Fields : _every)
         {
-            if (_nested[i] is { } nested)
+            _fields[field].Skip(_context, rows);
+        }
+
+        if (_judges)
+        {
+            _owed = checked(_owed + rows);
+        }
+    }
+
+    /// <summary>
+    /// Whether the filter is judged before the other fields decode in the row group being read. Its fields decode one after
+    /// the other then: on several lanes, several of them only when they are the lesser half of the group's bytes, which side by
+    /// side with the others would decode in less time than on their own.
+    /// </summary>
+    private bool Judges()
+    {
+        if (_first is not { } first || _degree <= 1 || first.Fields.Length == 1)
+        {
+            return _first is not null;
+        }
+
+        long filter = 0;
+        long others = 0;
+        for (int field = 0; field < _fields.Length; field++)
+        {
+            foreach (ColumnChunkReader column in _fields[field].Columns)
             {
-                nested.Skip(_context, rows);
-            }
-            else
-            {
-                _readers[_flat[i]].Skip(_context, rows);
+                long bytes = _file.Footer.Chunk(_rowGroup, column.Column.Ordinal).TotalUncompressedSize;
+                if (first.Reads(field))
+                {
+                    filter += bytes;
+                }
+                else
+                {
+                    others += bytes;
+                }
             }
         }
+
+        return filter <= others;
     }
 
     /// <summary>The rows of a batch of <paramref name="spec"/>: <see cref="BatchRows"/>, or fewer when the scan asks for fewer.</summary>

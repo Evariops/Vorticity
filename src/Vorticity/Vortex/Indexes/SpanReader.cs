@@ -336,28 +336,42 @@ internal sealed class SpanReader : IDisposable
     }
 
     /// <summary>
-    /// The object dictionary column <paramref name="field"/> is written against: its values' segment read in one request and
-    /// decoded, sorted as the writer wrote them. Null when the column's chunks hold its values, or the values are of no kind a
-    /// dictionary holds.
+    /// The object dictionaries the first <paramref name="fields"/> columns are written against: their values' segments read
+    /// side by side, those that lie together in one request, and decoded, sorted as the writer wrote them. Null for a column
+    /// whose chunks hold its values, or whose values are of no kind a dictionary holds.
     /// </summary>
     /// <exception cref="VortexFormatException">The values do not decode.</exception>
-    internal async ValueTask<Writing.ObjectDictionary?> DictionaryAsync(int field, CancellationToken cancellationToken)
+    internal async ValueTask<Writing.ObjectDictionary?[]> DictionariesAsync(int fields, CancellationToken cancellationToken)
     {
-        if (DictionaryOf(field) is not { } named)
-        {
-            return null;
-        }
-
+        Writing.ObjectDictionary?[] dictionaries = new Writing.ObjectDictionary?[fields];
+        List<(int Field, long Values, int Request)> asked = [];
         ScanContext context = Contexts.RentEncodings(_encodings, _options);
         try
         {
-            int request = context.Segments.Add(new SegmentSpec(named.Offset, named.Length, named.AlignmentExponent, 0, 0));
+            for (int field = 0; field < fields; field++)
+            {
+                if (DictionaryOf(field) is { } named)
+                {
+                    asked.Add((field, named.Values, context.Segments.Add(new SegmentSpec(named.Offset, named.Length, named.AlignmentExponent, 0, 0))));
+                }
+            }
+
+            if (asked.Count == 0)
+            {
+                return dictionaries;
+            }
+
             await _source.ReadManyAsync(context.Segments, cancellationToken).ConfigureAwait(false);
             context.Segments.Complete();
-            context.Decode.LoadBlob(context.Segments.GetBuffer(request));
-            ArrayNode root = context.Nodes.Root;
-            int values = context.Canonical.Decoded(context.Decode.DecodeRoot(in root, _schema.GetField(field), checked((int)named.Values)));
-            return Writing.ObjectDictionary.Of(context.Canonical, values);
+            foreach ((int field, long count, int request) in asked)
+            {
+                context.Decode.LoadBlob(context.Segments.GetBuffer(request));
+                ArrayNode root = context.Nodes.Root;
+                int values = context.Canonical.Decoded(context.Decode.DecodeRoot(in root, _schema.GetField(field), checked((int)count)));
+                dictionaries[field] = Writing.ObjectDictionary.Of(context.Canonical, values);
+            }
+
+            return dictionaries;
         }
         finally
         {

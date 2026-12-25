@@ -23,7 +23,7 @@ namespace Vorticity.Arrays.Decoders.Compressed;
 /// and their lengths come from the metadata rather than from the wire, because slot children do
 /// not persist their own.
 /// </remarks>
-internal sealed class OnPairDecoder : ArrayDecoder
+internal sealed partial class OnPairDecoder : ArrayDecoder
 {
     /// <summary>The wire id.</summary>
     public const string Id = "vortex.onpair";
@@ -60,7 +60,6 @@ internal sealed class OnPairDecoder : ArrayDecoder
     /// <inheritdoc/>
     public override bool SelectsWithoutFullDecode => true;
 
-    // No pushed-down comparison here: a predicate on a column of this encoding reads its rows.
     // The writer tries the encoding on text among its candidates (OnPairPlan), with dictionaries
     // of at most 4,096 tokens; the reference implementation's run to 65,536.
 
@@ -105,10 +104,10 @@ internal sealed class OnPairDecoder : ArrayDecoder
     /// addressable without walking the rows before it, even though the reference implementation
     /// does not decode that way.
     ///
-    /// `codes_offsets` is not itself pushed down: row i needs offsets i and i+1, so its wanted set
-    /// is the union of `wanted` and `wanted + 1`, which costs more to build than the one integer
-    /// decode it would save. `uncompressed_lengths` is pushed down, because one per wanted row is
-    /// all the views need.
+    /// A take of a few of the rows (<see cref="SparseRows"/>) reads the parts of its rows alone:
+    /// their code offsets, each row's and the next (<see cref="OffsetPairs"/>), then the codes those
+    /// bound, and their lengths. A denser one reads each part whole, once a batch, which costs less
+    /// than naming most of it.
     ///
     /// The dictionary offset table is built once and shared across the wanted rows rather than per
     /// row. It is sized by the dictionary and not by the selection, so a take whose rows hold fewer
@@ -150,56 +149,24 @@ internal sealed class OnPairDecoder : ArrayDecoder
         int codesLength = ArrayDecodeContext.CheckedLength(metadata.CodesLength, Id + " codes_len");
         bool fewCodes = selective && FewCodes(codesLength, length, wanted.Length, tokenCount);
         VortexBuffer dictionary = node.GetBuffer(0);
-        int dictionaryBytes = 0;
-
-        // The other kernels read every token through a table of them, which the dictionary's check, the table and
-        // the sweep of the dictionary for ASCII each cost a pass over the tokens: a range of a node bigger than its
-        // batch reads the table its first range built and kept, with the check's end and the sweep's verdict. What
-        // tells the node's table from another's is the key the context keeps it under, the segment and the node, which
-        // its recycling forgets; the tag, the tokens and the dictionary's length, only checks the shape is the same.
-        long tag = ((long)tokenCount << 32) | (uint)dictionary.Length;
         ReadOnlySpan<long> tokens = default;
         Block<long> built = default;
-        bool made = false;
         bool ascii = false;
-        if (!fewCodes && context.TryKeptTable(in node, tag, out tokens, out long facts))
+        if (!fewCodes)
         {
-            dictionaryBytes = (int)facts;
-            ascii = (facts & AsciiFact) != 0;
+            tokens = TokenTable(context, in node, dtype, metadata, dictOffsets, tokenCount, out ascii, out built);
         }
-        else if (!fewCodes || !context.IsNodeChecked(in node))
+        else if (!context.IsNodeChecked(in node))
         {
-            dictionaryBytes = ValidateDictionary(
-                dictOffsets, metadata.DictionaryOffsetsPType, tokenCount, dictionary);
+            ValidateDictionary(dictOffsets, metadata.DictionaryOffsetsPType, tokenCount, dictionary);
             context.MarkNodeChecked(in node);
-            if (!fewCodes)
-            {
-                built = Buffers.Blocks.Rent<long>(tokenCount);
-                try
-                {
-                    BuildTokenTable(dictOffsets.Values.Span, metadata.DictionaryOffsetsPType, tokenCount, built, dictionary.Length);
-                }
-                catch
-                {
-                    Buffers.Blocks.Return(built);
-                    throw;
-                }
-
-                tokens = built;
-                ascii = dtype.Kind == DTypeKind.Utf8
-                    && Ascii.IsValid(dictionary.Span[..Math.Min(dictionaryBytes, dictionary.Length)]);
-
-                // Kept for the node's next ranges when a reader names the node, before the decode can throw: the context
-                // owns it from here, and no decode of the node's children keeps a table that would push it out of its ring.
-                // A table not kept is ours, given back at the end; one a malformed row throws on is an array of the pool
-                // that no account counts, which the collector takes.
-                made = !context.KeepTable(in node, tag, (uint)dictionaryBytes | (ascii ? AsciiFact : 0), built);
-            }
         }
 
         // Child 1: the code stream, whose length the metadata carries. A range decodes only the
         // slice its code offsets bound, once it has them.
-        CanonicalNode codes = ranged
+        // A sparse take decodes the codes of its rows alone, once it has their offsets.
+        bool sparse = selective && length > OffsetPairs.WholeRows && (long)wanted.Length * SparseRows < length;
+        CanonicalNode codes = ranged || sparse
             ? default
             : DecodePart(context, in node, 1, Id + " codes", metadata.CodesPType, codesLength);
 
@@ -207,31 +174,48 @@ internal sealed class OnPairDecoder : ArrayDecoder
         // a whole-array decode walks the codes in order and never needs the interior. A range needs
         // its own and the one after its last row.
         int offsetCount = ArrayDecodeContext.CheckedLength((ulong)length + 1, Id + " codes_offsets");
-        CanonicalNode codesOffsets = ranged
-            ? DecodePartRange(
-                context, in node, 2, Id + " codes_offsets", metadata.CodesOffsetsPType, offsetCount, start, count + 1)
-            : DecodePart(context, in node, 2, Id + " codes_offsets", metadata.CodesOffsetsPType, offsetCount);
+        CanonicalNode codesOffsets = sparse
+            ? default
+            : ranged
+                ? DecodePartRange(
+                    context, in node, 2, Id + " codes_offsets", metadata.CodesOffsetsPType, offsetCount, start, count + 1)
+                : DecodePart(context, in node, 2, Id + " codes_offsets", metadata.CodesOffsetsPType, offsetCount);
 
         int produced = selective ? wanted.Length : count;
 
-        // Child 3: the decoded length of each row, zero for a null one. Not pushed down: selecting
-        // it costs a canonical node and its buffer per split, which outweighs the integer decoding
-        // it saves and leaves a scattered take allocating more rather than less.
-        CanonicalNode uncompressedLengths = ranged
-            ? DecodePartRange(
-                context, in node, 3, Id + " uncompressed_lengths", metadata.UncompressedLengthsPType, length, start, count)
-            : DecodePart(context, in node, 3, Id + " uncompressed_lengths", metadata.UncompressedLengthsPType, length);
+        // Child 3: the decoded length of each row, zero for a null one. Pushed down to a sparse take
+        // alone: selecting it costs a canonical node and its buffer per split, which outweighs the
+        // integer decoding it saves a denser one.
+        CanonicalNode uncompressedLengths = sparse
+            ? DecodePartSelected(
+                context, in node, 3, Id + " uncompressed_lengths", metadata.UncompressedLengthsPType, length, wanted)
+            : ranged
+                ? DecodePartRange(
+                    context, in node, 3, Id + " uncompressed_lengths", metadata.UncompressedLengthsPType, length, start, count)
+                : DecodePart(context, in node, 3, Id + " uncompressed_lengths", metadata.UncompressedLengthsPType, length);
 
-        Validity validity = ranged
-            ? context.DecodeValidityRange(in node, 4, dtype.Nullability, length, start, count)
-            : context.DecodeValidity(in node, 4, dtype.Nullability, length);
-        if (selective)
+        Validity validity = sparse
+            ? context.DecodeValiditySelected(in node, 4, dtype.Nullability, length, wanted)
+            : ranged
+                ? context.DecodeValidityRange(in node, 4, dtype.Nullability, length, start, count)
+                : context.DecodeValidity(in node, 4, dtype.Nullability, length);
+        if (selective && !sparse)
         {
             validity = Compute.CanonicalFilter.FilterValidity(context.Canonical, validity, wanted);
         }
 
+        // Where the offsets and the length of row `wanted[k]` lie among those decoded: at the row, or, in a sparse take,
+        // which decoded those of its rows alone, at k.
+        Span<int> places = stackalloc int[StackRows];
+        using Scratch<int> ordinals = new Scratch<int>(sparse ? produced : 0, places);
+        for (int k = 0; k < ordinals.Span.Length; k++)
+        {
+            ordinals.Span[k] = k;
+        }
+
+        ReadOnlySpan<int> at = sparse ? ordinals.Span : wanted;
         int total = TotalDecodedLength(
-            uncompressedLengths, metadata.UncompressedLengthsPType, count, wanted, selective,
+            uncompressedLengths, metadata.UncompressedLengthsPType, count, at, wanted, selective,
             out int longestRow);
 
         // A heap nobody points into is not worth renting, and on a take that is the common case: a
@@ -256,22 +240,33 @@ internal sealed class OnPairDecoder : ArrayDecoder
             heap = CanonicalSupport.AllocateUninitialized(context, total, 1, out destination);
         }
 
+        PType offsetsPType = metadata.CodesOffsetsPType;
+        scoped ReadOnlySpan<byte> bounds = sparse ? default : codesOffsets.Values.Span;
+        Span<long> boundsStack = stackalloc long[StackRows + 1];
+        using Scratch<long> gathered = new Scratch<long>(sparse ? produced + 1 : 0, boundsStack);
+        if (sparse)
+        {
+            codes = DecodeCodesOf(
+                context, in node, metadata, codesLength, offsetCount, wanted, total, gathered.Span);
+            codesLength = codes.Length;
+            bounds = MemoryMarshal.AsBytes(gathered.Span);
+            offsetsPType = PType.I64;
+        }
+
         if (fewCodes)
         {
             DecodeRowsChecked(
-                codes.Values.Span, metadata.CodesPType, codesOffsets.Values.Span,
-                metadata.CodesOffsetsPType, codesLength,
+                codes.Values.Span, metadata.CodesPType, bounds, offsetsPType, codesLength,
                 dictOffsets.Values.Span, metadata.DictionaryOffsetsPType, tokenCount,
                 dictionary.Span, uncompressedLengths.Values.Span,
-                metadata.UncompressedLengthsPType, wanted, destination);
+                metadata.UncompressedLengthsPType, wanted, at, destination);
         }
         else if (selective)
         {
             DecodeRows(
-                codes.Values.Span, metadata.CodesPType, codesOffsets.Values.Span,
-                metadata.CodesOffsetsPType, codesLength, tokens,
+                codes.Values.Span, metadata.CodesPType, bounds, offsetsPType, codesLength, tokens,
                 dictionary.Span, uncompressedLengths.Values.Span,
-                metadata.UncompressedLengthsPType, wanted, destination);
+                metadata.UncompressedLengthsPType, wanted, at, destination);
         }
         else
         {
@@ -294,10 +289,7 @@ internal sealed class OnPairDecoder : ArrayDecoder
         }
 
         // A table built and not kept goes back.
-        if (made)
-        {
-            Buffers.Blocks.Return(built);
-        }
+        Buffers.Blocks.Return(built);
 
         int viewBytes = ArrayDecodeContext.CheckedMultiply(
             produced, CanonicalSupport.ViewSize, Id + " views");
@@ -322,7 +314,7 @@ internal sealed class OnPairDecoder : ArrayDecoder
 
         bool referenced = ViewKernels.BuildFromLengths(
             uncompressedLengths.Values.Span, metadata.UncompressedLengthsPType,
-            selective ? wanted : default, destination, writable, produced,
+            selective && !sparse ? wanted : default, destination, writable, produced,
             dtype.Kind == DTypeKind.Utf8 && !heapIsAscii);
 
         // The heap is attached only if a view actually points into it. A value of 12 bytes or fewer
@@ -342,6 +334,147 @@ internal sealed class OnPairDecoder : ArrayDecoder
         return context.Canonical.AddVarBinView(dtype, produced, validity, views, single);
     }
 
+    /// <summary>
+    /// The start and size of every token of the node's dictionary (<see cref="BuildTokenTable"/>), its offsets checked: the
+    /// table a read of the node before kept, or one made here.
+    /// </summary>
+    /// <remarks>
+    /// The dictionary's check, the table and the sweep of the dictionary for ASCII each cost a pass over the tokens: a range
+    /// of a node bigger than its batch reads the table its first range built and kept, with the sweep's verdict. What tells
+    /// the node's table from another's is the key the context keeps it under, the segment and the node, which its recycling
+    /// forgets; the tag, the tokens and the dictionary's length, only checks the shape is the same.
+    /// </remarks>
+    /// <param name="context">The decode.</param>
+    /// <param name="node">The array.</param>
+    /// <param name="dtype">Its type: a text's dictionary is swept for ASCII.</param>
+    /// <param name="metadata">Its metadata, for the type of the dictionary's offsets.</param>
+    /// <param name="dictOffsets">The dictionary's offsets, one more than its tokens.</param>
+    /// <param name="tokenCount">The tokens.</param>
+    /// <param name="ascii">Whether the dictionary of a text is ASCII throughout.</param>
+    /// <param name="mine">The table when the context does not keep it, which the caller gives back; none otherwise.</param>
+    private static ReadOnlySpan<long> TokenTable(
+        ArrayDecodeContext context, scoped in ArrayNode node, DType dtype, OnPairMetadata metadata, scoped CanonicalNode dictOffsets,
+        int tokenCount, out bool ascii, out Block<long> mine)
+    {
+        mine = default;
+        VortexBuffer dictionary = node.GetBuffer(0);
+        long tag = ((long)tokenCount << 32) | (uint)dictionary.Length;
+        if (context.TryKeptTable(in node, tag, out ReadOnlySpan<long> kept, out long facts))
+        {
+            ascii = (facts & AsciiFact) != 0;
+            return kept;
+        }
+
+        int dictionaryBytes = ValidateDictionary(dictOffsets, metadata.DictionaryOffsetsPType, tokenCount, dictionary);
+        context.MarkNodeChecked(in node);
+        Block<long> built = Buffers.Blocks.Rent<long>(tokenCount);
+        try
+        {
+            BuildTokenTable(dictOffsets.Values.Span, metadata.DictionaryOffsetsPType, tokenCount, built, dictionary.Length);
+        }
+        catch
+        {
+            Buffers.Blocks.Return(built);
+            throw;
+        }
+
+        ascii = dtype.Kind == DTypeKind.Utf8
+            && Ascii.IsValid(dictionary.Span[..Math.Min(dictionaryBytes, dictionary.Length)]);
+
+        // Kept for the node's next ranges when a reader names the node, before the decode can throw: the context
+        // owns it from here, and no decode of the node's children keeps a table that would push it out of its ring.
+        // A table not kept is the caller's, given back at the end; one a malformed row throws on is an array of the pool
+        // that no account counts, which the collector takes.
+        if (!context.KeepTable(in node, tag, (uint)dictionaryBytes | (ascii ? AsciiFact : 0), built))
+        {
+            mine = built;
+        }
+
+        return built;
+    }
+
+    /// <summary>A take of fewer than one row in this many of the node's reads the parts of its rows alone.</summary>
+    private const int SparseRows = 64;
+
+    /// <summary>Rows a take lists on the stack before it rents.</summary>
+    private const int StackRows = 128;
+
+    /// <summary>
+    /// The codes of the rows of a sparse take and no other, one row's after another's, and in <paramref name="bounds"/> where
+    /// each row's start among them, then where the last one's end.
+    /// </summary>
+    /// <param name="context">The decode.</param>
+    /// <param name="node">The array.</param>
+    /// <param name="metadata">Its metadata, for the types of its children.</param>
+    /// <param name="codesLength">The codes the whole stream holds.</param>
+    /// <param name="offsetCount">The offsets the array holds: its rows and one.</param>
+    /// <param name="wanted">The rows, ascending.</param>
+    /// <param name="total">The bytes the rows declare, which bound the codes they may name.</param>
+    /// <param name="bounds">An entry a row and one more.</param>
+    private static CanonicalNode DecodeCodesOf(
+        ArrayDecodeContext context, scoped in ArrayNode node, OnPairMetadata metadata, int codesLength, int offsetCount,
+        scoped ReadOnlySpan<int> wanted, int total, scoped Span<long> bounds)
+    {
+        Span<int> placesStack = stackalloc int[StackRows];
+        using Scratch<int> places = new Scratch<int>(wanted.Length, placesStack);
+        CanonicalSupport.RequireIntegerPType(metadata.CodesOffsetsPType, Id + " codes_offsets");
+        CanonicalNode offsets = OffsetPairs.Decode(
+            context, in node, 2, context.Types.Primitive(metadata.CodesOffsetsPType, Nullability.NonNullable), offsetCount,
+            wanted, places.Span, first: false, Id + " codes_offsets");
+
+        // Each row's codes, checked before one is read: within the stream, past the row's before it, as a selection asks its
+        // rows to ascend, and together no more than the bytes declared, a token being a byte at least.
+        ReadOnlySpan<byte> raw = offsets.Values.Span;
+        Span<long> spansStack = stackalloc long[2 * StackRows];
+        using Scratch<long> spans = new Scratch<long>(2 * wanted.Length, spansStack);
+        Span<long> starts = spans.Span[..wanted.Length];
+        Span<long> ends = spans.Span[wanted.Length..];
+        WidenAt(raw, metadata.CodesOffsetsPType, places.Span, 0, starts);
+        WidenAt(raw, metadata.CodesOffsetsPType, places.Span, 1, ends);
+        long named = 0;
+        long past = 0;
+        for (int k = 0; k < wanted.Length; k++)
+        {
+            (long start, long end) = (starts[k], ends[k]);
+            if (start < past || end < start || end > codesLength)
+            {
+                CompressedThrow.Format(
+                    $"{Id} row {wanted[k]} spans codes [{start}, {end}) of a {codesLength}-code stream, whose rows before it end at {past}.");
+            }
+
+            bounds[k] = named;
+            named += end - start;
+            past = end;
+        }
+
+        bounds[wanted.Length] = named;
+        if (named > total)
+        {
+            CompressedThrow.Format($"{Id} rows name {named} codes for the {total} bytes they declare.");
+        }
+
+        Block<int> rented = Buffers.Blocks.Rent<int>((int)named);
+        try
+        {
+            Span<int> positions = rented.AsSpan(0, (int)named);
+            for (int k = 0; k < wanted.Length; k++)
+            {
+                Span<int> row = positions[(int)bounds[k]..(int)bounds[k + 1]];
+                int first = (int)starts[k];
+                for (int c = 0; c < row.Length; c++)
+                {
+                    row[c] = first + c;
+                }
+            }
+
+            return DecodePartSelected(context, in node, 1, Id + " codes", metadata.CodesPType, codesLength, positions);
+        }
+        finally
+        {
+            Buffers.Blocks.Return(rented);
+        }
+    }
+
     /// <summary>The bit of a kept table's facts that says its dictionary is ASCII; the low half is the dictionary's end.</summary>
     private const long AsciiFact = 1L << 32;
 
@@ -356,6 +489,9 @@ internal sealed class OnPairDecoder : ArrayDecoder
     /// The 16-byte store is only legal while sixteen writable bytes remain, so an exactly-sized
     /// destination would push every token of every row onto the exact-copy path. The declared
     /// length is still enforced against what the row actually wrote.
+    ///
+    /// Row <c>wanted[k]</c>'s code offsets are those at <paramref name="at"/><c>[k]</c> and after it,
+    /// and its length the one at <paramref name="at"/><c>[k]</c>.
     /// </remarks>
     private static void DecodeRows(
         ReadOnlySpan<byte> codes,
@@ -368,21 +504,22 @@ internal sealed class OnPairDecoder : ArrayDecoder
         ReadOnlySpan<byte> lengths,
         PType lengthsPType,
         ReadOnlySpan<int> wanted,
+        ReadOnlySpan<int> at,
         Span<byte> destination)
     {
         int written = 0;
         for (int k = 0; k < wanted.Length; k++)
         {
             int row = wanted[k];
-            long start = CanonicalSupport.ReadInteger(codesOffsets, codesOffsetsPType, row);
-            long end = CanonicalSupport.ReadInteger(codesOffsets, codesOffsetsPType, row + 1);
+            long start = CanonicalSupport.ReadInteger(codesOffsets, codesOffsetsPType, at[k]);
+            long end = CanonicalSupport.ReadInteger(codesOffsets, codesOffsetsPType, at[k] + 1);
             if (start < 0 || end < start || end > codesLength)
             {
                 CompressedThrow.Format(
                     $"{Id} row {row} spans codes [{start}, {end}) of a {codesLength}-code stream.");
             }
 
-            int expected = (int)CanonicalSupport.ReadInteger(lengths, lengthsPType, row);
+            int expected = (int)CanonicalSupport.ReadInteger(lengths, lengthsPType, at[k]);
             int got = Concatenate(
                 codes, codesPType, (int)start, (int)end, tokens, dictionary,
                 destination.Slice(written));
@@ -434,6 +571,7 @@ internal sealed class OnPairDecoder : ArrayDecoder
         ReadOnlySpan<byte> lengths,
         PType lengthsPType,
         ReadOnlySpan<int> wanted,
+        ReadOnlySpan<int> at,
         Span<byte> destination)
     {
         int rows = wanted.Length;
@@ -443,9 +581,9 @@ internal sealed class OnPairDecoder : ArrayDecoder
             Span<long> starts = rented.AsSpan(0, rows);
             Span<long> ends = rented.AsSpan(rows, rows);
             Span<long> expected = rented.AsSpan(2 * rows, rows);
-            WidenAt(codesOffsets, codesOffsetsPType, wanted, 0, starts);
-            WidenAt(codesOffsets, codesOffsetsPType, wanted, 1, ends);
-            WidenAt(lengths, lengthsPType, wanted, 0, expected);
+            WidenAt(codesOffsets, codesOffsetsPType, at, 0, starts);
+            WidenAt(codesOffsets, codesOffsetsPType, at, 1, ends);
+            WidenAt(lengths, lengthsPType, at, 0, expected);
 
             long named = 0;
             for (int k = 0; k < rows; k++)
@@ -1286,12 +1424,13 @@ internal sealed class OnPairDecoder : ArrayDecoder
     /// <param name="lengths">The uncompressed-lengths child.</param>
     /// <param name="ptype">Its physical type.</param>
     /// <param name="length">The array's full row count.</param>
+    /// <param name="at">Where each wanted row's length lies among <paramref name="lengths"/>, for a selective decode.</param>
     /// <param name="wanted">The selection, meaningful only when <paramref name="selective"/>.</param>
     /// <param name="selective">Whether to sum the selection rather than every row.</param>
     /// <param name="longestRow">The longest single row counted, which decides stack safety.</param>
     /// <returns>The decoded heap's size in bytes.</returns>
     private static int TotalDecodedLength(
-        CanonicalNode lengths, PType ptype, int length, ReadOnlySpan<int> wanted, bool selective,
+        CanonicalNode lengths, PType ptype, int length, ReadOnlySpan<int> at, ReadOnlySpan<int> wanted, bool selective,
         out int longestRow)
     {
         // Typed once rather than per row, because otherwise every iteration goes through
@@ -1300,9 +1439,9 @@ internal sealed class OnPairDecoder : ArrayDecoder
         // a sum of at most 2^31 values each below 2^63 cannot wrap a `long`, so the running total
         // is exact until it is tested.
         ReadOnlySpan<byte> raw = lengths.Values.Span;
-        int count = selective ? wanted.Length : length;
+        int count = selective ? at.Length : length;
         (long total, long longest, int negative) = ViewKernels.SumLengths(
-            raw, ptype, selective ? wanted : default, count);
+            raw, ptype, selective ? at : default, count);
 
         if (negative >= 0)
         {
@@ -1364,6 +1503,22 @@ internal sealed class OnPairDecoder : ArrayDecoder
         DType childType = context.Types.Primitive(ptype, Nullability.NonNullable);
         int index = context.DecodeChildRange(in node, childIndex, childType, length, start, count);
         return CanonicalSupport.RequirePrimitiveChild(context, index, ptype, count, name);
+    }
+
+    /// <summary>Decodes the values of one non-nullable integer child at <paramref name="wanted"/>, ascending, alone.</summary>
+    private static CanonicalNode DecodePartSelected(
+        ArrayDecodeContext context,
+        scoped in ArrayNode node,
+        int childIndex,
+        string name,
+        PType ptype,
+        int length,
+        scoped ReadOnlySpan<int> wanted)
+    {
+        CanonicalSupport.RequireIntegerPType(ptype, name);
+        DType childType = context.Types.Primitive(ptype, Nullability.NonNullable);
+        int index = context.DecodeChildSelected(in node, childIndex, childType, length, wanted);
+        return CanonicalSupport.RequirePrimitiveChild(context, index, ptype, wanted.Length, name);
     }
 
     private static int CheckedTokenCount(uint dictionarySize)

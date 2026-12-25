@@ -23,7 +23,7 @@ namespace Vorticity.Writing;
 /// switch on it for every value, and a constant column is summarized from its single element
 /// without the column the constant form exists to not build ever being materialized.
 /// </remarks>
-internal static class BlockStatsPass
+internal static partial class BlockStatsPass
 {
     /// <summary>
     /// Folds rows <c>[start, start + count)</c> of <paramref name="nodeIndex"/> into
@@ -1122,6 +1122,12 @@ internal static class BlockStatsPass
                 ulong differs = ~Equalities(ref Unsafe.Add(ref value, start1));
                 boundaries += BitOperations.PopCount((valid ^ before) | (valid & before & differs));
             }
+        }
+        else if (count > 64)
+        {
+            start1 = Register256<T>.IsAccelerated ? DifferingWords<T, Register256<T>>(ref value, bits, firstBit, count, ref boundaries)
+                : Register128<T>.IsAccelerated && Unsafe.SizeOf<T>() <= 4 ? DifferingWords<T, Register128<T>>(ref value, bits, firstBit, count, ref boundaries)
+                : 1;
         }
 
         nint previous = BitAt(ref bit, firstBit + start1 - 1);
@@ -2479,6 +2485,12 @@ internal static class BlockStatsPass
             any = seen != 0 ? 1 : 0;
             i = whole;
         }
+        else if (count >= 64)
+        {
+            i = Register256<T>.IsAccelerated ? MaskedLanes<T, Register256<T>>(values, mask.Bits, firstBit, ref low, ref high, ref any)
+                : Register128<T>.IsAccelerated ? MaskedLanes<T, Register128<T>>(values, mask.Bits, firstBit, ref low, ref high, ref any)
+                : 0;
+        }
 
         for (; i + 1 < count; i += 2)
         {
@@ -3007,9 +3019,15 @@ internal static class BlockStatsPass
                 max = Larger(max, value);
             }
         }
-        else
+        else if (!mask.AllInvalid)
         {
-            for (int i = 0; i < values.Length; i++)
+            int firstBit = mask.BitOffset + start;
+            int i = values.Length < 64 ? 0
+                : Register512<T>.IsAccelerated ? MaskedFloats<T, Register512<T>>(values, mask.Bits, firstBit, ref min, ref max, ref any, ref nans)
+                : Register256<T>.IsAccelerated ? MaskedFloats<T, Register256<T>>(values, mask.Bits, firstBit, ref min, ref max, ref any, ref nans)
+                : Register128<T>.IsAccelerated ? MaskedFloats<T, Register128<T>>(values, mask.Bits, firstBit, ref min, ref max, ref any, ref nans)
+                : 0;
+            for (; i < values.Length; i++)
             {
                 if (!mask.IsValid(start + i))
                 {

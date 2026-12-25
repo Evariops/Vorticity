@@ -145,6 +145,156 @@ public sealed partial class GroupRoundTripTests
         }
     }
 
+    // A scan of rows reads further than it decodes over a source whose read is a round trip, whatever its lanes: as many
+    // splits as its lanes at first, or two, then twice as many at each batch its consumer takes, up to sixteen, each a
+    // request here but the last three, which the open read with the tail. Its reads ahead are reserved while it reads, a
+    // quarter of the budget at most: one that holds eight splits has the scan read two at once.
+    [Theory]
+    [InlineData(1, 0, new[] { 2, 8, 12 })]
+    [InlineData(4, 0, new[] { 4, 16, 2 })]
+    [InlineData(1, 8, new[] { 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2 })]
+    public async Task AScanOfRowsReadsFurtherThanItDecodes(int degree, int budgetSplits, int[] sizes)
+    {
+        string path = await WriteAsync();
+        try
+        {
+            long split;
+            await using (VortexSession copying = VortexSession.Create(options => options.MapFiles = false))
+            await using (VortexFile file = await copying.OpenAsync(path, cancellationToken: Ct))
+            {
+                split = new FileScanSource(file).ReadAheadBytes(new ScanSpec());
+            }
+
+            QueryMemoryBudget budget = new QueryMemoryBudget(budgetSplits == 0 ? 1L << 30 : budgetSplits * split);
+            await using VortexSession session = VortexSession.Create(options =>
+            {
+                options.MaxDegreeOfParallelism = degree;
+                options.MemoryBudget = budget;
+            });
+            using Rounds<string> rounds = new Rounds<string>();
+            CountingSource source = new CountingSource(MemoryMappedSegmentSource.Open(path), rounds);
+            await using (VortexFile file = await VortexFile.OpenAsync(source, new VortexOpenOptions { LeaveSourceOpen = true }, Ct))
+            {
+                file.Session = session;
+                long held = 0;
+                List<Row> read = await rounds.RoundsAsync(
+                    async () =>
+                    {
+                        List<Row> rows = [];
+                        await foreach (Row row in file.Scan<Row>().ToRecordsAsync(Ct))
+                        {
+                            held = Math.Max(held, budget.ReservedBytes);
+                            rows.Add(row);
+                        }
+
+                        return rows;
+                    },
+                    sizes,
+                    Ct);
+                Assert.Equal(Values(), read);
+                int ahead = budgetSplits == 0 ? 16 : budgetSplits / 4;
+                Assert.True(held >= ahead * split, $"{held} bytes reserved for {ahead} splits of {split}");
+            }
+
+            Assert.Equal(0, budget.ReservedBytes);
+            await source.DisposeAsync();
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
+    // A count reads the splits its filter leaves undecided ahead of the lanes that decode them, whatever their number: as many
+    // as a pass's lanes keep in flight together, the next as soon as one is counted. A budget that holds four splits, of
+    // which the reads ahead take a quarter at most, reads each split as it is decoded.
+    [Theory]
+    [InlineData(1, 0, new[] { 22 })]
+    [InlineData(4, 0, new[] { 22 })]
+    [InlineData(1, 4, new[] { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 })]
+    public async Task AFilteredCountReadsFurtherThanItDecodes(int degree, int budgetSplits, int[] sizes)
+    {
+        long kept = Values().LongCount(r => r.Key < 5_000);
+        Assert.Equal(kept, await InRoundsAsync(degree, budgetSplits, sizes, scan => scan.Where(r => r.Key < 5_000).CountAsync(Ct)));
+    }
+
+    // One that may end at any split reads the first alone, a lane, then two past the first decoded, four past the second, and
+    // so on: an any whose first split answers asks for that split and nothing else, one no row answers for reads them all in
+    // four rounds. An extreme under a filter that no chunk's bounds decide walks the same way, by the chunks' bounds, one of
+    // which here is read with the file's tail.
+    [Fact]
+    public async Task AnAnyReadsNothingPastTheSplitThatAnswers()
+    {
+        Assert.True(await InRoundsAsync(1, 0, [1], scan => scan.Where(r => r.Key < 5_000).AnyAsync(Ct)));
+        long absent = Enumerable.Range(1, 98).First(value => !Values().Any(r => r.Key == 5_000 && r.Value == value));
+        Assert.True(await InRoundsAsync(4, 0, [4], scan => scan.Where(r => r.Key < 5_000).AnyAsync(Ct)));
+        Assert.False(await InRoundsAsync(1, 0, [1, 2, 8, 11], scan => scan.Where(r => r.Key == 5_000 && r.Value == absent).AnyAsync(Ct)));
+
+        int smallest = Values().Where(r => r.Key != 5_000 && r.Value == absent).Min(r => r.Key);
+        Assert.Equal(smallest, await InRoundsAsync(1, 0, [1, 2, 7, 12], scan => scan.Where(r => r.Value == absent).MinAsync(r => r.Key, Ct)));
+    }
+
+    // A chunk larger than a split is asked for once, by the first split that needs it, and held for the others: between two
+    // splits of a lane no split holds a claim on it, and a count let it go there, then read it again for each of 25 splits.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task ACountReadsAChunkOfManySplitsOnce(int degree)
+    {
+        const int OneChunk = 64 << 20;
+        Assert.Equal(
+            Values().LongCount(r => r.Key < 5_000),
+            await InRoundsAsync(degree, 0, [1], scan => scan.Where(r => r.Key < 5_000).CountAsync(Ct), OneChunk));
+        long absent = Enumerable.Range(1, 98).First(value => !Values().Any(r => r.Key == 5_000 && r.Value == value));
+        Assert.False(await InRoundsAsync(degree, 0, [1], scan => scan.Where(r => r.Key == 5_000 && r.Value == absent).AnyAsync(Ct), OneChunk));
+        Assert.Equal(
+            Values().Where(r => r.Value == 7).Min(r => r.Key),
+            await InRoundsAsync(degree, 0, [1], scan => scan.Where(r => r.Value == 7).MinAsync(r => r.Key, Ct), OneChunk));
+    }
+
+    /// <summary>
+    /// What <paramref name="ask"/> answers of the file's rows over a store that holds its requests in rounds of
+    /// <paramref name="sizes"/>, by <paramref name="degree"/> lanes, under a budget of <paramref name="budgetSplits"/> splits,
+    /// 0 for one that never binds; nothing reserved after. The file's chunks are of <paramref name="chunkBytes"/>, a block by
+    /// default.
+    /// </summary>
+    private static async Task<T> InRoundsAsync<T>(int degree, int budgetSplits, int[] sizes, Func<Scan<Row>, ValueTask<T>> ask, int chunkBytes = 1)
+    {
+        string path = await WriteAsync(chunkBytes);
+        try
+        {
+            long split;
+            await using (VortexSession copying = VortexSession.Create(options => options.MapFiles = false))
+            await using (VortexFile file = await copying.OpenAsync(path, cancellationToken: Ct))
+            {
+                split = new FileScanSource(file).ReadAheadBytes(new ScanSpec());
+            }
+
+            QueryMemoryBudget budget = new QueryMemoryBudget(budgetSplits == 0 ? 1L << 30 : budgetSplits * split);
+            await using VortexSession session = VortexSession.Create(options =>
+            {
+                options.MaxDegreeOfParallelism = degree;
+                options.MemoryBudget = budget;
+            });
+            using Rounds<string> rounds = new Rounds<string>();
+            CountingSource source = new CountingSource(MemoryMappedSegmentSource.Open(path), rounds);
+            T answer;
+            await using (VortexFile file = await VortexFile.OpenAsync(source, new VortexOpenOptions { LeaveSourceOpen = true }, Ct))
+            {
+                file.Session = session;
+                answer = await rounds.RoundsAsync(() => ask(file.Scan<Row>()).AsTask(), sizes, Ct);
+            }
+
+            Assert.Equal(0, budget.ReservedBytes);
+            await source.DisposeAsync();
+            return answer;
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
     // The reads a lane has in flight over a source that copies them, positional reads here, are reserved
     // with its working memory when it is admitted: its share of the pass's splits ahead, four each of four
     // lanes, each the largest of the layout. Over a mapping, a read is a view, and nothing more is reserved.
@@ -260,12 +410,9 @@ public sealed partial class GroupRoundTripTests
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
-    /// <summary>A key of ten thousand values in no order and a value, in 25 chunks of a block.</summary>
-    private static async Task<string> WriteAsync()
+    /// <summary>The rows the file holds: a key of ten thousand values in no order and a value.</summary>
+    private static Row[] Values()
     {
-        string directory = Path.Combine(AppContext.BaseDirectory, "group-round-trips");
-        Directory.CreateDirectory(directory);
-        string path = Path.Combine(directory, $"rows-{Environment.ProcessId}-{Guid.NewGuid():N}.vortex");
         Row[] rows = new Row[Rows];
         for (int row = 0; row < Rows; row++)
         {
@@ -273,7 +420,17 @@ public sealed partial class GroupRoundTripTests
             rows[row] = new Row((int)((mix >> 24) % 10_000), (long)((mix >> 8) % 100));
         }
 
-        await using (VortexFileWriter writer = VortexSession.Default.CreateWriter<Row>(path, new VortexWriteOptions { RowBlockSize = 8_192, ChunkTargetBytes = 1 }))
+        return rows;
+    }
+
+    /// <summary>The rows of <see cref="Values"/>, in 25 chunks of a block, or in fewer of <paramref name="chunkBytes"/>.</summary>
+    private static async Task<string> WriteAsync(int chunkBytes = 1)
+    {
+        string directory = Path.Combine(AppContext.BaseDirectory, "group-round-trips");
+        Directory.CreateDirectory(directory);
+        string path = Path.Combine(directory, $"rows-{Environment.ProcessId}-{Guid.NewGuid():N}.vortex");
+        Row[] rows = Values();
+        await using (VortexFileWriter writer = VortexSession.Default.CreateWriter<Row>(path, new VortexWriteOptions { RowBlockSize = 8_192, ChunkTargetBytes = chunkBytes }))
         {
             await writer.WriteAsync<Row>(rows, Ct);
             await writer.CompleteAsync(Ct);

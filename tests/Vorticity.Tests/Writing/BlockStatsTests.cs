@@ -462,6 +462,7 @@ public sealed class BlockStatsTests
 
         Assert.Equal(naive.Rows, stats.Rows);
         Assert.True(naive.NullCount == stats.NullCount, $"{where}: nulls");
+        Assert.True(naive.NanCount == stats.NanCount, $"{where}: NaNs");
         Assert.True(naive.IsSummarizable == stats.IsSummarizable, $"{where}: summarizable");
         Assert.True(naive.HasBounds == stats.HasBounds, $"{where}: has bounds");
         if (!naive.HasBounds)
@@ -509,6 +510,7 @@ public sealed class BlockStatsTests
                 double value = ReadFloat(values, ptype, i);
                 if (double.IsNaN(value))
                 {
+                    stats.NanCount++;
                     continue;
                 }
 

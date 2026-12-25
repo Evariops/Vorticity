@@ -13,8 +13,11 @@ namespace Vorticity.Tests.Aggregation;
 /// </summary>
 public sealed class PrefixTableTests
 {
-    /// <summary>The blocks a table is made of: its nodes, their sums, the sums of the rows that end at them, the slots and the bytes.</summary>
-    private const int Blocks = 5;
+    /// <summary>
+    /// The blocks a table is made of that an account counts: its nodes, their sums, the sums of the rows that end at them, their
+    /// slots, its elements and their bytes. The elements' first slots are too few bytes to be counted.
+    /// </summary>
+    private const int Blocks = 6;
 
     [Fact]
     public void PathsBuiltToShareTheLowBitsOfTheirHashSpreadTheTable()
@@ -27,7 +30,7 @@ public sealed class PrefixTableTests
         for (long candidate = 0; built.Count < 200; candidate++)
         {
             BitConverter.TryWriteBytes(element, candidate);
-            ulong hash = XxHash3.HashToUInt64(element, 0);
+            ulong hash = PrefixTable.HashOf(0, XxHash3.HashToUInt64(element, 0));
             if ((hash & 2_047) == 0)
             {
                 built.Add((byte[])element.Clone());
@@ -85,10 +88,10 @@ public sealed class PrefixTableTests
     [Fact]
     public void ARefusalWhileTheTableGrowsLeavesNothingCountedOnceItIsReleased()
     {
-        // The first five takes are the new table's; every one after belongs to a growth, the nodes, their sums, the slots or
-        // the bytes, up to a table of 131 072 nodes: seven growths of four, and seven of the bytes.
+        // The first six takes are the new table's; every one after belongs to a growth: seven of the nodes, their two sums
+        // and their slots, up to a table of 131 072 nodes, nine of the elements and their slots, and those of the bytes.
         int refusals = 0;
-        for (int refuseAt = Blocks + 1; refuseAt <= 60; refuseAt++)
+        for (int refuseAt = Blocks + 1; refuseAt <= 70; refuseAt++)
         {
             RefusingAccount account = new RefusingAccount(refuseAt);
             PrefixTable table = new PrefixTable(measures: 1, account);
@@ -105,13 +108,13 @@ public sealed class PrefixTableTests
             Assert.True(account.Held == 0, $"A refusal at take {refuseAt} left {account.Held} bytes counted once the table was released.");
         }
 
-        Assert.True(refusals >= 7 * 4, $"Only {refusals} takes were refused while the table grew.");
+        Assert.True(refusals >= (7 * 4) + (9 * 2), $"Only {refusals} takes were refused while the table grew.");
     }
 
     [Fact]
     public void ATableAGrowthWasRefusedKeepsItsNodesAndGrowsOnceGranted()
     {
-        for (int refuseAt = Blocks + 1; refuseAt <= 60; refuseAt++)
+        for (int refuseAt = Blocks + 1; refuseAt <= 70; refuseAt++)
         {
             RefusingAccount account = new RefusingAccount(refuseAt);
             PrefixTable table = new PrefixTable(measures: 1, account);
@@ -198,11 +201,11 @@ public sealed class PrefixTableTests
             foreach (((int first, int second), long rows) in expected)
             {
                 BitConverter.TryWriteBytes(element, first);
-                ulong hash = PrefixTable.HashOf(0, element);
+                ulong hash = PrefixTable.HashOf(0, PrefixTable.HashOf(element));
                 int parent = left.Find(0, element);
                 Assert.Equal(hash, left.PathHash(parent));
                 BitConverter.TryWriteBytes(element, second);
-                int node = left.Child(parent, PrefixTable.HashOf(hash, element), element);
+                int node = left.Child(parent, PrefixTable.HashOf(hash, PrefixTable.HashOf(element)), left.Number(element));
                 Assert.Equal(node, left.Find(parent, element));
                 Assert.Equal(rows, left.EndingRows(node));
                 Assert.Equal((Int128)(rows * second), left.EndingSums(node)[0]);
@@ -227,6 +230,79 @@ public sealed class PrefixTableTests
         {
             left.Release();
             right.Release();
+        }
+    }
+
+    /// <summary>
+    /// An element is held once however many parents it is met under, its number the same under each; one never met is found by
+    /// no search, which numbers none.
+    /// </summary>
+    [Fact]
+    public void AnElementMetUnderManyParentsIsHeldOnce()
+    {
+        PrefixTable table = new PrefixTable(measures: 1, memory: null);
+        PrefixTable other = new PrefixTable(measures: 1, memory: null);
+        try
+        {
+            byte[] element = new byte[8];
+            for (long path = 0; path < 50_000; path++)
+            {
+                BitConverter.TryWriteBytes(element, path % 1_000);
+                int parent = table.Child(0, element);
+                BitConverter.TryWriteBytes(element, path / 1_000);
+                int child = table.Child(parent, element);
+                Assert.Equal(table.Number(element), table.NumberOf(child));
+                Assert.True(table.ElementBytes(table.NumberOf(child)).SequenceEqual(element));
+            }
+
+            Assert.Equal(1 + 1_000 + 50_000, table.Count);
+            Assert.Equal(1_000, table.Elements);
+            BitConverter.TryWriteBytes(element, 1_000L);
+            Assert.Equal(-1, table.Find(0, element));
+            Assert.Equal(1_000, table.Elements);
+
+            // The elements of another table are numbered anew as it merges, those of both once.
+            Assert.Equal(1, other.Child(0, element));
+            BitConverter.TryWriteBytes(element, 999L);
+            Assert.Equal(2, other.Child(0, element));
+            table.Merge(other);
+            Assert.Equal(1_001, table.Elements);
+            Assert.Equal(1 + 1_000 + 50_000 + 1, table.Count);
+        }
+        finally
+        {
+            table.Release();
+            other.Release();
+        }
+    }
+
+    /// <summary>
+    /// The children of one node whose elements come in any order and of any length, an empty one among them, are told apart by
+    /// their elements, over every growth of the elements' own arrays.
+    /// </summary>
+    [Fact]
+    public void ElementsOfEveryLengthAreToldApart()
+    {
+        PrefixTable table = new PrefixTable(measures: 0, memory: null);
+        try
+        {
+            byte[] bytes = new byte[600];
+            for (int length = 0; length <= bytes.Length; length++)
+            {
+                Assert.Equal(1 + length, table.Child(0, bytes.AsSpan(0, length)));
+            }
+
+            for (int length = bytes.Length; length >= 0; length--)
+            {
+                Assert.Equal(1 + length, table.Find(0, bytes.AsSpan(0, length)));
+                Assert.Equal(length, table.Element(1 + length).Length);
+            }
+
+            Assert.Equal(bytes.Length + 1, table.Elements);
+        }
+        finally
+        {
+            table.Release();
         }
     }
 

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Aggregating;
+using Vorticity.IO;
 using Vorticity.Scanning;
 
 namespace Vorticity.Dataset;
@@ -13,7 +14,8 @@ namespace Vorticity.Dataset;
 /// reads ahead (<see cref="AggregationEngine.ReadAheadTarget"/>), reserved in the question's memory. A reader takes over the
 /// lease of an object opened for it (<see cref="TakeAsync"/>), and an open that failed is the failure of the reader that takes it
 /// alone; one nobody takes is given back with the opener (<see cref="DisposeAsync"/>). The opens are waits on the store: they
-/// take no lane.
+/// take no lane. For a question that says what it reads of an object, its first segments are read as part of its open, into
+/// the session's cache, where the lane finds them.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -29,6 +31,19 @@ namespace Vorticity.Dataset;
 /// of rows at a degree above one, whose objects were opened one after the other. Over 20 new objects behind a store at
 /// 200 ms, an aggregation on two lanes waited ten round trips, one an object and lane.
 /// </para>
+/// <para>
+/// An open that waits for nothing is no wait to have others beside: it is the work of the thread that asks for it, reading a
+/// file the system holds in memory and parsing its footer, a tenth of a millisecond. Over a store that may answer so
+/// (<see cref="CostProfile.AlwaysWaits"/>), the first such open is the last one ahead, and the lanes open the objects
+/// left as they come to them. One flow opened them all: a delete of one identifier among 160 objects took 17 ms on four
+/// lanes in place of 8 (2026-12-24).
+/// </para>
+/// <para>
+/// Opened ahead alone, each object still cost the lane that came to it a round trip for its columns, which larger objects do
+/// not hold in the tail their open reads: over 96 objects of 40 000 rows at 20 ms a request, a count on four lanes waited 24
+/// round trips one after the other, 0.5 s (2026-12-24). The first segments go in the order the objects are taken while what
+/// they and the opens hold stays within the bound; those of an object a reader comes to go at once.
+/// </para>
 /// </remarks>
 internal sealed class ObjectOpener : IAsyncDisposable
 {
@@ -37,28 +52,44 @@ internal sealed class ObjectOpener : IAsyncDisposable
     private readonly ScanCounters? _counters;
     private readonly CancellationToken _cancellationToken;
     private readonly long _wholeBytes;
+    private readonly bool _alwaysWaits;
     private readonly Lock _gate = new Lock();
     private readonly Dictionary<string, Opening> _opened = new Dictionary<string, Opening>(StringComparer.Ordinal);
 
-    // What the opens not yet taken hold, about (OpenedBytes).
+    // The first reads of an object the question will make, null for none; the opens whose first reads wait for room, in the
+    // order the objects were begun; and the objects open already found to have none left to make, one after the other.
+    private readonly Func<PositionedObject, ObjectLease, CancellationToken, ValueTask<FirstReads?>>? _first;
+    private readonly List<Opening> _waiting = [];
+    private int _begun;
+    private int _held;
+
+    // What the opens not yet taken hold, about (OpenedBytes), and what their first reads do, each within a bound of its own.
     private long _holding;
+    private long _reading;
     private int _inFlight;
     private int _mostInFlight;
 
     // A question's pieces' objects, in the order its lanes take them, and the next to open; null for a walk's opener. An
     // object a reader came to before it was opened is in _reached, and is not opened after.
-    private List<(ObjectEntry Entry, bool Rows)>? _planned;
+    private List<PlannedOpen>? _planned;
     private int _next;
     private HashSet<string>? _reached;
     private bool _ended;
 
-    private ObjectOpener(DatasetSnapshot version, QueryMemory.Reservation reserved, ScanCounters? counters, int most, long wholeBytes, CancellationToken cancellationToken)
+    // Whether an open of an object the handle did not hold ended as it began, over a store that may answer so.
+    private bool _answersAtOnce;
+
+    private ObjectOpener(
+        DatasetSnapshot version, QueryMemory.Reservation reserved, ScanCounters? counters, int most, CostProfile profile,
+        Func<PositionedObject, ObjectLease, CancellationToken, ValueTask<FirstReads?>>? first, CancellationToken cancellationToken)
     {
         _version = version;
         _reserved = reserved;
         _counters = counters;
         Most = most;
-        _wholeBytes = wholeBytes;
+        _wholeBytes = ObjectCache.WholeBytesUnder(profile);
+        _alwaysWaits = profile.AlwaysWaits;
+        _first = first;
         _cancellationToken = cancellationToken;
     }
 
@@ -81,8 +112,11 @@ internal sealed class ObjectOpener : IAsyncDisposable
     /// An opener of <paramref name="version"/>'s objects under <paramref name="memory"/>, the question's, or a memory of its own
     /// for a scan of no question, noting its opens in flight in <paramref name="counters"/>; null over a store whose profile
     /// prices a request at no latency, or when the memory grants nothing: the objects are then opened at their turn.
+    /// <paramref name="first"/> gives the first reads the question makes of an object once open, null for none.
     /// </summary>
-    internal static ObjectOpener? Start(VortexDataset dataset, DatasetSnapshot version, QueryMemory? memory, ScanCounters? counters, CancellationToken cancellationToken)
+    internal static ObjectOpener? Start(
+        VortexDataset dataset, DatasetSnapshot version, QueryMemory? memory, ScanCounters? counters, CancellationToken cancellationToken,
+        Func<PositionedObject, ObjectLease, CancellationToken, ValueTask<FirstReads?>>? first = null)
     {
         if (dataset.Profile.Store.Latency <= TimeSpan.Zero)
         {
@@ -100,24 +134,28 @@ internal sealed class ObjectOpener : IAsyncDisposable
             return null;
         }
 
+        // The first reads hold as much again, and are left to the lanes when the memory does not grant it.
+        bool reads = first is not null && dataset.Profile.AlwaysWaits && held.TryGrow(AggregationEngine.ReadAheadTarget);
         return new ObjectOpener(
             version,
-            new QueryMemory.Reservation(held, AggregationEngine.ReadAheadTarget, owned: memory is null),
+            new QueryMemory.Reservation(held, reads ? 2 * AggregationEngine.ReadAheadTarget : AggregationEngine.ReadAheadTarget, owned: memory is null),
             counters,
             Math.Max(1, dataset.Session.Options.MaxConcurrentReads),
-            ObjectCache.WholeBytesUnder(dataset.Profile),
+            dataset.Profile,
+            reads ? first : null,
             cancellationToken);
     }
 
     /// <summary>
-    /// Starts the open of <paramref name="entry"/>, for a read of its rows or not (<paramref name="rows"/>); false when one is
-    /// under way already, or the opener has ended.
+    /// Starts the open of <paramref name="held"/>, for a read of its rows or not (<paramref name="rows"/>), and with
+    /// <paramref name="reads"/> the first reads the question makes of it; false when one is under way already, the store
+    /// answers at once, or the opener has ended.
     /// </summary>
-    internal bool Open(ObjectEntry entry, bool rows)
+    internal bool Open(in PositionedObject held, bool rows, bool reads = false)
     {
         lock (_gate)
         {
-            return !_ended && StartLocked(entry, rows);
+            return !_ended && StartLocked(new PlannedOpen(held, rows, reads));
         }
     }
 
@@ -125,7 +163,7 @@ internal sealed class ObjectOpener : IAsyncDisposable
     /// Plans the opens of a question's pieces' objects, <paramref name="order"/>, in the order its lanes take them, and starts
     /// as many as there is room for; each one a lane takes makes room for the next.
     /// </summary>
-    internal void Plan(List<(ObjectEntry Entry, bool Rows)> order)
+    internal void Plan(List<PlannedOpen> order)
     {
         lock (_gate)
         {
@@ -141,8 +179,7 @@ internal sealed class ObjectOpener : IAsyncDisposable
         {
             if (_opened.Remove(entry.Key, out Opening? opened))
             {
-                _holding -= opened.Bytes;
-                PumpLocked();
+                LetGoLocked(opened, taken: true);
 #pragma warning disable VSTHRD003 // The opener hands over an open it started for the reader that now takes it.
                 return opened.Lease;
 #pragma warning restore VSTHRD003
@@ -169,8 +206,7 @@ internal sealed class ObjectOpener : IAsyncDisposable
                 return ValueTask.CompletedTask;
             }
 
-            _holding -= opened.Bytes;
-            PumpLocked();
+            LetGoLocked(opened, taken: false);
             left = opened.Lease;
         }
 
@@ -211,10 +247,13 @@ internal sealed class ObjectOpener : IAsyncDisposable
             foreach (Opening opened in _opened.Values)
             {
                 left.Add(opened.Lease);
+                opened.Room?.TrySetResult(false);
             }
 
             _opened.Clear();
+            _waiting.Clear();
             _holding = 0;
+            _reading = 0;
         }
 
         foreach (Task<ObjectLease> lease in left)
@@ -234,35 +273,157 @@ internal sealed class ObjectOpener : IAsyncDisposable
             return;
         }
 
-        while (_next < planned.Count && (_opened.Count == 0 || (_opened.Count < Most && _holding < AggregationEngine.ReadAheadTarget)))
+        while (_next < planned.Count && !_answersAtOnce && (_opened.Count == 0 || (_opened.Count < Most && _holding < AggregationEngine.ReadAheadTarget)))
         {
-            (ObjectEntry entry, bool rows) = planned[_next++];
-            if (_reached?.Contains(entry.Key) != true)
+            PlannedOpen next = planned[_next++];
+            if (_reached?.Contains(next.Held.Entry.Key) != true)
             {
-                StartLocked(entry, rows);
+                StartLocked(next);
             }
         }
     }
 
-    /// <summary>Starts the open of <paramref name="entry"/> under the gate; false when one is under way already.</summary>
-    private bool StartLocked(ObjectEntry entry, bool rows)
+    /// <summary>Starts the open <paramref name="planned"/> under the gate; false when one is under way already, or the store answers at once.</summary>
+    private bool StartLocked(in PlannedOpen planned)
     {
-        if (_opened.ContainsKey(entry.Key))
+        ObjectEntry entry = planned.Held.Entry;
+        if (_answersAtOnce || _opened.ContainsKey(entry.Key))
         {
             return false;
         }
 
-        long bytes = OpenedBytes(entry, rows ? _wholeBytes : 0);
-        _opened.Add(entry.Key, new Opening(RentAsync(entry, rows), bytes));
-        _holding += bytes;
+        // An object the handle holds open is rented at once whatever its store, and one that comes whole with its open leaves
+        // nothing to read.
+        bool open = _version.HoldsOpen(entry);
+        long whole = planned.Rows ? _wholeBytes : 0;
+        Opening opening = new Opening(_begun++, OpenedBytes(entry, whole));
+        _holding += opening.Bytes;
+        _opened.Add(entry.Key, opening);
+        bool reads = _first is not null && planned.Reads && entry.Bytes > Math.Max(whole, TailBytes) && (!open || _held < MostHeld);
+        opening.Lease = RentAsync(planned, reads ? opening : null, open);
+        _answersAtOnce = !_alwaysWaits && !open && opening.Lease.IsCompletedSuccessfully;
         return true;
     }
 
-    /// <summary>The rent of <paramref name="entry"/>: one the handle answers at once takes no task of its own, nor counts in flight.</summary>
-    private Task<ObjectLease> RentAsync(ObjectEntry entry, bool rows)
+    /// <summary>
+    /// The objects open already, one after the other, found to have nothing left to read before the opener looks at no other:
+    /// a question asked again finds all it reads in the cache, and looking costs what planning the object's scan does.
+    /// </summary>
+    private const int MostHeld = 2;
+
+    /// <summary>The bytes an open reads of the end of an object, and no more of one it is not worth reading whole.</summary>
+    private const long TailBytes = 1L << 16;
+
+    /// <summary>
+    /// The rent of <paramref name="planned"/>, then its first reads when <paramref name="reads"/> is its opening: one the
+    /// handle answers at once takes no task of its own, nor counts in flight.
+    /// </summary>
+    private Task<ObjectLease> RentAsync(in PlannedOpen planned, Opening? reads, bool open)
     {
-        ValueTask<ObjectLease> renting = _version.RentAsync(entry, _cancellationToken, rows);
-        return renting.IsCompleted ? renting.AsTask() : InFlightAsync(renting);
+        ValueTask<ObjectLease> renting = _version.RentAsync(planned.Held.Entry, _cancellationToken, planned.Rows);
+        return reads is not null ? ReadAheadAsync(renting, planned.Held, reads, open) : renting.IsCompleted ? renting.AsTask() : InFlightAsync(renting);
+    }
+
+    /// <summary>
+    /// The lease <paramref name="renting"/> gives, once the first reads the question makes of the object are in the session's
+    /// cache; what fails of them the reader of the object meets, and waits for.
+    /// </summary>
+    private async Task<ObjectLease> ReadAheadAsync(ValueTask<ObjectLease> renting, PositionedObject held, Opening opening, bool open)
+    {
+        ObjectLease lease = await (renting.IsCompleted ? renting.AsTask() : InFlightAsync(renting)).ConfigureAwait(false);
+        FirstReads? reads = null;
+        try
+        {
+            reads = await _first!(held, lease, _cancellationToken).ConfigureAwait(false);
+            if (open)
+            {
+                Volatile.Write(ref _held, reads is null ? Volatile.Read(ref _held) + 1 : 0);
+            }
+
+            if (reads is not null && await RoomAsync(opening, reads.Bytes).ConfigureAwait(false))
+            {
+                await reads.ReadAsync(_cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (Exception failure)
+        {
+            if (!_cancellationToken.IsCancellationRequested)
+            {
+                VortexTelemetry.LetGo(failure, "dataset.read_ahead");
+            }
+        }
+        finally
+        {
+            reads?.Dispose();
+        }
+
+        return lease;
+    }
+
+    /// <summary>
+    /// Whether the first reads of <paramref name="opening"/>, of <paramref name="bytes"/>, are to be made, once what the opens
+    /// hold leaves them room or a reader comes to the object; false for one given back.
+    /// </summary>
+    private ValueTask<bool> RoomAsync(Opening opening, long bytes)
+    {
+        lock (_gate)
+        {
+            if (_ended || opening.GivenBack)
+            {
+                return new ValueTask<bool>(false);
+            }
+
+            if (opening.Taken)
+            {
+                return new ValueTask<bool>(true);
+            }
+
+            opening.Reads = bytes;
+            opening.Room = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int at = _waiting.Count;
+            while (at > 0 && _waiting[at - 1].Order > opening.Order)
+            {
+                at--;
+            }
+
+            _waiting.Insert(at, opening);
+            GrantLocked();
+            return new ValueTask<bool>(opening.Room.Task);
+        }
+    }
+
+    /// <summary>Grants the first reads that wait, the first object's first, while there is room: one at least while none is held.</summary>
+    private void GrantLocked()
+    {
+        int granted = 0;
+        for (; granted < _waiting.Count && (_reading == 0 || _reading + _waiting[granted].Reads <= AggregationEngine.ReadAheadTarget); granted++)
+        {
+            Opening next = _waiting[granted];
+            _reading += next.Reads;
+            next.Granted = true;
+            next.Room!.TrySetResult(true);
+        }
+
+        _waiting.RemoveRange(0, granted);
+    }
+
+    /// <summary>
+    /// What <paramref name="opened"/> held, let go under the gate, by a reader that <paramref name="taken"/> took it or as nobody
+    /// did: its first reads that wait for room go at once for the reader, and never otherwise, and what follows has its room.
+    /// </summary>
+    private void LetGoLocked(Opening opened, bool taken)
+    {
+        _holding -= opened.Bytes;
+        _reading -= opened.Granted ? opened.Reads : 0;
+        opened.Taken = taken;
+        opened.GivenBack = !taken;
+        if (_waiting.Remove(opened))
+        {
+            opened.Room!.TrySetResult(taken);
+        }
+
+        GrantLocked();
+        PumpLocked();
     }
 
     /// <summary>A rent on its way to the store, counted in flight until it ends.</summary>
@@ -292,9 +453,35 @@ internal sealed class ObjectOpener : IAsyncDisposable
     /// reads it whole (<paramref name="wholeBytes"/>), and its footer parsed (<see cref="ObjectCache.ParsedPerFooterByte"/>).
     /// </summary>
     private static long OpenedBytes(ObjectEntry entry, long wholeBytes) =>
-        (entry.Bytes <= wholeBytes ? entry.Bytes : Math.Min(entry.Bytes, 1L << 16))
+        (entry.Bytes <= wholeBytes ? entry.Bytes : Math.Min(entry.Bytes, TailBytes))
         + (ObjectCache.ParsedPerFooterByte * Math.Min(entry.Bytes, entry.FooterBytes > 0 ? entry.FooterBytes : 16L << 10));
 
-    /// <summary>An open under way or done, and what it holds.</summary>
-    private sealed record Opening(Task<ObjectLease> Lease, long Bytes);
+    /// <summary>An open under way or done, the <paramref name="order"/>-th begun, and what it holds.</summary>
+    private sealed class Opening(int order, long bytes)
+    {
+        internal int Order => order;
+
+        internal Task<ObjectLease> Lease { get; set; } = null!;
+
+        internal long Bytes => bytes;
+
+        /// <summary>The bytes of its first reads, once known, and what they wait for until they are to be made, or not.</summary>
+        internal long Reads { get; set; }
+
+        internal TaskCompletionSource<bool>? Room { get; set; }
+
+        /// <summary>Whether its first reads were given room while no reader had come.</summary>
+        internal bool Granted { get; set; }
+
+        /// <summary>Whether a reader took the lease over, or it was given back.</summary>
+        internal bool Taken { get; set; }
+
+        internal bool GivenBack { get; set; }
+    }
 }
+
+/// <summary>An open to come (<see cref="ObjectOpener.Plan"/>).</summary>
+/// <param name="Held">The object.</param>
+/// <param name="Rows">Whether its rows are read, which has an open read a small object whole.</param>
+/// <param name="Reads">Whether the first reads the question makes of it are made as part of its open.</param>
+internal readonly record struct PlannedOpen(PositionedObject Held, bool Rows, bool Reads);

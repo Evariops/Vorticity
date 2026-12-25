@@ -28,6 +28,7 @@ internal sealed class CompositeKeys : GroupKeys
 
     private readonly ColumnShape[] _parts;
     private readonly ByteKeyTable _table;
+    private readonly ScratchBlock<long>[] _shorts;
     private readonly ScratchBlock<Int128>[] _decimals;
     private readonly ScratchBlock<Int256>[] _wides;
     private readonly ScratchBlock<ulong>[] _bits;
@@ -49,6 +50,7 @@ internal sealed class CompositeKeys : GroupKeys
     {
         _parts = parts;
         _table = new ByteKeyTable(account);
+        _shorts = new ScratchBlock<long>[parts.Length];
         _decimals = new ScratchBlock<Int128>[parts.Length];
         _wides = new ScratchBlock<Int256>[parts.Length];
         _bits = new ScratchBlock<ulong>[parts.Length];
@@ -148,6 +150,7 @@ internal sealed class CompositeKeys : GroupKeys
         Scratch.Return(ref _cursors);
         for (int i = 0; i < _parts.Length; i++)
         {
+            Scratch.Return(ref _shorts[i]);
             Scratch.Return(ref _decimals[i]);
             Scratch.Return(ref _wides[i]);
             Scratch.Return(ref _bits[i]);
@@ -462,6 +465,14 @@ internal sealed class CompositeKeys : GroupKeys
                 return;
             }
 
+            case StorageKind.ShortDecimal:
+            {
+                ReadOnlySpan<long> values = FixedReader.Values(arena, node, StorageKind.ShortDecimal, ref _shorts[index], out ReadOnlySpan<ulong> validity);
+                _widened[index] = Overlaps(MemoryMarshal.AsBytes(values), MemoryMarshal.AsBytes(_shorts[index].AsSpan()));
+                _uniform[index] = validity.IsEmpty ? 1 + sizeof(long) : 0;
+                return;
+            }
+
             case StorageKind.Decimal:
             {
                 ReadOnlySpan<Int128> values = FixedReader.Values(arena, node, StorageKind.Decimal, ref _decimals[index], out ReadOnlySpan<ulong> validity);
@@ -509,6 +520,15 @@ internal sealed class CompositeKeys : GroupKeys
             {
                 BytesBlock block = BytesBlock.Canonical(arena, node, out ReadOnlySpan<ulong> validity);
                 return new Part(StorageKind.Bytes, validity) { Bytes = block };
+            }
+
+            case StorageKind.ShortDecimal:
+            {
+                int canonical = EncodedForms.Canonical(arena, node);
+                ReadOnlySpan<long> values = _widened[index]
+                    ? _shorts[index].AsSpan(0, arena.RecordRef(canonical).Length)
+                    : FixedReader.Values(arena, node, StorageKind.ShortDecimal, ref _shorts[index], out _);
+                return new Part(StorageKind.ShortDecimal, ArenaWords.Validity(arena, canonical)) { Fixed = MemoryMarshal.AsBytes(values), Width = sizeof(long) };
             }
 
             case StorageKind.Decimal:

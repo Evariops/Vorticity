@@ -199,7 +199,7 @@ internal sealed class PartMerge : PartSource
         // The part's table reserved before it is built, twice what its groups cost the lanes: a
         // doubling's room, as a lane's table keeps.
         long ahead = 2L * reserve * _perGroup;
-        if (!_memory.TryGrow(ahead))
+        if (!_memory.TryGrowNeeded(ahead))
         {
             throw _memory.Exceeded("merge of a group by", reserve, ahead);
         }
@@ -265,7 +265,7 @@ internal sealed class PartMerge : PartSource
             built = keys.Footprint + AggregateSlot.FootprintOf(slots);
             _memory.Measure(built);
             long more = (2 * built) - ahead;
-            if (more > 0 && !_memory.TryGrow(more))
+            if (more > 0 && !_memory.TryGrowNeeded(more))
             {
                 throw _memory.Exceeded("merge of a group by", keys.Count, more);
             }
@@ -339,6 +339,19 @@ internal sealed class SpanMerge : PartSource
     }
 
     internal override int Parts { get; }
+
+    /// <summary>
+    /// The <paramref name="tables"/> that number one span whole, when any other met few rows, whose groups the first of them
+    /// then takes one by one; null when none does, or another table holds more. One lane that started late, or for which the
+    /// session had none left, had the lanes' merge wait for every span and go over the first's again.
+    /// </summary>
+    internal static AggregationPartition[]? Of(AggregationPartition[] tables)
+    {
+        AggregationPartition[] whole = Array.TrueForAll(tables, static table => table.HoldsSpan)
+            ? tables
+            : Array.FindAll(tables, static table => table.HoldsSpan);
+        return whole.Length > 0 && Takes(whole) && Array.TrueForAll(tables, static table => table.HoldsSpan || table.MetFewRows) ? whole : null;
+    }
 
     /// <summary>Whether <paramref name="tables"/> all number one span whole.</summary>
     internal static bool Takes(AggregationPartition[] tables)

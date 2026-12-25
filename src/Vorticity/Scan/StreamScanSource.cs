@@ -523,15 +523,19 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
             long start = batch.StartRow;
             CanonicalArena arena = batch.Arena;
             int root = batch.RootIndex;
-            Scratch.Grow(ref _states, rows);
-            Span<byte> states = _states.AsSpan(0, rows);
-            if (_filter is null)
+            Span<byte> states = _inner is IFilteredBatches filtered ? filtered.Truths : default;
+            if (states.IsEmpty)
             {
-                states.Fill(Trilean.True);
-            }
-            else
-            {
-                _filter.Evaluate(arena, root, rows, states);
+                Scratch.Grow(ref _states, rows);
+                states = _states.AsSpan(0, rows);
+                if (_filter is null)
+                {
+                    states.Fill(Trilean.True);
+                }
+                else
+                {
+                    _filter.Evaluate(arena, root, rows, states);
+                }
             }
 
             if (_spec.Rows is { } range)
@@ -623,4 +627,17 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
             }
         }
     }
+}
+
+/// <summary>
+/// A stream of batches whose source judged the scan's filter as it read them, to spare the columns past the filter's where it
+/// keeps no row.
+/// </summary>
+internal interface IFilteredBatches
+{
+    /// <summary>
+    /// The filter's truth for each row of the current batch, the reader's to change until it asks for the next batch; empty
+    /// when the source did not judge it, and the reader evaluates the filter.
+    /// </summary>
+    Span<byte> Truths { get; }
 }

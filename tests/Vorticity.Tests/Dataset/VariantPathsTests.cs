@@ -247,6 +247,31 @@ public sealed partial class VariantPathsTests
         }
     }
 
+    /// <summary>
+    /// What an object's paths wait for is asked ahead of its turn on a session of one lane, its directory where that settles
+    /// it and its open where not: read in turn, one object's reads each waited for the object before.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TheReadsOfSeveralObjectsGoSideBySideOnOneLane(bool whole)
+    {
+        await using MemoryObjectStore inner = new MemoryObjectStore();
+        List<Event> rows;
+        await using (VortexDataset writing = await CreateAsync(inner))
+        {
+            rows = await FillAsync(writing, new Random(29), deletes: false);
+            Assert.InRange(await writing.ScanBuilder().ObjectsAsync(Ct).CountAsync(Ct), 3, 12);
+        }
+
+        InFlightStore store = new InFlightStore(inner);
+        await using VortexSession alone = VortexSession.Create(static options => options.MaxDegreeOfParallelism = 1);
+        await using VortexDataset dataset = await VortexDataset.OpenAsync(store, new DatasetOptions { Session = alone }, Ct);
+        VariantPaths found = await Scan(dataset, whole ? null : r => r.Source == 2).PathsAsync(r => r.Attributes, new PathsOptions { Exact = true }, Ct);
+        Assert.Equal(Sorted(Truth(rows.Where(r => whole || r.Source == 2), r => r.Attributes)), Sorted(found.ToDictionary(Key, path => path.Rows)));
+        Assert.True(store.MostInFlight > 1, $"{store.MostInFlight} reads of objects in flight at most.");
+    }
+
     /// <summary>The requests <paramref name="question"/> makes of a handle opened cold on <paramref name="store"/>, its open aside.</summary>
     private static async Task<long> ColdAsync(CountingObjectStore store, Func<VortexDataset, Task<long>> question)
     {

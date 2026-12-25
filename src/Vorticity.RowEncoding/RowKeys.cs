@@ -92,6 +92,28 @@ public sealed class RowKeys : IEncodedKeys
     public int Compare(int left, int right) => Row(left).SequenceCompareTo(Row(right));
 
     /// <summary>
+    /// Whether the rows come in ascending key order already, as rows written in the order of their time do: read until the
+    /// first that does not, which in rows that come in no order is among the first few.
+    /// </summary>
+    internal bool IsAscending()
+    {
+        KeyLead before = _rowCount == 0 ? default : Lead(0);
+        for (int row = 1; row < _rowCount; row++)
+        {
+            KeyLead lead = Lead(row);
+            int order = KeyLead.Compare(before, lead);
+            if (order > 0 || (order == 0 && Compare(row - 1, row) > 0))
+            {
+                return false;
+            }
+
+            before = lead;
+        }
+
+        return true;
+    }
+
+    /// <summary>
     /// Sorts <paramref name="indices"/> into ascending key order, which by construction is the
     /// tuple order the columns and their <see cref="RowSortField"/>s describe.
     /// </summary>
@@ -115,8 +137,9 @@ public sealed class RowKeys : IEncodedKeys
     /// <remarks>
     /// By eight bytes at a time: each row's next eight bytes read as a big-endian number, zeros past its end, and the rows
     /// sorted by them with a stable radix sort, which skips the digits no row changes; then each run of rows that share
-    /// those bytes and go on past them sorted by the next eight. A run of a few rows is sorted by comparison, its rows'
-    /// bytes from there on, then their places. A key shared by many rows costs a pass a level, not a comparison a row.
+    /// those bytes and go on past them sorted by the next eight that not all of them share. A run of a few rows is sorted by
+    /// comparison, its rows' bytes from there on, then their places. A key shared by many rows costs a pass, not a
+    /// comparison a row.
     /// </remarks>
     internal void SortStable(Span<int> indices)
     {
@@ -158,6 +181,7 @@ public sealed class RowKeys : IEncodedKeys
     {
         ReadOnlySpan<int> offsets = _offsets;
         ReadOnlySpan<int> sizes = _sizes;
+        at += Shared(indices, elements, at);
         for (int i = 0; i < indices.Length; i++)
         {
             prefixes[i] = Prefix(elements, offsets[indices[i]], sizes[indices[i]], at);
@@ -197,6 +221,29 @@ public sealed class RowKeys : IEncodedKeys
                 Compared(run, elements, at);
             }
         }
+    }
+
+    /// <summary>
+    /// The bytes from <paramref name="at"/> on that the keys of every row of <paramref name="run"/> share, none of which
+    /// orders them; 0 for fewer than eight.
+    /// </summary>
+    /// <remarks>
+    /// A text is a key of blocks of 32 bytes padded with zeros, so rows of one text share its padding and what follows it:
+    /// passed over eight bytes at a time, a key of two texts and an instant took ten levels to reach the instant, each a
+    /// read of every row's key. The first row that shares less than a level ends it, so that keys which differ pay for two.
+    /// </remarks>
+    private int Shared(ReadOnlySpan<int> run, ReadOnlySpan<byte> elements, int at)
+    {
+        ReadOnlySpan<int> offsets = _offsets;
+        ReadOnlySpan<int> sizes = _sizes;
+        ReadOnlySpan<byte> shared = elements.Slice(offsets[run[0]] + at, sizes[run[0]] - at);
+        for (int i = 1; i < run.Length && shared.Length >= sizeof(ulong); i++)
+        {
+            int row = run[i];
+            shared = shared[..shared.CommonPrefixLength(elements.Slice(offsets[row] + at, sizes[row] - at))];
+        }
+
+        return shared.Length >= sizeof(ulong) ? shared.Length : 0;
     }
 
     /// <summary>Whether the rows of <paramref name="run"/> hold keys of one size.</summary>

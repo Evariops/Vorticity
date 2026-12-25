@@ -104,6 +104,32 @@ public sealed partial class DirectGroupKeysTests
         Assert.Equal(5, keys.NullGroup());
     }
 
+    // A span of ten pages numbered whole, then its unmet values dropped while rows still come, as a lane that keeps its table
+    // under pressure does: its pages given back start where they did before, and are read from there until made again. The
+    // values kept are found under their ranks, the others numbered as they come.
+    [Fact]
+    public void ASpanNumberedWholeIsFollowedByPagesMadeAgain()
+    {
+        const int Span = 40_000;
+        FixedKeys<int> keys = new FixedKeys<int>(Shape(VortexType.Int32), sorted: false, new KeyBounds(0, Span - 1), probeAhead: 0);
+        int[] odd = [.. Enumerable.Range(0, Span / 2).Select(i => (2 * i) + 1)];
+        new Random(3).Shuffle(odd);
+        AssertGroupedAs(keys, odd, [.. Enumerable.Range(0, odd.Length)]);
+
+        // Met once more, so that the next rows are looked for in the pages before they are taken for new values.
+        AssertGroupedAs(keys, odd, [.. Enumerable.Range(0, odd.Length)]);
+        Assert.True(keys.TryNumberDense(out Block<int> numbers));
+        Blocks.Return(numbers);
+        Block<int> met = keys.Met(out int count);
+        keys.Keep(met.AsSpan(0, count));
+        Blocks.Return(met);
+        Assert.Equal(odd.Length, keys.Count);
+
+        AssertGroupedAs(keys, odd, [.. odd.Select(value => value / 2)]);
+        int[] even = [.. Enumerable.Range(0, Span / 2).Select(i => 2 * i)];
+        AssertGroupedAs(keys, even, [.. Enumerable.Range(odd.Length, even.Length)]);
+    }
+
     // Two lanes that number one span whole, each with a null and a value past the bounds: the second's groups past the span are
     // found in the first's by their keys, its values are met there under the same numbers, a run of words at a time, and the
     // groups kept are those either lane met.
@@ -148,7 +174,9 @@ public sealed partial class DirectGroupKeysTests
     // 600 000 rows over a span of 300 000 values, a null in seventeen among them, on lanes that each number the span whole: the
     // groups merged number by number, delivered by runs of the span as they are merged, or whole under an order, are those
     // of one lane that hashes nothing either and numbers them as they come; under a filter on the groups too, and with a
-    // reader that leaves after its first batch. What the query held of its budget is given back each time.
+    // reader that leaves after its first batch. What the query held of its budget is given back each time. Some lanes are held
+    // by other work, their partitions left without a row; and of seven lanes, those that start late meet too few rows to number
+    // the span, and bring their groups to the others'.
     [Fact]
     public async Task LanesThatNumberOneSpanWholeAnswerAsOneThatDoesNot()
     {
@@ -164,7 +192,7 @@ public sealed partial class DirectGroupKeysTests
         {
             QueryMemoryBudget budget = new QueryMemoryBudget(1L << 30);
             Dictionary<string, List<DenseTotal>> expected = [];
-            foreach (int degree in (int[])[1, 2, 4])
+            foreach ((int degree, int taken) in ((int, int)[])[(1, 0), (2, 0), (4, 0), (4, 1), (4, 2), (4, 4), (7, 0)])
             {
                 await using VortexSession session = VortexSession.Create(options =>
                 {
@@ -172,6 +200,12 @@ public sealed partial class DirectGroupKeysTests
                     options.MemoryBudget = budget;
                 });
                 await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+                List<long> held = [];
+                while (held.Count < taken && session.Lanes.TryEnter(out long entered))
+                {
+                    held.Add(entered);
+                }
+
                 foreach (bool whole in degree == 1 ? (bool[])[false, true] : [true])
                 {
                     foreach (string shape in (string[])["any", "kept", "by key", "by key down", "by sum"])
@@ -189,7 +223,9 @@ public sealed partial class DirectGroupKeysTests
                         AggregationPartition[] lanes = [];
                         totals.Plan.Watch = partitions => lanes = partitions;
                         List<DenseTotal> read = await ListAsync(totals.As<DenseTotal>());
-                        Assert.Equal(whole, Array.Exists(lanes, lane => lane.NumberedDense));
+
+                        // Seven lanes may each meet too few rows to number the span.
+                        Assert.True(degree == 7 || whole == Array.Exists(lanes, lane => lane.NumberedDense));
                         Assert.Equal(0, budget.ReservedBytes);
                         if (!shape.StartsWith("by", StringComparison.Ordinal))
                         {
@@ -212,6 +248,7 @@ public sealed partial class DirectGroupKeysTests
                     break;
                 }
 
+                held.ForEach(session.Lanes.Exit);
                 Assert.Equal(0, budget.ReservedBytes);
             }
 
@@ -228,6 +265,52 @@ public sealed partial class DirectGroupKeysTests
 
         static Vorticity.Aggregation Ordered(OrderedGroupedScan<DenseReading, Sym<int?>> groups) =>
             groups.Select(g => (g.Key, g.Count(), g.Sum(r => r.Value), g.Min(r => r.Value), g.Max(r => r.Price), g.Average(r => r.Price)));
+    }
+
+    // Lanes that number one span whole, a value in five on no row, and the query turned to the core as the first of them runs
+    // out of rows: the others end while those that did are merged, and none brings the values no row met. Asked thirty times,
+    // the lanes ending in another order each: about half of them held such values when a lane was merged as it ended. And a
+    // lane told ended holds the groups of its rows no more: the one that merges it gives back all it holds.
+    [Fact]
+    public async Task LanesThatEndWhileOthersAreMergedBringOnlyTheValuesMet()
+    {
+        Random random = new Random(12);
+        DenseReading[] rows = new DenseReading[600_000];
+        for (int i = 0; i < rows.Length; i++)
+        {
+            int key = random.Next(60_000);
+            rows[i] = new DenseReading(key % 5 == 3 ? key - 1 : key, 0, random.Next(-1_000, 1_000), random.NextDouble());
+        }
+
+        string path = await WriteAsync(rows);
+        try
+        {
+            SparseTotal[] expected = [.. rows.GroupBy(r => r.Dense).Select(g => new SparseTotal(g.Key, g.Count(), g.Sum(r => r.Value))).OrderBy(t => t.Sparse)];
+            await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = 4);
+            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+            for (int round = 0; round < 30; round++)
+            {
+                Vorticity.Aggregation totals = file.Scan<DenseReading>().GroupBy(r => r.Dense).Select(g => (g.Key, g.Count(), g.Sum(r => r.Value)));
+                totals.Plan.Core = false;
+                totals.Plan.CoreUnderPressure = true;
+                bool held = false;
+                totals.Plan.WatchEnd = lane =>
+                {
+                    // Asked for, the core is made, and the lanes that end from then on merge their tables, this one's first.
+                    _ = lane.Pressure!.Core;
+                    if (lane.HoldsRowGroups)
+                    {
+                        Volatile.Write(ref held, true);
+                    }
+                };
+                Assert.Equal(expected, (await ListAsync(totals.As<SparseTotal>())).OrderBy(t => t.Sparse));
+                Assert.False(held);
+            }
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
     }
 
     // 400 000 rows over a span of 300 000 values, past the private cache, a null in seventeen among them: a lane alone numbers

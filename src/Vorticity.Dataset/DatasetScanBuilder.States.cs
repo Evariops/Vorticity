@@ -259,7 +259,7 @@ internal sealed partial class DatasetScanBuilder
             return false;
         }
 
-        await foreach (PositionedObject held in _version.WalkAsync(Pruner(), _from, _to, null, cancellationToken).ConfigureAwait(false))
+        await foreach (PositionedObject held in PlacedObjectsAsync(null, cancellationToken).ConfigureAwait(false))
         {
             if (GranuleAnswer()?.Exclusion is not null)
             {
@@ -304,10 +304,10 @@ internal sealed partial class DatasetScanBuilder
         CanonicalArena arena = new CanonicalArena(answer.Nodes, _account ?? QueryMemoryBudget.Process.Account);
 
         // The objects that read their rows next, opened ahead by the scan's opener, so that each one's open is not a round trip
-        // after the reads of the one before; the parts that read their rows take over their leases. A scan of one unit, a
-        // lane's piece, opens nothing ahead: its question's opener did. Eight at most were opened ahead and left in the
+        // after the reads of the one before; the parts that read their rows take over their leases. A scan of one unit opens
+        // nothing ahead, nor does a lane's piece whose question's opener did. Eight at most were opened ahead and left in the
         // handle's cache, one round trip of eight opens for every eight objects.
-        ObjectOpener? opener = units.Count > 1 && _opener is null && MayOpenAhead
+        ObjectOpener? opener = units.Count > 1 && _opener is null && _question?.Opener is null && MayOpenAhead
             ? ObjectOpener.Start(_dataset, _version, _memory, _counters, stopped.Token)
             : null;
         _opener ??= opener;
@@ -348,7 +348,7 @@ internal sealed partial class DatasetScanBuilder
                     if (next.Run is null && next.Chosen.Path is AnswerPath.Rows or AnswerPath.Zones && !ThroughMemo(next.Held, _variantKeys)
                         && !_version.HoldsOpen(next.Held.Entry))
                     {
-                        opener.Open(next.Held.Entry, rows: next.Chosen.Path is AnswerPath.Rows);
+                        opener.Open(next.Held, rows: next.Chosen.Path is AnswerPath.Rows);
                     }
                 }
 
@@ -473,9 +473,10 @@ internal sealed partial class DatasetScanBuilder
                         continue;
                     }
 
+                    PositionedObject[] itself = unsettled.Count > 0 ? [held] : [];
                     foreach (RowRange range in unsettled)
                     {
-                        DatasetScanBuilder part = Part(_filter, held.FirstRow + range.Start, held.FirstRow + range.End);
+                        DatasetScanBuilder part = Part(_filter, held.FirstRow + range.Start, held.FirstRow + range.End, itself);
                         await foreach (RecordBatch batch in part.ExecuteAsync(cancellationToken).ConfigureAwait(false))
                         {
                             yield return batch;
@@ -496,7 +497,13 @@ internal sealed partial class DatasetScanBuilder
                 }
 
                 PositionedObject end = units[last].Held;
-                DatasetScanBuilder rowsPart = Part(_filter, Math.Max(_from, held.FirstRow), Math.Min(_to, end.FirstRow + end.Entry.Rows));
+                PositionedObject[] followed = new PositionedObject[last - o + 1];
+                for (int u = 0; u < followed.Length; u++)
+                {
+                    followed[u] = units[o + u].Held;
+                }
+
+                DatasetScanBuilder rowsPart = Part(_filter, Math.Max(_from, held.FirstRow), Math.Min(_to, end.FirstRow + end.Entry.Rows), followed);
                 await foreach (RecordBatch batch in rowsPart.ExecuteAsync(cancellationToken).ConfigureAwait(false))
                 {
                     yield return batch;
@@ -618,7 +625,7 @@ internal sealed partial class DatasetScanBuilder
             }
         }
 
-        DatasetScanBuilder part = Part(_filter, held.FirstRow + unsettled[0].Start, held.FirstRow + unsettled[^1].End);
+        DatasetScanBuilder part = Part(_filter, held.FirstRow + unsettled[0].Start, held.FirstRow + unsettled[^1].End, new[] { held });
         part._settles = null;
         part._unsettled = (held.Entry.Uid, granules);
         return part;

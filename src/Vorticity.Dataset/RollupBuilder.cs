@@ -44,7 +44,7 @@ internal sealed class RollupBuilder
     /// <param name="rank">Its rank: 1 over objects.</param>
     /// <param name="key">The dataset's sort key.</param>
     /// <param name="values">The dataset's partition value, or null for none, which keeps no buckets.</param>
-    /// <param name="maxBuckets">The most partition values kept apart.</param>
+    /// <param name="maxBuckets">The most partition values kept apart; 1 for a run of one, whose totals are its value's.</param>
     internal RollupBuilder(int level, int rank, DatasetKey key, ValueCut? values, int maxBuckets = MaxBuckets)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(rank, 1);
@@ -78,7 +78,10 @@ internal sealed class RollupBuilder
             ColumnSums sums = SumsOf(field);
             sums.Totals.Add(columnCounts, sketches);
             sums.Children++;
-            bucket?.MergeOf(field).Add(columnCounts, sketches);
+            if (Apart && bucket is not null)
+            {
+                bucket.MergeOf(field).Add(columnCounts, sketches);
+            }
         }
     }
 
@@ -122,6 +125,11 @@ internal sealed class RollupBuilder
             ColumnSums sums = SumsOf(field);
             sums.Totals.Add(totals, sketches);
             sums.Children++;
+            if (!Apart)
+            {
+                continue;
+            }
+
             if (buckets.Length == 1 && buckets[0] is { } single)
             {
                 single.MergeOf(field).Add(totals, sketches);
@@ -356,6 +364,12 @@ internal sealed class RollupBuilder
         bucket.Rows += rows;
         return bucket;
     }
+
+    /// <summary>
+    /// Whether the counts of each partition value are merged apart as well as in the totals: not for a run of one value, nor
+    /// once the run holds more than the rollup keeps, or a child of none.
+    /// </summary>
+    private bool Apart => _maxBuckets > 1 && !_unbucketed && _buckets.Count <= _maxBuckets;
 
     private BucketSums? Unbucketed()
     {

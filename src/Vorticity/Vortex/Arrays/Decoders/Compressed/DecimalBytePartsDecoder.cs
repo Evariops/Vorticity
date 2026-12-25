@@ -68,7 +68,7 @@ internal sealed class DecimalBytePartsDecoder : ArrayDecoder
     public override int Decode(ArrayDecodeContext context, in ArrayNode node, DType dtype, int length)
     {
         ArgumentNullException.ThrowIfNull(context);
-        return Core(context, in node, dtype, length, 0, length);
+        return Core(context, in node, dtype, length, 0, length, [], ChildRows.Whole);
     }
 
     /// <inheritdoc/>
@@ -78,25 +78,60 @@ internal sealed class DecimalBytePartsDecoder : ArrayDecoder
         return node.ChildCount == 1 && context.ChildDecodesRange(in node, 0);
     }
 
+    /// <summary>The part's answer: its values are the array's, relabelled.</summary>
+    /// <inheritdoc/>
+    public override bool MaterializesNothing(ArrayDecodeContext context, in ArrayNode node, DType dtype)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        return context.ChildMaterializesNothing(in node, 0, PartType(context, in node, dtype));
+    }
+
     /// <summary>The part's range, relabelled: the unscaled values of the range's rows.</summary>
     /// <inheritdoc/>
     public override int DecodeRange(
         ArrayDecodeContext context, in ArrayNode node, DType dtype, int length, int start, int count)
     {
         ArgumentNullException.ThrowIfNull(context);
-        return Core(context, in node, dtype, length, start, count);
+        return Core(context, in node, dtype, length, start, count, [], ChildRows.Range);
     }
 
-    private static int Core(ArrayDecodeContext context, in ArrayNode node, DType dtype, int length, int start, int count)
-    {
-        PType msp = Part(in node, dtype);
+    /// <inheritdoc/>
+    public override bool SelectsWithoutFullDecode => true;
 
-        // The child is typed with the array's own nullability, and its validity becomes the whole
-        // array's.
-        DType childType = context.Types.Primitive(msp, dtype.Nullability);
-        int childIndex = CanonicalSupport.ExpandIfConstant(context, start == 0 && count == length
-            ? context.DecodeChild(in node, 0, childType, length)
-            : context.DecodeChildRange(in node, 0, childType, length, start, count));
+    /// <summary>The part's answer.</summary>
+    /// <inheritdoc/>
+    public override bool SelectsWithoutFullDecodeOf(ArrayDecodeContext context, in ArrayNode node, DType dtype)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        return context.ChildSelectsWithoutFullDecode(in node, 0, PartType(context, in node, dtype));
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>What a row costs is the part's to say, as a struct's is its fields'.</remarks>
+    public override bool SelectsByRow => false;
+
+    /// <summary>The part's wanted rows, relabelled.</summary>
+    /// <inheritdoc/>
+    public override int DecodeSelected(
+        ArrayDecodeContext context, in ArrayNode node, DType dtype, int length, ReadOnlySpan<int> wanted)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        return Core(context, in node, dtype, length, 0, wanted.Length, wanted, ChildRows.Selected);
+    }
+
+    // The child is typed with the array's own nullability, and its validity becomes the whole
+    // array's.
+    private static DType PartType(ArrayDecodeContext context, in ArrayNode node, DType dtype) =>
+        context.Types.Primitive(Part(in node, dtype), dtype.Nullability);
+
+    private static int Core(
+        ArrayDecodeContext context, in ArrayNode node, DType dtype, int length, int start, int count,
+        ReadOnlySpan<int> wanted, ChildRows rows)
+    {
+        DType childType = PartType(context, in node, dtype);
+        PType msp = childType.PType;
+        int childIndex = CanonicalSupport.ExpandIfConstant(
+            context, context.DecodeChildRows(in node, 0, childType, length, start, count, wanted, rows));
         length = count;
         CanonicalNode child = context.Canonical.GetNode(childIndex);
 

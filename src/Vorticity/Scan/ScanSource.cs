@@ -103,9 +103,10 @@ internal sealed record ScanSpec
     /// <summary>
     /// The splits a scan of one lane reads ahead while it decodes one, over a source whose read is a
     /// round trip, 0 for none: an aggregation's lanes, which decode nothing ahead and read every split they
-    /// are given, so that no read ahead is wasted, as many as their admission reserved.
+    /// are given, so that no read ahead is wasted, as many as their admission reserved. Null for a scan no admission granted
+    /// any, a read of rows, whose source decides what it reads ahead itself.
     /// </summary>
-    internal int ReadAhead { get; init; }
+    internal int? ReadAhead { get; init; }
 
     /// <summary>
     /// Whether the consumer reads no row's place, as an aggregation folds values without asking
@@ -225,7 +226,21 @@ internal sealed class FileScanSource : ScanSource, IRowsCapability, IStatisticsC
     public IAsyncEnumerable<RecordBatch> BatchesAsync(ScanSpec spec, ScanCounters metrics) =>
         spec.MatchesNothing ? System.Linq.AsyncEnumerable.Empty<RecordBatch>()
         : Refuted(spec) ? RefusedAsync(spec, metrics)
-        : Builder(spec, metrics).ExecuteAsync();
+        : _file.Source.CostsNoRoundTrip || spec is not { ReadAhead: null, Take: null, OrderPath: null, Handover: null, Options.Prefetch: 1 }
+            ? Builder(spec, metrics).ExecuteAsync()
+            : AheadAsync(spec, metrics);
+
+    /// <summary>The batches of a scan of rows over a store whose read is a round trip, its reads ahead reserved while it reads.</summary>
+    private async IAsyncEnumerable<RecordBatch> AheadAsync(
+        ScanSpec spec, ScanCounters metrics, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        ScanBuilder scan = Builder(spec, metrics);
+        using Aggregating.QueryMemory.Reservation ahead = scan.ReserveReadsAhead(spec.Memory);
+        await foreach (RecordBatch batch in scan.ExecuteAsync().WithCancellation(cancellationToken).ConfigureAwait(false))
+        {
+            yield return batch;
+        }
+    }
 
     /// <summary>The file's rows the pass reads as the ranges of one list; none when its statistics refute the filter.</summary>
     public ValueTask<RowRange[][]?> StrataAsync(ScanSpec pass, long rangeBytes, CancellationToken cancellationToken)
@@ -450,9 +465,9 @@ internal sealed class FileScanSource : ScanSource, IRowsCapability, IStatisticsC
         int degree = options.DegreeOfParallelism > 0 ? options.DegreeOfParallelism : Session.Options.MaxDegreeOfParallelism;
         builder.WithDegreeOfParallelism(Math.Max(degree, 1));
         builder.WithPrefetch(options.Prefetch).WithCompaction(options.Compact).WithEncodings(spec.KeepEncodings, spec.SinkDecodes);
-        if (spec.ReadAhead > 0)
+        if (spec.ReadAhead is > 0 and int ahead)
         {
-            builder.WithReadAhead(spec.ReadAhead);
+            builder.WithReadAhead(ahead);
         }
 
         if (spec.Analysis is { } analysis)

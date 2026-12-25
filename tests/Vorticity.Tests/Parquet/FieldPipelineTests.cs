@@ -11,8 +11,8 @@ using Xunit;
 namespace Vorticity.Tests.Parquet;
 
 /// <summary>
-/// A scan of enough flat fields on several lanes decodes a row group's batches ahead of its read, a
-/// field at a time: the rows are the ones a scan on one lane reads, over row groups and batches that
+/// A scan of enough fields on several lanes decodes a row group's batches ahead of its read, a
+/// field at a time, a nested one like a flat one: the rows are the ones a scan on one lane reads, over row groups and batches that
 /// span pages; a scan stopped while fields decode ahead leaves nothing behind it; and a field that
 /// fails ahead fails the scan at the batch that reaches it.
 /// </summary>
@@ -25,6 +25,13 @@ public sealed partial class FieldPipelineTests : IDisposable
     [VortexRecord]
     public partial record struct Trip(
         long Id, double? Fare, string? Zone, bool? Paid, string Route, decimal Toll, long? Sparse, string Note, int Day);
+
+    [VortexRecord]
+    public partial record struct Stop(string Name, double? Wait);
+
+    [VortexRecord]
+    public partial record struct Tour(
+        long Id, int[] Tags, string Route, Stop[] Stops, double? Fare, string[] Notes, Stop First, int Day, int[][] Grid, bool Paid);
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
@@ -49,6 +56,30 @@ public sealed partial class FieldPipelineTests : IDisposable
             (List<string> ahead, long piped) = await RowsAsync(degree, batchRows);
             Assert.Equal(one, ahead);
             Assert.True(piped > 0, $"No batch was decoded ahead on {degree} lanes.");
+        }
+    }
+
+    [Theory]
+    [InlineData(ParquetCompression.Snappy, DataPageVersion.V2, 1_000)]
+    [InlineData(ParquetCompression.Zstd, DataPageVersion.V1, 1_000)]
+    [InlineData(ParquetCompression.Gzip, DataPageVersion.V1, 6_000)]
+    [InlineData(ParquetCompression.Uncompressed, DataPageVersion.V2, 6_000)]
+    public async Task ReadsNestedFieldsAheadAsOneLaneReadsThem(ParquetCompression compression, DataPageVersion version, int blockRows)
+    {
+        // Pages of a batch and pages of several, whose lists a batch cuts from: what a batch holds of a page it took
+        // whole stays while the fields decode the batches after it.
+        await WriteToursAsync(new ParquetWriteOptions { Compression = compression, DataPageVersion = version, BlockRows = blockRows, RowGroupRows = 12_000 });
+        VortexExpr band = Expr.And(Expr.Ge(Expr.Field("Id"), Expr.Literal(FilterLiteral.From(9_000L))), Expr.Lt(Expr.Field("Id"), Expr.Literal(FilterLiteral.From(14_500L))));
+        foreach (Func<Vorticity.Scan, Vorticity.Scan> shape in (Func<Vorticity.Scan, Vorticity.Scan>[])[scan => scan, scan => scan.Where(band)])
+        {
+            foreach (int batchRows in (int[])[0, 777, 1_000])
+            {
+                (List<string> one, _) = await RowsAsync(1, batchRows, shape);
+                (List<string> ahead, long piped) = await RowsAsync(4, batchRows, shape);
+                Assert.NotEmpty(one);
+                Assert.Equal(one, ahead);
+                Assert.True(piped > 0, "No batch was decoded ahead.");
+            }
         }
     }
 
@@ -164,6 +195,30 @@ public sealed partial class FieldPipelineTests : IDisposable
         }
 
         return (rows, file.Counters.Piped);
+    }
+
+    private async Task WriteToursAsync(ParquetWriteOptions options)
+    {
+        Random random = new(47);
+        Tour[] tours = new Tour[Rows];
+        for (int i = 0; i < Rows; i++)
+        {
+            tours[i] = new Tour(
+                i,
+                [.. Enumerable.Range(0, random.Next(5)).Select(_ => random.Next(1_000))],
+                $"route-{random.Next(300)}",
+                [.. Enumerable.Range(0, i % 401 == 0 ? 60 : random.Next(3)).Select(n => new Stop($"stop {random.Next()} of a tour", n % 4 == 0 ? null : random.NextDouble()))],
+                i % 7 == 0 ? null : random.NextDouble(),
+                [.. Enumerable.Range(0, random.Next(3)).Select(_ => $"label-{random.Next(50)}")],
+                new Stop($"first-{i % 9}", i % 5 == 0 ? null : i),
+                i / 1_000,
+                [.. Enumerable.Range(0, random.Next(3)).Select(_ => Enumerable.Range(0, random.Next(3)).ToArray())],
+                i % 3 == 0);
+        }
+
+        await using ParquetFileWriter writer = VortexSession.Default.CreateParquetWriter<Tour>(_path, options);
+        await writer.WriteAsync<Tour>(tours, Ct);
+        await writer.CompleteAsync(Ct);
     }
 
     private async Task WriteAsync(ParquetWriteOptions options)

@@ -421,10 +421,7 @@ public sealed class DatasetWriter
                 await AcceptAsync(cancellationToken).ConfigureAwait(false);
             }
 
-            foreach (Part part in _parts)
-            {
-                await WritePartAsync(part, cancellationToken).ConfigureAwait(false);
-            }
+            await WritePartsAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -445,6 +442,66 @@ public sealed class DatasetWriter
 
         return _written;
     }
+
+    /// <summary>
+    /// Writes what each partition holds, in their order, each object put while the next is written: one put after the other,
+    /// an append of 24 partitions waited for the store 24 times. The puts not done when one fails are called off.
+    /// </summary>
+    private async ValueTask WritePartsAsync(CancellationToken cancellationToken)
+    {
+        int most = Math.Min(PutsAhead, _dataset.Session.Options.MaxConcurrentReads);
+        Ahead<(byte[] Partition, long Bytes), WrittenObject?> puts =
+            new Ahead<(byte[] Partition, long Bytes), WrittenObject?>(most, "dataset.puts_ahead", cancellationToken);
+        await using (puts.ConfigureAwait(false))
+        {
+            long ahead = 0;
+            foreach (Part part in _parts)
+            {
+                if (await WriteObjectAsync(part, puts.Token).ConfigureAwait(false) is not { } output)
+                {
+                    continue;
+                }
+
+                // One put at least is ahead, whatever its bytes: what the others hold is bounded.
+                long bytes = output.Pending.IsStreamed ? ObjectSegmentSink.DefaultStreamedFromBytes : output.Pending.HeldBytes;
+                try
+                {
+                    while (puts.Count > 0 && (!puts.HasRoom || ahead + bytes > PutAheadBytes))
+                    {
+                        await TakeAsync().ConfigureAwait(false);
+                    }
+                }
+                catch
+                {
+                    // A put before it failed: this one is not begun, and its bytes go back.
+                    await output.Pending.DiscardAsync().ConfigureAwait(false);
+                    throw;
+                }
+
+                puts.Begin((part.Partition, bytes), _dataset.SealAsync(output, output.Writer.RowCount, 0, puts.Token));
+                ahead += bytes;
+            }
+
+            while (puts.Count > 0)
+            {
+                await TakeAsync().ConfigureAwait(false);
+            }
+
+            // Awaits the oldest put, whose object is written then, at its partition's place.
+            async ValueTask TakeAsync()
+            {
+                ((byte[] partition, long bytes), WrittenObject? written) = await puts.NextAsync().ConfigureAwait(false);
+                ahead -= bytes;
+                Wrote(written, partition);
+            }
+        }
+    }
+
+    /// <summary>The objects of an append put at once at most.</summary>
+    private const int PutsAhead = 32;
+
+    /// <summary>The bytes the objects put at once hold at most, but for the first.</summary>
+    private const long PutAheadBytes = 64L << 20;
 
     /// <summary>Gives the rows up: what the partitions hold is dropped, and the objects written stay for vacuum.</summary>
     internal async ValueTask AbandonAsync()
@@ -744,23 +801,45 @@ public sealed class DatasetWriter
         return true;
     }
 
+    /// <summary>Writes the rows a partition holds as one object, puts it, and empties the partition's store.</summary>
+    private async ValueTask WritePartAsync(Part part, CancellationToken cancellationToken)
+    {
+        if (await WriteObjectAsync(part, cancellationToken).ConfigureAwait(false) is { } output)
+        {
+            Wrote(await _dataset.SealAsync(output, output.Writer.RowCount, 0, cancellationToken).ConfigureAwait(false), part.Partition);
+        }
+    }
+
+    /// <summary>Keeps <paramref name="written"/>, an object of <paramref name="partition"/> put.</summary>
+    private void Wrote(WrittenObject? written, byte[] partition)
+    {
+        if (written is { } made)
+        {
+            _written.Add(made);
+            _writtenPartitions.Add(partition);
+        }
+    }
+
     /// <summary>
     /// Writes the rows a partition holds as one object, sorted by the key when the dataset has one, and empties its store:
-    /// the keys encoded over every row, their places sorted, then the rows gathered in that order a batch at a time.
+    /// the keys encoded over every row, their places sorted, then the rows gathered in that order a batch at a time, or taken
+    /// as they lie when they came in it. The object is written and not put yet, its writer released; null when the partition
+    /// holds no row.
     /// </summary>
-    private async ValueTask WritePartAsync(Part part, CancellationToken cancellationToken)
+    private async ValueTask<ObjectOutput?> WriteObjectAsync(Part part, CancellationToken cancellationToken)
     {
         StructStore store = part.Store;
         int rows = store.Committed;
         if (rows == 0)
         {
-            return;
+            return null;
         }
 
         CanonicalArena arena = Arena();
         RowKeys? keys = null;
         Block<int> order = default;
         ObjectOutput? output = null;
+        ObjectOutput completed;
         try
         {
             int root = store.Build(arena, rows);
@@ -778,14 +857,19 @@ public sealed class DatasetWriter
                     all.Dispose();
                 }
 
-                order = Blocks.Rent<int>(_account, rows);
-                Span<int> places = order;
-                for (int i = 0; i < rows; i++)
+                // Rows that come in the key's order keep no order of their own: each batch is a view of the store's, where
+                // it was a copy of every column gathered.
+                if (!keys.IsAscending())
                 {
-                    places[i] = i;
-                }
+                    order = Blocks.Rent<int>(_account, rows);
+                    Span<int> places = order;
+                    for (int i = 0; i < rows; i++)
+                    {
+                        places[i] = i;
+                    }
 
-                keys.SortStable(places);
+                    keys.SortStable(places);
+                }
             }
 
             output = _dataset.StartObjectUnder(
@@ -830,15 +914,12 @@ public sealed class DatasetWriter
 
             // Keyed by its first row's key and bounded by its last's; placed in its partition once the draft is committed,
             // when the dataset has no key (FinishAsync).
-            ObjectOutput completed = output;
+            completed = output;
             output = null;
-            completed.Keys = keys is null ? null : (keys.Row(order[0]).ToArray(), keys.Row(order[rows - 1]).ToArray());
+            OrderedRows ordered = new OrderedRows(keys!, order, 0);
+            completed.Keys = keys is null ? null : (ordered.KeyAt(0).ToArray(), ordered.KeyAt(rows - 1).ToArray());
             completed.Partition = keys is null && _partition is not null ? part.Partition : null;
-            if (await _dataset.CompleteAsync(completed, 0, cancellationToken).ConfigureAwait(false) is { } written)
-            {
-                _written.Add(written);
-                _writtenPartitions.Add(part.Partition);
-            }
+            await VortexDataset.EndWritingAsync(completed, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -855,6 +936,7 @@ public sealed class DatasetWriter
 
         store.Truncate(0);
         store.Commit();
+        return completed;
     }
 
     /// <summary>

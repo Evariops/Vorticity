@@ -201,10 +201,11 @@ internal sealed class PartitionPostings : IDisposable
         IReadOnlySet<UInt128> consumed,
         CancellationToken cancellationToken)
     {
-        // The objects of the previous index it covers still, each to its new rank; then the outputs.
+        // The objects of the previous index it covers still, each to its new rank; then the outputs. One whose every object
+        // the job took says nothing of the new index, and is not read.
         ISegmentReader? before = null;
         PartitionIndex? old = null;
-        if (previous is not null)
+        if (previous is not null && !consumed.IsSupersetOf(previous.Covered))
         {
             before = await SealedObjectStore.OpenDataAsync(dataset.Store, previous.ObjectKey, previous.Uid, previous.Bytes, cancellationToken).ConfigureAwait(false);
             old = await ReadAsync(before, cancellationToken).ConfigureAwait(false);
@@ -690,8 +691,11 @@ internal sealed class PartitionPostings : IDisposable
 
     /// <summary>A value's hash and the block that holds it, twelve bytes as a run lays them.</summary>
     [StructLayout(LayoutKind.Sequential, Pack = 4)]
-    private readonly struct Pair(ulong hash, uint block) : IComparable<Pair>
+    internal readonly struct Pair(ulong hash, uint block) : IComparable<Pair>
     {
+        /// <summary>The pairs a comparison sort puts in order in less time than one more digit of their hashes.</summary>
+        private const int Few = 48;
+
         internal readonly ulong Hash = hash;
         internal readonly uint Block = block;
 
@@ -699,6 +703,66 @@ internal sealed class PartitionPostings : IDisposable
         {
             int order = Hash.CompareTo(other.Hash);
             return order != 0 ? order : Block.CompareTo(other.Block);
+        }
+
+        /// <summary>
+        /// Sorts <paramref name="pairs"/> in place by hash, then by block: a byte of the hashes at a time from the first, each
+        /// pair moved once to the pairs of its byte, until a few share the bytes read. A million of them take three bytes,
+        /// where comparisons took twenty.
+        /// </summary>
+        internal static void Sort(Span<Pair> pairs) => Sort(pairs, 64 - 8);
+
+        private static void Sort(Span<Pair> pairs, int shift)
+        {
+            if (pairs.Length <= Few || shift < 0)
+            {
+                pairs.Sort();
+                return;
+            }
+
+            // Where the next pair of each byte goes, and where the pairs of each end.
+            Span<int> next = stackalloc int[256];
+            Span<int> ends = stackalloc int[256];
+            ends.Clear();
+            for (int i = 0; i < pairs.Length; i++)
+            {
+                ends[(byte)(pairs[i].Hash >> shift)]++;
+            }
+
+            int start = 0;
+            for (int b = 0; b < 256; b++)
+            {
+                next[b] = start;
+                start += ends[b];
+                ends[b] = start;
+            }
+
+            for (int b = 0; b < 256; b++)
+            {
+                while (next[b] < ends[b])
+                {
+                    // The pair there goes to its place, and the one it finds in it to its own, until one belongs here.
+                    Pair moved = pairs[next[b]];
+                    for (int own = (byte)(moved.Hash >> shift); own != b; own = (byte)(moved.Hash >> shift))
+                    {
+                        ref Pair place = ref pairs[next[own]++];
+                        (place, moved) = (moved, place);
+                    }
+
+                    pairs[next[b]++] = moved;
+                }
+            }
+
+            start = 0;
+            for (int b = 0; b < 256; b++)
+            {
+                if (ends[b] - start > 1)
+                {
+                    Sort(pairs[start..ends[b]], shift - 8);
+                }
+
+                start = ends[b];
+            }
         }
     }
 
@@ -762,7 +826,7 @@ internal sealed class PartitionPostings : IDisposable
         private int Sorted()
         {
             Span<Pair> pairs = MemoryMarshal.Cast<byte, Pair>(_bytes.AsSpan(0, _count * PairBytes));
-            pairs.Sort();
+            Pair.Sort(pairs);
             int kept = 1;
             for (int i = 1; i < pairs.Length; i++)
             {

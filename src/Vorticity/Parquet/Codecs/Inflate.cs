@@ -1,4 +1,5 @@
 using System;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
 
@@ -184,28 +185,55 @@ internal static class Inflate
     /// block's end, false where either limit stops them first.
     /// </summary>
     /// <remarks>
-    /// A method apart from the checked symbols, so that its values stay in registers: a refill a
-    /// symbol, to 56 bits at least, which a length and a distance with their extra bits take 48 of at
-    /// most, and up to three literals of 15 bits at most.
+    /// A method apart from the checked symbols, so that its values stay in registers. A symbol's entry is read
+    /// as soon as the bits before it are taken, before a refill or a match's copy, whose bits and bytes it waits
+    /// for neither of. A refill leaves 56 bits at least: three literals of 11 bits, or two, the 20 bits a length
+    /// takes and the 8 that index its distance, whose 28 come from another. Two refills a turn at most, seven
+    /// bytes further each, stay within the input ahead, and two literals and a match within the output's.
     /// </remarks>
     private static unsafe bool Fast(
         ref ulong bitsRef, ref int countRef, ref byte* inNextRef, byte* inFast,
         byte* output, ref byte* outNextRef, byte* outFast, uint* litlen, uint* offsets)
     {
+        const uint LitlenMask = (1u << LitlenTableBits) - 1;
         ulong bits = bitsRef;
-        nint count = countRef;
+        uint count = (uint)countRef;
         byte* inNext = inNextRef;
         byte* outNext = outNextRef;
         bool ended = false;
+        if (inNext >= inFast || outNext >= outFast)
+        {
+            return false;
+        }
+
+        Refill(ref bits, ref count, ref inNext);
+        uint entry = litlen[(uint)bits & LitlenMask];
         while (inNext < inFast && outNext < outFast)
         {
-            // Eight bytes loaded, as many as the word has room for kept: the bits above the count
-            // are the stream's next, which the next load writes again.
-            bits |= Unsafe.ReadUnaligned<ulong>(inNext) << (int)count;
-            inNext += (63 - count) >> 3;
-            count |= 56;
+            if ((entry & Literal) != 0)
+            {
+                bits >>= (int)entry;
+                count -= entry;
+                *outNext++ = (byte)(entry >> 16);
+                entry = litlen[(uint)bits & LitlenMask];
+                if ((entry & Literal) != 0)
+                {
+                    bits >>= (int)entry;
+                    count -= entry;
+                    *outNext++ = (byte)(entry >> 16);
+                    entry = litlen[(uint)bits & LitlenMask];
+                    if ((entry & Literal) != 0)
+                    {
+                        bits >>= (int)entry;
+                        count -= entry;
+                        *outNext++ = (byte)(entry >> 16);
+                        entry = litlen[(uint)bits & LitlenMask];
+                        Refill(ref bits, ref count, ref inNext);
+                        continue;
+                    }
+                }
+            }
 
-            uint entry = litlen[(uint)bits & ((1u << LitlenTableBits) - 1)];
             if ((entry & Exceptional) != 0)
             {
                 if ((entry & Subtable) != 0)
@@ -215,53 +243,34 @@ internal static class Inflate
                     entry = litlen[(entry >> 16) + ((uint)bits & ((1u << (int)((entry >> 8) & 0xF)) - 1))];
                 }
 
-                if ((entry & Exceptional) != 0)
+                if ((entry & (Exceptional | Literal)) != 0)
                 {
+                    bits >>= (int)entry;
+                    count -= entry;
+                    if ((entry & Literal) != 0)
+                    {
+                        *outNext++ = (byte)(entry >> 16);
+                        Refill(ref bits, ref count, ref inNext);
+                        entry = litlen[(uint)bits & LitlenMask];
+                        continue;
+                    }
+
                     if ((entry & EndOfBlock) == 0)
                     {
                         throw Corrupt();
                     }
 
-                    bits >>= (int)entry;
-                    count -= (byte)entry;
                     ended = true;
                     break;
                 }
             }
 
-            // A shift by the entry itself: a shift takes its count's low six bits, an entry's the bits
-            // it takes, and the byte its count would be read from is one step more on each literal's chain.
-            if ((entry & Literal) != 0)
-            {
-                bits >>= (int)entry;
-                count -= (byte)entry;
-                *outNext++ = (byte)(entry >> 16);
-                entry = litlen[(uint)bits & ((1u << LitlenTableBits) - 1)];
-                if ((entry & Literal) == 0)
-                {
-                    continue;
-                }
-
-                bits >>= (int)entry;
-                count -= (byte)entry;
-                *outNext++ = (byte)(entry >> 16);
-                entry = litlen[(uint)bits & ((1u << LitlenTableBits) - 1)];
-                if ((entry & Literal) == 0)
-                {
-                    continue;
-                }
-
-                bits >>= (int)entry;
-                count -= (byte)entry;
-                *outNext++ = (byte)(entry >> 16);
-                continue;
-            }
-
             // A length, its extra bits past its codeword, then its distance's.
-            nint length = (nint)(entry >> 16) + (nint)((bits & ((1UL << (byte)entry) - 1)) >> (int)((entry >> 8) & 0xF));
+            nint length = (nint)(entry >> 16) + (nint)((bits & ((1UL << (byte)entry) - 1)) >> (int)(entry >> 8));
             bits >>= (int)entry;
-            count -= (byte)entry;
+            count -= entry;
             entry = offsets[(uint)bits & ((1u << OffsetTableBits) - 1)];
+            Refill(ref bits, ref count, ref inNext);
             if ((entry & Exceptional) != 0)
             {
                 if ((entry & Subtable) == 0)
@@ -278,22 +287,37 @@ internal static class Inflate
                 }
             }
 
-            nint distance = (nint)(entry >> 16) + (nint)((bits & ((1UL << (byte)entry) - 1)) >> (int)((entry >> 8) & 0xF));
+            nint distance = (nint)(entry >> 16) + (nint)((bits & ((1UL << (byte)entry) - 1)) >> (int)(entry >> 8));
             bits >>= (int)entry;
-            count -= (byte)entry;
+            count -= entry;
             if (distance > outNext - output)
             {
                 throw Corrupt();
             }
 
+            // The next symbol's entry is on its way before the match is copied: the distance left 28 bits at least.
+            entry = litlen[(uint)bits & LitlenMask];
+            Refill(ref bits, ref count, ref inNext);
             outNext = CopyFast(outNext, distance, length);
         }
 
         bitsRef = bits;
-        countRef = (int)count;
+        countRef = (byte)count;
         inNextRef = inNext;
         outNextRef = outNext;
         return ended;
+    }
+
+    /// <summary>
+    /// Refills the word to 56 bits at least, with no branch: eight bytes loaded, as many as the word has room for kept. The
+    /// bits above the count are the stream's next, which the next load writes again. Only the count's low byte is it.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe void Refill(ref ulong bits, ref uint count, ref byte* inNext)
+    {
+        bits |= Unsafe.ReadUnaligned<ulong>(inNext) << (int)count;
+        inNext += 7 - ((count >> 3) & 7);
+        count |= 56;
     }
 
     /// <summary>
@@ -388,9 +412,9 @@ internal static class Inflate
 
     /// <summary>
     /// Copies a match of <paramref name="length"/> bytes from <paramref name="distance"/> back, which may
-    /// overlap what it writes, writing up to sixteen bytes past its end: sixteen at a time where the
-    /// source is that far behind, one byte repeated a vector at a time, and a shorter pattern doubled
-    /// until it is a word, then a word at a time.
+    /// overlap what it writes, writing up to thirty-two bytes past its start or sixteen past its end:
+    /// sixteen at a time where the source is that far behind, one byte repeated a vector at a time, and
+    /// a shorter pattern doubled until it is a word, then a word at a time.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static unsafe byte* CopyFast(byte* outNext, nint distance, nint length)
@@ -400,7 +424,16 @@ internal static class Inflate
         if (distance >= 16)
         {
             // Each sixteen bytes read lie before those written: the match's own, already written,
-            // where it repeats itself.
+            // where it repeats itself. Two of them without a test, which most matches end within.
+            Vector128.Store(Vector128.Load(from), outNext);
+            Vector128.Store(Vector128.Load(from + 16), outNext + 16);
+            if (length <= 32)
+            {
+                return end;
+            }
+
+            from += 32;
+            outNext += 32;
             do
             {
                 Vector128.Store(Vector128.Load(from), outNext);
@@ -611,87 +644,111 @@ internal static class Inflate
         }
 
         int primary = 1 << tableBits;
-        new Span<uint>(table, primary).Fill(Invalid);
-        if (longest == 0)
+        if (left > 0)
         {
-            // No codeword at all: a distance code a block of literals alone may declare, any use refused.
+            // No codeword at all, a distance code a block of literals alone may declare, any use refused; or one of one bit.
+            Span<uint> entries = new(table, primary);
+            entries.Fill(Invalid);
+            if (longest == 1)
+            {
+                uint entry = Entry(kind, lengths.IndexOf((byte)1), 1);
+                for (int i = 0; i < primary; i += 2)
+                {
+                    entries[i] = entry;
+                }
+            }
+
             return;
         }
 
-        // The first codeword of each length, canonically: shorter codewords first, then by symbol.
+        // The symbols by codeword, canonically: shorter ones first, then by symbol.
         Span<int> next = stackalloc int[MaxCodewordLength + 2];
-        int code = 0;
+        next[1] = 0;
         for (int length = 1; length <= MaxCodewordLength; length++)
         {
-            code = (code + counts[length - 1]) << 1;
-            next[length] = code;
+            next[length + 1] = next[length] + counts[length];
         }
 
-        // Each symbol's codeword, its bits in the stream's order.
-        Span<int> codes = stackalloc int[lengths.Length];
+        Span<ushort> sorted = stackalloc ushort[LitlenSymbols];
         for (int symbol = 0; symbol < lengths.Length; symbol++)
         {
             int length = lengths[symbol];
-            codes[symbol] = length == 0 ? 0 : Reverse(next[length]++, length);
-        }
-
-        // A subtable a run of longer codewords that share their first bits: its size the longest
-        // of them.
-        Span<byte> deepest = stackalloc byte[primary];
-        deepest.Clear();
-        for (int symbol = 0; symbol < lengths.Length; symbol++)
-        {
-            int length = lengths[symbol];
-            if (length > tableBits)
+            if (length != 0)
             {
-                int prefix = codes[symbol] & (primary - 1);
-                deepest[prefix] = (byte)Math.Max(deepest[prefix], length - tableBits);
+                sorted[next[length]++] = (ushort)symbol;
             }
         }
 
+        // The codewords in that order, each with its bits in the stream's order. The table is laid out over the bits the
+        // codewords so far take, and doubled, the second half a copy of the first, for each bit more.
+        int codeword = 0;
+        int width = 0;
+        int subtable = 0;
+        int prefix = -1;
+        int subtableBits = 0;
         int free = primary;
-        for (int prefix = 0; prefix < primary; prefix++)
+        int at = 0;
+        for (int length = 1; length <= longest; length++)
         {
-            if (deepest[prefix] != 0)
-            {
-                int bits = deepest[prefix];
-                table[prefix] = Exceptional | Subtable | ((uint)bits << 8) | (uint)tableBits | ((uint)free << 16);
-                new Span<uint>(table + free, 1 << bits).Fill(Invalid);
-                free += 1 << bits;
-            }
-        }
-
-        for (int symbol = 0; symbol < lengths.Length; symbol++)
-        {
-            int length = lengths[symbol];
-            if (length == 0)
-            {
-                continue;
-            }
-
-            int reversed = codes[symbol];
             if (length <= tableBits)
             {
-                uint entry = Entry(kind, symbol, length);
-                for (int i = reversed; i < primary; i += 1 << length)
-                {
-                    table[i] = entry;
-                }
+                Double(table, width);
+                width = length;
             }
-            else
+
+            for (int remaining = counts[length]; remaining > 0; remaining--)
             {
-                uint pointer = table[reversed & (primary - 1)];
-                int start = (int)(pointer >> 16);
-                int bits = (int)((pointer >> 8) & 0xF);
-                int rest = length - tableBits;
-                uint entry = Entry(kind, symbol, rest);
-                for (int i = reversed >> tableBits; i < 1 << bits; i += 1 << rest)
+                int symbol = sorted[at++];
+                if (length <= tableBits)
                 {
-                    table[start + i] = entry;
+                    table[codeword] = Entry(kind, symbol, length);
+                }
+                else
+                {
+                    if ((codeword & (primary - 1)) != prefix)
+                    {
+                        // A subtable the longer codewords that share their first bits: as many bits as the codewords from
+                        // here on need to fill it.
+                        prefix = codeword & (primary - 1);
+                        subtable = free;
+                        subtableBits = length - tableBits;
+                        for (int used = remaining; used < 1 << subtableBits;)
+                        {
+                            subtableBits++;
+                            used = (used << 1) + counts[tableBits + subtableBits];
+                        }
+
+                        free += 1 << subtableBits;
+                        table[prefix] = Exceptional | Subtable | ((uint)subtableBits << 8) | (uint)tableBits | ((uint)subtable << 16);
+                    }
+
+                    int rest = length - tableBits;
+                    uint entry = Entry(kind, symbol, rest);
+                    for (int i = codeword >> tableBits; i < 1 << subtableBits; i += 1 << rest)
+                    {
+                        table[subtable + i] = entry;
+                    }
+                }
+
+                // The next codeword of the length, its bits reversed: the highest that is clear set, those above it cleared.
+                int highest = codeword ^ ((1 << length) - 1);
+                if (highest != 0)
+                {
+                    int bit = 1 << BitOperations.Log2((uint)highest);
+                    codeword = (codeword & (bit - 1)) | bit;
                 }
             }
         }
+
+        for (; width < tableBits; width++)
+        {
+            Double(table, width);
+        }
     }
+
+    /// <summary>Copies the first 2^<paramref name="width"/> entries of <paramref name="table"/> after themselves.</summary>
+    private static unsafe void Double(uint* table, int width) =>
+        new ReadOnlySpan<uint>(table, 1 << width).CopyTo(new Span<uint>(table + (1 << width), 1 << width));
 
     /// <summary>
     /// The entry of <paramref name="symbol"/> under a codeword of <paramref name="length"/> bits past its
@@ -724,18 +781,6 @@ internal static class Inflate
                 // code, never in the data.
                 return Invalid;
         }
-    }
-
-    /// <summary>The low <paramref name="length"/> bits of <paramref name="code"/> in the reverse order: DEFLATE packs a codeword from its first bit, the stream's lowest.</summary>
-    private static int Reverse(int code, int length)
-    {
-        int reversed = 0;
-        for (int i = 0; i < length; i++)
-        {
-            reversed = (reversed << 1) | ((code >> i) & 1);
-        }
-
-        return reversed;
     }
 
     private static unsafe uint[] BuildFixedTables()

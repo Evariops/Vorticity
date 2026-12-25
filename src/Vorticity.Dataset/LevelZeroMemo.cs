@@ -119,7 +119,7 @@ internal sealed class LevelZeroMemo : IAsyncDisposable
     {
         if (Volatile.Read(ref _disposed))
         {
-            return await version.RentAsync(entry, cancellationToken).ConfigureAwait(false);
+            return await version.RentAsync(entry, cancellationToken, rows: true).ConfigureAwait(false);
         }
 
         await ForgetMovedAsync(version, cancellationToken).ConfigureAwait(false);
@@ -134,10 +134,10 @@ internal sealed class LevelZeroMemo : IAsyncDisposable
         if (Lying(entry.Uid, wanted))
         {
             Interlocked.Increment(ref _asAppended);
-            return await version.RentAsync(entry, cancellationToken).ConfigureAwait(false);
+            return await version.RentAsync(entry, cancellationToken, rows: true).ConfigureAwait(false);
         }
 
-        ObjectLease? lying = await version.RentAsync(entry, cancellationToken).ConfigureAwait(false);
+        ObjectLease? lying = await version.RentAsync(entry, cancellationToken, rows: true).ConfigureAwait(false);
         try
         {
             if (await Indexes.VariantKeyReads.ShredsEveryAsync(lying.File, keys, cancellationToken).ConfigureAwait(false))
@@ -169,7 +169,7 @@ internal sealed class LevelZeroMemo : IAsyncDisposable
         // copy kept it four to six times longer, for later questions faster by a quarter at one lane and alike at 32: the
         // services under a status of 500 or more over the logs of the short S1, 1 045 ms at first at 32 lanes, 221 parsed.
         StartCopy(dataset, version, entry, keys);
-        return await version.RentAsync(entry, cancellationToken).ConfigureAwait(false);
+        return await version.RentAsync(entry, cancellationToken, rows: true).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -466,7 +466,7 @@ internal sealed class LevelZeroMemo : IAsyncDisposable
     {
         if (entry.Bytes <= 0 || entry.Bytes > Array.MaxLength || !budget.TryReserve(entry.Bytes))
         {
-            ObjectLease original = await version.RentAsync(entry, cancellationToken).ConfigureAwait(false);
+            ObjectLease original = await version.RentAsync(entry, cancellationToken, rows: true).ConfigureAwait(false);
             await using (original.ConfigureAwait(false))
             {
                 return await ShredAsync(original.File, wanted, dataset.Session, reserved, cancellationToken).ConfigureAwait(false);
@@ -529,14 +529,15 @@ internal sealed class LevelZeroMemo : IAsyncDisposable
             return null;
         }
 
-        await foreach (RecordBatch batch in file.ScanBuilder().WithCompaction(false).WithEncodings(false, false).ExecuteAsync()
-            .WithCancellation(cancellationToken).ConfigureAwait(false))
+        // The count reads those columns alone: every other is decoded once, for the copy.
+        ScanBuilder counted = file.ScanBuilder().ProjectFields([.. censuses.Keys]).WithCompaction(false).WithEncodings(false, false);
+        await foreach (RecordBatch batch in counted.ExecuteAsync().WithCancellation(cancellationToken).ConfigureAwait(false))
         {
             using (batch)
             {
                 foreach ((int field, PathCensus census) in censuses)
                 {
-                    census.Add(batch, field);
+                    census.Add(batch, batch.DType.IndexOfField(schema.GetFieldName(field)));
                 }
             }
         }

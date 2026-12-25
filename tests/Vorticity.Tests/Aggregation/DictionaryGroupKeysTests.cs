@@ -88,6 +88,129 @@ public sealed class DictionaryGroupKeysTests
         AssertGroupedAs(keys, chunk, dictionary, 0, 16, row => second[Codes[row]]);
     }
 
+    /// <summary>
+    /// Blocks of codes met for their keys alone make the groups <see cref="GroupKeys.Assign"/> makes of them, in its order:
+    /// rows and values null, a value under two codes, codes no row selected holds, the same dictionary again and another.
+    /// </summary>
+    [Theory]
+    [InlineData("numbers")]
+    [InlineData("words")]
+    [InlineData("texts")]
+    [InlineData("words then texts")]
+    public void ADictionaryMetMakesTheGroupsOfItsRows(string kind)
+    {
+        Random random = new Random(20_261_224);
+        for (int round = 0; round < 60; round++)
+        {
+            GroupKeys met = Keys(kind);
+            GroupKeys assigned = Keys(kind);
+            bool nullRows = round % 3 == 0;
+            int taken = 0;
+            for (int block = 0; block < 5; block++)
+            {
+                int entries = random.Next(1, 90);
+                bool longs = kind == "texts" || (kind == "words then texts" && block >= 2);
+                RetainingArena chunk = new RetainingArena();
+                bool[] present = new bool[entries];
+                long[] values = new long[entries];
+                for (int i = 0; i < entries; i++)
+                {
+                    present[i] = random.Next(12) != 0;
+                    values[i] = random.Next(60 + (block * 20));
+                }
+
+                int[] sizes = [1, 63, 64, 65, 300];
+                int rows = sizes[random.Next(sizes.Length)] * 2;
+                uint[] codes = new uint[rows];
+                bool[] valid = new bool[rows];
+                for (int row = 0; row < rows; row++)
+                {
+                    codes[row] = (uint)random.Next(entries);
+                    valid[row] = !nullRows || random.Next(9) != 0;
+                }
+
+                int node = kind == "numbers"
+                    ? Integers(chunk, values, present, codes, nullRows ? valid : null)
+                    : Strings(chunk, Array.ConvertAll(values, v => longs ? $"a value past a word {v}" : $"v{v}"), present, codes, nullRows ? valid : null);
+                chunk.Seal();
+
+                // Two batches of the chunk, the second meeting the codes the first did not, of every row or of some.
+                for (int half = 0; half < 2; half++)
+                {
+                    int count = rows / 2;
+                    RetainingArena batch = new RetainingArena();
+                    int slice = CanonicalSlice.SliceAcross(chunk, batch, node, half * count, count);
+                    ulong[] selection = [];
+                    if (random.Next(2) == 0)
+                    {
+                        selection = new ulong[(count + 63) >> 6];
+                        for (int row = 0; row < count; row++)
+                        {
+                            selection[row >> 6] |= random.Next(3) == 0 ? 1UL << (row & 63) : 0;
+                        }
+                    }
+
+                    if (met.TryMeet(batch, [slice], count, selection))
+                    {
+                        taken++;
+                    }
+                    else
+                    {
+                        met.Assign(batch, [slice], count, selection, Blocks.Allocate<int>(count), new GroupRanges());
+                    }
+
+                    assigned.Assign(batch, [slice], count, selection, Blocks.Allocate<int>(count), new GroupRanges());
+                    Assert.Equal(assigned.Count, met.Count);
+                    Assert.Equal(assigned.NullNumber, met.NullNumber);
+                }
+            }
+
+            // Texts past a word turn the words into bytes in the first block they come in, which is assigned.
+            Assert.InRange(taken, 8, 10);
+            if (kind == "numbers")
+            {
+                Same<long>(assigned, met);
+            }
+            else
+            {
+                Same<string>(assigned, met);
+            }
+        }
+
+        static GroupKeys Keys(string kind) => kind switch
+        {
+            "numbers" => new FixedKeys<long>(Shape(VortexType.Int64.Nullable), sorted: false),
+            "texts" => new BytesKeys(Shape(VortexType.Utf8.Nullable), sorted: false),
+            _ => new ShortTextKeys(Shape(VortexType.Utf8.Nullable), sorted: false),
+        };
+
+        static void Same<T>(GroupKeys assigned, GroupKeys met)
+        {
+            Func<int, T> expected = assigned.Reader<T>(0);
+            Func<int, T> read = met.Reader<T>(0);
+            for (int group = 0; group < assigned.Count; group++)
+            {
+                if (group != assigned.NullNumber)
+                {
+                    Assert.Equal(expected(group), read(group));
+                }
+            }
+        }
+    }
+
+    // A block that is no dictionary makes no group: its rows are assigned.
+    [Fact]
+    public void ABlockOfAnotherFormIsNotMet()
+    {
+        GroupKeys keys = new FixedKeys<long>(Shape(VortexType.Int64), sorted: false);
+        CanonicalArena arena = new CanonicalArena();
+        VortexBuffer buffer = arena.Allocate(4 * sizeof(long), sizeof(long), out Span<byte> bytes);
+        bytes.Clear();
+        int node = arena.AddPrimitive(Types.Primitive(PType.I64, Nullability.NonNullable), 4, Validity.NonNullable, PType.I64, buffer);
+        Assert.False(keys.TryMeet(arena, [node], 4, []));
+        Assert.Equal(0, keys.Count);
+    }
+
     private static void AssertGroupedAs<T>(GroupKeys keys, CanonicalArena chunk, int dictionary, int start, int rows, Func<int, T> expected)
     {
         RetainingArena batch = new RetainingArena();
@@ -107,18 +230,18 @@ public sealed class DictionaryGroupKeysTests
     private static ColumnShape Shape(VortexType type) =>
         new ColumnShape(new ColumnSym(Expr.Field("k"), type, null, null, -1, []));
 
-    private static int Integers(CanonicalArena arena, long[] values)
+    private static int Integers(CanonicalArena arena, long[] values, bool[]? present = null, uint[]? codes = null, bool[]? valid = null)
     {
-        DType dtype = Types.Primitive(PType.I64, Nullability.NonNullable);
+        DType dtype = Types.Primitive(PType.I64, present is null ? Nullability.NonNullable : Nullability.Nullable);
         VortexBuffer buffer = arena.Allocate(values.Length * sizeof(long), sizeof(long), out Span<byte> bytes);
         values.AsSpan().CopyTo(MemoryMarshal.Cast<byte, long>(bytes));
-        int node = arena.AddPrimitive(dtype, values.Length, Validity.NonNullable, PType.I64, buffer);
-        return Dictionary(arena, dtype, node);
+        int node = arena.AddPrimitive(dtype, values.Length, Bitmap(arena, present), PType.I64, buffer);
+        return Dictionary(arena, dtype, node, codes, valid);
     }
 
-    private static int Strings(CanonicalArena arena, string[] values)
+    private static int Strings(CanonicalArena arena, string[] values, bool[]? present = null, uint[]? codes = null, bool[]? valid = null)
     {
-        DType dtype = Types.Utf8(Nullability.NonNullable);
+        DType dtype = Types.Utf8(present is null ? Nullability.NonNullable : Nullability.Nullable);
         VortexBuffer heap = arena.Allocate(values.Length * 64, 1, out Span<byte> heapBytes);
         VortexBuffer views = arena.Allocate(values.Length * 16, 16, out Span<byte> viewBytes);
         int used = 0;
@@ -140,14 +263,35 @@ public sealed class DictionaryGroupKeysTests
             used += value.Length;
         }
 
-        int node = arena.AddVarBinView(dtype, values.Length, Validity.NonNullable, views, [heap]);
-        return Dictionary(arena, dtype, node);
+        int node = arena.AddVarBinView(dtype, values.Length, Bitmap(arena, present), views, [heap]);
+        return Dictionary(arena, dtype, node, codes, valid);
     }
 
-    private static int Dictionary(CanonicalArena arena, DType dtype, int values)
+    private static int Dictionary(CanonicalArena arena, DType dtype, int values, uint[]? codes, bool[]? valid)
     {
-        VortexBuffer codes = arena.Allocate(Codes.Length * sizeof(uint), sizeof(uint), out Span<byte> bytes);
-        Codes.AsSpan().CopyTo(MemoryMarshal.Cast<byte, uint>(bytes));
-        return arena.AddDictionary(dtype, Codes.Length, Validity.NonNullable, codes, values);
+        codes ??= Codes;
+        VortexBuffer buffer = arena.Allocate(codes.Length * sizeof(uint), sizeof(uint), out Span<byte> bytes);
+        codes.AsSpan().CopyTo(MemoryMarshal.Cast<byte, uint>(bytes));
+        return arena.AddDictionary(dtype, codes.Length, valid is null && dtype.IsNullable ? Validity.AllValid : Bitmap(arena, valid), buffer, values);
+    }
+
+    private static Validity Bitmap(CanonicalArena arena, bool[]? valid)
+    {
+        if (valid is null)
+        {
+            return Validity.NonNullable;
+        }
+
+        VortexBuffer bits = arena.Allocate((valid.Length + 7) / 8, 8, out Span<byte> bytes);
+        bytes.Clear();
+        for (int i = 0; i < valid.Length; i++)
+        {
+            if (valid[i])
+            {
+                bytes[i >> 3] |= (byte)(1 << (i & 7));
+            }
+        }
+
+        return Validity.Bitmap(arena.AddBool(Types.Bool(Nullability.NonNullable), valid.Length, Validity.NonNullable, bits, 0));
     }
 }

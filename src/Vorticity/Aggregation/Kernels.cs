@@ -985,7 +985,7 @@ internal struct ValueScratch<T>
         {
             if (memory is not null && bytes >= Blocks.LeastCounted)
             {
-                if (!memory.TryGrow(bytes))
+                if (!memory.TryGrowNeeded(bytes))
                 {
                     throw memory.Exceeded(what, -1, bytes);
                 }

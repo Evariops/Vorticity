@@ -73,6 +73,53 @@ public sealed partial class DatasetPartsBudgetTests
         }
     }
 
+    /// <summary>
+    /// The three partials of every key, held already, are read by three lanes, and answer every group as the whole question
+    /// does; the same partials as they arrive, and those of the first rows of each part, a list one lane folds at once, by one.
+    /// </summary>
+    [Fact]
+    public async Task ALargeMergeOfPartialsHeldAlreadyIsSharedAmongTheLanes()
+    {
+        await using MemoryObjectStore store = new MemoryObjectStore();
+        await FillAsync(store);
+        QueryMemoryBudget budget = new QueryMemoryBudget(4L << 30);
+        List<KeyTotal> expected = await AskAsync(store, budget, null, async question => await question.As<KeyTotal>().ToRecordsAsync(Ct).ToListAsync(Ct));
+        RowRange[] parts = await AskAsync(store, budget, null, question => question.PartsAsync(3, Ct).AsTask());
+        List<AggregationPartial> partials = await PartialsAsync(parts);
+        List<AggregationPartial> small = await PartialsAsync([.. parts.Select(part => new RowRange(part.Start, part.Start + 1_000))]);
+
+        (List<KeyTotal> merged, int lanes) = await MergedAsync(question => question.Merge(partials));
+        Assert.Equal(3, lanes);
+        Assert.Equal(expected.OrderBy(k => k.Key), merged.OrderBy(k => k.Key));
+
+        (List<KeyTotal> arrived, lanes) = await MergedAsync(question => question.Merge(partials.ToAsyncEnumerable()));
+        Assert.Equal(1, lanes);
+        Assert.Equal(expected.OrderBy(k => k.Key), arrived.OrderBy(k => k.Key));
+
+        (List<KeyTotal> few, lanes) = await MergedAsync(question => question.Merge(small));
+        Assert.Equal(1, lanes);
+        Assert.Equal(3_000, few.Sum(k => k.Count));
+        Assert.Equal(0, budget.ReservedBytes);
+
+        async Task<List<AggregationPartial>> PartialsAsync(RowRange[] ranges)
+        {
+            List<AggregationPartial> made = [];
+            foreach (RowRange range in ranges)
+            {
+                made.Add(await AskAsync(store, budget, null, question => question.PartialAsync(Ct).AsTask(), range));
+            }
+
+            return made;
+        }
+
+        Task<(List<KeyTotal> Answers, int Lanes)> MergedAsync(Func<Vorticity.Aggregation, Vorticity.Aggregation> merging) => AskAsync(store, budget, null, async question =>
+        {
+            Vorticity.Aggregation merge = merging(question);
+            List<KeyTotal> answers = await merge.As<KeyTotal>().ToRecordsAsync(Ct).ToListAsync(Ct);
+            return (answers, merge.Plan.LastRun!.Lanes.Length);
+        });
+    }
+
     /// <summary>Four objects of 200 000 rows, their keys at random among 600 000.</summary>
     private static async Task FillAsync(IObjectStore store)
     {

@@ -222,7 +222,14 @@ internal sealed class DatasetSchema
     /// what its synopses take to answer for them, which name its columns by their places and hold its values as it stores
     /// them. An object written before the schema last changed answers through its rows until a job rewrites it.
     /// </summary>
-    internal bool Holds(ObjectEntry entry) => entry.Contents is { } contents && ColumnsOf(contents.SchemaType, entry.Key) is null;
+    /// <remarks>
+    /// The bytes of its schema settle it for an object written since, as nearly all are: one serializer wrote both. Its
+    /// types, some hundred of them in an arena the entry keeps, are then left alone.
+    /// </remarks>
+    /// <exception cref="VortexSchemaException">The object's columns do not read as these.</exception>
+    internal bool Holds(ObjectEntry entry) =>
+        entry.Contents is { } contents
+        && (contents.Schema.AsSpan().SequenceEqual(FileSchema) || ColumnsOf(contents.SchemaType, entry.Key) is null);
 
     /// <summary>
     /// An object's <paramref name="summaries"/> with what its keys prove of its rows, its first key <paramref name="first"/>,

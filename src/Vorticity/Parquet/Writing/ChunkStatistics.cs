@@ -94,9 +94,9 @@ internal sealed class ChunkStatistics(WriteColumn column)
 
     /// <summary>
     /// Whether a page's bounds and counts are those of its distinct values: byte arrays, whose order
-    /// is their bytes', with no NaN to count and no box to grow from each value.
+    /// is their bytes', or which have none, with no NaN to count and no box to grow from each value.
     /// </summary>
-    internal bool BoundsByEntries => _box is null && _domain is StatisticsDomain.Binary or StatisticsDomain.Utf8;
+    internal bool BoundsByEntries => _box is null && _domain is StatisticsDomain.Binary or StatisticsDomain.Utf8 or StatisticsDomain.None;
 
     /// <summary>Adds a closed page: <paramref name="values"/> PLAIN values in <paramref name="plain"/>, and its entries without one.</summary>
     internal void AddPage(ReadOnlySpan<byte> plain, int values, int nulls)
@@ -118,6 +118,51 @@ internal sealed class ChunkStatistics(WriteColumn column)
         Span<byte> highScratch = stackalloc byte[8];
         Extremes(plain, values, lowScratch, highScratch, out ReadOnlySpan<byte> low, out ReadOnlySpan<byte> high, out long nans);
         _nans += nans;
+        Bound(low, high, nulls);
+    }
+
+    /// <summary>
+    /// Adds a closed page of byte arrays of <paramref name="lengths"/>, back to back in <paramref name="data"/>, and its entries
+    /// without one: a column's that <see cref="BoundsByEntries"/> says has no box to grow.
+    /// </summary>
+    internal void AddPage(ReadOnlySpan<byte> data, ReadOnlySpan<int> lengths, int nulls)
+    {
+        _nulls += nulls;
+        if (_domain == StatisticsDomain.None)
+        {
+            return;
+        }
+
+        if (lengths.IsEmpty)
+        {
+            _pages.Add((true, nulls, 0, 0, 0));
+            return;
+        }
+
+        TextExtremes(data, lengths, out ReadOnlySpan<byte> low, out ReadOnlySpan<byte> high);
+        Bound(low, high, nulls);
+    }
+
+    /// <summary>
+    /// Adds a closed page of dictionary codes, bounded by the entries it takes: those <paramref name="seen"/> marks with a 1,
+    /// one at least and whole words of marks, of the dictionary's PLAIN byte arrays <paramref name="entries"/>, entry i
+    /// between <paramref name="starts"/> i and i + 1.
+    /// </summary>
+    internal void AddEntries(ReadOnlySpan<byte> entries, ReadOnlySpan<int> starts, ReadOnlySpan<byte> seen, int nulls)
+    {
+        _nulls += nulls;
+        if (_domain == StatisticsDomain.None)
+        {
+            return;
+        }
+
+        EntryExtremes(entries, starts, seen, out ReadOnlySpan<byte> low, out ReadOnlySpan<byte> high);
+        Bound(low, high, nulls);
+    }
+
+    /// <summary>Notes a page's bounds, from its least and its greatest value, and widens the chunk's to them.</summary>
+    private void Bound(ReadOnlySpan<byte> low, ReadOnlySpan<byte> high, int nulls)
+    {
         int at = _bounds.WrittenCount;
         int minLength = Lower(low, out bool minExact);
         int maxLength = Upper(high, out bool maxExact);
@@ -270,10 +315,62 @@ internal sealed class ChunkStatistics(WriteColumn column)
         }
     }
 
+    /// <summary>The least and greatest of length-prefixed byte arrays.</summary>
+    private static void PrefixedExtremes(ReadOnlySpan<byte> plain, int count, out ReadOnlySpan<byte> low, out ReadOnlySpan<byte> high)
+    {
+        TextBounds bounds = default;
+        int at = 0;
+        for (int i = 0; i < count; i++)
+        {
+            int length = BinaryPrimitives.ReadInt32LittleEndian(plain[at..]);
+            at += sizeof(int);
+            bounds.Add(plain, at, length);
+            at += length;
+        }
+
+        low = bounds.Low;
+        high = bounds.High;
+    }
+
+    /// <summary>The least and greatest of the byte arrays of <paramref name="lengths"/>, back to back in <paramref name="data"/>.</summary>
+    private static void TextExtremes(ReadOnlySpan<byte> data, ReadOnlySpan<int> lengths, out ReadOnlySpan<byte> low, out ReadOnlySpan<byte> high)
+    {
+        TextBounds bounds = default;
+        int at = 0;
+        foreach (int length in lengths)
+        {
+            bounds.Add(data, at, length);
+            at += length;
+        }
+
+        low = bounds.Low;
+        high = bounds.High;
+    }
+
     /// <summary>
-    /// The least and greatest of length-prefixed byte arrays, as unsigned bytes: each value's first
-    /// eight bytes, big-endian, an integer whose order is theirs, so that a value is compared whole
-    /// only where its prefix ties a bound's and one of the two runs past it.
+    /// The least and greatest of the PLAIN byte arrays <paramref name="entries"/> that <paramref name="seen"/> marks, eight of its
+    /// bytes looked at together.
+    /// </summary>
+    private static void EntryExtremes(ReadOnlySpan<byte> entries, ReadOnlySpan<int> starts, ReadOnlySpan<byte> seen, out ReadOnlySpan<byte> low, out ReadOnlySpan<byte> high)
+    {
+        TextBounds bounds = default;
+        for (int at = 0; at < seen.Length; at += sizeof(ulong))
+        {
+            for (ulong marks = BinaryPrimitives.ReadUInt64LittleEndian(seen[at..]); marks != 0; marks &= marks - 1)
+            {
+                int entry = at + (BitOperations.TrailingZeroCount(marks) >> 3);
+                int start = starts[entry] + sizeof(int);
+                bounds.Add(entries, start, starts[entry + 1] - start);
+            }
+        }
+
+        low = bounds.Low;
+        high = bounds.High;
+    }
+
+    /// <summary>
+    /// The least and greatest of byte arrays, as unsigned bytes: each value's first eight bytes, big-endian, an integer whose
+    /// order is theirs, so that a value is compared whole only where its prefix ties a bound's and one of the two runs past it.
     /// </summary>
     /// <remarks>
     /// A prefix is one read of a word wherever eight bytes follow the value's start in the page, its
@@ -281,39 +378,40 @@ internal sealed class ChunkStatistics(WriteColumn column)
     /// same bytes up to the shorter's end, past which the longer holds zeros: the shorter is the
     /// lesser, and two of one length are equal.
     /// </remarks>
-    private static void PrefixedExtremes(ReadOnlySpan<byte> plain, int count, out ReadOnlySpan<byte> low, out ReadOnlySpan<byte> high)
+    private ref struct TextBounds
     {
-        int at = 0;
-        low = default;
-        high = default;
-        ulong lowKey = 0;
-        ulong highKey = 0;
-        for (int i = 0; i < count; i++)
+        internal ReadOnlySpan<byte> Low;
+        internal ReadOnlySpan<byte> High;
+        private ulong _lowKey;
+        private ulong _highKey;
+        private bool _any;
+
+        /// <summary>Adds the <paramref name="length"/> bytes at <paramref name="start"/> of <paramref name="page"/>.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void Add(ReadOnlySpan<byte> page, int start, int length)
         {
-            int length = BinaryPrimitives.ReadInt32LittleEndian(plain[at..]);
-            int start = at + sizeof(int);
-            ReadOnlySpan<byte> value = plain.Slice(start, length);
-            ulong key = start <= plain.Length - sizeof(ulong) ? WordPrefix(plain[start..], length) : Prefix(value);
-            at = start + length;
-            if (i == 0)
+            ReadOnlySpan<byte> value = page.Slice(start, length);
+            ulong key = start <= page.Length - sizeof(ulong) ? WordPrefix(page[start..], length) : Prefix(value);
+            if (!_any)
             {
-                low = value;
-                high = value;
-                lowKey = key;
-                highKey = key;
-                continue;
+                Low = value;
+                High = value;
+                _lowKey = key;
+                _highKey = key;
+                _any = true;
+                return;
             }
 
-            if (key < lowKey || (key == lowKey && Below(value, low)))
+            if (key < _lowKey || (key == _lowKey && Below(value, Low)))
             {
-                low = value;
-                lowKey = key;
+                Low = value;
+                _lowKey = key;
             }
 
-            if (key > highKey || (key == highKey && Below(high, value)))
+            if (key > _highKey || (key == _highKey && Below(High, value)))
             {
-                high = value;
-                highKey = key;
+                High = value;
+                _highKey = key;
             }
         }
     }
@@ -326,10 +424,29 @@ internal sealed class ChunkStatistics(WriteColumn column)
     }
 
     /// <summary>Whether <paramref name="value"/> orders before <paramref name="bound"/>, whose prefix ties its.</summary>
-    private static bool Below(ReadOnlySpan<byte> value, ReadOnlySpan<byte> bound) =>
-        value.Length <= sizeof(ulong) && bound.Length <= sizeof(ulong)
-            ? value.Length < bound.Length
-            : value.SequenceCompareTo(bound) < 0;
+    private static bool Below(ReadOnlySpan<byte> value, ReadOnlySpan<byte> bound)
+    {
+        int shorter = Math.Min(value.Length, bound.Length);
+        if (shorter <= sizeof(ulong))
+        {
+            // The two hold the same bytes up to the shorter's end, which makes it the lesser.
+            return value.Length < bound.Length;
+        }
+
+        // Sixteen bytes a step past the prefix, as the values of a column of paths or addresses tie for long.
+        int at = sizeof(ulong);
+        for (; at <= shorter - Vector128<byte>.Count; at += Vector128<byte>.Count)
+        {
+            uint differ = ~Vector128.Equals(Vector128.Create(value[at..]), Vector128.Create(bound[at..])).ExtractMostSignificantBits() & 0xFFFF;
+            if (differ != 0)
+            {
+                at += BitOperations.TrailingZeroCount(differ);
+                return value[at] < bound[at];
+            }
+        }
+
+        return value[at..].SequenceCompareTo(bound[at..]) < 0;
+    }
 
     /// <summary>A byte array's first eight bytes as a big-endian integer, zeros past its end.</summary>
     private static ulong Prefix(ReadOnlySpan<byte> value)

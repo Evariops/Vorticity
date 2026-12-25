@@ -75,6 +75,36 @@ public sealed class DatasetRowChangeTests
         }
     }
 
+    /// <summary>
+    /// An update whose rows a few objects hold, on one lane and on four: the objects' matching rows are counted side by side
+    /// on four, and the rows are written changed in the order a session of one lane writes them, by the same number of objects.
+    /// </summary>
+    [Fact]
+    public async Task AnUpdateWritesTheSameRowsInTheSameOrderOnSeveralLanes()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        List<ChangeRow>[] after = new List<ChangeRow>[2];
+        RowChangeResult[] updates = new RowChangeResult[2];
+        for (int several = 0; several < 2; several++)
+        {
+            await using MemoryObjectStore store = new MemoryObjectStore();
+            await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = several == 0 ? 1 : 4);
+            (VortexDataset dataset, List<ChangeRow> written) = await CreateAsync(store, clustered: false, interleaved: true, ct, session: session);
+            await using (dataset)
+            {
+                updates[several] = await dataset.UpdateAsync<ChangeRow>(r => r.City == "Nice" & r.Measure > 60.0, row => row with { Measure = -1.0 }, ct);
+                after[several] = await RowsAsync(dataset, ct);
+                Assert.Equal(Sorted(written.ConvertAll(row => row.City == "Nice" && row.Measure > 60.0 ? row with { Measure = -1.0 } : row)), Sorted(after[several]));
+                Assert.Equal(0, (await dataset.UpdateAsync<ChangeRow>(r => r.City == "Nice" & r.Measure > 60.0, row => row, ct)).Rows);
+                Assert.True((await dataset.VerifyAsync(cancellationToken: ct)).Holds);
+            }
+        }
+
+        Assert.Equal(after[0], after[1]);
+        Assert.True(updates[0].Rows > 0, "no row updated");
+        Assert.Equal((updates[0].Rows, updates[0].ObjectsIn, updates[0].ObjectsOut, updates[0].ObjectsMarked), (updates[1].Rows, updates[1].ObjectsIn, updates[1].ObjectsOut, updates[1].ObjectsMarked));
+    }
+
     [Fact]
     public async Task AnObjectIsRemovedWholeRewrittenOrLeftAsItsRowsSay()
     {

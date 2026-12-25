@@ -374,7 +374,7 @@ internal static partial class FastLanes
 
         if (Vectorizable<T>() && Vector128.IsHardwareAccelerated)
         {
-            UnpackVectorized(packed, bitWidth, output, lanes, 1);
+            UnpackVectorized(packed, bitWidth, output, 1);
             return;
         }
 
@@ -432,34 +432,85 @@ internal static partial class FastLanes
             return;
         }
 
-        UnpackVectorized(packed, bitWidth, output, lanes, blocks);
+        UnpackVectorized(packed[..(blocks * wordsPerBlock)], bitWidth, output[..(blocks * BlockSize)], blocks);
     }
 
-    /// <summary>Runs the vector kernel this machine is fastest with over a run of whole blocks.</summary>
+    /// <summary>
+    /// <see cref="UnpackBlocks{T}(ReadOnlySpan{T}, int, Span{T}, int)"/> with <paramref name="reference"/> added to every
+    /// value, wrapping.
+    /// </summary>
     /// <remarks>
-    /// The word-at-a-time kernel is written over 128-bit vectors; where wider ones are accelerated,
-    /// the row-at-a-time kernel runs at their width instead.
+    /// Where the lines of a block are held in wide registers, the reference is added there, before a value is stored. The
+    /// other kernels write the values first, and the reference is added to each group of blocks while the group is in the
+    /// first-level cache: a second pass over the whole run would read it back from wherever the run has gone by then.
     /// </remarks>
-    private static void UnpackVectorized<T>(
-        ReadOnlySpan<T> packed, int bitWidth, Span<T> output, int lanes, int blocks)
+    internal static void UnpackBlocks<T>(
+        ReadOnlySpan<T> packed, int bitWidth, Span<T> output, int blocks, T reference)
         where T : unmanaged, IBinaryInteger<T>, IUnsignedNumber<T>
     {
-        // `lanes` is 16, 32, 64 or 128 and every vector width divides all four, so the loops of the
-        // row-at-a-time kernels never need a remainder tail.
-        if (Vector512.IsHardwareAccelerated)
+        if (reference == T.Zero)
         {
-            Unpack512(packed, ShapesOf<T>(bitWidth), output, lanes, lanes * bitWidth, blocks);
+            UnpackBlocks(packed, bitWidth, output, blocks);
             return;
         }
 
-        if (Vector256.IsHardwareAccelerated)
+        if (bitWidth == 0)
         {
-            Unpack256(packed, ShapesOf<T>(bitWidth), output, lanes, lanes * bitWidth, blocks);
+            output[..(blocks * BlockSize)].Fill(reference);
             return;
         }
 
-        UnpackWords(
-            ref MemoryMarshal.GetReference(packed), bitWidth, ref MemoryMarshal.GetReference(output), blocks);
+        int wordsPerBlock = BlockByteLength(bitWidth) / Unsafe.SizeOf<T>();
+        if (Vectorizable<T>() && (Wide512 || Wide256))
+        {
+            packed = packed[..(blocks * wordsPerBlock)];
+            ref byte into = ref MemoryMarshal.GetReference(MemoryMarshal.AsBytes(output[..(blocks * BlockSize)]));
+            if (Wide512)
+            {
+                Lines512<T, StoredAdding<T>>(ref MemoryMarshal.GetReference(packed), bitWidth, ref into, blocks, reference, default);
+            }
+            else
+            {
+                Lines256<T, StoredAdding<T>>(ref MemoryMarshal.GetReference(packed), bitWidth, ref into, blocks, reference, default);
+            }
+
+            return;
+        }
+
+        int group = Math.Max(1, AddGroupBytes / (BlockSize * Unsafe.SizeOf<T>()));
+        for (int block = 0; block < blocks; block += group)
+        {
+            int count = Math.Min(group, blocks - block);
+            Span<T> values = output.Slice(block * BlockSize, count * BlockSize);
+            UnpackBlocks(packed.Slice(block * wordsPerBlock, count * wordsPerBlock), bitWidth, values, count);
+            Span<byte> bytes = MemoryMarshal.AsBytes(values);
+            IntegerKernels.AddWrapping(bytes, bytes, Unsafe.SizeOf<T>(), ulong.CreateTruncating(reference));
+        }
+    }
+
+    /// <summary>The bytes of blocks a reference is added to at a time: half the first-level cache.</summary>
+    private const int AddGroupBytes = 16 * 1024;
+
+    /// <summary>Runs the vector kernel of this machine's widest registers over a run of whole blocks.</summary>
+    /// <remarks>The caller's spans are exactly the blocks': the kernels below check nothing.</remarks>
+    private static void UnpackVectorized<T>(
+        ReadOnlySpan<T> packed, int bitWidth, Span<T> output, int blocks)
+        where T : unmanaged, IBinaryInteger<T>, IUnsignedNumber<T>
+    {
+        ref T words = ref MemoryMarshal.GetReference(packed);
+        ref T values = ref MemoryMarshal.GetReference(output);
+        if (Wide512)
+        {
+            Lines512<T, Stored<T>>(ref words, bitWidth, ref Unsafe.As<T, byte>(ref values), blocks, default, default);
+        }
+        else if (Wide256)
+        {
+            Lines256<T, Stored<T>>(ref words, bitWidth, ref Unsafe.As<T, byte>(ref values), blocks, default, default);
+        }
+        else
+        {
+            UnpackWords(ref words, bitWidth, ref values, blocks);
+        }
     }
 
     /// <summary>
@@ -467,11 +518,17 @@ internal static partial class FastLanes
     /// one where it lies.
     /// </summary>
     /// <remarks>
-    /// Measured on 64 columns of 12-bit values, a filter keeping a share of every block: at 51 rows
-    /// a block, the reads one by one take 45 % less time than the whole blocks, at 102 rows 23 %
-    /// less; at 154 the two tie; at 205 rows the whole blocks take 14 % less, at 256 rows 27 % less.
+    /// Measured on takes of rows at random of a million, a column at a time. At about 51 rows a block, the whole blocks take
+    /// 11.5 to 13.6 ns a row where the reads one by one take 15 to 19, with registers of 512 bits, and 15 to 20 where they
+    /// take 17 to 23 with registers of 128; at about 20 rows a block the two tie on both.
     /// </remarks>
-    internal const int WholeBlockRows = 128;
+    internal const int WholeBlockRows = 32;
+
+    /// <summary>
+    /// <see cref="WholeBlockRows"/> where a block unpacks through the scalar loop, a value at a time: a block wanted whole.
+    /// At half of its rows the loop takes twice what the reads one by one take.
+    /// </summary>
+    private const int ScalarWholeBlockRows = BlockSize;
 
     /// <summary>
     /// The values at <paramref name="wanted"/> rows of a run of packed blocks, each block read the
@@ -501,6 +558,7 @@ internal static partial class FastLanes
         ReadOnlySpan<int> rowOf = PackedRowTable(elementBits);
         ReadOnlySpan<int> laneOf = PackedLaneTable(elementBits);
         bool vectorized = Vectorizable<T>() && Vector128.IsHardwareAccelerated;
+        int enough = vectorized ? WholeBlockRows : ScalarWholeBlockRows;
         Span<T> scratch = stackalloc T[BlockSize];
 
         // One pass over the rows: whether a block is read whole is judged on the row a block's worth
@@ -512,12 +570,12 @@ internal static partial class FastLanes
             int block = (wanted[i] + offset) / BlockSize;
             int first = (block * BlockSize) - offset;
             ReadOnlySpan<T> source = packed.Slice(block * wordsPerBlock, wordsPerBlock);
-            int ahead = i + WholeBlockRows - 1;
+            int ahead = i + enough - 1;
             if (ahead < wanted.Length && (uint)(wanted[ahead] - first) < BlockSize)
             {
                 if (vectorized)
                 {
-                    UnpackVectorized(source, bitWidth, scratch, lanes, 1);
+                    UnpackVectorized(source, bitWidth, scratch, 1);
                 }
                 else
                 {
@@ -941,110 +999,6 @@ internal static partial class FastLanes
                 Vector128<T> value = Vector128.LoadUnsafe(ref source, from + at) & mask;
                 (Vector128.LoadUnsafe(ref destination, current + at) | ShiftLeft(value, shift))
                     .StoreUnsafe(ref destination, current + at);
-            }
-        }
-    }
-
-    private static void Unpack512<T>(
-        ReadOnlySpan<T> packed, ReadOnlySpan<Row<T>> shapes, Span<T> output, int lanes,
-        int wordsPerBlock, int blocks)
-        where T : unmanaged, IBinaryInteger<T>, IUnsignedNumber<T>
-    {
-        ref T source = ref MemoryMarshal.GetReference(packed);
-        ref T destination = ref MemoryMarshal.GetReference(output);
-        ref Row<T> shapeTable = ref MemoryMarshal.GetReference(shapes);
-        int rows = shapes.Length;
-        int step = Vector512<T>.Count;
-
-        for (int block = 0; block < blocks; block++)
-        {
-            nuint blockSource = (nuint)((nint)block * wordsPerBlock);
-            nuint blockDestination = (nuint)((nint)block * BlockSize);
-
-            for (int row = 0; row < rows; row++)
-            {
-                ref Row<T> shape = ref Unsafe.Add(ref shapeTable, row);
-                Vector512<T> low = Vector512.Create(shape.LowMask);
-                Vector512<T> high = Vector512.Create(shape.HighMask);
-                nuint current = blockSource + (nuint)(lanes * shape.CurrentWord);
-                nuint next = blockSource + (nuint)(lanes * shape.NextWord);
-                nuint into = blockDestination + (nuint)shape.Destination;
-                int shift = shape.Shift;
-                int currentBits = shape.CurrentBits;
-                // Whether a row straddles two packed words is the same for all its lanes, so the
-                // test is hoisted out of the lane loop.
-                if (shape.Spills)
-                {
-                    for (int lane = 0; lane < lanes; lane += step)
-                    {
-                        Vector512<T> value = ShiftRight(
-                            Vector512.LoadUnsafe(ref source, current + (nuint)lane), shift) & low;
-                        value |= ShiftLeft(
-                            Vector512.LoadUnsafe(ref source, next + (nuint)lane) & high, currentBits);
-                        value.StoreUnsafe(ref destination, into + (nuint)lane);
-                    }
-
-                    continue;
-                }
-
-                for (int lane = 0; lane < lanes; lane += step)
-                {
-                    Vector512<T> value = ShiftRight(
-                        Vector512.LoadUnsafe(ref source, current + (nuint)lane), shift) & low;
-                    value.StoreUnsafe(ref destination, into + (nuint)lane);
-                }
-            }
-        }
-    }
-
-    private static void Unpack256<T>(
-        ReadOnlySpan<T> packed, ReadOnlySpan<Row<T>> shapes, Span<T> output, int lanes,
-        int wordsPerBlock, int blocks)
-        where T : unmanaged, IBinaryInteger<T>, IUnsignedNumber<T>
-    {
-        ref T source = ref MemoryMarshal.GetReference(packed);
-        ref T destination = ref MemoryMarshal.GetReference(output);
-        ref Row<T> shapeTable = ref MemoryMarshal.GetReference(shapes);
-        int rows = shapes.Length;
-        int step = Vector256<T>.Count;
-
-        for (int block = 0; block < blocks; block++)
-        {
-            nuint blockSource = (nuint)((nint)block * wordsPerBlock);
-            nuint blockDestination = (nuint)((nint)block * BlockSize);
-
-            for (int row = 0; row < rows; row++)
-            {
-                ref Row<T> shape = ref Unsafe.Add(ref shapeTable, row);
-                Vector256<T> low = Vector256.Create(shape.LowMask);
-                Vector256<T> high = Vector256.Create(shape.HighMask);
-                nuint current = blockSource + (nuint)(lanes * shape.CurrentWord);
-                nuint next = blockSource + (nuint)(lanes * shape.NextWord);
-                nuint into = blockDestination + (nuint)shape.Destination;
-                int shift = shape.Shift;
-                int currentBits = shape.CurrentBits;
-                // Whether a row straddles two packed words is the same for all its lanes, so the
-                // test is hoisted out of the lane loop.
-                if (shape.Spills)
-                {
-                    for (int lane = 0; lane < lanes; lane += step)
-                    {
-                        Vector256<T> value = ShiftRight(
-                            Vector256.LoadUnsafe(ref source, current + (nuint)lane), shift) & low;
-                        value |= ShiftLeft(
-                            Vector256.LoadUnsafe(ref source, next + (nuint)lane) & high, currentBits);
-                        value.StoreUnsafe(ref destination, into + (nuint)lane);
-                    }
-
-                    continue;
-                }
-
-                for (int lane = 0; lane < lanes; lane += step)
-                {
-                    Vector256<T> value = ShiftRight(
-                        Vector256.LoadUnsafe(ref source, current + (nuint)lane), shift) & low;
-                    value.StoreUnsafe(ref destination, into + (nuint)lane);
-                }
             }
         }
     }

@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace Vorticity.Parquet.Encodings;
 
@@ -14,10 +15,10 @@ namespace Vorticity.Parquet.Encodings;
 /// A value is read where its bytes start, as many bytes as its storage holds, big-endian, then
 /// shifted right arithmetically by the bytes past its own: the load reverses the bytes and the shift
 /// extends the sign, in a few instructions for a storage of 4 or 8 bytes, and for 16 in two loads and
-/// a 128-bit shift. A fixed-length column stored in 16 bytes is widened a value per 128-bit register:
-/// a byte shuffle reverses the value's bytes and repeats its first, whose sign a comparison spreads
-/// over the bytes past it. A value whose storage's worth of bytes runs past the source, the last few,
-/// is widened a byte at a time, and so is a storage of 32 bytes.
+/// a 128-bit shift. A fixed-length column stored in 16 bytes or fewer is widened a register of values at
+/// a time: a byte shuffle reverses each value's bytes and repeats its first, whose sign a comparison
+/// spreads over the bytes past it. A value whose storage's worth of bytes runs past the source, the last
+/// few, is widened a byte at a time, and so is a storage of 32 bytes.
 /// </remarks>
 [SkipLocalsInit]
 internal static class BigEndianDecimals
@@ -30,7 +31,10 @@ internal static class BigEndianDecimals
     /// </summary>
     internal static void WidenFixed(ReadOnlySpan<byte> source, int width, Span<byte> into, int slot, int count)
     {
-        int i = slot == 16 && width is > 0 and <= 16 && Vector128.IsHardwareAccelerated ? Registers(source, width, into, count) : 0;
+        // Held to their lengths here, the source and the storage hold the registers' loads and stores.
+        source = source[..checked(count * width)];
+        into = into[..checked(count * slot)];
+        int i = slot is 4 or 8 or 16 && width > 0 && width <= slot && Vector128.IsHardwareAccelerated ? Registers(source, width, into, slot, count) : 0;
         for (; i < count; i++)
         {
             Widen(source, i * width, width, into.Slice(i * slot, slot));
@@ -109,33 +113,65 @@ internal static class BigEndianDecimals
     }
 
     /// <summary>
-    /// The values a 128-bit register widens, each from a load of 16 bytes at its start: every value
-    /// but those whose 16 bytes run past the source; how many.
+    /// The values registers widen, as many a step as their storage fits in one, from the widest the machine has to 128 bits:
+    /// every value but those whose step would load past the source; how many.
     /// </summary>
-    private static int Registers(ReadOnlySpan<byte> source, int width, Span<byte> into, int count)
+    private static int Registers(ReadOnlySpan<byte> source, int width, Span<byte> into, int slot, int count)
     {
-        // The value's bytes last first, then its first byte again in every place past them, which
-        // the sign comparison turns into its sign.
-        Span<byte> order = stackalloc byte[16];
-        Span<byte> past = stackalloc byte[16];
-        for (int k = 0; k < 16; k++)
+        // Each value's bytes last first, then its first byte again in every place past them, which the sign comparison turns
+        // into its sign. A register's values are counted from its load's first byte, a lane's from its own.
+        Span<byte> order = stackalloc byte[64];
+        Span<byte> past = stackalloc byte[64];
+        for (int k = 0; k < 64; k++)
         {
-            order[k] = (byte)(k < width ? width - 1 - k : 0);
-            past[k] = (byte)(k < width ? 0 : 0xFF);
+            int at = k % slot;
+            order[k] = (byte)((k / slot * width) + (at < width ? width - 1 - at : 0));
+            past[k] = (byte)(at < width ? 0 : 0xFF);
         }
 
-        Vector128<byte> shuffle = Vector128.Create<byte>(order);
-        Vector128<byte> upper = Vector128.Create<byte>(past);
-        int fits = source.Length < 16 ? 0 : Math.Min(count, ((source.Length - 16) / width) + 1);
         ref byte from = ref MemoryMarshal.GetReference(source);
         ref byte to = ref MemoryMarshal.GetReference(into);
-        for (int i = 0; i < fits; i++)
+        int i = 0;
+        if (Avx512Vbmi.IsSupported)
         {
-            Vector128<byte> reversed = Vector128.ShuffleNative(Vector128.LoadUnsafe(ref from, (nuint)(i * width)), shuffle);
-            Vector128<byte> sign = Vector128.LessThan(reversed.AsSByte(), Vector128<sbyte>.Zero).AsByte();
-            Vector128.ConditionalSelect(upper, sign, reversed).StoreUnsafe(ref to, (nuint)(i * 16));
+            // A byte permute reaches all 64 bytes of a load, the whole step's values.
+            Vector512<byte> permute = Vector512.Create<byte>(order);
+            Vector512<byte> upper = Vector512.Create<byte>(past);
+            int step = 64 / slot;
+            for (; i + step <= count && ((long)i * width) + 64 <= source.Length; i += step)
+            {
+                Vector512<byte> reversed = Avx512Vbmi.PermuteVar64x8(Vector512.LoadUnsafe(ref from, (nuint)i * (nuint)width), permute);
+                Vector512<byte> sign = Vector512.LessThan(reversed.AsSByte(), Vector512<sbyte>.Zero).AsByte();
+                Vector512.ConditionalSelect(upper, sign, reversed).StoreUnsafe(ref to, (nuint)i * (nuint)slot);
+            }
         }
 
-        return fits;
+        int lane = 16 / slot;
+        Vector128<byte> shuffle = Vector128.Create<byte>(order[..16]);
+        if (Avx2.IsSupported)
+        {
+            // Two loads of 16 bytes, each lane's at its first value.
+            Vector256<byte> both = Vector256.Create(shuffle, shuffle);
+            Vector256<byte> upper = Vector256.Create<byte>(past[..32]);
+            for (; i + (2 * lane) <= count && ((long)(i + lane) * width) + 16 <= source.Length; i += 2 * lane)
+            {
+                Vector256<byte> loaded = Vector256.Create(
+                    Vector128.LoadUnsafe(ref from, (nuint)i * (nuint)width),
+                    Vector128.LoadUnsafe(ref from, (nuint)(i + lane) * (nuint)width));
+                Vector256<byte> reversed = Avx2.Shuffle(loaded, both);
+                Vector256<byte> sign = Vector256.LessThan(reversed.AsSByte(), Vector256<sbyte>.Zero).AsByte();
+                Vector256.ConditionalSelect(upper, sign, reversed).StoreUnsafe(ref to, (nuint)i * (nuint)slot);
+            }
+        }
+
+        Vector128<byte> places = Vector128.Create<byte>(past[..16]);
+        for (; i + lane <= count && ((long)i * width) + 16 <= source.Length; i += lane)
+        {
+            Vector128<byte> reversed = Vector128.ShuffleNative(Vector128.LoadUnsafe(ref from, (nuint)i * (nuint)width), shuffle);
+            Vector128<byte> sign = Vector128.LessThan(reversed.AsSByte(), Vector128<sbyte>.Zero).AsByte();
+            Vector128.ConditionalSelect(places, sign, reversed).StoreUnsafe(ref to, (nuint)i * (nuint)slot);
+        }
+
+        return i;
     }
 }

@@ -31,7 +31,65 @@ internal sealed class ExtensionDecoder : ArrayDecoder
     public override int Decode(ArrayDecodeContext context, in ArrayNode node, DType dtype, int length)
     {
         ArgumentNullException.ThrowIfNull(context);
+        return Core(context, in node, dtype, length, 0, length, [], ChildRows.Whole);
+    }
 
+    /// <inheritdoc/>
+    public override bool DecodesRange(ArrayDecodeContext context, in ArrayNode node)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        return node.ChildCount == 1 && context.ChildDecodesRange(in node, 0);
+    }
+
+    /// <summary>Its storage's answer: the label is a record.</summary>
+    /// <inheritdoc/>
+    public override bool MaterializesNothing(ArrayDecodeContext context, in ArrayNode node, DType dtype)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        return Labels(in node, dtype) && context.ChildMaterializesNothing(in node, 0, dtype.StorageType);
+    }
+
+    /// <summary>The storage's range under the label: a range of timestamps is a range of their integers.</summary>
+    /// <inheritdoc/>
+    public override int DecodeRange(
+        ArrayDecodeContext context, in ArrayNode node, DType dtype, int length, int start, int count)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        return Core(context, in node, dtype, length, start, count, [], ChildRows.Range);
+    }
+
+    /// <inheritdoc/>
+    public override bool SelectsWithoutFullDecode => true;
+
+    /// <summary>Its storage's answer.</summary>
+    /// <inheritdoc/>
+    public override bool SelectsWithoutFullDecodeOf(ArrayDecodeContext context, in ArrayNode node, DType dtype)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        return Labels(in node, dtype) && context.ChildSelectsWithoutFullDecode(in node, 0, dtype.StorageType);
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>What a row costs is the storage's to say, as a struct's is its fields'.</remarks>
+    public override bool SelectsByRow => false;
+
+    /// <summary>The storage's wanted rows under the label.</summary>
+    /// <inheritdoc/>
+    public override int DecodeSelected(
+        ArrayDecodeContext context, in ArrayNode node, DType dtype, int length, ReadOnlySpan<int> wanted)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        return Core(context, in node, dtype, length, 0, wanted.Length, wanted, ChildRows.Selected);
+    }
+
+    /// <summary>Whether the node is an extension over its storage, which a question of the storage takes for granted.</summary>
+    private static bool Labels(in ArrayNode node, DType dtype) =>
+        node.ChildCount == 1 && !dtype.IsDefault && dtype.Kind == DTypeKind.Extension;
+
+    private static int Core(
+        ArrayDecodeContext context, in ArrayNode node, DType dtype, int length, int start, int count,
+        ReadOnlySpan<int> wanted, ChildRows rows)
+    {
         EncodingMetadata.RequireEmpty(node.Metadata, Id);
         ArrayDecodeContext.RequireBufferCount(node.BufferCount, 0, Id);
         ArrayDecodeContext.RequireChildCount(node.ChildCount, 1, Id);
@@ -43,32 +101,7 @@ internal sealed class ExtensionDecoder : ArrayDecoder
         // The storage is the column itself under a label, so it may stay encoded when this node
         // may: a dictionary of dates is read by code like a dictionary of integers.
         context.KeepEncodingInChild();
-        int storageIndex = context.DecodeChild(in node, 0, storageDType, length);
-        return context.Canonical.AddExtension(dtype, length, storageIndex);
-    }
-
-    /// <inheritdoc/>
-    public override bool DecodesRange(ArrayDecodeContext context, in ArrayNode node)
-    {
-        ArgumentNullException.ThrowIfNull(context);
-        return node.ChildCount == 1 && context.ChildDecodesRange(in node, 0);
-    }
-
-    /// <summary>The storage's range under the label: a range of timestamps is a range of their integers.</summary>
-    /// <inheritdoc/>
-    public override int DecodeRange(
-        ArrayDecodeContext context, in ArrayNode node, DType dtype, int length, int start, int count)
-    {
-        ArgumentNullException.ThrowIfNull(context);
-        EncodingMetadata.RequireEmpty(node.Metadata, Id);
-        ArrayDecodeContext.RequireBufferCount(node.BufferCount, 0, Id);
-        ArrayDecodeContext.RequireChildCount(node.ChildCount, 1, Id);
-        CanonicalSupport.RequireKind(dtype, DTypeKind.Extension, Id);
-
-        DType storageDType = dtype.StorageType;
-        ValidateExtensionDType(dtype, storageDType, context.Scan.HasFile ? context.Scan.File.Session.Options.Extensions : null);
-        context.KeepEncodingInChild();
-        int storageIndex = context.DecodeChildRange(in node, 0, storageDType, length, start, count);
+        int storageIndex = context.DecodeChildRows(in node, 0, storageDType, length, start, count, wanted, rows);
         return context.Canonical.AddExtension(dtype, count, storageIndex);
     }
 

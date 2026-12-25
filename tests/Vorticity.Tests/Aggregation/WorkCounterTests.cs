@@ -35,10 +35,10 @@ public sealed partial class WorkCounterTests
         "count and sum by an ordered key: result 1501672601, rows 300000, lanes 1, lane groups 1, arrays 52 of 3720572 B, copied 0 B, blocks 4/0/0, merge 0 parts 0 entries, peak 3606448 B",
         "count and sum by a strided long: result 1501672601, rows 300000, lanes 1, lane groups 259147, arrays 79 of 27797228 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, peak 18729564 B",
         "count and sum by 10^6 values, the core: result 1501672601, rows 300000, lanes 1, lane groups 37176, arrays 73 of 18380564 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, core: flushes 2 of 267855, bypassed 0, applied 267855 made 259343",
-        "distinct count by 10^5 values: result 299955, rows 300000, lanes 1, lane groups 95013, arrays 66 of 30391424 B, copied 8388352 B, blocks 0/0/4, merge 0 parts 0 entries, peak 19906560 B",
+        "distinct count by 10^5 values: result 299955, rows 300000, lanes 1, lane groups 95013, arrays 71 of 14789712 B, copied 2098432 B, blocks 0/0/4, merge 0 parts 0 entries, peak 10469376 B",
         "distinct values of 10^6: result 129508936719, rows 0, lanes 0, lane groups 0, arrays 0 of 0 B, copied 0 B, blocks 0/0/0, merge  parts 0 entries, peak 0 B",
         "count by a text: result 200000, rows 200000, lanes 1, lane groups 49081, arrays 50 of 7730472 B, copied 1833792 B, blocks 0/12/1, merge 0 parts 0 entries, peak 6029368 B",
-        "count by a text and an int: result 200000, rows 200000, lanes 1, lane groups 196058, arrays 96 of 16256640 B, copied 2882240 B, blocks 0/0/0, merge 0 parts 0 entries, peak 11671504 B",
+        "count by a text and an int: result 200000, rows 200000, lanes 1, lane groups 196058, arrays 83 of 15470272 B, copied 2882240 B, blocks 0/0/0, merge 0 parts 0 entries, peak 11147216 B",
         "count by a name, each once then all again: result 200000, rows 200000, lanes 1, lane groups 100000, arrays 71 of 11901980 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, peak 7947288 B",
         "least and greatest text by 10^3 values: result 56000, rows 200000, lanes 1, lane groups 1000, arrays 22 of 172032 B, copied 0 B, blocks 0/0/13, merge 0 parts 0 entries, peak 1310720 B",
         "distinct users by day: result 299552, rows 300000, lanes 1, lane groups 1, arrays 370 of 2940732 B, copied 0 B, blocks 4/0/0, merge 0 parts 0 entries, peak 2621440 B",
@@ -70,6 +70,7 @@ public sealed partial class WorkCounterTests
             await using VortexFile alone = await one.OpenAsync(await path(), cancellationToken: Ct);
             (long result, AggregationPlan plan) = await run(alone);
             Counts single = Counts.Of(plan);
+            Counts lone = await LoneOfFourAsync(run, await path());
 
             await using VortexSession four = VortexSession.Create(options => options.MaxDegreeOfParallelism = 4);
             await using VortexFile file = await four.OpenAsync(await path(), cancellationToken: Ct);
@@ -77,15 +78,41 @@ public sealed partial class WorkCounterTests
             Counts counts = Counts.Of(fourPlan);
             string line = Line(name, fourResult, fourPlan);
 
-            // The same answer, every row folded once, by four lanes at most; each lane's table grows as
-            // one alone would, a lane's at most what the one lane's took; the merge puts no more groups
-            // into a table than the lanes hold.
+            // The same answer, every row folded once, by four lanes at most; each lane's table takes at most
+            // the arrays the one lane's took; it copies at most what a lane of four that meets every row
+            // does, its tables sized for a quarter of them; the merge puts no more groups into a table than
+            // the lanes hold.
             Assert.True(fourResult == result, line);
             Assert.True(counts.Rows == single.Rows, line);
             Assert.True(counts.Lanes is >= 1 and <= 4 || (counts.Lanes == 0 && single.Lanes == 0), line);
             Assert.True(counts.Arrays <= (counts.Lanes * single.Arrays) + 64, line);
-            Assert.True(counts.Copied <= counts.Lanes * Math.Max(single.Copied, 1L << 20), line);
+            Assert.True(counts.Copied <= counts.Lanes * Math.Max(lone.Copied, 1L << 20), line);
             Assert.True(counts.MergeEntries <= counts.LaneGroups, line);
+        }
+    }
+
+    /// <summary>What a query's run counts when one lane of four meets every row, the others held by other work.</summary>
+    private static async Task<Counts> LoneOfFourAsync(Func<VortexFile, Task<(long Result, AggregationPlan Plan)>> run, string path)
+    {
+        await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = 4);
+        await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+        List<long> held = [];
+        try
+        {
+            while (held.Count < 3 && session.Lanes.TryEnter(out long entered))
+            {
+                held.Add(entered);
+            }
+
+            (_, AggregationPlan plan) = await run(file);
+            return Counts.Of(plan);
+        }
+        finally
+        {
+            foreach (long entered in held)
+            {
+                session.Lanes.Exit(entered);
+            }
         }
     }
 

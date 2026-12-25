@@ -257,6 +257,12 @@ internal sealed partial class ColumnChunkReader : IDisposable
     internal PageLanes? Lanes { get; set; }
 
     /// <summary>
+    /// Whether the pages after the one read decompress on <see cref="Lanes"/>: not those of a column a filter's answer mostly
+    /// steps over, which would be decompressed for nothing.
+    /// </summary>
+    internal bool ReadsAhead { get; set; } = true;
+
+    /// <summary>
     /// Whether a dictionary-encoded page of a flat column is kept as its codes over the dictionary's
     /// entries, read as a dictionary node by a batch that is the page whole, for a scan that keeps
     /// encodings: a predicate is then answered once per entry, and a group keyed by its code. Any
@@ -581,29 +587,57 @@ internal sealed partial class ColumnChunkReader : IDisposable
         }
 
         _rowsLeft -= rows;
-        if (HoldsRetired && _retired.Count > 0)
-        {
-            List<Page> pages = _heldLists.Count > 0 ? _heldLists.Pop() : [];
-            pages.AddRange(_retired);
-            _retired.Clear();
-            _held.Enqueue((Batch, pages));
-        }
-
         return node;
     }
 
     /// <summary>
     /// Whether the pages a read retires are held past the next read, until the scan releases the
     /// batch that read them: a scan whose fields decode batches ahead of its read, which then frees
-    /// them by <see cref="ReleaseHeld"/>.
+    /// them as it begins the batches after (<see cref="BeginBatch"/>).
     /// </summary>
-    internal bool HoldsRetired { get; set; }
+    internal bool HoldsRetired { get; private set; }
 
-    /// <summary>The batch the next read belongs to, which holds its retired pages.</summary>
-    internal long Batch { get; set; }
+    /// <summary>The batch the last read belongs to, for which the pages it retired are held; -1 before the first.</summary>
+    private long _batch;
+
+    /// <summary>Holds the pages each batch retires from now on, those of the batch read last, dead, given back.</summary>
+    internal void StartHolding()
+    {
+        ReleaseRetired();
+        HoldsRetired = true;
+        _batch = -1;
+    }
+
+    /// <summary>
+    /// Begins the decode of batch <paramref name="batch"/>: the pages the batch before it retired held for it, those held for
+    /// the batches up to <paramref name="released"/>, which the scan has released, given back. A batch begun again takes the
+    /// place of the one decoded under its number, which no read will ask for: the pages that one retired go back at once.
+    /// </summary>
+    internal void BeginBatch(long batch, long released)
+    {
+        if (_retired.Count > 0 && batch != _batch)
+        {
+            List<Page> pages = _heldLists.Count > 0 ? _heldLists.Pop() : [];
+            pages.AddRange(_retired);
+            _retired.Clear();
+            _held.Enqueue((_batch, pages));
+        }
+
+        ReleaseRetired();
+        ReleaseHeld(released);
+        _batch = batch;
+    }
+
+    /// <summary>Gives back every page held, the scan having released every batch, and holds no more.</summary>
+    internal void StopHolding()
+    {
+        ReleaseRetired();
+        ReleaseHeld(long.MaxValue);
+        HoldsRetired = false;
+    }
 
     /// <summary>Gives back the pages held for the batches up to <paramref name="through"/>, which the scan has released.</summary>
-    internal void ReleaseHeld(long through)
+    private void ReleaseHeld(long through)
     {
         while (_held.Count > 0 && _held.Peek().Batch <= through)
         {
@@ -1351,7 +1385,7 @@ internal sealed partial class ColumnChunkReader : IDisposable
     /// </summary>
     private void Prefetch()
     {
-        if (Lanes is not { } lanes || _decryption is not null || _codec == CompressionCodec.Uncompressed
+        if (Lanes is not { } lanes || !ReadsAhead || _decryption is not null || _codec == CompressionCodec.Uncompressed
             || _map is not null || _runs.Count != 1 || _runStart != 0 || _chunk.Length != _chunkLength)
         {
             return;
@@ -1610,7 +1644,7 @@ internal sealed partial class ColumnChunkReader : IDisposable
     /// </summary>
     internal LaneWork? Unready(int rows)
     {
-        if (_ahead.Count == 0 || (_page is { } page && page.Rows - page.Read >= rows))
+        if (_ahead.Count == 0 || (_page is { } page && Holds(page, rows)))
         {
             return null;
         }
@@ -1624,6 +1658,22 @@ internal sealed partial class ColumnChunkReader : IDisposable
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// Whether a read of <paramref name="rows"/> rows ends in <paramref name="page"/>, the page after it not looked at: a
+    /// nested column's row that ends with a page which may split it goes on until the next one says it does not.
+    /// </summary>
+    private bool Holds(Page page, int rows)
+    {
+        if (!_nested)
+        {
+            return page.Rows - page.Read >= rows;
+        }
+
+        bool repeats = _leaf.MaxRepetitionLevel > 0;
+        int left = repeats ? page.RowsUnread : page.Entries - page.EntriesRead;
+        return left > rows || (left == rows && (!repeats || _map is not null || page.EndsRows));
     }
 
     /// <summary>
