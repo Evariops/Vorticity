@@ -327,23 +327,27 @@ internal sealed class ShortTextKeys : GroupKeys
         FixedKeys<TextWord> keys = _words!;
         ReadOnlySpan<ulong> present = ArenaWords.Validity(arena, node);
         Span<int> codeGroups = CodeGroups(arena, entries, dictionary.Length);
-        RowCursor cursor = new RowCursor(selection, 0, rows);
-        while (cursor.Next(out int row))
+        CodeWalk walk = new CodeWalk(codes, codeGroups, present, selection, rows, rowGroups);
+        while (walk.Next(keys.NullNumber, out int start, out int end))
         {
-            if (!StorageValues.IsValid(present, row))
+            RowCursor cursor = new RowCursor(selection, start, end);
+            while (cursor.Next(out int row))
             {
-                rowGroups[row] = keys.NullGroup();
-                continue;
-            }
+                if (!StorageValues.IsValid(present, row))
+                {
+                    rowGroups[row] = keys.NullGroup();
+                    continue;
+                }
 
-            int code = (int)codes[row];
-            int group = codeGroups[code];
-            if (group < 0)
-            {
-                group = codeGroups[code] = StorageValues.IsValid(validEntries, code) && dictionary.TryWord(code, out TextWord word) ? keys.Lookup(word) : keys.NullGroup();
-            }
+                int code = (int)codes[row];
+                int group = codeGroups[code];
+                if (group < 0)
+                {
+                    group = codeGroups[code] = StorageValues.IsValid(validEntries, code) && dictionary.TryWord(code, out TextWord word) ? keys.Lookup(word) : keys.NullGroup();
+                }
 
-            rowGroups[row] = group;
+                rowGroups[row] = group;
+            }
         }
 
         Count = keys.Count;

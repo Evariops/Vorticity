@@ -1227,23 +1227,27 @@ internal sealed class FixedKeys<TValue> : GroupKeys
                 ReadOnlySpan<TValue> dictionary = _entries.Of(arena, 0, entries, kind, out ReadOnlySpan<ulong> valid);
                 ReadOnlySpan<ulong> present = ArenaWords.Validity(arena, node);
                 Span<int> codeGroups = CodeGroups(arena, entries, dictionary.Length);
-                RowCursor cursor = new RowCursor(selection, 0, rows);
-                while (cursor.Next(out int row))
+                CodeWalk walk = new CodeWalk(codes, codeGroups, present, selection, rows, rowGroups);
+                while (walk.Next(_null, out int start, out int end))
                 {
-                    if (!StorageValues.IsValid(present, row))
+                    RowCursor cursor = new RowCursor(selection, start, end);
+                    while (cursor.Next(out int row))
                     {
-                        rowGroups[row] = NullGroup();
-                        continue;
-                    }
+                        if (!StorageValues.IsValid(present, row))
+                        {
+                            rowGroups[row] = NullGroup();
+                            continue;
+                        }
 
-                    int code = (int)codes[row];
-                    int group = codeGroups[code];
-                    if (group < 0)
-                    {
-                        group = codeGroups[code] = StorageValues.IsValid(valid, code) ? Lookup(dictionary[code]) : NullGroup();
-                    }
+                        int code = (int)codes[row];
+                        int group = codeGroups[code];
+                        if (group < 0)
+                        {
+                            group = codeGroups[code] = StorageValues.IsValid(valid, code) ? Lookup(dictionary[code]) : NullGroup();
+                        }
 
-                    rowGroups[row] = group;
+                        rowGroups[row] = group;
+                    }
                 }
 
                 return false;
@@ -3152,23 +3156,27 @@ internal sealed class BytesKeys : GroupKeys
                 BytesBlock dictionary = BytesBlock.Canonical(arena, entries, out ReadOnlySpan<ulong> valid);
                 ReadOnlySpan<ulong> present = ArenaWords.Validity(arena, node);
                 Span<int> codeGroups = CodeGroups(arena, entries, dictionary.Length);
-                RowCursor cursor = new RowCursor(selection, 0, rows);
-                while (cursor.Next(out int row))
+                CodeWalk walk = new CodeWalk(codes, codeGroups, present, selection, rows, rowGroups);
+                while (walk.Next(_null, out int start, out int end))
                 {
-                    if (!StorageValues.IsValid(present, row))
+                    RowCursor cursor = new RowCursor(selection, start, end);
+                    while (cursor.Next(out int row))
                     {
-                        rowGroups[row] = NullGroup();
-                        continue;
-                    }
+                        if (!StorageValues.IsValid(present, row))
+                        {
+                            rowGroups[row] = NullGroup();
+                            continue;
+                        }
 
-                    int code = (int)codes[row];
-                    int group = codeGroups[code];
-                    if (group < 0)
-                    {
-                        group = codeGroups[code] = StorageValues.IsValid(valid, code) ? Lookup(dictionary[code]) : NullGroup();
-                    }
+                        int code = (int)codes[row];
+                        int group = codeGroups[code];
+                        if (group < 0)
+                        {
+                            group = codeGroups[code] = StorageValues.IsValid(valid, code) ? Lookup(dictionary[code]) : NullGroup();
+                        }
 
-                    rowGroups[row] = group;
+                        rowGroups[row] = group;
+                    }
                 }
 
                 return false;
