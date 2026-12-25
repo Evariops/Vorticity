@@ -3,8 +3,8 @@ using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
-using ManagedCompressions.Zstd;
 using Vorticity.Buffers;
+using Vorticity.Codecs;
 using Vorticity.Serialization.Protobuf;
 using Vorticity.Types;
 
@@ -109,7 +109,7 @@ internal sealed class ZstdBuffersDecoder : ArrayDecoder
         // build its tables and literal buffer for every buffer, and one a context kept was one a context parked in the pool
         // held, 160 KB to 1.4 MB each.
         int firstBuffer = -1;
-        ZstdDecompressor reused = ZstdDecoders.Rent();
+        ZstdFrameDecoder reused = ZstdDecoders.Rent();
         try
         {
             for (int i = 0; i < buffers; i++)

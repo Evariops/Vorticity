@@ -1,5 +1,5 @@
 using System;
-using ManagedCompressions.Zstd;
+using Vorticity.Codecs;
 using Vorticity.Parquet;
 using Vorticity.Parquet.Codecs;
 using Vorticity.Parquet.Metadata;
@@ -65,8 +65,8 @@ public sealed class PageCodecTests
     public void EveryWrittenCodecReadsBackEveryShapeAndLength()
     {
         Random random = new(5);
-        ZstdCompressor zstdOut = new(3);
-        ZstdDecompressor zstdIn = new();
+        ZstdFrameEncoder zstdOut = new(3);
+        ZstdFrameDecoder zstdIn = new();
         foreach (int length in new[] { 0, 1, 15, 16, 17, 100, 4096, 65_535, 65_536, 65_537, 300_000 })
         {
             for (int shape = 0; shape < 4; shape++)
@@ -296,7 +296,7 @@ public sealed class PageCodecTests
     public void RandomStreamsFailOnlyWithAFormatException()
     {
         Random random = new(11);
-        ZstdDecompressor zstd = new();
+        ZstdFrameDecoder zstd = new();
         byte[] buffer = new byte[200];
         for (int round = 0; round < 10_000; round++)
         {

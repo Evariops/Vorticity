@@ -3,10 +3,10 @@ using System.Runtime.InteropServices;
 using System.Buffers.Binary;
 using System.Text;
 using System.Text.Unicode;
-using ManagedCompressions.Zstd;
 using Vorticity.Arrays.Decoders.Canonical;
 using Vorticity.Arrays.Metadata;
 using Vorticity.Buffers;
+using Vorticity.Codecs;
 using Vorticity.Types;
 
 namespace Vorticity.Arrays.Decoders.Compressed;
@@ -560,7 +560,7 @@ internal sealed class ZstdDecoder : ArrayDecoder
         // A decompressor of the process's for this decode alone, with the dictionary or without: it reads the dictionary
         // where the node has it, and builds its tables once for the frames and decodes that give the same. One a context
         // kept was one a context parked in the pool held, 160 KB to 1.4 MB each.
-        ZstdDecompressor decoder = ZstdDecoders.Rent();
+        ZstdFrameDecoder decoder = ZstdDecoders.Rent();
         int written = 0;
         try
         {
@@ -865,7 +865,7 @@ internal sealed class ZstdDecoder : ArrayDecoder
     private static void RequireDeclaredContentSize(
         ReadOnlySpan<byte> frame, ulong declared, int index)
     {
-        if (!ZstdDecompressor.TryGetFrameContentSize(frame, out ulong content))
+        if (!ZstdFrameDecoder.TryGetFrameContentSize(frame, out ulong content))
         {
             CompressedThrow.Format($"{Id} frame {index} does not declare a content size.");
         }

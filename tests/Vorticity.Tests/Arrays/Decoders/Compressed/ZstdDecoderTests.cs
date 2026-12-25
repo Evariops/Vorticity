@@ -4,16 +4,16 @@
 // the default writer emits neither, both are legal, and `validate` upstream has explicit rules for
 // them.
 //
-// Fixtures are compressed here rather than checked in, because ManagedCompressions.Zstd's compressor
-// writes the frame content size into the header -- which is exactly what the decoder's
-// validate_frame_content_size check reads back.
+// Fixtures are compressed here rather than checked in, because the compressor writes the frame
+// content size into the header -- which is exactly what the decoder's validate_frame_content_size
+// check reads back.
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Text;
-using ManagedCompressions.Zstd;
 using Vorticity.Arrays;
 using Vorticity.Arrays.Metadata;
+using Vorticity.Tests.Codecs;
 using Vorticity.Types;
 using Xunit;
 
@@ -605,18 +605,9 @@ public sealed class ZstdDecoderTests
         return stream;
     }
 
-    private static byte[] Compress(ReadOnlySpan<byte> data) => Frame(new ZstdCompressor(), data);
+    private static byte[] Compress(ReadOnlySpan<byte> data) => TestFrames.Of(data, []);
 
-    private static byte[] CompressWith(ReadOnlySpan<byte> data, byte[] dictionary) =>
-        Frame(new ZstdCompressor(ZstdCompressor.DefaultLevel, dictionary), data);
-
-    private static byte[] Frame(ZstdCompressor compressor, ReadOnlySpan<byte> data)
-    {
-        byte[] destination = new byte[ZstdCompressor.GetMaxCompressedLength(data.Length)];
-        Assert.Equal(
-            System.Buffers.OperationStatus.Done, compressor.Compress(data, destination, out _, out int written));
-        return destination.AsSpan(0, written).ToArray();
-    }
+    private static byte[] CompressWith(ReadOnlySpan<byte> data, byte[] dictionary) => TestFrames.Of(data, dictionary);
 
     private static string[] ReadStrings(CanonicalNode node, int length)
     {
