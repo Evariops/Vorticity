@@ -335,6 +335,44 @@ public sealed class DistinctBitsTests
         Assert.Equal(all.Count, lanes[0].Result(0));
     }
 
+    // Eight lanes under one megabyte, each with values in the scratch already and others held as bits: written out before the
+    // parts are merged, they leave the parts the room they reserved to be written, a quarter of a megabyte a lane.
+    [Fact]
+    public async Task LanesThatWriteTheirBitsLeaveTheMergeItsRoom()
+    {
+        Random random = new Random(12);
+        string scratch = TestScratch.Create("vorticity-distinct-room-");
+        using QueryMemory memory = new QueryMemory(new QueryMemoryBudget(1 << 20));
+        using SpillScope scope = new SpillScope(new VortexSessionOptions { ScratchDirectory = scratch }, memory);
+        FixedDistinctSlot<long>[] lanes = new FixedDistinctSlot<long>[8];
+        TableArrays[] accounts = new TableArrays[lanes.Length];
+        HashSet<long> all = [];
+        for (int p = 0; p < lanes.Length; p++)
+        {
+            FixedDistinctSlot<long> lane = lanes[p] = Ungrouped();
+            lane.Govern(accounts[p] = new TableArrays(memory) { Overdraws = true });
+            for (int batch = 1; batch <= 20; batch++)
+            {
+                long[] values = [.. Enumerable.Range(0, 3_000).Select(_ => (long)random.Next(60_000))];
+                Step(lane, batch, values, []);
+                all.UnionWith(values);
+                if (batch == 10)
+                {
+                    SpillBuffer page = new SpillBuffer(memory);
+                    await lane.SpillAsync(scope, page, TestContext.Current.CancellationToken);
+                    page.Release();
+                }
+            }
+
+            accounts[p].GiveBackAhead();
+        }
+
+        Assert.InRange(memory.Held, 1, memory.Ceiling / 4);
+        await lanes[0].MergeSpilledAsync(lanes, scope, new Spread(new LaneBudget(4), 4), memory, TestContext.Current.CancellationToken);
+        Assert.Equal(all.Count, lanes[0].Result(0));
+        Assert.InRange(memory.Held, 0, memory.Ceiling / 4);
+    }
+
     private static FixedDistinctSlot<long> Ungrouped()
     {
         FixedDistinctSlot<long> slot = new FixedDistinctSlot<long>(StorageKind.Primitive);

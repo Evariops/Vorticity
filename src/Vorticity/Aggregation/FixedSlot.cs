@@ -1609,6 +1609,10 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
             {
                 FixedDistinctSlot<TValue> lane = (FixedDistinctSlot<TValue>)slot;
                 await lane.SpillAsync(scope, page, cancellationToken).ConfigureAwait(false);
+
+                // What the lane reserved ahead to write its values goes back with them: it folds no more, and a few lanes'
+                // would outweigh a small budget before the first part asks for its own.
+                lane._account.GiveBackAhead();
                 foreach (SpillRun run in lane._runs ?? [])
                 {
                     runs.Add(run);
