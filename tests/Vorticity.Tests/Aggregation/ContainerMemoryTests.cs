@@ -87,4 +87,20 @@ public sealed class ContainerMemoryTests
             Directory.Delete(root, recursive: true);
         }
     }
+
+    /// <summary>
+    /// What everything in a container uses counts whole against a heap that is the container's share, and against a heap
+    /// held to less only past the room that leaves: a process of 2 GiB of addresses, or of a heap limit of its own, in a
+    /// container of 16 GiB that uses 2.
+    /// </summary>
+    [Fact]
+    public void TheContainersRestCountsPastTheRoomAHeapHeldToLessLeaves()
+    {
+        const long Gib = 1L << 30;
+        Assert.Equal(2 * Gib, QueryMemoryBudget.AgainstHeap(2 * Gib, 16 * Gib, 12 * Gib));
+        Assert.Equal(2 * Gib, QueryMemoryBudget.AgainstHeap(2 * Gib, 16 * Gib, 16 * Gib));
+        Assert.Equal(0, QueryMemoryBudget.AgainstHeap(2 * Gib, 16 * Gib, 2 * Gib));
+        Assert.Equal(0, QueryMemoryBudget.AgainstHeap(10 * Gib, 16 * Gib, 2 * Gib));
+        Assert.Equal(3 * Gib, QueryMemoryBudget.AgainstHeap(13 * Gib, 16 * Gib, 2 * Gib));
+    }
 }

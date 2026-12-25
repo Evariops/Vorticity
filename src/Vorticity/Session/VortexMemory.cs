@@ -21,6 +21,10 @@ namespace Vorticity;
 /// Without a limit set, outside a container, the process is held to the collector's limit: the machine's memory, or the
 /// heap's hard limit the host configured.
 /// </para>
+/// <para>
+/// A 32-bit process is held to 2 GiB at the most, whatever the machine's memory: what it addresses. Its collector takes no
+/// limit once it runs, so a limit set there holds the library's own work alone.
+/// </para>
 /// </remarks>
 public static class VortexMemory
 {
@@ -30,11 +34,17 @@ public static class VortexMemory
     /// <summary>The share of the limit, one in this many, the collector's heap leaves to the rest of the process: a quarter, as the runtime leaves in a container.</summary>
     private const int NativeShare = 4;
 
+    /// <summary>
+    /// What a 32-bit process is reckoned to address, 2 GiB: what every system gives it, where some give up to four. The
+    /// collector there may name the machine's memory, which such a process never holds.
+    /// </summary>
+    private const long Addressable32 = 2L << 30;
+
     private static readonly Lock Gate = new Lock();
 
     // What the collector may commit when the process started: a hard limit configured, its share of a container's, or the
     // machine's memory; what it may commit now, once a limit set held it to less.
-    private static readonly long s_collectorAtStart = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+    private static readonly long s_collectorAtStart = Available();
     private static long s_collector = s_collectorAtStart;
 
     // The limit set; 0 for none.
@@ -161,7 +171,7 @@ public static class VortexMemory
     /// <summary>Under <see cref="Gate"/>: holds the collector's heap to its share of <paramref name="bytes"/>, then the library to the limit.</summary>
     private static void HoldLocked(long bytes)
     {
-        long heap = bytes - (bytes / NativeShare);
+        long heap = HeapOf(bytes);
         if (heap < s_collectorAtStart)
         {
             HoldHeap(heap, bytes);
@@ -174,8 +184,19 @@ public static class VortexMemory
             s_heapHeld = false;
         }
 
-        Volatile.Write(ref s_collector, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes);
+        // The collector of a 32-bit process takes no limit once it runs: the library's own work is held to the heap's all the same.
+        Volatile.Write(ref s_collector, IntPtr.Size == sizeof(long) ? Available() : Math.Min(Available(), heap));
         Volatile.Write(ref s_limit, bytes);
+    }
+
+    /// <summary>The heap a process held to <paramref name="limit"/> bytes keeps: three quarters of it, what the runtime gives itself in a container.</summary>
+    internal static long HeapOf(long limit) => limit - (limit / NativeShare);
+
+    /// <summary>What the collector says it may commit, and in a 32-bit process no more than that addresses.</summary>
+    private static long Available()
+    {
+        long available = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+        return IntPtr.Size == sizeof(long) ? available : Math.Min(available, Addressable32);
     }
 
     /// <summary>
