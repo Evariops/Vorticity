@@ -93,6 +93,7 @@ public sealed class NativeTypeSurfaceTests
     [Fact]
     public async Task An128BitIntegerPastThirtyEightDigitsIsRefusedWithTheWayOut()
     {
+        HostProcess.HasNativeIntegersOf64Bits();
         CancellationToken ct = TestContext.Current.CancellationToken;
         AllTypes[] rows = MatrixRows.Build(Shape.Constant, count: 4);
         rows[2] = rows[2] with { I128 = Int128.MaxValue };

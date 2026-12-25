@@ -89,6 +89,11 @@ internal sealed unsafe class MappedFileOwner : SegmentOwner
             return new MappedFileOwner(view: null, ownsHandle ? handle : null, mapped, length);
         }
 
+        if (IntPtr.Size != sizeof(long) && length > int.MaxValue)
+        {
+            throw new IOException($"A 32-bit process has no addresses to map a file of {length} bytes: read it with a {nameof(FileSegmentSource)}.");
+        }
+
         // leaveOpen: true — the handle's lifetime is ours to manage. The file object holds a
         // reference on the handle for as long as it lives, and on Unix the handle holds the lock
         // FileShare asked for, so it is dropped as soon as the view exists: the view does not need

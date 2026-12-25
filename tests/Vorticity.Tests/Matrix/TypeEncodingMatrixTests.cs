@@ -105,10 +105,13 @@ public sealed class TypeEncodingMatrixTests
     /// report: written once a run, for the matrix, its canonical twin, and the tests that read the
     /// same rows under the same hint.
     /// </summary>
-    internal static Task<(string Path, WriteReport Report)> WrittenAsync(Shape shape, EncodingHint hint) =>
-        SharedFiles.GetAsync(
+    internal static Task<(string Path, WriteReport Report)> WrittenAsync(Shape shape, EncodingHint hint)
+    {
+        HostProcess.HasNativeIntegersOf64Bits();
+        return SharedFiles.GetAsync(
             $"{nameof(TypeEncodingMatrixTests)}/{shape}/{hint}",
             path => WriteAsync(path, MatrixRows.Shared(shape), hint, CancellationToken.None, MatrixRows.BlockRows));
+    }
 
     /// <summary>
     /// The read-back of one distinct file, shared by the cases that write it: no case's cancellation

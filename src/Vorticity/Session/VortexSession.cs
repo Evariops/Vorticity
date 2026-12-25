@@ -171,7 +171,8 @@ public sealed class VortexSessionOptions
     /// a writer that shares the file, can. Windows refuses the cut to the writer instead, as long as
     /// the file is mapped, kept mappings included. Positional reads turn that into a
     /// <see cref="VortexFormatException"/> on the read: the choice of a service that reads files
-    /// others may truncate.
+    /// others may truncate. A 32-bit process reads positionally whatever this says: it has no addresses to
+    /// spare for whole files.
     /// </remarks>
     public bool MapFiles
     {
@@ -352,7 +353,7 @@ public sealed class VortexSession : IAsyncDisposable
         Options = options;
         ReadGate = new SemaphoreSlim(options.MaxConcurrentReads, options.MaxConcurrentReads);
         Lanes = new Execution.LaneBudget(options.MaxDegreeOfParallelism);
-        Mappings = options.MapFiles && options.MappedFileCacheCount > 0 && FileInode.IsSupported
+        Mappings = MapsFiles && options.MappedFileCacheCount > 0 && FileInode.IsSupported
             ? new MappedFileCache(options.MappedFileCacheCount)
             : null;
         Keys = options.Keyring is { } keyring ? new Sealing.SessionKeys(keyring) : null;
@@ -366,6 +367,12 @@ public sealed class VortexSession : IAsyncDisposable
 
     /// <summary>What this session owns, frozen.</summary>
     public VortexSessionOptions Options { get; }
+
+    /// <summary>
+    /// Whether a file opened from a path is mapped: when the options say so, in a 64-bit process. A 32-bit one has two to
+    /// four gigabytes of addresses for its heap, its libraries and every mapping, which a few files of a scan would take.
+    /// </summary>
+    internal bool MapsFiles => Options.MapFiles && IntPtr.Size == sizeof(long);
 
     /// <summary>The bound on reads in flight across the session.</summary>
     internal SemaphoreSlim ReadGate { get; }

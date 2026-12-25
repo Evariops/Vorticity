@@ -137,6 +137,7 @@ public sealed class LocalFileSourceTests
     [Fact]
     public async Task AnOpenMapsNothingAndAScanMapsTheFile()
     {
+        HostProcess.MapsFiles();
         Decoders.EnsureRegistered();
 
         // A session of its own: the default one may keep this file mapped from another test, and
@@ -162,6 +163,7 @@ public sealed class LocalFileSourceTests
     [Fact]
     public async Task AFileTheOpenReadWholeIsScannedFromThatReadAndNeverMapped()
     {
+        HostProcess.MapsFiles();
         Decoders.EnsureRegistered();
         string path = Corpus.Path("encodings/bool");
         Assert.True(new System.IO.FileInfo(path).Length <= VortexOpenOptions.DefaultInitialReadBytes);
@@ -185,6 +187,7 @@ public sealed class LocalFileSourceTests
     [Fact]
     public async Task AScanItsZoneMapsRuleOutMapsNothing()
     {
+        HostProcess.MapsFiles();
         Decoders.EnsureRegistered();
 
         // A session of its own, for the reason the test above gives.
@@ -378,6 +381,7 @@ public sealed class LocalFileSourceTests
     [Fact]
     public async Task ASessionThatKeepsNoMappingScansWithoutOneOnWindows()
     {
+        HostProcess.MapsFiles();
         Decoders.EnsureRegistered();
         await using VortexSession session = VortexSession.Create(options => options.MappedFileCacheCount = 0);
         await using VortexFile file = await session.OpenAsync(Corpus.Path("distributions/high_cardinality_i64_r8193"), cancellationToken: CancellationToken.None);
@@ -396,6 +400,7 @@ public sealed class LocalFileSourceTests
     [Fact]
     public async Task AScanOfManySegmentsSmallerThanAPageMapsTheFileEverywhere()
     {
+        HostProcess.MapsFiles();
         // 325 segments of 2 KiB on average: a read per run of them costs more than the pages they
         // share, once the scan reads enough of them to repay the mapping. A narrow filter reads a
         // few, and on Windows reads them positionally.
