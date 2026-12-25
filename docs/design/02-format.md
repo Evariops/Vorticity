@@ -297,7 +297,7 @@ Two caveats:
   features), so ordinary files need neither. This library reads both, including every type, mode and
   delta pco has, and writes both. Zstd costs it no third-party dependency, since its frames go
   through `ManagedCompressions.Zstd`, the managed Zstandard of a sibling Evariops project, which
-  writes libzstd's frames byte for byte. Pco is ported, and its encoder is tried by the size-first profile the way
+  writes libzstd's frames byte for byte, or the runtime's own libzstd in a 32-bit process. Pco is ported, and its encoder is tried by the size-first profile the way
   `with_compact()` tries it.
 * `fastlanes.delta` belongs to no edition. The Delta scheme is in the list, but the edition allowlist
   forbids its id, so it only appears in files written with enforcement turned off.
