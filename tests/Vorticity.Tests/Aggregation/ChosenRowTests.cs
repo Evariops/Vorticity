@@ -177,7 +177,7 @@ public sealed partial class ChosenRowTests
         string path = await WriteAsync(rows, Chunked);
         try
         {
-            await using VortexFile file = await VortexFile.OpenAsync(path, Ct);
+            await using VortexFile file = await HostProcess.OpenMappedAsync(VortexSession.Default, path, Ct);
 
             // The ten minutes of the highest prices, and the size of the row of each.
             int[] top = [.. rows.Select((row, position) => (row, position)).GroupBy(r => r.row.Minute)

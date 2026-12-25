@@ -22,17 +22,7 @@ public sealed class PinnedFreeRestTests
     [Fact]
     public async Task TheFreeSpaceOfThePinnedHeapIsRestAndAsksNoCollection()
     {
-        ProcessStartInfo start = new ProcessStartInfo("dotnet")
-        {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-        };
-        start.ArgumentList.Add("exec");
-        start.ArgumentList.Add(typeof(PinnedFreeRestTests).Assembly.Location);
-        start.ArgumentList.Add("-method");
-        start.ArgumentList.Add($"{typeof(PinnedFreeRestTests).FullName}.{nameof(HolesInThePinnedHeap)}");
-        start.ArgumentList.Add("-noLogo");
+        ProcessStartInfo start = HostProcess.Alone(typeof(PinnedFreeRestTests), nameof(HolesInThePinnedHeap));
         start.Environment["DOTNET_GCHeapHardLimit"] = "0x20000000";
         start.Environment["DOTNET_gcServer"] = "0";
         start.Environment.Remove(VortexMemory.LimitVariable);

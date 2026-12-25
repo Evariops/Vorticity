@@ -34,7 +34,8 @@ public sealed partial class ParquetWriterTests
     /// <summary>
     /// A block of a wide column stages its values whole before its pages are cut, as the entries of its
     /// dictionary while it has one: 64 MiB of them, staged in a block not yet full, are held in the
-    /// writer's account, not the compressed chunk alone.
+    /// writer's account, not the compressed chunk alone. A quarter as many in a 32-bit process, whose
+    /// 2 GiB the tests beside share.
     /// </summary>
     [Theory]
     [InlineData(ParquetEncodingHint.Auto)]
@@ -43,6 +44,7 @@ public sealed partial class ParquetWriterTests
     public async Task AWideColumnsStagedValuesAreCountedByTheWriter(ParquetEncodingHint hint)
     {
         using TempPath path = new();
+        int rows = Environment.Is64BitProcess ? 1_024 : 256;
         string wide = new('a', 64 << 10);
         await using ParquetFileWriter writer = VortexSession.Default.CreateParquetWriter(
             path.Value, [("text", VortexType.Utf8)], new ParquetWriteOptions
@@ -53,7 +55,7 @@ public sealed partial class ParquetWriterTests
                 Hints = new Dictionary<string, ParquetEncodingHint> { ["text"] = hint },
             });
         ColumnsBuilder builder = writer.Builder();
-        for (int row = 0; row < 1_024; row++)
+        for (int row = 0; row < rows; row++)
         {
             builder.Column<string>(0).Append(wide + row);
         }
@@ -61,7 +63,7 @@ public sealed partial class ParquetWriterTests
         long built = writer.Account.Held;
         await writer.WriteAsync(builder, Ct);
         long staged = writer.Account.Held - built;
-        Assert.True(staged >= 64L << 20, $"The writer's account holds {staged} bytes more with 64 MiB of values staged.");
+        Assert.True(staged >= (long)rows * wide.Length, $"The writer's account holds {staged} bytes more with {(rows * wide.Length) >> 20} MiB of values staged.");
         await writer.CompleteAsync(Ct);
     }
 
