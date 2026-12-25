@@ -51,7 +51,7 @@ public sealed partial class WorkCounterTests
         foreach ((string name, Func<VortexFile, Task<(long Result, AggregationPlan Plan)>> run, Func<Task<string>> path) in Queries())
         {
             await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = 1);
-            await using VortexFile file = await session.OpenAsync(await path(), cancellationToken: Ct);
+            await using VortexFile file = await HostProcess.OpenMappedAsync(session, await path(), Ct);
             (long result, AggregationPlan plan) = await run(file);
             lines.Add(Line(name, result, plan));
         }

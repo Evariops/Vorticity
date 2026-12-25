@@ -97,7 +97,15 @@ internal sealed unsafe class SpoolFile : IDisposable, IBodyHolder
             }
 
             await file.FlushAsync(cancellationToken).ConfigureAwait(false);
-            spool.Map(written);
+            try
+            {
+                spool.Map(written);
+            }
+            catch (Exception failure) when (IntPtr.Size != sizeof(long) && failure is IOException or ArgumentException or OutOfMemoryException)
+            {
+                throw new ObjectStoreException($"A 32-bit process has no addresses to map the {written} bytes of '{key}' it spooled: put it without a spool directory, or from a 64-bit process.", failure);
+            }
+
             return spool;
         }
         catch

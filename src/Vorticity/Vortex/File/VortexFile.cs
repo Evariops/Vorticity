@@ -205,7 +205,7 @@ public sealed partial class VortexFile : IAsyncDisposable
     private static ValueTask<VortexFile> OpenPlainAsync(
         string path, VortexOpenOptions options, VortexSession session, CancellationToken cancellationToken)
     {
-        ISegmentReader source = session.Options.MapFiles
+        ISegmentReader source = session.MapsFiles
             ? LocalFileSource.Open(path, session.Mappings)
             : SessionReader.Wrap(new FileSegmentSource(path), session);
         ValueTask<VortexFile> open = OpenCoreAsync(source, options, ownsSource: true, cancellationToken);

@@ -180,7 +180,7 @@ public sealed class ParquetFile : IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(path);
         ArgumentNullException.ThrowIfNull(options);
-        ISegmentReader reader = session.Options.MapFiles
+        ISegmentReader reader = session.MapsFiles
             ? LocalFileSource.Open(path, session.Mappings)
             : SessionReader.Wrap(new FileSegmentSource(path), session);
         try
@@ -194,8 +194,11 @@ public sealed class ParquetFile : IAsyncDisposable
         }
     }
 
-    /// <summary>Reads the tail, then the footer when the tail does not hold it whole, and compiles the schema.</summary>
-    private static async ValueTask<ParquetFile> OpenAsync(ISegmentReader reader, ParquetOpenOptions options, VortexSession session, CancellationToken cancellationToken)
+    /// <summary>
+    /// Opens the file <paramref name="reader"/> reads, which the file opened then owns: reads the tail, then the footer when
+    /// the tail does not hold it whole, and compiles the schema.
+    /// </summary>
+    internal static async ValueTask<ParquetFile> OpenAsync(ISegmentReader reader, ParquetOpenOptions options, VortexSession session, CancellationToken cancellationToken)
     {
         long length = await reader.GetLengthAsync(cancellationToken).ConfigureAwait(false);
         if (length < 12)
