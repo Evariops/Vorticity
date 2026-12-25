@@ -2225,8 +2225,13 @@ internal sealed class AggregationPartition
     /// table with those of the lanes that ran out before it, in series into the largest, each let go
     /// once merged: they give back memory now, not at the pass's end, to the lanes that still run.
     /// </summary>
+    /// <remarks>
+    /// The groups of its rows go back first. Once it is told ended, another lane may merge it and let it go, whatever
+    /// this one does: given back after, they went back twice now and then, and the pool lent them to two lanes at once.
+    /// </remarks>
     internal async ValueTask EndedAsync(CancellationToken cancellationToken)
     {
+        FoldsNoMore();
         if (Pressure is not { } pressure || _core is not null)
         {
             return;
@@ -2292,8 +2297,11 @@ internal sealed class AggregationPartition
         }
     }
 
-    /// <summary>Whether the lane ran out of rows without turning to the core, under pressure.</summary>
+    /// <summary>Whether the lane ran out of rows without turning to the core, under pressure: any lane may merge it from then on.</summary>
     internal bool HasEnded => Volatile.Read(ref _ended);
+
+    /// <summary>Whether the partition holds the groups of a batch's rows: never once it <see cref="HasEnded"/>.</summary>
+    internal bool HoldsRowGroups => _rowGroups.Length > 0;
 
     // Whether the lane kept its table when it was to turn, the core unable to hold the query or its table
     // too small to repay emptying it.
@@ -5962,7 +5970,6 @@ internal static class AggregationEngine
                 }
 
                 await partition.EndedAsync(token).ConfigureAwait(false);
-                partition.FoldsNoMore();
             }
             catch
             {

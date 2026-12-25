@@ -258,7 +258,8 @@ public sealed partial class DirectGroupKeysTests
 
     // Lanes that number one span whole, a value in five on no row, and the query turned to the core as the first of them runs
     // out of rows: the others end while those that did are merged, and none brings the values no row met. Asked thirty times,
-    // the lanes ending in another order each: about half of them held such values when a lane was merged as it ended.
+    // the lanes ending in another order each: about half of them held such values when a lane was merged as it ended. And a
+    // lane told ended holds the groups of its rows no more: the one that merges it gives back all it holds.
     [Fact]
     public async Task LanesThatEndWhileOthersAreMergedBringOnlyTheValuesMet()
     {
@@ -283,6 +284,7 @@ public sealed partial class DirectGroupKeysTests
                 totals.Plan.CoreUnderPressure = true;
                 AggregationPartition[] lanes = [];
                 totals.Plan.Watch = partitions => Volatile.Write(ref lanes, partitions);
+                bool held = false;
                 using CancellationTokenSource read = new CancellationTokenSource();
                 Thread turning = new Thread(() =>
                 {
@@ -293,6 +295,11 @@ public sealed partial class DirectGroupKeysTests
 
                     // Asked for, the core is made, and every lane that ends from then on merges its table with the others'.
                     _ = Array.Find(Volatile.Read(ref lanes), lane => lane.Pressure is not null)?.Pressure!.Core;
+                    while (!read.IsCancellationRequested)
+                    {
+                        held |= Array.Exists(Volatile.Read(ref lanes), lane => lane.HasEnded && lane.HoldsRowGroups);
+                        Thread.SpinWait(20);
+                    }
                 });
                 turning.Start();
                 List<SparseTotal> answer;
@@ -307,6 +314,7 @@ public sealed partial class DirectGroupKeysTests
                 }
 
                 Assert.Equal(expected, answer.OrderBy(t => t.Sparse));
+                Assert.False(held);
             }
         }
         finally
