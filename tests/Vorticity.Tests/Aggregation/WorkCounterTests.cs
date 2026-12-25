@@ -70,6 +70,7 @@ public sealed partial class WorkCounterTests
             await using VortexFile alone = await one.OpenAsync(await path(), cancellationToken: Ct);
             (long result, AggregationPlan plan) = await run(alone);
             Counts single = Counts.Of(plan);
+            Counts lone = await LoneOfFourAsync(run, await path());
 
             await using VortexSession four = VortexSession.Create(options => options.MaxDegreeOfParallelism = 4);
             await using VortexFile file = await four.OpenAsync(await path(), cancellationToken: Ct);
@@ -77,15 +78,41 @@ public sealed partial class WorkCounterTests
             Counts counts = Counts.Of(fourPlan);
             string line = Line(name, fourResult, fourPlan);
 
-            // The same answer, every row folded once, by four lanes at most; each lane's table grows as
-            // one alone would, a lane's at most what the one lane's took; the merge puts no more groups
-            // into a table than the lanes hold.
+            // The same answer, every row folded once, by four lanes at most; each lane's table takes at most
+            // the arrays the one lane's took; it copies at most what a lane of four that meets every row
+            // does, its tables sized for a quarter of them; the merge puts no more groups into a table than
+            // the lanes hold.
             Assert.True(fourResult == result, line);
             Assert.True(counts.Rows == single.Rows, line);
             Assert.True(counts.Lanes is >= 1 and <= 4 || (counts.Lanes == 0 && single.Lanes == 0), line);
             Assert.True(counts.Arrays <= (counts.Lanes * single.Arrays) + 64, line);
-            Assert.True(counts.Copied <= counts.Lanes * Math.Max(single.Copied, 1L << 20), line);
+            Assert.True(counts.Copied <= counts.Lanes * Math.Max(lone.Copied, 1L << 20), line);
             Assert.True(counts.MergeEntries <= counts.LaneGroups, line);
+        }
+    }
+
+    /// <summary>What a query's run counts when one lane of four meets every row, the others held by other work.</summary>
+    private static async Task<Counts> LoneOfFourAsync(Func<VortexFile, Task<(long Result, AggregationPlan Plan)>> run, string path)
+    {
+        await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = 4);
+        await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+        List<long> held = [];
+        try
+        {
+            while (held.Count < 3 && session.Lanes.TryEnter(out long entered))
+            {
+                held.Add(entered);
+            }
+
+            (_, AggregationPlan plan) = await run(file);
+            return Counts.Of(plan);
+        }
+        finally
+        {
+            foreach (long entered in held)
+            {
+                session.Lanes.Exit(entered);
+            }
         }
     }
 
