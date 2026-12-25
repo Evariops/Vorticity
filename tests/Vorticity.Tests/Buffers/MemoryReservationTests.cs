@@ -234,7 +234,10 @@ public sealed class MemoryReservationTests
         Assert.Equal(0, budget.ReservedBytes);
     }
 
-    /// <summary>A hundred reservations wait with no thread of theirs, and are all served in their turn.</summary>
+    /// <summary>
+    /// A hundred reservations wait with no thread of theirs, and are all served in their turn. The threads counted are the
+    /// process's, to which the tests that run beside add a few: a thread a reservation would add a hundred.
+    /// </summary>
     [Fact]
     public async Task AHundredReservationsWaitOnNoThreadAndAreAllServed()
     {
@@ -248,7 +251,7 @@ public sealed class MemoryReservationTests
         }
 
         Assert.All(waiting, task => Assert.False(task.IsCompleted));
-        Assert.InRange(System.Diagnostics.Process.GetCurrentProcess().Threads.Count, 0, threads + 4);
+        Assert.InRange(System.Diagnostics.Process.GetCurrentProcess().Threads.Count, 0, threads + 50);
         budget.Release(Mib);
         MemoryGrant?[] grants = await Task.WhenAll(waiting).WaitAsync(TimeSpan.FromSeconds(10), Ct);
         Assert.Equal(100L * (8L << 10), budget.ReservedBytes);
