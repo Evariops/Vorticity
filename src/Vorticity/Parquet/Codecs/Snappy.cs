@@ -125,6 +125,12 @@ internal static class Snappy
                                 value |= (uint)ip[i] << (8 * i);
                             }
 
+                            // One more than a 32-bit address counts to is 0 there, which every room holds.
+                            if (value >= int.MaxValue)
+                            {
+                                ThrowCorrupt();
+                            }
+
                             ip += extra;
                             length = (nuint)value + 1;
                         }
