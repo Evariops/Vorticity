@@ -120,6 +120,9 @@ internal sealed class PathCounts
         return -1;
     }
 
+    /// <summary>The distinct elements of the region's trees.</summary>
+    internal int Elements => _elementStarts.Length;
+
     /// <summary>Element <paramref name="element"/>'s bytes: for each list, its validity, its length and its bytes.</summary>
     internal ReadOnlySpan<byte> Element(int element) => _bytes.AsSpan(_elementStarts[element], _elementLengths[element]);
 
@@ -295,6 +298,19 @@ internal sealed class PathCounts
     /// <summary>A sum: a zigzag varint of 128 bits.</summary>
     private static Int128 ReadSum(ReadOnlySpan<byte> bytes, ref int at)
     {
+        // A sum of few bytes, as most are, is read in 64 bits.
+        ulong low = 0;
+        for (int i = 0; i < 9 && at + i < bytes.Length; i++)
+        {
+            byte b = bytes[at + i];
+            low |= (ulong)(b & 0x7F) << (7 * i);
+            if ((b & 0x80) == 0)
+            {
+                at += i + 1;
+                return (long)(low >> 1) ^ -(long)(low & 1);
+            }
+        }
+
         UInt128 value = 0;
         int shift = 0;
         while (true)
@@ -326,17 +342,21 @@ internal sealed class PathCounts
         return (Int128)(value >> 1) ^ -(Int128)(value & 1);
     }
 
-    /// <summary>Writes <paramref name="value"/> as a zigzag varint of 128 bits.</summary>
-    internal static void WriteSum(List<byte> into, Int128 value)
+    /// <summary>The bytes a sum takes at most: seven bits a byte.</summary>
+    internal const int MaxSumLength = 19;
+
+    /// <summary>Writes <paramref name="value"/> as a zigzag varint of 128 bits at the head of <paramref name="into"/>: the bytes it takes.</summary>
+    internal static int WriteSum(Span<byte> into, Int128 value)
     {
         UInt128 zigzag = (UInt128)((value << 1) ^ (value >> 127));
-        while (zigzag >= 0x80)
+        int at = 0;
+        while (zigzag > ulong.MaxValue)
         {
-            into.Add((byte)((byte)zigzag | 0x80));
+            into[at++] = (byte)((byte)zigzag | 0x80);
             zigzag >>= 7;
         }
 
-        into.Add((byte)zigzag);
+        return at + Varint.Write(into[at..], (ulong)zigzag);
     }
 
     /// <summary>Writes <paramref name="value"/> as a varint.</summary>

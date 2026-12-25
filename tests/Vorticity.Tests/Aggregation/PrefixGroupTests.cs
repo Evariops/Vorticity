@@ -125,6 +125,72 @@ public sealed partial class PrefixGroupTests
         });
     }
 
+    /// <summary>
+    /// Three lists walked together, of names some of which are null, of numbers and of flags, over a vocabulary each batch
+    /// meets again and again: an element is one whatever batch and whatever lane met it, and two that differ in one list alone
+    /// are two.
+    /// </summary>
+    [Theory]
+    [InlineData(1, 300)]
+    [InlineData(4, 300)]
+    [InlineData(4, 9_000)]
+    public async Task ThreeListsOfNamesNullsAndNumbersWalkTogether(int degree, int vocabulary)
+    {
+        Random random = new Random(degree + vocabulary);
+        Placed[] rows = new Placed[20_000];
+        for (int i = 0; i < rows.Length; i++)
+        {
+            int depth = random.Next(8);
+            string?[] names = new string?[depth];
+            long[] lines = new long[depth];
+            short[] flags = new short[depth];
+            for (int d = 0; d < depth; d++)
+            {
+                int element = random.Next(vocabulary);
+                names[d] = (element % 11) switch { 0 => null, 1 => "", 2 => $"f{element / 40}", _ => $"Company.Product.Function{element / 40}" };
+                lines[d] = element % 7 == 0 ? -1 : element % 5;
+                flags[d] = (short)(element % 3 - 1);
+            }
+
+            rows[i] = new Placed(names, lines, flags, random.Next(1_000));
+        }
+
+        Dictionary<string, (long Total, long Self)> expected = [];
+        foreach (Placed row in rows)
+        {
+            for (int length = 0; length <= row.Names.Length; length++)
+            {
+                string name = PlacedName(row.Names[^length..], row.Lines[^length..], row.Flags[^length..]);
+                (long total, long self) = expected.GetValueOrDefault(name);
+                expected[name] = (total + row.Value, self + (length == row.Names.Length ? row.Value : 0));
+            }
+        }
+
+        await WithFileAsync(rows, degree, async file =>
+        {
+            List<PlacedFrame> frames = await file.Scan<Placed>().GroupByPrefixes(r => (r.Names, r.Lines, r.Flags), ListEnd.Last)
+                .Select(g => (g.Key.Names, g.Key.Lines, g.Key.Flags, g.Sum(r => r.Value), g.Ending.Sum(r => r.Value)))
+                .As<PlacedFrame>().ToRecordsAsync(Ct).ToListAsync(Ct);
+
+            Assert.Equal(expected.Count, frames.Count);
+            foreach (PlacedFrame frame in frames)
+            {
+                Assert.Equal(expected[PlacedName(frame.Names.Span, frame.Lines.Span, frame.Flags.Span)], (frame.Total, frame.Self));
+            }
+        });
+    }
+
+    private static string PlacedName(ReadOnlySpan<string?> names, ReadOnlySpan<long> lines, ReadOnlySpan<short> flags)
+    {
+        System.Text.StringBuilder name = new System.Text.StringBuilder();
+        for (int i = 0; i < names.Length; i++)
+        {
+            name.Append(names[i] ?? "<null>").Append(':').Append(lines[i]).Append(':').Append(flags[i]).Append('/');
+        }
+
+        return name.ToString();
+    }
+
     /// <summary>A floor on the total keeps the prefixes that reach it, each judged on its own.</summary>
     [Fact]
     public async Task AFloorKeepsThePrefixesThatReachIt()
@@ -314,7 +380,8 @@ public sealed partial class PrefixGroupTests
 
     private static string Name(ReadOnlyMemory<string> path) => string.Join('/', path.ToArray());
 
-    private static async Task WithFileAsync(Sample[] rows, int degree, Func<VortexFile, Task> body)
+    private static async Task WithFileAsync<T>(T[] rows, int degree, Func<VortexFile, Task> body)
+        where T : IVortexRecord<T>
     {
         string directory = Path.Combine(AppContext.BaseDirectory, "prefix-groups");
         Directory.CreateDirectory(directory);
@@ -323,9 +390,9 @@ public sealed partial class PrefixGroupTests
         {
             // Small chunks, so that the scan is cut into parts that several lanes fold.
             VortexWriteOptions options = new VortexWriteOptions { BlockRows = 1_024, ChunkTargetBytes = 32 << 10 };
-            await using (VortexFileWriter writer = VortexSession.Default.CreateWriter<Sample>(path, options))
+            await using (VortexFileWriter writer = VortexSession.Default.CreateWriter<T>(path, options))
             {
-                await writer.WriteAsync<Sample>(rows, Ct);
+                await writer.WriteAsync<T>(rows, Ct);
                 await writer.CompleteAsync(Ct);
             }
 
@@ -344,6 +411,12 @@ public sealed partial class PrefixGroupTests
 
     [VortexRecord]
     public partial record struct Frame(ReadOnlyMemory<string> Path, long Rows, long Total, long EndingRows, long Self);
+
+    [VortexRecord]
+    public partial record struct Placed(string?[] Names, long[] Lines, short[] Flags, long Value);
+
+    [VortexRecord]
+    public partial record struct PlacedFrame(ReadOnlyMemory<string?> Names, ReadOnlyMemory<long> Lines, ReadOnlyMemory<short> Flags, long Total, long Self);
 
     [VortexRecord]
     public partial record struct PairedFrame(ReadOnlyMemory<string> Path, ReadOnlyMemory<string> Files, long Total, long Self);

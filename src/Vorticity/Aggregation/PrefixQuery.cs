@@ -461,10 +461,12 @@ internal sealed class PrefixQuery : ResultQuery
                 made.RemoveAt(made.Count - 1);
                 next.Release();
             }
+
+            PathNumbers numbers = default;
             foreach (PathAnswered answered in trees?.Trees ?? [])
             {
                 // The emitter's own node is the question's root: its prefixes are the emitter's paths.
-                PathTrees.Fold(merged, 0, answered.Counts, answered.Tree, answered.MeasureOf);
+                PathTrees.Fold(merged, 0, answered.Counts, answered.Tree, answered.MeasureOf, ref numbers);
             }
 
             made.Clear();
@@ -501,19 +503,27 @@ internal sealed class PrefixQuery : ResultQuery
     private sealed class Folder(PrefixQuery query)
     {
         private ScratchBlock<Int128> _values;
-        private ScratchBlock<byte> _composed;
 
         // The path's levels, which the next row takes up as far as its elements are those of the row before: a stack met again,
         // or one of the same roots, then neither hashed, probed nor written.
         private PathStack? _stack;
 
-        // The rows read ahead of their fold and the elements each adds to the path of the row before it, composed end to end,
+        // The rows read ahead of their fold and the elements each adds to the path of the row before it, by their numbers,
         // with the hash of the path each ends: what the table is asked for before the first of them is folded.
         private readonly (int Row, int Shared, int Elements)[] _rows = new (int, int, int)[AheadRows];
         private int _ahead;
-        private ScratchBlock<int> _ends;
+        private ScratchBlock<int> _numbers;
         private ScratchBlock<ulong> _hashes;
         private int _elements;
+
+        // The elements of the batch by what names them there, and those read ahead that it had not met: composed end to end,
+        // each with its hash and the slot it is met at. The complement of its place among them is its number until the table
+        // gives it one.
+        private readonly MetElements _met = new MetElements(query._lists.Length);
+        private ScratchBlock<byte> _composed;
+        private ScratchBlock<NewElement> _new;
+        private ScratchBlock<ulong> _newHashes;
+        private int _newElements;
 
         // The hash of each prefix of the last row read ahead, the root's first, and the row's lists.
         private ScratchBlock<ulong> _path;
@@ -530,8 +540,11 @@ internal sealed class PrefixQuery : ResultQuery
         {
             Scratch.Return(ref _values);
             Scratch.Return(ref _composed);
-            Scratch.Return(ref _ends);
+            Scratch.Return(ref _new);
+            Scratch.Return(ref _newHashes);
+            Scratch.Return(ref _numbers);
             Scratch.Return(ref _hashes);
+            _met.Release();
             Scratch.Return(ref _path);
             _stack?.Release();
         }
@@ -559,6 +572,7 @@ internal sealed class PrefixQuery : ResultQuery
             // The root's level open for the batch, every row's; each level written once its rows are gone by.
             PathStack stack = _stack ??= new PathStack(width);
             stack.Push(0);
+            _met.Next();
             ReadOnlySpan<ulong> selection = batch.SelectionWords;
             _previousCount = 0;
             for (int r = 0; r < rows; r++)
@@ -579,7 +593,7 @@ internal sealed class PrefixQuery : ResultQuery
             stack.CloseTo(table, 0);
         }
 
-        /// <summary>The elements row <paramref name="row"/> does not share with the row read before it, from the root's end, composed and hashed.</summary>
+        /// <summary>The elements row <paramref name="row"/> does not share with the row read before it, from the root's end, named and hashed.</summary>
         private void ReadAhead(
             int row, (int Start, int Count) range0, (int Start, int Count) range1, (int Start, int Count) range2,
             in PrefixList first, in PrefixList second, in PrefixList third, int lists)
@@ -633,56 +647,71 @@ internal sealed class PrefixQuery : ResultQuery
             _rows[_ahead++] = (row, d, count - d);
             Scratch.GrowKeeping(ref _path, count + 1);
             Scratch.GrowKeeping(ref _hashes, _elements + count - d);
-            Scratch.GrowKeeping(ref _ends, _elements + count - d);
+            Scratch.GrowKeeping(ref _numbers, _elements + count - d);
             _path[0] = 0;
-            int written = _elements == 0 ? 0 : _ends[_elements - 1];
             for (; d < count; d++)
             {
                 int at = last ? count - 1 - d : d;
-                bool valid0 = first.Element(range0.Start + at, out ReadOnlySpan<byte> bytes0);
-                ReadOnlySpan<byte> bytes1 = default;
-                ReadOnlySpan<byte> bytes2 = default;
-                bool valid1 = lists > 1 && second.Element(range1.Start + at, out bytes1);
-                bool valid2 = lists > 2 && third.Element(range2.Start + at, out bytes2);
-                int size = PrefixTable.Composer.Size(bytes0.Length)
-                    + (lists > 1 ? PrefixTable.Composer.Size(bytes1.Length) : 0)
-                    + (lists > 2 ? PrefixTable.Composer.Size(bytes2.Length) : 0);
-                Scratch.GrowKeeping(ref _composed, checked(written + size));
-                PrefixTable.Composer composer = new PrefixTable.Composer(_composed.AsSpan(written, size));
-                composer.Add(valid0, bytes0);
-                if (lists > 1)
-                {
-                    composer.Add(valid1, bytes1);
-                }
-
-                if (lists > 2)
-                {
-                    composer.Add(valid2, bytes2);
-                }
-
-                ulong hash = PrefixTable.HashOf(_path[d], composer.Written);
+                ulong hash = Named(range0.Start + at, range1.Start + at, range2.Start + at, in first, in second, in third, lists, out int number);
+                hash = PrefixTable.HashOf(_path[d], hash);
                 _path[d + 1] = hash;
                 _hashes[_elements] = hash;
-                written += composer.Written.Length;
-                _ends[_elements++] = written;
+                _numbers[_elements++] = number;
             }
+        }
+
+        /// <summary>
+        /// The hash of an element, of those of the lists at <paramref name="at0"/>, <paramref name="at1"/> and
+        /// <paramref name="at2"/>, and its number: the table's, or the complement of its place among the new ones.
+        /// </summary>
+        private ulong Named(
+            int at0, int at1, int at2, in PrefixList first, in PrefixList second, in PrefixList third, int lists, out int number)
+        {
+            int slot = _met.Slot(first.Name(at0), lists > 1 ? second.Name(at1) : default, lists > 2 ? third.Name(at2) : default, out bool met);
+            if (met)
+            {
+                (ulong known, number) = _met.At(slot);
+                return known;
+            }
+
+            int start = _newElements == 0 ? 0 : _new[_newElements - 1].End;
+            int size = PrefixTable.Compose(ref _composed, start, at0, at1, at2, in first, in second, in third, lists);
+            ulong hash = PrefixTable.HashOf(_composed.AsSpan(start, size));
+            Scratch.GrowKeeping(ref _new, _newElements + 1);
+            Scratch.GrowKeeping(ref _newHashes, _newElements + 1);
+            _new[_newElements] = new NewElement { End = start + size, Slot = slot };
+            _newHashes[_newElements] = hash;
+            number = ~_newElements++;
+            _met.Set(slot, hash, number);
+            return hash;
         }
 
         /// <summary>Folds the rows read ahead, in their order, each through every prefix of its lists.</summary>
         private void FoldAhead(PrefixTable table, PathStack stack, ReadOnlySpan<Int128> values, int width)
         {
+            if (_newElements > 0)
+            {
+                table.FetchElements(_newHashes.AsSpan(0, _newElements));
+                int start = 0;
+                for (int i = 0; i < _newElements; i++)
+                {
+                    ref NewElement made = ref _new.AsSpan()[i];
+                    made.Number = table.Number(_newHashes[i], _composed.AsSpan(start, made.End - start));
+                    _met.Renumber(made.Slot, ~i, made.Number);
+                    start = made.End;
+                }
+            }
+
             table.Fetch(_hashes.AsSpan(0, _elements));
             int element = 0;
-            int start = 0;
             foreach ((int row, int shared, int elements) in _rows.AsSpan(0, _ahead))
             {
                 stack.CloseTo(table, 1 + shared);
                 stack.Reserve(elements);
                 for (int end = element + elements; element < end; element++)
                 {
-                    int until = _ends[element];
-                    stack.Push(table.Child(stack.Top, _hashes[element], _composed.AsSpan(start, until - start)));
-                    start = until;
+                    int number = _numbers[element];
+                    stack.Push(table.Child(stack.Top, _hashes[element], number >= 0 ? number : _new[~number].Number));
                 }
 
                 // Through every level, written as each closes, and ending at the deepest.
@@ -693,6 +722,15 @@ internal sealed class PrefixQuery : ResultQuery
 
             _ahead = 0;
             _elements = 0;
+            _newElements = 0;
+        }
+
+        /// <summary>An element composed: where its bytes end, the slot it is met at, and its number once the table gave it one.</summary>
+        private struct NewElement
+        {
+            internal int End;
+            internal int Slot;
+            internal int Number;
         }
     }
 
@@ -897,6 +935,11 @@ internal sealed class PrefixQuery : ResultQuery
             int common = Math.Min(left.Length, right.Length);
             for (int i = 0; i < common; i++)
             {
+                if (table.NumberOf(left[i]) == table.NumberOf(right[i]))
+                {
+                    continue;
+                }
+
                 ReadOnlySpan<byte> a = table.Element(left[i]);
                 ReadOnlySpan<byte> b = table.Element(right[i]);
                 for (int c = 0; c < lists; c++)

@@ -20,29 +20,32 @@ namespace Vorticity.Aggregating;
 /// </summary>
 /// <remarks>
 /// <para>
-/// A node is found by its parent and its element's bytes: an open-addressing table over the hash of the parent's hash and the
-/// element's bytes, a hash that depends on the path alone, so that two tables of the same paths hash their nodes alike and a
-/// merge finds a node with no rehash of its path, and an order breaks its ties by it alike in every run. The element's
-/// bytes, for each list of the key, a flag of its validity, its length in four bytes and its bytes, lie end to end in one
-/// block.
+/// Each distinct element is numbered once, in a table of its bytes: for each list of the key, a flag of its validity, its
+/// length in four bytes and its bytes, the elements end to end in one block. A function called from a thousand others is held
+/// and compared once, not once a node.
+/// </para>
+/// <para>
+/// A node is found by its parent and its element's number: an open-addressing table over the hash of the parent's hash and the
+/// element's, a hash that depends on the path alone, so that two tables of the same paths hash their nodes alike and a
+/// merge finds a node with no rehash of its path, and an order breaks its ties by it alike in every run.
 /// </para>
 /// <para>
 /// A node is placed by the low bits of its hash. Paths can be built to share them, and so one run of the probe sequence: a
 /// node that would land <see cref="MaxProbes"/> slots past its own spreads the table, which places every node again by the
 /// high bits of its hash times an odd number drawn once a process, which such paths cannot have been built against. The
 /// hashes stay as they are. Until then every node sits closer than that to its own slot, so no lookup probes further: a
-/// growth places the nodes again in the order they came, and none lands further than it was.
+/// growth places the nodes again in the order they came, and none lands further than it was. The elements are placed so from
+/// the first.
 /// </para>
 /// <para>
 /// Nodes are numbered by 32-bit integers, and the slots, twice the nodes, double: a table holds 2^29 nodes at most, and
-/// 2 GB of their elements' bytes. Past either, it throws a <see cref="VortexUnsupportedException"/> that says so.
+/// 2 GB of the bytes of its elements. Past either, it throws a <see cref="VortexUnsupportedException"/> that says so.
 /// </para>
 /// <para>
-/// A node is a record of half a cache line, its element's bytes ending where the next one's start, and a slot holds its
-/// number under as many bits of its hash as the number leaves, so that a probe reads a slot, the record of the node it looks
-/// for and no other's, and the element. Each of these waited for the one before, in eight arrays, at every element of every
-/// row; a caller that knows the hashes of the paths to come, which no node need be found for, asks for all of them first
-/// (<see cref="Fetch"/>).
+/// A node is a record of half a cache line, and a slot holds its number under as many bits of its hash as the number leaves,
+/// so that a probe reads a slot and the record of the node it looks for, and no other's. Each waits for the one before, at
+/// every element of every row; a caller that knows the hashes of the paths to come, which no node need be found for, asks for
+/// all of them first (<see cref="Fetch"/>), and for those of the elements it numbers (<see cref="FetchElements"/>).
 /// </para>
 /// <para>
 /// Every array is a block of the pool under the question's memory, grown by doubling, given back by <see cref="Release"/>.
@@ -51,6 +54,7 @@ namespace Vorticity.Aggregating;
 internal sealed class PrefixTable
 {
     private const int FirstNodes = 1 << 10;
+    private const int FirstElements = 1 << 8;
 
     /// <summary>The nodes a table holds at most: twice as many slots, a power of two, are what an array of the pool holds.</summary>
     internal const int MostNodes = 1 << 29;
@@ -60,7 +64,7 @@ internal sealed class PrefixTable
     /// <summary>How far past its own slot a node lands before the table spreads: linear probing at half load keeps its runs far shorter.</summary>
     private const int MaxProbes = 128;
 
-    /// <summary>The odd number a path's hash is multiplied by to place its node once a table spreads, drawn once a process.</summary>
+    /// <summary>The odd number a path's hash is multiplied by to place its node once a table spreads, and an element's always, drawn once a process.</summary>
     private static readonly ulong Odd = ((ulong)Random.Shared.NextInt64() << 1) | 1;
 
     private readonly QueryMemory? _memory;
@@ -81,6 +85,12 @@ internal sealed class PrefixTable
     // 0 until the table spreads, then Odd; and what a product is shifted by to keep the slots' bits.
     private ulong _spread;
     private int _shift;
+
+    // The elements: a record each, their bytes end to end, and the slots they are found by, laid as the nodes' are.
+    private int _elementCount;
+    private int _elementRoom;
+    private Block<ElementRecord> _elements;
+    private Block<uint> _elementSlots;
     private Block<byte> _bytes;
     private int _used;
 
@@ -113,7 +123,9 @@ internal sealed class PrefixTable
             _sums = Rent<Int128>(Math.Max(1, FirstNodes * measures));
             _endingSums = Rent<Int128>(Math.Max(1, FirstNodes * measures));
             _slots = Rent<uint>(2 * FirstNodes);
-            _bytes = Rent<byte>(16 * FirstNodes);
+            _elements = Rent<ElementRecord>(FirstElements);
+            _elementSlots = Rent<uint>(2 * FirstElements);
+            _bytes = Rent<byte>(32 * FirstElements);
         }
         catch
         {
@@ -126,6 +138,8 @@ internal sealed class PrefixTable
         _shift = 64 - BitOperations.Log2((uint)_slots.Length);
         _room = FirstNodes;
         _count = 1;
+        _elementSlots.AsSpan().Clear();
+        _elementRoom = FirstElements;
         _nodes[0] = new Node { Parent = -1 };
         Sums(0).Clear();
         EndingSums(0).Clear();
@@ -137,14 +151,39 @@ internal sealed class PrefixTable
     /// <summary>The measures each node sums.</summary>
     internal int Measures => _measures;
 
-    /// <summary>The child of <paramref name="parent"/> whose element is <paramref name="element"/>, -1 when there is none: none is made.</summary>
-    internal int Find(int parent, ReadOnlySpan<byte> element) => Probe(parent, HashOf(_nodes[parent].Hash, element), element, out _);
+    /// <summary>The distinct elements of the nodes, and those numbered for a node none was made for.</summary>
+    internal int Elements => _elementCount;
 
-    /// <summary>The hash of the path one element, <paramref name="element"/>, longer than one of hash <paramref name="parent"/>, the root's 0: known with no node found.</summary>
-    internal static ulong HashOf(ulong parent, ReadOnlySpan<byte> element) => XxHash3.HashToUInt64(element, unchecked((long)parent));
+    /// <summary>The hash of element <paramref name="number"/>.</summary>
+    internal ulong ElementHash(int number) => _elements[number].Hash;
+
+    /// <summary>The child of <paramref name="parent"/> of path hash <paramref name="hash"/> and element <paramref name="element"/>, -1 when there is none: none is made.</summary>
+    internal int Find(int parent, ulong hash, int element) => Probe(parent, hash, element, out _);
+
+    /// <summary>The child of <paramref name="parent"/> whose element is number <paramref name="element"/>, -1 when there is none: none is made.</summary>
+    internal int Find(int parent, int element) =>
+        element < 0 ? -1 : Probe(parent, HashOf(_nodes[parent].Hash, _elements[element].Hash), element, out _);
+
+    /// <summary>The child of <paramref name="parent"/> whose element is of bytes <paramref name="element"/>, -1 when there is none.</summary>
+    internal int Find(int parent, ReadOnlySpan<byte> element) => Find(parent, FindElement(HashOf(element), element, out _));
+
+    /// <summary>The hash of an element of bytes <paramref name="element"/>.</summary>
+    internal static ulong HashOf(ReadOnlySpan<byte> element) => XxHash3.HashToUInt64(element);
+
+    /// <summary>
+    /// The hash of the path one element, of hash <paramref name="element"/>, longer than one of hash <paramref name="parent"/>,
+    /// the root's 0: known with no node found. No two elements of distinct hashes give one parent's children the same.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static ulong HashOf(ulong parent, ulong element)
+    {
+        ulong hash = unchecked((parent * 0x9E3779B97F4A7C15) + element);
+        hash = unchecked((hash ^ (hash >> 32)) * 0xD6E8FEB86659FD93);
+        return hash ^ (hash >> 32);
+    }
 
     /// <summary>The child of <paramref name="parent"/> of path hash <paramref name="hash"/> and element <paramref name="element"/>, -1 for none; the slot the probe ended at.</summary>
-    private int Probe(int parent, ulong hash, ReadOnlySpan<byte> element, out int slot)
+    private int Probe(int parent, ulong hash, int element, out int slot)
     {
         ReadOnlySpan<uint> slots = _slots.AsSpan();
         int mask = slots.Length - 1;
@@ -162,7 +201,7 @@ internal sealed class PrefixTable
             {
                 int node = (int)(at & (uint)mask) - 1;
                 ref readonly Node held = ref _nodes[node];
-                if (held.Hash == hash && held.Parent == parent && Element(node).SequenceEqual(element))
+                if (held.Parent == parent && held.Element == element)
                 {
                     return node;
                 }
@@ -172,9 +211,51 @@ internal sealed class PrefixTable
         }
     }
 
+    /// <summary>The number of the element of bytes <paramref name="element"/>, numbered as it first comes.</summary>
+    internal int Number(ReadOnlySpan<byte> element) => Number(HashOf(element), element);
+
+    /// <summary><see cref="Number(ReadOnlySpan{byte})"/>, the element's hash known.</summary>
+    internal int Number(ulong hash, ReadOnlySpan<byte> element)
+    {
+        int number = FindElement(hash, element, out int slot);
+        return number >= 0 ? number : AddElement(hash, element, slot);
+    }
+
+    /// <summary>The number of the element of hash <paramref name="hash"/> and bytes <paramref name="element"/>, -1 for none; the slot the probe ended at.</summary>
+    private int FindElement(ulong hash, ReadOnlySpan<byte> element, out int slot)
+    {
+        ReadOnlySpan<uint> slots = _elementSlots.AsSpan();
+        int mask = slots.Length - 1;
+        uint above = (uint)hash & ~(uint)mask;
+        slot = ElementHome(hash, mask);
+        while (true)
+        {
+            uint at = slots[slot];
+            if (at == 0)
+            {
+                return -1;
+            }
+
+            if ((at & ~(uint)mask) == above)
+            {
+                int number = (int)(at & (uint)mask) - 1;
+                ref readonly ElementRecord held = ref _elements[number];
+                if (held.Hash == hash && _bytes.AsSpan(held.Start, held.Length).SequenceEqual(element))
+                {
+                    return number;
+                }
+            }
+
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    /// <summary>The slot an element of hash <paramref name="hash"/> starts its probe at: elements built to share it cannot know <see cref="Odd"/>.</summary>
+    private static int ElementHome(ulong hash, int mask) => (int)(unchecked(hash * Odd) >> 32) & mask;
+
     /// <summary>
     /// Asks the caches for what the children of path hashes <paramref name="hashes"/> are found by, the slots of all of them,
-    /// then their records, then their elements: nothing for a table a private cache holds.
+    /// then their records: nothing for a table a private cache holds.
     /// </summary>
     internal unsafe void Fetch(ReadOnlySpan<ulong> hashes)
     {
@@ -185,7 +266,6 @@ internal sealed class PrefixTable
 
         fixed (uint* slots = _slots.AsSpan())
         fixed (Node* nodes = _nodes.AsSpan())
-        fixed (byte* bytes = _bytes.AsSpan())
         {
             int mask = _slots.Length - 1;
             foreach (ulong hash in hashes)
@@ -193,22 +273,61 @@ internal sealed class PrefixTable
                 Sse.Prefetch0(slots + Home(hash, mask));
             }
 
+            // The record a slot of the hash's own bits names alone: any other's is not read.
             foreach (ulong hash in hashes)
             {
-                uint at = slots[Home(hash, mask)] & (uint)mask;
-                Sse.Prefetch0(nodes + Math.Max(at, 1) - 1);
-            }
-
-            foreach (ulong hash in hashes)
-            {
-                uint at = slots[Home(hash, mask)] & (uint)mask;
-                Sse.Prefetch0(bytes + nodes[Math.Max(at, 1) - 1].Start);
+                uint at = slots[Home(hash, mask)] ^ ((uint)(hash >> 32) & ~(uint)mask);
+                if (at - 1 < (uint)mask)
+                {
+                    Sse.Prefetch0(nodes + at - 1);
+                }
             }
         }
     }
 
     /// <summary>The nodes from which the table is past what a private cache holds.</summary>
     private const int FetchedNodes = 1 << 14;
+
+    /// <summary>
+    /// Asks the caches for what the elements of hashes <paramref name="hashes"/> are found by, the slots of all of them, then
+    /// their records, then their bytes: nothing for a table a private cache holds.
+    /// </summary>
+    internal unsafe void FetchElements(ReadOnlySpan<ulong> hashes)
+    {
+        if (!Sse.IsSupported || _elementCount < FetchedNodes)
+        {
+            return;
+        }
+
+        fixed (uint* slots = _elementSlots.AsSpan())
+        fixed (ElementRecord* elements = _elements.AsSpan())
+        fixed (byte* bytes = _bytes.AsSpan())
+        {
+            int mask = _elementSlots.Length - 1;
+            foreach (ulong hash in hashes)
+            {
+                Sse.Prefetch0(slots + ElementHome(hash, mask));
+            }
+
+            foreach (ulong hash in hashes)
+            {
+                uint at = slots[ElementHome(hash, mask)] ^ ((uint)hash & ~(uint)mask);
+                if (at - 1 < (uint)mask)
+                {
+                    Sse.Prefetch0(elements + at - 1);
+                }
+            }
+
+            foreach (ulong hash in hashes)
+            {
+                uint at = slots[ElementHome(hash, mask)] ^ ((uint)hash & ~(uint)mask);
+                if (at - 1 < (uint)mask)
+                {
+                    Sse.Prefetch0(bytes + elements[at - 1].Start);
+                }
+            }
+        }
+    }
 
     /// <summary>Folds a row of <paramref name="values"/> into the rows that end at <paramref name="node"/>, and nothing else.</summary>
     internal void FoldEnding(int node, ReadOnlySpan<Int128> values)
@@ -254,12 +373,18 @@ internal sealed class PrefixTable
     /// <summary>The hash of the node's path, chained from the root's: the same for the same path in any table.</summary>
     internal ulong PathHash(int node) => _nodes[node].Hash;
 
+    /// <summary>The number of the node's element; the root has none, and is read for none.</summary>
+    internal int NumberOf(int node) => _nodes[node].Element;
+
     /// <summary>The bytes of the node's element: for each list of the key, its validity, its length and its bytes.</summary>
+    internal ReadOnlySpan<byte> Element(int node) => ElementBytes(_nodes[node].Element);
+
+    /// <summary>The bytes of element <paramref name="number"/>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal ReadOnlySpan<byte> Element(int node)
+    internal ReadOnlySpan<byte> ElementBytes(int number)
     {
-        int start = _nodes[node].Start;
-        return _bytes.AsSpan(start, (node + 1 < _count ? _nodes[node + 1].Start : _used) - start);
+        ref readonly ElementRecord held = ref _elements[number];
+        return _bytes.AsSpan(held.Start, held.Length);
     }
 
     /// <summary>The rows through the node.</summary>
@@ -274,11 +399,14 @@ internal sealed class PrefixTable
     /// <summary>The sums of the measures over the rows whose lists end at the node.</summary>
     internal Span<Int128> EndingSums(int node) => _endingSums.AsSpan(node * _measures, _measures);
 
-    /// <summary>The child of <paramref name="parent"/> whose element is <paramref name="element"/>, made when there is none.</summary>
-    internal int Child(int parent, ReadOnlySpan<byte> element) => Child(parent, HashOf(_nodes[parent].Hash, element), element);
+    /// <summary>The child of <paramref name="parent"/> whose element is of bytes <paramref name="element"/>, made when there is none.</summary>
+    internal int Child(int parent, ReadOnlySpan<byte> element) => Child(parent, Number(element));
 
-    /// <summary><see cref="Child(int, ReadOnlySpan{byte})"/>, the child's path hash known (<see cref="HashOf"/>).</summary>
-    internal int Child(int parent, ulong hash, ReadOnlySpan<byte> element)
+    /// <summary>The child of <paramref name="parent"/> whose element is number <paramref name="element"/>, made when there is none.</summary>
+    internal int Child(int parent, int element) => Child(parent, HashOf(_nodes[parent].Hash, _elements[element].Hash), element);
+
+    /// <summary><see cref="Child(int, int)"/>, the child's path hash known (<see cref="HashOf(ulong, ulong)"/>).</summary>
+    internal int Child(int parent, ulong hash, int element)
     {
         int node = Probe(parent, hash, element, out int slot);
         if (node >= 0)
@@ -297,18 +425,36 @@ internal sealed class PrefixTable
     }
 
     /// <summary>
-    /// Folds <paramref name="other"/> into this table, node by node in the order it made them, a parent before its children:
-    /// each found here by its parent's node here and its element, made when absent, <see cref="MergedNodes"/> asked for at a
-    /// time by the hashes of their paths, which are the same here.
+    /// Folds <paramref name="other"/> into this table: its elements numbered here, then its nodes one by one in the order it made
+    /// them, a parent before its children, each found here by its parent's node here and its element's number, made when absent.
+    /// Both <see cref="MergedNodes"/> asked for at a time, by their hashes, which are the same here.
     /// </summary>
     internal void Merge(PrefixTable other)
     {
-        Block<int> into = Rent<int>(other._count);
+        Block<int> into = default;
+        Block<int> numbers = default;
         try
         {
+            into = Rent<int>(other._count);
+            numbers = Rent<int>(Math.Max(1, other._elementCount));
+            Span<ulong> hashes = stackalloc ulong[MergedNodes];
+            for (int start = 0; start < other._elementCount; start += MergedNodes)
+            {
+                int end = Math.Min(start + MergedNodes, other._elementCount);
+                for (int element = start; element < end; element++)
+                {
+                    hashes[element - start] = other._elements[element].Hash;
+                }
+
+                FetchElements(hashes[..(end - start)]);
+                for (int element = start; element < end; element++)
+                {
+                    numbers[element] = Number(hashes[element - start], other.ElementBytes(element));
+                }
+            }
+
             into[0] = 0;
             Add(0, other, 0);
-            Span<ulong> hashes = stackalloc ulong[MergedNodes];
             for (int start = 1; start < other._count; start += MergedNodes)
             {
                 int end = Math.Min(start + MergedNodes, other._count);
@@ -320,7 +466,8 @@ internal sealed class PrefixTable
                 Fetch(hashes[..(end - start)]);
                 for (int node = start; node < end; node++)
                 {
-                    int here = Child(into[other._nodes[node].Parent], hashes[node - start], other.Element(node));
+                    ref readonly Node held = ref other._nodes[node];
+                    int here = Child(into[held.Parent], hashes[node - start], numbers[held.Element]);
                     into[node] = here;
                     Add(here, other, node);
                 }
@@ -328,6 +475,7 @@ internal sealed class PrefixTable
         }
         finally
         {
+            Give(numbers);
             Give(into);
         }
     }
@@ -376,13 +524,18 @@ internal sealed class PrefixTable
         Give(_sums);
         Give(_endingSums);
         Give(_slots);
+        Give(_elements);
+        Give(_elementSlots);
         Give(_bytes);
         _nodes = default;
         _sums = default;
         _endingSums = default;
         _slots = default;
+        _elements = default;
+        _elementSlots = default;
         _bytes = default;
         _count = 0;
+        _elementCount = 0;
     }
 
     /// <summary>Whether a node landed <see cref="MaxProbes"/> slots past its own, and the table places its nodes by a hash of the process's.</summary>
@@ -402,21 +555,43 @@ internal sealed class PrefixTable
     /// <summary>What the slot of node <paramref name="node"/>, of path hash <paramref name="hash"/>, holds.</summary>
     private static uint SlotOf(ulong hash, int node, int mask) => ((uint)(hash >> 32) & ~(uint)mask) | (uint)(node + 1);
 
-    /// <summary>Places every node but the root in the slots, cleared, in the order they came.</summary>
+    /// <summary>
+    /// Places every node but the root in the slots, cleared, in the order they came. The slots lie anywhere in an array past the
+    /// caches: each is asked for <see cref="PlacedAhead"/> nodes before its own is placed.
+    /// </summary>
     private void Place()
     {
-        _shift = 64 - BitOperations.Log2((uint)_slots.Length);
-        int mask = _slots.Length - 1;
-        for (int node = 1; node < _count; node++)
+        Span<uint> slots = _slots.AsSpan();
+        ReadOnlySpan<Node> nodes = _nodes.AsSpan(0, _count);
+        _shift = 64 - BitOperations.Log2((uint)slots.Length);
+        int mask = slots.Length - 1;
+        for (int node = 1; node < nodes.Length; node++)
         {
-            ulong hash = _nodes[node].Hash;
+            if (node + PlacedAhead < nodes.Length)
+            {
+                Ask(ref slots[Home(nodes[node + PlacedAhead].Hash, mask)]);
+            }
+
+            ulong hash = nodes[node].Hash;
             int slot = Home(hash, mask);
-            while (_slots[slot] != 0)
+            while (slots[slot] != 0)
             {
                 slot = (slot + 1) & mask;
             }
 
-            _slots[slot] = SlotOf(hash, node, mask);
+            slots[slot] = SlotOf(hash, node, mask);
+        }
+    }
+
+    /// <summary>How far ahead of the node or the element placed a slot is asked for.</summary>
+    private const int PlacedAhead = 16;
+
+    /// <summary>Asks the caches for the line of <paramref name="slot"/>.</summary>
+    private static unsafe void Ask(ref uint slot)
+    {
+        if (Sse.IsSupported)
+        {
+            Sse.Prefetch0(Unsafe.AsPointer(ref slot));
         }
     }
 
@@ -442,7 +617,7 @@ internal sealed class PrefixTable
         + "table: it holds 536,870,912 of them at most, and 2 GB of their elements' bytes. Group by fewer or shorter lists at "
         + "once, or filter the rows first.");
 
-    private int Add(int parent, ulong hash, ReadOnlySpan<byte> element, int slot)
+    private int Add(int parent, ulong hash, int element, int slot)
     {
         if (_count == _room)
         {
@@ -450,19 +625,77 @@ internal sealed class PrefixTable
             return Child(parent, hash, element);
         }
 
-        if (element.Length > _bytes.Length - _used)
-        {
-            GrowBytes(element.Length);
-        }
-
         int node = _count++;
-        element.CopyTo(_bytes.AsSpan(_used, element.Length));
-        _nodes[node] = new Node { Hash = hash, Parent = parent, Start = _used };
+        _nodes[node] = new Node { Hash = hash, Parent = parent, Element = element };
         Sums(node).Clear();
         EndingSums(node).Clear();
-        _used += element.Length;
         _slots[slot] = SlotOf(hash, node, _slots.Length - 1);
         return node;
+    }
+
+    private int AddElement(ulong hash, ReadOnlySpan<byte> element, int slot)
+    {
+        if (_elementCount == _elementRoom)
+        {
+            GrowElements();
+            return Number(hash, element);
+        }
+
+        if (element.Length > _bytes.Length - _used)
+        {
+            _bytes = Grown(_bytes, BytesAfter(_bytes.Length, _used, element.Length), _used);
+        }
+
+        int number = _elementCount++;
+        element.CopyTo(_bytes.AsSpan(_used, element.Length));
+        _elements[number] = new ElementRecord { Hash = hash, Start = _used, Length = element.Length };
+        _used += element.Length;
+        _elementSlots[slot] = ElementSlotOf(hash, number, _elementSlots.Length - 1);
+        return number;
+    }
+
+    /// <summary>What the slot of element <paramref name="number"/>, of hash <paramref name="hash"/>, holds.</summary>
+    private static uint ElementSlotOf(ulong hash, int number, int mask) => ((uint)hash & ~(uint)mask) | (uint)(number + 1);
+
+    /// <summary>The elements' records and slots doubled, one array at a time as the nodes' are (<see cref="GrowNodes"/>).</summary>
+    private void GrowElements()
+    {
+        int capacity = NodesAfter(_elementRoom);
+        _elements = _elements.Length >= capacity ? _elements : Grown(_elements, capacity, _elementCount);
+        if (_elementSlots.Length < 2 * capacity)
+        {
+            Block<uint> slots = Rent<uint>(2 * capacity);
+            Give(_elementSlots);
+            _elementSlots = slots;
+            PlaceElements();
+        }
+
+        _elementRoom = capacity;
+    }
+
+    /// <summary>Places every element in the slots, as <see cref="Place"/> does the nodes.</summary>
+    private void PlaceElements()
+    {
+        Span<uint> slots = _elementSlots.AsSpan();
+        ReadOnlySpan<ElementRecord> elements = _elements.AsSpan(0, _elementCount);
+        slots.Clear();
+        int mask = slots.Length - 1;
+        for (int number = 0; number < elements.Length; number++)
+        {
+            if (number + PlacedAhead < elements.Length)
+            {
+                Ask(ref slots[ElementHome(elements[number + PlacedAhead].Hash, mask)]);
+            }
+
+            ulong hash = elements[number].Hash;
+            int slot = ElementHome(hash, mask);
+            while (slots[slot] != 0)
+            {
+                slot = (slot + 1) & mask;
+            }
+
+            slots[slot] = ElementSlotOf(hash, number, mask);
+        }
     }
 
     private void GrowNodes()
@@ -495,11 +728,6 @@ internal sealed class PrefixTable
         _room = capacity;
     }
 
-    private void GrowBytes(int more)
-    {
-        _bytes = Grown(_bytes, BytesAfter(_bytes.Length, _used, more), _used);
-    }
-
     private Block<T> Grown<T>(Block<T> block, int capacity, int used)
         where T : unmanaged => Moved(block, Rent<T>(capacity), used);
 
@@ -512,7 +740,7 @@ internal sealed class PrefixTable
         return into;
     }
 
-    /// <summary>A node: the hash of its path, its rows, those that end at it, its parent and where its element's bytes start.</summary>
+    /// <summary>A node: the hash of its path, its rows, those that end at it, its parent and its element's number.</summary>
     [StructLayout(LayoutKind.Sequential, Size = 32)]
     private struct Node
     {
@@ -520,7 +748,16 @@ internal sealed class PrefixTable
         internal long Rows;
         internal long EndingRows;
         internal int Parent;
+        internal int Element;
+    }
+
+    /// <summary>An element: the hash of its bytes, and where they lie.</summary>
+    [StructLayout(LayoutKind.Sequential, Size = 16)]
+    private struct ElementRecord
+    {
+        internal ulong Hash;
         internal int Start;
+        internal int Length;
     }
 
     /// <summary>
@@ -542,6 +779,36 @@ internal sealed class PrefixTable
 
             at += 5 + length;
         }
+    }
+
+    /// <summary>
+    /// Writes the elements of <paramref name="lists"/> lists, at <paramref name="at0"/>, <paramref name="at1"/> and
+    /// <paramref name="at2"/> of them, as a path's element, from <paramref name="start"/> of <paramref name="into"/>, grown to
+    /// hold it, what it held before that kept: its bytes' count.
+    /// </summary>
+    internal static int Compose(
+        ref ScratchBlock<byte> into, int start, int at0, int at1, int at2, in PrefixList first, in PrefixList second, in PrefixList third, int lists)
+    {
+        bool valid0 = first.Element(at0, out ReadOnlySpan<byte> bytes0);
+        ReadOnlySpan<byte> bytes1 = default;
+        ReadOnlySpan<byte> bytes2 = default;
+        bool valid1 = lists > 1 && second.Element(at1, out bytes1);
+        bool valid2 = lists > 2 && third.Element(at2, out bytes2);
+        int size = Composer.Size(bytes0.Length) + (lists > 1 ? Composer.Size(bytes1.Length) : 0) + (lists > 2 ? Composer.Size(bytes2.Length) : 0);
+        Scratch.GrowKeeping(ref into, checked(start + size));
+        Composer composer = new Composer(into.AsSpan(start, size));
+        composer.Add(valid0, bytes0);
+        if (lists > 1)
+        {
+            composer.Add(valid1, bytes1);
+        }
+
+        if (lists > 2)
+        {
+            composer.Add(valid2, bytes2);
+        }
+
+        return size;
     }
 
     /// <summary>Writes the elements of one rank of a row's lists as a node's element: each one's validity, length and bytes.</summary>
@@ -877,6 +1144,9 @@ internal ref struct PrefixList
         4 => BinaryPrimitives.ReadUInt32LittleEndian(_numbers[(element * 4)..]),
         _ => BinaryPrimitives.ReadUInt64LittleEndian(_numbers[(element * 8)..]),
     };
+
+    /// <summary><see cref="Identity"/>, or for a null element a word no valid one has.</summary>
+    internal readonly UInt128 Name(int element) => IsElementValid(element) ? Identity(element) : UInt128.MaxValue;
 
     /// <summary>Whether elements <paramref name="left"/> and <paramref name="right"/> of the batch are equal: both null, or of the same bytes.</summary>
     internal readonly bool Same(int left, int right)
