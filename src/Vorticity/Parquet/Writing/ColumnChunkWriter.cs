@@ -11,10 +11,10 @@ using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 using System.Threading;
 using System.Threading.Tasks;
-using ManagedCompressions.Zstd;
 using Vorticity.Arrays;
 using Vorticity.Arrays.Decoders.Canonical;
 using Vorticity.Buffers;
+using Vorticity.Codecs;
 using Vorticity.Compute;
 using Vorticity.Parquet.Codecs;
 using Vorticity.Parquet.Encodings;
@@ -2237,7 +2237,7 @@ internal sealed class ColumnChunkWriter : IDisposable
     /// <summary>Compresses <paramref name="body"/> into <paramref name="destination"/> by the column's codec, on any thread; the bytes it wrote.</summary>
     private int CompressInto(ReadOnlySpan<byte> body, Span<byte> destination)
     {
-        ZstdCompressor? zstd = _codec == CompressionCodec.Zstd ? _compressors!.Rent() : null;
+        ZstdFrameEncoder? zstd = _codec == CompressionCodec.Zstd ? _compressors!.Rent() : null;
         try
         {
             return PageCodecs.Compress(_codec, _level, body, destination, zstd);

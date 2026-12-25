@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 
 using ManagedCompressions.Zstd;
+using Vorticity.Codecs;
 using Vorticity.Tests.Scan;
 using Vorticity.Writing;
 
@@ -89,18 +90,18 @@ public sealed partial class ZstdLevelTests
     [Fact]
     public void TheSharedCompressorsServeTheLevelAsked()
     {
-        ZstdCompressor fast = ZstdEncoders.Rent(1);
-        ZstdCompressor standard = ZstdEncoders.Rent(0);
+        ZstdFrameEncoder fast = ZstdEncoders.Rent(1);
+        ZstdFrameEncoder standard = ZstdEncoders.Rent(0);
         Assert.Equal(1, fast.Level);
-        Assert.Equal(ZstdCompressor.DefaultLevel, standard.Level);
+        Assert.Equal(ZstdFrameEncoder.DefaultLevel, standard.Level);
         ZstdEncoders.Return(fast);
         ZstdEncoders.Return(standard);
 
         // Whichever compressors the other tests give back meanwhile, a rental is of its level.
-        ZstdCompressor again = ZstdEncoders.Rent(1);
+        ZstdFrameEncoder again = ZstdEncoders.Rent(1);
         Assert.Equal(1, again.Level);
         ZstdEncoders.Return(again);
-        ZstdCompressor strong = ZstdEncoders.Rent(19);
+        ZstdFrameEncoder strong = ZstdEncoders.Rent(19);
         Assert.Equal(19, strong.Level);
         ZstdEncoders.Return(strong);
     }
