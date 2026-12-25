@@ -470,6 +470,53 @@ public sealed partial class GroupSpillTests
     }
 
     [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(4)]
+    public async Task TheLastLaneThatRunsReadsTheRangesLeft(int free)
+    {
+        // Fourteen lanes planned, of which the session has a few free, the others held by other work: under a budget no lane's
+        // table fits in, the lanes that run retire but for one, which reads what is left of the queue. Counted among the
+        // fourteen, all of them retired, and the answer lacked the rows of the ranges no lane took.
+        (string path, Row[] rows) = await Fixture.Async;
+        Dictionary<string, TextTotal> expected = rows.GroupBy(r => r.Text).ToDictionary(g => g.Key, g => new TextTotal(g.Key, g.Count(), g.Sum(r => r.Value)));
+        Func<VortexFile, Vorticity.Aggregation> query = file => file.Scan<Row>().GroupBy(r => r.Text).Select(g => (g.Key, g.Count(), g.Sum(x => x.Value)));
+        long result = await PeakAsync<TextTotal>(path, query);
+        string scratch = TestScratch.Create("vorticity-group-spill-");
+        try
+        {
+            foreach (int tenths in (int[])[5, 10, 20])
+            {
+                QueryMemoryBudget budget = new QueryMemoryBudget(result / 10 * tenths);
+                await using VortexSession session = Session(14, budget, scratch);
+                await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+                List<long> held = [];
+                while (session.Lanes.TryEnter(out long entered))
+                {
+                    held.Add(entered);
+                }
+
+                held.TakeLast(free).ToList().ForEach(session.Lanes.Exit);
+                Vorticity.Aggregation grouped = query(file);
+                Dictionary<string, TextTotal> read = [];
+                await foreach (TextTotal total in grouped.As<TextTotal>().ToRecordsAsync(Ct))
+                {
+                    read.Add(total.Text, total);
+                }
+
+                held.SkipLast(free).ToList().ForEach(session.Lanes.Exit);
+                Assert.Equal(rows.Length, read.Values.Sum(t => t.Count));
+                Assert.Equal(expected, read);
+                Assert.Equal(0, budget.ReservedBytes);
+            }
+        }
+        finally
+        {
+            Directory.Delete(scratch, recursive: true);
+        }
+    }
+
+    [Theory]
     [InlineData(200)]
     [InlineData(50)]
     [InlineData(10)]

@@ -4314,14 +4314,12 @@ internal static class AggregationEngine
                     pressure.Lanes = partitions;
                 }
 
-                spill?.Retirement.Begin(lanes);
-
                 plan.Watch?.Invoke(partitions);
 
                 // Lanes that judge their key on their first rows start across the source, unless the
                 // zones settle blocks in the order of the rows.
                 bool fan = settling is null && plan.Fan && Array.Exists(partitions, partition => partition.TurnOnNew || partition.TurnOnSpread);
-                await RunQueueAsync(source, pass, metrics, partitions, ranges, settling, fan, ahead, cancellationToken).ConfigureAwait(false);
+                await RunQueueAsync(source, pass, metrics, partitions, ranges, settling, fan, ahead, spill?.Retirement, cancellationToken).ConfigureAwait(false);
 
                 // The reads in flight end with the pass.
                 if (splitBytes > 0)
@@ -5874,7 +5872,7 @@ internal static class AggregationEngine
     /// </summary>
     private static async Task RunQueueAsync(
         ScanSource source, ScanSpec spec, ScanCounters metrics, AggregationPartition[] partitions, RowRange[] ranges, ZoneSettling? settling,
-        bool fan, int ahead, CancellationToken cancellationToken)
+        bool fan, int ahead, LaneRetirement? retirement, CancellationToken cancellationToken)
     {
         using CancellationTokenSource failed = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         CancellationToken token = failed.Token;
@@ -5900,6 +5898,10 @@ internal static class AggregationEngine
         long[] entered = partitions.Length > 1 ? Execution.Lanes.Take(source.Session.Lanes, partitions.Length - 1) : [];
         int running = 1 + entered.Length;
         metrics.NoteLanes(running);
+
+        // The last lane that runs never retires: a partition without a lane, counted among those that take ranges, would let
+        // every one that has a lane retire, and the ranges left in the queue read by none.
+        retirement?.Begin(running);
 
         // The ranges the fan's first ranges took, each its lane's before any lane starts, which the queue
         // passes over: a lane that started first would take another's from the queue. Null without a fan.

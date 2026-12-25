@@ -350,7 +350,7 @@ internal sealed class LaneRetirement
     /// <summary>The lanes that retired.</summary>
     internal int Lanes { get; private set; }
 
-    /// <summary>The pass starts on <paramref name="lanes"/> lanes, each taking ranges.</summary>
+    /// <summary>The pass starts on <paramref name="lanes"/> lanes, each taking ranges: those that run, however many partitions it has.</summary>
     internal void Begin(int lanes) => _takers = lanes;
 
     /// <summary>
