@@ -307,17 +307,20 @@ internal sealed partial class DatasetScanBuilder
             }
         }
 
-        // An extreme opens its objects at their turn, best summary first: one opened ahead could have been refuted by the
-        // bound the ones before it set.
         async ValueTask<bool> OpenAsync(PositionedObject held, Task<ObjectLease>? opened, CancellationToken stop)
         {
             // Asked again as its turn comes: an object opened beside it may have set a bound it loses to.
             if (Settles(held))
             {
+                if (opened is not null)
+                {
+                    await ObjectOpener.GiveBackAsync(opened).ConfigureAwait(false);
+                }
+
                 return false;
             }
 
-            ObjectLease lease = await RentAsync(held, stop).ConfigureAwait(false);
+            ObjectLease lease = await RentAsync(held, stop, opened: opened).ConfigureAwait(false);
             await using (lease.ConfigureAwait(false))
             {
                 RecordOpen(lease);
@@ -334,6 +337,19 @@ internal sealed partial class DatasetScanBuilder
 
             return false;
         }
+
+        // Under no filter, an extreme opens its objects at their turn, best summary first: one opened ahead could have been
+        // refuted by the bound the ones before it set. Under a filter, a summary says what a row may hold, not what a kept one
+        // does, and most objects whose bounds beat the best are read: they are opened ahead, a few more as the walk goes on.
+        bool MayWin(PositionedObject held)
+        {
+            lock (gate)
+            {
+                return !_summaries || !held.Entry.Summaries.TryGet(path, out ColumnSummary column) || !Loses(column, best, wantMin, decimals);
+            }
+        }
+
+        ValueTask<Scanning.FirstReads?> FirstAsync(PositionedObject held, ObjectLease lease, CancellationToken stop) => FirstExtremeAsync(held, lease, path, stop);
 
         List<PositionedObject> objects = [];
         bool every = _summaries && _filter is null && _take is null && _over is null && _from <= 0 && _to >= _version.RowCount;
@@ -364,8 +380,17 @@ internal sealed partial class DatasetScanBuilder
                     // The best summary's object first, alone: the bound it sets refutes most of the others before a lane
                     // opens them, where the first lanes all opened theirs before any bound was known.
                     await OpenAsync(objects[0], null, cancellationToken).ConfigureAwait(false);
-                    await FanOutAsync(held => Settles(held) ? Visit.Pass : Visit.Open, OpenAsync, objects.GetRange(1, objects.Count - 1), null, cancellationToken, ahead: false)
-                        .ConfigureAwait(false);
+                    await FanOutAsync(
+                        held => Settles(held) ? Visit.Pass : Visit.Open, OpenAsync, objects.GetRange(1, objects.Count - 1), null, cancellationToken,
+                        ahead: _filter is not null, opens: MayWin, first: FirstAsync).ConfigureAwait(false);
+                }
+                else if (_filter is not null)
+                {
+                    await foreach (PositionedObject held in OpenedAheadAsync(ListedAsync(objects), counts: true, null, cancellationToken, opens: MayWin, first: FirstAsync)
+                        .ConfigureAwait(false))
+                    {
+                        await OpenAsync(held, null, cancellationToken).ConfigureAwait(false);
+                    }
                 }
                 else
                 {
@@ -455,7 +480,7 @@ internal sealed partial class DatasetScanBuilder
     /// <paramref name="through"/>, for what else an answer waits for to be asked ahead.
     /// </summary>
     /// <remarks>
-    /// With <paramref name="ahead"/>, a count's, the objects a lane answers are opened ahead by the scan's opener, as many
+    /// With <paramref name="ahead"/>, the objects a lane answers are opened ahead by the scan's opener, as many
     /// at once as the session reads at once (<see cref="OpenedAheadAsync"/>), those the entries settle over
     /// <paramref name="range"/> left alone, and each open is waited for before a lane is taken: a lane computes, and waiting on
     /// the store is not computing. Each lane opened its object holding its lane, as many opens at
@@ -471,7 +496,8 @@ internal sealed partial class DatasetScanBuilder
         bool ahead = true,
         bool whole = false,
         Func<IAsyncEnumerable<PositionedObject>, CancellationToken, IAsyncEnumerable<PositionedObject>>? through = null,
-        Func<PositionedObject, bool>? opens = null)
+        Func<PositionedObject, bool>? opens = null,
+        Func<PositionedObject, ObjectLease, CancellationToken, ValueTask<Scanning.FirstReads?>>? first = null)
     {
         using SemaphoreSlim slots = new SemaphoreSlim(ScanDegree);
         using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -485,7 +511,7 @@ internal sealed partial class DatasetScanBuilder
             walk = through is null ? walk : through(walk, stop.Token);
             if (ahead)
             {
-                walk = OpenedAheadAsync(walk, counts: true, range, stop.Token, whole, opens);
+                walk = OpenedAheadAsync(walk, counts: true, range, stop.Token, whole, opens, first);
             }
 
             await foreach (PositionedObject held in walk.ConfigureAwait(false))
@@ -583,16 +609,17 @@ internal sealed partial class DatasetScanBuilder
                 slots.Release();
             }
         }
+    }
 
-        static async IAsyncEnumerable<PositionedObject> ListedAsync(IReadOnlyList<PositionedObject> listed)
+    /// <summary>The objects <paramref name="listed"/>, as a walk.</summary>
+    private static async IAsyncEnumerable<PositionedObject> ListedAsync(IReadOnlyList<PositionedObject> listed)
+    {
+        foreach (PositionedObject held in listed)
         {
-            foreach (PositionedObject held in listed)
-            {
-                yield return held;
-            }
-
-            await Task.CompletedTask.ConfigureAwait(false);
+            yield return held;
         }
+
+        await Task.CompletedTask.ConfigureAwait(false);
     }
 
     /// <summary>How a fan-out ended: stopped by an answer, or failed by a lane; at most one of the two, the first.</summary>

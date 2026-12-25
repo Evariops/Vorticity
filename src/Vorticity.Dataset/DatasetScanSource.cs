@@ -215,7 +215,7 @@ internal sealed partial class DatasetScanSource
             return null;
         }
 
-        List<(ObjectEntry Entry, bool Rows)> planned = [];
+        List<PlannedOpen> planned = [];
         HashSet<string> seen = new HashSet<string>(System.StringComparer.Ordinal);
         int lanes = System.Math.Clamp(Session.Options.MaxDegreeOfParallelism, 1, System.Math.Max(order.Count, 1));
         List<PositionedObject>[] together = new List<PositionedObject>[lanes];
@@ -235,28 +235,36 @@ internal sealed partial class DatasetScanSource
 
             for (int nth = 0; nth < most; nth++)
             {
-                foreach (List<PositionedObject> opened in together)
+                for (int p = 0; p < lanes; p++)
                 {
+                    List<PositionedObject> opened = together[p];
                     if (nth < opened.Count && !DatasetScanBuilder.ThroughMemo(opened[nth], pass.VariantKeys) && seen.Add(opened[nth].Entry.Key))
                     {
-                        planned.Add((opened[nth].Entry, true));
+                        // An object cut into several pieces is read by the granules of each.
+                        (RowRange piece, PositionedObject held) = (order[from + p], opened[nth]);
+                        bool whole = piece.Start <= held.FirstRow && piece.End >= held.FirstRow + held.Entry.Rows;
+                        planned.Add(new PlannedOpen(held, Rows: true, Reads: whole));
                     }
                 }
             }
         }
 
-        return OpenAheadOf(pass, planned, metrics, cancellationToken);
+        // The pieces' scans are this pass's over their rows: what one reads first of an object is what the pass would.
+        return OpenAheadOf(
+            pass, planned, metrics, cancellationToken, _dataset.Profile.AlwaysWaits ? Builder(pass with { Rows = null }, null).FirstReadAsync : null);
     }
 
     /// <summary>
     /// Opens ahead the objects <paramref name="planned"/>, each once and in their order, for the scans of this question that
     /// read them under <paramref name="pass"/>: null when they are fewer than two, the store costs no round trip, the memory
-    /// grants nothing, or another pass's opener runs.
+    /// grants nothing, or another pass's opener runs. <paramref name="first"/> gives the first reads of an object the scans make.
     /// </summary>
-    private OpenedAhead? OpenAheadOf(ScanSpec pass, List<(ObjectEntry Entry, bool Rows)> planned, ScanCounters metrics, CancellationToken cancellationToken)
+    private OpenedAhead? OpenAheadOf(
+        ScanSpec pass, List<PlannedOpen> planned, ScanCounters metrics, CancellationToken cancellationToken,
+        System.Func<PositionedObject, ObjectLease, CancellationToken, ValueTask<Scanning.FirstReads?>>? first = null)
     {
         if (planned.Count < 2 || Volatile.Read(ref _opener) is not null
-            || ObjectOpener.Start(_dataset, _version, pass.Memory, metrics, cancellationToken) is not { } opener)
+            || ObjectOpener.Start(_dataset, _version, pass.Memory, metrics, cancellationToken, first) is not { } opener)
         {
             return null;
         }

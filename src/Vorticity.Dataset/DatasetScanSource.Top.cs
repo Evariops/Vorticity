@@ -179,14 +179,14 @@ internal sealed partial class DatasetScanSource
         Lock gate = new Lock();
 
         // A walk no bound ends reads every object: they are opened ahead, as many at once as the session reads.
-        List<(ObjectEntry Entry, bool Rows)> planned = [];
+        List<PlannedOpen> planned = [];
         if (!stops)
         {
             foreach ((PositionedObject held, _) in objects)
             {
                 if (!RowsOf(held, from, to).IsEmpty && !DatasetScanBuilder.ThroughMemo(held, spec.VariantKeys))
                 {
-                    planned.Add((held.Entry, true));
+                    planned.Add(new PlannedOpen(held, Rows: true, Reads: false));
                 }
             }
         }

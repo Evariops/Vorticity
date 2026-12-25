@@ -43,6 +43,33 @@ internal sealed class SessionReader : ISegmentReader, Indexes.IIndexRegionReader
             ? inner
             : new SessionReader(inner, session.ReadGate, session.Options.ReadCache);
 
+    /// <summary>
+    /// The bytes of a cache that keeps what a question reads ahead until its lanes come to it, at the least: twice what it
+    /// reads ahead at once. A smaller one lets it go to what the question reads meanwhile, and the store is asked twice.
+    /// </summary>
+    private const long LeastKeeping = 2 * Aggregating.AggregationEngine.ReadAheadTarget;
+
+    /// <summary>Whether what <paramref name="reader"/> reads of a store now is kept in the session's cache for the read after it.</summary>
+    internal static bool Keeps(ISegmentReader reader) =>
+        reader is SessionReader { _cache: { CapacityBytes: >= LeastKeeping } } && !reader.CostsNoRoundTrip && !SegmentCache.Passing;
+
+    /// <summary>The bytes of the slots of <paramref name="requests"/> not filled, whose segments the session's cache does not hold for <paramref name="reader"/>.</summary>
+    internal static long Unheld(ISegmentReader reader, SegmentRequestSet requests)
+    {
+        SessionReader session = (SessionReader)reader;
+        long bytes = 0;
+        for (int slot = 0; slot < requests.Count; slot++)
+        {
+            if (!requests.IsFilled(slot))
+            {
+                SegmentSpec spec = requests.GetSpec(slot);
+                bytes += session._cache!.Holds(session._key, (long)spec.Offset, (int)spec.Length) ? 0 : spec.Length;
+            }
+        }
+
+        return bytes;
+    }
+
     /// <summary>The store's reader under the session's, and under the synopsis cache's when there is one.</summary>
     internal static ISegmentReader Unwrap(ISegmentReader reader)
     {

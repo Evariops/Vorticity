@@ -241,7 +241,7 @@ internal sealed partial class DatasetScanBuilder
 
                     if (window > 0 && opener.HasRoom)
                     {
-                        opener.Open(walk.Current.Entry, rows: true);
+                        opener.Open(new PositionedObject(walk.Current.Entry, walk.Current.FirstRow), rows: true);
                     }
 
                     waiting.Enqueue(walk.Current);

@@ -1010,6 +1010,122 @@ internal sealed class ScanBuilder
     }
 
     /// <summary>
+    /// The first segments this scan asks of its source, or with <paramref name="terminal"/> a count of its rows, or the
+    /// extreme of <paramref name="extreme"/> among them when it is given, to be read ahead of the lane that runs it: those of
+    /// the splits its zone maps leave, up to <paramref name="most"/> bytes or one split's. Null when no cache lies between the
+    /// file and its store to keep them, when it holds them all, and for a scan whose splits do not say what it reads: a take, a
+    /// key order, an exact index, variants, whose keys are read apart, columns taken from their zones, granules a scan of rows
+    /// reads apart, and an extreme over several spans, which starts by the best.
+    /// </summary>
+    /// <remarks>
+    /// What the scan prunes by is read for it here, and found by the scan as it finds the segments: in the file's tail or the
+    /// cache. Nothing is decoded but the zone maps, twice then, some tens of microseconds against a round trip.
+    /// </remarks>
+    internal async ValueTask<FirstReads?> FirstReadsAsync(long most, bool terminal, string? extreme, CancellationToken cancellationToken)
+    {
+        if (_take is not null || _orderPath is not null || _reverse || _zoneKeys is not null || (terminal && _filter is null)
+            || !SessionReader.Keeps(_file.Source))
+        {
+            return null;
+        }
+
+        LayoutTree tree = _file.LayoutTree;
+        ScanProjection keep = _fields is null ? ScanProjection.All : ScanProjection.Create(_fields.Build());
+        ScanProjection read = _filter is null ? keep : terminal ? Only(_filterPaths, extreme is null ? null : Resolved(extreme)) : Union(keep, _filterPaths!);
+        FieldMask mask = read.RootMask;
+        if (_file.DType.Kind != DTypeKind.Struct || ReadsVariant(in mask)
+            || (_filter is not null && _prune && await Keys.ExactCover.ExistsAsync(_file, _filter, extreme, _indexes, cancellationToken).ConfigureAwait(false)))
+        {
+            return null;
+        }
+
+        // The splits and the pruning are the scan's own: a segment it asks for under another range is another segment.
+        (RowRange rows, _, long cap) = Frame(tree);
+        SplitPlan plan = terminal ? SplitPlan.Compute(tree, rows, in mask, cap) : SplitPlan.Compute(tree, rows, in mask, cap, _windowRows);
+        if (extreme is not null && plan.BoundaryCount > 2)
+        {
+            return null;
+        }
+
+        Compute.ZonePruningPlan.PruningPlan pruning = _filter is not null && _prune
+            ? await Compute.ZonePruningPlan
+                .PlanAsync(_file, tree, _filter, cancellationToken, steps: null, metrics: null, _indexes, proofs: terminal && extreme is null, question: _question)
+                .ConfigureAwait(false)
+            : default;
+        if (extreme is not null && (_tiers & TerminalTiers.ZoneBounds) != 0)
+        {
+            // An extreme weighs its splits by its own column's zones, which it finds held.
+            await Compute.ZonePruningPlan.PlanAsync(_file, tree, Expr.IsNotNull(Expr.Field(extreme)), cancellationToken, steps: null).ConfigureAwait(false);
+        }
+
+        BlockMask? live = _granted is null ? pruning.Live : pruning.Live is null ? _granted : Both(pruning.Live, _granted);
+        Compute.ZonePruner? zones = terminal && extreme is null && (_tiers & TerminalTiers.FullBlock) != 0 ? pruning.Zones : null;
+        IO.SegmentRequestSet segments = new IO.SegmentRequestSet();
+        try
+        {
+            segments.Granules = _granules is { } geometry ? new Indexes.GranulePlans(geometry, _file, null, live, rows) : null;
+            LayoutNode root = tree.Root;
+            LayoutReader reader = LayoutReaderTable.Require(in root);
+            SplitCursor cursor = plan.CreateCursor();
+            long bytes = 0;
+            for (int asked = 0; bytes < most && cursor.TryNext(out RowRange split);)
+            {
+                if (live is not null && !live.AnyLive(split))
+                {
+                    if (_granules is not null && !terminal)
+                    {
+                        return null;
+                    }
+
+                    continue;
+                }
+
+                if (zones is not null && Proves(zones, split))
+                {
+                    continue;
+                }
+
+                reader.RegisterSegments(in root, split, in mask, segments);
+                for (; asked < segments.Count; asked++)
+                {
+                    Serialization.Schemas.SegmentSpec spec = segments.GetSpec(asked);
+                    bytes += _file.Holds(in spec) ? 0 : spec.Length;
+                }
+            }
+
+            VortexFile.FillFromTail(_file.Segments, segments);
+            long unheld = SessionReader.Unheld(_file.Source, segments);
+            if (unheld == 0)
+            {
+                return null;
+            }
+
+            FirstReads first = new FirstReads(_file.Segments, segments, unheld);
+            segments = null!;
+            return first;
+        }
+        finally
+        {
+            segments?.Dispose();
+        }
+    }
+
+    /// <summary>Whether <paramref name="mask"/> reads a variant column of the file.</summary>
+    private bool ReadsVariant(in FieldMask mask)
+    {
+        DType schema = _file.DType;
+        for (int field = 0; field < schema.FieldCount; field++)
+        {
+            if (mask.Includes(field) && schema.GetField(field).Kind == DTypeKind.Variant)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// Whether a split of <paramref name="node"/> under <paramref name="mask"/> can register other segments than the split
     /// beside it in the same span: a list layout's offsets and validity are registered by the split's rows, and so is any
     /// layout this build does not walk. Flat, chunked, struct, dictionary and zoned layouts register their chunks whole.

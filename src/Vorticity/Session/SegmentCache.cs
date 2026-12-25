@@ -189,6 +189,10 @@ public sealed class SegmentCache : IHeldMemory
         return false;
     }
 
+    /// <summary>Whether the cache holds the segment at <paramref name="offset"/> of <paramref name="source"/>: a look, no use of it.</summary>
+    internal bool Holds(object source, long offset, int length) =>
+        _tables.TryGetValue(source, out SourceTable? table) && table.Entries.ContainsKey(new Place(offset, length));
+
     /// <summary>
     /// Fills from the cache every slot of <paramref name="requests"/> no one filled yet, the segments of <paramref name="source"/>,
     /// with no lock taken; whether every slot is filled after it.

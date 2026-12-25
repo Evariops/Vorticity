@@ -348,7 +348,7 @@ internal sealed partial class DatasetScanBuilder
                     if (next.Run is null && next.Chosen.Path is AnswerPath.Rows or AnswerPath.Zones && !ThroughMemo(next.Held, _variantKeys)
                         && !_version.HoldsOpen(next.Held.Entry))
                     {
-                        opener.Open(next.Held.Entry, rows: next.Chosen.Path is AnswerPath.Rows);
+                        opener.Open(next.Held, rows: next.Chosen.Path is AnswerPath.Rows);
                     }
                 }
 

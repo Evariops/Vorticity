@@ -350,11 +350,11 @@ internal static class DatasetRowChanges
         // A lane holds the object it rewrites, at most as much as the store takes in one request, a window of its rows
         // decoded besides; the first is admitted whatever the budget grants.
         using Aggregating.QueryMemory memory = new Aggregating.QueryMemory(Vorticity.QueryMemoryBudget.JobsOf(dataset.Session));
-        List<(ObjectEntry Entry, bool Rows)> order = new List<(ObjectEntry Entry, bool Rows)>(read.Count);
+        List<PlannedOpen> order = new List<PlannedOpen>(read.Count);
         long largest = 0;
         foreach (int o in read)
         {
-            order.Add((touched[o].Entry, true));
+            order.Add(new PlannedOpen(touched[o], Rows: true, Reads: false));
             largest = Math.Max(largest, touched[o].Entry.Bytes);
         }
 

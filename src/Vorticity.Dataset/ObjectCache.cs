@@ -1011,8 +1011,13 @@ internal sealed class ObjectLease : IAsyncDisposable
     /// </summary>
     internal ObjectLease HeldBy(Indexes.QuestionReads question)
     {
-        question.Hold(File);
-        _question = question;
+        // Held already by a question that read of the object along its open, ahead of the scan that rents it.
+        if (!ReferenceEquals(_question, question))
+        {
+            question.Hold(File);
+            _question = question;
+        }
+
         return this;
     }
 

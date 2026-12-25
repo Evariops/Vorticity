@@ -1231,17 +1231,11 @@ internal sealed partial class DatasetScanBuilder
         SynopsisCache? cache = _dataset.PlaintextDisk;
         long rows = held.Entry.PhysicalRows;
         long granuleRows = Scanning.SplitPlan.NaturalBatchRows(file.LayoutTree);
-        int granules = granuleRows <= 0 ? 0 : (int)((rows + granuleRows - 1) / granuleRows);
+        int granules = GranuleCount(rows, granuleRows);
         long blocks = (rows + TwoPhaseReads.BlockRows - 1) / TwoPhaseReads.BlockRows;
         bool whole = Covered(held) == held.Entry.Rows;
         UInt128 predicate = granules > 0 ? PredicateKey : default;
-
-        // The granules a kept row may lie in: where the filter's values lie, and where it kept one before.
-        ulong[]? may = Volatile.Read(ref _narrowed) is { } narrowed && narrowed.TryGetValue(held.Entry.Uid, out ulong[]? located) ? located : null;
-        if (predicate != default && await _dataset.Predicates.OfAsync(held.Entry.Uid, predicate, granules, cache).ConfigureAwait(false) is { } pages)
-        {
-            may = may is null || may.Length != pages.Length ? pages : Both(may, pages);
-        }
+        ulong[]? may = await MayKeepAsync(held, predicate, granules).ConfigureAwait(false);
 
         // A part that reads the granules its statistics leave reads them alone, and notes nothing: the others hold rows too.
         if (UnsettledOf(held) is { } only)
@@ -1314,6 +1308,93 @@ internal sealed partial class DatasetScanBuilder
         {
             _dataset.Advisor.Read(credited, _version.Costs.Rows(held.Entry, FieldsRead()).Bytes, selected, held.Entry.Rows);
         }
+    }
+
+    /// <summary>The granules of <paramref name="granuleRows"/> rows that <paramref name="rows"/> rows fill; none when the layout has no such.</summary>
+    private static int GranuleCount(long rows, long granuleRows) => granuleRows <= 0 ? 0 : (int)((rows + granuleRows - 1) / granuleRows);
+
+    /// <summary>
+    /// The granules of the object <paramref name="held"/> a row the scan's filter keeps may lie in, a bit a granule: where the
+    /// filter's values lie, as the walk found them, and where it kept one before, its pages; null when neither says.
+    /// </summary>
+    private async ValueTask<ulong[]?> MayKeepAsync(PositionedObject held, UInt128 predicate, int granules)
+    {
+        ulong[]? may = Volatile.Read(ref _narrowed) is { } narrowed && narrowed.TryGetValue(held.Entry.Uid, out ulong[]? located) ? located : null;
+        return predicate != default
+            && await _dataset.Predicates.OfAsync(held.Entry.Uid, predicate, granules, _dataset.PlaintextDisk).ConfigureAwait(false) is { } pages
+            ? may is null || may.Length != pages.Length ? pages : Both(may, pages)
+            : may;
+    }
+
+    /// <summary>The bytes of an object read along its open at most (<see cref="FirstReadAsync"/>): the scan of a larger one reads the rest ahead itself.</summary>
+    private const long FirstBytes = 4 << 20;
+
+    /// <summary>
+    /// What a count of the rows the filter keeps reads first of the object <paramref name="held"/>, once open as
+    /// <paramref name="lease"/> says: its filter's columns, as <see cref="LiveCountAsync"/> reads them. Null for a take, or an
+    /// object of another schema.
+    /// </summary>
+    private async ValueTask<Scanning.FirstReads?> FirstCountedAsync(PositionedObject held, ObjectLease lease, CancellationToken cancellationToken)
+    {
+        VortexFile file = lease.File;
+        if (_take is not null || _filter is not { } filter || lease.IsCopy || !ColumnsOfFile(file, held.Entry))
+        {
+            return null;
+        }
+
+        lease.HeldBy(Reads);
+        await GeometryAsync(file, held, null, cancellationToken, judged: true).ConfigureAwait(false);
+        return await Of(file, held, filter, null, canonical: false).WithGranules(GeometryOf(file)).FirstReadsAsync(FirstBytes, terminal: true, extreme: null, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// What the extreme of the column <paramref name="path"/> among the rows the filter keeps reads first of the object
+    /// <paramref name="held"/>, once open as <paramref name="lease"/> says, as <see cref="ObjectExtremeAsync"/> reads it. Null
+    /// for a take, an object with a row marked, or one of another schema.
+    /// </summary>
+    private async ValueTask<Scanning.FirstReads?> FirstExtremeAsync(PositionedObject held, ObjectLease lease, string path, CancellationToken cancellationToken) =>
+        _take is not null || _filter is not { } filter || lease.IsCopy || held.Entry.HasDeletions || !ColumnsOfFile(lease.File, held.Entry)
+            ? null
+            : await Of(lease.File, held, filter, null, canonical: false).FirstReadsAsync(FirstBytes, terminal: true, extreme: path, cancellationToken)
+                .ConfigureAwait(false);
+
+    /// <summary>
+    /// What a read of the rows the filter keeps reads first of the object <paramref name="held"/>, once open as
+    /// <paramref name="lease"/> says, as <see cref="OpenedRowsAsync"/> reads it: its columns, or its filter's when it is read in
+    /// two passes, from the granules a kept row may lie in. Null for a take, an object of another schema, or one whose blocks
+    /// may settle, which are not read.
+    /// </summary>
+    internal async ValueTask<Scanning.FirstReads?> FirstReadAsync(PositionedObject held, ObjectLease lease, CancellationToken cancellationToken)
+    {
+        VortexFile file = lease.File;
+        if (_take is not null || _unsettled is not null || lease.IsCopy || !ColumnsOfFile(file, held.Entry) || (_settles is not null && MaySettle(held)))
+        {
+            return null;
+        }
+
+        lease.HeldBy(Reads);
+        FieldMask? mask = _mask;
+        Compute.BlockMask? granted = null;
+        bool filtered = _filter is not null && !held.Entry.HasDeletions;
+        if (filtered)
+        {
+            int granules = GranuleCount(held.Entry.PhysicalRows, Scanning.SplitPlan.NaturalBatchRows(file.LayoutTree));
+            UInt128 predicate = granules > 0 ? PredicateKey : default;
+            granted = await MayKeepAsync(held, predicate, granules).ConfigureAwait(false) is { } may ? Masked(file, may) : null;
+            if (granules >= TwoPhaseReads.LeastGranules && await TwoPassesAsync(held, _filter!, predicate, cancellationToken).ConfigureAwait(false) is not null)
+            {
+                mask = FieldMask.Empty;
+            }
+        }
+
+        if (filtered || held.Granules is not null || Covered(held) < held.Entry.Rows)
+        {
+            await GeometryAsync(file, held, null, cancellationToken).ConfigureAwait(false);
+        }
+
+        return await Of(file, held, _filter, mask, canonical: false).WithGranuleMask(granted).WithGranules(GeometryOf(file))
+            .FirstReadsAsync(FirstBytes, terminal: false, extreme: null, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>The granules both <paramref name="left"/> and <paramref name="right"/> keep, a bit a granule.</summary>

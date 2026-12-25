@@ -544,11 +544,12 @@ internal sealed partial class DatasetScanBuilder
     private int[]? _fieldsRead;
 
     /// <summary>What keys the scan filter's pages (<see cref="PredicatePages"/>): its canonical text and the version's columns.</summary>
-    private UInt128 PredicateKey => _predicateKey ??=
+    private UInt128 PredicateKey => (_predicateKey ??= new StrongBox<UInt128>(
         System.IO.Hashing.XxHash128.HashToUInt128(System.Runtime.InteropServices.MemoryMarshal.AsBytes(ExprText.Format(_filter!).AsSpan()))
-        ^ System.IO.Hashing.XxHash128.HashToUInt128(_version.Schema.Bytes.Span);
+        ^ System.IO.Hashing.XxHash128.HashToUInt128(_version.Schema.Bytes.Span))).Value;
 
-    private UInt128? _predicateKey;
+    // Behind a reference, which is written whole: objects read side by side ask for the key at once.
+    private StrongBox<UInt128>? _predicateKey;
 
     /// <summary>
     /// Says that the variant columns of <paramref name="keys"/>, by name, are read only through those
@@ -662,7 +663,8 @@ internal sealed partial class DatasetScanBuilder
         // is a wait on the store, which they took one after the other at a degree above one. A part of a question, which its
         // lanes take a piece at a time, finds its object opened by the question's opener instead (DatasetScanSource.OpenAhead).
         IAsyncEnumerable<PositionedObject> objects = WalkAsync(cancellationToken, granules: true);
-        IAsyncEnumerator<PositionedObject> walk = (_rowsSet ? objects : OpenedAheadAsync(objects, counts: false, null, cancellationToken))
+        // An aggregation reads every row it is given, and its objects are opened as a count's are.
+        IAsyncEnumerator<PositionedObject> walk = (_rowsSet ? objects : OpenedAheadAsync(objects, counts: false, null, cancellationToken, whole: _readAheadGranted))
             .GetAsyncEnumerator(cancellationToken);
         await using (walk.ConfigureAwait(false))
         {
@@ -686,10 +688,10 @@ internal sealed partial class DatasetScanBuilder
 
     /// <summary>
     /// The objects of <paramref name="walk"/>, in its order, each the consumer opens (<see cref="OpensAhead"/>, a count's
-    /// over <paramref name="range"/> when <paramref name="counts"/>, or those <paramref name="opens"/> says) opened ahead of its turn by the scan's opener, the
-    /// others passed on as they are: one ahead for the second object, then twice as many each time the consumer comes back,
+    /// over <paramref name="range"/> when <paramref name="counts"/>, or those <paramref name="opens"/> says) opened ahead of its
+    /// turn by the scan's opener, with what the question reads first of it (<paramref name="first"/>), the others passed on as they are: one ahead for the second object, then twice as many each time the consumer comes back,
     /// so that a question that stops at its first objects opens few more; as many as the session reads at once from the
-    /// first for a consumer that reads every object (<paramref name="whole"/>), a count. What they hold stays within what
+    /// first for a consumer that reads every object (<paramref name="whole"/>), a count or an aggregation. What they hold stays within what
     /// the opener reserved (<see cref="ObjectOpener"/>). The consumer takes over the lease of the object it opens (<see cref="RentAsync"/>);
     /// one it leaves is given back once it asks for the next, and an open that failed is the consumer's failure only once
     /// it reaches that object. A question over 1 712 small objects of level 0 waited for each, 37 seconds at 20 ms a
@@ -699,7 +701,8 @@ internal sealed partial class DatasetScanBuilder
     /// </summary>
     private async IAsyncEnumerable<PositionedObject> OpenedAheadAsync(
         IAsyncEnumerable<PositionedObject> walk, bool counts, KeyRange? range, [EnumeratorCancellation] CancellationToken cancellationToken,
-        bool whole = false, Func<PositionedObject, bool>? opens = null)
+        bool whole = false, Func<PositionedObject, bool>? opens = null,
+        Func<PositionedObject, ObjectLease, CancellationToken, ValueTask<FirstReads?>>? first = null)
     {
         IAsyncEnumerator<PositionedObject> objects = walk.GetAsyncEnumerator(cancellationToken);
         await using (objects.ConfigureAwait(false))
@@ -712,11 +715,11 @@ internal sealed partial class DatasetScanBuilder
                 yield break;
             }
 
-            PositionedObject first = objects.Current;
+            PositionedObject leading = objects.Current;
             bool more = true;
             if (!whole || !(more = await objects.MoveNextAsync().ConfigureAwait(false)))
             {
-                yield return first;
+                yield return leading;
                 if (!more)
                 {
                     yield break;
@@ -724,7 +727,10 @@ internal sealed partial class DatasetScanBuilder
             }
 
             // The objects opened ahead reserve in the question's memory, in one of their own for a scan of no question.
-            ObjectOpener? opener = MayOpenAhead ? ObjectOpener.Start(_dataset, _version, _memory, _counters, cancellationToken) : null;
+            // What a count or a scan of rows reads first of an object is read as part of its open; another question says what it
+            // reads, or nothing.
+            first ??= opens is not null ? null : counts ? FirstCountedAsync : FirstReadAsync;
+            ObjectOpener? opener = MayOpenAhead ? ObjectOpener.Start(_dataset, _version, _memory, _counters, cancellationToken, first) : null;
             _opener = opener;
             Queue<PositionedObject> waiting = new Queue<PositionedObject>();
             int window = whole && opener is not null ? opener.Most : 1;
@@ -732,8 +738,10 @@ internal sealed partial class DatasetScanBuilder
             {
                 if (opener is not null && OpensAhead(next, counts, range, opens))
                 {
-                    // A count reads the tail alone; a scan of rows opens whole an object that goes little past it.
-                    opener.Open(next.Entry, rows: !counts);
+                    // A count reads the tail alone; a scan of rows opens whole an object that goes little past it. The first
+                    // reads of a question that may stop at any object wait until it has gone through a few.
+                    int taken = Volatile.Read(ref _taken);
+                    opener.Open(next, rows: !counts, reads: whole || (taken < 0 ? window : taken) >= FirstObjects);
                 }
 
                 waiting.Enqueue(next);
@@ -743,7 +751,7 @@ internal sealed partial class DatasetScanBuilder
             {
                 if (whole)
                 {
-                    Wait(first);
+                    Wait(leading);
                     Wait(objects.Current);
                 }
 
@@ -768,7 +776,7 @@ internal sealed partial class DatasetScanBuilder
                     yield return held;
                     if (opener is not null)
                     {
-                        window = Math.Min(Volatile.Read(ref _taken) is >= 0 and < FirstObjects ? Math.Min(FirstAhead, opener.Most) : opener.Most, window * 2);
+                        window = whole ? opener.Most : Math.Min(Volatile.Read(ref _taken) is >= 0 and < FirstObjects ? Math.Min(FirstAhead, opener.Most) : opener.Most, window * 2);
                         await opener.GiveBackAsync(held.Entry).ConfigureAwait(false);
                     }
                 }
