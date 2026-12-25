@@ -197,17 +197,7 @@ public sealed partial class MemoryLimitTests
 
     private static async Task<string> RunChildAsync(string method, string? limit)
     {
-        ProcessStartInfo start = new ProcessStartInfo("dotnet")
-        {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-        };
-        start.ArgumentList.Add("exec");
-        start.ArgumentList.Add(typeof(MemoryLimitTests).Assembly.Location);
-        start.ArgumentList.Add("-method");
-        start.ArgumentList.Add($"{typeof(MemoryLimitTests).FullName}.{method}");
-        start.ArgumentList.Add("-noLogo");
+        ProcessStartInfo start = HostProcess.Alone(typeof(MemoryLimitTests), method);
         start.Environment[Child] = "1";
         start.Environment.Remove(VortexMemory.LimitVariable);
         if (limit is not null)

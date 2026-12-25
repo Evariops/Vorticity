@@ -302,17 +302,7 @@ public sealed class BlocksKeptTests
     [Fact]
     public async System.Threading.Tasks.Task A_large_block_given_back_on_another_thread_is_taken_again_past_a_collection_and_a_sweep()
     {
-        System.Diagnostics.ProcessStartInfo start = new System.Diagnostics.ProcessStartInfo("dotnet")
-        {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-        };
-        start.ArgumentList.Add("exec");
-        start.ArgumentList.Add(typeof(BlocksKeptTests).Assembly.Location);
-        start.ArgumentList.Add("-method");
-        start.ArgumentList.Add($"{typeof(BlocksKeptTests).FullName}.{nameof(ALargeBlockTakenAgain)}");
-        start.ArgumentList.Add("-noLogo");
+        System.Diagnostics.ProcessStartInfo start = HostProcess.Alone(typeof(BlocksKeptTests), nameof(ALargeBlockTakenAgain));
         start.Environment[Child] = "1";
         using System.Diagnostics.Process child = System.Diagnostics.Process.Start(start)!;
         System.Threading.Tasks.Task<string> output = child.StandardOutput.ReadToEndAsync(TestContext.Current.CancellationToken);
