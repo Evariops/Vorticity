@@ -237,6 +237,25 @@ jobs:
             filters: >-
               --filter-not-trait Category=RunsAlone
               --filter-class Vorticity.Tests.Compute.CodeAnswersTests
+          # The library in a 32-bit process, x86's: its own choices of a codec and of reads that map nothing, and every
+          # size that would be a pointer's. The kernels', the codecs', the formats' and the files' namespaces, their classes
+          # that run alone left out, since the ceilings of those are a 64-bit process's.
+          - name: Vorticity in a 32-bit process on Windows
+            key: x86-windows
+            os: windows-latest
+            projects: tests/Vorticity.Tests
+            runtime: win-x86
+            filters: >-
+              --filter-not-trait Category=RunsAlone
+              --filter-namespace Vorticity.Tests.Arrays*
+              --filter-namespace Vorticity.Tests.Buffers*
+              --filter-namespace Vorticity.Tests.Codecs*
+              --filter-namespace Vorticity.Tests.Compute*
+              --filter-namespace Vorticity.Tests.File*
+              --filter-namespace Vorticity.Tests.IO*
+              --filter-namespace Vorticity.Tests.Parquet*
+              --filter-namespace Vorticity.Tests.Serialization*
+              --filter-namespace Vorticity.Tests.Writing*
           - name: the conformance corpus
             key: conformance
             projects: tests/Vorticity.Conformance
@@ -272,13 +291,13 @@ jobs:
       # alone run no Parquet test.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 # zizmor: ignore[cache-poisoning]
         id: parquet-testing
-        if: ${{ github.event_name != 'release' && !matrix.os && contains(matrix.projects, 'tests/Vorticity.Tests') }}
+        if: ${{ github.event_name != 'release' && (!matrix.os || matrix.runtime) && contains(matrix.projects, 'tests/Vorticity.Tests') }}
         with:
           path: ${{ runner.temp }}/parquet-testing
           key: parquet-testing-${{ env.PARQUET_TESTING_COMMIT }}
 
       - name: Fetch the Parquet test files
-        if: ${{ !matrix.os && contains(matrix.projects, 'tests/Vorticity.Tests') && steps.parquet-testing.outputs.cache-hit != 'true' }}
+        if: ${{ (!matrix.os || matrix.runtime) && contains(matrix.projects, 'tests/Vorticity.Tests') && steps.parquet-testing.outputs.cache-hit != 'true' }}
         run: |
           git init --quiet "$RUNNER_TEMP/parquet-testing"
           git -C "$RUNNER_TEMP/parquet-testing" fetch --quiet --depth 1 https://github.com/apache/parquet-testing.git "$PARQUET_TESTING_COMMIT"
@@ -290,10 +309,12 @@ jobs:
         env:
           PROJECTS: ${{ matrix.projects }}
           BUILD_ARGS: ${{ matrix.build-args }}
+          # Another process's than the SDK's: built with its runtime, which the runner does not have.
+          RUNTIME: ${{ matrix.runtime }}
         run: |
           for project in $PROJECTS; do
             # shellcheck disable=SC2086
-            dotnet build "$project" -c Release -p:RunAnalyzers=false $BUILD_ARGS
+            dotnet build "$project" -c Release -p:RunAnalyzers=false ${RUNTIME:+--runtime "$RUNTIME" --self-contained} $BUILD_ARGS
           done
 
       # The filters are words, their wildcards xunit's own: the shell expands no file name. Every
@@ -306,13 +327,14 @@ jobs:
         env:
           PROJECTS: ${{ matrix.projects }}
           FILTERS: ${{ matrix.filters }}
+          RUNTIME: ${{ matrix.runtime }}
           VORTICITY_PARQUET_DATA: ${{ runner.temp }}/parquet-testing
         run: |
           set -f
           status=0
           for project in $PROJECTS; do
             # shellcheck disable=SC2086
-            dotnet test --project "$project" --no-build -c Release $FILTERS \
+            dotnet test --project "$project" --no-build -c Release ${RUNTIME:+--runtime "$RUNTIME"} $FILTERS \
               --report-xunit-xml --report-xunit-xml-filename "$(basename "$project").xunit.xml" \
               --results-directory "$RUNNER_TEMP/reports" || status=1
           done
