@@ -166,7 +166,7 @@ public sealed class ReadBudgetTests
     /// </summary>
     private static async Task<(long Requests, long Bytes)> LookupAsync(string path, int row, ReadOnlyMemory<byte>? fragment = null)
     {
-        CountingSegmentSource source = new CountingSegmentSource(MemoryMappedSegmentSource.Open(path));
+        CountingSegmentSource source = new CountingSegmentSource(VortexSession.Default.MapsFiles ? MemoryMappedSegmentSource.Open(path) : FileSegmentSource.Open(path));
         VortexOpenOptions options = new VortexOpenOptions
         {
             Read = fragment is { } bytes ? new VortexReadOptions { IndexFragments = [bytes] } : VortexReadOptions.Default,

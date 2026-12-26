@@ -31,6 +31,13 @@ Vorticity.Tests.IO.MapFilesTests.AFileCutShortUnderAScanFailsTheReadNotTheProces
 Vorticity.Tests.Writing.AbandonTests.AWriterOverASymbolicLinkWritesItsTarget                 # Windows makes a symbolic link for a privilege alone
 Vorticity.Tests.Writing.AbandonTests.AReplacedFileKeepsItsPermissions                        # the permissions are Unix'
 Vorticity.Tests.Buffers.BlocksTests.A_rent_past_the_longest_array_gives_back_what_it_reserved   # a 32-bit process grants no 2 GiB
+Vorticity.Tests.Aggregation.ExternalSortTests.ARunTheSystemKeepsStaysReservedAndTheNextSortSweepsItADayOld   # Windows keeps a file by its open handles, closed first
+Vorticity.Tests.Aggregation.ScratchDirectoriesTests.OnLinuxTheTemporaryDirectoryIsJudgedByItsOwnMount      # the mounts are Linux's
+Vorticity.Tests.Dataset.ObjectStoreContractTests.AFileStoreListsAPrefixFromItsDirectoryAlone               # a directory made unreadable by its Unix mode
+Vorticity.Tests.Dataset.SynopsisCacheTests.ACachesDirectoriesAreItsUsersAloneOnUnix                        # Windows gives a directory its parent's access rules
+Vorticity.Tests.Dataset.SynopsisCacheTests.ALockTheSystemWillNotOpenStopsTheSharedOpenWithItsCause         # Windows makes a symbolic link for a privilege alone
+Vorticity.Tests.Indexes.RunMergeTests.AScratchOnDiskIsNoOneElsesToReadAndLeavesNoFileBehind                # Windows deletes a delete-on-close file itself
+Vorticity.Tests.ObjectStorage.UploadTests.APutBoundedInLengthStreamsWhereAnUnknownOneIsSpooled             # a directory made read-only by its Unix mode
 #
 # A case that holds in a 64-bit process only: the runner of the 32-bit one passes it over (HostProcess says why).
 Vorticity.Tests.IO.LocalFileSourceTests.AnOpenMapsNothingAndAScanMapsTheFile                       # maps the path it opens

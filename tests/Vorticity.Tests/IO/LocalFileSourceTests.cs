@@ -341,9 +341,10 @@ public sealed class LocalFileSourceTests
         using SegmentOwner owner = await read;
         Assert.True(owner.Buffer.Span.SequenceEqual(content.AsSpan(4_096, 64 * 1024)));
 
-        // A disk's file system takes such reads on Linux; one in memory refuses them, for its files alone.
+        // A disk's file system takes such reads on Linux; one in memory refuses them, for its files alone. A 32-bit
+        // process makes none of the calls NativeFile makes directly.
         bool inMemory = Vorticity.Aggregating.GroupCore.InMemory(System.IO.Path.GetDirectoryName(file.Path_)!);
-        Assert.Equal(OperatingSystem.IsLinux() && !inMemory, source.ReadsWithoutWaiting);
+        Assert.Equal(OperatingSystem.IsLinux() && Environment.Is64BitProcess && !inMemory, source.ReadsWithoutWaiting);
     }
 
     [Fact]
