@@ -14,9 +14,6 @@ internal static class HostProcess
     /// <summary>For a case about the mapping of a path: skipped in a 32-bit process, which reads every path positionally (<see cref="VortexSession.MapsFiles"/>).</summary>
     internal static void MapsFiles() => Assert.SkipUnless(VortexSession.Default.MapsFiles, "a 32-bit process maps no file it opens from a path");
 
-    /// <summary>For a case over a record of <see langword="nint"/> members: skipped in a 32-bit process, which refuses them, their column being of 64-bit integers.</summary>
-    internal static void HasNativeIntegersOf64Bits() => Assert.SkipUnless(Environment.Is64BitProcess, "a 32-bit process maps no nint to a column of 64-bit integers");
-
     /// <summary>
     /// The start of a process of its own for one test of this assembly, <paramref name="method"/> of <paramref name="type"/>, its
     /// output read: under <c>dotnet</c>, but for a 32-bit process, whose machine has a 64-bit one and which starts by its own host.

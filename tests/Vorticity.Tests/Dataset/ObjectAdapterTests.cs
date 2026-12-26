@@ -508,12 +508,13 @@ public sealed class ObjectAdapterTests
         await WriteAsync(store, Key);
 
         await using ObjectStoreSource source = new ObjectStoreSource(store, Key);
-        Assert.True(await source.GetLengthAsync(ct) > 0);
+        long length = await source.GetLengthAsync(ct);
+        Assert.True(length > 0);
         string? first = source.Token;
         Assert.NotNull(first);
 
         // The same bytes under the same key, created again: a new object, so a new token.
-        using (ObjectRange range = await store.GetRangeAsync(Key, 0, int.MaxValue / 2, ct))
+        using (ObjectRange range = await store.GetRangeAsync(Key, 0, (int)length, ct))
         {
             await store.DeleteAsync(Key, ct);
             await store.PutIfAbsentAsync(Key, range.Memory, ct);

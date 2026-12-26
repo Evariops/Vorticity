@@ -239,14 +239,12 @@ jobs:
               --filter-class Vorticity.Tests.Compute.CodeAnswersTests
           # The library in a 32-bit process, x86's: its own choices of a codec and of reads that map nothing, and every
           # size that would be a pointer's. The whole suite, but the classes that run alone, whose ceilings are a 64-bit
-          # process's.
+          # process's, in four processes side by side, each of which holds 2 GiB at the most (tests/process32.sh).
           - name: Vorticity in a 32-bit process on Windows
             key: x86-windows
             os: windows-latest
             projects: tests/Vorticity.Tests
             runtime: win-x86
-            filters: >-
-              --filter-not-trait Category=RunsAlone
           - name: the conformance corpus
             key: conformance
             projects: tests/Vorticity.Conformance
@@ -314,18 +312,17 @@ jobs:
       # back: the library then spills to the user's cache, on the runner's disk, and so do the tests
       # that name their scratch (TestScratch), TMPDIR unset.
       - name: Test
-        if: ${{ !matrix.scalar-pass && !matrix.runs-alone && !matrix.vector-pass }}
+        if: ${{ !matrix.scalar-pass && !matrix.runs-alone && !matrix.vector-pass && !matrix.runtime }}
         env:
           PROJECTS: ${{ matrix.projects }}
           FILTERS: ${{ matrix.filters }}
-          RUNTIME: ${{ matrix.runtime }}
           VORTICITY_PARQUET_DATA: ${{ runner.temp }}/parquet-testing
         run: |
           set -f
           status=0
           for project in $PROJECTS; do
             # shellcheck disable=SC2086
-            dotnet test --project "$project" --no-build -c Release ${RUNTIME:+--runtime "$RUNTIME"} $FILTERS \
+            dotnet test --project "$project" --no-build -c Release $FILTERS \
               --report-xunit-xml --report-xunit-xml-filename "$(basename "$project").xunit.xml" \
               --results-directory "$RUNNER_TEMP/reports" || status=1
           done
@@ -336,6 +333,13 @@ jobs:
         env:
           VORTICITY_PARQUET_DATA: ${{ runner.temp }}/parquet-testing
         run: bash tests/runs-alone.sh --no-build --report-xunit-xml --results-directory "$RUNNER_TEMP/reports"
+
+      - name: Test in 32-bit processes
+        if: ${{ matrix.runtime }}
+        env:
+          RUNTIME: ${{ matrix.runtime }}
+          VORTICITY_PARQUET_DATA: ${{ runner.temp }}/parquet-testing
+        run: bash tests/process32.sh "$RUNTIME" --report-xunit-xml --results-directory "$RUNNER_TEMP/reports"
 
       - name: Test the scalar fallbacks
         if: ${{ matrix.scalar-pass }}

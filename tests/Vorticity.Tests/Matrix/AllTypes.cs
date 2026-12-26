@@ -1,3 +1,13 @@
+#if PROCESS_32_BIT
+// The library refuses a native integer of 32 bits, the column's having 64: the integers it says to read it as, for every
+// other type of the matrix to be tried in that process too.
+global using NativeInteger = long;
+global using UnsignedNativeInteger = ulong;
+#else
+global using NativeInteger = nint;
+global using UnsignedNativeInteger = nuint;
+#endif
+
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
@@ -82,8 +92,8 @@ public partial record struct AllTypes(
     Inner? NestedN,
     char Char,
     char? CharN,
-    nint NInt,
-    nuint NUInt,
+    NativeInteger NInt,
+    UnsignedNativeInteger NUInt,
     TimeSpan Span,
     TimeSpan? SpanN,
     Int128 I128,
