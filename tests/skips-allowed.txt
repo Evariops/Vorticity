@@ -36,6 +36,7 @@ Vorticity.Tests.Aggregation.ScratchDirectoriesTests.OnLinuxTheTemporaryDirectory
 Vorticity.Tests.Dataset.ObjectStoreContractTests.AFileStoreListsAPrefixFromItsDirectoryAlone               # a directory made unreadable by its Unix mode
 Vorticity.Tests.Dataset.SynopsisCacheTests.ACachesDirectoriesAreItsUsersAloneOnUnix                        # Windows gives a directory its parent's access rules
 Vorticity.Tests.Dataset.SynopsisCacheTests.ALockTheSystemWillNotOpenStopsTheSharedOpenWithItsCause         # Windows makes a symbolic link for a privilege alone
+Vorticity.Tests.Indexes.ReadBudgetTests.APointLookupCostsTheSameOnASparseFileOfOneAndOfTenGibibytes        # Windows writes the holes of a file, twenty gigabytes
 Vorticity.Tests.Indexes.RunMergeTests.AScratchOnDiskIsNoOneElsesToReadAndLeavesNoFileBehind                # Windows deletes a delete-on-close file itself
 Vorticity.Tests.ObjectStorage.UploadTests.APutBoundedInLengthStreamsWhereAnUnknownOneIsSpooled             # a directory made read-only by its Unix mode
 #

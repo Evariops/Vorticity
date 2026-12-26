@@ -188,7 +188,7 @@ public sealed class WholeSpanNumbersTests
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         int size = Marshal.SizeOf<T>();
-        CanonicalArena arena = new CanonicalArena(values.Length * size + 4096);
+        CanonicalArena arena = new CanonicalArena();
         VortexBuffer buffer = arena.Allocate(values.Length * size, size, out Span<byte> bytes);
         MemoryMarshal.AsBytes(values.AsSpan()).CopyTo(bytes);
         int node = arena.AddPrimitive(Types.Primitive(ptype, Nullability.NonNullable), values.Length, Validity.NonNullable, ptype, buffer);
