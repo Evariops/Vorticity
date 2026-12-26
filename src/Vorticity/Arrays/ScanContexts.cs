@@ -277,8 +277,7 @@ internal sealed class ScanContexts : ISweptAfterCollections
     /// <summary>A sweep after a collection: the contexts no scan took since the one before, or all of them when the machine's memory load is high.</summary>
     void ISweptAfterCollections.Sweep()
     {
-        GCMemoryInfo memory = GC.GetGCMemoryInfo();
-        LetGoUnused(memory.MemoryLoadBytes >= memory.HighMemoryLoadThresholdBytes);
+        LetGoUnused(VortexMemory.LoadIsHigh());
         Interlocked.Increment(ref _sweeps);
     }
 }
