@@ -239,12 +239,19 @@ jobs:
               --filter-class Vorticity.Tests.Compute.CodeAnswersTests
           # The library in a 32-bit process, x86's: its own choices of a codec and of reads that map nothing, and every
           # size that would be a pointer's. The whole suite, but the classes that run alone, whose ceilings are a 64-bit
-          # process's, in four processes side by side, each of which holds 2 GiB at the most (tests/process32.sh).
-          - name: Vorticity in a 32-bit process on Windows
-            key: x86-windows
+          # process's, in four processes that hold 2 GiB each at the most, two on each runner (tests/process32.sh).
+          - name: Vorticity in a 32-bit process on Windows, the query engine
+            key: x86-engine
             os: windows-latest
             projects: tests/Vorticity.Tests
             runtime: win-x86
+            processes: large,engine
+          - name: Vorticity in a 32-bit process on Windows, the datasets and every other namespace
+            key: x86-others
+            os: windows-latest
+            projects: tests/Vorticity.Tests
+            runtime: win-x86
+            processes: datasets,others
           - name: the conformance corpus
             key: conformance
             projects: tests/Vorticity.Conformance
@@ -338,8 +345,9 @@ jobs:
         if: ${{ matrix.runtime }}
         env:
           RUNTIME: ${{ matrix.runtime }}
+          PROCESSES: ${{ matrix.processes }}
           VORTICITY_PARQUET_DATA: ${{ runner.temp }}/parquet-testing
-        run: bash tests/process32.sh "$RUNTIME" --report-xunit-xml --results-directory "$RUNNER_TEMP/reports"
+        run: bash tests/process32.sh "$RUNTIME" "$PROCESSES" --report-xunit-xml --results-directory "$RUNNER_TEMP/reports"
 
       - name: Test the scalar fallbacks
         if: ${{ matrix.scalar-pass }}

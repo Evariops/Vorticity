@@ -119,6 +119,7 @@ public sealed class ReadBudgetTests
         // offsets as varints, so a page is the same size in both files only when those offsets take
         // as many bytes: the index regions come after every gap, between 2^28 and 2^35 in both --
         // five bytes each -- and are small enough to get no gap of their own.
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Windows writes the holes of a file it is not told is sparse: some twenty gigabytes");
         CancellationToken ct = TestContext.Current.CancellationToken;
         Decoders.EnsureRegistered();
         using Sparse small = await Sparse.WriteAsync(gapBytes: 48L << 20);

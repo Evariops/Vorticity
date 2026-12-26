@@ -44,7 +44,7 @@ public sealed class PackedTableRowsTests
                 b[i] = random.Next(reach);
             }
 
-            CanonicalArena arena = new CanonicalArena(Rows * 8 + 4096);
+            CanonicalArena arena = new CanonicalArena();
             int[] nodes = [Column(arena, a), Column(arena, b)];
             Block<int> rowGroups = Blocks.Allocate<int>(Rows);
             keys.Assign(arena, nodes, Rows, [], rowGroups, new GroupRanges());
@@ -119,7 +119,7 @@ public sealed class PackedTableRowsTests
                 }
             }
 
-            CanonicalArena arena = new CanonicalArena((rows * 8 * columns) + 4096);
+            CanonicalArena arena = new CanonicalArena();
             int[] nodes = new int[columns];
             for (int c = 0; c < columns; c++)
             {
