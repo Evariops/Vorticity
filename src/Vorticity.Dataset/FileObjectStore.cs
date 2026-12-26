@@ -56,15 +56,11 @@ public sealed class FileObjectStore : IObjectStore
     /// whole in one step, at the price of a rename. Null elsewhere, and where the call cannot be found.
     /// </summary>
     private static readonly unsafe delegate* unmanaged<byte*, byte*, uint, int> RenameExclusiveMacOS =
-        OperatingSystem.IsMacOS() && Environment.Is64BitProcess
-            ? (delegate* unmanaged<byte*, byte*, uint, int>)FileInode.Export(["/usr/lib/libSystem.B.dylib"], "renamex_np")
-            : null;
+        OperatingSystem.IsMacOS() ? (delegate* unmanaged<byte*, byte*, uint, int>)Unix("renamex_np") : null;
 
     /// <summary>Linux's renameat2 with RENAME_NOREPLACE, the same rename, from glibc 2.28. Null elsewhere.</summary>
     private static readonly unsafe delegate* unmanaged<int, byte*, int, byte*, uint, int> RenameExclusiveLinux =
-        OperatingSystem.IsLinux() && Environment.Is64BitProcess
-            ? (delegate* unmanaged<int, byte*, int, byte*, uint, int>)FileInode.Export(["libc.so.6", "libc.musl-x86_64.so.1", "libc.musl-aarch64.so.1"], "renameat2")
-            : null;
+        OperatingSystem.IsLinux() ? (delegate* unmanaged<int, byte*, int, byte*, uint, int>)Unix("renameat2") : null;
 
     // renamex_np's flag that refuses a taken name, renameat2's, and the directory renameat2 resolves relative names in.
     private const uint RenameExcl = 0x4;
@@ -75,11 +71,7 @@ public sealed class FileObjectStore : IObjectStore
     /// link(2): a second name for a file, refused when the name is taken: the same single step where an exclusive rename is
     /// missing, a link and an unlink, which costs more. Null on Windows, and where the call cannot be found.
     /// </summary>
-    private static readonly unsafe delegate* unmanaged<byte*, byte*, int> LinkCall =
-        OperatingSystem.IsWindows() || !Environment.Is64BitProcess ? null
-        : OperatingSystem.IsMacOS() ? (delegate* unmanaged<byte*, byte*, int>)FileInode.Export(["/usr/lib/libSystem.B.dylib"], "link")
-        : OperatingSystem.IsLinux() ? (delegate* unmanaged<byte*, byte*, int>)FileInode.Export(["libc.so.6", "libc.musl-x86_64.so.1", "libc.musl-aarch64.so.1"], "link")
-        : null;
+    private static readonly unsafe delegate* unmanaged<byte*, byte*, int> LinkCall = (delegate* unmanaged<byte*, byte*, int>)Unix("link");
 
     /// <summary>
     /// open(2), fsync(2) and close(2): a directory flushed once a durable put names its object in it, which no managed call
@@ -94,11 +86,13 @@ public sealed class FileObjectStore : IObjectStore
     /// <inheritdoc cref="OpenCall"/>
     private static readonly unsafe delegate* unmanaged<int, int> CloseCall = (delegate* unmanaged<int, int>)Unix("close");
 
-    /// <summary>The C library's <paramref name="name"/> on macOS and Linux, as the calls above are found; zero elsewhere.</summary>
+    /// <summary>
+    /// The C library's <paramref name="name"/> on macOS and Linux, as the calls above are found; zero elsewhere. They take paths,
+    /// descriptors and flags, which a 32-bit process passes as a 64-bit one does, and no offset, which it would not.
+    /// </summary>
     private static IntPtr Unix(string name) =>
-        OperatingSystem.IsWindows() || !Environment.Is64BitProcess ? IntPtr.Zero
-        : OperatingSystem.IsMacOS() ? FileInode.Export(["/usr/lib/libSystem.B.dylib"], name)
-        : OperatingSystem.IsLinux() ? FileInode.Export(["libc.so.6", "libc.musl-x86_64.so.1", "libc.musl-aarch64.so.1"], name)
+        OperatingSystem.IsMacOS() ? FileInode.Export(["/usr/lib/libSystem.B.dylib"], name)
+        : OperatingSystem.IsLinux() ? FileInode.Export(["libc.so.6", "libc.musl-x86_64.so.1", "libc.musl-aarch64.so.1", "libc.musl-armv7.so.1"], name)
         : IntPtr.Zero;
 
     /// <summary>How a creation shows its object, chosen at the first creation: an exclusive rename, a link, or a claim of the key.</summary>

@@ -599,9 +599,21 @@ public sealed class QueryMemoryBudget
         {
             Rest rest = Volatile.Read(ref _rest);
             long modelled = LiveOf(rest) + rest.Uncertain + rest.Reclaimable + rest.Pinned + Volatile.Read(ref _pending);
-            return Volatile.Read(ref _containerTimer) is null ? modelled : Math.Max(modelled, Volatile.Read(ref _containerRest));
+            return Volatile.Read(ref _containerTimer) is null || Volatile.Read(ref s_reading) is not { } container
+                ? modelled
+                : Math.Max(modelled, AgainstHeap(Volatile.Read(ref _containerRest), container.Limit, VortexMemory.CollectorBytes));
         }
     }
+
+    /// <summary>
+    /// The part of <paramref name="rest"/>, what a container of <paramref name="limit"/> bytes uses past what the registry
+    /// knows, that counts against the process's limit when the collector may commit <paramref name="collector"/> bytes. All
+    /// of it when the heap is the container's share. Held to less, by a limit of its own or by the addresses of a 32-bit
+    /// process, the heap leaves the container room, which the rest takes first: weighed whole against a heap of 2 GiB, the
+    /// 2 GiB that everything in a container of 16 used left the questions none.
+    /// </summary>
+    internal static long AgainstHeap(long rest, long limit, long collector) =>
+        Math.Max(0, rest - Math.Max(0, VortexMemory.HeapOf(limit) - collector));
 
     // The full collections the budget asked for since the process started, those after which the collector still kept what
     // a collection gives back, and the reservations refused to the work: what the memory report and the meter count.

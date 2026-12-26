@@ -8,12 +8,12 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
-using ManagedCompressions.Zstd;
 using Vorticity.Aggregating;
 using Vorticity.Arrays;
 using Vorticity.Arrays.Decoders.Canonical;
 using Vorticity.Arrays.Decoders.Compressed;
 using Vorticity.Arrays.Metadata;
+using Vorticity.Codecs;
 using Vorticity.Compute;
 using Vorticity.Buffers;
 using Vorticity.Serialization.FlatBuffers;
@@ -3221,8 +3221,8 @@ internal static class ArrayBlobWriter
 
         private BufferSpec[] _specs = [];
         private ProtoWriter _metadata;
-        private ZstdCompressor? _zstd;
-        private ZstdCompressor? _columnZstd;
+        private ZstdFrameEncoder? _zstd;
+        private ZstdFrameEncoder? _columnZstd;
         private Workspace? _measure;
         private EncodingDictionary? _measureEncodings;
         private MemoryAccount _account = null!;
@@ -3286,7 +3286,7 @@ internal static class ArrayBlobWriter
         /// with the first and given back with the workspace: its tables are two megabytes, made
         /// once for many files rather than once per trial or per file.
         /// </summary>
-        internal ZstdCompressor Zstd => _zstd ??= ZstdEncoders.Rent(ZstdLevel);
+        internal ZstdFrameEncoder Zstd => _zstd ??= ZstdEncoders.Rent(ZstdLevel);
 
         /// <summary>The zstd level the workspace's trials and frames compress at; 0 for the default.</summary>
         internal int ZstdLevel { get; init; }
@@ -3304,12 +3304,12 @@ internal static class ArrayBlobWriter
         /// The compressor the column being written compresses in, at <see cref="Level"/>: the workspace's own at its level,
         /// another at another, kept for the next column at that level and given back with the workspace's.
         /// </summary>
-        internal ZstdCompressor ZstdOfColumn
+        internal ZstdFrameEncoder ZstdOfColumn
         {
             get
             {
-                int level = Level == 0 ? ZstdCompressor.DefaultLevel : Level;
-                if (level == (ZstdLevel == 0 ? ZstdCompressor.DefaultLevel : ZstdLevel))
+                int level = Level == 0 ? ZstdFrameEncoder.DefaultLevel : Level;
+                if (level == (ZstdLevel == 0 ? ZstdFrameEncoder.DefaultLevel : ZstdLevel))
                 {
                     return Zstd;
                 }

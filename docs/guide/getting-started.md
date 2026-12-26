@@ -6,8 +6,10 @@ that shows both directions at once.
 
 ## Reference the library
 
-The packages ship on nuget.org. Reference them from a project that targets .NET 11. The generator
-only runs at build time, and `PrivateAssets` keeps it out of whatever your project packs:
+The packages ship on nuget.org. Reference them from a project that targets .NET 11, for a
+little-endian processor, 64-bit or 32-bit; a 64-bit process is what the library is measured on, and
+[a 32-bit one has limits of its own](how-it-works.md#in-a-32-bit-process). The generator only runs
+at build time, and `PrivateAssets` keeps it out of whatever your project packs:
 
 ```xml
 <ItemGroup>

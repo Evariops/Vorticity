@@ -132,7 +132,7 @@ public sealed class KeptObjectsTests
     [Fact]
     public void AKeptCompressorGoesWhenAReservationNeedsTheRoom()
     {
-        ManagedCompressions.Zstd.ZstdCompressor given = new ManagedCompressions.Zstd.ZstdCompressor(21);
+        Vorticity.Codecs.ZstdFrameEncoder given = new Vorticity.Codecs.ZstdFrameEncoder(21);
         Vorticity.Writing.ZstdEncoders.Return(given);
         Assert.Same(given, Vorticity.Writing.ZstdEncoders.Rent(21));
         Vorticity.Writing.ZstdEncoders.Return(given);

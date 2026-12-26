@@ -23,6 +23,14 @@
     <TieredCompilation>false</TieredCompilation>
   </PropertyGroup>
 
+  <!--
+    Built for a 32-bit process, whose native integers the library refuses, the records of the matrix of types hold 64-bit
+    ones in their place: Matrix/AllTypes.cs. CI runs such a build on Windows: dotnet build -r win-x86 (self-contained).
+  -->
+  <PropertyGroup Condition="'$(RuntimeIdentifier)' == 'win-x86' or $(RuntimeIdentifier.EndsWith('-arm'))">
+    <DefineConstants>$(DefineConstants);PROCESS_32_BIT</DefineConstants>
+  </PropertyGroup>
+
   <ItemGroup>
     <PackageReference Include="xunit.v3" />
   </ItemGroup>

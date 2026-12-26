@@ -70,7 +70,7 @@ implement its interface by hand without referencing the generator.
 | the jobs' memory budget, `JobMemoryBudget` | what the session's background work holds, its datasets' merges and consolidations and the stores of their appends, shared with every session given the same budget; by default the process's budget, which the queries share, a host setting a share of its own where the jobs must leave the queries room |
 | the index cache, `IndexCacheBytes` | how much of the decoded index runs each open file keeps, in blocks of the pool it gives back when it is disposed |
 | the files kept mapped once closed, `MappedFileCacheCount` | opening a file again takes over its mapping and every page already mapped in it |
-| whether a path is mapped at all, `MapFiles`, true by default | a service that reads files others may truncate reads them positionally, so a truncated file fails a read rather than the process |
+| whether a path is mapped at all, `MapFiles`, true by default | a service that reads files others may truncate reads them positionally, so a truncated file fails a read rather than the process; a 32-bit process maps none |
 | the extension registry | dtype ids this process knows beyond the editions, so a registered type binds to a record member or a `Column<T>`. Binding checks the storage type the registration declares |
 
 `VortexSession.Default` is immutable and is what `VortexFile.OpenAsync(path)` uses. A session is

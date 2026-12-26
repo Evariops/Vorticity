@@ -38,6 +38,12 @@ public sealed partial class JobReserveTests
         string.Join(' ', Enumerable.Range(0, 6_400).Select(w => $"word{(m * 31 + w * 7) % 97:D2}-{m % 13}")) + $" #{m:D5}")]);
 
     /// <summary>
+    /// The rows of an object that names each of <see cref="Long"/>'s messages twice: 64 MB of text in the writer's hands, which
+    /// a 32-bit process has the addresses for beside the four other objects and what reads them back.
+    /// </summary>
+    private const int HeavyRows = 1_000;
+
+    /// <summary>
     /// A scan that reserves in its consumer's reserve reserves what a read of a chunk decodes whole before it decodes it,
     /// at what the chunk's header says: under a budget that holds it, the scan runs no split again, delivers every row,
     /// and leaves nothing reserved.
@@ -165,9 +171,8 @@ public sealed partial class JobReserveTests
         List<Line> all = [];
         await AppendAsync(dataset, all, Light(all.Count, services: 0..200));
         await AppendAsync(dataset, all, Light(all.Count, services: 100..300));
-        Random random = new Random(29);
         string[] texts = Long.Value;
-        await AppendAsync(dataset, all, [.. Enumerable.Range(0, 2_000).Select(i => new Line(0, $"svc-{200 + (i / 10):D3}", all.Count + i, texts[random.Next(texts.Length)]))]);
+        await AppendAsync(dataset, all, [.. Enumerable.Range(0, HeavyRows).Select(i => new Line(0, $"svc-{200 + (i / 5):D3}", all.Count + i, texts[i * 7 % texts.Length]))]);
         await AppendAsync(dataset, all, Light(all.Count, services: 300..500));
 
         List<ObjectEntry> appended = await EntriesAsync(dataset, 0);
@@ -347,21 +352,19 @@ public sealed partial class JobReserveTests
         long small, bool sharedKey, bool heavyFirst = false, int each = 30)
     {
         const int Light = 8_192;
-        const int Heavy = 2_000;
         VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = new QueryMemoryBudget(small));
         VortexSession large = VortexSession.Create(static o => o.JobMemoryBudget = new QueryMemoryBudget(4L << 30));
         MemoryObjectStore store = new MemoryObjectStore();
         VortexDataset dataset = await VortexDataset.CreateAsync(store, Line.Schema, Grouped(session, sharedKey), Ct);
         List<Line> all = [];
-        int services = (Light + Heavy + each - 1) / each;
-        Random random = new Random(31);
+        int services = (Light + HeavyRows + each - 1) / each;
         string[] texts = Long.Value;
         // The heavy object first in the tree's order, which is the order of a key's rows in the merge: the light ones then
         // start a service later, the objects' first keys telling them apart where their identifiers would.
         int from = heavyFirst ? 1 : 0;
         Line[] Over(long first) => [.. Enumerable.Range(0, services * each).Select(i => new Line(0, $"svc-{(i / each) + from:D3}", first + i, "m"))];
-        Line[] HeavyPast(long first) => [.. Enumerable.Range(0, Light + Heavy).Select(i =>
-            new Line(0, $"svc-{i / each:D3}", first + i, i < Light ? "m" : texts[random.Next(texts.Length)]))];
+        Line[] HeavyPast(long first) => [.. Enumerable.Range(0, Light + HeavyRows).Select(i =>
+            new Line(0, $"svc-{i / each:D3}", first + i, i < Light ? "m" : texts[i * 7 % texts.Length]))];
         if (heavyFirst)
         {
             await AppendAsync(dataset, all, HeavyPast(all.Count));
@@ -455,9 +458,8 @@ public sealed partial class JobReserveTests
         List<Line> all = [];
         await AppendAsync(dataset, all, Light(all.Count, services: 0..200));
         await AppendAsync(dataset, all, Light(all.Count, services: 100..300));
-        Random random = new Random(29);
         string[] texts = Long.Value;
-        await AppendAsync(dataset, all, [.. Enumerable.Range(0, 2_000).Select(i => new Line(0, $"svc-{200 + (i / 10):D3}", all.Count + i, texts[random.Next(texts.Length)]))]);
+        await AppendAsync(dataset, all, [.. Enumerable.Range(0, HeavyRows).Select(i => new Line(0, $"svc-{200 + (i / 5):D3}", all.Count + i, texts[i * 7 % texts.Length]))]);
         await AppendAsync(dataset, all, Light(all.Count, services: 300..500));
 
         await using VortexDataset wide = await VortexDataset.OpenAsync(store, Options(large, indexed: true), Ct);

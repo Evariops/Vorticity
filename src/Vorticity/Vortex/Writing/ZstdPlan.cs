@@ -7,11 +7,11 @@ using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 
-using ManagedCompressions.Zstd;
 using Vorticity.Arrays;
 using Vorticity.Arrays.Decoders.Canonical;
 using Vorticity.Arrays.Decoders.Compressed;
 using Vorticity.Buffers;
+using Vorticity.Codecs;
 using Vorticity.Types;
 
 namespace Vorticity.Writing;
@@ -708,7 +708,7 @@ internal readonly partial struct ZstdPlan
         for (int block = 0, from = 0; block < blocks; block++)
         {
             int to = frames[(block * FrameFields) + 1];
-            bound += ZstdCompressor.GetMaxCompressedLength(to - from);
+            bound += ZstdFrameEncoder.GetMaxCompressedLength(to - from);
             from = to;
         }
 
@@ -777,7 +777,7 @@ internal readonly partial struct ZstdPlan
     private static bool TryCompress(
         ArrayBlobWriter.Workspace? workspace, ReadOnlySpan<byte> input, Span<byte> destination, out int written)
     {
-        ZstdCompressor encoder = workspace?.ZstdOfColumn ?? ZstdEncoders.Rent();
+        ZstdFrameEncoder encoder = workspace?.ZstdOfColumn ?? ZstdEncoders.Rent();
         try
         {
             return encoder.Compress(input, destination, out _, out written) == OperationStatus.Done;

@@ -273,8 +273,7 @@ internal static class HeldMemory
 
         public void Sweep()
         {
-            GCMemoryInfo memory = GC.GetGCMemoryInfo();
-            if (memory.MemoryLoadBytes >= memory.HighMemoryLoadThresholdBytes)
+            if (VortexMemory.LoadIsHigh())
             {
                 Relieve();
                 return;

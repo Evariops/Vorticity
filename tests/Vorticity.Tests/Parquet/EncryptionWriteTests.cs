@@ -76,9 +76,12 @@ public sealed class EncryptionWriteTests : IDisposable
         (ParquetWriteOptions options, ParquetDecryption decryption) = Configuration("columns-ctr");
         string encrypted = await WriteAsync(options);
         await Assert.ThrowsAsync<ParquetUnsupportedException>(() => RowsAsync(encrypted, null));
-        ParquetUnsupportedException missing = await Assert.ThrowsAsync<ParquetUnsupportedException>(
-            () => RowsAsync(encrypted, decryption with { ColumnKeys = new Dictionary<string, ReadOnlyMemory<byte>> { ["score"] = ScoreKey } }));
-        Assert.Contains("label", missing.Message, StringComparison.Ordinal);
+        ParquetDecryption oneKey = decryption with { ColumnKeys = new Dictionary<string, ReadOnlyMemory<byte>> { ["score"] = ScoreKey } };
+        foreach (bool mapped in (bool[])[true, false])
+        {
+            ParquetUnsupportedException missing = await Assert.ThrowsAsync<ParquetUnsupportedException>(() => RowsAsync(encrypted, oneKey, mapped));
+            Assert.Contains("label", missing.Message, StringComparison.Ordinal);
+        }
 
         // A byte of a page altered: the page's module fails its authentication.
         (ParquetWriteOptions uniform, ParquetDecryption keys) = Configuration("uniform");

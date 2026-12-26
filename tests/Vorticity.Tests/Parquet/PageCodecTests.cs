@@ -1,5 +1,5 @@
 using System;
-using ManagedCompressions.Zstd;
+using Vorticity.Codecs;
 using Vorticity.Parquet;
 using Vorticity.Parquet.Codecs;
 using Vorticity.Parquet.Metadata;
@@ -65,8 +65,8 @@ public sealed class PageCodecTests
     public void EveryWrittenCodecReadsBackEveryShapeAndLength()
     {
         Random random = new(5);
-        ZstdCompressor zstdOut = new(3);
-        ZstdDecompressor zstdIn = new();
+        ZstdFrameEncoder zstdOut = new(3);
+        ZstdFrameDecoder zstdIn = new();
         foreach (int length in new[] { 0, 1, 15, 16, 17, 100, 4096, 65_535, 65_536, 65_537, 300_000 })
         {
             for (int shape = 0; shape < 4; shape++)
@@ -122,6 +122,8 @@ public sealed class PageCodecTests
     [InlineData(new byte[] { 0x0C, 0x08, 0x61, 0x62, 0x63, 0x15, 0x04 })]
     [InlineData(new byte[] { 0x0C, 0x08, 0x61, 0x62 })]
     [InlineData(new byte[] { 0x05, 0x08, 0x61, 0x62, 0x63 })]
+    [InlineData(new byte[] { 0x03, 0x08, 0x61, 0x62, 0x63, 0xFC, 0xFF, 0xFF, 0xFF, 0xFF })] // a literal of 4 GiB, whose length passes what 32 bits count to
+    [InlineData(new byte[] { 0x03, 0x08, 0x61, 0x62, 0x63, 0xFC, 0xFE, 0xFF, 0xFF, 0x7F })]
     public void ACorruptSnappyStreamIsRefused(byte[] stream)
     {
         byte[] read = new byte[Math.Max(Snappy.UncompressedLength(stream), 0)];
@@ -294,7 +296,7 @@ public sealed class PageCodecTests
     public void RandomStreamsFailOnlyWithAFormatException()
     {
         Random random = new(11);
-        ZstdDecompressor zstd = new();
+        ZstdFrameDecoder zstd = new();
         byte[] buffer = new byte[200];
         for (int round = 0; round < 10_000; round++)
         {

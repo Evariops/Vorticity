@@ -21,6 +21,10 @@ namespace Vorticity;
 /// Without a limit set, outside a container, the process is held to the collector's limit: the machine's memory, or the
 /// heap's hard limit the host configured.
 /// </para>
+/// <para>
+/// A 32-bit process is held to 2 GiB at the most, whatever the machine's memory: what it addresses. Its collector takes no
+/// limit once it runs, so a limit set there holds the library's own work alone.
+/// </para>
 /// </remarks>
 public static class VortexMemory
 {
@@ -30,11 +34,17 @@ public static class VortexMemory
     /// <summary>The share of the limit, one in this many, the collector's heap leaves to the rest of the process: a quarter, as the runtime leaves in a container.</summary>
     private const int NativeShare = 4;
 
+    /// <summary>
+    /// What a 32-bit process is reckoned to address, 2 GiB: what every system gives it, where some give up to four. The
+    /// collector there may name the machine's memory, which such a process never holds.
+    /// </summary>
+    private const long Addressable32 = 2L << 30;
+
     private static readonly Lock Gate = new Lock();
 
     // What the collector may commit when the process started: a hard limit configured, its share of a container's, or the
     // machine's memory; what it may commit now, once a limit set held it to less.
-    private static readonly long s_collectorAtStart = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+    private static readonly long s_collectorAtStart = Available();
     private static long s_collector = s_collectorAtStart;
 
     // The limit set; 0 for none.
@@ -161,7 +171,7 @@ public static class VortexMemory
     /// <summary>Under <see cref="Gate"/>: holds the collector's heap to its share of <paramref name="bytes"/>, then the library to the limit.</summary>
     private static void HoldLocked(long bytes)
     {
-        long heap = bytes - (bytes / NativeShare);
+        long heap = HeapOf(bytes);
         if (heap < s_collectorAtStart)
         {
             HoldHeap(heap, bytes);
@@ -174,9 +184,49 @@ public static class VortexMemory
             s_heapHeld = false;
         }
 
-        Volatile.Write(ref s_collector, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes);
+        // The collector of a 32-bit process takes no limit once it runs: the library's own work is held to the heap's all the same.
+        Volatile.Write(ref s_collector, IntPtr.Size == sizeof(long) ? Available() : Math.Min(Available(), heap));
         Volatile.Write(ref s_limit, bytes);
     }
+
+    /// <summary>The heap a process held to <paramref name="limit"/> bytes keeps: three quarters of it, what the runtime gives itself in a container.</summary>
+    internal static long HeapOf(long limit) => limit - (limit / NativeShare);
+
+    /// <summary>What the collector says it may commit, and in a 32-bit process no more than that addresses.</summary>
+    private static long Available()
+    {
+        long available = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+        if (IntPtr.Size == sizeof(long))
+        {
+            return available;
+        }
+
+        return CutLimit(available, ContainerMemory.Read()) is null ? Math.Min(available, Addressable32) : Addressable32;
+    }
+
+    /// <summary>
+    /// Whether what holds the process is nearly full, as the collector judged it at its last collection: the machine's
+    /// memory, or a container's limit. Read after a collection, not by the work.
+    /// </summary>
+    internal static bool LoadIsHigh()
+    {
+        GCMemoryInfo memory = GC.GetGCMemoryInfo();
+        return IntPtr.Size != sizeof(long) && CutLimit(memory.TotalAvailableMemoryBytes, ContainerMemory.Read()) is { } container
+            ? NearlyFull(container)
+            : memory.MemoryLoadBytes >= memory.HighMemoryLoadThresholdBytes;
+    }
+
+    /// <summary>
+    /// <paramref name="container"/> when the collector of a 32-bit process on Linux, which says it has
+    /// <paramref name="available"/> bytes, kept the low 32 bits of its limit; null when it read it whole. In a container of
+    /// 14,338,224,128 bytes it names 1,453,322,240, and judges a use of 1.7 GB past the whole: the memory kept went at each
+    /// full collection, and a container of a little more than 4 GiB would leave the work next to nothing (2026-12-26).
+    /// </summary>
+    internal static ContainerMemory? CutLimit(long available, ContainerMemory? container) =>
+        container is { Limit: > uint.MaxValue } && available == (container.Limit & uint.MaxValue) ? container : null;
+
+    /// <summary>Whether <paramref name="container"/> uses nine tenths of its limit, the share past which the collector finds a load high.</summary>
+    internal static bool NearlyFull(ContainerMemory container) => container.WorkingSet >= container.Limit - (container.Limit / 10);
 
     /// <summary>
     /// Holds the collector's heap to <paramref name="heap"/>: a full collection first when it holds more than that, and a

@@ -30,17 +30,7 @@ public sealed class SlabRegionTests
     [InlineData("fixed")]
     public async Task SlabsTakeARegionAloneUnderEachCollector(string collector)
     {
-        ProcessStartInfo start = new ProcessStartInfo("dotnet")
-        {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-        };
-        start.ArgumentList.Add("exec");
-        start.ArgumentList.Add(typeof(SlabRegionTests).Assembly.Location);
-        start.ArgumentList.Add("-method");
-        start.ArgumentList.Add($"{typeof(SlabRegionTests).FullName}.{nameof(SlabsMadeAndGivenBack)}");
-        start.ArgumentList.Add("-noLogo");
+        ProcessStartInfo start = HostProcess.Alone(typeof(SlabRegionTests), nameof(SlabsMadeAndGivenBack));
         start.Environment[Child] = collector;
         start.Environment.Remove(VortexMemory.LimitVariable);
         start.Environment["DOTNET_gcServer"] = collector == "workstation" ? "0" : "1";

@@ -335,8 +335,8 @@ public sealed partial class DistinctLanesTests
                 }
             });
             return parquet
-                ? new Files(path, session, null, await session.OpenParquetAsync(path, cancellationToken: Ct))
-                : new Files(path, session, await session.OpenAsync(path, cancellationToken: Ct), null);
+                ? new Files(path, session, null, await HostProcess.OpenMappedAsync(session, path, ParquetOpenOptions.Default, Ct))
+                : new Files(path, session, await HostProcess.OpenMappedAsync(session, path, Ct), null);
         }
 
         public async ValueTask DisposeAsync()

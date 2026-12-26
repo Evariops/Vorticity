@@ -27,17 +27,7 @@ public sealed partial class CappedHeapTests
     [InlineData(14)]
     public async Task UnderACappedHeapEightQueriesEndOrFailCleanly(int degree)
     {
-        ProcessStartInfo start = new ProcessStartInfo("dotnet")
-        {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-        };
-        start.ArgumentList.Add("exec");
-        start.ArgumentList.Add(typeof(CappedHeapTests).Assembly.Location);
-        start.ArgumentList.Add("-method");
-        start.ArgumentList.Add($"{typeof(CappedHeapTests).FullName}.{nameof(EightCopiesUnderTheCap)}");
-        start.ArgumentList.Add("-noLogo");
+        ProcessStartInfo start = HostProcess.Alone(typeof(CappedHeapTests), nameof(EightCopiesUnderTheCap));
         start.Environment["DOTNET_GCHeapHardLimit"] = "0x20000000";
         start.Environment[Child] = degree.ToString(CultureInfo.InvariantCulture);
         using Process child = Process.Start(start)!;

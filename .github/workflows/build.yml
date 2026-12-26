@@ -237,6 +237,21 @@ jobs:
             filters: >-
               --filter-not-trait Category=RunsAlone
               --filter-class Vorticity.Tests.Compute.CodeAnswersTests
+          # The library in a 32-bit process, x86's: its own choices of a codec and of reads that map nothing, and every
+          # size that would be a pointer's. The whole suite, but the classes that run alone, whose ceilings are a 64-bit
+          # process's, in four processes that hold 2 GiB each at the most, two on each runner (tests/process32.sh).
+          - name: Vorticity in a 32-bit process on Windows, the query engine
+            key: x86-engine
+            os: windows-latest
+            projects: tests/Vorticity.Tests
+            runtime: win-x86
+            processes: large,engine
+          - name: Vorticity in a 32-bit process on Windows, the datasets and every other namespace
+            key: x86-others
+            os: windows-latest
+            projects: tests/Vorticity.Tests
+            runtime: win-x86
+            processes: datasets,others
           - name: the conformance corpus
             key: conformance
             projects: tests/Vorticity.Conformance
@@ -272,13 +287,13 @@ jobs:
       # alone run no Parquet test.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 # zizmor: ignore[cache-poisoning]
         id: parquet-testing
-        if: ${{ github.event_name != 'release' && !matrix.os && contains(matrix.projects, 'tests/Vorticity.Tests') }}
+        if: ${{ github.event_name != 'release' && (!matrix.os || matrix.runtime) && contains(matrix.projects, 'tests/Vorticity.Tests') }}
         with:
           path: ${{ runner.temp }}/parquet-testing
           key: parquet-testing-${{ env.PARQUET_TESTING_COMMIT }}
 
       - name: Fetch the Parquet test files
-        if: ${{ !matrix.os && contains(matrix.projects, 'tests/Vorticity.Tests') && steps.parquet-testing.outputs.cache-hit != 'true' }}
+        if: ${{ (!matrix.os || matrix.runtime) && contains(matrix.projects, 'tests/Vorticity.Tests') && steps.parquet-testing.outputs.cache-hit != 'true' }}
         run: |
           git init --quiet "$RUNNER_TEMP/parquet-testing"
           git -C "$RUNNER_TEMP/parquet-testing" fetch --quiet --depth 1 https://github.com/apache/parquet-testing.git "$PARQUET_TESTING_COMMIT"
@@ -290,10 +305,12 @@ jobs:
         env:
           PROJECTS: ${{ matrix.projects }}
           BUILD_ARGS: ${{ matrix.build-args }}
+          # Another process's than the SDK's: built with its runtime, which the runner does not have.
+          RUNTIME: ${{ matrix.runtime }}
         run: |
           for project in $PROJECTS; do
             # shellcheck disable=SC2086
-            dotnet build "$project" -c Release -p:RunAnalyzers=false $BUILD_ARGS
+            dotnet build "$project" -c Release -p:RunAnalyzers=false ${RUNTIME:+--runtime "$RUNTIME" --self-contained} $BUILD_ARGS
           done
 
       # The filters are words, their wildcards xunit's own: the shell expands no file name. Every
@@ -302,7 +319,7 @@ jobs:
       # back: the library then spills to the user's cache, on the runner's disk, and so do the tests
       # that name their scratch (TestScratch), TMPDIR unset.
       - name: Test
-        if: ${{ !matrix.scalar-pass && !matrix.runs-alone && !matrix.vector-pass }}
+        if: ${{ !matrix.scalar-pass && !matrix.runs-alone && !matrix.vector-pass && !matrix.runtime }}
         env:
           PROJECTS: ${{ matrix.projects }}
           FILTERS: ${{ matrix.filters }}
@@ -323,6 +340,14 @@ jobs:
         env:
           VORTICITY_PARQUET_DATA: ${{ runner.temp }}/parquet-testing
         run: bash tests/runs-alone.sh --no-build --report-xunit-xml --results-directory "$RUNNER_TEMP/reports"
+
+      - name: Test in 32-bit processes
+        if: ${{ matrix.runtime }}
+        env:
+          RUNTIME: ${{ matrix.runtime }}
+          PROCESSES: ${{ matrix.processes }}
+          VORTICITY_PARQUET_DATA: ${{ runner.temp }}/parquet-testing
+        run: bash tests/process32.sh "$RUNTIME" "$PROCESSES" --report-xunit-xml --results-directory "$RUNNER_TEMP/reports"
 
       - name: Test the scalar fallbacks
         if: ${{ matrix.scalar-pass }}

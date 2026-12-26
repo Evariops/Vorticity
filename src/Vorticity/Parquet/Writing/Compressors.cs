@@ -1,6 +1,6 @@
 using System.Collections.Generic;
 using System.Threading;
-using ManagedCompressions.Zstd;
+using Vorticity.Codecs;
 using Vorticity.Writing;
 
 namespace Vorticity.Parquet.Writing;
@@ -17,11 +17,11 @@ namespace Vorticity.Parquet.Writing;
 /// </remarks>
 internal sealed class Compressors(int level)
 {
-    private readonly Stack<ZstdCompressor> _free = new();
+    private readonly Stack<ZstdFrameEncoder> _free = new();
     private readonly Lock _gate = new();
 
     /// <summary>A compressor at the writer's level, which <see cref="Return"/> takes back.</summary>
-    internal ZstdCompressor Rent()
+    internal ZstdFrameEncoder Rent()
     {
         lock (_gate)
         {
@@ -35,7 +35,7 @@ internal sealed class Compressors(int level)
     }
 
     /// <summary>Takes back a compressor <see cref="Rent"/> gave.</summary>
-    internal void Return(ZstdCompressor compressor)
+    internal void Return(ZstdFrameEncoder compressor)
     {
         lock (_gate)
         {
@@ -48,7 +48,7 @@ internal sealed class Compressors(int level)
     {
         lock (_gate)
         {
-            foreach (ZstdCompressor compressor in _free)
+            foreach (ZstdFrameEncoder compressor in _free)
             {
                 ZstdEncoders.Return(compressor);
             }

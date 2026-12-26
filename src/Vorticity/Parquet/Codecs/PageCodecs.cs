@@ -3,8 +3,7 @@ using System.Buffers;
 using System.Globalization;
 using System.IO;
 using System.IO.Compression;
-using ManagedCompressions.Lz4;
-using ManagedCompressions.Zstd;
+using Vorticity.Codecs;
 using Vorticity.Parquet.Metadata;
 
 namespace Vorticity.Parquet.Codecs;
@@ -28,7 +27,7 @@ namespace Vorticity.Parquet.Codecs;
 internal static class PageCodecs
 {
     /// <summary>Decompresses a page's bytes into all of <paramref name="destination"/>.</summary>
-    internal static void Decompress(CompressionCodec codec, ReadOnlySpan<byte> source, Span<byte> destination, ZstdDecompressor? zstd)
+    internal static void Decompress(CompressionCodec codec, ReadOnlySpan<byte> source, Span<byte> destination, ZstdFrameDecoder? zstd)
     {
         switch (codec)
         {
@@ -44,7 +43,7 @@ internal static class PageCodecs
                 Snappy.Decompress(source, destination);
                 return;
             case CompressionCodec.Lz4Raw:
-                if (!Lz4Block.TryDecompress(source, destination, out int lz4))
+                if (!Lz4Blocks.TryDecompress(source, destination, out int lz4))
                 {
                     ParquetThrow.Format("An LZ4 page is corrupt, or decompresses to more than its header declares.");
                 }
@@ -78,7 +77,7 @@ internal static class PageCodecs
     /// The page's frames decompressed one after another: the standard says nothing of how many a page
     /// holds, so a reader takes every one, and the total must be the declared length.
     /// </summary>
-    private static void DecompressZstd(ReadOnlySpan<byte> source, Span<byte> destination, ZstdDecompressor zstd)
+    private static void DecompressZstd(ReadOnlySpan<byte> source, Span<byte> destination, ZstdFrameDecoder zstd)
     {
         int read = 0;
         int written = 0;
@@ -107,8 +106,8 @@ internal static class PageCodecs
     {
         CompressionCodec.Uncompressed => length,
         CompressionCodec.Snappy => Snappy.MaxCompressedLength(length),
-        CompressionCodec.Lz4Raw => Lz4Block.MaxCompressedLength(length),
-        CompressionCodec.Zstd => ZstdCompressor.GetMaxCompressedLength(length),
+        CompressionCodec.Lz4Raw => Lz4Blocks.MaxCompressedLength(length),
+        CompressionCodec.Zstd => ZstdFrameEncoder.GetMaxCompressedLength(length),
         CompressionCodec.Brotli => BrotliEncoder.GetMaxCompressedLength(length),
 
         // Deflate stores incompressible input in blocks of at most 65 535 bytes, five bytes of
@@ -122,7 +121,7 @@ internal static class PageCodecs
     /// Compresses a page's bytes; <paramref name="zstd"/> is the compressor of the level the writer
     /// chose, and <paramref name="level"/> the level of the others that take one.
     /// </summary>
-    internal static int Compress(CompressionCodec codec, int level, ReadOnlySpan<byte> source, Span<byte> destination, ZstdCompressor? zstd)
+    internal static int Compress(CompressionCodec codec, int level, ReadOnlySpan<byte> source, Span<byte> destination, ZstdFrameEncoder? zstd)
     {
         switch (codec)
         {
@@ -132,7 +131,7 @@ internal static class PageCodecs
             case CompressionCodec.Snappy:
                 return Snappy.Compress(source, destination);
             case CompressionCodec.Lz4Raw:
-                return Lz4Block.Compress(source, destination);
+                return Lz4Blocks.Compress(source, destination);
             case CompressionCodec.Zstd:
                 OperationStatus status = (zstd ?? throw new ArgumentNullException(nameof(zstd))).Compress(source, destination, out _, out int written);
                 if (status != OperationStatus.Done)

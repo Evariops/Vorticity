@@ -343,7 +343,7 @@ public sealed partial class GroupRoundTripTests
             options.MapFiles = !copying;
         });
         long admitted = 0;
-        await using (VortexFile file = await session.OpenAsync(path, cancellationToken: Ct))
+        await using (VortexFile file = await (copying ? session.OpenAsync(path, cancellationToken: Ct) : HostProcess.OpenMappedAsync(session, path, Ct)))
         {
             Vorticity.Aggregation grouped = file.Scan<Row>().GroupBy(r => r.Key).Select(g => (g.Key, g.Count(), g.Sum(r => r.Value)));
             grouped.Plan.Watch = _ => admitted = budget.ReservedBytes;

@@ -79,6 +79,7 @@ the row that matches what moved. Doing more is always allowed, doing less is not
 | bytes on disk, deliberately | the same, plus the corpus byte count before and after in the commit message |
 | indexes, keys, the dataset | the suite, `tests/scalar-pass.sh`, `bench/gate.sh` |
 | what a path allocates or holds, a pool, a finalizer | the suite, `tests/runs-alone.sh` |
+| what a 32-bit process does otherwise, a codec, a mapping, a call to the system | the suite; `tests/process32.sh` where such a process runs, CI on Windows elsewhere |
 | a public signature, a visibility, an XML summary | the suite, a Release build with no warning, and the public surface record updated in the same commit |
 | the bench or the tools | `bench/gate.sh`, and the command you touched, once |
 | documents and comments only | a Release build, so the `<see cref>` links still resolve |

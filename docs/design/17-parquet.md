@@ -48,7 +48,7 @@ written; interoperability with other readers is not measured.
 | what a page decodes into | the core's canonical arena, the nodes a Vortex block decodes into | 5.5 |
 | the pages it writes | data pages v2, on a grid of 8 192 rows shared by every column | 6.1 |
 | the encodings it writes | chosen per page by exact formulas from one statistics pass, as the core's writer chooses | 6.2 |
-| the codecs | ZSTD through `ManagedCompressions.Zstd` and LZ4_RAW through `ManagedCompressions.Lz4`; SNAPPY and GZIP's decoding written here; GZIP's encoding and BROTLI through the base class library; neither LZ4 nor LZO, whose formats the standard does not give | 6.4, 3.2, 7 |
+| the codecs | ZSTD through `ManagedCompressions.Zstd` and LZ4_RAW through `ManagedCompressions.Lz4`, each through a choice that [a 32-bit process](03-architecture.md#11-a-32-bit-process) makes otherwise; SNAPPY and GZIP's decoding written here; GZIP's encoding and BROTLI through the base class library; neither LZ4 nor LZO, whose formats the standard does not give | 6.4, 3.2, 7 |
 | the gaps in the standard | sixteen, each decided | 3.2 |
 
 ## 2. Where it sits

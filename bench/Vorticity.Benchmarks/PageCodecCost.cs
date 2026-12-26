@@ -14,7 +14,7 @@ using System.IO.Compression;
 using System.Linq;
 using System.Threading.Tasks;
 
-using ManagedCompressions.Zstd;
+using Vorticity.Codecs;
 using Vorticity.Parquet;
 using Vorticity.Parquet.Codecs;
 using Vorticity.Parquet.Metadata;
@@ -56,7 +56,7 @@ internal static class PageCodecCost
         int largest = pages.Max(p => p.Size);
         byte[] ours = new byte[largest];
         byte[] theirs = new byte[largest];
-        ZstdDecompressor zstd = new();
+        ZstdFrameDecoder zstd = new();
         bool gzip = pages.Exists(p => p.Codec == CompressionCodec.Gzip);
         foreach (CodedPage page in pages)
         {
