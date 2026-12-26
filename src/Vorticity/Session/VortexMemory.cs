@@ -196,8 +196,37 @@ public static class VortexMemory
     private static long Available()
     {
         long available = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
-        return IntPtr.Size == sizeof(long) ? available : Math.Min(available, Addressable32);
+        if (IntPtr.Size == sizeof(long))
+        {
+            return available;
+        }
+
+        return CutLimit(available, ContainerMemory.Read()) is null ? Math.Min(available, Addressable32) : Addressable32;
     }
+
+    /// <summary>
+    /// Whether what holds the process is nearly full, as the collector judged it at its last collection: the machine's
+    /// memory, or a container's limit. Read after a collection, not by the work.
+    /// </summary>
+    internal static bool LoadIsHigh()
+    {
+        GCMemoryInfo memory = GC.GetGCMemoryInfo();
+        return IntPtr.Size != sizeof(long) && CutLimit(memory.TotalAvailableMemoryBytes, ContainerMemory.Read()) is { } container
+            ? NearlyFull(container)
+            : memory.MemoryLoadBytes >= memory.HighMemoryLoadThresholdBytes;
+    }
+
+    /// <summary>
+    /// <paramref name="container"/> when the collector of a 32-bit process on Linux, which says it has
+    /// <paramref name="available"/> bytes, kept the low 32 bits of its limit; null when it read it whole. In a container of
+    /// 14,338,224,128 bytes it names 1,453,322,240, and judges a use of 1.7 GB past the whole: the memory kept went at each
+    /// full collection, and a container of a little more than 4 GiB would leave the work next to nothing (2026-12-26).
+    /// </summary>
+    internal static ContainerMemory? CutLimit(long available, ContainerMemory? container) =>
+        container is { Limit: > uint.MaxValue } && available == (container.Limit & uint.MaxValue) ? container : null;
+
+    /// <summary>Whether <paramref name="container"/> uses nine tenths of its limit, the share past which the collector finds a load high.</summary>
+    internal static bool NearlyFull(ContainerMemory container) => container.WorkingSet >= container.Limit - (container.Limit / 10);
 
     /// <summary>
     /// Holds the collector's heap to <paramref name="heap"/>: a full collection first when it holds more than that, and a
