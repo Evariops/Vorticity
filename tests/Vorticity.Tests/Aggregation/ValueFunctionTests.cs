@@ -241,7 +241,7 @@ public sealed partial class ValueFunctionTests
     {
         // Small blocks, so that a day is a few blocks among many.
         Reading[] rows = Readings();
-        string path = Path.Combine(AppContext.BaseDirectory, "value-functions", $"pruned-{Environment.ProcessId}-{Guid.NewGuid():N}.vortex");
+        string path = NewPath("pruned");
         await using (VortexFileWriter writer = VortexSession.Default.CreateWriter<Reading>(path, new VortexWriteOptions { RowBlockSize = 128 }))
         {
             await writer.WriteAsync<Reading>(rows, Ct);
@@ -944,11 +944,16 @@ public sealed partial class ValueFunctionTests
         return rows;
     }
 
-    private static async Task<string> WriteAsync(Reading[] rows)
+    private static string NewPath(string name)
     {
         string directory = Path.Combine(AppContext.BaseDirectory, "value-functions");
         Directory.CreateDirectory(directory);
-        string path = Path.Combine(directory, $"readings-{Environment.ProcessId}-{Guid.NewGuid():N}.vortex");
+        return Path.Combine(directory, $"{name}-{Environment.ProcessId}-{Guid.NewGuid():N}.vortex");
+    }
+
+    private static async Task<string> WriteAsync(Reading[] rows)
+    {
+        string path = NewPath("readings");
         await using (VortexFileWriter writer = VortexSession.Default.CreateWriter<Reading>(path))
         {
             await writer.WriteAsync<Reading>(rows, Ct);
