@@ -195,22 +195,27 @@ internal sealed partial class TerminalScan
             return false;
         }
 
-        /// <summary>The <paramref name="rows"/> kept of <paramref name="split"/> put to its group, or its groups when it keeps all or none.</summary>
+        /// <summary>
+        /// The <paramref name="rows"/> kept of <paramref name="split"/> put to its group, or its groups when it keeps all or
+        /// none; a group marked -1 stays so. The lanes of a count call it side by side.
+        /// </summary>
         internal void Counted(RowRange split, long rows)
         {
             long first = split.Start / groupRows;
             long last = (split.End - 1) / groupRows;
-            if (first == last)
+            long all = first == last ? 0 : split.Length - scan.ExcludedIn(split);
+            lock (kept)
             {
-                kept[first] += rows;
-                return;
-            }
+                for (long g = first; g <= last; g++)
+                {
+                    if (rows == 0 || kept[g] < 0)
+                    {
+                        continue;
+                    }
 
-            long all = split.Length - scan.ExcludedIn(split);
-            for (long g = first; g <= last; g++)
-            {
-                RowRange overlap = split.Intersect(new RowRange(g * groupRows, (g + 1) * groupRows));
-                kept[g] = rows == 0 || kept[g] < 0 ? kept[g] : rows == all ? kept[g] + overlap.Length - scan.ExcludedIn(overlap) : -1;
+                    RowRange overlap = split.Intersect(new RowRange(g * groupRows, (g + 1) * groupRows));
+                    kept[g] = first == last ? kept[g] + rows : rows == all ? kept[g] + overlap.Length - scan.ExcludedIn(overlap) : -1;
+                }
             }
         }
     }
