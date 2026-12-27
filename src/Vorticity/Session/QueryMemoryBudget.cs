@@ -711,8 +711,7 @@ public sealed class QueryMemoryBudget
                 return true;
             }
 
-            Observe();
-            long available = Available();
+            long available = AvailableFor(bytes);
             if (TryAdd(ref _reserved, bytes, available))
             {
                 GiveBackNear(available);
@@ -879,8 +878,7 @@ public sealed class QueryMemoryBudget
                 return true;
             }
 
-            Observe();
-            if (!TryAdd(ref _reserved, bytes, Available() + (Ceiling / 16)))
+            if (!TryAdd(ref _reserved, bytes, AvailableFor(bytes) + (Ceiling / 16)))
             {
                 return false;
             }
@@ -949,8 +947,7 @@ public sealed class QueryMemoryBudget
     {
         if (_process is null)
         {
-            Observe();
-            long available = Available();
+            long available = AvailableFor(bytes);
             return ReservedBytes + bytes <= available && Fair(bytes, held, available);
         }
 
@@ -1297,19 +1294,56 @@ public sealed class QueryMemoryBudget
             {
                 long inHeap = ephemeral.HeapSizeBytes - ephemeral.FragmentedBytes - at;
                 long live = LiveOf(rest);
-                long most = Math.Max(0, inHeap - live);
-                long pending = Volatile.Read(ref _pending);
-                if (pending > most)
-                {
-                    Interlocked.Add(ref _pending, most - pending);
-                    pending = most;
-                }
-
-                rest = rest with { Read = ephemeral.Index, Uncertain = Math.Max(0, inHeap - pending - live) };
+                rest = rest with { Read = ephemeral.Index, Uncertain = Math.Max(0, inHeap - BoundPending(inHeap - live) - live) };
             }
 
             Volatile.Write(ref _rest, rest with { Collections = full, Ephemeral = any });
         }
+    }
+
+    /// <summary>
+    /// What the limit leaves the queries, read for <paramref name="bytes"/> more. Short of room for them, what was let go is
+    /// first held to what the heap can hold of it now, past the measured work and the rest.
+    /// </summary>
+    /// <remarks>
+    /// Between two collections, and for as long as a background one runs, whose memory the collector tells once it ends, what
+    /// is let go adds up with nothing to bound it: 128 GiB of it under a heap of 430 MB left the queries nothing (2026-12-27).
+    /// Read when room lacks alone: the collector adds its heaps up to tell it.
+    /// </remarks>
+    private long AvailableFor(long bytes)
+    {
+        Observe();
+        long available = Available();
+        if (ReservedBytes + bytes <= available || Volatile.Read(ref _pending) <= 0)
+        {
+            return available;
+        }
+
+        lock (_restGate)
+        {
+            // The fewer measured of before and after the heap is read: what moved meanwhile is let go, and still in the heap.
+            long measured = Volatile.Read(ref _measured);
+            long inHeap = GC.GetTotalMemory(forceFullCollection: false);
+            measured = Math.Min(measured, Volatile.Read(ref _measured));
+            Rest rest = Volatile.Read(ref _rest);
+            BoundPending(inHeap - measured - LiveOf(rest) - rest.Uncertain);
+        }
+
+        return Available();
+    }
+
+    /// <summary>What the queries let go and no collection took yet, no more of it than <paramref name="most"/> from now on.</summary>
+    private long BoundPending(long most)
+    {
+        most = Math.Max(0, most);
+        long pending = Volatile.Read(ref _pending);
+        if (pending <= most)
+        {
+            return pending;
+        }
+
+        Interlocked.Add(ref _pending, most - pending);
+        return most;
     }
 
     /// <summary>
