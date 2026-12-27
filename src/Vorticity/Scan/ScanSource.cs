@@ -226,7 +226,7 @@ internal sealed class FileScanSource : ScanSource, IRowsCapability, IStatisticsC
     public IAsyncEnumerable<RecordBatch> BatchesAsync(ScanSpec spec, ScanCounters metrics) =>
         spec.MatchesNothing ? System.Linq.AsyncEnumerable.Empty<RecordBatch>()
         : Refuted(spec) ? RefusedAsync(spec, metrics)
-        : _file.Source.CostsNoRoundTrip || spec is not { ReadAhead: null, Take: null, OrderPath: null, Handover: null, Options.Prefetch: 1 }
+        : _file.Source.CostsNoRoundTrip || spec is not { ReadAhead: null, OrderPath: null, Handover: null, Options.Prefetch: 1 }
             ? Builder(spec, metrics).ExecuteAsync()
             : AheadAsync(spec, metrics);
 

@@ -52,7 +52,8 @@ public sealed partial class DatasetPlanAlternativesTests
     /// One question over one dataset of four tenants, sorted by the tenant, read through three profiles of the store (B1):
     /// the granules of one tenant read apart where a request costs less than the bytes it spares, memory's, and the chunks
     /// they lie in read whole where it costs more, the remote one's and, for chunks this small, the local disk's: as
-    /// requests get cheaper, more of them and fewer bytes; the answers equal.
+    /// requests get cheaper, fewer bytes; the granules of a chunk are asked for together, in no more requests than the chunks
+    /// read whole here; the answers equal.
     /// </summary>
     [Fact]
     public async Task TheStoresProfileSetsTheRangesAReadJoins()
@@ -92,8 +93,8 @@ public sealed partial class DatasetPlanAlternativesTests
 
         Console.WriteLine($"PROFILES: {string.Join("; ", seen.Select(static s => $"{s.Reads} reads, {s.Bytes:N0} bytes, {s.Answer} rows"))}");
         Assert.All(seen, s => Assert.Equal(seen[0].Answer, s.Answer));
-        Assert.True(seen[0].Reads <= seen[1].Reads && seen[1].Reads <= seen[2].Reads && seen[0].Reads < seen[2].Reads, "cheaper requests, more of them");
-        Assert.True(seen[0].Bytes >= seen[1].Bytes && seen[1].Bytes >= seen[2].Bytes && seen[0].Bytes > seen[2].Bytes, "and fewer bytes");
+        Assert.All(seen, s => Assert.Equal(seen[0].Reads, s.Reads));
+        Assert.True(seen[0].Bytes > seen[1].Bytes && seen[1].Bytes > seen[2].Bytes, "cheaper requests, fewer bytes");
     }
 
     /// <summary>

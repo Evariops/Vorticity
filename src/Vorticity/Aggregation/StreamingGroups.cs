@@ -8,6 +8,7 @@ using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.Compute;
 using Vorticity.Expressions;
+using Vorticity.Scanning;
 using Vorticity.Types;
 using Vorticity.Writing;
 
@@ -464,6 +465,15 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
         _settling = settling;
         ScanSpec lane = pass with { Options = pass.Options with { DegreeOfParallelism = 1, Prefetch = 0 } };
         QueryMemory memory = _memory;
+
+        // The ranges' segments, read ahead for all their lanes together over a store whose read is a round trip; not for a
+        // stream that may end at its first groups.
+        PassReads? reads = StopsEarly(_query) ? null : PassReads.Begin(host.Source, pass, ranges, lanes, memory, _cancellationToken);
+        if (reads is not null)
+        {
+            lane = lane with { ReadAhead = reads.Splits };
+        }
+
         _ranges = new StreamingRanges<AggregationPartition>(
             ranges,
             lanes,
@@ -491,6 +501,7 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
                 return range;
             },
             static range => range.LetGo(),
+            reads,
             _cancellationToken);
     }
 
@@ -752,6 +763,9 @@ internal sealed class StreamingRanges<T> : IAsyncDisposable
     where T : class
 {
     private readonly RowRange[] _ranges;
+
+    // What the ranges read, read ahead of them; ends with them.
+    private readonly IAsyncDisposable? _reads;
     private readonly Func<RowRange, CancellationToken, Task<T>> _group;
     private readonly Task<T>?[] _flight;
     private readonly Action<T> _letGo;
@@ -762,8 +776,9 @@ internal sealed class StreamingRanges<T> : IAsyncDisposable
 
     internal StreamingRanges(
         RowRange[] ranges, int degree, Execution.LaneBudget lanes, Func<RowRange, CancellationToken, Task<T>> group,
-        Action<T> letGo, CancellationToken cancellationToken)
+        Action<T> letGo, IAsyncDisposable? reads, CancellationToken cancellationToken)
     {
+        _reads = reads;
         _ranges = ranges;
         _lanes = lanes;
         _group = group;
@@ -819,6 +834,10 @@ internal sealed class StreamingRanges<T> : IAsyncDisposable
         }
 
         _stop.Dispose();
+        if (_reads is not null)
+        {
+            await _reads.DisposeAsync().ConfigureAwait(false);
+        }
     }
 
     /// <summary>Range <paramref name="rows"/> grouped on a lane of the session's, once one is free.</summary>

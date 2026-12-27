@@ -959,7 +959,8 @@ internal sealed class ScanBuilder
 
     /// <summary>
     /// The same; with <paramref name="ahead"/>, for a read ahead of the splits, 0 when the first reads what every other does:
-    /// the scan has one split at most (<see cref="SplitPlan.IsOne"/>), or all of them lie in one span.
+    /// the scan has one split at most (<see cref="SplitPlan.IsOne"/>), or all of them lie in one span and none reads its
+    /// granules alone.
     /// </summary>
     private long LargestSplitBytes(bool ahead)
     {
@@ -972,7 +973,7 @@ internal sealed class ScanBuilder
         LayoutReader reader = LayoutReaderTable.Require(in root);
         FieldMask mask = read.RootMask;
         bool bySpan = !RegistersByRows(in root, in mask);
-        if (ahead && _take is null && (plan.IsOne || (bySpan && plan.BoundaryCount <= 2)))
+        if (ahead && (plan.IsOne || (bySpan && plan.BoundaryCount <= 2 && _granules is null)))
         {
             return 0;
         }
@@ -1024,6 +1025,34 @@ internal sealed class ScanBuilder
         }
 
         return largest;
+    }
+
+    /// <summary>
+    /// The segments of <paramref name="ranges"/>, the rows <paramref name="lanes"/> lanes at once run this scan over, read ahead
+    /// for all of them together (<see cref="SegmentsAhead"/>), <paramref name="places"/> windows at most; null over a source that
+    /// makes no round trip, and when its windows are not worth it.
+    /// </summary>
+    internal SegmentsAhead? ReadsAhead(
+        ReadOnlySpan<RowRange> ranges, int lanes, int places, BlockMask? live, ReadAheadPool? pool, CancellationToken cancellationToken)
+    {
+        if (_file.Source.CostsNoRoundTrip || _take is not null || _orderPath is not null || _reverse || _granules is not null
+            || _variantKeys is not null || _zoneKeys is not null || FilterOnlyKeys() is not null)
+        {
+            return null;
+        }
+
+        LayoutTree tree = _file.LayoutTree;
+        ScanProjection keep = _fields is null ? ScanProjection.All : ScanProjection.Create(_fields.Build());
+        ScanProjection read = _filter is null ? keep : Union(keep, _filterPaths!);
+        (RowRange rows, _, long cap) = Frame(tree);
+        SplitPlan plan = SplitPlan.Compute(tree, rows, read.RootMask, cap, _windowRows);
+        FieldMask mask = read.RootMask;
+        return SegmentsAhead.Serves(tree, in mask, plan, granules: false)
+            ? new SegmentsAhead(_file, tree, in mask, plan, ranges, lanes, places, live, take: null, forRows: false, pool, cancellationToken)
+            {
+                Account = _account ?? QueryMemoryBudget.Of(_file.Session).Account,
+            }
+            : null;
     }
 
     /// <summary>
@@ -1147,7 +1176,7 @@ internal sealed class ScanBuilder
     /// beside it in the same span: a list layout's offsets and validity are registered by the split's rows, and so is any
     /// layout this build does not walk. Flat, chunked, struct, dictionary and zoned layouts register their chunks whole.
     /// </summary>
-    private static bool RegistersByRows(in LayoutNode node, in FieldMask mask)
+    internal static bool RegistersByRows(in LayoutNode node, in FieldMask mask)
     {
         switch (node.Encoding)
         {
