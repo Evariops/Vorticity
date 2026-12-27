@@ -252,9 +252,9 @@ internal sealed partial class TerminalScan
 
         long total = 0;
         long blockRows = Math.Max(live?.BlockRows ?? SplitPlan.NaturalBatchRows(_tree), 1);
-        if (groups is null && (_degree > 1 || !_file.Source.CostsNoRoundTrip))
+        if (_degree > 1 || !_file.Source.CostsNoRoundTrip)
         {
-            return await LanesAsync(plan, live, zones, blockRows, stopAtFirst, cancellationToken).ConfigureAwait(false);
+            return await LanesAsync(plan, live, zones, blockRows, stopAtFirst, groups, cancellationToken).ConfigureAwait(false);
         }
 
         using LentContext lent = new LentContext(Rent(live));
@@ -331,7 +331,7 @@ internal sealed partial class TerminalScan
     /// file one after the other, whatever the scan's degree.
     /// </summary>
     private async ValueTask<long> LanesAsync(
-        SplitPlan plan, BlockMask? live, ZonePruner? zones, long blockRows, bool stopAtFirst, CancellationToken cancellationToken)
+        SplitPlan plan, BlockMask? live, ZonePruner? zones, long blockRows, bool stopAtFirst, GroupCounts? groups, CancellationToken cancellationToken)
     {
         long total = 0;
         using ScanSegments held = new ScanSegments(Math.Max(_degree, 2));
@@ -349,7 +349,7 @@ internal sealed partial class TerminalScan
             SplitCursor cursor = plan.CreateCursor();
             while (cursor.TryNext(out RowRange split))
             {
-                if (_take is not null && !_take.Touches(split))
+                if ((_take is not null && !_take.Touches(split)) || groups?.Wants(split) == false)
                 {
                     continue;
                 }
@@ -365,6 +365,7 @@ internal sealed partial class TerminalScan
                 {
                     Diagnostics.VortexEventSource.Counted(blocks, 0);
                     total += proven;
+                    groups?.Counted(split, proven);
                     if (stopAtFirst && total > 0)
                     {
                         return total;
@@ -444,6 +445,7 @@ internal sealed partial class TerminalScan
                             lane.Start(i);
                             ahead?.Begun(i);
                             long rows = await DecodeAndCountAsync(context, decodes, undecided[i], states, stop.Token, lane).ConfigureAwait(false);
+                            groups?.Counted(undecided[i], rows);
 
                             // The segments no split from the last one counted before the first still uncounted asked for,
                             // dropped: the splits finish out of order, so the floor is there, never this one, whose own may
