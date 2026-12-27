@@ -17,7 +17,9 @@ namespace Vorticity.Arrays;
 internal readonly ref struct ViewValues
 {
     private const int ViewSize = 16;
-    private const int InlineBytes = 12;
+
+    /// <summary>The most bytes a view holds itself: a longer value lies in a data buffer.</summary>
+    internal const int InlineBytes = 12;
 
     private readonly ReadOnlySpan<byte> _views;
     private readonly ReadOnlySpan<byte> _heap;
@@ -59,6 +61,17 @@ internal readonly ref struct ViewValues
         }
 
         return Within(_buffers[(int)buffer].Span, row, offset, size);
+    }
+
+    /// <summary>
+    /// The bytes from <paramref name="offset"/> of data buffer <paramref name="buffer"/> to <paramref name="end"/>, where those
+    /// of row <paramref name="last"/> end: what the values of several rows lie in, one after another.
+    /// </summary>
+    internal ReadOnlySpan<byte> Through(int last, uint buffer, uint offset, long end)
+    {
+        // The last value reaches the furthest: when its view is within its buffer, every one before it is.
+        _ = At(last);
+        return _buffers[(int)buffer].Span[(int)offset..(int)end];
     }
 
     /// <summary>
