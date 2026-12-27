@@ -35,6 +35,9 @@ internal sealed class FsstDecoder : ArrayDecoder
     public override ArrayEncodingId EncodingId => ArrayEncodingId.Fsst;
 
     /// <inheritdoc/>
+    public override int ValidityChildOf(in ArrayNode node, DType dtype, int length) => 2;
+
+    /// <inheritdoc/>
     public override bool SelectsWithoutFullDecode => true;
 
     /// <inheritdoc/>

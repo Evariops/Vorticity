@@ -29,6 +29,9 @@ internal sealed class VarBinDecoder : ArrayDecoder
     public override ArrayEncodingId EncodingId => ArrayEncodingId.VarBin;
 
     /// <inheritdoc/>
+    public override int ValidityChildOf(in ArrayNode node, DType dtype, int length) => 1;
+
+    /// <inheritdoc/>
     public override int Decode(ArrayDecodeContext context, in ArrayNode node, DType dtype, int length)
     {
         ArgumentNullException.ThrowIfNull(context);

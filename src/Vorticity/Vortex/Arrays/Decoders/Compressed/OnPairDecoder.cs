@@ -58,6 +58,9 @@ internal sealed partial class OnPairDecoder : ArrayDecoder
     public override ArrayEncodingId EncodingId => ArrayEncodingId.OnPair;
 
     /// <inheritdoc/>
+    public override int ValidityChildOf(in ArrayNode node, DType dtype, int length) => 4;
+
+    /// <inheritdoc/>
     public override bool SelectsWithoutFullDecode => true;
 
     // The writer tries the encoding on text among its candidates (OnPairPlan), with dictionaries

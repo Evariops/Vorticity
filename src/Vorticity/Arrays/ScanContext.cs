@@ -563,10 +563,9 @@ internal sealed class ScanContext : IDisposable
 
     /// <summary>
     /// Whether a shredded variant column is handed back as its shredding holds it, the standard's group of its storage and its
-    /// typed columns, rather than put back together: a census of its paths reads it so (<see cref="Types.Variants.ApartCensus"/>).
-    /// Per scan like <see cref="Metrics"/>.
+    /// typed columns, rather than put back together, and how much of them its reader reads. Per scan like <see cref="Metrics"/>.
     /// </summary>
-    internal bool VariantsApart { get; set; }
+    internal ApartVariants VariantsApart { get; set; }
 
     /// <summary>
     /// The top-level keys of a shredded variant column a read of it as its shredding holds it decodes, those the column's
@@ -2123,7 +2122,7 @@ internal sealed class ScanContext : IDisposable
         VariantKeys = null;
         ZoneKeys = null;
         Granules = null;
-        VariantsApart = false;
+        VariantsApart = ApartVariants.None;
         ApartKeys = null;
         FewRowsOfChunks = false;
         TakenVariants = null;

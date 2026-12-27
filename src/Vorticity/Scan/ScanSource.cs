@@ -286,7 +286,7 @@ internal sealed class FileScanSource : ScanSource, IRowsCapability, IStatisticsC
         ScanBuilder builder = Builder(spec, metrics);
         if (await builder.TallyDirectoriesAsync(question, excluded: null, cancellationToken).ConfigureAwait(false) is { } left)
         {
-            await PathQuestions.CountAsync(builder.ExecuteAsync(), question, left, cancellationToken).ConfigureAwait(false);
+            await PathQuestions.CountAsync(builder.ForCensus().ExecuteAsync(), question, left, cancellationToken).ConfigureAwait(false);
         }
     }
 

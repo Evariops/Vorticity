@@ -190,16 +190,14 @@ internal sealed class GroupVerdicts
 /// The paths of a variant column among the rows a question keeps of the groups it keeps in part, counted, and among those
 /// it leaves of them: what a directory's counts are set against there, path by path and class by class.
 /// </summary>
-internal sealed class EdgeCounts
+/// <param name="most">The paths and classes counted at most: those met past them are left out, and the counts <see cref="Partial"/>.</param>
+internal sealed class EdgeCounts(int most = int.MaxValue)
 {
     private readonly Dictionary<byte[], Edge> _paths = new Dictionary<byte[], Edge>(ByteKeys.Instance);
-    private readonly Dictionary<byte[], Edge>.AlternateLookup<ReadOnlySpan<byte>> _byBytes;
     private readonly PathKey _key = new PathKey();
 
     /// <summary>The selections of a census of a shredded column, a block a depth of its walk (<see cref="Level"/>).</summary>
     private ulong[]?[] _levels = [];
-
-    internal EdgeCounts() => _byBytes = _paths.GetAlternateLookup<ReadOnlySpan<byte>>();
 
     /// <summary>The key a census of a shredded column builds its paths in, between the censuses this one adds.</summary>
     internal PathKey Key => _key;
@@ -241,7 +239,14 @@ internal sealed class EdgeCounts
     /// <summary>Adds <paramref name="kept"/> rows kept and <paramref name="left"/> others to the path and class <paramref name="key"/> names.</summary>
     internal void Add(ReadOnlySpan<byte> key, long kept, long left)
     {
-        ref Edge edge = ref CollectionsMarshal.GetValueRefOrAddDefault(_byBytes, key, out _);
+        Dictionary<byte[], Edge>.AlternateLookup<ReadOnlySpan<byte>> paths = _paths.GetAlternateLookup<ReadOnlySpan<byte>>();
+        if (_paths.Count >= most && !paths.ContainsKey(key))
+        {
+            Partial = true;
+            return;
+        }
+
+        ref Edge edge = ref CollectionsMarshal.GetValueRefOrAddDefault(paths, key, out _);
         edge.Kept += kept;
         edge.Left += left;
     }
@@ -249,7 +254,7 @@ internal sealed class EdgeCounts
     /// <summary>The rows of the path <paramref name="key"/> names, as a tally holds it, kept and left; marked met.</summary>
     internal (long Kept, long Left) Meet(ReadOnlySpan<byte> key)
     {
-        ref Edge edge = ref CollectionsMarshal.GetValueRefOrNullRef(_byBytes, key);
+        ref Edge edge = ref CollectionsMarshal.GetValueRefOrNullRef(_paths.GetAlternateLookup<ReadOnlySpan<byte>>(), key);
         if (System.Runtime.CompilerServices.Unsafe.IsNullRef(ref edge))
         {
             return (0, 0);
@@ -489,6 +494,19 @@ internal sealed class PathTally
     {
         Partial |= census.Partial;
         _key.Walk(census.Root, 0, (rows, length) => Add(_key.Span(length), rows, exact: true));
+    }
+
+    /// <summary>Adds the rows <paramref name="counts"/> counted as kept, exactly; partial when it left paths out.</summary>
+    internal void AddCounted(EdgeCounts counts)
+    {
+        Partial |= counts.Partial;
+        foreach ((byte[] key, long kept, _) in counts.Entries())
+        {
+            if (kept > 0)
+            {
+                Add(key, kept, exact: true);
+            }
+        }
     }
 
     /// <summary>Adds what <paramref name="other"/> tallied: each path and class's rows, exact where both were.</summary>

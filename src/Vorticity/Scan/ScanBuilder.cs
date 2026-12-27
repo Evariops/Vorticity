@@ -107,6 +107,7 @@ internal sealed class ScanBuilder
 
     private bool _keepEncodings;
     private bool _sinkDecodes;
+    private ApartVariants _variantsApart;
 
     /// <summary>
     /// Decodes nothing ahead and reads the next <paramref name="splits"/> splits of a scan of one lane
@@ -720,9 +721,10 @@ internal sealed class ScanBuilder
     /// <summary>
     /// The rows of the scan with its shredded variant columns handed back as their shredding holds them, and of their keys
     /// those <paramref name="keys"/> names alone decoded, every key for null (<see cref="Arrays.ScanContext.ApartKeys"/>): a
-    /// census's read of a part of the rows, whose directory says which keys they hold.
+    /// census's read of a part of the rows, whose directory says which keys they hold. Its typed columns' values, or which
+    /// rows hold one alone, as <paramref name="read"/> says.
     /// </summary>
-    internal IAsyncEnumerable<RecordBatch> ApartAsync(Types.Variants.ApartKeys? keys)
+    internal IAsyncEnumerable<RecordBatch> ApartAsync(Types.Variants.ApartKeys? keys, ApartVariants read = ApartVariants.Values)
     {
         IAsyncEnumerable<RecordBatch> scan = WholeAsync(excluded: null, out BatchAsyncEnumerable batches);
         batches.Granules = _granules;
@@ -730,17 +732,28 @@ internal sealed class ScanBuilder
         // A census's own read of a part of the rows, no filter of its own: its enumerator told, where a flag on every scan's
         // enumerable made each scan's allocation 8 bytes more.
         return ReferenceEquals(scan, batches) && _variantKeys is null
-            ? new ApartBatches(batches, keys)
+            ? new ApartBatches(batches, keys, read)
             : throw new InvalidOperationException("A read of variants as their shredding holds them takes no filter, take or keys of its own.");
     }
 
+    /// <summary>
+    /// Hands the scan's shredded variant columns to its consumer as their shredding holds them, for a census of their paths
+    /// (<see cref="Types.Variants.ApartCensus"/>), when its filter reads no variant column, which it reads put back together.
+    /// </summary>
+    /// <returns>This builder.</returns>
+    internal ScanBuilder ForCensus()
+    {
+        _variantsApart = (_filterPaths ?? []).TrueForAll(path => !ReadsVariant(path)) ? ApartVariants.Presence : ApartVariants.None;
+        return this;
+    }
+
     /// <summary>The batches of a scan whose shredded variants are handed back as their shredding holds them (<see cref="Arrays.ScanContext.VariantsApart"/>).</summary>
-    private sealed class ApartBatches(BatchAsyncEnumerable batches, Types.Variants.ApartKeys? keys) : IAsyncEnumerable<RecordBatch>
+    private sealed class ApartBatches(BatchAsyncEnumerable batches, Types.Variants.ApartKeys? keys, ApartVariants read) : IAsyncEnumerable<RecordBatch>
     {
         public IAsyncEnumerator<RecordBatch> GetAsyncEnumerator(CancellationToken cancellationToken = default)
         {
             BatchAsyncEnumerator enumerator = (BatchAsyncEnumerator)batches.GetAsyncEnumerator(cancellationToken);
-            enumerator.VariantsApart = true;
+            enumerator.VariantsApart = read;
             enumerator.FewRowsOfChunks = true;
             if (keys is not null)
             {
@@ -853,6 +866,7 @@ internal sealed class ScanBuilder
             Compact = _compact,
             KeepEncodings = _keepEncodings,
             SinkDecodes = _sinkDecodes,
+            VariantsApart = _variantsApart,
             WidenRows = _orderPath is null && !_reverse ? (int)Capped(WindowBatch(natural)) : 0,
         };
 
@@ -1981,7 +1995,7 @@ internal sealed class ScanBuilder
                 ScanProjection.IncludeField(_file.DType, path, fields, nameof(columns));
             }
 
-            await foreach (RecordBatch batch in (apart ? read.ApartAsync(keys) : read.ExecuteAsync()).WithCancellation(cancellationToken).ConfigureAwait(false))
+            await foreach (RecordBatch batch in (apart ? read.ApartAsync(keys, ApartVariants.Presence) : read.ExecuteAsync()).WithCancellation(cancellationToken).ConfigureAwait(false))
             {
                 int count = batch.RowCount;
                 int words = (count + 63) >> 6;

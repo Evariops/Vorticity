@@ -30,6 +30,9 @@ internal sealed class RunEndDecoder : ArrayDecoder
     public override ArrayEncodingId EncodingId => ArrayEncodingId.RunEnd;
 
     /// <inheritdoc/>
+    public override bool ReadsPresence(in ArrayNode node, DType dtype, int length) => true;
+
+    /// <inheritdoc/>
     public override bool SelectsWithoutFullDecode => true;
 
     /// <inheritdoc/>
@@ -313,6 +316,7 @@ internal sealed class RunEndDecoder : ArrayDecoder
         // Read before the children are decoded, which take the grant over. A take keeps the
         // canonical form: its rows are scattered, and runs of scattered rows are not runs.
         bool keep = context.KeepsEncoding && !selective;
+        bool presence = context.ReadsPresence && !selective && ArrayDecodeContext.TakesPresence(dtype);
 
         ArrayDecodeContext.RequireBufferCount(node.BufferCount, 0, Id);
         ArrayDecodeContext.RequireChildCount(node.ChildCount, 2, Id);
@@ -343,10 +347,24 @@ internal sealed class RunEndDecoder : ArrayDecoder
         int from = selective && count > 0 ? wanted[0] : start;
         int span = selective && count > 0 ? wanted[count - 1] + 1 - from : count;
         if (!whole && span > 0 && context.ReadsPartsOfChildren && (long)span * PartialRows <= length
-            && TryRunsOfRange(context, in node, dtype, endsType, metadata.EndsPType, runCount, offset, from, span, out ends, out valuesIndex, out int runs))
+            && TryRunsOfRange(context, in node, dtype, endsType, metadata.EndsPType, runCount, offset, from, span, presence, out ends, out valuesIndex, out int runs))
         {
             partial = true;
             runCount = runs;
+            if (presence)
+            {
+                Validity present = context.Canonical.GetNode(valuesIndex).Validity;
+                return context.Presence(dtype, count, PresentRows(context, dtype, ends, metadata.EndsPType, runCount, present, offset, start, count));
+            }
+        }
+        else if (presence && count > 0)
+        {
+            int runEnds = whole
+                ? context.DecodeChild(in node, 0, endsType, runCount)
+                : context.DecodeWholeChild(in node, 0, endsType, runCount);
+            ends = CompressedValues.RequireIndexChild(context, runEnds, metadata.EndsPType, runCount, Id, "ends");
+            Validity held = context.DecodeWholePresence(in node, 1, dtype, runCount);
+            return context.Presence(dtype, count, PresentRows(context, dtype, ends, metadata.EndsPType, runCount, held, offset, start, count));
         }
         else
         {
@@ -489,6 +507,67 @@ internal sealed class RunEndDecoder : ArrayDecoder
         {
             dataBuffers.Dispose();
         }
+    }
+
+    /// <summary>
+    /// Which of the rows <c>[start, start + count)</c> lie in a run that holds a value, by <paramref name="held"/>, the runs'
+    /// validity: a bit range a run, and nothing where every run does or none.
+    /// </summary>
+    private static Validity PresentRows(
+        ArrayDecodeContext context, DType dtype, ReadOnlySpan<byte> ends, PType endsPType, int runCount, Validity held, int offset, int start, int count)
+    {
+        ulong from = (ulong)offset + (ulong)(uint)start;
+        int first = runCount == 0 ? -1 : FindRun(ends, endsPType, runCount, (ulong)offset, start);
+        ValidityReader valid = ValidityReader.Of(context.Canonical, held);
+        bool some = !held.IsAllValid && held.Kind != ValidityKind.AllInvalid;
+        ValidityWriter rows = ValidityWriter.Create(context, count, some, Id);
+        int covered = first < 0 ? -1 : endsPType switch
+        {
+            PType.U8 => MarkPresent(ends[..runCount], first, from, count, some, in valid, in rows),
+            PType.U16 => MarkPresent(MemoryMarshal.Cast<byte, ushort>(ends)[..runCount], first, from, count, some, in valid, in rows),
+            PType.U32 => MarkPresent(MemoryMarshal.Cast<byte, uint>(ends)[..runCount], first, from, count, some, in valid, in rows),
+            _ => MarkPresent(MemoryMarshal.Cast<byte, ulong>(ends)[..runCount], first, from, count, some, in valid, in rows),
+        };
+        if (covered != count)
+        {
+            CompressedThrow.Format($"{Id} runs do not cover the rows [{start}, {(long)start + count}); the last run end must reach offset + length.");
+        }
+
+        return some ? rows.Complete(context, dtype, Id) : held.IsAllValid ? Validity.FromNullability(dtype.Nullability) : held;
+    }
+
+    /// <summary>
+    /// The runs of <paramref name="ends"/> from run <paramref name="first"/> on that <paramref name="valid"/> says hold a
+    /// value, their rows from <paramref name="from"/> marked in <paramref name="rows"/> when <paramref name="some"/> do and
+    /// some do not: the rows the runs cover, <paramref name="count"/> at most.
+    /// </summary>
+    private static int MarkPresent<TEnd>(
+        ReadOnlySpan<TEnd> ends, int first, ulong from, int count, bool some, scoped in ValidityReader valid, scoped in ValidityWriter rows)
+        where TEnd : unmanaged, IBinaryInteger<TEnd>
+    {
+        if (!some)
+        {
+            return ulong.CreateTruncating(ends[^1]) >= from + (ulong)(uint)count ? count : -1;
+        }
+
+        int position = 0;
+        for (int run = first; run < ends.Length && position < count; run++)
+        {
+            int end = (int)Math.Min(ulong.CreateTruncating(ends[run]) - from, (ulong)(uint)count);
+            if (end < position)
+            {
+                CompressedThrow.Format($"{Id} run ends must strictly increase.");
+            }
+
+            if (valid.IsValid(run))
+            {
+                rows.SetValidRange(position, end - position);
+            }
+
+            position = end;
+        }
+
+        return position;
     }
 
     /// <summary>Finds each wanted row's run by binary search and copies that run's value.</summary>
@@ -704,7 +783,8 @@ internal sealed class RunEndDecoder : ArrayDecoder
     /// <summary>
     /// The runs rows <c>[start, start + count)</c> fall in, their ends and values decoded alone: the first run found by
     /// narrowing where it lies a sample of the ends at a time, then the ends read from there over as many runs as the range
-    /// holds rows, a run holding one row at least. False, for the caller to decode the ends and values whole, when a range
+    /// holds rows, a run holding one row at least. Of the values, which of them hold one alone for a reader of the
+    /// <paramref name="presence"/>. False, for the caller to decode the ends and values whole, when a range
     /// of the node read either whole already, or when the ends do not select their rows or a child does not decode a range.
     /// </summary>
     /// <remarks>
@@ -713,7 +793,7 @@ internal sealed class RunEndDecoder : ArrayDecoder
     /// </remarks>
     private static bool TryRunsOfRange(
         ArrayDecodeContext context, scoped in ArrayNode node, DType dtype, DType endsType, PType endsPType, int runCount, int offset,
-        int start, int count, out ReadOnlySpan<byte> ends, out int valuesIndex, out int runs)
+        int start, int count, bool presence, out ReadOnlySpan<byte> ends, out int valuesIndex, out int runs)
     {
         ends = default;
         valuesIndex = -1;
@@ -768,6 +848,11 @@ internal sealed class RunEndDecoder : ArrayDecoder
         int width = endsPType.ByteWidth();
         runs = lastRun - firstRun + 1;
         ends = read.Slice(firstRun * width, runs * width);
+        if (presence)
+        {
+            context.ReadPresenceInNext();
+        }
+
         valuesIndex = context.DecodeChildRange(in node, 1, dtype, runCount, low + firstRun, runs);
         return true;
     }

@@ -249,10 +249,23 @@ internal sealed partial class DatasetScanBuilder
 
             if (counted is not null)
             {
-                await PathQuestions.CountAsync(BatchesOfAsync(lease.File, held, part, 0, compact: true, cancellationToken)!, rest, counted, cancellationToken)
-                    .ConfigureAwait(false);
+                await PathQuestions.CountAsync(
+                    part.Mapped is null ? CensusOfAsync(lease.File, held, part, cancellationToken) : BatchesOfAsync(lease.File, held, part, 0, compact: true, cancellationToken)!,
+                    rest, counted, cancellationToken).ConfigureAwait(false);
             }
         }
+    }
+
+    /// <summary>
+    /// The rows a census reads of an object of the version's own columns: its shredded variants as their shredding holds them
+    /// (<see cref="ScanBuilder.ForCensus"/>), its deleted rows deselected.
+    /// </summary>
+    private IAsyncEnumerable<RecordBatch> CensusOfAsync(VortexFile file, PositionedObject held, in ObjectPart part, CancellationToken cancellationToken)
+    {
+        ScanBuilder scan = Of(file, held, part.Pushed, part.Source, canonical: false).ForCensus();
+        return held.Entry.HasDeletions && _take is null
+            ? LiveRows.DeselectedAsync(scan.WithCompaction(false).ExecuteAsync(), held.Entry.Deletions, 0, cancellationToken)
+            : scan.ExecuteAsync();
     }
 
     /// <summary>

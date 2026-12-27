@@ -180,6 +180,11 @@ internal sealed class BatchAsyncEnumerable : IAsyncEnumerable<RecordBatch>
         {
             enumerator.Granules = geometry;
         }
+
+        if (VariantsApart != ApartVariants.None)
+        {
+            enumerator.VariantsApart = VariantsApart;
+        }
     }
 
     /// <summary>Batches decoded ahead of the consumer, on lanes of their own; or, below zero, <see cref="ReadsAhead"/>.</summary>
@@ -197,6 +202,12 @@ internal sealed class BatchAsyncEnumerable : IAsyncEnumerable<RecordBatch>
 
     /// <summary>Whether a dictionary or run-end column reaches the consumer in its encoded form.</summary>
     internal bool KeepEncodings { get; init; }
+
+    /// <summary>
+    /// Whether a shredded variant column reaches the consumer as its shredding holds it (<see cref="ScanContext.VariantsApart"/>),
+    /// rather than put back together.
+    /// </summary>
+    internal ApartVariants VariantsApart { get; init; }
 
     /// <summary>
     /// Whether the consumer reads the encoded forms itself, so that a block counts as decoded only
@@ -788,7 +799,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
     }
 
     /// <summary>Tells the lanes to hand shredded variant columns back as their shredding holds them.</summary>
-    internal bool VariantsApart
+    internal ApartVariants VariantsApart
     {
         set
         {
