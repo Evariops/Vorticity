@@ -132,10 +132,13 @@ internal sealed class ExternalSort : IAsyncDisposable
     /// The rows of <paramref name="batch"/>, a struct of the sort's columns, gathered; the rows gathered
     /// before written as a run first when the memory holds them no more.
     /// </summary>
-    internal async ValueTask AddAsync(RecordBatch batch, CancellationToken cancellationToken)
+    internal ValueTask AddAsync(RecordBatch batch, CancellationToken cancellationToken) => AddAsync(batch.Arena, batch.RootIndex, cancellationToken);
+
+    /// <summary>As <see cref="AddAsync(RecordBatch, CancellationToken)"/>, of the rows of node <paramref name="root"/>.</summary>
+    internal async ValueTask AddAsync(CanonicalArena arena, int root, CancellationToken cancellationToken)
     {
         StructStore store = Store();
-        StoreRows.Append(store, batch.Arena, batch.RootIndex, validated: true);
+        StoreRows.Append(store, arena, root, validated: true);
         store.Commit();
         long reserved = Reserved(store.CommittedBytes, store.Rows);
         if (reserved <= _held)
