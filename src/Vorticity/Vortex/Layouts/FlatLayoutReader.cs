@@ -501,7 +501,7 @@ internal sealed class FlatLayoutReader : LayoutReader
         ref ArrayNode root, ref bool loaded, out int result)
     {
         result = -1;
-        if (!WindowOf(context, rows, length, total, out int windowStart, out int windowLength))
+        if (!WindowOf(in node, context, rows, length, total, out int windowStart, out int windowLength))
         {
             return false;
         }
@@ -544,9 +544,17 @@ internal sealed class FlatLayoutReader : LayoutReader
         context.WindowSpan > 0 && (context.WindowSpan < total || context.Share == ChunkShare.Once);
 
     /// <summary>
+    /// The rows from which a batch of a variant is a window of its own. A variant's rows cost what putting each back together
+    /// does, however many are decoded at once, and hold several times their columns meanwhile: a window of 131,072 of them held
+    /// 110 MB, where its batches hold 25 and take no longer. A shorter batch leaves its window to the ones it is read again with.
+    /// </summary>
+    private const int VariantWindowRows = 4096;
+
+    /// <summary>
     /// The window of this node the batch in flight belongs to, in the node's row space, when the
     /// scan grouped its batches into windows and the window lies inside the node.
     /// </summary>
+    /// <param name="node">The flat layout node.</param>
     /// <param name="context">The scan context, carrying the window the scan's plan gave the batch.</param>
     /// <param name="rows">The batch's rows, in the node's space.</param>
     /// <param name="length">The batch's row count.</param>
@@ -555,9 +563,9 @@ internal sealed class FlatLayoutReader : LayoutReader
     /// <param name="windowLength">The window's row count.</param>
     /// <returns><see langword="false"/> when no window was given, or the one given does not fit this node's rows.</returns>
     private static bool WindowOf(
-        ScanContext context, RowRange rows, int length, int total, out int windowStart, out int windowLength)
+        in LayoutNode node, ScanContext context, RowRange rows, int length, int total, out int windowStart, out int windowLength)
     {
-        if (context.Share == ChunkShare.Once)
+        if (context.Share == ChunkShare.Once || (node.DType.Kind == DTypeKind.Variant && length >= VariantWindowRows))
         {
             windowStart = (int)rows.Start;
             windowLength = length;
@@ -703,7 +711,7 @@ internal sealed class FlatLayoutReader : LayoutReader
     {
         result = -1;
         if (!context.TryGetSelectionBounds(out int from, out int last) ||
-            !WindowOf(context, rows, length, total, out int windowStart, out int windowLength))
+            !WindowOf(in node, context, rows, length, total, out int windowStart, out int windowLength))
         {
             return false;
         }
