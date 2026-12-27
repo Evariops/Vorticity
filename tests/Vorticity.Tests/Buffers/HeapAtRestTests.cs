@@ -64,7 +64,7 @@ public sealed class HeapAtRestTests
         Turn();
         Assert.Equal(asked + 2, QueryMemoryBudget.CollectionsAsked);
         long committed = GC.GetGCMemoryInfo(GCKind.FullBlocking).TotalCommittedBytes;
-        Assert.True(committed < 128 * Mebibyte, $"{committed} bytes committed after the collection, {held} known to live before");
+        Assert.True(held - committed >= 256 * Mebibyte, $"{committed} bytes committed after the collection, {held} known to live before");
     }
 
     /// <summary>A turn of the registry's slow timer.</summary>
