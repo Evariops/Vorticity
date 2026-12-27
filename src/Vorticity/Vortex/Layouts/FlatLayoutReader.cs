@@ -517,10 +517,11 @@ internal sealed class FlatLayoutReader : LayoutReader
 
     /// <summary>
     /// Whether the scan grouped the batch in flight into a window smaller than this node, which is
-    /// when a window saves anything: a window holding the whole chunk is the chunk decoded whole.
+    /// when a window saves anything: a window holding the whole chunk is the chunk decoded whole. A
+    /// chunk the scan reads this batch alone of is read as a window of the batch's rows.
     /// </summary>
     private static bool Windowed(ScanContext context, int total) =>
-        context.WindowSpan > 0 && context.WindowSpan < total;
+        context.WindowSpan > 0 && (context.WindowSpan < total || context.Share == ChunkShare.Once);
 
     /// <summary>
     /// The window of this node the batch in flight belongs to, in the node's row space, when the
@@ -536,6 +537,13 @@ internal sealed class FlatLayoutReader : LayoutReader
     private static bool WindowOf(
         ScanContext context, RowRange rows, int length, int total, out int windowStart, out int windowLength)
     {
+        if (context.Share == ChunkShare.Once)
+        {
+            windowStart = (int)rows.Start;
+            windowLength = length;
+            return length > 0;
+        }
+
         windowLength = context.WindowSpan;
         long start = rows.Start - context.WindowLead;
         windowStart = (int)Math.Max(start, 0);

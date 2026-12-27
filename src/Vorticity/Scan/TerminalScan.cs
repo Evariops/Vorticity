@@ -838,6 +838,7 @@ internal sealed partial class TerminalScan
     {
         long batch = lane is null ? decodes.Next++ : lane.NextBatch();
         SplitExecution.Window(context, decodes.Plan, split);
+        context.Reads(decodes.Plan.Rows, _take, alone: false);
         SplitExecution.Register(context, _tree, in mask, split, _take);
         VortexFile.FillFromTail(_file.Segments, context.Segments);
         try

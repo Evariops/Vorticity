@@ -332,15 +332,18 @@ internal sealed class RunEndDecoder : ArrayDecoder
         int offset = ArrayDecodeContext.CheckedLength(metadata.Offset, Id, "offset");
 
         // The ends and values are one entry per run and every range or batch of the node reads all
-        // of them, so anything short of the whole node decodes them once for every visit; but a
-        // scan that reads a few rows of the node decodes the runs of its range alone.
+        // of them, so anything short of the whole node decodes them once for every visit; but where
+        // that decode would serve this visit alone, a range, or the span a take's rows lie in,
+        // decodes the runs it falls in.
         bool whole = !selective && start == 0 && count == length;
         DType endsType = context.Types.Primitive(metadata.EndsPType, Nullability.NonNullable);
         ReadOnlySpan<byte> ends;
         int valuesIndex;
         bool partial = false;
-        if (!whole && !selective && context.Scan.FewRowsOfChunks && (long)count * PartialRows <= length
-            && TryRunsOfRange(context, in node, dtype, endsType, metadata.EndsPType, runCount, offset, start, count, out ends, out valuesIndex, out int runs))
+        int from = selective && count > 0 ? wanted[0] : start;
+        int span = selective && count > 0 ? wanted[count - 1] + 1 - from : count;
+        if (!whole && span > 0 && context.ReadsPartsOfChildren && (long)span * PartialRows <= length
+            && TryRunsOfRange(context, in node, dtype, endsType, metadata.EndsPType, runCount, offset, from, span, out ends, out valuesIndex, out int runs))
         {
             partial = true;
             runCount = runs;
@@ -687,8 +690,8 @@ internal sealed class RunEndDecoder : ArrayDecoder
     }
 
     /// <summary>
-    /// How many times a range's rows a node holds, at least, for a scan that reads a few rows of each chunk to decode the
-    /// range's runs alone.
+    /// How many times a range's rows a node holds, at least, for a range whose decode of the whole runs would serve it alone
+    /// to decode its own (<see cref="ArrayDecodeContext.ReadsPartsOfChildren"/>).
     /// </summary>
     private const int PartialRows = 4;
 

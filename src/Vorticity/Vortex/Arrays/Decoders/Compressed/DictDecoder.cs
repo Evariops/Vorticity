@@ -297,11 +297,12 @@ internal sealed class DictDecoder : ArrayDecoder
         int entries = valuesLength;
         Block<int> narrowed = default;
         int valuesIndex;
-        // A scan that reads a few rows of each chunk narrows a range's codes as well, its values reaching an entry through the
-        // frame that holds it: the whole values, decoded once for every range of the chunk, are the chunk's for a range's few.
-        bool fewOfChunk = !selective && !whole && !keep && context.Scan.FewRowsOfChunks && produced * NarrowedValues < valuesLength
-            && !context.ChildRetained(in node, 1) && context.ChildSelectsWithoutFullDecode(in node, 1, dtype);
-        if (fewOfChunk || (selective && !keep && produced * NarrowedValues < valuesLength && context.ChildSelectsByRow(in node, 1, dtype)))
+        // Where the values decoded whole would serve this batch alone, a range's codes are narrowed as well, and the values
+        // reach an entry through the frame that holds it: decoded once for every range of the chunk, they are the chunk's for
+        // a range's few.
+        if (!whole && !keep && produced * NarrowedValues < valuesLength
+            && (((selective || (context.ReadsPartsOfChildren && !context.ChildRetained(in node, 1))) && context.ChildSelectsByRow(in node, 1, dtype))
+                || (context.ReadsNodeOnce && !context.ChildRetained(in node, 1) && context.ChildSelectsWithoutFullDecode(in node, 1, dtype))))
         {
             narrowed = Blocks.Rent<int>(2 * produced);
             entries = Narrow(codes, codesPType, in codesValidity, produced, valuesLength, narrowed);

@@ -765,8 +765,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
     {
         get
         {
-            SplitPlan plan = _cursor.Plan;
-            return plan.BoundaryCount == 0 ? default : new RowRange(plan.BoundaryAt(0), plan.BoundaryAt(plan.BoundaryCount - 1));
+            return _cursor.Plan.Rows;
         }
     }
 
@@ -927,6 +926,8 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
             SplitExecution.Window(lane.Context, _cursor.Plan, split);
         }
 
+        lane.Context.Reads(Scanned, _take, alone: _cursor.Reverse && lane.Sequence == 0);
+
         bool read;
         try
         {
@@ -1081,6 +1082,8 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
             {
                 SplitExecution.Window(lane.Context, _cursor.Plan, split);
             }
+
+            lane.Context.Reads(Scanned, _take, alone: _cursor.Reverse && lane.Sequence == 0);
 
             try
             {
@@ -2237,12 +2240,14 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
             // first row past 2^31.
             long origin = SplitExecution.FileSpace(kept, count, split);
             ScanContext.SavedSelection saved = context.ExchangeSelection(kept, count, origin);
+            context.ReadsKept(_evaluator.KeptPerMille);
             try
             {
                 root = SplitExecution.Execute(context, _tree, in _keep, split, null);
             }
             finally
             {
+                context.ReadsKept(ScanReach.Mille);
                 context.RestoreSelection(in saved);
             }
         }
@@ -3621,6 +3626,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         // chunk whose encoding decodes a range is decoded split by split, each by its own lane, and
         // no row twice; one that decodes whole is still decoded once and shared.
         SplitExecution.Alone(context, rows);
+        context.Reads(Scanned, _take, alone: _cursor.Reverse && batch == 0);
         try
         {
             Register(context, rows);

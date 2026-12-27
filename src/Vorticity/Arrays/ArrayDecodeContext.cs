@@ -579,6 +579,19 @@ internal sealed class ArrayDecodeContext
     internal bool SharesWholeChildren => _scan.NodeCheckScope is not null;
 
     /// <summary>
+    /// Whether a range or a take of a node is better off decoding, of a child every range of the node reads whole, the part
+    /// it reads: when the scan reads a few rows of the chunk, and outside a reader's scope over the node, where a child
+    /// decoded whole serves this batch alone, a chunk read by its granules among them.
+    /// </summary>
+    internal bool ReadsPartsOfChildren => _scan.Share != ChunkShare.Whole || ReadsNodeOnce;
+
+    /// <summary>
+    /// Whether what a decode of a node reads again for each batch, the frame its rows lie in, is read for this batch alone,
+    /// or for few enough that keeping it whole costs more.
+    /// </summary>
+    internal bool ReadsNodeOnce => _scan.FewRowsOfChunks || _scan.NodeCheckScope is null || _scan.Share == ChunkShare.Once;
+
+    /// <summary>
     /// Whether this scan holds child <paramref name="childIndex"/> of <paramref name="node"/> decoded whole already
     /// (<see cref="DecodeWholeChild"/>), which a range of the node then slices rather than decode its part again.
     /// </summary>

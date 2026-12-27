@@ -711,6 +711,68 @@ internal sealed class ScanContext : IDisposable
     }
 
     /// <summary>
+    /// Tells the rows of the file the scan reads: those of its plan, <paramref name="scanned"/>, and of them those of
+    /// <paramref name="take"/> when there is one, in the blocks <see cref="LiveBlocks"/> holds. Nothing is kept of a scan that
+    /// reads its file whole, which a full scan's context allocates nothing for. The split in flight is read as if
+    /// <paramref name="alone"/>: the first of a walk that stops once it has its rows, which that split mostly holds.
+    /// </summary>
+    internal void Reads(RowRange scanned, Scanning.RowSelection? take, bool alone)
+    {
+        long rowCount = File.RowCount;
+        if (_pushed?.Reach is { } kept)
+        {
+            kept.Set(scanned, take, LiveBlocks is not null, rowCount, alone);
+        }
+        else if (alone || take is not null || LiveBlocks is not null || scanned.Length < rowCount)
+        {
+            ((_pushed ??= new Pushed()).Reach = new ScanReach()).Set(scanned, take, LiveBlocks is not null, rowCount, alone);
+        }
+    }
+
+    /// <summary>
+    /// Tells what the pass in flight reads of the rows <see cref="Reads"/> told, <paramref name="perMille"/> of a thousand: the
+    /// rows a filter kept of a split it judged first. <see cref="ScanReach.Mille"/> once the pass is over.
+    /// </summary>
+    internal void ReadsKept(int perMille)
+    {
+        if (_pushed?.Reach is { } kept)
+        {
+            kept.KeptPerMille = perMille;
+        }
+        else if (perMille < ScanReach.Mille)
+        {
+            ScanReach reach = (_pushed ??= new Pushed()).Reach = new ScanReach();
+            reach.Set(new RowRange(0, File.RowCount), take: null, LiveBlocks is not null, File.RowCount, alone: false);
+            reach.KeptPerMille = perMille;
+        }
+    }
+
+    /// <summary>
+    /// What the scan reads of its file, for the chunked reader of a column, whose rows are the file's; null for one that reads
+    /// it whole, and under a chunk, whose own rows a reader then counts.
+    /// </summary>
+    internal ScanReach? Reach => _pushed is { InChunk: false, Reach: { IsWhole: false } reach } ? reach : null;
+
+    /// <summary>How much of the chunk being executed the scan reads.</summary>
+    internal ChunkShare Share => _pushed?.Share ?? ChunkShare.Whole;
+
+    /// <summary>Enters a chunk the scan reads <paramref name="share"/> of.</summary>
+    internal void EnterChunk(ChunkShare share)
+    {
+        Pushed held = _pushed!;
+        held.InChunk = true;
+        held.Share = share;
+    }
+
+    /// <summary>Leaves the chunk <see cref="EnterChunk"/> entered.</summary>
+    internal void LeaveChunk()
+    {
+        Pushed held = _pushed!;
+        held.InChunk = false;
+        held.Share = ChunkShare.Whole;
+    }
+
+    /// <summary>
     /// The columns the scan's consumer reads through functions alone, which a split whose zones give their values takes
     /// from them, per scan like <see cref="Metrics"/>; null for none (<see cref="Scanning.ZoneKeyReads"/>).
     /// </summary>
@@ -894,6 +956,9 @@ internal sealed class ScanContext : IDisposable
         internal ulong EncodedFields;
         internal Types.Variants.ApartKeys? ApartKeys;
         internal bool FewRowsOfChunks;
+        internal ScanReach? Reach;
+        internal ChunkShare Share;
+        internal bool InChunk;
         internal Types.Variants.TakenVariants? Taken;
         internal Types.Variants.VariantTake? TakeNext;
         internal MemoryReserve? Reserve;
@@ -2091,6 +2156,7 @@ internal sealed class ScanContext : IDisposable
             pushed.Key = null;
             pushed.Fields = Layouts.FieldMask.All;
             pushed.FieldsHonoured = false;
+            pushed.Reach?.Clear();
         }
 
         // The last file's layout tree and the predicates on it, which a context kept in the pool held alive.
