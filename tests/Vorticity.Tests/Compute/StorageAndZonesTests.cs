@@ -48,4 +48,58 @@ public sealed class StorageAndZonesTests
         Assert.Same(first, ZoneOffsets.For(two));
         Assert.NotSame(first, ZoneOffsets.For(five));
     }
+    /// <summary>
+    /// The instants of a column read with their zone's offset kept from one to the next are those the zone gives each: every
+    /// zone of the system, from 1900 to 2100, in order and in none, and a tick either side of its changes.
+    /// </summary>
+    [Fact]
+    public void AColumnsInstantsAreEachAtTheirZonesOffset()
+    {
+        Random random = new Random(45);
+        long first = new DateTime(1900, 1, 1, 0, 0, 0, DateTimeKind.Utc).Ticks;
+        long last = new DateTime(2100, 1, 1, 0, 0, 0, DateTimeKind.Utc).Ticks;
+        foreach (TimeZoneInfo zone in TimeZoneInfo.GetSystemTimeZones())
+        {
+            VortexType type = VortexType.Timestamp(TimeUnit.Nanoseconds, zone.Id);
+            if (type.ZoneInfo.BaseUtcOffset != zone.BaseUtcOffset)
+            {
+                continue;
+            }
+
+            Temporal.Zoneds column = Temporal.Zoneds.Of(type);
+            long at = random.NextInt64(first, last);
+            for (int i = 0; i < 400; i++)
+            {
+                at = i % 8 == 0 ? random.NextInt64(first, last) : Math.Min(at + random.NextInt64(TimeSpan.TicksPerDay * 40), last);
+                long change = Change(type.ZoneInfo, at, at + (TimeSpan.TicksPerDay * 30));
+                foreach (long ticks in (long[])[at, change - 1, change])
+                {
+                    long stored = (ticks - DateTime.UnixEpoch.Ticks) * 100;
+                    DateTimeOffset expected = Temporal.Zoneds.One(type, stored, 0);
+                    DateTimeOffset read = column.Convert(stored, 0);
+                    Assert.True(expected.EqualsExact(read), $"{zone.Id}: {read:O} for {expected:O}");
+                }
+            }
+        }
+    }
+
+    /// <summary>The first tick in (<paramref name="from"/>, <paramref name="to"/>] whose offset is that of <paramref name="to"/>.</summary>
+    private static long Change(TimeZoneInfo zone, long from, long to)
+    {
+        TimeSpan after = zone.GetUtcOffset(new DateTime(to, DateTimeKind.Utc));
+        while (to - from > 1)
+        {
+            long middle = from + ((to - from) / 2);
+            if (zone.GetUtcOffset(new DateTime(middle, DateTimeKind.Utc)) == after)
+            {
+                to = middle;
+            }
+            else
+            {
+                from = middle;
+            }
+        }
+
+        return to;
+    }
 }

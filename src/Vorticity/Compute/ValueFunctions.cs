@@ -1116,8 +1116,12 @@ internal sealed class ZoneOffsets
     private ZoneOffsets(TimeZoneInfo zone)
     {
         _zone = zone;
+        Only = zone.GetAdjustmentRules().Length == 0 ? zone.BaseUtcOffset : null;
         _transitions = Transitions;
     }
+
+    /// <summary>The offset of a zone that never had another; null for one that changes it.</summary>
+    internal TimeSpan? Only { get; }
 
     /// <summary>
     /// The offsets of <paramref name="zone"/>, kept by its id: the system's zones are one instance an id. A zone made under
@@ -1176,7 +1180,25 @@ internal sealed class ZoneOffsets
         return change == long.MaxValue ? long.MaxValue : Math.Min(change, long.MaxValue / second) * second;
     }
 
+    /// <summary>
+    /// The zone's offset at <paramref name="utc"/>, both in seconds, and the seconds of its year around it that the zone keeps
+    /// it for, the last one left out.
+    /// </summary>
+    internal (long Offset, long From, long Until) Around(long utc, ref ZoneCursor cursor)
+    {
+        int at = Interval(utc, ref cursor);
+        long[] starts = cursor.Starts!;
+        return (cursor.Offsets![at], starts[at], at + 1 < starts.Length ? starts[at + 1] : cursor.Until);
+    }
+
     private long OffsetSeconds(long utc, ref ZoneCursor cursor)
+    {
+        int at = Interval(utc, ref cursor);
+        return cursor.Offsets![at];
+    }
+
+    /// <summary>The place of <paramref name="utc"/> among the transitions of its year, which <paramref name="cursor"/> is put at.</summary>
+    private int Interval(long utc, ref ZoneCursor cursor)
     {
         if (cursor.Starts is null || utc < cursor.From || utc >= cursor.Until)
         {
@@ -1193,7 +1215,7 @@ internal sealed class ZoneOffsets
             at--;
         }
 
-        return cursor.Offsets![at];
+        return at;
     }
 
     private (long[] Starts, long[] Offsets) Transitions(long year)
