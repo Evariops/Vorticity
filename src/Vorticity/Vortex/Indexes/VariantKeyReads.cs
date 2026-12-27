@@ -634,20 +634,19 @@ internal sealed class VariantKeyReads
                 }
 
                 Buffers.VortexBuffer region = default;
+                Buffers.BlockOwner? apart = null;
                 ReadOnlyMemory<byte> tree = part.Tree;
                 GranulePlans.Plan? planned = part.Length > 0 ? plans?.Find(part.Offset, rows) : null;
                 if (planned is { } plan)
                 {
                     tree = plan.Tree;
-                    region = Region(context, part, plan);
+                    apart = Region(context, part, plan);
+                    region = apart.Buffer;
                 }
                 else if (part.Length > 0)
                 {
                     region = context.Segments.GetBuffer(context.Segments.Add(Spec(part)));
                 }
-
-                context.Decode.LoadBlob(tree.Span, region);
-                ArrayNode root = context.Nodes.Root;
 
                 // A key read from its whole range, under a scope of its own: the children every range reads whole, a run
                 // end's ends and values, are retained for the scan's other parts of the chunk, which decompressed them again,
@@ -655,11 +654,13 @@ internal sealed class VariantKeyReads
                 // key read by its granules decodes from a region of their ranges alone, which no other part shares.
                 uint? scope = planned is null && part.Length > 0 && KeyScope(segment, k) is uint own ? own : null;
                 uint? outer = scope is uint opened ? context.Decode.BeginNodeCheckScope(opened) : null;
-                int metadata;
-                int values;
-                int typed;
+                int metadata = -1;
+                int values = -1;
+                int typed = -1;
                 try
                 {
+                    context.Decode.LoadBlob(tree.Span, region);
+                    ArrayNode root = context.Nodes.Root;
                     if (key.Shape.Kind == DTypeKind.Variant)
                     {
                         // The key's own variant, a range of its core of the values of other classes and of its typed column.
@@ -692,6 +693,11 @@ internal sealed class VariantKeyReads
                     {
                         context.Decode.EndNodeCheckScope(outer);
                     }
+
+                    if (apart is not null)
+                    {
+                        arena.Settle(apart, [metadata, values, typed]);
+                    }
                 }
 
                 groups.Span[k] = arena.AddStruct(Groups[k], count, Validity.NonNullable, [metadata, values, typed]);
@@ -713,19 +719,29 @@ internal sealed class VariantKeyReads
 
         /// <summary>
         /// The region of the key's buffers, the ranges <paramref name="plan"/> read laid at their places, every other byte left as the
-        /// arena gives it, which no decoder reads (<see cref="Layouts.FlatLayoutReader"/>'s granules lay theirs alike).
+        /// pool gives it, which no decoder reads (<see cref="Layouts.FlatLayoutReader"/>'s granules lay theirs alike): the
+        /// caller's to settle once the key is decoded (<see cref="CanonicalArena.Settle(Buffers.BlockOwner, ReadOnlySpan{int})"/>).
         /// </summary>
-        private static Buffers.VortexBuffer Region(ScanContext context, PathChunk part, GranulePlans.Plan plan)
+        private static Buffers.BlockOwner Region(ScanContext context, PathChunk part, GranulePlans.Plan plan)
         {
             SegmentRequestSet segments = context.Segments;
-            Buffers.VortexBuffer region = context.Canonical.AllocateUninitialized(checked((int)plan.RegionLength), 1 << plan.Alignment, out Span<byte> bytes);
-            foreach ((long start, long end) in plan.Ranges.Span)
+            Buffers.BlockOwner region = context.Canonical.RentApart(checked((int)plan.RegionLength), 1 << plan.Alignment);
+            try
             {
-                int slot = segments.Add(new SegmentSpec(part.Offset + (ulong)start, checked((uint)(end - start)), 0, 0, 0));
-                segments.GetBuffer(slot).Span[..(int)(end - start)].CopyTo(bytes[(int)start..]);
-            }
+                Span<byte> bytes = region.WritableSpan;
+                foreach ((long start, long end) in plan.Ranges.Span)
+                {
+                    int slot = segments.Add(new SegmentSpec(part.Offset + (ulong)start, checked((uint)(end - start)), 0, 0, 0));
+                    segments.GetBuffer(slot).Span[..(int)(end - start)].CopyTo(bytes[(int)start..]);
+                }
 
-            return region;
+                return region;
+            }
+            catch
+            {
+                context.Canonical.Settle(region, []);
+                throw;
+            }
         }
 
         /// <summary>

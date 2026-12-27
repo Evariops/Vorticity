@@ -1014,6 +1014,82 @@ internal partial class CanonicalArena
         return rented;
     }
 
+    /// <summary>
+    /// A block of <paramref name="length"/> bytes on the arena's account and out of its batch: bytes a decode reads and its
+    /// result seldom does. <see cref="Settle(BlockOwner, ReadOnlySpan{int})"/> ends it.
+    /// </summary>
+    internal BlockOwner RentApart(int length, int alignment) => _pool.Rent(Account, length, alignment);
+
+    /// <summary>
+    /// Ends block <paramref name="apart"/> of <see cref="RentApart"/>: the batch's, returned with its other blocks, when one of
+    /// <paramref name="nodes"/> reads it; given back now otherwise, for the next column's.
+    /// </summary>
+    /// <param name="apart">The block.</param>
+    /// <param name="nodes">What was decoded from it and is kept; a negative index is none.</param>
+    internal unsafe void Settle(BlockOwner apart, ReadOnlySpan<int> nodes)
+    {
+        ReadOnlySpan<byte> bytes = apart.Buffer.Span;
+        byte* start = (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetReference(bytes));
+        foreach (int node in nodes)
+        {
+            if (node >= 0 && Reads(node, start, start + bytes.Length))
+            {
+                SetCursor(Behind(_slabUsed < 0 ? _owned : _owned!.NextOwned, apart));
+                return;
+            }
+        }
+
+        _pool.Return(apart);
+    }
+
+    /// <summary>Whether a buffer of node <paramref name="nodeIndex"/>, or of a node it holds, lies in <c>[start, end)</c>.</summary>
+    private unsafe bool Reads(int nodeIndex, byte* start, byte* end)
+    {
+        CanonicalRecord record = RecordRef(nodeIndex);
+        if (Lies(record.BufferA, start, end) || Lies(record.BufferB, start, end) || Lies(KeptWords(nodeIndex), start, end))
+        {
+            return true;
+        }
+
+        foreach (VortexBuffer data in DataBufferRange(record.DataBufferStart, record.DataBufferCount))
+        {
+            if (Lies(data, start, end))
+            {
+                return true;
+            }
+        }
+
+        if (record.Validity.Kind == ValidityKind.Bitmap && Reads(record.Validity.CanonicalNodeIndex, start, end))
+        {
+            return true;
+        }
+
+        for (int i = 0; i < record.ChildCount; i++)
+        {
+            if (Reads(ChildAt(record.ChildStart + i), start, end))
+            {
+                return true;
+            }
+        }
+
+        return HasTwin(in record) && Reads(record.Materialized, start, end);
+    }
+
+    /// <summary>Whether <paramref name="record"/> has a materialized twin, which only the kinds that are not one have a place for.</summary>
+    private static bool HasTwin(in CanonicalRecord record) =>
+        record.Kind is CanonicalKind.Constant or CanonicalKind.Dictionary or CanonicalKind.RunEnd or CanonicalKind.Shredded && record.Materialized >= 0;
+
+    private static unsafe bool Lies(VortexBuffer buffer, byte* start, byte* end)
+    {
+        if (buffer.Length == 0)
+        {
+            return false;
+        }
+
+        byte* at = (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetReference(buffer.Span));
+        return at >= start && at < end;
+    }
+
     private void SetCursor(BlockOwner? cursor)
     {
         if (_slabUsed < 0)

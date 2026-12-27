@@ -285,14 +285,34 @@ internal sealed class FlatLayoutReader : LayoutReader
     /// a region of the chunk's buffers, every other byte of which is left as the arena gives it, which no decoder reads (the
     /// whole suite gave the same answers with them poisoned), the tree loaded over it, and the batch's rows
     /// decoded from it, or its selection, a FastLanes block of 1 024 at a time where the encoding selects. Nothing that would
-    /// read the rest of the chunk runs: no answer of the whole node, no retention.
+    /// read the rest of the chunk runs: no answer of the whole node, no retention. The region goes back to the pool once the
+    /// rows are decoded, unless they lie in it: kept for the batch, a region of 4 MiB a column of each split came to 72 MiB of
+    /// the 86 a question by pod over a day held, for a few kilobytes read into each.
     /// </summary>
     private static int ExecuteGranules(
         in LayoutNode node, RowRange rows, in FieldMask fields, ScanContext context, Indexes.GranulePlans.Plan plan, int total, int length)
     {
+        CanonicalArena arena = context.Canonical;
+        BlockOwner region = arena.RentApart(checked((int)plan.RegionLength), 1 << plan.Alignment);
+        int decoded = -1;
+        try
+        {
+            decoded = DecodedGranules(in node, rows, in fields, context, plan, region, total, length);
+            return decoded;
+        }
+        finally
+        {
+            arena.Settle(region, [decoded]);
+        }
+    }
+
+    private static int DecodedGranules(
+        in LayoutNode node, RowRange rows, in FieldMask fields, ScanContext context, Indexes.GranulePlans.Plan plan, BlockOwner region, int total,
+        int length)
+    {
         SegmentSpec spec = SpecOf(in node, 0);
         SegmentRequestSet segments = context.Segments;
-        VortexBuffer region = context.Canonical.AllocateUninitialized(checked((int)plan.RegionLength), 1 << plan.Alignment, out Span<byte> bytes);
+        Span<byte> bytes = region.WritableSpan;
         // The holes are not cleared: a part of a large chunk cleared every byte before its ranges, some 34 MB a question of a
         // percentile by service to copy 0.85, a memset of 14.5 % of eight clients' cycles (2026-11-02).
         foreach ((long start, long end) in plan.Ranges.Span)
@@ -301,7 +321,7 @@ internal sealed class FlatLayoutReader : LayoutReader
             segments.GetBuffer(slot).Span[..(int)(end - start)].CopyTo(bytes[(int)start..]);
         }
 
-        context.Decode.LoadBlob(plan.Tree.Span, region);
+        context.Decode.LoadBlob(plan.Tree.Span, region.Buffer);
         ArrayNode root = context.Nodes.Root;
 
         // A pushed comparison asked of the encoding over the batch's rows alone: a needle's first pass, which reads a trace's
