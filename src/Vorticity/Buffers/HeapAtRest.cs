@@ -65,6 +65,9 @@ internal static class HeapAtRest
         {
             if (live + spare >= LeastSpareBytes)
             {
+                // The sweep that follows a collection has the pool let go of what nothing took, while a background one still
+                // runs: too late for it to tell those blocks from what lives.
+                HeldMemory.LetGoUnused(collection: true);
                 QueryMemoryBudget.Process.CollectToKnow();
             }
 

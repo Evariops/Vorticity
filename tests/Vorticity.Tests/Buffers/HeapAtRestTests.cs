@@ -15,6 +15,8 @@ public sealed class HeapAtRestTests
 {
     private const long Mebibyte = 1L << 20;
 
+    private BlockOwner[] _rented = [];
+
     [Theory]
     [InlineData(40, 400, 0, true)]
 
@@ -31,7 +33,8 @@ public sealed class HeapAtRestTests
 
     /// <summary>
     /// What died since the last full collection counts as living until another tells: a process that came to rest over it
-    /// is asked for one in the background, then for the one that hands the heap back. One still at work is asked for none.
+    /// is asked for one in the background, then for the one that hands the heap back, with the blocks its last work gave back
+    /// to the pool. One still at work is asked for none.
     /// </summary>
     [Fact]
     public void AProcessThatComesToRestIsMeasuredThenCollected()
@@ -41,15 +44,16 @@ public sealed class HeapAtRestTests
             return;
         }
 
-        Live();
+        Work();
         long held = QueryMemoryBudget.Process.HeapNow().Live;
-        Assert.True(held >= 256 * Mebibyte, $"{held} bytes known to live");
+        Assert.True(held >= 384 * Mebibyte, $"{held} bytes known to live");
         long asked = QueryMemoryBudget.CollectionsAsked;
-        HeapAtRest.Turn();
+        Turn();
         Assert.Equal(asked, QueryMemoryBudget.CollectionsAsked);
 
+        End();
         long before = GC.GetGCMemoryInfo(GCKind.Background).Index;
-        HeapAtRest.Turn();
+        Turn();
         Assert.Equal(asked + 1, QueryMemoryBudget.CollectionsAsked);
         using ManualResetEventSlim never = new ManualResetEventSlim();
         for (int wait = 0; wait < 1_000 && GC.GetGCMemoryInfo(GCKind.Background).Index == before; wait++)
@@ -57,24 +61,61 @@ public sealed class HeapAtRestTests
             never.Wait(10, TestContext.Current.CancellationToken);
         }
 
-        HeapAtRest.Turn();
+        Turn();
         Assert.Equal(asked + 2, QueryMemoryBudget.CollectionsAsked);
         long committed = GC.GetGCMemoryInfo(GCKind.FullBlocking).TotalCommittedBytes;
-        Assert.True(committed < held / 2, $"{committed} bytes committed after the collection, {held} before");
+        Assert.True(committed < 128 * Mebibyte, $"{committed} bytes committed after the collection, {held} known to live before");
     }
 
-    /// <summary>Leaves behind 256 MiB that lived at the last full collection and died since.</summary>
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void Live()
+    /// <summary>A turn of the registry's slow timer.</summary>
+    private static void Turn()
     {
-        byte[][] arrays = new byte[256][];
+        HeldMemory.LetGoUnused(collection: false);
+        HeapAtRest.Turn();
+    }
+
+    /// <summary>Blocks of 32 MiB rented from the process's pool.</summary>
+    private static BlockOwner[] Rent(int count)
+    {
+        BlockOwner[] blocks = new BlockOwner[count];
+        for (int i = 0; i < blocks.Length; i++)
+        {
+            blocks[i] = MemoryAccount.Pool.Rent(TestAccount.Shared, 32 << 20, 64);
+            blocks[i].WritableSpan.Fill(1);
+        }
+
+        return blocks;
+    }
+
+    /// <summary>
+    /// Rents 256 MiB of blocks, which it holds, and leaves behind 128 MiB that lived at the last full collection and died
+    /// since. Its locals are gone once it returns, as those of the test itself are not in code that is not optimised.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void Work()
+    {
+        _rented = Rent(8);
+        byte[][] arrays = new byte[128][];
         for (int i = 0; i < arrays.Length; i++)
         {
             arrays[i] = new byte[Mebibyte];
         }
 
         GC.Collect();
+        GC.WaitForPendingFinalizers();
         GC.KeepAlive(arrays);
+    }
+
+    /// <summary>Gives the blocks back to the pool, which keeps them.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void End()
+    {
+        foreach (BlockOwner block in _rented)
+        {
+            block.Release();
+        }
+
+        _rented = [];
     }
 
     /// <summary>
@@ -84,14 +125,9 @@ public sealed class HeapAtRestTests
     [Fact]
     public void TheCollectionHandsBackWhatThePoolLetGo()
     {
-        const int Each = 32 << 20;
-        BlockOwner[] blocks = new BlockOwner[8];
-        for (int i = 0; i < blocks.Length; i++)
-        {
-            blocks[i] = MemoryAccount.Pool.Rent(TestAccount.Shared, Each, 64);
-            blocks[i].WritableSpan.Fill(1);
-        }
-
+        // A collection sees the blocks live, and nothing reads it before they are let go: they count as let go since it.
+        BlockOwner[] blocks = Rent(8);
+        GC.Collect();
         foreach (BlockOwner block in blocks)
         {
             block.Release();

@@ -1162,6 +1162,9 @@ public sealed class QueryMemoryBudget
             return;
         }
 
+        // A full collection done and not read yet drops what was let go before it: read now, it keeps these bytes.
+        Observe();
+
         // Out of what the rest read in the heap, as it lived at the last full collection and as it grew since: taken from the
         // first alone, the bytes the uncertain part held stayed counted there as well as let go, and the budget read 1.2 GB
         // let go beside 726 MB uncertain in a heap of 1.5 GiB, and refused a job everything (2026-11-16).
@@ -1213,10 +1216,14 @@ public sealed class QueryMemoryBudget
     /// tells apart. Before the first full collection, it is all the process knows. It counts with the
     /// rest, and as what a collection may give back (<see cref="Collect"/>).
     /// </remarks>
-    private void Observe()
+    /// <param name="ended">
+    /// Whether a background collection ended that a reading made while it ran could not tell, and that no count tells: read
+    /// then whatever the counts say.
+    /// </param>
+    private void Observe(bool ended = false)
     {
         Rest seen = Volatile.Read(ref _rest);
-        if (GC.CollectionCount(2) == seen.Collections && GC.CollectionCount(0) == seen.Ephemeral)
+        if (!ended && GC.CollectionCount(2) == seen.Collections && GC.CollectionCount(0) == seen.Ephemeral)
         {
             return;
         }
@@ -1226,7 +1233,7 @@ public sealed class QueryMemoryBudget
             Rest rest = Volatile.Read(ref _rest);
             int full = GC.CollectionCount(2);
             int any = GC.CollectionCount(0);
-            if (full == rest.Collections && any == rest.Ephemeral)
+            if (!ended && full == rest.Collections && any == rest.Ephemeral)
             {
                 return;
             }
@@ -1416,7 +1423,7 @@ public sealed class QueryMemoryBudget
     /// </summary>
     internal (long Live, long Spare) HeapNow()
     {
-        Observe();
+        Observe(ended: GC.GetGCMemoryInfo(GCKind.Background).Index > Volatile.Read(ref _rest).FullIndex);
         GCMemoryInfo info = GC.GetGCMemoryInfo();
         long live = Math.Max(0, GC.GetTotalMemory(forceFullCollection: false) - Volatile.Read(ref _pending));
         return (live, Math.Max(0, info.TotalCommittedBytes - live - PinnedFree(info)));
