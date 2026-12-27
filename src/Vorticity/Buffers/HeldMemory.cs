@@ -67,7 +67,8 @@ internal interface IHeldMemory
 /// It lets go three ways. After each collection of the oldest generation, the pool lets go of what no rent took since
 /// the one before: under pressure the collector runs more often, and the pool empties faster. At each turn of a slow
 /// timer, every holder does the same, caches included: an idle process neither allocates nor collects, and its kept
-/// memory goes down to its floors within two turns. And when a reservation needs room, or the machine's memory load is
+/// memory goes down to its floors within two turns, then leaves the process with a collection asked for at the next
+/// (<see cref="HeapAtRest"/>). And when a reservation needs room, or the machine's memory load is
 /// high at a collection, everything above the floors goes, in the order of the kinds.
 /// </para>
 /// </remarks>
@@ -263,7 +264,7 @@ internal static class HeldMemory
             Timer timer;
             using (ExecutionContext.SuppressFlow())
             {
-                timer = new Timer(static _ => LetGoUnused(collection: false), null, RestTickMilliseconds, RestTickMilliseconds);
+                timer = new Timer(static _ => Turn(), null, RestTickMilliseconds, RestTickMilliseconds);
             }
 
             Sweeper sweeper = new Sweeper(timer);
@@ -281,6 +282,13 @@ internal static class HeldMemory
             }
 
             LetGoUnused(collection: true);
+        }
+
+        /// <summary>A turn of the slow timer: what nothing used let go of, then the heap of a process at rest collected.</summary>
+        private static void Turn()
+        {
+            LetGoUnused(collection: false);
+            HeapAtRest.Turn();
         }
     }
 }

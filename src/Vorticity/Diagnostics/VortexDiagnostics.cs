@@ -210,7 +210,7 @@ internal static class VortexTelemetry
         "vortex.memory.slabs_made", static () => Buffers.Slabs.Slab.Made, "{slab}", "Slabs the library took from the collector since the process started.");
 
     private static readonly ObservableCounter<long> CollectionsAsked = Meter.CreateObservableCounter(
-        "vortex.memory.collections_asked", static () => QueryMemoryBudget.CollectionsAsked, "{collection}", "Full collections the library asked for to give its work room.");
+        "vortex.memory.collections_asked", static () => QueryMemoryBudget.CollectionsAsked, "{collection}", "Full collections the library asked for: to give its work room, or to hand back the heap of a process at rest.");
 
     private static readonly ObservableCounter<long> Refusals = Meter.CreateObservableCounter(
         "vortex.memory.refusals", static () => QueryMemoryBudget.Refusals, "{reservation}", "Reservations refused to the work: a query failed, or a job's step gave way.");

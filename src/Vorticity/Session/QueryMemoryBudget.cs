@@ -609,7 +609,7 @@ public sealed class QueryMemoryBudget
     private static long s_collectionsFutile;
     private static long s_refusals;
 
-    /// <summary>The full collections the process's budget asked for since the process started.</summary>
+    /// <summary>The full collections the process's budget asked for since the process started, for the work's room or at rest.</summary>
     internal static long CollectionsAsked => Interlocked.Read(ref s_collectionsAsked);
 
     /// <summary>Of <see cref="CollectionsAsked"/>, those after which the collector still kept a sixteenth of the ceiling it could give back.</summary>
@@ -1374,6 +1374,41 @@ public sealed class QueryMemoryBudget
         }
 
         return Available();
+    }
+
+    /// <summary>
+    /// The process's own: what lives in the heap now as far as it knows, what the queries and the memory kept let go since the
+    /// last full collection left out, and what the collector holds committed past that, but for the holes of the pinned heap.
+    /// </summary>
+    internal (long Live, long Spare) HeapNow()
+    {
+        Observe();
+        GCMemoryInfo info = GC.GetGCMemoryInfo();
+        long live = Math.Max(0, GC.GetTotalMemory(forceFullCollection: false) - Volatile.Read(ref _pending));
+        return (live, Math.Max(0, info.TotalCommittedBytes - live - PinnedFree(info)));
+    }
+
+    /// <summary>
+    /// The full collection that hands back what the heap of a process at rest holds for nothing (<see cref="HeapAtRest"/>);
+    /// none when one is under way for a reservation, which does the same.
+    /// </summary>
+    internal void CollectAtRest()
+    {
+        if (!_collecting.TryEnter())
+        {
+            return;
+        }
+
+        try
+        {
+            Interlocked.Increment(ref s_collectionsAsked);
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            Observe();
+        }
+        finally
+        {
+            _collecting.Exit();
+        }
     }
 
     private bool TryAdd(ref long reserved, long bytes, long ceiling, bool raise = true)

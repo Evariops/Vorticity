@@ -196,7 +196,7 @@ Three counters go with them, counted since the process started:
 | counter | what it counts |
 |---|---|
 | `vortex.memory.slabs_made` | the slabs the library took from the collector, whose rate says how often it asks the pinned heap for memory |
-| `vortex.memory.collections_asked` | the full collections the library asked for to give its work room |
+| `vortex.memory.collections_asked` | the full collections the library asked for: to give its work room, or to hand back the heap of a process at rest |
 | `vortex.memory.refusals` | the reservations refused to the work, a query failed or a job's step given way |
 
 `VortexDiagnostics.GetMemoryReport()` returns the same numbers at one instant, for a log line or a health page, with no listener. A handle's caches count from the moment it opens and leave the count when it is disposed. Each number is read on its own, so two of them can disagree by what moved between the reads.
