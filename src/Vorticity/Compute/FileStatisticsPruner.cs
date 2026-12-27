@@ -2,6 +2,7 @@ using System;
 using Vorticity.Expressions;
 using Vorticity.Scanning;
 using Vorticity.Types;
+using Vorticity.Types.Numerics;
 
 namespace Vorticity.Compute;
 
@@ -42,6 +43,32 @@ internal static class FileStatisticsPruner
         SummaryPruner pruner = new SummaryPruner(filter);
         return !pruner.ReadsColumns
             || pruner.MayMatch(ColumnSummaries.Of(file, pruner.Paths), file.RowCount);
+    }
+
+    /// <summary>
+    /// A statistic's scalar as the literal its column's comparisons take: <see cref="TryLiteral(ScalarValue, out FilterLiteral)"/>'s,
+    /// but for a decimal, whose scalar is its unscaled value as little-endian bytes, which order as a number and not bytewise
+    /// (<see cref="LiteralReader.Decimal"/>).
+    /// </summary>
+    /// <param name="value">The <c>min</c>, <c>max</c> or <c>sum</c> statistic.</param>
+    /// <param name="isDecimal">Whether the column is a decimal, through any extension over one.</param>
+    /// <param name="literal">Receives the literal.</param>
+    /// <returns>Whether the kind converts.</returns>
+    internal static bool TryLiteral(ScalarValue value, bool isDecimal, out FilterLiteral literal)
+    {
+        if (!isDecimal)
+        {
+            return TryLiteral(value, out literal);
+        }
+
+        literal = default;
+        if (value.Kind != ScalarValueKind.Bytes || value.AsBytes is not { Length: 1 or 2 or 4 or 8 or 16 or Int256.ByteCount } bytes)
+        {
+            return false;
+        }
+
+        literal = LiteralReader.Decimal(ComparisonKernels.Widen(bytes, bytes.Length, 0));
+        return true;
     }
 
     /// <summary>

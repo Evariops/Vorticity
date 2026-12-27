@@ -389,8 +389,10 @@ internal sealed class FileScanSource : ScanSource, IRowsCapability, IStatisticsC
         }
 
         FieldStatistics statistics = _file.Statistics[path[0]];
+        bool isDecimal = ColumnSummaries.IsDecimal(_file.DType.GetField(path[0]));
         return statistics.HasMin && statistics.HasMax
-            && FileStatisticsPruner.TryLiteral(statistics.Min, out min) && FileStatisticsPruner.TryLiteral(statistics.Max, out max);
+            && FileStatisticsPruner.TryLiteral(statistics.Min, isDecimal, out min)
+            && FileStatisticsPruner.TryLiteral(statistics.Max, isDecimal, out max);
     }
 
     public long RowBound => _file.RowCount;

@@ -9,7 +9,7 @@ internal enum BoundDomain : byte
     /// <summary>The column has no scalar bound a zone map can carry.</summary>
     None = 0,
 
-    /// <summary>Signed integers, widened to <see cref="long"/>.</summary>
+    /// <summary>Signed integers, and the unscaled values of decimals, widened to <see cref="long"/>.</summary>
     Signed = 1,
 
     /// <summary>Unsigned integers, widened to <see cref="ulong"/>.</summary>
@@ -17,6 +17,12 @@ internal enum BoundDomain : byte
 
     /// <summary>Floats, widened to <see cref="double"/>, NaN excluded.</summary>
     Float = 3,
+
+    /// <summary>
+    /// Decimals one of whose values does not fit <see cref="long"/>, where their bounds are kept: the block has values and no
+    /// bound, whatever its other values.
+    /// </summary>
+    Wide = 4,
 }
 
 /// <summary>One block's summary: the bounds a reader prunes with, plus its null count.</summary>
@@ -451,6 +457,11 @@ internal struct BlockStats
             DeltaKnown = true;
         }
 
+        if (other.Domain == BoundDomain.Wide)
+        {
+            LoseBounds();
+        }
+
         if (!other.HasBounds)
         {
             return;
@@ -512,6 +523,13 @@ internal struct BlockStats
     /// <summary>Marks the seam as no step: a null before the block, or a difference too wide.</summary>
     internal void BreakLeading() => LeadingBroken = true;
 
+    /// <summary>A value past <see cref="long"/> is among the rows, so no pair of bounds holds them all, now or later.</summary>
+    internal void LoseBounds()
+    {
+        Domain = BoundDomain.Wide;
+        HasBounds = false;
+    }
+
     /// <summary>Folds one signed bound pair in, widening to the accumulator's domain.</summary>
     /// <param name="min">The smallest value the caller saw.</param>
     /// <param name="max">The largest.</param>
@@ -519,6 +537,11 @@ internal struct BlockStats
     {
         if (!HasBounds)
         {
+            if (Domain == BoundDomain.Wide)
+            {
+                return;
+            }
+
             Domain = BoundDomain.Signed;
             HasBounds = true;
             _minBits = unchecked((ulong)min);

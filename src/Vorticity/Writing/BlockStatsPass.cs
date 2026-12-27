@@ -242,8 +242,13 @@ internal static partial class BlockStatsPass
             }
 
             case CanonicalKind.Decimal:
-                // No bounds: a decimal's comparison domain is not one these kernels cover. Its rows
-                // still compare byte for byte, which is all run-end needs.
+                stats.IsSummarizable = true;
+                if (valid > 0)
+                {
+                    DecimalBounds(node.Values.Span, DecimalStorage.ByteWidth(node.Storage), in mask, start, count, ref stats);
+                }
+
+                // Its rows compare byte for byte, which is all run-end needs.
                 FixedRuns(
                     node.Values.Span, DecimalStorage.ByteWidth(node.Storage), in mask, start, count,
                     startsBlock, ref stats, previous);
@@ -1922,6 +1927,107 @@ internal static partial class BlockStatsPass
 
         ulong bits = ElementUnsigned(element, ptype);
         stats.MergeUnsigned(bits, bits);
+    }
+
+    /// <summary>
+    /// The bounds of a range of decimals, their unscaled values: those of an integer of its width up to eight bytes, those of
+    /// the low words of a wider one while its high ones only extend their sign.
+    /// </summary>
+    private static void DecimalBounds(
+        ReadOnlySpan<byte> values, int width, in ValidityMask mask, int start, int count, ref BlockStats stats)
+    {
+        values = values.Slice(start * width, count * width);
+        switch (width)
+        {
+            case 1:
+                IntegerBounds(MemoryMarshal.Cast<byte, sbyte>(values), in mask, start, ref stats);
+                return;
+            case 2:
+                IntegerBounds(MemoryMarshal.Cast<byte, short>(values), in mask, start, ref stats);
+                return;
+            case 4:
+                IntegerBounds(MemoryMarshal.Cast<byte, int>(values), in mask, start, ref stats);
+                return;
+            case 8:
+                IntegerBounds(MemoryMarshal.Cast<byte, long>(values), in mask, start, ref stats);
+                return;
+            default:
+                WideBounds(MemoryMarshal.Cast<byte, long>(values), width / sizeof(long), in mask, start, ref stats);
+                return;
+        }
+    }
+
+    private static void IntegerBounds<T>(ReadOnlySpan<T> values, in ValidityMask mask, int start, ref BlockStats stats)
+        where T : unmanaged, IBinaryInteger<T>, IMinMaxValue<T>
+    {
+        T min;
+        T max;
+        if (mask.AllValid)
+        {
+            Bounds(values, out min, out max);
+        }
+        else if (!MaskedBounds(values, in mask, start, out min, out max))
+        {
+            return;
+        }
+
+        stats.MergeSigned(long.CreateTruncating(min), long.CreateTruncating(max));
+    }
+
+    /// <summary>The same over values of <paramref name="words"/> little-endian words, the bytes of a null read by none.</summary>
+    private static void WideBounds(ReadOnlySpan<long> values, int words, in ValidityMask mask, int start, ref BlockStats stats)
+    {
+        long min = long.MaxValue;
+        long max = long.MinValue;
+        long past = 0;
+        bool allValid = mask.AllValid;
+        int row = 0;
+        if (allValid && words == 2 && Vector256.IsHardwareAccelerated && values.Length >= Vector256<long>.Count)
+        {
+            // Two values a vector, each its low word then its high one, which extends the low one's sign or passes 64 bits.
+            Vector256<long> least = Vector256.Create(long.MaxValue);
+            Vector256<long> most = Vector256.Create(long.MinValue);
+            Vector256<long> wide = Vector256<long>.Zero;
+            ref long first = ref MemoryMarshal.GetReference(values);
+            for (; (row * 2) + Vector256<long>.Count <= values.Length; row += 2)
+            {
+                Vector256<long> pair = Vector256.LoadUnsafe(ref first, (nuint)(row * 2));
+                Vector256<long> lows = Vector256.Shuffle(pair, Vector256.Create(0L, 0L, 2L, 2L));
+                wide |= pair ^ Vector256.ShiftRightArithmetic(lows, 63);
+                least = Vector256.Min(least, lows);
+                most = Vector256.Max(most, lows);
+            }
+
+            past = wide.GetElement(1) | wide.GetElement(3);
+            min = Math.Min(least.GetElement(0), least.GetElement(2));
+            max = Math.Max(most.GetElement(0), most.GetElement(2));
+        }
+
+        for (; row * words < values.Length; row++)
+        {
+            if (!allValid && !mask.IsValid(start + row))
+            {
+                continue;
+            }
+
+            ReadOnlySpan<long> value = values.Slice(row * words, words);
+            long low = value[0];
+            for (int word = 1; word < value.Length; word++)
+            {
+                past |= value[word] ^ (low >> 63);
+            }
+
+            min = Math.Min(min, low);
+            max = Math.Max(max, low);
+        }
+
+        if (past != 0)
+        {
+            stats.LoseBounds();
+            return;
+        }
+
+        stats.MergeSigned(min, max);
     }
 
     /// <summary>Dispatches on the physical type once, then runs a monomorphic loop.</summary>
