@@ -295,6 +295,53 @@ public sealed partial class GroupRoundTripTests
         }
     }
 
+    // A source that answers at once, a local store's copies, has no latency to hide, and its reads are a core's work: a scan
+    // of rows of one lane makes them beside its consumer, which takes its first batch while the second split is read, and two
+    // splits ahead of it at most, where it reaches sixteen over a source that answers later.
+    [Fact]
+    public async Task AScanOfRowsReadsWhatAnswersAtOnceBesideItsConsumer()
+    {
+        string path = await WriteAsync();
+        try
+        {
+            using ManualResetEventSlim taken = new ManualResetEventSlim();
+            await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = 1);
+            CopyingSource source = new CopyingSource(MemoryMappedSegmentSource.Open(path), taken);
+            await using (VortexFile file = await VortexFile.OpenAsync(source, new VortexOpenOptions { LeaveSourceOpen = true }, Ct))
+            {
+                file.Session = session;
+
+                // A first scan tells which read is the first split's, the lowest of the file; the second holds one that is not.
+                foreach (bool holds in new[] { false, true })
+                {
+                    source.Begin(holds);
+                    int batches = 0;
+                    int furthest = 0;
+                    await foreach (RecordBatch batch in file.Scan<Row>().ToBatchesAsync(Ct))
+                    {
+                        using (batch)
+                        {
+                            batches++;
+                            furthest = Math.Max(furthest, source.Reads - batches);
+                            taken.Set();
+                        }
+                    }
+
+                    Assert.True(batches > 16, $"{batches} batches");
+                    Assert.InRange(furthest, 1, 2);
+                }
+
+                Assert.True(source.Overlapped, "The consumer took no batch while a split past the first was read.");
+            }
+
+            await source.DisposeAsync();
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
     // The reads a lane has in flight over a source that copies them, positional reads here, are reserved
     // with its working memory when it is admitted: its share of the pass's splits ahead, four each of four
     // lanes, each the largest of the layout. Over a mapping, a read is a view, and nothing more is reserved.
@@ -437,6 +484,70 @@ public sealed partial class GroupRoundTripTests
         }
 
         return path;
+    }
+
+    /// <summary>
+    /// A source that answers at once and costs the thread that asks a millisecond, and that holds a read past the first
+    /// split's, once told which that is, until <paramref name="taken"/> says that the consumer has a batch.
+    /// </summary>
+    private sealed class CopyingSource(ISegmentReader inner, ManualResetEventSlim taken) : ISegmentReader
+    {
+        private readonly ManualResetEventSlim _never = new ManualResetEventSlim();
+        private bool _began;
+        private int _reads;
+        private long _first = long.MaxValue;
+        private int _holds;
+
+        /// <summary>The reads of the scan under way.</summary>
+        internal int Reads => Volatile.Read(ref _reads);
+
+        /// <summary>Whether the consumer took a batch while the read held ran.</summary>
+        internal bool Overlapped { get; private set; }
+
+        /// <summary>Counts the reads of a scan about to start, and with <paramref name="holds"/> holds one of them.</summary>
+        internal void Begin(bool holds)
+        {
+            taken.Reset();
+            _began = true;
+            _reads = 0;
+            _holds = holds ? 1 : 0;
+        }
+
+        public ValueTask<long> GetLengthAsync(CancellationToken cancellationToken) => inner.GetLengthAsync(cancellationToken);
+
+        public ValueTask<SegmentOwner> ReadAsync(SegmentSpec spec, CancellationToken cancellationToken) => inner.ReadAsync(spec, cancellationToken);
+
+        public ValueTask<SegmentOwner> ReadRangeAsync(long offset, int length, int alignment, CancellationToken cancellationToken) =>
+            inner.ReadRangeAsync(offset, length, alignment, cancellationToken);
+
+        public ValueTask ReadManyAsync(SegmentRequestSet requests, CancellationToken cancellationToken)
+        {
+            if (_began)
+            {
+                Interlocked.Increment(ref _reads);
+                long lowest = long.MaxValue;
+                for (int slot = 0; slot < requests.Count; slot++)
+                {
+                    lowest = Math.Min(lowest, (long)requests.GetSpec(slot).Offset);
+                }
+
+                if (Interlocked.Exchange(ref _first, Math.Min(Volatile.Read(ref _first), lowest)) < lowest
+                    && Interlocked.Exchange(ref _holds, 0) == 1)
+                {
+                    Overlapped = taken.Wait(TimeSpan.FromSeconds(10), cancellationToken);
+                }
+
+                _never.Wait(1, cancellationToken);
+            }
+
+            return inner.ReadManyAsync(requests, cancellationToken);
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            _never.Dispose();
+            return inner.DisposeAsync();
+        }
     }
 
     /// <summary>
