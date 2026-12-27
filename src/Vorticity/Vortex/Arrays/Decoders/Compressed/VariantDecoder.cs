@@ -676,7 +676,7 @@ internal static class ShreddedTree
         int typed = Typed(arena, types, shredded, depth: 1, out DType typedType);
         group = types.Struct(
             ["metadata", "value", "typed_value"],
-            [arena.GetNode(metadata).DType, arena.GetNode(value).DType, typedType],
+            [DTypeImport.Into(types, arena.GetNode(metadata).DType), DTypeImport.Into(types, arena.GetNode(value).DType), typedType],
             variant.Nullability);
         Span<int> fields = [metadata, value, typed];
         return arena.AddStruct(group, storage.Length, storage.Validity, fields);
@@ -691,7 +691,7 @@ internal static class ShreddedTree
         {
             VariantStorage.Require(n, n.Length, Id);
             int value = n.GetFieldIndex(1);
-            group = types.Struct(["value"], [arena.GetNode(value).DType], Nullability.Nullable);
+            group = types.Struct(["value"], [DTypeImport.Into(types, arena.GetNode(value).DType)], Nullability.Nullable);
             return arena.AddStruct(group, n.Length, n.Validity, [value]);
         }
 
@@ -747,7 +747,8 @@ internal static class ShreddedTree
             }
 
             default:
-                typed = n.DType;
+                // Imported, not taken as it is: a child decoded once for every lane of a scan wears the type of the lane that did.
+                typed = DTypeImport.Into(types, n.DType);
                 return node;
         }
     }
