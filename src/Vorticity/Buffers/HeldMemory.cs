@@ -101,7 +101,7 @@ internal static class HeldMemory
 
     /// <summary>
     /// Gives back up to <paramref name="bytes"/> of the memory kept above its floors, kind after kind in the order of
-    /// <see cref="KeptKind"/>: the bytes let go, which the next collection takes. The blocks a cache lets go return to the
+    /// <see cref="KeptKind"/>: the bytes let go, which the next collection takes. The blocks a holder lets go return to the
     /// pool, which would keep them: they go too.
     /// </summary>
     internal static long GiveBack(long bytes)
@@ -123,12 +123,17 @@ internal static class HeldMemory
             cachesGave |= kind != KeptKind.Blocks && given > before;
         }
 
-        if (cachesGave)
+        // A cache counts what it lets go, whose blocks are not counted again. The contexts and the arenas kept for the next
+        // scan count nothing of theirs: asked after the pool, they left it 6 MB for a reservation that lacked them.
+        if (cachesGave || given < bytes)
         {
+            long blocks = 0;
             foreach (KeyValuePair<IHeldMemory, object?> pair in Holders)
             {
-                pair.Key.GiveBack(KeptKind.Blocks, long.MaxValue);
+                blocks += pair.Key.GiveBack(KeptKind.Blocks, long.MaxValue);
             }
+
+            given += cachesGave ? 0 : blocks;
         }
 
         return given;
