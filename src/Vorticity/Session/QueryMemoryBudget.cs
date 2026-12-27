@@ -1426,7 +1426,15 @@ public sealed class QueryMemoryBudget
     /// The full collection that hands back what the heap of a process at rest holds for nothing (<see cref="HeapAtRest"/>);
     /// none when one is under way for a reservation, which does the same.
     /// </summary>
-    internal void CollectAtRest()
+    internal void CollectAtRest() => CollectUnlessUnderWay(GCCollectionMode.Aggressive, blocking: true);
+
+    /// <summary>
+    /// The full collection in the background that tells what lives in the heap of a process that came to rest
+    /// (<see cref="HeapAtRest"/>), read once it is done; none when one is under way for a reservation, which tells it too.
+    /// </summary>
+    internal void CollectToKnow() => CollectUnlessUnderWay(GCCollectionMode.Forced, blocking: false);
+
+    private void CollectUnlessUnderWay(GCCollectionMode mode, bool blocking)
     {
         if (!_collecting.TryEnter())
         {
@@ -1436,7 +1444,7 @@ public sealed class QueryMemoryBudget
         try
         {
             Interlocked.Increment(ref s_collectionsAsked);
-            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            GC.Collect(GC.MaxGeneration, mode, blocking, compacting: blocking);
             Observe();
         }
         finally

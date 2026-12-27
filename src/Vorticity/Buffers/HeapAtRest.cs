@@ -11,8 +11,13 @@ namespace Vorticity.Buffers;
 /// A server of a day of traces, asked 160 questions by two users, held 598 MB resident a minute after the last one, of which
 /// 37 MB lived; one collection paused it 19 ms and left it 140 MB (2026-12-27). A background collection left 526 MB: only one
 /// that compacts aggressively hands the collector's free regions back. So one is asked for, at a turn of the registry's slow
-/// timer, of a process whose pause nobody waits on: that allocated little since the turn before, ran no full collection in it,
-/// and holds more for nothing than what lives, which is what the pause is made of.
+/// timer, of a process whose pause nobody waits on: that allocated little since the turn before, and holds more for nothing
+/// than what lives, which is what the pause is made of.
+/// <para>
+/// What lives is known once a full collection has run since the process came to rest: until then what died since the one
+/// before counts as living, 384 MB of the 476 a server held after its last question, and the process was left at 503 MB
+/// (2026-12-27). A process that comes to rest is asked for a background one first, which pauses it next to nothing.
+/// </para>
 /// </remarks>
 internal static class HeapAtRest
 {
@@ -31,6 +36,9 @@ internal static class HeapAtRest
     private static int s_collections = -1;
     private static long s_left;
 
+    // Whether a full collection has run since the process came to rest.
+    private static bool s_known;
+
     /// <summary>A turn of the slow timer, after the registry's: asks for the collection when the process is at rest and holds enough for nothing.</summary>
     internal static void Turn()
     {
@@ -40,15 +48,30 @@ internal static class HeapAtRest
         long since = allocated - s_allocated;
         s_allocated = allocated;
         s_collections = collections;
+        s_known = since <= RestingBytes && (s_known || collected);
 
         // A host that asked the collector to stay out of its way keeps it so.
-        if (GCSettings.LatencyMode is not (GCLatencyMode.Interactive or GCLatencyMode.Batch))
+        GCLatencyMode mode = GCSettings.LatencyMode;
+        if (since > RestingBytes || mode is not (GCLatencyMode.Interactive or GCLatencyMode.Batch))
         {
             return;
         }
 
         (long live, long spare) = QueryMemoryBudget.Process.HeapNow();
-        if (!Asks(since, collected, live, spare, s_left))
+
+        // A collector that runs none in the background would pause the process for as long as it takes to learn: what it
+        // holds is taken as it tells it.
+        if (!s_known && mode == GCLatencyMode.Interactive)
+        {
+            if (live + spare >= LeastSpareBytes)
+            {
+                QueryMemoryBudget.Process.CollectToKnow();
+            }
+
+            return;
+        }
+
+        if (!Asks(live, spare, s_left))
         {
             return;
         }
@@ -58,12 +81,10 @@ internal static class HeapAtRest
         s_left = QueryMemoryBudget.Process.HeapNow().Spare;
     }
 
-    /// <summary>Whether a collection is asked for.</summary>
-    /// <param name="allocated">The bytes allocated since the turn before.</param>
-    /// <param name="collected">Whether a full collection ran since the turn before.</param>
+    /// <summary>Whether the collection is asked for of a process at rest.</summary>
     /// <param name="live">The bytes that live, as far as the process knows.</param>
     /// <param name="spare">The bytes committed past them, but for the holes of the pinned heap, which no collection gives back.</param>
     /// <param name="left">What the collection asked last left of them.</param>
-    internal static bool Asks(long allocated, bool collected, long live, long spare, long left) =>
-        !collected && allocated <= RestingBytes && live <= MostLiveBytes && spare >= live && spare - left >= LeastSpareBytes;
+    internal static bool Asks(long live, long spare, long left) =>
+        live <= MostLiveBytes && spare >= live && spare - left >= LeastSpareBytes;
 }
