@@ -1410,8 +1410,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
 
         /// <summary>
         /// Whether the scan's rows go to its consumer: its reads in flight then grow as it takes batches
-        /// (<see cref="ReadAheadPool.Reached"/>), and a lane whose batch it is done with keeps none of its blocks, which the
-        /// lanes of the other splits would each hold as many of.
+        /// (<see cref="ReadAheadPool.Reached"/>).
         /// </summary>
         internal bool ForRows { get; }
 
@@ -4025,11 +4024,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         }
         else if (Ahead is { } ahead)
         {
-            if (ahead.ForRows)
-            {
-                lane.Context.Canonical.Reset();
-            }
-
+            lane.Context.Canonical.Reset();
             ahead.Free(lane);
         }
     }
