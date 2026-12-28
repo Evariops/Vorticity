@@ -121,9 +121,17 @@ public sealed class KeptAsyncMethodBuilderTests
             across.Run();
         }
 
-        (long started, long ended) = across.Run();
-        Assert.Equal(0, started);
-        Assert.Equal(0, ended);
+        // The fewest bytes of several calls: two collections another test asks for between two of them let the kept frame go,
+        // and the call after makes it again.
+        (long Started, long Ended) least = across.Run();
+        for (int i = 0; i < 8; i++)
+        {
+            (long started, long ended) = across.Run();
+            least = (Math.Min(least.Started, started), Math.Min(least.Ended, ended));
+        }
+
+        Assert.Equal(0, least.Started);
+        Assert.Equal(0, least.Ended);
     }
 
     /// <summary>

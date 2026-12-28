@@ -117,6 +117,92 @@ public sealed partial class DatasetSetTests
     }
 
     /// <summary>
+    /// The rows a filter keeps, or those asked by their places, are looked for in the second dataset while the first waits for
+    /// its own: stores that answer the first read of an object of one once an object of the other is asked serve the set, and
+    /// its rows come in its order.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TheNextDatasetIsLookedInWhileTheFirstWaits(bool filtered)
+    {
+        await using Fixture data = await Fixture.CreateAsync();
+        await using VortexSession session = VortexSession.Create(static options => options.MaxDegreeOfParallelism = 4);
+        TaskCompletionSource[] asked = [Signal(), Signal()];
+        await using VortexDataset first = await VortexDataset.OpenAsync(new Watched(data.Stores[1], () => MeetAsync(0)), new DatasetOptions { Session = session }, Ct);
+        await using VortexDataset second = await VortexDataset.OpenAsync(new Watched(data.Stores[2], () => MeetAsync(1)), new DatasetOptions { Session = session }, Ct);
+        long edge = FirstObjects * (long)PerObject;
+        Scan<Request> Asked(Scan<Request> scan) => filtered ? scan.Where(r => r.User == "user-17") : scan.Rows([17, edge - 1, edge + 17]);
+        List<Request> set = await Asked(new VortexDatasetSet(first, second).Scan<Request>()).ToRecordsAsync(Ct).ToListAsync(Ct);
+        Assert.Equal(await Asked(data.Whole.Scan<Request>()).ToRecordsAsync(Ct).ToListAsync(Ct), set);
+
+        static TaskCompletionSource Signal() => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        Task MeetAsync(int store)
+        {
+            asked[store].TrySetResult();
+            return asked[1 - store].Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        }
+    }
+
+    /// <summary>
+    /// A dataset whose reads fail fails the scan of the set when the scan comes to it, past every row of the one before; a scan
+    /// that stops in the first never learns of it. On one lane it is not asked before its turn.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task ADatasetThatFailsFailsTheScanAtItsTurn(int degree)
+    {
+        await using Fixture data = await Fixture.CreateAsync();
+        await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = degree);
+        int reads = 0;
+        await using VortexDataset first = await VortexDataset.OpenAsync(new Watched(data.Stores[1], static () => Task.CompletedTask), new DatasetOptions { Session = session }, Ct);
+        await using VortexDataset second = await VortexDataset.OpenAsync(new Watched(data.Stores[2], Fail), new DatasetOptions { Session = session }, Ct);
+        VortexDatasetSet set = new VortexDatasetSet(first, second);
+        await foreach (Request _ in set.Scan<Request>().Where(static r => r.Bytes > 0L).ToRecordsAsync(Ct))
+        {
+            break;
+        }
+
+        Assert.True(degree > 1 || reads == 0, $"{reads} reads of the second dataset on one lane");
+        List<Request> read = [];
+        InvalidOperationException failure = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        {
+            await foreach (Request row in set.Scan<Request>().Where(static r => r.Bytes > 0L).ToRecordsAsync(Ct))
+            {
+                read.Add(row);
+            }
+        });
+        Assert.Contains("the second dataset's store", failure.Message, StringComparison.Ordinal);
+        Assert.Equal(await data.First.Scan<Request>().Where(static r => r.Bytes > 0L).ToRecordsAsync(Ct).ToListAsync(Ct), read);
+
+        Task Fail()
+        {
+            Interlocked.Increment(ref reads);
+            throw new InvalidOperationException("the second dataset's store is down");
+        }
+    }
+
+    /// <summary>A store that runs <paramref name="reading"/> before each read of an object of rows.</summary>
+    private sealed class Watched(IObjectStore inner, Func<Task> reading) : ForwardingStore(inner)
+    {
+        public override async ValueTask<ObjectRead> ReadAsync(string key, long offset, Memory<byte> destination, string? ifToken, CancellationToken cancellationToken)
+        {
+            await BeforeAsync(key);
+            return await base.ReadAsync(key, offset, destination, ifToken, cancellationToken);
+        }
+
+        public override async ValueTask<ObjectRead> ReadTailAsync(string key, Memory<byte> destination, CancellationToken cancellationToken)
+        {
+            await BeforeAsync(key);
+            return await base.ReadTailAsync(key, destination, cancellationToken);
+        }
+
+        private Task BeforeAsync(string key) => key.StartsWith("data/", StringComparison.Ordinal) ? reading() : Task.CompletedTask;
+    }
+
+    /// <summary>
     /// The rows in the order of the column the datasets are sorted by, up and down, over a window that cuts both and over
     /// one that lies in the second alone: each dataset orders its own rows, and the set merges them.
     /// </summary>
@@ -649,6 +735,8 @@ public sealed partial class DatasetSetTests
     private sealed class Fixture : IAsyncDisposable
     {
         private readonly MemoryObjectStore[] _stores = [new MemoryObjectStore(), new MemoryObjectStore(), new MemoryObjectStore()];
+
+        internal IReadOnlyList<MemoryObjectStore> Stores => _stores;
 
         internal VortexDataset Whole { get; private set; } = null!;
 

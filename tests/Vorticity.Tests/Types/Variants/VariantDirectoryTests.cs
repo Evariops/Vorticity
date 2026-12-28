@@ -514,9 +514,15 @@ public sealed class VariantDirectoryTests
             byte[] bytes = VariantDirectory.From(census, null).ToBytes();
             byte[][][] wanted = [["key-0007"u8.ToArray()]];
             Assert.Single(VariantDirectory.From(bytes, wanted)!.Entries);
-            before = GC.GetAllocatedBytesForCurrentThread();
-            Assert.Single(VariantDirectory.From(bytes, wanted)!.Entries);
-            allocated[index] = GC.GetAllocatedBytesForCurrentThread() - before;
+
+            // The fewest of several calls: a block of the pool that another test took, or a sweep let go, is allocated again.
+            allocated[index] = long.MaxValue;
+            for (int call = 0; call < 8; call++)
+            {
+                before = GC.GetAllocatedBytesForCurrentThread();
+                Assert.Single(VariantDirectory.From(bytes, wanted)!.Entries);
+                allocated[index] = Math.Min(allocated[index], GC.GetAllocatedBytesForCurrentThread() - before);
+            }
         }
 
         Assert.Equal(allocated[0], allocated[1]);

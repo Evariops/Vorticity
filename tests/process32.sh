@@ -38,8 +38,13 @@ large=(
   Aggregation.SpreadTurnTests
   Aggregation.WideKeyTableTests
   Dataset.DatasetGranuleReadsTests
+  Dataset.DatasetPrefixRunsTests
+  Dataset.DatasetTwoPhaseTests
+  Dataset.DatasetVariantGranulesTests
+  Dataset.DatasetWhereTests
   Dataset.JobReserveTests
   Dataset.JobScratchTests
+  Dataset.SpanReaderTests
   Types.Variants.ShreddedVariantBlockTests
 )
 engine=(Aggregation)
