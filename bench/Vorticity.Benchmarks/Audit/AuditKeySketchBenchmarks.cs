@@ -46,5 +46,5 @@ public class AuditKeySketchBenchmarks
 
     /// <summary>The keys sketched: a key.</summary>
     [Benchmark(OperationsPerInvoke = Keys)]
-    public double Sketch() => KeySketch.Of(_keys, memory: null).Estimate();
+    public double Sketch() => KeySketch.Of(_keys, memory: null)!.Estimate();
 }
