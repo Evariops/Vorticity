@@ -1,5 +1,8 @@
 using System;
 using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using Vorticity.Aggregating;
 using Vorticity.Buffers;
 
@@ -21,7 +24,9 @@ namespace Vorticity.Writing;
 /// </para>
 /// <para>
 /// A window spans <see cref="MostBuckets"/> buckets at most, values 2^64 apart; a value further from its entry's others is
-/// counted in a table apart, as is what passes a count of 32 bits. The blocks come from the pool at lengths of powers of
+/// counted in a table apart, as is what passes a count of 32 bits. The counts take a byte each until one passes it, then
+/// two, then four: the sketches of every measure of every column are counted in turn, batch after batch, more of them than
+/// the caches hold, and what a batch reads back of each is the narrower. The blocks come from the pool at lengths of powers of
 /// two, which the next object's counts take again, and go back when the counts are done.
 /// </para>
 /// </remarks>
@@ -49,8 +54,11 @@ internal sealed class EntrySketches(int bits) : IDisposable
     // Two windows an entry, its positive values' then its negative ones', and the counts they are windows of, one after the
     // other in the order they were made: a window that grows is made again past the others.
     private Block<Window> _windows;
-    private Block<uint> _dense;
+    private Block<byte> _dense;
     private int _denseUsed;
+
+    // The bytes of a count of the windows: 1, 2 or 4, as wide as the greatest asks for.
+    private int _width = 1;
 
     // The buckets out of their window's reach, a key a slot or Free, and their counts, half the slots full at most; the bits
     // of a slot's hash.
@@ -134,8 +142,29 @@ internal sealed class EntrySketches(int bits) : IDisposable
             Blocks.Resize(ref _windows, 2 * _zeros.Length);
         }
 
+        // The rows counted at the width the counts have, until one passes it: the rest at the next.
+        for (int done = 0; done < entries.Length;)
+        {
+            ReadOnlySpan<int> rows = entries[done..];
+            ReadOnlySpan<int> values = buckets.Slice(done, rows.Length);
+            done += _width switch
+            {
+                1 => Add<byte>(rows, values),
+                2 => Add<ushort>(rows, values),
+                _ => Add<uint>(rows, values),
+            };
+        }
+    }
+
+    /// <summary>
+    /// Counts the rows' values in windows of counts of <typeparamref name="T"/>: how many, every row's or those up to the
+    /// first whose count passed the type's greatest, which the counts were widened for.
+    /// </summary>
+    private int Add<T>(ReadOnlySpan<int> entries, ReadOnlySpan<int> buckets)
+        where T : unmanaged, IBinaryInteger<T>, IMinMaxValue<T>
+    {
         Span<Window> windows = _windows;
-        Span<uint> dense = _dense;
+        Span<T> dense = Counts<T>();
         for (int i = 0; i < entries.Length; i++)
         {
             // The sign spread over the word: the complement of a negative value's bucket, and its window past the positive one.
@@ -145,20 +174,131 @@ internal sealed class EntrySketches(int bits) : IDisposable
             uint at = (uint)((bucket ^ sign) - window.Base);
             if (at < (uint)window.Length)
             {
-                if (++dense[window.At + (int)at] == 0)
+                if (++dense[window.At + (int)at] == T.Zero)
                 {
-                    Count(Key(entries[i], sign, bucket ^ sign), 1L << 32);
+                    Pass<T>(entries[i], bucket, window.At + (int)at);
+                    if (typeof(T) != typeof(uint))
+                    {
+                        return i + 1;
+                    }
                 }
             }
             else if (bucket != NoValue)
             {
+                // A bucket new to its window, whose count is one: the counts stay as wide as they are.
                 Reach(entries[i], bucket);
-                dense = _dense;
+                dense = Counts<T>();
             }
+        }
+
+        return entries.Length;
+    }
+
+    /// <summary>
+    /// Counts whole the value whose count at <paramref name="at"/> passed the greatest <typeparamref name="T"/> and is nought:
+    /// in the counts made wider, or past 32 bits in the table apart.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void Pass<T>(int entry, int bucket, int at)
+        where T : unmanaged, IBinaryInteger<T>, IMinMaxValue<T>
+    {
+        if (typeof(T) == typeof(uint))
+        {
+            Count(Key(entry, bucket >> 31, bucket ^ (bucket >> 31)), 1L << 32);
+            return;
+        }
+
+        Widen();
+        Set(at, uint.CreateTruncating(T.MaxValue) + 1);
+    }
+
+    /// <summary>The windows' counts, each a <typeparamref name="T"/>, as wide as they are held.</summary>
+    private Span<T> Counts<T>()
+        where T : unmanaged => MemoryMarshal.Cast<byte, T>(_dense.AsSpan());
+
+    /// <summary>The count at <paramref name="at"/>.</summary>
+    private uint Get(int at) => _width switch
+    {
+        1 => _dense[at],
+        2 => Counts<ushort>()[at],
+        _ => Counts<uint>()[at],
+    };
+
+    /// <summary>Writes <paramref name="count"/> at <paramref name="at"/>, the counts widened until it fits them.</summary>
+    private void Set(int at, uint count)
+    {
+        while (_width < sizeof(uint) && count >> (8 * _width) != 0)
+        {
+            Widen();
+        }
+
+        switch (_width)
+        {
+            case 1:
+                _dense[at] = (byte)count;
+                break;
+            case 2:
+                Counts<ushort>()[at] = (ushort)count;
+                break;
+            default:
+                Counts<uint>()[at] = count;
+                break;
+        }
+    }
+
+    /// <summary>Makes every count twice as wide.</summary>
+    private void Widen()
+    {
+        Block<byte> narrow = _dense;
+        _dense = Blocks.RentCleared<byte>(checked(2 * narrow.Length));
+        if (_width == 1)
+        {
+            Widen(narrow.AsSpan(0, _denseUsed), Counts<ushort>());
+        }
+        else
+        {
+            Widen(MemoryMarshal.Cast<byte, ushort>(narrow.AsSpan())[.._denseUsed], Counts<uint>());
+        }
+
+        _width *= 2;
+        Blocks.Return(narrow);
+    }
+
+    private static void Widen(ReadOnlySpan<byte> from, Span<ushort> into)
+    {
+        int at = 0;
+        for (; Vector256.IsHardwareAccelerated && at <= from.Length - Vector256<byte>.Count; at += Vector256<byte>.Count)
+        {
+            (Vector256<ushort> lower, Vector256<ushort> upper) = Vector256.Widen(Vector256.Create(from[at..]));
+            lower.CopyTo(into[at..]);
+            upper.CopyTo(into[(at + Vector256<ushort>.Count)..]);
+        }
+
+        for (; at < from.Length; at++)
+        {
+            into[at] = from[at];
+        }
+    }
+
+    private static void Widen(ReadOnlySpan<ushort> from, Span<uint> into)
+    {
+        int at = 0;
+        for (; Vector256.IsHardwareAccelerated && at <= from.Length - Vector256<ushort>.Count; at += Vector256<ushort>.Count)
+        {
+            (Vector256<uint> lower, Vector256<uint> upper) = Vector256.Widen(Vector256.Create(from[at..]));
+            lower.CopyTo(into[at..]);
+            upper.CopyTo(into[(at + Vector256<uint>.Count)..]);
+        }
+
+        for (; at < from.Length; at++)
+        {
+            into[at] = from[at];
         }
     }
 
     /// <summary>Counts a value its entry's window does not hold: a zero, a NaN, or one the window grows for or that lies out of its reach.</summary>
+    /// <remarks>Never inlined, as <see cref="Pass{T}"/>: a loop over the rows that held them spilled its registers at every row.</remarks>
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private void Reach(int entry, int bucket)
     {
         ref long zeros = ref _zeros[entry];
@@ -183,14 +323,14 @@ internal sealed class EntrySketches(int bits) : IDisposable
             return;
         }
 
-        ref uint held = ref _dense[window.At + index - window.Base];
-        uint sum = held + count;
+        int at = window.At + index - window.Base;
+        uint sum = Get(at) + count;
         if (sum < count)
         {
             Count(Key(entry, sign, index), 1L << 32);
         }
 
-        held = sum;
+        Set(at, sum);
     }
 
     /// <summary>
@@ -207,16 +347,16 @@ internal sealed class EntrySketches(int bits) : IDisposable
         }
 
         int length = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(past - first, FirstBuckets));
-        if (_denseUsed + length > _dense.Length)
+        if ((long)(_denseUsed + length) * _width > _dense.Length)
         {
-            Blocks.Resize(ref _dense, Blocks.Grown(checked(_denseUsed + length), _dense.Length));
+            Blocks.Resize(ref _dense, Blocks.Grown(checked((_denseUsed + length) * _width), _dense.Length));
         }
 
         Window grown = new Window(_denseUsed, Math.Max(0, first - ((length - (past - first)) / 2)), length);
         _denseUsed += length;
         if (window.Length > 0)
         {
-            _dense.AsSpan(window.At, window.Length).CopyTo(_dense.AsSpan(grown.At + window.Base - grown.Base));
+            _dense.AsSpan(window.At * _width, window.Length * _width).CopyTo(_dense.AsSpan((grown.At + window.Base - grown.Base) * _width));
         }
 
         window = grown;
@@ -269,7 +409,7 @@ internal sealed class EntrySketches(int bits) : IDisposable
 
                 for (int at = 0; at < window.Length; at++)
                 {
-                    if (_dense[window.At + at] is uint count and > 0)
+                    if (Get(window.At + at) is uint count and > 0)
                     {
                         Add(to[entry], sign, window.Base + at, count);
                     }
@@ -307,7 +447,7 @@ internal sealed class EntrySketches(int bits) : IDisposable
             Window window = _windows[w];
             for (int at = 0; at < window.Length; at++)
             {
-                if (_dense[window.At + at] is uint count and > 0)
+                if (Get(window.At + at) is uint count and > 0)
                 {
                     Count(Key(w >> 1, -(w & 1), window.Base + at), count);
                 }
@@ -353,7 +493,15 @@ internal sealed class EntrySketches(int bits) : IDisposable
 
         if (_held == 0)
         {
-            return Windowed(_windows[(2 * entry) + 1], _windows[2 * entry], _zeros[entry] - 1);
+            Window negative = _windows[(2 * entry) + 1];
+            Window above = _windows[2 * entry];
+            long zeros = _zeros[entry] - 1;
+            return _width switch
+            {
+                1 => Windowed<byte>(negative, above, zeros),
+                2 => Windowed<ushort>(negative, above, zeros),
+                _ => Windowed<uint>(negative, above, zeros),
+            };
         }
 
         int from = _starts[entry];
@@ -371,12 +519,13 @@ internal sealed class EntrySketches(int bits) : IDisposable
     }
 
     /// <summary>The bytes of the sketch of an entry whose every bucket lies in its windows.</summary>
-    private byte[] Windowed(Window negative, Window positive, long zeros)
+    private byte[] Windowed<T>(Window negative, Window positive, long zeros)
+        where T : unmanaged, IBinaryInteger<T>
     {
-        ReadOnlySpan<uint> below = _dense.AsSpan(negative.At, negative.Length);
-        ReadOnlySpan<uint> above = _dense.AsSpan(positive.At, positive.Length);
-        int buckets = below.Length - below.Count(0u);
-        int others = above.Length - above.Count(0u);
+        ReadOnlySpan<T> below = Counts<T>().Slice(negative.At, negative.Length);
+        ReadOnlySpan<T> above = Counts<T>().Slice(positive.At, positive.Length);
+        int buckets = below.Length - below.Count(T.Zero);
+        int others = above.Length - above.Count(T.Zero);
         Span<byte> into = Head(buckets + others, zeros, out int at);
         at += Store(into[at..], below, negative.Base, buckets);
         at += Store(into[at..], above, positive.Base, others);
@@ -399,16 +548,17 @@ internal sealed class EntrySketches(int bits) : IDisposable
     }
 
     /// <summary>Writes a window's buckets, those of a count, as a store of the sketch, as <see cref="Store(Span{byte}, int, int)"/> does.</summary>
-    private static int Store(Span<byte> into, ReadOnlySpan<uint> window, int first, int buckets)
+    private static int Store<T>(Span<byte> into, ReadOnlySpan<T> window, int first, int buckets)
+        where T : unmanaged, IBinaryInteger<T>
     {
         int at = QuantileSketch.Varint(into, (ulong)buckets);
         int previous = 0;
         for (int i = 0; i < window.Length; i++)
         {
-            if (window[i] > 0)
+            if (window[i] != T.Zero)
             {
                 at += QuantileSketch.Varint(into[at..], (ulong)(first + i - previous));
-                at += QuantileSketch.Varint(into[at..], window[i]);
+                at += QuantileSketch.Varint(into[at..], ulong.CreateTruncating(window[i]));
                 previous = first + i;
             }
         }
@@ -499,6 +649,7 @@ internal sealed class EntrySketches(int bits) : IDisposable
         _windows = default;
         _dense = default;
         _denseUsed = 0;
+        _width = 1;
         _keys = default;
         _counts = default;
         _zeros = default;
