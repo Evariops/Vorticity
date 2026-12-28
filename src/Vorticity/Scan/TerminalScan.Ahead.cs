@@ -23,8 +23,9 @@ internal sealed partial class TerminalScan
     /// A lane reads a split, waits for it, decodes it, then reads the next: a count of one lane had one read in flight
     /// whatever the source, and waited a round trip a chunk. Before its first split and at each one done, the lanes start the
     /// reads of the splits that come in reach, one of them walking for all: a split whose segments are all held or on their
-    /// way starts none. As many splits are in reach, past those done, as a pass's lanes keep in flight together, their bytes
-    /// reserved while the terminal runs (<see cref="ReadAheadPool.Reserve"/>).
+    /// way starts none. As many reads are held, past the splits done, as a pass's lanes keep in flight together, their bytes
+    /// reserved while the terminal runs (<see cref="ReadAheadPool.Reserve"/>): reads, not splits, eight splits of 8 192 rows
+    /// lying in one chunk of 65 536, which the first of them reads.
     /// </para>
     /// <para>
     /// A count needs every split, and all in reach go at once. A terminal that may stop at any split, an any at its first row
@@ -59,6 +60,9 @@ internal sealed partial class TerminalScan
         private int _walking;
         private readonly List<Read> _reads = [];
         private Read? _spare;
+
+        // The splits that started a read, in their order, but those the splits done are past; the walking lane's.
+        private readonly Queue<int> _started = new Queue<int>();
 
         private ReadsAhead(
             TerminalScan scan, ScanSegments held, Block<RowRange> splits, int count, int most, bool grows, BlockMask? live, Indexes.VariantKeyReads? keys,
@@ -156,12 +160,23 @@ internal sealed partial class TerminalScan
             _reserved.Dispose();
         }
 
-        /// <summary>Whether a split past those walked is in reach of those done.</summary>
-        private bool InReach()
+        /// <summary>
+        /// Whether the next split is in reach once <paramref name="done"/> are done: fewer reads held past them than were
+        /// reserved, and no further than a terminal that may stop goes. The walking lane's to ask.
+        /// </summary>
+        private bool InReach(int done)
         {
-            int done = Volatile.Read(ref _done);
-            int past = !_grows ? _most : done == 0 ? 0 : ReadAheadPool.Reached(_most, done - 1);
-            return Volatile.Read(ref _next) < Math.Min((long)_count, (long)done + past);
+            if (_next >= _count || (_grows && _next >= (done == 0 ? 0L : (long)done + ReadAheadPool.Reached(int.MaxValue, done - 1))))
+            {
+                return false;
+            }
+
+            while (_started.TryPeek(out int split) && split < done)
+            {
+                _started.Dequeue();
+            }
+
+            return _started.Count < _most;
         }
 
         /// <summary>
@@ -170,11 +185,17 @@ internal sealed partial class TerminalScan
         /// </summary>
         private async ValueTask WalkAsync()
         {
-            while (InReach() && Interlocked.CompareExchange(ref _walking, 1, 0) == 0)
+            int done;
+            do
             {
+                if (Interlocked.CompareExchange(ref _walking, 1, 0) != 0)
+                {
+                    return;
+                }
+
                 try
                 {
-                    for (; InReach(); Volatile.Write(ref _next, _next + 1))
+                    for (; InReach(done = Volatile.Read(ref _done)); _next++)
                     {
                         if (Volatile.Read(ref _begun[_next]) != 0)
                         {
@@ -194,6 +215,7 @@ internal sealed partial class TerminalScan
                         }
 
                         _spare = null;
+                        _started.Enqueue(_next);
                         read.Flight.Keep(ReadAsync(read, batch));
                     }
                 }
@@ -202,6 +224,7 @@ internal sealed partial class TerminalScan
                     Interlocked.Exchange(ref _walking, 0);
                 }
             }
+            while (done != Volatile.Read(ref _done));
         }
 
         /// <summary>A read that landed, or a new one.</summary>

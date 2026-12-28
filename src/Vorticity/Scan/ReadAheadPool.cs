@@ -1,5 +1,6 @@
 using System;
 using System.Threading;
+using System.Threading.Tasks;
 using Vorticity.Aggregating;
 
 namespace Vorticity.Scanning;
@@ -40,6 +41,9 @@ internal sealed class ReadAheadPool : IDisposable
         _number = number;
         _lanes = lanes;
     }
+
+    /// <summary>The reads ahead the pass's lanes share, those of one file; null when each lane reads ahead for itself.</summary>
+    internal SegmentsAhead? Reads { get; set; }
 
     /// <summary>The splits no lane holds.</summary>
     internal int Free => Volatile.Read(ref _free);
@@ -161,5 +165,57 @@ internal sealed class ReadAheadPool : IDisposable
     {
         Volatile.Write(ref _free, int.MinValue / 2);
         Interlocked.CompareExchange(ref s_pools[_number], null, this);
+    }
+}
+
+/// <summary>
+/// What the ranges of a stream of groups read, read ahead for all their lanes together: the segments, the pool that carries
+/// them to the lanes' scans, and their bytes reserved in the question's memory.
+/// </summary>
+internal sealed class PassReads : IAsyncDisposable
+{
+    private readonly ReadAheadPool _pool;
+    private readonly SegmentsAhead _reads;
+    private readonly QueryMemory.Reservation _reserved;
+
+    private PassReads(ReadAheadPool pool, SegmentsAhead reads, QueryMemory.Reservation reserved)
+    {
+        _pool = pool;
+        _reads = reads;
+        _reserved = reserved;
+        pool.Reads = reads;
+    }
+
+    /// <summary>What a lane's scan is told it reads ahead (<see cref="ScanSpec.ReadAhead"/>), to find the segments read for it.</summary>
+    internal int Splits => ReadAheadPool.Carry(BatchAsyncEnumerator.ReadAheadSplits, _pool);
+
+    /// <summary>
+    /// The segments <paramref name="lanes"/> lanes at once ask for as they read <paramref name="ranges"/> of
+    /// <paramref name="pass"/>, in that order, under <paramref name="memory"/>; null when nothing is read ahead for them all.
+    /// </summary>
+    internal static PassReads? Begin(
+        ScanSource source, ScanSpec pass, RowRange[] ranges, int lanes, QueryMemory memory, CancellationToken cancellationToken)
+    {
+        if (source is not FileScanSource file || file.File.Source.CostsNoRoundTrip || file.ReadAheadBytes(pass) is not (> 0 and var window))
+        {
+            return null;
+        }
+
+        QueryMemory.Reservation reserved = ReadAheadPool.Reserve(memory, source.Session, window, AggregationEngine.ReadAheadMost, out int places);
+        if (AggregationEngine.ReadsAhead(source, pass, ranges, lanes, places, cancellationToken) is { } reads
+            && ReadAheadPool.Lend(lanes) is { } pool)
+        {
+            return new PassReads(pool, reads, reserved);
+        }
+
+        reserved.Dispose();
+        return null;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        _pool.Dispose();
+        await _reads.DisposeAsync().ConfigureAwait(false);
+        _reserved.Dispose();
     }
 }

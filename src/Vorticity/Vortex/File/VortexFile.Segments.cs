@@ -35,12 +35,12 @@ public sealed partial class VortexFile : ISegmentReader, global::Vorticity.Index
 
     /// <summary>
     /// Fills from the tail the empty slots of <paramref name="requests"/> it holds, when
-    /// <paramref name="reader"/> is a file that serves its tail. A scan does so before it claims
+    /// <paramref name="reader"/> is a file that serves its tail, or reads ahead of one. A scan does so before it claims
     /// what it lacks: its other batches wait for a claimed segment to be read, and the tail's never is.
     /// </summary>
     internal static void FillFromTail(ISegmentReader reader, SegmentRequestSet requests)
     {
-        if (reader is VortexFile file)
+        if ((reader is Scanning.SegmentsAhead.Range ahead ? ahead.File : reader) is VortexFile file)
         {
             file.Serve(requests);
         }

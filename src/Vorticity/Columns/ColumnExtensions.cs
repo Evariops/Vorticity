@@ -725,10 +725,10 @@ internal static class Temporal
         private long _until;
         private TimeSpan _offset;
 
-        private Zoneds(VortexType type)
+        private Zoneds(VortexType type, TimeZoneInfo zone)
         {
             _type = type;
-            _zone = ZoneOffsets.For(type.ZoneInfo);
+            _zone = ZoneOffsets.For(zone);
             (_ticksPer, _nanoseconds) = Scale(type);
             if (_zone.Only is { } only)
             {
@@ -736,7 +736,10 @@ internal static class Temporal
             }
         }
 
-        public static Zoneds Of(VortexType type) => new Zoneds(type);
+        public static Zoneds Of(VortexType type) => new Zoneds(type, type.ZoneInfo);
+
+        /// <summary>The values of <paramref name="type"/> as <paramref name="zone"/> shows them, in place of the type's own.</summary>
+        internal static Zoneds Of(VortexType type, TimeZoneInfo zone) => new Zoneds(type, zone);
 
         /// <summary>The value of one row, whose offset is asked of the zone itself.</summary>
         internal static DateTimeOffset One(VortexType type, long stored, int index)
@@ -770,7 +773,14 @@ internal static class Temporal
             (long offset, long from, long until) = _zone.Around(TemporalUnits.FloorDiv(ticks - TemporalUnits.UnixEpochTicks, TimeSpan.TicksPerSecond), ref _cursor);
             _offset = new TimeSpan(offset * TimeSpan.TicksPerSecond);
             _from = (from * TimeSpan.TicksPerSecond) + TemporalUnits.UnixEpochTicks;
-            _until = (until * TimeSpan.TicksPerSecond) + TemporalUnits.UnixEpochTicks;
+
+            // The last second is asked of the zone, one instant at a time: some of Windows's change their offset a millisecond
+            // before the whole second a year's changes are kept at.
+            _until = ((until - 1) * TimeSpan.TicksPerSecond) + TemporalUnits.UnixEpochTicks;
+            if (ticks >= _until)
+            {
+                (_offset, _from, _until) = (_zone.At(ticks), ticks, ticks + 1);
+            }
         }
     }
 
