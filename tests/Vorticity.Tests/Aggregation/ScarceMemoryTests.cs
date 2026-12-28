@@ -13,6 +13,9 @@ namespace Vorticity.Tests.Aggregation;
 public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : IClassFixture<ScarceMemoryTests.Files>
 {
     private const int Rows = 120_000;
+
+    // Enough values, nearly all new to their group, for the lanes to lay their pairs as they come.
+    private const int ManyRows = 400_000;
     private const int Together = 8;
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
@@ -73,12 +76,6 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
         TheoryData<string, int, int> cases = [];
         foreach (string question in s_questions.Keys)
         {
-            // Its lanes' pairs are merged in memory, whole, which no wait makes smaller.
-            if (question == "distinct counts")
-            {
-                continue;
-            }
-
             foreach (int mib in limits)
             {
                 cases.Add(question, 4, mib);
@@ -100,6 +97,36 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
     [MemberData(nameof(Limits))]
     public Task QuestionsThatShareALimitNoneMayPassAnswer(string question, int degree, int mib) =>
         AnswerAsync(question, degree, new QueryMemoryBudget(long.MaxValue / 4, new QueryMemoryBudget((long)mib << 20) { BoundsAsProcess = true }));
+
+    public static TheoryData<string, int> Alone
+    {
+        get
+        {
+            TheoryData<string, int> cases = [];
+            foreach (string question in s_questions.Keys.Append("distinct counts laid"))
+            {
+                cases.Add(question, 1);
+                cases.Add(question, 4);
+            }
+
+            return cases;
+        }
+    }
+
+    /// <summary>
+    /// A question alone under a limit the rest of the process holds whole, from before its first row to after its last: it has
+    /// no room at any time, nothing would make any, and it answers with the least each of its pieces takes.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Alone))]
+    public async Task AQuestionAnswersThoughOthersHoldTheWholeLimit(string question, int degree)
+    {
+        QueryMemoryBudget limit = new QueryMemoryBudget(48L << 20) { BoundsAsProcess = true };
+        limit.Count(48L << 20);
+        await AnswerAsync(question, degree, new QueryMemoryBudget(long.MaxValue / 4, limit), together: 1);
+        Assert.Equal(48L << 20, limit.ReservedBytes);
+        limit.Release(48L << 20);
+    }
 
     /// <summary>
     /// Under a limit that falls by a third as a first question waits, as a process's does when the rest of its memory grows: the questions hold
@@ -125,10 +152,12 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
         Assert.Equal(fell * rest, limit.ReservedBytes);
     }
 
-    private async Task AnswerAsync(string question, int degree, QueryMemoryBudget budget)
+    private async Task AnswerAsync(string question, int degree, QueryMemoryBudget budget, int together = Together)
     {
-        Func<VortexFile, Task<long>> ask = s_questions[question];
-        long expected = await files.AloneAsync(question, ask);
+        bool laid = question == "distinct counts laid";
+        Func<VortexFile, Task<long>> ask = laid ? LaidCountsAsync : s_questions[question];
+        string path = laid ? files.ManyPath : files.Path;
+        long expected = await files.AloneAsync(question, path, ask);
         string scratch = TestScratch.Create("vorticity-scarce-");
         try
         {
@@ -139,8 +168,8 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
                 options.ScratchDirectory = scratch;
             }))
             {
-                await using VortexFile file = await session.OpenAsync(files.Path, cancellationToken: Ct);
-                long[] answers = await Task.WhenAll(Enumerable.Range(0, Together).Select(_ => Task.Run(() => ask(file), Ct))).WaitAsync(TimeSpan.FromMinutes(3), Ct);
+                await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+                long[] answers = await Task.WhenAll(Enumerable.Range(0, together).Select(_ => Task.Run(() => ask(file), Ct))).WaitAsync(TimeSpan.FromMinutes(3), Ct);
                 Assert.All(answers, answer => Assert.Equal(expected, answer));
             }
 
@@ -152,6 +181,10 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
             Directory.Delete(scratch, recursive: true);
         }
     }
+
+    private static Task<long> LaidCountsAsync(VortexFile file) => SumAsync(
+        file.Scan<Seen>().GroupBy(s => s.Of).Select(g => (g.Key, g.CountDistinct(s => s.Value))).As<SeenBy>().ToRecordsAsync(Ct),
+        static t => HashCode.Combine(t.Of, t.Values));
 
     private static async Task<long> SumAsync<T>(IAsyncEnumerable<T> rows, Func<T, long> value)
     {
@@ -173,7 +206,9 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
 
         internal string Path => System.IO.Path.Combine(_directory, "hits.vortex");
 
-        internal async Task<long> AloneAsync(string question, Func<VortexFile, Task<long>> ask)
+        internal string ManyPath => System.IO.Path.Combine(_directory, "many.vortex");
+
+        internal async Task<long> AloneAsync(string question, string path, Func<VortexFile, Task<long>> ask)
         {
             await _asking.WaitAsync(Ct);
             try
@@ -181,7 +216,7 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
                 if (!_alone.TryGetValue(question, out long answer))
                 {
                     await using VortexSession session = VortexSession.Create(static options => options.MemoryBudget = new QueryMemoryBudget(1L << 30));
-                    await using VortexFile file = await session.OpenAsync(Path, cancellationToken: Ct);
+                    await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
                     answer = await ask(file);
                     _alone.Add(question, answer);
                 }
@@ -208,6 +243,16 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
             await using VortexFileWriter writer = VortexSession.Default.CreateWriter<Hit>(Path, options);
             await writer.WriteAsync<Hit>(rows, Ct);
             await writer.CompleteAsync(Ct);
+
+            Seen[] seen = new Seen[ManyRows];
+            for (int i = 0; i < seen.Length; i++)
+            {
+                seen[i] = new Seen(random.Next(200), random.NextInt64(long.MaxValue));
+            }
+
+            await using VortexFileWriter many = VortexSession.Default.CreateWriter<Seen>(ManyPath);
+            await many.WriteAsync<Seen>(seen, Ct);
+            await many.CompleteAsync(Ct);
         }
 
         public ValueTask DisposeAsync()
@@ -229,6 +274,12 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
 
     [VortexRecord]
     public partial record struct Users(string Tenant, long Count);
+
+    [VortexRecord]
+    public partial record struct Seen(int Of, long Value);
+
+    [VortexRecord]
+    public partial record struct SeenBy(int Of, long Values);
 
     [VortexRecord]
     public partial record struct Median(long User, double? Bytes);

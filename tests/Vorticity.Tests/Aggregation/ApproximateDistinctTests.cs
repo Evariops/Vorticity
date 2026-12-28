@@ -463,7 +463,7 @@ public sealed partial class ApproximateDistinctTests
             byte[] exact = new byte[CardinalitySketch.ExactBytes(count)];
             Assert.Equal(encoded.WrittenSpan.ToArray(), exact.AsSpan(0, CardinalitySketch.EncodeExact(hashes, exact)).ToArray());
 
-            SpillBuffer spill = new SpillBuffer(null);
+            SpillBuffer spill = SpillBuffer.Writing(null);
             CardinalitySketch.WriteExact(hashes, spill);
             Assert.Equal(Words(sketch), [.. System.Runtime.InteropServices.MemoryMarshal.Cast<byte, long>(spill.Written.Span).ToArray()]);
             Assert.Equal(count, CardinalitySketch.Read(new SpillWords(spill.Written).Next).Estimate());

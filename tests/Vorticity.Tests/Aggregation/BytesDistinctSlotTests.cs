@@ -134,7 +134,7 @@ public sealed class BytesDistinctSlotTests
         }
 
         // Written and read back whole, then in three passes, each counting its share.
-        SpillBuffer run = new SpillBuffer(memory: null);
+        SpillBuffer run = SpillBuffer.Writing(memory: null);
         left.WriteStates([3, 29, 0], run);
         BytesDistinctSlot read = new BytesDistinctSlot();
         SpillReader reader = new SpillReader(run.Written.Span);

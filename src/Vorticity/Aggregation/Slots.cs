@@ -655,6 +655,39 @@ internal static class PairedParts
     internal static InvalidOperationException Uncounted() =>
         new InvalidOperationException("A distinct count is read once the pairs its rows gave are counted.");
 
+    /// <summary>
+    /// Runs <paramref name="work"/> on parts 0 to <paramref name="count"/> − 1 side by side, each once its query's turn came to
+    /// take the bytes <paramref name="bytesOf"/> tells it takes, given back once it is done: a merge that holds every lane's
+    /// pairs waits between two parts, and is refused in the middle of none.
+    /// </summary>
+    internal static Task InTurnAsync(int count, Func<int, long> bytesOf, Action<int> work, Execution.Spread degree, QueryMemory? memory, CancellationToken cancellationToken) =>
+        memory is null
+            ? SideBySide.RunAsync(count, work, degree, cancellationToken)
+            : SideBySide.RunAsync(
+                count,
+                async (part, stop) =>
+                {
+                    long bytes = bytesOf(part);
+                    if (bytes == 0)
+                    {
+                        work(part);
+                        return;
+                    }
+
+                    await memory.TakeInTurnAsync(bytes, stop).ConfigureAwait(false);
+                    memory.Measure(bytes);
+                    try
+                    {
+                        work(part);
+                    }
+                    finally
+                    {
+                        memory.LetGo(bytes);
+                    }
+                },
+                degree,
+                cancellationToken);
+
     /// <summary>The groups a part owns at least on average for the parts to be cut by group.</summary>
     internal const int GroupsPerPart = 16;
 
@@ -668,22 +701,21 @@ internal static class PairedParts
     /// Each lane's pairs' numbers part after part and where each part starts, whether they are cut by group, and the bytes
     /// held in <paramref name="memory"/> for them, which the caller lets go once the parts are counted.
     /// </returns>
-    /// <exception cref="VortexMemoryException">The query's memory does not hold the cut, two numbers a pair.</exception>
     internal static async Task<((int[] Placed, int[] Starts)[] Cuts, bool ByGroup, long Held)> CutAsync(
         int[] pairs, Func<int, bool, int[], int[]> partsOf, int groups, int parts, Execution.Spread degree, QueryMemory? memory,
         CancellationToken cancellationToken)
     {
         int lanes = pairs.Length;
 
-        // Two numbers a pair, each lane's parts and its pairs placed by them: held before they are made, where they were
-        // made past the query's memory.
+        // Two numbers a pair, each lane's parts and its pairs placed by them: held before they are made, once the query's turn
+        // comes, where they were made past its memory.
         long held = 0;
         foreach (int count in pairs)
         {
             held += 2L * count * sizeof(int);
         }
 
-        memory?.Hold(held, "cut of a distinct count's pairs");
+        await HoldAsync(memory, held, cancellationToken).ConfigureAwait(false);
         try
         {
             bool byGroup = groups >= parts * GroupsPerPart;
@@ -706,6 +738,16 @@ internal static class PairedParts
         {
             memory?.LetGo(held);
             throw;
+        }
+    }
+
+    /// <summary>Holds <paramref name="bytes"/> in <paramref name="memory"/> once the query's turn comes, until <see cref="QueryMemory.LetGo"/>; nothing without one.</summary>
+    internal static async ValueTask HoldAsync(QueryMemory? memory, long bytes, CancellationToken cancellationToken)
+    {
+        if (memory is not null)
+        {
+            await memory.TakeInTurnAsync(bytes, cancellationToken).ConfigureAwait(false);
+            memory.Measure(bytes);
         }
     }
 
@@ -775,13 +817,16 @@ internal static class PairedParts
             degree,
             memory,
             cancellationToken).ConfigureAwait(false);
+        // A part begun is counted to its end, whatever its table takes: it begins in its query's turn.
         TableArrays tables = TableArrays.OfParts(memory);
+        tables.Overdraws = true;
         Block<long>[] own = new Block<long>[byGroup ? 0 : parts];
         try
         {
             counts.AsSpan(0, groups).Clear();
-            await SideBySide.RunAsync(
+            await InTurnAsync(
                 parts,
+                static _ => QueryMemory.Chunk,
                 part =>
                 {
                     Block<long> count = byGroup ? counts : own[part] = tables.Rent<long>(groups, zeroed: true);
@@ -810,6 +855,7 @@ internal static class PairedParts
                     }
                 },
                 degree,
+                memory,
                 cancellationToken).ConfigureAwait(false);
             foreach (Block<long> count in own)
             {
@@ -841,7 +887,7 @@ internal static class PairedParts
     {
         // The group of each lane that is each group here, -1 for none: held before it is made.
         long held = (long)all.Length * groups * sizeof(int);
-        memory?.Hold(held, "groups of a distinct count's lanes");
+        await HoldAsync(memory, held, cancellationToken).ConfigureAwait(false);
         try
         {
             int[][] rows = new int[all.Length][];
@@ -897,12 +943,15 @@ internal static class PairedParts
         Block<long> counts, CancellationToken cancellationToken)
         where TValue : unmanaged, IEquatable<TValue>
     {
-        TableArrays tables = TableArrays.OfParts(memory);
         long low = least & ~63L;
         int stride = (int)((((most | 63) + 1) - low) >> 6);
-        Block<ulong> words = tables.Rent<ulong>(checked(groups * stride), zeroed: true);
+        int length = checked(groups * stride);
+        long held = (long)length * sizeof(ulong);
+        await HoldAsync(memory, held, cancellationToken).ConfigureAwait(false);
+        Block<ulong> words = Blocks.Rent<ulong>(length);
         try
         {
+            words.Clear();
             await SideBySide.RunAsync(
                 all.Length,
                 p =>
@@ -950,7 +999,8 @@ internal static class PairedParts
         }
         finally
         {
-            tables.Return(words);
+            Blocks.Return(words);
+            memory?.LetGo(held);
         }
     }
 

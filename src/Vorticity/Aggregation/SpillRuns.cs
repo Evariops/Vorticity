@@ -579,12 +579,12 @@ internal sealed class SpillBuffer
     private byte[] _bytes = [];
     private int _length;
 
-    /// <summary>A buffer of a page of <see cref="PageOf"/>'s bytes, taken now, from what <paramref name="step"/> holds ahead first when it is one's.</summary>
-    internal SpillBuffer(QueryMemory? memory, int lanes = 1, MemoryStep? step = null)
+    /// <summary>A buffer of a page of <see cref="PageOf"/>'s bytes, taken now, from what <paramref name="step"/> holds ahead first.</summary>
+    internal SpillBuffer(QueryMemory memory, MemoryStep step)
     {
         _memory = memory;
         _step = step;
-        Page = PageOf(memory, lanes);
+        Page = PageOf(memory, lanes: 1);
         Grow(Page);
     }
 
@@ -605,6 +605,9 @@ internal sealed class SpillBuffer
         int page = PageOf(memory, lanes);
         return new SpillBuffer(memory, (int)(memory?.Tool(page, LeastPage) ?? page));
     }
+
+    /// <summary>A buffer that reads back a page at a time what a piece of work begun goes on with, never refused either: as <see cref="Writing"/>'s.</summary>
+    internal static SpillBuffer Reading(QueryMemory memory, int lanes) => Writing(memory, lanes);
 
     private SpillBuffer(QueryMemory memory) => _memory = memory;
 
@@ -786,14 +789,20 @@ internal sealed class RunMerge(
     /// the budget, one customer's of all, is counted a share at a time where its pairs, which go whole to its part, were
     /// refused whatever the parts. Any other goes past the ceiling, the one work under the budget that does.
     /// </summary>
+    /// <remarks>
+    /// More passes make the part's tables smaller, never the page its runs are read through nor a section's states: once the
+    /// tables weigh less than those, no more passes are made, and what is asked is counted whatever the process holds. A page
+    /// refused under a limit others held whole made 1024 passes of tables still empty, thirty seconds for a million rows.
+    /// </remarks>
     internal override async ValueTask<(GroupKeys Keys, AggregateSlot[] Slots, long Reserved, long Measured)> MergeAsync(int part, CancellationToken cancellationToken)
     {
         using MemoryStep step = memory.Step();
         int passes = 1;
+        bool past = false;
         while (true)
         {
-            // What the attempt's tables held when it was refused, everything given back since.
-            Attempt attempt = new Attempt();
+            // What the attempt held when it was refused, everything given back since.
+            Attempt attempt = new Attempt { GoesPast = past };
             try
             {
                 return await MergeAsync(part, passes, step, attempt, cancellationToken).ConfigureAwait(false);
@@ -806,7 +815,8 @@ internal sealed class RunMerge(
                     continue;
                 }
 
-                if (passes < MostPasses && CountsPairs())
+                bool least = attempt.Tables <= attempt.Held - attempt.Tables;
+                if (!least && passes < MostPasses && CountsPairs())
                 {
                     passes *= 4;
                     step.Smaller();
@@ -814,16 +824,26 @@ internal sealed class RunMerge(
                 }
                 else if (!await step.HoldAsync(step.Asked, cancellationToken).ConfigureAwait(false))
                 {
-                    throw;
+                    if (!least)
+                    {
+                        throw;
+                    }
+
+                    past = true;
                 }
             }
         }
     }
 
-    /// <summary>One read of a part's runs: what its tables held of the query's memory when it was refused more.</summary>
+    /// <summary>One read of a part's runs: what it held of the query's memory when it was refused more, and what its tables did of it.</summary>
     private sealed class Attempt
     {
         internal long Held { get; set; }
+
+        internal long Tables { get; set; }
+
+        /// <summary>Whether it is refused nothing, what it takes counted past what the process may hold.</summary>
+        internal bool GoesPast { get; init; }
     }
 
     /// <summary>Whether a slot of the plan counts distinct pairs.</summary>
@@ -837,18 +857,18 @@ internal sealed class RunMerge(
 
         // Each array reserved alone, nothing ahead: a quarter of a megabyte ahead a part outweighs the
         // small parts of a small budget.
-        TableArrays account = new TableArrays(memory) { Exact = true, Step = step };
+        TableArrays account = new TableArrays(memory) { Exact = true, Step = step, Overdraws = attempt.GoesPast };
         GroupKeys keys = kind.ForSpill(account);
         AggregateSlot[] slots = AggregationPartition.NewSlots(plan, settled, source, out _, account);
 
         // The states each section is read into, counted under an account of their own and given back at each section's
         // end, the part's account holding its table alone: made on none and never given back, fifty runs of 256 sections
         // left 12 800 sets of slots to the collector, uncounted, as the query ran short of memory.
-        TableArrays reading = new TableArrays(memory) { Exact = true, Step = step };
+        TableArrays reading = new TableArrays(memory) { Exact = true, Step = step, Overdraws = attempt.GoesPast };
         SpillBuffer? buffer = null;
         try
         {
-            buffer = new SpillBuffer(memory, step: step);
+            buffer = attempt.GoesPast ? SpillBuffer.Reading(memory, lanes: 1) : new SpillBuffer(memory, step);
             for (int pass = 0; pass < passes; pass++)
             {
                 PairPass which = new PairPass(pass, passes);
@@ -904,6 +924,7 @@ internal sealed class RunMerge(
         }
         catch
         {
+            attempt.Tables = account.Reserved;
             attempt.Held = account.Reserved + reading.Reserved + (buffer?.Held ?? 0);
             buffer?.Release();
             reading.LetGo();

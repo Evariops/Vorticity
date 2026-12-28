@@ -133,6 +133,105 @@ public sealed partial class LaidPairsTests
         Assert.False(pairs.Add(0, 5));
     }
 
+    /// <summary>
+    /// Pairs laid are walked group by group where they lie, as a lane writes them to the scratch to give their memory back:
+    /// nothing is taken for it, and each group's values are those its rows brought.
+    /// </summary>
+    [Fact]
+    public void PairsLaidAreWalkedByGroupWithNothingTaken()
+    {
+        using QueryMemory memory = new QueryMemory(new QueryMemoryBudget(1L << 30));
+        TableArrays account = new TableArrays(memory);
+        (DistinctPairs<long> pairs, _, HashSet<(int Group, long Value)> met) = Laid(200_000, 1_000_000, account);
+        (long held, long handed) = (memory.Held, account.Handed);
+        pairs.Order();
+        Assert.Equal(met.Count, WalkedByGroup(pairs, met));
+        Assert.Equal(held, memory.Held);
+        Assert.Equal(handed, account.Handed);
+
+        // Counted by parts no more, and let go as any other.
+        Assert.Throws<InvalidOperationException>(() => pairs.Settle(new long[Groups]));
+        pairs.Clear();
+        pairs.EnsureGroups(1);
+        Assert.True(pairs.Add(0, 5));
+        pairs.Release();
+    }
+
+    /// <summary>
+    /// Two lanes' pairs merged when one of them holds them laid count what their rows hold, each lane's groups numbered its own
+    /// way: the slabs of the second change hands, or are given back as they are read when its values are numbered another way.
+    /// </summary>
+    [Theory]
+    [InlineData(200_000, 180_000, false)]
+    [InlineData(200_000, 180_000, true)]
+    [InlineData(200_000, 1_000, false)]
+    [InlineData(200_000, 1_000, true)]
+    [InlineData(1_000, 200_000, false)]
+    [InlineData(1_000, 200_000, true)]
+    public async Task PairsLaidMergeWithNoTableMade(int rows, int others, bool renumbered)
+    {
+        const int Values = 400_000;
+        await using VortexSession session = VortexSession.Create(static options => options.MaxDegreeOfParallelism = 2);
+        using QueryMemory memory = new QueryMemory(new QueryMemoryBudget(1L << 30));
+        int[] map = [.. Enumerable.Range(0, Groups).Select(static g => (g + 11) % Groups)];
+        int[] numbers = [.. Enumerable.Range(0, Values).Select(static v => Values - 1 - v)];
+        HashSet<(int Group, int Value)> met = [];
+        TableArrays first = new TableArrays(memory);
+        TableArrays second = new TableArrays(memory);
+        long[] counts = new long[Groups];
+        DistinctPairs<int> into = Numbered(rows, 0, first, counts, (g, v) => met.Add((g, v)));
+        DistinctPairs<int> from = Numbered(others, 77_000, second, new long[Groups], (g, v) => met.Add((map[g], renumbered ? numbers[v] : v)));
+        long most = Math.Max(memory.Peak, memory.Held + (5L << 20));
+        Assert.True(into.TryMergeLaid(from, map, renumbered ? numbers : default, counts));
+
+        // Two slabs at most beside those there were, the one filled and the one read, and the lanes' quarters of a megabyte ahead.
+        Assert.InRange(memory.Peak, 0, most);
+        Assert.All(counts, static count => Assert.Equal(0, count));
+        Block<long> got = Blocks.Allocate<long>(Groups);
+        int[] own = [.. Enumerable.Range(0, Groups)];
+        await PairedParts.CountAsync([into], null, 0, [own], Groups, 16, new Vorticity.Execution.Spread(session.Lanes, 2), memory, got, Ct);
+        Assert.Equal(own.Select(g => (long)met.Count(pair => pair.Group == g)), got.AsSpan(0, Groups).ToArray());
+        from.Release();
+    }
+
+    private static DistinctPairs<int> Numbered(int rows, int start, TableArrays account, long[] counts, Action<int, int> met)
+    {
+        DistinctPairs<int> pairs = new DistinctPairs<int>(packs: false);
+        pairs.Govern(account);
+        pairs.EnsureGroups(Groups);
+        for (int i = 0; i < rows; i++)
+        {
+            ulong mix = Mix((ulong)(start + i));
+            (int group, int value) = ((int)((mix >> 40) % Groups), (int)(mix % 400_000));
+            met(group, value);
+            counts[group] += pairs.Add(group, value) ? 1 : 0;
+            if (i == First - 1)
+            {
+                pairs.TryLay(First, 1_000_000, Groups, memory: null, lanes: 1, counts);
+                Assert.NotNull(pairs.Laid);
+            }
+        }
+
+        return pairs;
+    }
+
+    private static int WalkedByGroup(DistinctPairs<long> pairs, HashSet<(int Group, long Value)> met)
+    {
+        HashSet<(int Group, long Value)> walked = [];
+        for (int group = 0; group < Groups; group++)
+        {
+            DistinctPairs<long>.Walk walk = pairs.Of(group);
+            while (walk.Next(out int of, out long value))
+            {
+                Assert.Equal(group, of);
+                Assert.Contains((group, value), met);
+                walked.Add((group, value));
+            }
+        }
+
+        return walked.Count;
+    }
+
     /// <summary>Pairs that come back after the first rows, all new, are a table's from there on, and a few values of many groups are never laid.</summary>
     [Fact]
     public void PairsThatRepeatAreHeldEachOnce()
@@ -256,9 +355,10 @@ public sealed partial class LaidPairsTests
         }
     }
 
-    private static (DistinctPairs<long> Pairs, long[] Counts, HashSet<(int Group, long Value)> Met) Laid(int rows, long expected)
+    private static (DistinctPairs<long> Pairs, long[] Counts, HashSet<(int Group, long Value)> Met) Laid(int rows, long expected, TableArrays? account = null)
     {
         DistinctPairs<long> pairs = new DistinctPairs<long>();
+        pairs.Govern(account ?? TableArrays.Uncounted);
         pairs.EnsureGroups(Groups);
         long[] counts = new long[Groups];
         HashSet<(int Group, long Value)> met = [];

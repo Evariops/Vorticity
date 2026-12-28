@@ -425,8 +425,6 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
     internal override void MergeFrom(AggregateSlot other, ReadOnlySpan<int> from, ReadOnlySpan<int> into)
     {
         BytesDistinctSlot source = (BytesDistinctSlot)other;
-        Settle();
-        source.Settle();
         ByteKeyTable values = source._values;
         if (_one)
         {
@@ -456,7 +454,22 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
             Span<int> numbers = given.AsSpan(0, values.Count);
             numbers.Fill(-1);
             DistinctPairs<int> pairs = source._pairs;
-            if (from.Length == source._groups && Numbers.AreUpto(from))
+            bool whole = from.Length == source._groups && Numbers.AreUpto(from);
+            if (whole && (Laid || source.Laid))
+            {
+                // Values that go with no pair held are numbered too: each came with a row of the other's.
+                for (int number = 0; number < numbers.Length; number++)
+                {
+                    _ = NumberOf(values, numbers, number);
+                }
+
+                _ = _pairs.TryMergeLaid(pairs, into, numbers, _counts);
+                return;
+            }
+
+            Settle();
+            source.Settle();
+            if (whole)
             {
                 // Every group of the other: its pairs in the order they lie, each to its group's target.
                 DistinctPairs<int>.Walk all = pairs.All();
@@ -518,7 +531,7 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
     /// <summary>Each group's values, their number first, each after its length.</summary>
     internal override void WriteStates(ReadOnlySpan<int> groups, SpillBuffer buffer)
     {
-        Settle();
+        _pairs.Order();
         foreach (int group in groups)
         {
             int at = buffer.Length;
@@ -625,15 +638,18 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
                     bytes += (long)lane._values.Count * sizeof(int);
                 }
 
-                memory?.Hold(bytes, "numbers of a distinct count's values");
+                await PairedParts.HoldAsync(memory, bytes, cancellationToken).ConfigureAwait(false);
                 held = bytes;
                 numbers = Array.ConvertAll(all, static lane => GC.AllocateUninitializedArray<int>(lane._values.Count));
             }
 
-            // The parts' tables grow under one account of the query's memory, each block reserved as it is taken.
+            // The parts' tables grow under one account of the query's memory, each begun in the query's turn, and counted to its
+            // end whatever it takes.
             TableArrays tables = TableArrays.OfParts(memory);
-            await SideBySide.RunAsync(
+            tables.Overdraws = true;
+            await PairedParts.InTurnAsync(
                 parts,
+                static _ => QueryMemory.Chunk,
                 part =>
                 {
                     ByteKeyTable table = new ByteKeyTable(tables);
@@ -673,6 +689,7 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
                     }
                 },
                 degree,
+                memory,
                 cancellationToken).ConfigureAwait(false);
             if (numbers is null)
             {

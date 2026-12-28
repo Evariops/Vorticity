@@ -2149,8 +2149,12 @@ internal sealed class AggregationPartition
         _arrays!.Relieved();
     }
 
-    /// <summary>Whether the lane took what the process had no room for, and holds nothing it can write aside: before it goes on, it waits for others to give some back.</summary>
-    private bool Stuck => _arrays is { PastProcess: true } && !Gives;
+    /// <summary>
+    /// Whether the lane took what the process had no room for, and holds nothing it can write aside: before it goes on, it waits
+    /// for others to give some back. Never one whose groups go to a core that spills, though the core holds none now: what its
+    /// next rows take goes to the scratch after them.
+    /// </summary>
+    private bool Stuck => _arrays is { PastProcess: true } && !Gives && _core is not { Core.Spills: true };
 
     /// <summary>Whether the lane may hold groups that go to the scratch, and what they lie in: the core's, or its table's, which it writes itself or through the core it turns to.</summary>
     private bool Gives => _core is { } lane ? lane.Core.CanSpill || lane.HoldsBatches : Keys is { Count: > 0 } && (CanEvict || Pressure is not null);
