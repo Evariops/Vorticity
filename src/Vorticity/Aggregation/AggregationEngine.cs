@@ -4320,6 +4320,9 @@ internal static class AggregationEngine
         // brought down to the result once the groups are merged and given back when it is delivered;
         // all of it as soon as the query fails. The aggregation is where its question starts.
         QueryMemory memory = QueryMemory.Start(source.Session);
+
+        // The pass and its merge run from end to end: what they hold comes back with nothing from outside.
+        using QueryMemory.Doing running = memory.Runs();
         GroupCore? core = null;
         CorePressure? pressure = null;
 
@@ -4890,7 +4893,9 @@ internal static class AggregationEngine
     internal static async ValueTask<(int Lanes, int Ahead)> AdmitAsync(
         QueryMemory memory, int lanes, int batchRows, int spilledRow, long splitBytes, bool roundTrips, CancellationToken cancellationToken)
     {
-        if (TryAdmit(memory, ref lanes, batchRows, spilledRow, splitBytes, roundTrips, out int ahead, out long laneBytes))
+        // Work that waits for memory goes first, however little a question that comes asks.
+        long laneBytes = Working(batchRows);
+        if (memory.LineIsEmpty && TryAdmit(memory, ref lanes, batchRows, spilledRow, splitBytes, roundTrips, out int ahead, out laneBytes))
         {
             return (lanes, ahead);
         }
@@ -4899,15 +4904,17 @@ internal static class AggregationEngine
         return (1, 0);
     }
 
-    /// <summary>One lane's working memory, waited for by a query that holds nothing, and measured once held.</summary>
-    /// <exception cref="VortexMemoryException">The query holds memory already, or the budget can never grant the lane.</exception>
+    /// <summary>One lane's working memory, waited for in the budget's line, and measured once held.</summary>
+    /// <exception cref="VortexMemoryException">The process cannot hold it, and no other work under the budget goes on.</exception>
     private static async ValueTask WaitForLaneAsync(QueryMemory memory, long laneBytes, CancellationToken cancellationToken)
     {
-        if (!memory.HoldsNothing || !await memory.WaitToGrowAsync(laneBytes, cancellationToken).ConfigureAwait(false))
+        using MemoryStep step = memory.Step();
+        if (!await step.HoldAsync(laneBytes, cancellationToken).ConfigureAwait(false))
         {
             throw memory.Exceeded("group by", 0, laneBytes);
         }
 
+        step.Keep();
         memory.Measure(laneBytes);
     }
 
@@ -6020,7 +6027,7 @@ internal static class AggregationEngine
             // task, where a burst under its part's lock could not.
             if (partition.Emitter is { Overflowing: true } emitter)
             {
-                await emitter.RoomAsync(cancellationToken).ConfigureAwait(false);
+                await emitter.ReaderAsync(partition.Memory, cancellationToken).ConfigureAwait(false);
             }
         }
 

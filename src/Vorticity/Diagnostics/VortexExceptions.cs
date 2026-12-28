@@ -164,6 +164,12 @@ public sealed class VortexMemoryException : VortexException
     /// room, and runs again. 0 for any other refusal, which fails what asked.
     /// </summary>
     internal long ShortOfRoom { get; set; }
+
+    /// <summary>
+    /// The bytes a question asked and was not granted, for the piece of its work that asked them to wait for and start again
+    /// (<see cref="Vorticity.Aggregating.MemoryStep"/>); 0 for a refusal that is not a question's.
+    /// </summary>
+    internal long Asked { get; init; }
 }
 
 /// <summary>

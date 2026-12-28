@@ -60,6 +60,9 @@ internal sealed class TableArrays
     private bool _keepsAhead;
     private bool _forgotten;
 
+    // Whether the bytes out of an account that is not a lane's are counted, to be given back at once: a step's, one flow's.
+    private bool _whole;
+
     // A lane's small blocks its tables gave back, which no query's memory counts.
     private byte[]?[]? _spares;
     private long _spareBytes;
@@ -88,6 +91,19 @@ internal sealed class TableArrays
     /// <paramref name="memory"/> as it is taken and given back as it is let go, none kept for the next; uncounted with none.
     /// </summary>
     internal static TableArrays OfParts(QueryMemory? memory) => memory is null ? Uncounted : new TableArrays(memory, lane: false) { Drops = true };
+
+    /// <summary>
+    /// The account of the tables of one part <paramref name="step"/> reads back into memory: each block reserved exactly, from
+    /// what the step holds ahead first, and given back as it is let go; the whole of them given back at once when the step
+    /// starts again (<see cref="LetGo"/>), whatever a table refused in the middle of a growth still holds.
+    /// </summary>
+    internal static TableArrays OfStep(QueryMemory memory, MemoryStep step) => new TableArrays(memory, lane: false) { Drops = true, _whole = true, Step = step };
+
+    /// <summary>
+    /// The step whose tables the account counts, which reserves their blocks (<see cref="MemoryStep.TryGrow"/>): refused one,
+    /// it waits and starts again, but for one that cannot (<see cref="Overdraws"/>). Null for tables that grow under no step.
+    /// </summary>
+    internal MemoryStep? Step { get; set; }
 
     /// <summary>The query's memory the account counts its blocks under; null for one that counts nothing.</summary>
     internal QueryMemory? Memory => _memory;
@@ -303,12 +319,21 @@ internal sealed class TableArrays
     }
 
     /// <summary>
-    /// What a lane's account holds of its query's memory given back, its tables let go with their partition: the blocks
-    /// they hold, and what it reserved ahead.
+    /// What a lane's account, or a step's (<see cref="OfStep"/>), holds of its query's memory given back, its tables let go with
+    /// their partition or their part: the blocks they hold, and what it reserved ahead.
     /// </summary>
     internal void LetGo()
     {
         GiveSpares();
+        if (_whole)
+        {
+            long held = _out;
+            _out = 0;
+            _forgotten = true;
+            Leave(held);
+            return;
+        }
+
         if (_memory is { } memory && _lane)
         {
             memory.Shrink(_out + _credit);
@@ -413,7 +438,7 @@ internal sealed class TableArrays
             }
         }
 
-        if (!memory.TryGrowNeeded(bytes))
+        if (!(Step is { } step ? step.TryGrow(bytes) : memory.TryGrowNeeded(bytes)))
         {
             if (!overdraw && !Overdraws && Pressure is not { Owed: true })
             {
@@ -424,6 +449,10 @@ internal sealed class TableArrays
         }
 
         memory.Measure(bytes);
+        if (_whole)
+        {
+            _out += bytes;
+        }
     }
 
     /// <summary>The bytes of a block given back, out of the query's count: a lane's kept ahead, the core's kept reserved unless it drops them.</summary>
@@ -442,6 +471,11 @@ internal sealed class TableArrays
 
         if (Drops)
         {
+            if (_whole)
+            {
+                _out -= bytes;
+            }
+
             Leave(bytes);
             return;
         }
@@ -458,7 +492,14 @@ internal sealed class TableArrays
         if (_credit < bytes)
         {
             long more = Math.Max(bytes - _credit, Exact ? 0 : Ahead);
-            if (!memory.TryGrow(more))
+            if (Step is { } step)
+            {
+                if (!step.TryGrow(more))
+                {
+                    throw memory.Exceeded("merge of a spilled group by", -1, more);
+                }
+            }
+            else if (!memory.TryGrow(more))
             {
                 // What it reserves ahead may be what does not fit: the block alone, before failing, or before taking it past
                 // the budget when the lane turns to the core at the next batch.

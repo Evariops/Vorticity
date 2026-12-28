@@ -63,6 +63,9 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
     /// </summary>
     private protected virtual bool ArrivesInOrder(ScanSpec spec) => false;
 
+    /// <summary>Whether the source's batches are another question's, whose memory is its own: a wait for one is outside the question that reads them.</summary>
+    private protected virtual bool AsksAnother => false;
+
     /// <summary>What the source is, as a refusal names it: "result", "Parquet file".</summary>
     private protected abstract string Kind { get; }
 
@@ -448,6 +451,9 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
         private readonly IAsyncEnumerator<RecordBatch> _inner;
         private readonly FilterEvaluator? _filter;
 
+        // The memory of the question that reads another's batches; null when it reads its own.
+        private readonly QueryMemory? _asking;
+
         /// <summary>Per column delivered, its field in the stream's struct; null when the stream's struct is delivered as it is.</summary>
         private readonly int[]? _fields;
 
@@ -466,6 +472,7 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
 
             _spec = spec;
             _inner = inner;
+            _asking = source.AsksAnother ? spec.Memory : null;
             _filter = spec.Filter is { } filter ? new FilterEvaluator(filter) : null;
             if (spec.Projection is { IsAll: false } mask)
             {
@@ -486,7 +493,7 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
         [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
         public async ValueTask<bool> MoveNextAsync()
         {
-            while (await _inner.MoveNextAsync().ConfigureAwait(false))
+            while (await MoveInnerAsync().ConfigureAwait(false))
             {
                 RecordBatch batch = _inner.Current;
                 if (Past(batch.StartRow))
@@ -510,6 +517,19 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
             Scratch.Return(ref _states);
             Scratch.Return(ref _kept);
             return _inner.DisposeAsync();
+        }
+
+        /// <summary>The stream's next batch, the question that reads another's waiting on it outside its own work.</summary>
+        private ValueTask<bool> MoveInnerAsync()
+        {
+            ValueTask<bool> moving = _inner.MoveNextAsync();
+            return _asking is null || moving.IsCompleted ? moving : WaitedAsync(moving, _asking);
+
+            static async ValueTask<bool> WaitedAsync(ValueTask<bool> moving, QueryMemory asking)
+            {
+                using QueryMemory.Doing waiting = asking.Outside();
+                return await moving.ConfigureAwait(false);
+            }
         }
 
         /// <summary>Whether no row from <paramref name="start"/> on is one the spec asks for, so that the read stops.</summary>

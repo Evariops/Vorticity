@@ -263,6 +263,7 @@ internal sealed class PrefixQuery : ResultQuery
         _host.Begin();
         try
         {
+            using QueryMemory.Doing running = memory.Runs();
             table = await FoldAsync(memory, cancellationToken).ConfigureAwait(false);
         }
         finally

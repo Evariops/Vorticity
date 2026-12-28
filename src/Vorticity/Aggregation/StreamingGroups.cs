@@ -217,6 +217,7 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
             await StartAsync().ConfigureAwait(false);
         }
 
+        using QueryMemory.Doing running = _memory!.Runs();
         while (true)
         {
             if (_closedNext < _closedCount)

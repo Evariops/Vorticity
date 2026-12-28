@@ -132,8 +132,8 @@ internal sealed partial class DatasetScanBuilder
 
     /// <summary>
     /// Reads one group of an object's segments through its reader, which hands them to the cache, once the scan's memory
-    /// grants them and one of the requests at once is free; let go as soon as read. Nothing when the memory can never grant
-    /// them: a warm-up is a convenience, and the question that comes reads them itself.
+    /// grants them and one of the requests at once is free; let go as soon as read. Nothing when no work would make the room
+    /// for them: a warm-up is a convenience, and the question that comes reads them itself.
     /// </summary>
     private static async Task ReadGroupAsync(
         VortexFile file, SegmentRequestSet requests, long bytes, QueryMemory memory, SemaphoreSlim reading, CancellationToken cancellationToken)
@@ -141,18 +141,10 @@ internal sealed partial class DatasetScanBuilder
         await reading.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (!memory.TryGrow(bytes) && !await memory.WaitToGrowAsync(bytes, cancellationToken).ConfigureAwait(false))
-            {
-                return;
-            }
-
-            try
+            using MemoryStep step = memory.Step();
+            if (await step.RoomAsync(bytes, cancellationToken).ConfigureAwait(false))
             {
                 await file.Source.ReadManyAsync(requests, cancellationToken).ConfigureAwait(false);
-            }
-            finally
-            {
-                memory.Shrink(bytes);
             }
         }
         finally
