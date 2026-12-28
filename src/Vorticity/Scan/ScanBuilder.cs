@@ -880,7 +880,7 @@ internal sealed class ScanBuilder
                 batches, _filter, _orderPath, _orderComposite, _descending, _prune, _indexes, (int)cap, nulls)
             {
                 Excluded = excluded,
-                InRowOrder = excluded is null ? (left, live) => InRowOrderAsync(tree, left, read, keep, live) : null,
+                InRowOrder = excluded is null ? (left, live, held) => InRowOrderAsync(tree, left, read, keep, live, held) : null,
             };
         }
 
@@ -2322,9 +2322,10 @@ internal sealed class ScanBuilder
 
     /// <summary>
     /// The rows of <paramref name="rows"/> a key-ordered scan reads of a column whose rows lie in its order, those of the
-    /// blocks <paramref name="live"/> holds: a scan of them in file order, or from the last when the order descends.
+    /// blocks <paramref name="live"/> holds: a scan of them in file order, or from the last when the order descends, that
+    /// goes on from what the walk before it left <paramref name="held"/>.
     /// </summary>
-    private IAsyncEnumerable<RecordBatch> InRowOrderAsync(LayoutTree tree, RowRange rows, ScanProjection read, ScanProjection keep, BlockMask? live)
+    private IAsyncEnumerable<RecordBatch> InRowOrderAsync(LayoutTree tree, RowRange rows, ScanProjection read, ScanProjection keep, BlockMask? live, ScanSegments held)
     {
         long natural = Math.Min(SplitPlan.NaturalBatchRows(tree), int.MaxValue);
         SplitPlan plan = SplitPlan.Compute(tree, rows, read.RootMask, Capped(_filter is null ? WindowBatch(natural) : natural), _windowRows);
@@ -2333,7 +2334,7 @@ internal sealed class ScanBuilder
             Account = _account,
             Prefetch = _prefetch,
             ConsumerHoldsLane = _consumerLane,
-            PrunedCounted = true,
+            GoesOnFrom = held,
         };
 
         // Pruned already, and its exact ranges are these rows.

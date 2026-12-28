@@ -204,6 +204,30 @@ internal sealed class ScanSegments : IDisposable
         }
     }
 
+    /// <summary>
+    /// Takes over what <paramref name="walk"/> holds, whose scan ends where this set's begins: a segment both ask for is read
+    /// once. It is held for <paramref name="batch"/>, the first batch, and dropped as the others are once none asks for it.
+    /// </summary>
+    internal void TakeOver(ScanSegments walk, long batch)
+    {
+        using (walk.Enter())
+        {
+            using (Enter())
+            {
+                (_table, walk._table) = (walk._table, s_unlent);
+                (_count, walk._count) = (walk._count, 0);
+                for (int i = 0; i < _count; i++)
+                {
+                    ref Entry entry = ref Entries[i];
+                    entry.LastUse = batch;
+
+                    // A claim nothing was read for, which no batch of this set would ever publish.
+                    entry.Dead |= entry.Owner is null;
+                }
+            }
+        }
+    }
+
     /// <summary>Whether every segment <paramref name="requests"/> names is held, read.</summary>
     internal bool Holds(SegmentRequestSet requests)
     {

@@ -56,6 +56,11 @@ public sealed partial class OrderedOverSortedTests
         yield return (
             Expr.And(Compared(nameof(Row.Key), ComparisonOp.Greater, 301), Compared(nameof(Row.Key), ComparisonOp.Less, 11_111)),
             r => r.Key is > 301 and < 11_111);
+
+        // Two ranges of the key, each longer than the windows a walk takes first.
+        yield return (
+            Expr.Or(Compared(nameof(Row.Key), ComparisonOp.Less, 5_000), Compared(nameof(Row.Key), ComparisonOp.GreaterOrEqual, 8_001)),
+            r => r.Key is < 5_000 or >= 8_001);
         yield return (Compared(nameof(Row.Group), ComparisonOp.Less, 5), r => r.Group < 5);
         yield return (
             Expr.And(Compared(nameof(Row.Key), ComparisonOp.Greater, 2_000), Compared(nameof(Row.Group), ComparisonOp.Equal, 3)),
@@ -173,6 +178,36 @@ public sealed partial class OrderedOverSortedTests
         Assert.Equal(8, ordered.Windows);
         Assert.InRange(rows.BlocksPruned, 130, 141);
         Assert.Equal(rows.BlocksPruned + nulls.BlocksPruned, ordered.BlocksPruned);
+    }
+
+    /// <summary>The walk goes on inside a block, whose segment it holds: the scan it goes on as takes it over.</summary>
+    [Theory]
+    [InlineData(false, 1)]
+    [InlineData(false, 4)]
+    [InlineData(true, 1)]
+    [InlineData(true, 4)]
+    public async Task ASegmentIsAskedForOnce(bool descending, int degree)
+    {
+        await using VortexFile file = await VortexFile.OpenAsync(await PathAsync(), Ct);
+
+        // The key's zone map is the file's to keep, read by the first question that needs it.
+        Assert.NotEmpty(await RowsAsync(file.ScanBuilder().InKeyOrder(nameof(Row.Key), descending).Project(nameof(Row.At)), 1));
+        ScanCounters metrics = new ScanCounters();
+        ScanBuilder scan = file.ScanBuilder().InKeyOrder(nameof(Row.Key), descending).Project(nameof(Row.Text))
+            .WithDegreeOfParallelism(degree).WithMetrics(metrics);
+        int rows = 0;
+        await foreach (RecordBatch batch in scan.ExecuteAsync().WithCancellation(Ct))
+        {
+            rows += batch.RowCount;
+            if (rows == Rows - Nulls)
+            {
+                // Short of the null keys, whose own read shares a block with these rows.
+                break;
+            }
+        }
+
+        Assert.Equal(8, metrics.Windows);
+        Assert.Equal(((Rows + Block - 1) / Block) - (Nulls / Block), metrics.SegmentRequests);
     }
 
     /// <summary>Past its first windows, or its first split from the end, a read has several splits' reads out before the first answers.</summary>

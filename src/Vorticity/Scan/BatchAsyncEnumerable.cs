@@ -256,8 +256,11 @@ internal sealed class BatchAsyncEnumerable : IAsyncEnumerable<RecordBatch>
     /// </summary>
     internal bool ConsumerHoldsLane { get; init; }
 
-    /// <summary>Whether the blocks its mask proves empty are counted already, by the walk this scan goes on from: it counts none.</summary>
-    internal bool PrunedCounted { get; init; }
+    /// <summary>
+    /// What is held of the walk this scan goes on from, whose rows these follow: the scan takes it over, and counts none of the
+    /// blocks its mask proves empty, all counted by the walk. Null for a scan of its own.
+    /// </summary>
+    internal ScanSegments? GoesOnFrom { get; init; }
 
     /// <summary>
     /// The consumer that takes batches over past the scan's next step (<see cref="BatchHandover"/>); null for a consumer
@@ -318,7 +321,7 @@ internal sealed class BatchAsyncEnumerable : IAsyncEnumerable<RecordBatch>
             zones: zones, widenRows: WidenRows, readAhead: ReadsAhead, account: Account, decoders: Decoders, handover: Handover,
             windows: WindowsAhead(live, _take, forRows: _take is null, cancellationToken))
         {
-            PrunedCounted = PrunedCounted,
+            GoesOnFrom = GoesOnFrom,
         };
         TellKeys(enumerator);
         return enumerator;
@@ -426,8 +429,19 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
     private BlockTally _decodedBlocks;
     private BlockTally _prunedBlocks;
 
-    /// <summary><see cref="BatchAsyncEnumerable.PrunedCounted"/>.</summary>
-    internal bool PrunedCounted { get; init; }
+    /// <summary><see cref="BatchAsyncEnumerable.GoesOnFrom"/>, taken over as it is set.</summary>
+    internal ScanSegments? GoesOnFrom
+    {
+        get;
+        init
+        {
+            field = value;
+            if (value is not null)
+            {
+                _segments.TakeOver(value, batch: 0);
+            }
+        }
+    }
 
 
     /// <summary>
@@ -1966,7 +1980,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
             return;
         }
 
-        if (_metrics is not null && !PrunedCounted)
+        if (_metrics is not null && GoesOnFrom is null)
         {
             _metrics.AddBlocksPruned(_prunedBlocks.Add(new RowRange(split.End, resume)));
         }
@@ -2091,7 +2105,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
 
     private void NotePruned(RowRange split)
     {
-        if (_metrics is not null && !PrunedCounted)
+        if (_metrics is not null && GoesOnFrom is null)
         {
             _metrics.AddBlocksPruned(_prunedBlocks.Add(split, Wanted, _live, Proven, alive: false));
         }

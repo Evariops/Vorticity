@@ -91,10 +91,11 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
     internal IRowExclusion? Excluded { get; init; }
 
     /// <summary>
-    /// A scan of a range of rows whose order is the walk's, in the blocks a mask leaves: what the walk of a sorted column goes
-    /// on as once it has taken <see cref="WindowsFirst"/> windows. Null for a walk that keeps to its windows.
+    /// A scan of a range of rows whose order is the walk's, in the blocks a mask leaves and from the segments the walk holds:
+    /// what the walk of a sorted column goes on as once it has taken <see cref="WindowsFirst"/> windows. Null for a walk that
+    /// keeps to its windows.
     /// </summary>
-    internal Func<RowRange, BlockMask?, IAsyncEnumerable<RecordBatch>>? InRowOrder { get; init; }
+    internal Func<RowRange, BlockMask?, ScanSegments, IAsyncEnumerable<RecordBatch>>? InRowOrder { get; init; }
 
     /// <summary>
     /// The windows a walk of a sorted column takes one after another before the rows left are read as a scan in file order
@@ -426,7 +427,7 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
             }
 
             RowRange left = _owner._descending ? new RowRange(_next + 1 - _left, _next + 1) : new RowRange(_next, _next + _left);
-            _rest = scan(left, _live).GetAsyncEnumerator(_token);
+            _rest = scan(left, _live, _held).GetAsyncEnumerator(_token);
             return true;
         }
 
