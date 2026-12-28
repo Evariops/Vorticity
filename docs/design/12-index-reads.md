@@ -271,9 +271,15 @@ that the zone maps' null counts prune. A consumer that stops early acts as a `LI
 past it are never read. A degree of parallelism applies within a window, whose splits are
 independent, while the windows stay in order.
 
+The rows of a sorted column already lie in its order, so its walk needs windows only to stop cheaply. It
+takes eight of them, then reads the rows left as a scan in file order does, on every lane and ahead of
+its consumer, from the last split when the order descends. Its memory is then such a scan's. A scan
+that starts from the last split reads that one alone for its first batch, then two, then four, since a
+read of the latest rows often stops at once.
+
 What it costs should be read before using it. A window of `W` entries touches as many splits as its
 rows are scattered over. On a sorted column, the rows of consecutive keys are consecutive, so the
-walk is a plain scan. On sorted runs over a column uncorrelated with file order, a window can touch
+walk costs a plain scan. On sorted runs over a column uncorrelated with file order, a window can touch
 one split per row, and a scattered take costs what it costs. Reading 64 rows of an uncorrelated
 column in key order takes about what Rust's reader takes for 64 rows scattered the same way whose
 positions it is given, a take over 64 splits: 0.9 of its time on the x64 machine, both sides reading

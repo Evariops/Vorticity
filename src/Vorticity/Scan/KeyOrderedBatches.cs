@@ -32,6 +32,10 @@ namespace Vorticity.Scanning;
 /// counts the windows and the splits they touched so a caller can tell which case it is in.
 /// </para>
 /// <para>
+/// The rows of a sorted column lie in its order already: its walk takes a few windows, then reads the rows left as a scan in
+/// file order reads them, or from the last split when it descends (<see cref="InRowOrder"/>).
+/// </para>
+/// <para>
 /// A batch is the enumerator's, valid until the next <c>MoveNextAsync</c>, which disposes it and binds
 /// the next window into the same object.
 /// </para>
@@ -85,6 +89,18 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
 
     /// <summary>The rows the walk leaves out whatever the filter says, or null for none.</summary>
     internal IRowExclusion? Excluded { get; init; }
+
+    /// <summary>
+    /// A scan of a range of rows whose order is the walk's, in the blocks a mask leaves: what the walk of a sorted column goes
+    /// on as once it has taken <see cref="WindowsFirst"/> windows. Null for a walk that keeps to its windows.
+    /// </summary>
+    internal Func<RowRange, BlockMask?, IAsyncEnumerable<RecordBatch>>? InRowOrder { get; init; }
+
+    /// <summary>
+    /// The windows a walk of a sorted column takes one after another before the rows left are read as a scan in file order
+    /// reads them, on every lane and ahead of its consumer: one that stops at its first rows reads little past them.
+    /// </summary>
+    private const int WindowsFirst = 8;
 
     public IAsyncEnumerator<RecordBatch> GetAsyncEnumerator(CancellationToken cancellationToken = default) =>
         new Enumerator(this, cancellationToken);
@@ -233,6 +249,10 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
         private long _first;
         private bool _positioned;
         private bool _started;
+
+        // Over a sorted column, whose entries are its rows: the row the walk takes next, and the windows it has taken.
+        private long _next;
+        private int _windows;
         private bool _disposed;
 
         // Whom the walk's blocks are counted for: its question's account, or its own, closed once it is disposed.
@@ -244,6 +264,9 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
         private RecordBatch? _current;
         private bool _hasCurrent;
         private IAsyncEnumerator<RecordBatch>? _tail;
+
+        // The rows left of a sorted column, read as a scan in file order reads them, before the tail.
+        private IAsyncEnumerator<RecordBatch>? _rest;
 
         internal Enumerator(KeyOrderedBatches owner, CancellationToken token)
         {
@@ -307,7 +330,7 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
         }
 
         public RecordBatch Current =>
-            _tail is not null ? _tail.Current : _hasCurrent ? _current! : ScanThrow.NoCurrentBatch<RecordBatch>();
+            _rest is not null ? _rest.Current : _tail is not null ? _tail.Current : _hasCurrent ? _current! : ScanThrow.NoCurrentBatch<RecordBatch>();
 
         public async ValueTask<bool> MoveNextAsync()
         {
@@ -316,6 +339,11 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
             if (_tail is not null)
             {
                 return await _tail.MoveNextAsync().ConfigureAwait(false);
+            }
+
+            if (_rest is not null)
+            {
+                return await MoveInRowOrderAsync().ConfigureAwait(false);
             }
 
             if (!_started)
@@ -327,6 +355,10 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
             while (true)
             {
                 _token.ThrowIfCancellationRequested();
+                if (GoesOnInRowOrder())
+                {
+                    return await MoveInRowOrderAsync().ConfigureAwait(false);
+                }
 
                 // Everything the window reads, its key source's zones included, is numbered from
                 // here: once the window is executed, what nothing from here on used is released.
@@ -334,14 +366,7 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
                 int count = await CollectAsync().ConfigureAwait(false);
                 if (count == 0)
                 {
-                    // The walk is done; the rows no source holds come last (ScanBuilder.InKeyOrder).
-                    if (_owner._nulls is null)
-                    {
-                        return false;
-                    }
-
-                    _tail = _owner._nulls.GetAsyncEnumerator(_token);
-                    return await _tail.MoveNextAsync().ConfigureAwait(false);
+                    return await MoveInTailAsync().ConfigureAwait(false);
                 }
 
                 try
@@ -376,6 +401,55 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
             }
         }
 
+        /// <summary>The walk is done; the rows no source holds come last (<see cref="ScanBuilder.InKeyOrder(string, bool)"/>).</summary>
+        private async ValueTask<bool> MoveInTailAsync()
+        {
+            if (_owner._nulls is null)
+            {
+                return false;
+            }
+
+            _tail = _owner._nulls.GetAsyncEnumerator(_token);
+            return await _tail.MoveNextAsync().ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Whether the walk goes on as a scan of the rows left, which it then starts: one of a sorted column, that has taken its
+        /// first windows and has as many left at least, all in its last slice.
+        /// </summary>
+        private bool GoesOnInRowOrder()
+        {
+            if (_windows < WindowsFirst || !_positioned || _slice != _slices.Count - 1 || _left < (long)WindowsFirst * _owner._window
+                || _owner.InRowOrder is not { } scan || !TellsRows)
+            {
+                return false;
+            }
+
+            RowRange left = _owner._descending ? new RowRange(_next + 1 - _left, _next + 1) : new RowRange(_next, _next + _left);
+            _rest = scan(left, _live).GetAsyncEnumerator(_token);
+            return true;
+        }
+
+        private async ValueTask<bool> MoveInRowOrderAsync()
+        {
+            if (await _rest!.MoveNextAsync().ConfigureAwait(false))
+            {
+                return true;
+            }
+
+            await _rest.DisposeAsync().ConfigureAwait(false);
+            _rest = null;
+            _slice = _slices.Count;
+            _positioned = false;
+            return await MoveInTailAsync().ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Whether the walk's rows are told by its ranks, the source left where it is: a sorted column's entries are its rows, and
+        /// their keys are the scan's to read when it delivers them. Not when the reads check what the file states of the keys.
+        /// </summary>
+        private bool TellsRows => _source is SortedColumnWalker && !_scan.File.ReadOptions.VerifyStatistics;
+
         public async ValueTask DisposeAsync()
         {
             if (_disposed)
@@ -385,6 +459,11 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
 
             _disposed = true;
             Release();
+            if (_rest is not null)
+            {
+                await _rest.DisposeAsync().ConfigureAwait(false);
+            }
+
             if (_tail is not null)
             {
                 await _tail.DisposeAsync().ConfigureAwait(false);
@@ -500,6 +579,25 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
             bool descending = _owner._descending;
             long rowCount = _scan.File.RowCount;
             int count = 0;
+            _windows++;
+            while (TellsRows && count < _owner._window && _slice < _slices.Count)
+            {
+                if (!_positioned)
+                {
+                    (long low, long high) = _slices[_slice];
+                    _left = high - low;
+                    _next = ((SortedColumnWalker)source).FirstRow + (descending ? high - 1 : low);
+                    _positioned = true;
+                }
+
+                _next = TakeRows(_next, rowCount, descending, ref count);
+                if (_left == 0)
+                {
+                    _positioned = false;
+                    _slice++;
+                }
+            }
+
             while (count < _owner._window)
             {
                 if (!_positioned)
