@@ -57,7 +57,7 @@ Both calls fill the writer's builder on the caller's thread. The writer compress
 await writer.WriteRecordsAsync<Reading>(readings, ct);
 ```
 
-`WriteRecordsAsync` cuts an array already in memory into parts of whole blocks and fills them on the session's lanes. The file holds the rows in the array's order, and is the one `WriteAsync` writes.
+`WriteRecordsAsync` cuts an array already in memory into parts of whole blocks and fills them on the session's lanes, while the writer takes them in the array's order. The file holds the rows `WriteAsync` writes, in the same order. A part holds sixteen blocks at least, 131,072 rows at the default block: an array of fewer rows is copied on your thread, so hand over a large array at once rather than a piece at a time.
 
 ```csharp
 WritePart<Reading>[] parts = new WritePart<Reading>[4];

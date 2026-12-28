@@ -89,6 +89,14 @@ internal abstract unsafe class ColumnStore
     /// <summary>The bytes the accepted rows occupy.</summary>
     internal abstract long CommittedBytes { get; }
 
+    /// <summary>
+    /// Makes room for <paramref name="rows"/> rows past the last in the buffers whose bytes a row are known, so that rows
+    /// appended one at a time do not grow them, each growth copying the rows before it.
+    /// </summary>
+    internal virtual void EnsureRoom(int rows)
+    {
+    }
+
     /// <summary>Appends one row holding the type's default value: zero, false, empty.</summary>
     internal abstract void AppendDefault();
 

@@ -20,6 +20,12 @@ namespace Vorticity;
 /// </remarks>
 public sealed partial class VortexFileWriter
 {
+    /// <summary>
+    /// The fewest blocks of a part of records: the file takes a part at once, and is done with its blocks before it takes the
+    /// next, so that small parts leave the lanes waiting at each one's end.
+    /// </summary>
+    private const int PartBlocks = 16;
+
     private readonly Lock _partsGate = new Lock();
     private Queue<WritePart>? _parts;
     private SemaphoreSlim? _partSlots;
@@ -79,7 +85,8 @@ public sealed partial class VortexFileWriter
 
     /// <summary>
     /// Writes <paramref name="records"/>: turned into columns a part of whole blocks at a time on the session's lanes, and the
-    /// parts written in the records' order. The file is the one <c>WriteAsync(records.Span)</c> writes.
+    /// parts written in the records' order, after the rows written before them. The file holds the rows
+    /// <c>WriteAsync(records.Span)</c> writes, in the same order.
     /// </summary>
     /// <typeparam name="TRecord">The record type.</typeparam>
     /// <param name="records">The records, read before this returns.</param>
@@ -89,14 +96,14 @@ public sealed partial class VortexFileWriter
         where TRecord : IVortexRecord<TRecord>
     {
         ThrowIfDone();
-        int degree = Math.Max(1, Session.Options.MaxDegreeOfParallelism);
+        int degree = Math.Clamp(_lanes, 1, Math.Max(1, Session.Options.MaxDegreeOfParallelism));
         int block = _blockRows > 0 ? _blockRows : VortexWriteOptions.Default.BlockRows;
 
-        // Whole blocks a part, a block at least, and two parts a lane at most, the parts a writer holds open at once: a
-        // share rounded down left one part more, which waited for a place none of the others gives back before it is made.
+        // Whole blocks a part, and two parts a lane at most, the parts a writer holds open at once: a share rounded down left
+        // one part more, which waited for a place none of the others gives back before it is made.
         long shares = 2L * degree;
         long share = (records.Length + shares - 1) / shares;
-        int per = (int)Math.Min(int.MaxValue, Math.Max(block, (share + block - 1) / block * block));
+        int per = (int)Math.Min(int.MaxValue, Math.Max((long)PartBlocks * block, (share + block - 1) / block * block));
         if (degree == 1 || records.Length <= per)
         {
             await WriteAsync(records.Span, cancellationToken).ConfigureAwait(false);
@@ -112,7 +119,8 @@ public sealed partial class VortexFileWriter
 
         try
         {
-            // The caller writes a part, and each lane of the session's free now another, the parts taken in their order.
+            // The caller fills a part, and each lane of the session's free now another. One of them takes the parts filled,
+            // in their order; the others wait for nothing and give their lanes back, which the file's own work then takes.
             await Execution.Lanes.ForAsync(
                 Session.Lanes,
                 count,
@@ -121,8 +129,9 @@ public sealed partial class VortexFileWriter
                 {
                     int start = i * per;
                     ReadOnlyMemory<TRecord> slice = records.Slice(start, Math.Min(per, records.Length - start));
-                    TRecord.WriteRows(parts[i].Builder, slice.Span);
-                    await parts[i].WriteAsync(token).ConfigureAwait(false);
+                    RecordRows.Append(parts[i].Builder, slice.Span);
+                    parts[i].SettleWritten();
+                    await TakeSettledPartsAsync(token).ConfigureAwait(false);
                 },
                 cancellationToken).ConfigureAwait(false);
         }
@@ -146,36 +155,75 @@ public sealed partial class VortexFileWriter
         await turn.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            while (true)
-            {
-                WritePart? head;
-                lock (_partsGate)
-                {
-                    head = _parts is { Count: > 0 } queue && queue.Peek().Settled ? queue.Dequeue() : null;
-                }
-
-                if (head is null)
-                {
-                    return;
-                }
-
-                try
-                {
-                    if (head.Written)
-                    {
-                        await WritePartRowsAsync(head.Root, cancellationToken).ConfigureAwait(false);
-                    }
-                }
-                finally
-                {
-                    head.Root.Release();
-                    _partSlots!.Release();
-                }
-            }
+            await TakeHeadsAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
             turn.Release();
+        }
+    }
+
+    /// <summary>
+    /// Takes the parts settled at the queue's head unless another flow is taking them, which then takes the caller's too:
+    /// a flow that holds a lane does not wait for its turn with it.
+    /// </summary>
+    /// <remarks>
+    /// The head is read again once the turn is given back: a part settled after the last read of it, whose flow found the
+    /// turn taken and left, is taken here.
+    /// </remarks>
+    private async ValueTask TakeSettledPartsAsync(CancellationToken cancellationToken)
+    {
+        SemaphoreSlim turn = _partTurn!;
+        while (HeadSettled() && await turn.WaitAsync(0, CancellationToken.None).ConfigureAwait(false))
+        {
+            try
+            {
+                await TakeHeadsAsync(cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                turn.Release();
+            }
+        }
+    }
+
+    /// <summary>Whether the part at the queue's head is settled.</summary>
+    private bool HeadSettled()
+    {
+        lock (_partsGate)
+        {
+            return _parts is { Count: > 0 } queue && queue.Peek().Settled;
+        }
+    }
+
+    /// <summary>Under the parts' turn: takes the parts at the queue's head until one is not settled.</summary>
+    private async ValueTask TakeHeadsAsync(CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            WritePart? head;
+            lock (_partsGate)
+            {
+                head = _parts is { Count: > 0 } queue && queue.Peek().Settled ? queue.Dequeue() : null;
+            }
+
+            if (head is null)
+            {
+                return;
+            }
+
+            try
+            {
+                if (head.Written)
+                {
+                    await WritePartRowsAsync(head.Root, cancellationToken).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                head.Root.Release();
+                _partSlots!.Release();
+            }
         }
     }
 
@@ -194,7 +242,9 @@ public sealed partial class VortexFileWriter
             return;
         }
 
+        // The rows the writer's own builder took before the parts, which it may hold still, go first.
         Carry();
+        await DrainAsync(cancellationToken).ConfigureAwait(false);
         _acceptedRows += rows;
         CanonicalArena arena = BuilderArena();
         try
@@ -249,12 +299,17 @@ public abstract class WritePart : IDisposable
     /// <exception cref="InvalidOperationException">The part was written or disposed already.</exception>
     public ValueTask WriteAsync(CancellationToken cancellationToken = default)
     {
+        SettleWritten();
+        return _writer.TakePartAsync(cancellationToken);
+    }
+
+    /// <summary>Marks the part written, for the flow that takes the parts to hand its rows to the file.</summary>
+    internal void SettleWritten()
+    {
         if (Interlocked.CompareExchange(ref _state, 1, 0) != 0)
         {
             throw new InvalidOperationException("A part is written once.");
         }
-
-        return _writer.TakePartAsync(cancellationToken);
     }
 
     /// <summary>

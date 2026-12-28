@@ -47,4 +47,5 @@ Vorticity.Tests.Writing.DateTimePartsPlanTests
 Vorticity.Tests.Writing.DistinctTableTests
 Vorticity.Tests.Writing.InlineViewTests
 Vorticity.Tests.Writing.PlanSeedTests
+Vorticity.Tests.Writing.RecordRowsTests
 Vorticity.Tests.Writing.ZstdFramesTests

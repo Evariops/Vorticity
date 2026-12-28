@@ -203,6 +203,12 @@ internal static class BuilderValues
                 }
 
                 return ticks * 100;
+
+            // The two units most instants are stored in, divided by a constant.
+            case TimeUnit.Microseconds:
+                return TemporalConvert.FloorDiv(ticks, TimeSpan.TicksPerMicrosecond);
+            case TimeUnit.Milliseconds:
+                return TemporalConvert.FloorDiv(ticks, TimeSpan.TicksPerMillisecond);
             default:
                 return TemporalConvert.FloorDiv(ticks, TemporalUnits.TicksPer(store.TemporalUnit));
         }
