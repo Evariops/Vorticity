@@ -174,29 +174,151 @@ internal sealed class UnionScanSource : ScanSource, IRowsCapability, IStatistics
     /// The batches of each member <paramref name="spec"/> keeps rows of, the members in their order, the last first for a
     /// read from the end, each batch at its place among the rows of the whole.
     /// </summary>
+    /// <remarks>
+    /// A member that keeps few rows, or none, costs its round trips all the same: one row looked up by its key in four
+    /// datasets waited for them one after the other. A question that filters, or that takes rows by their places, has the
+    /// next members look for their first batch beside the one it reads: one of them at first, then twice as many each time it
+    /// comes to another, each on a lane free then, so that one that stops at its first rows has asked little of the others and
+    /// a scan of one lane computes on its caller's thread alone. One that keeps every row waits next to nothing between two
+    /// members, for a member's window of batches held all along.
+    /// </remarks>
     private async IAsyncEnumerable<RecordBatch> ConcatAsync(ScanSpec spec, ScanCounters metrics, [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        for (int i = 0; i < _members.Length; i++)
+        bool ahead = ReadsRoundTrips && (spec.Filter is not null || spec.Take is not null)
+            && spec is { ReadAhead: null, Handover: null, Answering: null, Options.Prefetch: > 0 };
+        int degree = spec.Options.DegreeOfParallelism > 0 ? spec.Options.DegreeOfParallelism : Session.Options.MaxDegreeOfParallelism;
+        MembersInTurn members = new MembersInTurn(this, spec, metrics, ahead ? degree - 1 : 0, cancellationToken);
+        await using (members.ConfigureAwait(false))
         {
-            int m = spec.Backward ? _members.Length - 1 - i : i;
-            if (MemberSpec(m, spec) is not { } asked)
+            while (await members.NextAsync().ConfigureAwait(false) is { } member)
             {
-                continue;
+                RecordBatch? view = null;
+                try
+                {
+                    for (bool more = await member.FirstAsync().ConfigureAwait(false); more; more = await member.Batches.MoveNextAsync().ConfigureAwait(false))
+                    {
+                        yield return InWhole(member.Batches.Current, _starts[member.Place], ref view);
+                    }
+                }
+                finally
+                {
+                    view?.Dispose();
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// The members a scan reads, in its order, those of the next few already looking for their first batch; each is given back
+    /// when the scan comes to the next, and those it never came to are called off and awaited when it ends.
+    /// </summary>
+    /// <param name="union">The set.</param>
+    /// <param name="spec">What the scan asks of the whole.</param>
+    /// <param name="metrics">What the scan counts.</param>
+    /// <param name="most">How many members look for their first batch beside the one read at most: one at first, twice as many at each member; 0 for none.</param>
+    /// <param name="cancellationToken">Cancels the scan.</param>
+    private sealed class MembersInTurn(UnionScanSource union, ScanSpec spec, ScanCounters metrics, int most, CancellationToken cancellationToken) : IAsyncDisposable
+    {
+        private readonly Queue<Member> _begun = new Queue<Member>();
+
+        // What calls off the members begun; null when none ever is.
+        private readonly CancellationTokenSource? _stop = most > 0 ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken) : null;
+        private Member? _read;
+        private int _width = Math.Min(1, most);
+        private int _next;
+
+        /// <summary>The next member the spec keeps rows of, the one before given back, and those after it begun; null past the last.</summary>
+        internal async ValueTask<Member?> NextAsync()
+        {
+            await GiveBackAsync().ConfigureAwait(false);
+            _read = _begun.TryDequeue(out Member? begun) ? begun : Following();
+            while (_read is not null && _next < union._members.Length && _begun.Count < _width && Execution.Lanes.TryTake(union.Session.Lanes, out long lane))
+            {
+                if (Following() is not { } after)
+                {
+                    union.Session.Lanes.Exit(lane);
+                    break;
+                }
+
+                after.Begin(union.Session.Lanes, lane);
+                _begun.Enqueue(after);
             }
 
-            long start = _starts[m];
-            RecordBatch? view = null;
+            _width = Math.Min(2 * _width, most);
+            return _read;
+        }
+
+        private Member? Following()
+        {
+            while (_next < union._members.Length)
+            {
+                int m = spec.Backward ? union._members.Length - 1 - _next : _next;
+                _next++;
+                if (union.MemberSpec(m, spec) is { } asked)
+                {
+                    return new Member(m, union._members[m].Rows.BatchesAsync(asked, metrics).GetAsyncEnumerator(_stop?.Token ?? cancellationToken));
+                }
+            }
+
+            return null;
+        }
+
+        private async ValueTask GiveBackAsync()
+        {
+            if (_read is { } read)
+            {
+                _read = null;
+                await read.Batches.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (_begun.Count > 0 && _stop is not null)
+            {
+                await _stop.CancelAsync().ConfigureAwait(false);
+            }
+
             try
             {
-                await foreach (RecordBatch batch in _members[m].Rows.BatchesAsync(asked, metrics).WithCancellation(cancellationToken).ConfigureAwait(false))
-                {
-                    yield return InWhole(batch, start, ref view);
-                }
+                await GiveBackAsync().ConfigureAwait(false);
             }
             finally
             {
-                view?.Dispose();
+                while (_begun.TryDequeue(out Member? begun))
+                {
+                    await begun.CallOffAsync().ConfigureAwait(false);
+                }
+
+                _stop?.Dispose();
             }
+        }
+    }
+
+    /// <summary>A member's batches as a scan of the whole reads them.</summary>
+    private sealed class Member(int place, IAsyncEnumerator<RecordBatch> batches)
+    {
+        private Execution.Begun<bool> _first;
+
+        /// <summary>The member's place in the whole.</summary>
+        internal int Place => place;
+
+        internal IAsyncEnumerator<RecordBatch> Batches => batches;
+
+        /// <summary>Looks for the first batch ahead of the member's turn, on the lane of <paramref name="lanes"/> taken as <paramref name="entered"/>.</summary>
+        internal void Begin(Execution.LaneBudget lanes, long entered) =>
+            _first.Keep(new ValueTask<bool>(Execution.Lanes.RunOnAsync(lanes, entered, batches.MoveNextAsync)));
+
+        /// <summary>Whether the member has a first batch, looked for now unless it was begun.</summary>
+        internal ValueTask<bool> FirstAsync() => _first.IsHeld ? _first.TakeAsync() : batches.MoveNextAsync();
+
+        /// <summary>Awaits the look for a first batch nobody took, called off, its failure counted unless it is the stop, and gives the batches back.</summary>
+        internal async ValueTask CallOffAsync()
+        {
+            Task first = _first.TakeAsync().AsTask();
+            await first.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            VortexTelemetry.Ended(first, "union.members_ahead");
+            await batches.DisposeAsync().ConfigureAwait(false);
         }
     }
 
