@@ -33,7 +33,6 @@ public sealed class ArrayBlobCorpusTests
         "types/uuid_nullable_r1024",
         "containers/flat_inline_array_node",
         "encodings/fastlanes_delta",
-        "containers/experimental_patched_array_editions_off",
         "containers/all_null_i64_explicit_validity_r1025",
     ];
 

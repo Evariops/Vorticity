@@ -430,9 +430,10 @@ public sealed class ArrayBlobReaderTests
     [Fact]
     public void StatisticsAreReadWithoutBeingDecoded()
     {
-        // Every array node in every corpus file carries a stats table, so this path is hot even
-        // though nothing in the reader uses a statistic for a correctness decision.
-        CorpusBlobs blobs = CorpusBlobs.Load("types/i64_nonnull_r1024");
+        // Array nodes carry a stats table where their writer had one to give, so this path is hot
+        // even though nothing in the reader uses a statistic for a correctness decision. The leaf
+        // read here is a dictionary's codes, whose bounds the reference computed to pack them.
+        CorpusBlobs blobs = CorpusBlobs.Load("containers/dict_layout");
         ArrayEncodingId[] encodings = new ArrayEncodingId[blobs.ArrayEncodingIds.Length];
         for (int i = 0; i < encodings.Length; i++)
         {
@@ -442,7 +443,7 @@ public sealed class ArrayBlobReaderTests
 
         ArrayNodeArena arena = new ArrayNodeArena();
         using BlockOwner owner =
-            BlockOwner.CopyOf(blobs.Leaves[0].Segment, 64);
+            BlockOwner.CopyOf(blobs.Leaves[1].Segment, 64);
         ArrayBlobReader.Load(arena, owner.Buffer, encodings);
 
         ArrayNode root = arena.Root;
@@ -452,10 +453,8 @@ public sealed class ArrayBlobReaderTests
         Assert.False(stats.IsEmpty);
 
         // The stat bytes must lie inside the arena's FlatBuffer copy and parse as a ScalarValue.
-        if (stats.HasMin)
-        {
-            Assert.NotEqual(0, stats.MinBytes.Length);
-        }
+        Assert.True(stats.HasMin);
+        Assert.NotEqual(0, stats.MinBytes.Length);
 
         // Absent tri-states must read as absent, not as a defaulted false/0.
         bool sortedKnown = stats.TryGetIsSorted(out bool sorted);

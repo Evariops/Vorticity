@@ -29,7 +29,7 @@ anchored in the Rust reference, in both directions. Tests use xUnit v3 on Micros
 
 ## 3. The golden corpus
 
-`tools/conformance-gen`, a Rust crate that pins the vortex crates, writes the corpus under `tests/Vorticity.Conformance/corpus`: 894 files, deterministic from a fixed seed, across the seven core editions from `core2025.05.0` to `core2026.08.3`. It was first written with 0.86.1 and regenerated with 0.90.0, 0.93.0, then 0.95.0, to the same array, layout, extension and aggregate ids. 0.93.0 added files no earlier release writes: the legacy `vortex.stats` zone map, which closes the last layout the corpus lacked, a footer carrying nested file statistics, and sixteen whose root is a nullable struct. The matrix is deliberate:
+`tools/conformance-gen`, a Rust crate that pins the vortex crates, writes the corpus under `tests/Vorticity.Conformance/corpus`: 892 files, deterministic from a fixed seed, across the seven core editions from `core2025.05.0` to `core2026.08.3`. It was first written with 0.86.1 and regenerated with 0.90.0, 0.93.0, 0.95.0, then 0.99.0, to the same array, layout, extension and aggregate ids but one, `vortex.patched`, which 0.99.0 does not write: the last file that held it is kept in `tests/Vorticity.Tests/Data/retired-encodings`. 0.93.0 added files no earlier release writes: the legacy `vortex.stats` zone map, which closes the last layout the corpus lacked, a footer carrying nested file statistics, and sixteen whose root is a nullable struct. The matrix is deliberate:
 
 - every dtype × nullability × row counts of 0, 1, 1 023, 1 024, 1 025, 8 191, 8 192 and 8 193,
   because the block edges at 1 024 (FastLanes) and 8 192 (the default block) are where bugs live
@@ -119,7 +119,7 @@ format match ([06-row-encoding.md](06-row-encoding.md)):
 
 ## 8. Read forever
 
-Files written under the oldest edition must stay readable, and the corpus holds files written under each edition from `core2025.05.0` on. The files of the older editions are what catches a reader that hard-codes the encodings of the newest edition. They are written by the pinned 0.95.0 generator restricted to each edition, which gives the same component set as the 0.36.0 floor with a modern writer. Files from a 0.36.0 writer itself would need a second, older generator.
+Files written under the oldest edition must stay readable, and the corpus holds files written under each edition from `core2025.05.0` on. The files of the older editions are what catches a reader that hard-codes the encodings of the newest edition. They are written by the pinned 0.99.0 generator restricted to each edition, which gives the same component set as the 0.36.0 floor with a modern writer. Files from a 0.36.0 writer itself would need a second, older generator.
 
 A CI job vendors the upstream schemas again and reports any drift. A change there is a format change,
 reviewed against [90-registry.md](90-registry.md), and the corpus is regenerated with the generator

@@ -9,19 +9,20 @@ description = "Generates the golden Vortex corpus and expected-value sidecars fo
 # version its corpus was generated against, and a version bump is a corpus regeneration, not a
 # dependency update.
 #
-# 0.95.0 is the newest release; it can target every frozen core edition up to core2026.08.3, so
+# 0.99.0 is the newest release; it can target every frozen core edition up to core2026.08.3, so
 # the corpus can cover every component in our scope with nothing left out. It requires
 # rustc >= 1.95 (local toolchain is 1.98.1, verified). The corpus was generated with 0.86.1 until
-# 2026-11-04, with 0.90.0 until 2026-11-22, with 0.93.0 until 2026-11-30, and regenerated with
-# 0.95.0 to the same coverage.
+# 2026-11-04, with 0.90.0 until 2026-11-22, with 0.93.0 until 2026-11-30, with 0.95.0 until
+# 2026-12-28, and regenerated with 0.99.0 to the same coverage but for `vortex.patched`, which it
+# no longer writes.
 [dependencies]
-vortex = "=0.97.0"
+vortex = "=0.99.0"
 # Only needed to name individual compression schemes: `SchemeId` is opaque outside this crate,
 # and the `vortex` facade re-exports the compressor types but not `vortex_btrblocks::schemes`.
-vortex-btrblocks = "=0.97.0"
+vortex-btrblocks = "=0.99.0"
 # `vortex.onpair` is the one encoding whose array crate the `vortex` facade does not re-export
-# (see `vortex-0.95.0/src/lib.rs`'s `pub mod encodings`), and forcing it needs `onpair_compress`.
-vortex-onpair = "=0.97.0"
+# (see `vortex-0.99.0/src/lib.rs`'s `pub mod encodings`), and forcing it needs `onpair_compress`.
+vortex-onpair = "=0.99.0"
 # Ground truth for the `vortex.pco` port: pco's own metadata parser, so a C# parser can be checked
 # field by field against the reference rather than against my reading of its source.
 pco = "=1.1.0"
@@ -40,11 +41,11 @@ parquet = { version = "=60.3.0", default-features = false }
 # Only for `flatbuffers::root` over the footer's statistics table (src/field_stats.rs): the reader
 # no longer hands the legacy `field_stats` out, and the footer's generated code has no root
 # function for that table. The version the vortex crates resolve, so one copy serves both.
-flatbuffers = "25.12.19"
+flatbuffers = "26.12.11"
 
 [dev-dependencies]
 # For examples/gen_shredded_variants: the Arrow variant crates the reference's
-# `vortex.parquet.variant` is built on, at the versions vortex-parquet-variant 0.95.0 takes, whose
+# `vortex.parquet.variant` is built on, at the versions vortex-parquet-variant 0.99.0 takes, whose
 # `json_to_variant` and `shred_variant` make the shredded columns the reference itself would.
 # Pinned exactly, at what the lock resolved them to, as the reference is: a caret on 59.2 once let
 # them move under the corpus. They are the 60 family of arrow-rs, the one the reference accepts
