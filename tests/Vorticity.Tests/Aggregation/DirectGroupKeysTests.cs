@@ -224,8 +224,10 @@ public sealed partial class DirectGroupKeysTests
                         totals.Plan.Watch = partitions => lanes = partitions;
                         List<DenseTotal> read = await ListAsync(totals.As<DenseTotal>());
 
-                        // Seven lanes may each meet too few rows to number the span.
-                        Assert.True(degree == 7 || whole == Array.Exists(lanes, lane => lane.NumberedDense));
+                        // Seven lanes may each meet too few rows to number the span, and the lanes number none where the process lacks
+                        // the room of three times their tables, as a 32-bit one may beside the other tests.
+                        bool numbered = Array.Exists(lanes, lane => lane.NumberedDense);
+                        Assert.True(whole == numbered || (whole && (degree == 7 || !Environment.Is64BitProcess)));
                         Assert.Equal(0, budget.ReservedBytes);
                         if (!shape.StartsWith("by", StringComparison.Ordinal))
                         {
