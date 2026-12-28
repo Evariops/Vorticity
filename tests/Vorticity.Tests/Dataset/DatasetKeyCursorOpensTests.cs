@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using Vorticity.Dataset;
 using Vorticity.Expressions;
 using Vorticity.Keys;
+using Vorticity.Writing;
 using Xunit;
 
 namespace Vorticity.Tests.Dataset;
@@ -210,6 +211,55 @@ public sealed partial class DatasetKeyCursorOpensTests
         Assert.Equal(Held, await cursor.CountAtKeyAsync(Ct));
         rounds.Holding = false;
     }
+
+    /// <summary>A round of a selection by rank bounds its entry in every object at once, and the objects a key past them brings in join at once.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TheObjectsOfARankAreReadInOneRound(bool joining)
+    {
+        const int Held = 8;
+        const int HeldRows = 4_000;
+        await using MemoryObjectStore store = new MemoryObjectStore();
+        DatasetOptions options = Options() with { Write = new VortexWriteOptions { RowBlockSize = 1_000, DataBlockTargetBytes = 1 } };
+        Random random = new Random(7);
+        List<long> keys = [];
+        await using (VortexDataset written = await VortexDataset.CreateAsync(store, Wide.Schema, options, Ct))
+        {
+            byte[] text = new byte[150];
+            for (int o = 0; o < Held; o++)
+            {
+                // The objects' keys interleave; their texts keep the zones of keys out of what an open reads.
+                await using ObjectDraft draft = written.StartObject();
+                Wide[] rows = new Wide[HeldRows];
+                for (int i = 0; i < HeldRows; i++)
+                {
+                    random.NextBytes(text);
+                    rows[i] = new Wide((i * 100L) + random.Next(100), Convert.ToBase64String(text));
+                    keys.Add(rows[i].Key);
+                }
+
+                await draft.Writer.WriteAsync<Wide>(rows, Ct);
+                await written.AppendAsync(draft, Ct);
+            }
+        }
+
+        keys.Sort();
+        await using RoundStore rounds = new RoundStore(store);
+        await using VortexDataset dataset = await VortexDataset.OpenAsync(rounds, options, Ct);
+        await dataset.Snapshot.ReadRootsAsync(Ct);
+        await using DatasetKeyCursor cursor = await DatasetKeyCursor.OpenAsync(dataset, Ct);
+
+        // A selection starts with the objects whose rows pass the rank: all of them, or one, which the seven others join.
+        int rank = joining ? 1_500 : ((Held - 1) * HeldRows) + 500;
+        int[] sizes = joining ? [1, 1, 7, 7] : [Held, 1, Held - 1];
+        Assert.True(await rounds.RoundsAsync(() => cursor.SeekRankAsync(rank, Ct).AsTask(), sizes, Ct));
+        Assert.Equal(keys[rank], cursor.Key.SignedValue);
+    }
+
+    /// <summary>A number's key beside a text wide enough to fill the end of the object, which an open reads.</summary>
+    [VortexRecord]
+    public partial record struct Wide(long Key, string Text);
 
     private static string Name(long key) => FormattableString.Invariant($"key {key:D6}");
 
