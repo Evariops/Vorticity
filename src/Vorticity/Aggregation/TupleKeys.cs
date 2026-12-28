@@ -294,9 +294,9 @@ internal sealed class TupleKeys : GroupKeys
     private ScratchBlock<KeyTuple> _block;
     private ScratchBlock<TextWord> _words;
 
-    // A dictionary's entries' words, and which of them a batch made (DictionaryTexts).
-    private ScratchBlock<TextWord> _entryWords;
-    private ScratchBlock<ulong> _entriesMade;
+    // The words of the entries of each text column's dictionary (DictionaryTexts), and the number of the block being assigned.
+    private EntryWords[]? _entries;
+    private long _assigned;
 
     internal TupleKeys(TupleLayout layout, FixedKeys<KeyTuple> tuples)
     {
@@ -321,6 +321,7 @@ internal sealed class TupleKeys : GroupKeys
 
     internal override bool Assign(CanonicalArena arena, ReadOnlySpan<int> nodes, int rows, ReadOnlySpan<ulong> selection, Block<int> rowGroups, GroupRanges ranges)
     {
+        _assigned++;
         Scratch.Grow(ref _block, Math.Min(rows, Chunk));
         for (int start = 0; start < rows; start += Chunk)
         {
@@ -434,22 +435,17 @@ internal sealed class TupleKeys : GroupKeys
     }
 
     /// <summary>
-    /// <see cref="Texts(CanonicalArena, int, int, int, ref byte, int, int)"/> of a column kept in a dictionary: each entry's word made once, the first time a row of the
-    /// rows names its code, a long text numbered then and not again for every row that names it; the rows take their
-    /// entry's word through their code, the dictionary never written out a row at a time.
+    /// <see cref="Texts(CanonicalArena, int, int, int, ref byte, int, int)"/> of a column kept in a dictionary: each entry's word made once, the first time a row names
+    /// its code, for every block that views the dictionary (<see cref="EntryWords"/>), a long text numbered then and not
+    /// again; the rows take their entry's word through their code, the dictionary never written out a row at a time.
     /// </summary>
     private void DictionaryTexts(CanonicalArena arena, int node, int start, int end, ref byte first, int offset, int component)
     {
         int entries = EncodedForms.Dictionary(arena, node, out ReadOnlySpan<uint> codes);
         BytesBlock dictionary = BytesBlock.Canonical(arena, entries, out ReadOnlySpan<ulong> validEntries);
         ReadOnlySpan<ulong> present = ArenaWords.Validity(arena, node);
-        int count = dictionary.Length;
-        int words = (count + 63) >> 6;
-        Scratch.Grow(ref _entryWords, count);
-        Scratch.Grow(ref _entriesMade, words);
-        Span<TextWord> made = _entryWords.AsSpan(0, count);
-        Span<ulong> known = _entriesMade.AsSpan(0, words);
-        known.Clear();
+        _entries ??= new EntryWords[_layout.Shapes.Length];
+        _entries[component].Of(arena.OriginOf(entries), _assigned, dictionary.Length, out Span<TextWord> made, out Span<ulong> known);
         byte flag = (byte)(1 << component);
         for (int i = 0; i < end - start; i++)
         {
@@ -564,8 +560,18 @@ internal sealed class TupleKeys : GroupKeys
     internal override GroupKeys? Appending(TableArrays? account) => _tuples.Appending(account) is { } appending ? Wrap(appending) : null;
 
     internal override long Footprint =>
-        _tuples.Footprint + ((long)_block.Length * TupleLayout.Bytes) + ((long)(_words.Length + _entryWords.Length) * TupleLayout.WordBytes)
-        + ((long)_entriesMade.Length * sizeof(ulong));
+        _tuples.Footprint + ((long)_block.Length * TupleLayout.Bytes) + ((long)_words.Length * TupleLayout.WordBytes) + EntriesFootprint();
+
+    private long EntriesFootprint()
+    {
+        long bytes = 0;
+        foreach (EntryWords entries in _entries ?? [])
+        {
+            bytes += entries.Footprint;
+        }
+
+        return bytes;
+    }
 
     internal override long GrowthFor(int more) => _tuples.GrowthFor(more);
 
@@ -581,8 +587,12 @@ internal sealed class TupleKeys : GroupKeys
         Count = 0;
         Scratch.Return(ref _block);
         Scratch.Return(ref _words);
-        Scratch.Return(ref _entryWords);
-        Scratch.Return(ref _entriesMade);
+        foreach (ref EntryWords entries in _entries.AsSpan())
+        {
+            entries.Release();
+        }
+
+        _entries = null;
     }
 
     internal override void Reserve(int groups) => _tuples.Reserve(groups);
@@ -852,6 +862,43 @@ internal sealed class TupleKeys : GroupKeys
             {
                 KeyStores.AppendFixed(store, Read<TValue>(ref tuple, offset), StorageKind.Primitive);
             }
+        }
+    }
+
+    /// <summary>
+    /// The words of a dictionary's entries, and which of them are made: kept from a block to the next while they view the
+    /// same dictionary, when the arena names it (<see cref="CanonicalArena.OriginOf"/>), and for one block otherwise.
+    /// </summary>
+    private struct EntryWords
+    {
+        private ScratchBlock<TextWord> _words;
+        private ScratchBlock<ulong> _made;
+        private CanonicalOrigin _origin;
+        private long _block;
+
+        internal readonly long Footprint => ((long)_words.Length * TupleLayout.WordBytes) + ((long)_made.Length * sizeof(ulong));
+
+        /// <summary>The words of the <paramref name="count"/> entries of the dictionary <paramref name="origin"/> names, or of the one of <paramref name="block"/>.</summary>
+        internal void Of(CanonicalOrigin origin, long block, int count, out Span<TextWord> words, out Span<ulong> made)
+        {
+            int marks = (count + 63) >> 6;
+            if (origin.IsKnown ? origin != _origin : block != _block)
+            {
+                Scratch.Grow(ref _words, count);
+                Scratch.Grow(ref _made, marks);
+                _made.AsSpan(0, marks).Clear();
+                _origin = origin;
+            }
+
+            _block = block;
+            words = _words.AsSpan(0, count);
+            made = _made.AsSpan(0, marks);
+        }
+
+        internal void Release()
+        {
+            Scratch.Return(ref _words);
+            Scratch.Return(ref _made);
         }
     }
 }
