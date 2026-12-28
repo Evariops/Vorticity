@@ -420,6 +420,9 @@ public sealed partial class VortexFile : IIndexHost
             : (null, reason, file);
     }
 
+    /// <summary>The bytes of index regions a verification reads in one request at most, but for a region of more.</summary>
+    private const ulong VerifiedTogether = 8 << 20;
+
     /// <summary>
     /// Checks every index region the directory lists against its checksum, wherever it is read — the
     /// file or a fragment — and the file's bytes against the XXH3-128 a fragment recorded: the hash
@@ -436,9 +439,8 @@ public sealed partial class VortexFile : IIndexHost
     public async ValueTask<VortexIndexVerification> VerifyIndexesAsync(CancellationToken cancellationToken = default)
     {
         IndexDirectory? directory = await ReadIndexDirectoryAsync(cancellationToken).ConfigureAwait(false);
-        long held = 0;
         long bare = 0;
-        List<string> torn = [];
+        List<(IndexEntry Entry, IndexRun Run, IndexSegment Segment)> regions = [];
         foreach (IndexEntry entry in directory?.Entries ?? [])
         {
             foreach (IndexRun run in entry.Runs)
@@ -448,24 +450,58 @@ public sealed partial class VortexFile : IIndexHost
                     if (segment.Checksum is null)
                     {
                         bare++;
-                        continue;
-                    }
-
-                    using SegmentOwner bytes = await IndexSourceOf(run)
-                        .ReadRangeAsync((long)segment.Offset, (int)segment.Length, 1, cancellationToken).ConfigureAwait(false);
-                    if (segment.Holds(bytes.Buffer.Span))
-                    {
-                        held++;
                     }
                     else
                     {
-                        torn.Add(FormattableString.Invariant(
-                            $"{entry.Kind} on '{ColumnOf(entry)}', origin {run.Origin}, region {segment.Offset}+{segment.Length}"));
+                        regions.Add((entry, run, segment));
                     }
                 }
             }
         }
 
+        // In the order they lie in their source, those that touch read together: regions of a few dozen bytes lie end to end,
+        // and one read each waited for the store as many times.
+        int[] order = [.. Enumerable.Range(0, regions.Count).OrderBy(at => regions[at].Run.Origin).ThenBy(at => regions[at].Segment.Offset)];
+        bool[] holds = new bool[regions.Count];
+        for (int first = 0, next; first < order.Length; first = next)
+        {
+            (_, IndexRun run, IndexSegment segment) = regions[order[first]];
+            ulong start = segment.Offset;
+            ulong end = start + segment.Length;
+            for (next = first + 1; next < order.Length; next++)
+            {
+                (_, IndexRun other, IndexSegment after) = regions[order[next]];
+                ulong further = Math.Max(end, after.Offset + after.Length);
+                if (other.Origin != run.Origin || after.Offset > end + VortexLimits.MaxAlignment || further - start > VerifiedTogether)
+                {
+                    break;
+                }
+
+                end = further;
+            }
+
+            using SegmentOwner bytes = await IndexSourceOf(run).ReadRangeAsync((long)start, checked((int)(end - start)), 1, cancellationToken).ConfigureAwait(false);
+            for (int at = first; at < next; at++)
+            {
+                // A read cut by the end of the file leaves the regions past it short, which do not hold.
+                IndexSegment region = regions[order[at]].Segment;
+                int from = (int)Math.Min(region.Offset - start, (ulong)bytes.Length);
+                holds[order[at]] = region.Holds(bytes.Buffer.Span.Slice(from, Math.Min((int)region.Length, bytes.Length - from)));
+            }
+        }
+
+        List<string> torn = [];
+        for (int at = 0; at < holds.Length; at++)
+        {
+            if (!holds[at])
+            {
+                (IndexEntry entry, IndexRun run, IndexSegment segment) = regions[at];
+                torn.Add(FormattableString.Invariant(
+                    $"{entry.Kind} on '{ColumnOf(entry)}', origin {run.Origin}, region {segment.Offset}+{segment.Length}"));
+            }
+        }
+
+        long held = regions.Count - torn.Count;
         bool? hashHolds = null;
         UInt128? actual = null;
         foreach (IndexOrigin origin in _indexState!.Origins)

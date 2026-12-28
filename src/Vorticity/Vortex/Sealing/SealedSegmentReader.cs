@@ -339,6 +339,13 @@ internal sealed class SealedSegmentReader : ISegmentReader, IKeptRanges
     /// <inheritdoc/>
     public int TailReadSize => _tailReadSize;
 
+    /// <summary>
+    /// Never, whatever holds the sealed bytes: a read decrypts what it hands out, which one begun ahead overlaps with the
+    /// decode of the splits before it. Judged by the tail the open kept, an object of a remote store opened from a trailer
+    /// a disk's cache holds, which keeps none, was read as a local file is, a request at a time.
+    /// </summary>
+    public bool CostsNoRoundTrip => false;
+
     /// <inheritdoc/>
     public ValueTask<SegmentOwner> ReadAsync(SegmentSpec spec, CancellationToken cancellationToken)
     {
