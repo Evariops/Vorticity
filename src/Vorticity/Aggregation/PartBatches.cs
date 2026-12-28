@@ -245,6 +245,19 @@ internal sealed class PartResult(long groups)
     internal List<PartSlate> Slates { get; } = [];
 
     internal long Groups { get; } = groups;
+
+    /// <summary>The bytes of the part's batches, whose rows their stores accept: a store counts no other.</summary>
+    internal long Commit()
+    {
+        long bytes = 0;
+        foreach (PartSlate slate in Slates)
+        {
+            slate.Store.Commit();
+            bytes += slate.Store.CommittedBytes;
+        }
+
+        return bytes;
+    }
 }
 
 /// <summary>A store of the result's columns and the arena its batch is built in: a batch of a part, pooled.</summary>
