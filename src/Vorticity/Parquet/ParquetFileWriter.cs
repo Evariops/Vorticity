@@ -310,18 +310,7 @@ public sealed class ParquetFileWriter : IAsyncDisposable
     {
         ThrowIfDone();
         cancellationToken.ThrowIfCancellationRequested();
-        ColumnsBuilder<TRecord> builder = Builder<TRecord>();
-        int before = builder.Store.Rows;
-        try
-        {
-            TRecord.WriteRows(builder, rows);
-        }
-        catch
-        {
-            builder.Store.Truncate(before);
-            throw;
-        }
-
+        RecordRows.Append(Builder<TRecord>(), rows);
         return AcceptAsync(cancellationToken);
     }
 

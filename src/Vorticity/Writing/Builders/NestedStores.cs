@@ -54,6 +54,14 @@ internal sealed class StructStore : ColumnStore
         }
     }
 
+    internal override void EnsureRoom(int rows)
+    {
+        foreach (ColumnStore child in Children)
+        {
+            child.EnsureRoom(rows);
+        }
+    }
+
     internal override void AppendNull()
     {
         RequireNullable();
@@ -197,6 +205,18 @@ internal sealed unsafe class ListStore : ColumnStore
     internal ColumnStore Elements { get; }
 
     internal override long CommittedBytes => ((long)Committed * 2 * sizeof(int)) + Elements.CommittedBytes + ValidityBytes(Committed);
+
+    /// <remarks>Room for where the lists start and how long they are: how many elements they hold is not known.</remarks>
+    internal override void EnsureRoom(int rows)
+    {
+        if (_capacity - Count < rows)
+        {
+            long needed = ((long)Count + rows) * sizeof(int);
+            Grow(Account, ref _offsetsOwner, ref _offsets, ref _offsetBytes, (long)Count * sizeof(int), needed);
+            Grow(Account, ref _sizesOwner, ref _sizes, ref _sizeBytes, (long)Count * sizeof(int), needed);
+            _capacity = Math.Min(_offsetBytes, _sizeBytes) / sizeof(int);
+        }
+    }
 
     private int* OffsetAt => (int*)_offsets;
 
@@ -389,10 +409,7 @@ internal sealed unsafe class ListStore : ColumnStore
     {
         if (Count == _capacity)
         {
-            long needed = ((long)Count + 1) * sizeof(int);
-            Grow(Account, ref _offsetsOwner, ref _offsets, ref _offsetBytes, (long)Count * sizeof(int), needed);
-            Grow(Account, ref _sizesOwner, ref _sizes, ref _sizeBytes, (long)Count * sizeof(int), needed);
-            _capacity = Math.Min(_offsetBytes, _sizeBytes) / sizeof(int);
+            EnsureRoom(1);
         }
 
         OffsetAt[Count] = offset;
@@ -419,6 +436,8 @@ internal sealed class FixedListStore : ColumnStore
     internal int Size { get; }
 
     internal override long CommittedBytes => Elements.CommittedBytes + ValidityBytes(Committed);
+
+    internal override void EnsureRoom(int rows) => Elements.EnsureRoom((int)Math.Min(int.MaxValue, (long)rows * Size));
 
     internal void BeginList()
     {
@@ -561,6 +580,8 @@ internal sealed class ExtensionStore : ColumnStore
     internal override int Rows => Storage.Rows;
 
     internal override long CommittedBytes => Storage.CommittedBytes;
+
+    internal override void EnsureRoom(int rows) => Storage.EnsureRoom(rows);
 
     internal override void AppendNull() => Storage.AppendNull();
 

@@ -139,24 +139,8 @@ public sealed partial class VortexFileWriter
     {
         ThrowIfDone();
         cancellationToken.ThrowIfCancellationRequested();
-        Append(Builder<TRecord>(), rows);
+        RecordRows.Append(Builder<TRecord>(), rows);
         return AcceptAsync(cancellationToken);
-    }
-
-    /// <summary>Appends <paramref name="rows"/> through the writer's builder without taking them; a failure leaves the builder as it was.</summary>
-    private static void Append<TRecord>(ColumnsBuilder<TRecord> builder, ReadOnlySpan<TRecord> rows)
-        where TRecord : IVortexRecord<TRecord>
-    {
-        int before = builder.Store.Rows;
-        try
-        {
-            TRecord.WriteRows(builder, rows);
-        }
-        catch
-        {
-            builder.Store.Truncate(before);
-            throw;
-        }
     }
 
     /// <summary>The rows a stream gathers before it appends them to the builder, a column at a time.</summary>
@@ -193,7 +177,7 @@ public sealed partial class VortexFileWriter
                     continue;
                 }
 
-                Append(builder, staged.AsSpan(0, count));
+                RecordRows.Append(builder, staged.AsSpan(0, count));
                 appended += count;
                 count = 0;
                 if (appended < block)
@@ -213,7 +197,7 @@ public sealed partial class VortexFileWriter
 
             if (count > 0)
             {
-                Append(builder, staged.AsSpan(0, count));
+                RecordRows.Append(builder, staged.AsSpan(0, count));
                 appended += count;
             }
 
