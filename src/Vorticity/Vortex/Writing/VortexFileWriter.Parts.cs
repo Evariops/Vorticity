@@ -194,7 +194,9 @@ public sealed partial class VortexFileWriter
             return;
         }
 
+        // The rows the writer's own builder took before the parts, which it may hold still, go first.
         Carry();
+        await DrainAsync(cancellationToken).ConfigureAwait(false);
         _acceptedRows += rows;
         CanonicalArena arena = BuilderArena();
         try

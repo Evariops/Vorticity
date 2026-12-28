@@ -248,6 +248,54 @@ public sealed class PartsContractTests
     }
 
     /// <summary>
+    /// Records follow the rows written before them, and come before those written after, whichever way each call takes: a
+    /// few rows wait in the writer's builder, and go in the file before the parts of the records after them.
+    /// </summary>
+    [Theory]
+    [InlineData(100, false)]
+    [InlineData(100, true)]
+    [InlineData(1_024, true)]
+    [InlineData(5_000, false)]
+    public async Task RecordsFollowTheRowsWrittenBeforeThem(int few, bool records)
+    {
+        Reading[] rows = [.. Enumerable.Range(0, 100_000).Select(static i => new Reading(i, i, "city"))];
+        string path = Path.Combine(Path.GetTempPath(), $"vorticity-parts-{Guid.NewGuid():N}.vortex");
+        try
+        {
+            await using (VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = 4))
+            await using (VortexFileWriter writer = session.CreateWriter<Reading>(path, new VortexWriteOptions { RowBlockSize = 1_024 }))
+            {
+                int middle = rows.Length - few;
+                await FewAsync(writer, rows.AsMemory(0, few));
+                await writer.WriteRecordsAsync<Reading>(rows.AsMemory(few, middle - few), Ct);
+                await FewAsync(writer, rows.AsMemory(middle));
+                await writer.CompleteAsync(Ct);
+            }
+
+            Assert.Equal(rows, await RowsOfAsync(path));
+
+            // A part of the caller's own follows them too.
+            await using (VortexFileWriter writer = VortexSession.Default.CreateWriter<Reading>(path))
+            {
+                await FewAsync(writer, rows.AsMemory(0, few));
+                using WritePart<Reading> part = await writer.CreatePartAsync<Reading>(Ct);
+                Reading.WriteRows(part.Builder, rows.AsSpan(few));
+                await part.WriteAsync(Ct);
+                await writer.CompleteAsync(Ct);
+            }
+
+            Assert.Equal(rows, await RowsOfAsync(path));
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+
+        ValueTask FewAsync(VortexFileWriter writer, ReadOnlyMemory<Reading> some) =>
+            records ? writer.WriteRecordsAsync(some, Ct) : writer.WriteAsync(some.Span, Ct);
+    }
+
+    /// <summary>
     /// Records past two whole blocks a lane are cut in as many parts as the writer holds open at once: a row more than
     /// that made one part more, which waited for a place that none of the others would give back.
     /// </summary>
