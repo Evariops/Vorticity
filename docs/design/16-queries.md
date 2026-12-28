@@ -147,9 +147,9 @@ This gives three promises, each backed by a gate ([how it is tested](#13-how-it-
   to first batch does not grow with the file.
 * Memory is the window plus the open state. A streaming group by holds the groups still open, however
   many it delivers. A top-k on the key holds one and a half times `k` groups per lane, plus a batch. A
-  blocking group by, including a top-k on an aggregate, holds one state per group at any degree (see
-  [parallelism and the merge](#94-parallelism-and-the-merge)), since a group's value is only known at
-  its end. Nothing is held per row read.
+  blocking group by, including a top-k on an aggregate of a key in no order, holds one state per group
+  at any degree (see [parallelism and the merge](#94-parallelism-and-the-merge)), since a group's value
+  is only known at its end. Nothing is held per row read.
 * Nothing is allocated per batch in steady state on every path that delivers batches, and nothing per
   group on the path that delivers groups as batches ([`As<TRecord>`](#71-astrecord)).
 
@@ -856,6 +856,20 @@ million keys over twenty million rows, `order by max take 100` takes a sixth of 
 and at fourteen. A float's extreme keeps every group, since its NaN comes first from the largest and
 is passed over once a number comes, so a group's extreme would not only get better.
 
+An order on anything the groups hold keeps its top too where the key is one column of a file whose
+statistics say it is sorted. A key's rows then lie together, so a group is whole once the next key
+comes, but for the first and the last of each range of rows a lane reads, whose other rows a
+neighbouring range may hold. Those, the group of null and the one being read stay until the merge.
+Of the others, a lane judges those it met since it last did, once they are four times those it keeps
+and 8 192 at least: the filters on the groups that come before the order drop some, the worst of the
+`Skip + Take` any lane ranked drops most of the rest by one comparison of 64-bit keys, and what is
+left is ranked past one and a half times `Skip + Take`. On four million keys of a row each, `order
+by sum take 10` takes 16 ms against 66 on one lane and 5 against 85 on four, and allocates 0.1 MB
+where the tables of every group took 200. The top is kept so up to 20 000 groups on several lanes
+and 1 000 on one, past which moving the groups kept costs what it saves. An order or a filter that
+reads a chosen row's columns, known only once the pass is over, and a query with a custom aggregate,
+whose answer the caller's code gives once a group, hold every group.
+
 The operators apply in the order written, as in LINQ, so a `Where` after a `Take` filters the groups
 taken.
 
@@ -992,7 +1006,7 @@ aggregate.
 | constant | one range | one for the block |
 | run-end | one range per run | one per run |
 | dictionary | by code, through a table from code to group kept while blocks view the same values | one per distinct code met |
-| sorted by the statistics, canonical | runs detected | one per run |
+| sorted by the statistics, canonical | runs detected, or a group per row where a block starts with runs of four rows or fewer. The groups of a key of a word or less are in no index while the values come ascending: a value greater than the last key is the next group, and 1 024 values each greater than the one before are as many groups at once, their keys copied. A value out of order, a range's read after a later one's, is found by bisection, and past 64 new ones every group goes to the index | none while the values ascend, else one per run |
 | canonical, an integer whose statistics bound it within 2¹⁶ values, or within four times the rows | the value minus the least one numbers its group, in pages of 4 096 numbers allocated as values meet them, in front of the index. The pages are carved from slabs of one, two, four, up to sixteen pages. A batch's rows are found 4 096 at a time in two passes, each row's page read with no branch on the keys, then the rows left (values met for the first time) in their order, a chunk of new values sending the next one through the lookup alone | one per distinct value met |
 | canonical, any other | per row, a row equal to the previous one reusing its group. A fixed-width key is hashed in two passes, each row's home slot probed as its hash is computed, the rows left looked up in their order. The slots start on a cache line, so a line of slots is one line, and the low bits that a sample of the keys all leave zero are left out of the homes, so keys at a power-of-two stride lie in a row. A short text of 12 bytes at most is grouped as a 16-byte word, its canonical view, homed by rapidhash (a CRC's homes are linear, which no seed separates), until a longer value turns the lane's table into bytes for good, each group keeping its number. A key wider than a word (a decimal, a UUID, a short text's word) past 4 096 groups keeps its hash and its group in its slot, eight slots to a line, at most four tenths full, its key read from the groups' keys where the hash agrees, every slot of a batch read before every candidate's key. A text key is handled 256 rows at a time: their hashes, then every row's home slot, then every candidate's bytes, no row waiting on another, the rows left looked up in their order | one per row |
 | a list, canonical | each element numbered by its view, from the previous row's element at the same place or a table of the batch's views, by its bytes the first time the batch meets it ([keys](#4-keys)); a row whose numbers are the previous row's reusing its group, the others hashed from their elements' hashes and looked up in a table of numbers | one per distinct element a batch meets, and one per row whose list differs from the previous row's |
@@ -1198,13 +1212,14 @@ scattered wide key turns to from its first batch, rather than the default.
 ### 9.5 Memory
 
 A blocking group by holds, on each lane, a table of the groups the lane met: their keys, and their
-states in records, each of the width the engine chooses for the sum ([sums](#51-sums-exact-and-the-same-bits-whatever-the-cut)).
-A group every lane meets is held by every lane until the merge, whose parts then hold it once more.
-The core, where it runs, holds it once, in the sub-tables of its part, plus a cache per lane and the
-batches pending below α times the groups. Nothing is held per row read, and the output comes a batch
-at a time. A streaming group by holds its open groups. A top-k on the key holds one and a half times
-`k` per lane, plus a batch ([`Skip` and `Take`](#64-skip-and-take)), and one on an aggregate holds
-every group, like a blocking group by. A projection and a `Distinct` on a column that streams hold
+states in records, each of the width the engine chooses for the sum
+([sums](#51-sums-exact-and-the-same-bits-whatever-the-cut)). A group every lane meets is held by
+every lane until the merge, whose parts then hold it once more. The core, where it runs, holds it
+once, in the sub-tables of its part, plus a cache per lane and the batches pending below α times the
+groups. Nothing is held per row read, and the output comes a batch at a time. A streaming group by
+holds its open groups. A top-k on the key holds one and a half times `k` per lane, plus a batch
+([`Skip` and `Take`](#64-skip-and-take)), and one on an aggregate holds every group, like a blocking
+group by, unless the key is sorted. A projection and a `Distinct` on a column that streams hold
 their window.
 
 | a `long` key, `Count` and a sum of a `long` | bytes per group |
@@ -1449,7 +1464,7 @@ early](#24-stopping-early) describes.
 | queries share fairly | two to eight queries at once under one budget: none holds more than its share once the threshold is reached, and the one past it is governed first |
 | a `Where` on keys prunes like a filter | `LiveBlocks` equals that of the equivalent `Where` on rows |
 | the first batch only waits for the first split | the time to first batch of a scan, a projection, a `Distinct` and a group by that streams, on two files sixteen times apart in size, locally and over the HTTP source with latency (`tests/Vorticity.Tests/IO/HttpRangeSegmentSource.cs`) |
-| memory is the window plus the open state | `LiveMemoryTests`: a streaming group by's peak stays flat as its groups grow a hundredfold, and a high-cardinality group by's follows its groups, not the degree times its groups. `KeyTopTests`: a top-k on the key holds its groups within the degree times one and a half `k` plus a batch, at degrees 1 and 4, and on an integer's extreme the same at 1, 4 and 14, ties ranked by the key as LINQ ranks them |
+| memory is the window plus the open state | `LiveMemoryTests`: a streaming group by's peak stays flat as its groups grow a hundredfold, and a high-cardinality group by's follows its groups, not the degree times its groups. `KeyTopTests`: a top-k on the key holds its groups within the degree times one and a half `k` plus a batch, at degrees 1 and 4, and on an integer's extreme the same at 1, 4 and 14, ties ranked by the key as LINQ ranks them. `ClosedTopTests`: a top-k on any aggregate of a sorted key is LINQ's at degrees 1, 4 and 14, holds its groups within a bound of `k`, and answers under a budget that every group exceeds |
 | a `Take` reads what it uses | `Requests` and `BlocksDecoded` of a `Take(n)` bounded by the splits that hold `n` results and the window |
 | nothing is allocated per batch, nor per group as batches | `ScanAllocationTests` extended to the result stream, `As` and the projection |
 | a short range costs its rows | a complexity probe whose time per row stays flat as runs shorten |

@@ -1971,6 +1971,7 @@ internal sealed class AggregationPartition
         Slots = [];
         Records = null;
         GiveBackRowGroups();
+        LetFiltersGo();
 
         // The scratch of the folds, back to the pool, which the next query's lanes take theirs from:
         // dropped, each lane of a top on 32 lanes allocated its narrowed selection anew.
@@ -2630,6 +2631,12 @@ internal sealed class AggregationPartition
             LastValueGroup = groups.IndexOf(LastValueGroup);
         }
 
+        // The first and the last group of a range are kept, all of them: their new numbers ascend as their old ones did.
+        for (int i = 0; i < _edges.Count; i++)
+        {
+            _edges[i] = groups.BinarySearch(_edges[i]);
+        }
+
         // Of the one value a stream keeps and the null, neither comes before the other.
         Front = -1;
 
@@ -2660,7 +2667,65 @@ internal sealed class AggregationPartition
     }
 
     /// <summary>The first groups of an order on the key the query takes, which the partition keeps alone as it goes; null to keep every group.</summary>
-    internal KeyTop? Top { get; init; }
+    internal KeyTop? Top
+    {
+        get => _top;
+        init
+        {
+            _top = value;
+            _opening = value is { Closed: true };
+        }
+    }
+
+    private readonly KeyTop? _top;
+
+    // On a top of closed groups: whether the range the partition reads has met no value yet, whose first group is then one a
+    // range before may hold rows of; the first and the last group of each range it met, ascending; those and the ones open
+    // at the last batch's end (OpenGroups); and the rows folded when it last judged its groups.
+    private bool _opening;
+    private readonly List<int> _edges = [];
+    private readonly List<int> _open = [];
+    private long _judgedAt;
+
+    /// <summary>The rows folded since a top of closed groups last judged them.</summary>
+    internal long RowsSinceTrim => _rowsFolded - _judgedAt;
+
+    /// <summary>The groups a top of closed groups judged and kept, the first ones: those from there on it has not judged.</summary>
+    internal int JudgedGroups { get; private set; }
+
+    /// <summary>
+    /// Keeps the groups <paramref name="kept"/> alone, ascending, which a top of closed groups judged, and the open ones. The
+    /// one the last batch ended in is judged once it closes: the last numbered, unless a range began or ended in it.
+    /// </summary>
+    internal void Judged(ReadOnlySpan<int> kept)
+    {
+        Keep(kept, carry: true);
+        JudgedGroups = LastValueGroup < 0 || _edges.BinarySearch(LastValueGroup) >= 0 ? kept.Length : LastValueGroup;
+        _judgedAt = _rowsFolded;
+    }
+
+    /// <summary>
+    /// The groups of a sorted key whose rows other ranges may hold, or the next batch, ascending: the first and the last of
+    /// each range read, the one the last batch ended in, and the null.
+    /// </summary>
+    internal ReadOnlySpan<int> OpenGroups()
+    {
+        _open.Clear();
+        _open.AddRange(_edges);
+        Mark(_open, LastValueGroup);
+        Mark(_open, Keys!.NullNumber);
+        return System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_open);
+    }
+
+    /// <summary>Puts <paramref name="group"/> in its place among <paramref name="groups"/>, ascending, when it is a group and is not there yet.</summary>
+    private static void Mark(List<int> groups, int group)
+    {
+        int at = group < 0 ? 0 : groups.BinarySearch(group);
+        if (at < 0)
+        {
+            groups.Insert(~at, group);
+        }
+    }
 
     /// <summary>
     /// Whether a key numbered by value may number its span whole (<see cref="GroupKeys.NumberWhole"/>): a
@@ -2847,10 +2912,42 @@ internal sealed class AggregationPartition
     /// back with the partition's release, which the partition a merge in series keeps as the result
     /// never has: the next query's lane made another, half a megabyte.
     /// </summary>
-    internal void FoldsNoMore() => GiveBackRowGroups();
+    internal void FoldsNoMore()
+    {
+        GiveBackRowGroups();
+        LetFiltersGo();
+    }
 
-    /// <summary>The groups the partition held at most since its top last counted them.</summary>
+    // The filters a top of closed groups passes its groups through, by operator, with what they read them into: made once
+    // for every judging of the lane, where each made another.
+    private GroupSelection.GroupFilterRun?[] _filters = [];
+
+    /// <summary>The lane's own run of <paramref name="filter"/>, the operator <paramref name="at"/> of <paramref name="query"/>.</summary>
+    internal GroupSelection.GroupFilterRun FilterRun(AggregationQuery query, int at, GroupFilter filter)
+    {
+        if (_filters.Length == 0)
+        {
+            _filters = new GroupSelection.GroupFilterRun?[query.Operators.Length];
+        }
+
+        return _filters[at] ??= new GroupSelection.GroupFilterRun(query, filter, Memory);
+    }
+
+    private void LetFiltersGo()
+    {
+        foreach (GroupSelection.GroupFilterRun? run in _filters)
+        {
+            run?.Dispose();
+        }
+
+        _filters = [];
+    }
+
+    /// <summary>The groups the partition held at most when its top trimmed them.</summary>
     internal int PeakGroups { get; set; }
+
+    /// <summary>Those of them the top counted among the groups its lanes held, at the end of a range before.</summary>
+    internal int PeakCounted { get; set; }
 
     /// <summary>The worst of the groups the top kept at its last trim, which no row past it joins; -1 before.</summary>
     internal int TopFrontier { get; set; } = -1;
@@ -2876,6 +2973,12 @@ internal sealed class AggregationPartition
     {
         FoldSettled(long.MaxValue);
         Top?.Trim(this, final: true);
+        if (Top is { Closed: true })
+        {
+            // The range's last group stays open, and the next range's first will be.
+            Mark(_edges, LastValueGroup);
+            _opening = true;
+        }
     }
 
     internal void Process(RecordBatch batch)
@@ -3408,6 +3511,12 @@ internal sealed class AggregationPartition
             }
         }
 
+        if (_opening && ValueGroup(first: true, ranged, rows, selection) is >= 0 and int opened)
+        {
+            Mark(_edges, opened);
+            _opening = false;
+        }
+
         LastValueGroup = _componentKeys is null
             ? LastValue(ranged, rows, selection, LastValueGroup)
             : Components(arena, rows, selection, before, groups);
@@ -3603,33 +3712,37 @@ internal sealed class AggregationPartition
     }
 
     /// <summary>The group of the batch's last selected row whose key is not null, its first when read <see cref="Backward"/>; <paramref name="previous"/> when every one is null.</summary>
-    private int LastValue(bool ranged, int rows, ReadOnlySpan<ulong> selection, int previous)
+    private int LastValue(bool ranged, int rows, ReadOnlySpan<ulong> selection, int previous) =>
+        ValueGroup(first: Backward, ranged, rows, selection) is >= 0 and int group ? group : previous;
+
+    /// <summary>The group of the batch's <paramref name="first"/> selected row whose key is not null, or of its last; -1 when every one is null.</summary>
+    private int ValueGroup(bool first, bool ranged, int rows, ReadOnlySpan<ulong> selection)
     {
         int nullGroup = Keys!.NullNumber;
         if (ranged)
         {
             for (int at = 0; at < _ranges.Count; at++)
             {
-                int r = Backward ? at : _ranges.Count - 1 - at;
+                int r = first ? at : _ranges.Count - 1 - at;
                 if (_ranges.GroupAt(r) != nullGroup)
                 {
                     return _ranges.GroupAt(r);
                 }
             }
 
-            return previous;
+            return -1;
         }
 
         for (int at = 0; at < rows; at++)
         {
-            int row = Backward ? at : rows - 1 - at;
+            int row = first ? at : rows - 1 - at;
             if ((selection.IsEmpty || ((selection[row >> 6] >> (row & 63)) & 1) != 0) && _rowGroups[row] != nullGroup)
             {
                 return _rowGroups[row];
             }
         }
 
-        return previous;
+        return -1;
     }
 
     /// <summary>
@@ -3999,9 +4112,9 @@ internal abstract class AggregationHost
         {
             ScanSpec spec = await AlignedSpecAsync(query.Plan, query.RowFilter, cancellationToken, query.Operators).ConfigureAwait(false);
 
-            // The first groups of an order on the key: each lane keeps the best it has met alone; with
-            // no order, one lane keeps the first it met.
-            KeyTop? top = KeyTop.Of(query) ?? KeyTop.FirstOf(query);
+            // The first groups of an order on the key, or of any order where the key is sorted: each lane keeps the best
+            // it has met alone; with no order, one lane keeps the first it met.
+            KeyTop? top = KeyTop.Of(query) ?? KeyTop.ClosedOf(query, Source) ?? KeyTop.FirstOf(query);
 
             // With no order nor window over the groups, a core delivers them part by part.
             bool parted = query.Plan.CoreParted && top is null && !Array.Exists(query.Operators, op => op is GroupOrder or GroupWindow);
@@ -4225,6 +4338,10 @@ internal static class AggregationEngine
             int spilledRow = spill is not null && plan.Grouped && !sorted && top is null
                 && memory.Ceiling / 16 / asked / LaneRowBytes < GroupBatches.BatchRows && !GroupCore.Holds(plan, settled, source, facts) ? LaneRowBytes : 0;
             pass = Batched(pass, memory, asked, spilledRow);
+            if (top is { Closed: true, Kept: > KeyTop.MostClosedAlone } && asked == 1)
+            {
+                top = null;
+            }
 
             // Lanes that read ahead over a source that copies its reads hold their splits in flight beside
             // their working memory, admitted with it: the largest split of the layout, so many a lane. A pass on
