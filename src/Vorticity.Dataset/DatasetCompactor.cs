@@ -1250,13 +1250,34 @@ internal static partial class DatasetCompactor
 
         // Every input's dictionaries read side by side, as many at once as the session reads: one request each, whose
         // latencies added up when they were read one after the other.
-        ObjectDictionary?[][] read = new ObjectDictionary?[job.Inputs.Count][];
-        await Execution.Waits.ForAsync(
-            read.Length,
-            dataset.Session.Options.MaxConcurrentReads,
-            async (i, token) => read[i] = await dataset.DictionariesAsync(job.Inputs[i].Entry, job.Inputs[i].Entry.Contents!, token).ConfigureAwait(false),
-            cancellationToken).ConfigureAwait(false);
+        ObjectDictionary?[]?[] read = new ObjectDictionary?[job.Inputs.Count][];
+        try
+        {
+            await Execution.Waits.ForAsync(
+                read.Length,
+                dataset.Session.Options.MaxConcurrentReads,
+                async (i, token) => read[i] = await dataset.DictionariesAsync(job.Inputs[i].Entry, job.Inputs[i].Entry.Contents!, token).ConfigureAwait(false),
+                cancellationToken).ConfigureAwait(false);
+            return UnionsOf(schema, job, memory, read!);
+        }
+        finally
+        {
+            // A union holds values of its own: nothing reads the inputs' past it.
+            foreach (ObjectDictionary?[]? dictionaries in read)
+            {
+                foreach (ObjectDictionary? dictionary in dictionaries ?? [])
+                {
+                    dictionary?.LetGo();
+                }
+            }
+        }
+    }
 
+    /// <summary>The unions of <see cref="UnionsAsync"/>, of the dictionaries <paramref name="read"/> of each input.</summary>
+    private static List<(int Field, ObjectDictionary Dictionary, long RowBytes)> UnionsOf(
+        DatasetSchema schema, CompactionJob job, JobMemory memory, ObjectDictionary?[][] read)
+    {
+        int fields = schema.DType.FieldCount;
         List<ObjectDictionary>?[] held = new List<ObjectDictionary>?[fields];
         long[] rowBytes = new long[fields];
         bool first = true;
