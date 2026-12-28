@@ -178,6 +178,9 @@ public sealed partial class OrderedOverSortedTests
         Assert.Equal(8, ordered.Windows);
         Assert.InRange(rows.BlocksPruned, 130, 141);
         Assert.Equal(rows.BlocksPruned + nulls.BlocksPruned, ordered.BlocksPruned);
+
+        // Nor is one decoded: a window that starts inside a block takes two.
+        Assert.InRange(ordered.BlocksDecoded, rows.BlocksDecoded, rows.BlocksDecoded + nulls.BlocksDecoded + ordered.Windows + 1);
     }
 
     /// <summary>The walk goes on inside a block, whose segment it holds: the scan it goes on as takes it over.</summary>
