@@ -11,7 +11,7 @@ produced by the Rust reference implementation.
 ## The pinned version, and why it is a pin
 
 ```toml
-vortex = "=0.95.0"
+vortex = "=0.99.0"
 ```
 
 The pin is exact on purpose. It is a conformance decision (see [the golden
@@ -19,7 +19,7 @@ corpus](../../docs/design/04-conformance.md#3-the-golden-corpus)), not a depende
 bump is a corpus regeneration, and the version that produced a corpus is recorded in `manifest.json`
 and in every file record. `build.rs` reads it from `Cargo.lock`, so no copy of the pin can drift.
 
-0.86.1 is the release [docs/design/99-sources.md](../../docs/design/99-sources.md) derived the specification against, and the corpus was first written with it. 0.90.0 regenerated it to the same array, layout, extension and aggregate ids, and so did 0.93.0, which added files only it writes: a legacy `vortex.stats` zone map, a footer carrying nested file statistics, and sixteen whose root is a nullable struct. 0.95.0 regenerated the same 894 files to the same ids, many of them in other shapes: a column of one value is a flat constant with no zone map, and the compressor picks other encodings for some. It can target every frozen core edition up to `core2026.08.3`, so the corpus reaches every component in scope. It needs rustc 1.95 or later (built here with 1.98.1).
+0.86.1 is the release [docs/design/99-sources.md](../../docs/design/99-sources.md) derived the specification against, and the corpus was first written with it. 0.90.0 regenerated it to the same array, layout, extension and aggregate ids, and so did 0.93.0, which added files only it writes: a legacy `vortex.stats` zone map, a footer carrying nested file statistics, and sixteen whose root is a nullable struct. 0.95.0 regenerated the same 894 files to the same ids, many of them in other shapes: a column of one value is a flat constant with no zone map, and the compressor picks other encodings for some. 0.99.0 regenerated 892 of them to the same ids: the two others showed `vortex.patched`, which it no longer writes (the last file that held one is kept in `tests/Vorticity.Tests/Data/retired-encodings`). It can target every frozen core edition up to `core2026.08.3`, so the corpus reaches every component in scope. It needs rustc 1.95 or later (built here with 1.98.1).
 
 The citations in this crate's comments and notes, a crate and release then a path and line such as
 `vortex-file-0.86.1/src/writer.rs:387`, name the source each fact was first verified against. A
@@ -48,11 +48,7 @@ cargo run --release -j 6 --example verify_forged -- ../../tests/Vorticity.Confor
 # then hand them to the reference and compare scalar by scalar against its own corpus file.
 VORTICITY_WRITE_CORPUS=/tmp/vxwritten dotnet test ../../Vorticity.slnx -c Release \
     --filter-method '*WritesTheCorpusOutForTheRustCrossCheck*'
-# VORTEX_EXPERIMENTAL_PATCHED_ARRAY=1 because the verifier opens the REFERENCE file to compare
-# against, and containers/experimental_patched_array_editions_off carries `vortex.patched`, which
-# Vortex refuses without that switch. It says nothing about our output, which uses no such encoding.
-VORTEX_EXPERIMENTAL_PATCHED_ARRAY=1 VORTEX_EXPERIMENTAL_LIST_LAYOUT=1 \
-    cargo run --release -j 6 --example verify_written -- \
+cargo run --release -j 6 --example verify_written -- \
     ../../tests/Vorticity.Conformance/corpus /tmp/vxwritten
 # Does it read the objects a dataset's jobs write, their columns against object dictionaries and
 # chunked apart? Each is compared, as a multiset of rows, with its twin written plainly, then filtered
@@ -76,7 +72,7 @@ therefore a corpus version bump, not a tuning knob.
 
 ## What the corpus is
 
-894 `.vortex` files and 894 sidecars, about 131 MiB on disk (15.8 MiB of Vortex files, the rest mostly sidecars, plus the manifest and the sidecar grammar), 2 647 557 rows in all. That fits the CI artifact budget of about 200 MB, so nothing has been trimmed. A small forged-fixture directory sits next to it and is not part of the corpus (see [below](#the-forged-fixture-set)).
+892 `.vortex` files and 892 sidecars, about 131 MiB on disk (15.7 MiB of Vortex files, the rest mostly sidecars, plus the manifest and the sidecar grammar), 2 631 173 rows in all. That fits the CI artifact budget of about 200 MB, so nothing has been trimmed. A small forged-fixture directory sits next to it and is not part of the corpus (see [below](#the-forged-fixture-set)).
 
 ```
 tests/Vorticity.Conformance/
@@ -86,7 +82,7 @@ tests/Vorticity.Conformance/
     types/        525    the type matrix: dtype x nullability x row count
     encodings/    292    one file per array encoding x length, that encoding forced, plus shapes
     distributions/ 51    adversarial value distributions
-    containers/    19    layout and container variations
+    containers/    17    layout and container variations
     editions/       7    one file per frozen core edition
   forged/
     manifest.json        source file, source hash, and the exact byte patch for each fixture
@@ -153,7 +149,7 @@ and `over_bound_utf8`, where every value is longer than the 64-byte zone bound, 
 
 ### Container variations
 
-Dict, zoned and chunked layouts, the legacy `vortex.stats` zone map the writer falls back to under `core2025.10.0` (`containers/legacy_stats_zone_map`, two zones), zone maps off, fully uncompressed, file statistics off, nested file statistics on (`containers/nested_file_statistics`, a nullable struct over a struct two levels down), edition enforcement off, the largest postscript this writer can emit, and three environment-switch variants (`FLAT_LAYOUT_INLINE_ARRAY_NODE`, `VORTEX_EXPERIMENTAL_PATCHED_ARRAY`, `VORTEX_EXPERIMENTAL_LIST_LAYOUT`), each produced by a child process, because every Vortex environment switch is a `LazyLock` read once per process.
+Dict, zoned and chunked layouts, the legacy `vortex.stats` zone map the writer falls back to under `core2025.10.0` (`containers/legacy_stats_zone_map`, two zones), zone maps off, fully uncompressed, file statistics off, nested file statistics on (`containers/nested_file_statistics`, a nullable struct over a struct two levels down), edition enforcement off with the compressor kept to core's encodings, the largest postscript this writer can emit, the `vortex.list` layout under an edition of the corpus's own, and an environment-switch variant (`FLAT_LAYOUT_INLINE_ARRAY_NODE`), produced by a child process, because a Vortex environment switch is a `LazyLock` read once per process.
 
 The containers also provide the zone-map substrate. `containers/zoned_many_zones` holds 64 zones of
 1024 rows whose bounds are pairwise disjoint in all three columns: a strictly increasing i64, one
@@ -286,13 +282,12 @@ The result against [docs/design/90-registry.md](../../docs/design/90-registry.md
 The 35 include `vortex.map`, `vortex.pco`, `vortex.variant`, `vortex.parquet.variant` and
 `vortex.zstd_buffers`, which are gated like the other thirty.
 
-Two ids appear that the registry lists as belonging to no edition: `fastlanes.delta` and
-`vortex.patched`. Both are deliberate forward-compatibility fixtures, written with edition enforcement
-off (see below). The check for unclaimed ids runs over layouts, aggregates and extension dtypes as
+One array id appears that the registry lists as belonging to no core edition: `fastlanes.delta`, a
+deliberate forward-compatibility fixture, written with edition enforcement off (see below). The check for unclaimed ids runs over layouts, aggregates and extension dtypes as
 well as arrays. Over arrays alone, `vortex.list` would sit in the corpus as a layout the registry's
 layout table does not list while the manifest declared full coverage. `vortex.list` is only reachable
-under `VORTEX_EXPERIMENTAL_LIST_LAYOUT=1` and belongs to no edition, exactly as `vortex.patched` does
-on the array side. It is listed in `manifest::EXPERIMENTAL_LAYOUTS` and named in its entry's `notes`,
+under an edition that admits it, which none of Vortex's core ones does, as none admits
+`fastlanes.delta` on the array side. It is listed in `manifest::EXPERIMENTAL_LAYOUTS` and named in its entry's `notes`,
 so the report stays a signal rather than a permanent line of known noise.
 
 ## Shape gate
@@ -336,17 +331,17 @@ and each one is a `SkipRecord` in `manifest.json` with the source reference that
 
 | gap | why |
 |---|---|
-| Zstd-compressed segments | The format reserves per-segment compression, but the writer, 0.86.1 as 0.95.0, hard-codes it off: `PostscriptSegment::write_flatbuffer` passes `_compression: None` (`footer/postscript.rs:251`) and `FileLayout` passes `compression_specs: None` (`footer/file_layout.rs:75`). No public API sets either. `containers/zstd_arrays_in_segments` is the closest reachable variant, compressed at the array level, not the segment level |
-| LZ4-compressed buffer | The same mechanism, and in addition no LZ4 codec is registered anywhere in 0.86.1 or 0.95.0, with no `lz4` dependency in any `vortex-*` crate |
+| Zstd-compressed segments | The format reserves per-segment compression, but the writer, 0.86.1 as 0.99.0, hard-codes it off: `PostscriptSegment::write_flatbuffer` passes `_compression: None` (`footer/postscript.rs:251`) and `FileLayout` passes `compression_specs: None` (`footer/file_layout.rs:75`). No public API sets either. `containers/zstd_arrays_in_segments` is the closest reachable variant, compressed at the array level, not the segment level |
+| LZ4-compressed buffer | The same mechanism, and in addition no LZ4 codec is registered anywhere in 0.86.1 or 0.99.0, with no `lz4` dependency in any `vortex-*` crate |
 | postscript near the 65527-byte ceiling | The writer's own ceiling is two orders of magnitude lower: four segment locators plus at most `MAX_METADATA_SEGMENTS` (16) entries with keys capped at `MAX_METADATA_KEY_BYTES` (64) (`footer/mod.rs:44,51`), about 1 KiB of key budget. `containers/postscript_max_metadata` is the largest postscript actually achievable |
 | deliberately false min or max | This one has to be forged, and the forged set does not hold it yet: a zone's min and max live inside a compressed, encoded stats array, so inverting one means re-encoding rather than patching bytes |
-| row-encoding golden vectors | Not produced here. `vortex-row` is not published on crates.io, so [tools/row-vectors](../row-vectors/README.md) takes it from the Vortex repository at tag `0.95.0` as a git dependency and writes the vectors (see [the row encoding](../../docs/design/04-conformance.md#7-the-row-encoding)). The `rows/*` skip and its caveat in `manifest.json` predate that crate |
+| row-encoding golden vectors | Not produced here. `vortex-row` is not published on crates.io, so [tools/row-vectors](../row-vectors/README.md) takes it from the Vortex repository at tag `0.99.0` as a git dependency and writes the vectors (see [the row encoding](../../docs/design/04-conformance.md#7-the-row-encoding)). The `rows/*` skip and its caveat in `manifest.json` predate that crate |
 | `vortex.chunked` layout with one chunk | `ChunkedLayoutStrategy::write_stream` collapses a single-child layout into that child, `if child_layouts.len() == 1 { return child }` (`layouts/chunked/writer.rs:86`). The equivalent array shape is in the corpus as `encodings/chunked_one_chunk` |
 | `vortex.chunked` layout with a zero-row chunk | The file writer filters empty chunks out of the write stream before any layout strategy sees them, `.try_filter(\|chunk\| ready(!chunk.is_empty()))` (`vortex-file-0.86.1/src/writer.rs:270`), as a 100/0/100 stream confirms by producing a two-child layout. The equivalent array shape is in the corpus as `encodings/chunked_empty_chunks` |
 | unknown encoding id | Not producible by any writer by definition: the per-kind allowlist rejects an unregistered id, and `disable_editions()` only widens it to ids the session has registered. It is produced by byte-patching instead, and shipped in the forged-fixture set |
 | `DType::Union` | `vortex.union` is in no core edition, and the generic builder refuses it outright (`todo!("TODO(connor)[Union]: unimplemented")`, `builders/mod.rs:462`) |
-| `preview2026.08.0` edition | Preview editions are not frozen, so a file written against one carries no read-forever guarantee and has no place in a corpus for interoperability regressions |
-| Vortex 0.36.0 floor files | This crate is pinned to exactly 0.95.0. Floor files would need a separately pinned generator, and `editions/core2025.05.0` is as close as this one gets |
+| `preview` and `unstable` editions | Neither ever freezes, and an encoding of `unstable` may change under the same id, so a file written against one carries no read-forever guarantee and has no place in a corpus for interoperability regressions |
+| Vortex 0.36.0 floor files | This crate is pinned to exactly 0.99.0. Floor files would need a separately pinned generator, and `editions/core2025.05.0` is as close as this one gets |
 
 `fastlanes.delta` and `vortex.zstd_buffers` are not gaps, since they are generated. Neither belongs to
 a core edition, but "no core edition contains it" is a weaker claim than "this release cannot write
@@ -357,7 +352,7 @@ structurally valid files carrying an encoding a conformant reader may legitimate
 
 ## Determinism
 
-Two runs produce byte-identical output, `.vortex` files, sidecars, `manifest.json` and `SIDECAR.md` alike. This was verified over every file by SHA-256, across separate processes and different output paths, across `TZ=Asia/Tokyo` and `TZ=Pacific/Kiritimati`, `LC_ALL=tr_TR.UTF-8` and `LC_ALL=C`, and under ten-way CPU contention. The 0.86.1 writer has no nondeterministic dimension, and the 0.90.0, 0.93.0 and 0.95.0 corpora each came out identical, every file and sidecar by SHA-256, from two separate runs.
+Two runs produce byte-identical output, `.vortex` files, sidecars, `manifest.json` and `SIDECAR.md` alike. This was verified over every file by SHA-256, across separate processes and different output paths, across `TZ=Asia/Tokyo` and `TZ=Pacific/Kiritimati`, `LC_ALL=tr_TR.UTF-8` and `LC_ALL=C`, and under ten-way CPU contention. The 0.86.1 writer has no nondeterministic dimension, and the 0.90.0, 0.93.0, 0.95.0 and 0.99.0 corpora each came out identical, every file and sidecar by SHA-256, from two separate runs.
 
 Three things make that true, all recorded in `manifest.json`:
 
@@ -404,5 +399,5 @@ over-reports as described above.
 | `examples/verify_objects.rs` | reads the objects a dataset's jobs write, each against its twin written plainly, and prunes with their zone maps as with the reference's own |
 | `examples/verify_shredded.rs` | reads every file with shredded variants we write, each against its twin written whole, value for value |
 | `examples/scan_files.rs` | reads every row of every file in a directory, the check that a strict reader takes a file at all |
-| `API-NOTES.md` | the 0.86.1 API, as this generator used it, with what 0.90.0, 0.93.0 and 0.95.0 changed |
+| `API-NOTES.md` | the 0.86.1 API, as this generator used it, with what 0.90.0, 0.93.0, 0.95.0 and 0.99.0 changed |
 | `examples/api_experiments.rs` | the runnable proof behind `API-NOTES.md` |

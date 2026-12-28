@@ -442,7 +442,9 @@ public sealed class PathAllocationTests
         // bytes, as on the pruned filter above (2026-11-17).
         // Vortex 0.95.0 registers 43: vortex.elias_fano, vortex.unary and vortex.widen joined and vortex.piecewise left, the
         // open's two tables 16 bytes more, the file's and not the path's (2026-11-30).
-        ("scan, fastlanes.delta", "encodings/fastlanes_delta", 3_128, FullScan),
+        // Vortex 0.99.0 registers 50: vortex.binned, vortex.fixed_size_binary, vortex.piecewise-sequence, vortex.pivco and the
+        // three vortex.patched ids joined, the open's two tables 72 bytes more, the file's again (2026-12-28).
+        ("scan, fastlanes.delta", "encodings/fastlanes_delta", 3_200, FullScan),
         // The page sizes are read in place from the node's metadata rather than into a list a
         // chunk, and the chunk metadata with its ANS tables and the latent states are kept from one
         // decode to the next rather than built by each: 1 536 bytes less on this file's one chunk,

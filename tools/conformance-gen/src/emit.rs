@@ -48,6 +48,7 @@ use vortex::layout::layouts::flat::Flat;
 use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex::layout::layouts::table::TableStrategy;
 use vortex::layout::layouts::zoned::Zoned;
+use vortex::layout::session::LayoutSessionExt;
 use vortex::scalar::Scalar;
 use vortex::session::VortexSession;
 
@@ -60,8 +61,8 @@ use crate::sidecar;
 use crate::util::Rng;
 use crate::util::sha256_file;
 
-/// Editions the corpus targets, newest last. `PREVIEW_2026_08_0` is deliberately absent: it is not
-/// frozen, so a file written against it carries no read-forever guarantee.
+/// Editions the corpus targets, newest last. `PREVIEW` is deliberately absent: it never
+/// freezes, so a file written against it carries no read-forever guarantee.
 pub const EDITIONS: &[(&str, EditionId)] = &[
     ("core2025.05.0", vortex::editions::CORE_2025_05_0),
     ("core2025.06.0", vortex::editions::CORE_2025_06_0),
@@ -228,6 +229,12 @@ pub fn build_options(session: &VortexSession, spec: &WriteSpec) -> VortexWriteOp
     let mut opts = session.write_options();
 
     match &spec.strategy {
+        // With the enforcement off, the default pipeline compresses with every scheme registered, those of
+        // the rolling `unstable` edition among them, whose wire contract can change under the same id.
+        // The compressor keeps to the session's editions, and the write alone goes unchecked.
+        StrategyKind::Default if spec.disable_editions => {
+            opts = opts.with_strategy(WriteStrategyBuilder::from_session(session).build());
+        }
         StrategyKind::Default => {}
         StrategyKind::RowBlock(rows) => {
             opts = opts.with_strategy(
@@ -301,7 +308,10 @@ pub async fn produce(
     }
     let file = open.open_path(&vortex_path).await?;
 
-    let layout_ids = layout_encoding_ids(&file)?;
+    let layout_ids = layout_encoding_ids(session, &file)?;
+    // The footer's layout spec list is not directly exposed; the distinct ids in the tree are the
+    // closest honest answer, and the difference from `layout_ids` is always zero here.
+    let declared_layout_ids = layout_ids.len();
     let (aggregate_ids, aggregate_specs) = aggregates(&file)?;
     let mut extension_dtype_ids = BTreeSet::new();
     collect_extension_ids(file.dtype(), &mut extension_dtype_ids);
@@ -418,7 +428,7 @@ pub async fn produce(
         max_bool_bit_offset,
         layout_ids: layout_ids.into_iter().collect(),
         declared_array_ids: declared_array_ids(&file),
-        declared_layout_ids: declared_layout_ids(&file),
+        declared_layout_ids,
         aggregate_ids: aggregate_ids.into_iter().collect(),
         aggregate_specs: aggregate_specs.into_iter().collect(),
         extension_dtype_ids: extension_dtype_ids.into_iter().collect(),
@@ -474,11 +484,16 @@ fn read_eof(bytes: &[u8], path: &Path) -> anyhow::Result<(u16, u16)> {
     ))
 }
 
-/// Every layout encoding id actually present in the file's layout tree.
-fn layout_encoding_ids(file: &VortexFile) -> VortexResult<BTreeSet<String>> {
+/// Every layout encoding id actually present in the file's layout tree, as the file names it: a
+/// layout's id in memory can be another, `vortex.zoned.v2` for every zoned one.
+fn layout_encoding_ids(
+    session: &VortexSession,
+    file: &VortexFile,
+) -> VortexResult<BTreeSet<String>> {
     let mut ids = BTreeSet::new();
     for layout in file.footer().layout().depth_first_traversal() {
-        ids.insert(layout?.encoding_id().to_string());
+        let stored = session.layout_serialize(layout?.as_ref())?;
+        ids.insert(stored.serialized_id.to_string());
     }
     Ok(ids)
 }
@@ -588,18 +603,6 @@ fn declared_array_ids(file: &VortexFile) -> usize {
         }
     }
     0
-}
-
-fn declared_layout_ids(file: &VortexFile) -> usize {
-    // The footer's layout spec list is not directly exposed; the distinct ids in the tree are the
-    // closest honest answer, and the difference from `layout_ids` is always zero here.
-    file.footer()
-        .layout()
-        .depth_first_traversal()
-        .flatten()
-        .map(|l| l.encoding_id().to_string())
-        .collect::<BTreeSet<_>>()
-        .len()
 }
 
 fn collect_extension_ids(dtype: &DType, out: &mut BTreeSet<String>) {
@@ -1029,20 +1032,6 @@ fn zone_map_table(rows: usize) -> VortexResult<ArrayRef> {
     .into_array())
 }
 
-/// Bit-packable values with rare far outliers: the shape that makes bit-packing want patches.
-fn patchy_table(rows: usize) -> VortexResult<ArrayRef> {
-    let nn = Nullability::NonNullable;
-    let column = schema::build_column_with(&DType::Primitive(PType::I64, nn), rows, |i| {
-        let v = if i % 211 == 7 {
-            1_000_000_000i64 + i as i64
-        } else {
-            (i % 251) as i64
-        };
-        Ok(Scalar::primitive(v, nn))
-    })?;
-    Ok(StructArray::try_from_iter([("patchy", column)])?.into_array())
-}
-
 /// The columns of a table whose values are per-block disjoint, `block` rows to a block.
 ///
 /// `mixed_table` repeats the same value cycle in every block, so a zone map over it has
@@ -1382,7 +1371,7 @@ fn container_entries() -> Vec<Entry> {
     let mut editions_off = entry(
         "containers/editions_disabled",
         "D",
-        "disable_editions(): no edition enforcement on the write",
+        "disable_editions(): no edition enforcement on the write, the compressor kept to core's encodings",
         Box::new(|_session, _rng| {
             Ok(Build {
                 array: mixed_table(4096)?,
@@ -1469,56 +1458,6 @@ fn container_entries() -> Vec<Entry> {
         .notes
         .push("a different offset-reconstruction path on read".into());
     out.push(inline);
-
-    // Two halves of one experiment. The interesting result is the first: with the experimental
-    // patched array switched on but a core edition enforced, `retain_allowed_encodings` drops
-    // BitPackingScheme *whole* — a scheme survives only if **all** of its `produced_encodings()`
-    // are permitted (vortex-btrblocks-0.86.1/src/builder.rs:207), and `vortex.patched` belongs to
-    // no core edition. So the column ends up with no FastLanes encoding at all.
-    let mut patched_kept = entry(
-        "containers/experimental_patched_array",
-        "D",
-        "VORTEX_EXPERIMENTAL_PATCHED_ARRAY=1 with a core edition enforced",
-        Box::new(|_session, _rng| {
-            Ok(Build {
-                array: patchy_table(8192)?,
-                spec: WriteSpec::default(),
-            })
-        }),
-    );
-    patched_kept.env = vec![("VORTEX_EXPERIMENTAL_PATCHED_ARRAY".into(), "1".into())];
-    patched_kept.notes.push(
-        "demonstrates the `retain_allowed_encodings` all-or-nothing rule: BitPackingScheme now \
-         declares `vortex.patched` among its produced encodings, that id is in no core edition, \
-         so the whole scheme is dropped and the bit-packable column is written uncompressed. \
-         Compare with containers/experimental_patched_array_editions_off."
-            .into(),
-    );
-    out.push(patched_kept);
-
-    let mut patched_off = entry(
-        "containers/experimental_patched_array_editions_off",
-        "D",
-        "VORTEX_EXPERIMENTAL_PATCHED_ARRAY=1 with edition enforcement disabled: vortex.patched \
-         reaches the wire",
-        Box::new(|_session, _rng| {
-            Ok(Build {
-                array: patchy_table(8192)?,
-                spec: WriteSpec {
-                    disable_editions: true,
-                    ..WriteSpec::default()
-                },
-            })
-        }),
-    );
-    patched_off.env = vec![("VORTEX_EXPERIMENTAL_PATCHED_ARRAY".into(), "1".into())];
-    patched_off.expected_array_ids = vec!["vortex.patched".into()];
-    patched_off.notes.push(
-        "vortex.patched belongs to no core edition, so this is a forward-compatibility fixture, \
-         not a conformance target: a conformant reader may reject it."
-            .into(),
-    );
-    out.push(patched_off);
 
     let mut list_layout = entry(
         "containers/experimental_list_layout",
@@ -1982,13 +1921,14 @@ fn static_skips() -> Vec<SkipRecord> {
                     .into(),
         },
         SkipRecord {
-            id: "editions/preview2026.08.0".into(),
+            id: "editions/preview".into(),
             dimension: "E".into(),
-            description: "a file targeting the preview edition".into(),
+            description: "a file targeting the preview edition or the unstable one".into(),
             reason:
-                "Preview editions are not frozen, so a file written against one carries no \
-                 read-forever guarantee and has no place in an interoperability-regression \
-                 corpus. docs/design/04-conformance.md §8 asks for frozen core editions only."
+                "Neither edition ever freezes, and an encoding of `unstable` may change under the \
+                 same id, so a file written against one carries no read-forever guarantee and has \
+                 no place in an interoperability-regression corpus. docs/design/04-conformance.md \
+                 §8 asks for frozen core editions only."
                     .into(),
         },
         SkipRecord {

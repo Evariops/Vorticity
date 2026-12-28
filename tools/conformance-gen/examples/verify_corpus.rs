@@ -28,6 +28,7 @@ use vortex::io::session::RuntimeSessionExt;
 use vortex::layout::Layout;
 use vortex::layout::layouts::flat::Flat;
 use vortex::layout::layouts::zoned::Zoned;
+use vortex::layout::session::LayoutSessionExt;
 use vortex::session::VortexSession;
 
 fn main() -> anyhow::Result<()> {
@@ -48,7 +49,7 @@ fn main() -> anyhow::Result<()> {
         // file is written with edition enforcement off.
         for id in [
             vortex::editions::CORE_2026_08_3,
-            vortex::editions::PREVIEW_2026_08_0,
+            vortex::editions::PREVIEW,
         ] {
             let _ = session.enable_edition(id);
         }
@@ -84,7 +85,9 @@ fn main() -> anyhow::Result<()> {
 
             for layout in file.footer().layout().depth_first_traversal() {
                 let layout = layout?;
-                layouts.insert(layout.encoding_id().to_string());
+                // The id the file stores: the one in memory is `vortex.zoned.v2` for every zoned layout.
+                let stored = session.layout_serialize(layout.as_ref())?;
+                layouts.insert(stored.serialized_id.to_string());
                 if let Some(zoned) = layout.as_opt::<Zoned>() {
                     for aggregate in zoned.present_aggregates().iter() {
                         let spec = aggregate.to_string();

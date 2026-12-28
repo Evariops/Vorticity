@@ -74,7 +74,7 @@ public sealed class OutOfScopeTests
         }
 
         Assert.Equal(0, outOfScope);
-        Assert.Equal(894, CorpusCatalog.Entries.Length);
+        Assert.Equal(892, CorpusCatalog.Entries.Length);
     }
 
     [Theory]

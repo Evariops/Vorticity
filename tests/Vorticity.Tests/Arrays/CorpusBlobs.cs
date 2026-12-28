@@ -59,7 +59,7 @@ internal sealed class CorpusBlobs
         return Parse(bytes);
     }
 
-    private static CorpusBlobs Parse(byte[] bytes)
+    internal static CorpusBlobs Parse(byte[] bytes)
     {
         int n = bytes.Length;
         CorpusAssert.GreaterOrEqual(n, 8, "file length");

@@ -83,7 +83,7 @@ fn main() -> anyhow::Result<()> {
         let session = VortexSession::default().with_handle(handle);
         for id in [
             vortex::editions::CORE_2026_08_3,
-            vortex::editions::PREVIEW_2026_08_0,
+            vortex::editions::PREVIEW,
         ] {
             let _ = session.enable_edition(id);
         }
@@ -102,10 +102,9 @@ fn main() -> anyhow::Result<()> {
             }
 
             // A FILE THE REFERENCE CANNOT READ ON ITS OWN SIDE IS NOT A DISAGREEMENT. The session
-            // above pins two editions, and the corpus deliberately contains a file written with
-            // editions OFF -- `experimental_patched_array_editions_off`, whose `vortex.patched`
-            // belongs to no edition. Asking a pinned session to read it fails on the REFERENCE's
-            // own bytes, before ours are looked at, and reporting that as "1 of 820 files
+            // above pins two editions, and a corpus file written with editions OFF can hold an
+            // encoding that belongs to neither. Asking a pinned session to read it fails on the
+            // REFERENCE's own bytes, before ours are looked at, and reporting that as "1 of 820 files
             // disagreed" said the opposite of what had happened for as long as anyone remembered
             // to run this.
             if let Err(error) = read_all(&session, &theirs).await {

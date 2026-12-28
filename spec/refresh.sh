@@ -11,7 +11,7 @@
 set -euo pipefail
 
 # The version that wrote the conformance corpus, which CorpusPinTests holds it to: moving one means moving both.
-PINNED_REF="0.95.0"
+PINNED_REF="0.99.0"
 
 ref="${1:-$PINNED_REF}"
 base="https://raw.githubusercontent.com/vortex-data/vortex/${ref}"

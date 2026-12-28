@@ -286,11 +286,17 @@ protobuf tail is malformed — upstream rejects all three, and so must we.
 message ZonedMetadataProto {
   uint32 zone_len = 1;
   repeated AggregateSpecProto aggregate_specs = 2;
+  bool logical_stats = 3;   // 0.99.0 writes it; absent, it reads as false
 }
 message AggregateSpecProto { string id = 1; bytes options = 2; }   // zoned/schema.rs
 ```
 An unknown aggregate `id` disables that aggregate's pruning and must never fail the read
 ([08-semantics.md](../docs/design/08-semantics.md) §4).
+
+`logical_stats` says that the statistics of a field beneath a nullable struct count the struct's
+absent rows as null and leave out the values stored there. Without it they describe the stored
+values, as 0.86.1 writes them, or there is no zone map, as from 0.90.0: a reader must not prune
+such a field with them. A field with no nullable ancestor has the same statistics either way.
 
 ### `vortex.chunked`, `vortex.struct`
 Empty metadata. Chunk offsets derive from children `row_count`s, whose sum must equal the parent's.
