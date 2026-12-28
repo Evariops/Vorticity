@@ -342,6 +342,12 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
     /// <summary>The result let go: its sort's runs deleted, the core's workers, when it delivers part by part, stopped and awaited first.</summary>
     public async ValueTask DisposeAsync()
     {
+        // The workers first: one that waits for memory has the sort write its rows (GiveWayAsync).
+        if (_parts is not null && !_done)
+        {
+            await _parts.StopAsync().ConfigureAwait(false);
+        }
+
         if (_sorted is not null)
         {
             await _sorted.DisposeAsync().ConfigureAwait(false);
@@ -352,11 +358,6 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
         {
             await _sort.DisposeAsync().ConfigureAwait(false);
             _sort = null;
-        }
-
-        if (_parts is not null && !_done)
-        {
-            await _parts.StopAsync().ConfigureAwait(false);
         }
 
         Release();
@@ -370,6 +371,11 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
         (_outcome, _groups, _count) = await _query.Host.RunAsync(_query, _builder, _cancellationToken).ConfigureAwait(false);
         _parts = _outcome.Parts;
         _position = _count;
+        if (_parts is not null)
+        {
+            _outcome.Memory?.GivesWay = GiveWayAsync;
+        }
+
         bool first;
         if (_parts is not null && Array.Exists(_query.Operators, op => op is GroupOrder or GroupWindow))
         {
@@ -394,6 +400,16 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
 
         _query.Plan.LastFirstBatchTicks = Stopwatch.GetTimestamp() - started;
         return first;
+    }
+
+    /// <summary>
+    /// What the result can give back while a piece of its query waits for memory (<see cref="QueryMemory.GivesWay"/>): the
+    /// stores its parts were built in, idle until the next, and the rows of its sort, written to the scratch.
+    /// </summary>
+    private ValueTask GiveWayAsync(CancellationToken cancellationToken)
+    {
+        _builder!.LetIdleGo();
+        return _sort?.GiveWayAsync(cancellationToken) ?? default;
     }
 
     /// <summary>
@@ -671,6 +687,7 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
         _cancellationToken.ThrowIfCancellationRequested();
         int count = (int)Math.Min(_batchRows, end - _next);
         ReadOnlySpan<int> groups = order.AsSpan(_next, count);
+        using QueryMemory.Delivery delivering = outcome.Memory?.Delivers() ?? default;
         StructStore store = Store();
         store.Truncate(0);
         ResultColumn[] columns = _query.Columns;
@@ -721,6 +738,7 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
     private void Release()
     {
         _done = true;
+        _outcome?.Memory?.GivesWay = null;
         _current?.Dispose();
         GiveBack();
         if (_part is { } part)
@@ -1086,7 +1104,7 @@ internal static class GroupSelection
     private static (Block<int> Groups, int Count) TopOfChunk(
         AggregationQuery query, AggregationOutcome outcome, GroupOrder order, Block<int> groups, int first, int length, int keep, CancellationToken cancellationToken)
     {
-        Block<int> chunk = Blocks.Rent<int>(outcome.Memory, length, "top of a group by");
+        Block<int> chunk = Blocks.RentOn<int>(outcome.Memory, length);
         try
         {
             groups.AsSpan(first, length).CopyTo(chunk);
@@ -1119,7 +1137,7 @@ internal static class GroupSelection
         ReadOnlySpan<int> all = groups.AsSpan(0, count);
         ColumnOrder?[] ready = new ColumnOrder?[width];
         QueryMemory? memory = outcome.Memory;
-        Block<int> positions = Blocks.Rent<int>(memory, count, "order of a group by");
+        Block<int> positions = Blocks.RentOn<int>(memory, count);
         StructStore? store = null;
         CanonicalArena? arena = null;
         try
@@ -1164,6 +1182,7 @@ internal static class GroupSelection
 
                 VortexSessionOptions options = query.Session.Options;
                 MemoryAccount account = QueryMemory.AccountOf(memory);
+                using QueryMemory.Delivery delivering = memory?.Delivers() ?? default;
                 store = (StructStore)ColumnStores.Create(VortexTypes.ToDType(VortexSchema.Create(fields), new DTypeArena()), account, options.Extensions);
                 arena = new CanonicalArena(GroupBatches.ResultNodes(built.Count), account);
                 for (int c = 0; c < built.Count; c++)
@@ -1212,8 +1231,9 @@ internal static class GroupSelection
                 kept = GroupSort.Sort(positions, count, new ChainOrder(orders), keep, memory, cancellationToken);
             }
 
-            // The groups in their order, the result's until it is delivered.
-            memory?.Hold((long)kept * sizeof(int), "order of a group by");
+            // The groups in their order, the result's until it is delivered: a number each, never refused beside the groups
+            // it already holds, which it could not give back.
+            memory?.HoldOn((long)kept * sizeof(int));
             Block<int> ordered = Lent(memory, kept, counted: (long)kept * sizeof(int));
             for (int i = 0; i < kept; i++)
             {
@@ -1279,6 +1299,7 @@ internal static class GroupSelection
         internal int Keep(AggregationOutcome outcome, Block<int> groups, int count, CancellationToken cancellationToken)
         {
             Scratch.Grow(ref _states, Math.Min(Window, Math.Max(count, 1)));
+            using QueryMemory.Delivery delivering = outcome.Memory?.Delivers() ?? default;
             int kept = 0;
             for (int first = 0; first < count; first += Window)
             {

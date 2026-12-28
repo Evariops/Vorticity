@@ -362,6 +362,9 @@ internal abstract class GroupKeys
     /// <summary>Counts every group but the null one by the part <see cref="Scatter"/> copies it to in <paramref name="lane"/>'s core.</summary>
     internal virtual void CountParts(Span<int> counts, LaneCore lane) => throw NotEntries();
 
+    /// <summary>The part of each of the entries of <paramref name="batch"/> from <paramref name="first"/> on, as many as <paramref name="parts"/> takes, as <see cref="Scatter"/> would place it in <paramref name="lane"/>'s core.</summary>
+    internal virtual void PartsOf(PartBatch batch, int first, LaneCore lane, Span<int> parts) => throw NotEntries();
+
     /// <summary>
     /// The groups from <paramref name="from"/> on, but the null one, copied into entries of
     /// <paramref name="shape"/> one after the other, their records read from <paramref name="records"/>,
@@ -2782,6 +2785,8 @@ internal sealed class FixedKeys<TValue> : GroupKeys
     internal override void Scatter(ReadOnlySpan<ulong> records, LaneCore lane) => EntryKeys.Scatter<TValue>(_keys.AsSpan(0, Count), _null, records, lane);
 
     internal override void CountParts(Span<int> counts, LaneCore lane) => EntryKeys.CountParts<TValue>(_keys.AsSpan(0, Count), _null, counts, lane);
+
+    internal override void PartsOf(PartBatch batch, int first, LaneCore lane, Span<int> parts) => EntryKeys.PartsOf<TValue>(batch, first, lane, parts);
 
     internal override GroupKeys ForPages(long least, int bits, int[] slots, long[] pages, TableArrays account) =>
         new FixedKeys<TValue>(_shape, least, bits, slots, pages, account);

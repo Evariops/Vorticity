@@ -1180,7 +1180,7 @@ internal sealed class AggregationPartition
     /// <summary>The slots that spill alone write their sets to the lane's scratch, each emptied, its arrays given back.</summary>
     internal async ValueTask SpillAloneAsync(CancellationToken cancellationToken)
     {
-        SpillBuffer buffer = new SpillBuffer(Memory, Lanes);
+        SpillBuffer buffer = SpillBuffer.Writing(Memory, Lanes);
         try
         {
             foreach (AggregateSlot slot in Slots)
@@ -1271,7 +1271,12 @@ internal sealed class AggregationPartition
     /// then let go, what it held of the budget given back, and made again empty from the lane's account.
     /// What moves is states: a group goes once, whatever its rows.
     /// </summary>
-    internal async ValueTask EvictAsync(CancellationToken cancellationToken)
+    /// <remarks>
+    /// What writing takes, a page, a byte a group and the places of some of the groups, never waits for memory
+    /// (<see cref="QueryMemory.Tool"/>): the lane would keep its whole table meanwhile. Another's writing is waited for behind
+    /// <paramref name="waiting"/>, the lane's own piece of the pass by default.
+    /// </remarks>
+    internal async ValueTask EvictAsync(CancellationToken cancellationToken, MemoryStep? waiting = null)
     {
         DropUnmet();
         if (Keys is not { Count: > 0 } keys)
@@ -1283,47 +1288,17 @@ internal sealed class AggregationPartition
         SpillFile file = _file ??= _spill!.NewFile();
         int count = keys.Count;
 
-        // One lane writes at a time: what writing takes past the budget, a byte and a number a group
-        // and a page, is one lane's, each given back with its table before the next lane's.
+        // One lane writes at a time: what writing takes past the budget is one lane's, given back with its table before the
+        // next lane's.
         SemaphoreSlim gate = _spill!.Writing;
-        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        Task turn = gate.WaitAsync(cancellationToken);
+        using (MemoryStep.Behind(waiting ?? Step, turn))
+        {
+            await turn.ConfigureAwait(false);
+        }
         try
         {
-            // A byte a group for its section, then the groups placed section by section: taken past the
-            // budget, which the table they empty gives back more of right after.
-            long scratch = (long)count * (sizeof(byte) + sizeof(int));
-            memory.Force(scratch);
-            memory.Measure(scratch);
-            SpillRun run = new SpillRun(file);
-            SpillBuffer buffer = new SpillBuffer(memory, Lanes);
-            try
-            {
-                (int[] placed, int[] starts) = Placed(keys, count);
-                for (int section = 0; section < SpillRun.Sections; section++)
-                {
-                    run.Starts[section] = file.Length + buffer.Length;
-                    run.Counts[section] = starts[section + 1] - starts[section];
-                    WriteSection(placed, starts[section], run.Counts[section], buffer);
-                    if (buffer.Full)
-                    {
-                        await file.AppendAsync(buffer.Written, cancellationToken).ConfigureAwait(false);
-                        buffer.Clear();
-                    }
-                }
-
-                run.Starts[SpillRun.Sections] = file.Length + buffer.Length;
-                if (buffer.Length > 0)
-                {
-                    await file.AppendAsync(buffer.Written, cancellationToken).ConfigureAwait(false);
-                    buffer.Clear();
-                }
-            }
-            finally
-            {
-                buffer.Release();
-                memory.LetGo(scratch);
-            }
-
+            SpillRun run = await WriteRunAsync(file, keys, memory, cancellationToken).ConfigureAwait(false);
             (_runs ??= []).Add(run);
             _spill.Ran(run.Bytes);
             _evictedGroups += count;
@@ -1333,6 +1308,61 @@ internal sealed class AggregationPartition
         finally
         {
             gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// The lane's groups written to <paramref name="file"/> as a run, a section after the other: a byte a group for its section,
+    /// then the groups placed section by section, as many sections at a time as there is room for the places of, one at least.
+    /// </summary>
+    private async ValueTask<SpillRun> WriteRunAsync(SpillFile file, GroupKeys keys, QueryMemory memory, CancellationToken cancellationToken)
+    {
+        SpillRun run = new SpillRun(file);
+        SpillBuffer buffer = SpillBuffer.Writing(memory, Lanes);
+        long scratch = memory.Tool(keys.Count, keys.Count);
+        try
+        {
+            byte[] sections = new byte[keys.Count];
+            keys.Sections(sections);
+            foreach (byte section in sections)
+            {
+                run.Counts[section]++;
+            }
+
+            long places = memory.Tool((long)keys.Count * sizeof(int), (long)run.Counts.Max() * sizeof(int));
+            scratch += places;
+            int[] placed = new int[places / sizeof(int)];
+            int past;
+            for (int first = 0; first < SpillRun.Sections; first = past)
+            {
+                past = Placed(sections, run.Counts, first, placed);
+                int at = 0;
+                for (int section = first; section < past; section++)
+                {
+                    run.Starts[section] = file.Length + buffer.Length;
+                    WriteSection(placed, at, run.Counts[section], buffer);
+                    at += run.Counts[section];
+                    if (buffer.Full)
+                    {
+                        await file.AppendAsync(buffer.Written, cancellationToken).ConfigureAwait(false);
+                        buffer.Clear();
+                    }
+                }
+            }
+
+            run.Starts[SpillRun.Sections] = file.Length + buffer.Length;
+            if (buffer.Length > 0)
+            {
+                await file.AppendAsync(buffer.Written, cancellationToken).ConfigureAwait(false);
+                buffer.Clear();
+            }
+
+            return run;
+        }
+        finally
+        {
+            memory.LetGo(scratch);
+            buffer.Release();
         }
     }
 
@@ -1356,30 +1386,30 @@ internal sealed class AggregationPartition
         return MemoryPressed();
     }
 
-    /// <summary>The groups of <paramref name="keys"/> placed section by section, and where each section's start, then the end.</summary>
-    private static (int[] Placed, int[] Starts) Placed(GroupKeys keys, int count)
+    /// <summary>
+    /// The groups of the sections from <paramref name="first"/> on, as many whole sections as <paramref name="placed"/> holds,
+    /// placed there section by section in their order: the first section not placed.
+    /// </summary>
+    private static int Placed(ReadOnlySpan<byte> sections, ReadOnlySpan<int> counts, int first, Span<int> placed)
     {
-        byte[] sections = new byte[count];
-        keys.Sections(sections);
-        int[] starts = new int[SpillRun.Sections + 1];
-        foreach (byte section in sections)
+        Span<int> next = stackalloc int[SpillRun.Sections];
+        int past = first;
+        for (int held = 0; past < counts.Length && counts[past] <= placed.Length - held; past++)
         {
-            starts[section + 1]++;
+            next[past] = held;
+            held += counts[past];
         }
 
-        for (int section = 0; section < SpillRun.Sections; section++)
+        for (int g = 0; g < sections.Length; g++)
         {
-            starts[section + 1] += starts[section];
+            int section = sections[g];
+            if (section >= first && section < past)
+            {
+                placed[next[section]++] = g;
+            }
         }
 
-        int[] next = starts[..^1];
-        int[] placed = new int[count];
-        for (int g = 0; g < count; g++)
-        {
-            placed[next[sections[g]]++] = g;
-        }
-
-        return (placed, starts);
+        return past;
     }
 
     /// <summary>A section's groups: their keys, then their records, then the states each slot keeps apart, slot after slot.</summary>
@@ -1450,11 +1480,12 @@ internal sealed class AggregationPartition
         retired.Keys = Keys;
         retired.Slots = Slots;
         retired.Records = Records;
+        _arrays?.Step = null;
         retired._arrays = _arrays;
         retired.Accounted = Accounted;
         retired.Measured = Measured;
         retired._hashed = _hashed;
-        _arrays = Memory is { } memory ? new TableArrays(memory) { Overdraws = true } : null;
+        _arrays = Memory is { } memory ? new TableArrays(memory) { Overdraws = true, Step = Step } : null;
         Accounted = 0;
         Measured = 0;
         Renew();
@@ -1911,6 +1942,258 @@ internal sealed class AggregationPartition
     // takes its cache's.
     private TableArrays? _arrays;
 
+    /// <summary>
+    /// The lane's own piece of the pass while it reads (<see cref="Reads"/>): what it waits for memory with between two
+    /// batches, and whose memory held ahead its tables and its batches draw on first; null outside of it.
+    /// </summary>
+    internal MemoryStep? Step { get; private set; }
+
+    /// <summary>The lane reads its ranges until disposed, a piece of its query's work that goes on by itself (<see cref="MemoryStep"/>); nothing without the query's memory.</summary>
+    internal Reading Reads()
+    {
+        StepIs(Memory?.Step());
+
+        // A batch begun is folded to its end, past the budget rather than refused in the middle: the lane gives back, or
+        // waits, before the next.
+        _arrays?.Overdraws = true;
+        return new Reading(this);
+    }
+
+    private void StepIs(MemoryStep? step)
+    {
+        Step = step;
+        _arrays?.Step = step;
+        _core?.Step = step;
+    }
+
+    /// <summary>A lane's reading (<see cref="Reads"/>), ended once disposed.</summary>
+    internal readonly struct Reading(AggregationPartition lane) : IDisposable
+    {
+        public void Dispose()
+        {
+            MemoryStep? step = lane.Step;
+            lane.StepIs(null);
+            step?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// What folding <paramref name="rows"/> rows takes at most, were they all new groups: what the lane's table grows by, and
+    /// the batches its cache is copied into.
+    /// </summary>
+    private long MostFor(int rows) => GrowthFor(rows) + (_core?.FlushBytes((Keys?.Count ?? 0) + rows) ?? 0);
+
+    /// <summary>
+    /// Whether the lane folds a batch of <paramref name="rows"/> rows whole: there is room for the most it may take on every
+    /// lane that goes on, which it then holds nothing of, or it holds that much ahead now (<see cref="MemoryStep.Holds"/>).
+    /// Folded in parts otherwise (<see cref="ProcessInPartsAsync"/>).
+    /// </summary>
+    /// <remarks>
+    /// A batch of 75,000 rows may be that many new groups, or none: held ahead whatever the room, that much was five times
+    /// what a group by of a thousand groups holds. Looked at alone, 256 lanes found the same room, and took it all.
+    /// </remarks>
+    internal bool FoldsWhole(int rows)
+    {
+        if (Step is not { } step)
+        {
+            return true;
+        }
+
+        if (Stuck)
+        {
+            return false;
+        }
+
+        long most = MostFor(rows);
+        if (most <= 0 || Memory!.HasRoomForEach(most))
+        {
+            return true;
+        }
+
+        Stock(rows);
+        return step.Holds(MostFor(rows));
+    }
+
+    /// <summary>The core's batches no lane fills taken for the lane, as many as <paramref name="rows"/> rows may need: what it then asks memory for is what they lack.</summary>
+    private void Stock(int rows) => _core?.Stock((Keys?.Count ?? 0) + rows);
+
+    /// <summary>The fewest rows a batch is cut into for want of memory.</summary>
+    private const int LeastPartOfBatch = 4096;
+
+    /// <summary>
+    /// Folds <paramref name="batch"/> in parts, for want of the memory it could take whole: each half as many rows as the one
+    /// refused, down to the fewest, whose memory alone is waited for. Between two parts the lane does what it does between two
+    /// batches: it turns to the core, spills, waits for its stacks to be applied.
+    /// </summary>
+    internal async ValueTask ProcessInPartsAsync(RecordBatch batch, CancellationToken cancellationToken)
+    {
+        MemoryStep step = Step!;
+        int rows = batch.RowCount;
+
+        // A batch of states, a few rows that stand for many, goes whole.
+        int least = batch.CarriesStates ? rows : LeastPartOfBatch;
+        int most = rows;
+        int from = 0;
+        CanonicalArena cut = new CanonicalArena(64, QueryMemory.AccountOf(Memory));
+        RecordBatch? part = null;
+        try
+        {
+            while (from < rows)
+            {
+                int count = Math.Min(most, rows - from);
+                Stock(count);
+                if (Stuck || !step.Holds(MostFor(count)))
+                {
+                    if (count > least)
+                    {
+                        // A multiple of 64: a word of the batch's selection.
+                        most = Math.Max(least, ((count / 2) + 63) & ~63);
+                        continue;
+                    }
+
+                    await HoldAsync(count, cancellationToken).ConfigureAwait(false);
+                }
+
+                if (count == rows)
+                {
+                    Process(batch);
+                }
+                else
+                {
+                    part?.Dispose();
+                    cut.ResetKeepingBlocks();
+                    part = batch.Part(from, count, cut, part);
+                    Process(part);
+                }
+
+                step.GiveBackAhead();
+                from += count;
+                if (from < rows)
+                {
+                    await CatchUpAsync(cancellationToken).ConfigureAwait(false);
+                    await RelieveBeforeAsync(Math.Min(most, rows - from), cancellationToken).ConfigureAwait(false);
+                }
+            }
+        }
+        finally
+        {
+            part?.Dispose();
+            cut.Reset();
+        }
+    }
+
+    /// <summary>
+    /// What a lane under pressure does before it folds <paramref name="rows"/> more rows: it turns to the core, or spills what
+    /// spills alone. On tasks, never a thread.
+    /// </summary>
+    internal ValueTask RelieveBeforeAsync(int rows, CancellationToken cancellationToken) =>
+        MustTurn(rows) ? TurnAsync(cancellationToken) : MustSpill(rows) ? SpillAloneAsync(cancellationToken) : default;
+
+    /// <summary>
+    /// What a lane waits for once it folded a batch: a stack its core could not apply, whose table given back it waits for; and
+    /// the values its bursts told a <c>Distinct</c>'s reader, past what may wait for it, where a burst under its part's lock
+    /// could not wait.
+    /// </summary>
+    internal async ValueTask CatchUpAsync(CancellationToken cancellationToken)
+    {
+        if (Core is { Starved: true })
+        {
+            await RoomAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        if (Emitter is { Overflowing: true } emitter)
+        {
+            await emitter.ReaderAsync(Memory, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Whether <see cref="CatchUpAsync"/> has anything to wait for.</summary>
+    internal bool Behind => Core is { Starved: true } || Emitter is { Overflowing: true };
+
+    /// <summary>
+    /// Holds what <paramref name="rows"/> rows may take (<see cref="MostFor"/>), in the budget's line. The groups the lane can
+    /// write to the scratch meanwhile, its table or the core's, go there when an older question needs their room, and when
+    /// nothing else goes on that would make the lane's.
+    /// </summary>
+    private async ValueTask HoldAsync(int rows, CancellationToken cancellationToken)
+    {
+        MemoryStep step = Step!;
+        bool gave = true;
+        while (gave && Gives)
+        {
+            Stock(rows);
+            if (await step.RoomAsync(MostFor(rows), cancellationToken, gives: true).ConfigureAwait(false))
+            {
+                return;
+            }
+
+            gave = await GiveAsync(step, cancellationToken).ConfigureAwait(false);
+        }
+
+        Stock(rows);
+        long most = MostFor(rows);
+        if (!Stuck)
+        {
+            // Told no, it goes on with nothing ahead: were every row a new group is a bound, not what the rows will take, and
+            // past the budget each array is counted as it comes.
+            _ = await step.RoomAsync(most, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        if (!await step.HoldAsync(Math.Max(1, most), cancellationToken).ConfigureAwait(false))
+        {
+            // Nothing else goes on, and it holds nothing it can write aside: the process does not hold its groups.
+            throw Memory!.Exceeded("group by", Keys?.Count ?? 1, most);
+        }
+
+        _arrays!.Relieved();
+    }
+
+    /// <summary>Whether the lane took what the process had no room for, and holds nothing it can write aside: before it goes on, it waits for others to give some back.</summary>
+    private bool Stuck => _arrays is { PastProcess: true } && !Gives;
+
+    /// <summary>Whether the lane may hold groups that go to the scratch, and what they lie in: the core's, or its table's, which it writes itself or through the core it turns to.</summary>
+    private bool Gives => _core is { } lane ? lane.Core.CanSpill || lane.HoldsBatches : Keys is { Count: > 0 } && (CanEvict || Pressure is not null);
+
+    /// <summary>
+    /// The groups the lane holds written to the scratch: some of the core's parts, all of them for an older question that
+    /// waits (<see cref="MemoryStep.ToldToGive"/>); its own table, turning to the core when it has one. False when none went.
+    /// </summary>
+    private async ValueTask<bool> GiveAsync(MemoryStep step, CancellationToken cancellationToken)
+    {
+        if (_core is { } lane)
+        {
+            // The batches it fills are cut from slabs that others' lie in too: a slab goes back once none is in use.
+            if (step.ToldToGive || !lane.Core.CanSpill)
+            {
+                lane.GiveBatches();
+            }
+
+            await lane.Core.SpillAsync(step, cancellationToken, whole: step.ToldToGive).ConfigureAwait(false);
+            lane.Core.LetIdleSlabs();
+            return true;
+        }
+
+        if (!_spilling && Pressure is not null)
+        {
+            await TurnAsync(cancellationToken).ConfigureAwait(false);
+            if (_core is not null)
+            {
+                return true;
+            }
+        }
+
+        // A lane that keeps its table beside a core may turn to it yet: it writes no run, which the core would not deliver.
+        if (!CanEvict || Pressure is { Core: not null } || Keys!.Count == 0)
+        {
+            return false;
+        }
+
+        _spilling = true;
+        await EvictAsync(cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
     // What the growths of the tables of the account the partition let go of, turning to the core, cost.
     private long _handed;
     private long _handedBytes;
@@ -2064,39 +2347,87 @@ internal sealed class AggregationPartition
     }
 
     /// <summary>
+    /// The lane turned to <paramref name="core"/> (<see cref="TurnTo"/>), by <paramref name="step"/>, its own or that of the
+    /// lane that turns it. What emptying its table takes is held before it starts, where it would be taken past the budget;
+    /// once nothing goes on that would make that room, the table goes to the scratch instead, or past the ceiling.
+    /// </summary>
+    private async ValueTask EmptyIntoAsync(GroupCore core, MemoryStep? step, CancellationToken cancellationToken)
+    {
+        long emptied = core.EmptyingBytes(Keys!.Count);
+        if (step is not null && !await step.RoomAsync(emptied, cancellationToken, gives: core.Spills).ConfigureAwait(false))
+        {
+            if (core.Spills)
+            {
+                await core.WriteLaneAsync(this, core.Lane(), step, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                _ = await step.HoldAsync(emptied, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        TurnTo(core, step);
+    }
+
+    /// <summary>
     /// The lane turning to <paramref name="core"/>: its table,
     /// which its budget could not let grow once more, emptied into the core's batches, then let go with
     /// what it held; the lane goes on with a cache of the core's size, which takes the null group, the
     /// one group no batch carries.
     /// </summary>
-    internal void TurnTo(GroupCore core)
+    /// <param name="core">The core.</param>
+    /// <param name="step">The lane that empties the table, its own or another's, whose memory held ahead its batches draw on; null outside a pass.</param>
+    private void TurnTo(GroupCore core, MemoryStep? step)
     {
+        if (_runs is not null)
+        {
+            // The merge of its runs would answer alone, without what the core holds.
+            throw new UnreachableException("A lane that wrote its groups to runs does not turn to the core.");
+        }
+
         // Emptying the table takes memory before the table can be given back: the lane's batches take it
         // past the budget meanwhile, and the lane's deposits burst nothing. Its cache takes what it needs
         // past the budget too, whenever it must: bounded by the core's capacity, it is the least the
         // query holds once it turned.
         LaneCore lane = core.Lane();
+        lane.Step = step;
         _core = lane;
         core.TurnedAfter(_rowsFolded);
         lane.Pressed = true;
         lane.Turning = true;
         lane.Empty(this);
+
+        // Its table given back before the cache is made, but for one that still holds the null group, which the cache takes.
+        bool given = Keys!.Count == 0;
+        if (given)
+        {
+            ReturnArrays();
+            GiveBack();
+        }
+
         AggregationPartition cache = core.Cache(Memory);
         if (cache._arrays is { } arrays)
         {
             arrays.Overdraws = true;
             arrays.Exact = true;
+            arrays.Step = step;
         }
-        int[]? numbers = null;
-        cache.MergeFrom(this, ref numbers);
-        ReturnArrays();
-        GiveBack();
+        if (!given)
+        {
+            int[]? numbers = null;
+            cache.MergeFrom(this, ref numbers);
+            ReturnArrays();
+            GiveBack();
+        }
+
         lane.Turning = false;
         Keys = cache.Keys;
         Slots = cache.Slots;
         Records = cache.Records;
         (_handed, _handedBytes, _copiedBytes) = Growth;
         _arrays = cache._arrays;
+        _arrays?.Step = Step;
+        lane.Step = Step;
         Accounted = cache.Accounted;
         Measured = cache.Measured;
     }
@@ -2113,7 +2444,13 @@ internal sealed class AggregationPartition
     {
         if (_core is null && Keys is { Count: > 0 })
         {
-            TurnTo(core);
+            using (MemoryStep? step = Memory?.Step())
+            {
+                await EmptyIntoAsync(core, step, cancellationToken).ConfigureAwait(false);
+            }
+
+            _core!.Step = null;
+            _arrays?.Step = null;
             core.Pressure?.Settle();
             await core.ApplyAllAsync(_core!, cancellationToken).ConfigureAwait(false);
         }
@@ -2174,27 +2511,33 @@ internal sealed class AggregationPartition
 
         if (pressure.Core is not { } core || (_turnAt is null && !pressure.Outgrown && _arrays!.Out < core.LaneBytes && !(core.Spills && _arrays.Overdrawn)))
         {
-            if (_arrays is { Overdrawn: true })
+            // Past its own budget, it goes on as the first of the line does; past what the process has, no further.
+            if (_arrays is { PastProcess: true })
             {
                 throw Memory!.Exceeded("group by", Keys?.Count ?? 1, _arrays.Out);
             }
 
+            _arrays?.Relieved();
             _stayed = true;
             Gave();
             await LeaveAsync(pressure.Core, cancellationToken).ConfigureAwait(false);
             return;
         }
 
-        if (_arrays!.Out < QueryMemory.Chunk)
+        if (_arrays!.Out < QueryMemory.Chunk && Step?.Holds(core.EmptyingBytes(Keys!.Count)) != false)
         {
-            TurnTo(core);
+            TurnTo(core, Step);
         }
         else
         {
-            await pressure.EnterAsync(cancellationToken).ConfigureAwait(false);
+            Task turn = pressure.EnterAsync(cancellationToken);
+            using (MemoryStep.Behind(Step, turn))
+            {
+                await turn.ConfigureAwait(false);
+            }
             try
             {
-                TurnTo(core);
+                await EmptyIntoAsync(core, Step, cancellationToken).ConfigureAwait(false);
             }
             finally
             {
@@ -2216,11 +2559,15 @@ internal sealed class AggregationPartition
         // scratch. Otherwise the stack waits on its part, applied at a later burst or at the end.
         if (Pressure is { } pressure && pressure.Running > 0)
         {
-            await pressure.RoomAsync(cancellationToken).ConfigureAwait(false);
+            Task turn = pressure.RoomAsync(cancellationToken);
+            using (MemoryStep.Behind(Step, turn))
+            {
+                await turn.ConfigureAwait(false);
+            }
         }
         else if (lane.Core.CanSpill)
         {
-            await lane.Core.SpillAsync(cancellationToken).ConfigureAwait(false);
+            await lane.Core.SpillAsync(Step, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -2246,7 +2593,11 @@ internal sealed class AggregationPartition
         GroupCore? core = pressure.Turned ? pressure.Core : null;
         if (core is not null)
         {
-            await pressure.EnterAsync(cancellationToken).ConfigureAwait(false);
+            Task turn = pressure.EnterAsync(cancellationToken);
+            using (MemoryStep.Behind(Step, turn))
+            {
+                await turn.ConfigureAwait(false);
+            }
             try
             {
                 AggregationEngine.MergeUnturned(pressure.Lanes, ended: true);
@@ -2276,12 +2627,16 @@ internal sealed class AggregationPartition
         CorePressure pressure = Pressure!;
         if (pressure.Leave() == 0 && core is not null)
         {
-            await pressure.EnterAsync(cancellationToken).ConfigureAwait(false);
+            Task turn = pressure.EnterAsync(cancellationToken);
+            using (MemoryStep.Behind(Step, turn))
+            {
+                await turn.ConfigureAwait(false);
+            }
             try
             {
                 if (AggregationEngine.MergeUnturned(pressure.Lanes, ended: true) is { } largest)
                 {
-                    largest.TurnTo(core);
+                    await largest.EmptyIntoAsync(core, Step, cancellationToken).ConfigureAwait(false);
                     largest.Gave();
                 }
             }
@@ -3257,6 +3612,9 @@ internal sealed class AggregationPartition
         Recount();
     }
 
+    /// <summary>The partition takes past its budget what a merge into it needs, from now on.</summary>
+    internal void TakesPast() => _arrays?.Overdraws = true;
+
     /// <summary>Reserves what the partition's groups grew to through a merge into it.</summary>
     internal void Recount()
     {
@@ -3329,14 +3687,14 @@ internal sealed class AggregationPartition
                 // A lane on the core folds a batch into its cache before it measures it: a batch of new
                 // groups past the cache's capacity, at most, which the next flush empties. It is counted
                 // past the budget, as the core then spills what it must; a lane whose table spills, as it
-                // writes its table before its next batch.
-                if (_core is null && !CanEvict)
+                // writes its table before its next batch; any lane in a pass, as it waits before its next; and a
+                // merge into it, as it gives the other's table back.
+                if (_arrays is not { } arrays || (_core is null && !CanEvict && Step is null && !arrays.Overdraws))
                 {
                     throw memory.Exceeded("group by", Keys?.Count ?? 1, need);
                 }
 
-                memory.Force(need);
-                _arrays?.Overdrew();
+                arrays.Overdraw(need);
             }
 
             grow = need;
@@ -4403,8 +4761,12 @@ internal static class AggregationEngine
 
                 partitions = [only];
                 plan.Watch?.Invoke(partitions);
-                await RunPartitionAsync(source, readsAhead ? pass with { ReadAhead = ahead } : pass, metrics, only, cancellationToken)
-                    .ConfigureAwait(false);
+                using (only.Reads())
+                {
+                    await RunPartitionAsync(source, readsAhead ? pass with { ReadAhead = ahead } : pass, metrics, only, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
                 if (!parted || builder is null || !only.HoldsSpan)
                 {
                     only.DropUnmet();
@@ -5295,6 +5657,9 @@ internal static class AggregationEngine
                 }
             }
 
+            // Into the largest, which takes past the budget rather than fail: each merge ends in a table given back.
+            biggest.TakesPast();
+
             // The keys and the states in series, into the largest; a distinct count's pairs, when they
             // are many, apart, by parts of the pairs taken side by side.
             int[]? numbers = null;
@@ -5352,11 +5717,7 @@ internal static class AggregationEngine
         // Each partition's groups by part, a task each: hashed, counted, placed. The places, an int a
         // group, and its part, a byte, reserved before.
         long cut = laneGroups * (sizeof(int) + sizeof(byte));
-        if (!memory.TryGrowNeeded(cut))
-        {
-            throw memory.Exceeded("merge of a group by", laneGroups, cut);
-        }
-
+        await memory.TakeInTurnAsync(cut, token).ConfigureAwait(false);
         memory.Measure(cut);
 
         // Partitions that number one span of values by value are cut by value, each part numbered by value
@@ -5379,7 +5740,7 @@ internal static class AggregationEngine
             partition => (placed[partition], starts[partition]) = Cut(keysOf[partition], seed, shift, parts, byValue), token).ConfigureAwait(false);
 
         // Each part merged from every partition, the parts taken from a queue. A part's groups are
-        // reserved before they come (PartMerge.Merge); what a group costs, the lanes' tables tell.
+        // reserved before they come (PartMerge.MergeAsync); what a group costs, the lanes' tables tell.
         long perGroup = laneGroups > 0 ? Math.Max(1, laneBytes / laneGroups) : 64;
         PartMerge merge = new PartMerge(partitions, keysOf, placed, starts, parts, plan, settled, inputs, source, memory, byValue, perGroup);
         if (builder is not null)
@@ -5399,12 +5760,12 @@ internal static class AggregationEngine
         // Each part merged by an item on a lane of the session's, the parts taken from the merge's queue in its order.
         await Execution.Lanes.ForAsync(
             source.Session.Lanes, parts, Math.Min(degree, parts),
-            item =>
+            async (item, stop) =>
             {
                 int part = merge.Take();
                 if (part < parts)
                 {
-                    (partKeys[part], partSlots[part], _, _) = merge.Merge(part);
+                    (partKeys[part], partSlots[part], _, _) = await merge.MergeAsync(part, stop).ConfigureAwait(false);
                 }
             },
             token).ConfigureAwait(false);
@@ -6017,17 +6378,19 @@ internal static class AggregationEngine
                 await partition.SpillAloneAsync(cancellationToken).ConfigureAwait(false);
             }
 
-            partition.Process(batch);
-            if (partition.Core is { Starved: true })
+            if (partition.FoldsWhole(batch.SelectedRows))
             {
-                await partition.RoomAsync(cancellationToken).ConfigureAwait(false);
+                partition.Process(batch);
+                partition.Step?.GiveBackAhead();
+            }
+            else
+            {
+                await partition.ProcessInPartsAsync(batch, cancellationToken).ConfigureAwait(false);
             }
 
-            // The values the lane's bursts told a Distinct's reader, past what may wait for it: the lane waits here, on a
-            // task, where a burst under its part's lock could not.
-            if (partition.Emitter is { Overflowing: true } emitter)
+            if (partition.Behind)
             {
-                await emitter.ReaderAsync(partition.Memory, cancellationToken).ConfigureAwait(false);
+                await partition.CatchUpAsync(cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -6117,6 +6480,7 @@ internal static class AggregationEngine
         async Task ReadAsync(int p)
         {
             AggregationPartition partition = partitions[p];
+            using AggregationPartition.Reading reading = partition.Reads();
             try
             {
                 if (taken is not null && p < running)

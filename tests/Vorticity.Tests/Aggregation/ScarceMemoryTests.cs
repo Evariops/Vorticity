@@ -63,13 +63,72 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
         }
     }
 
+    public static TheoryData<string, int, int> Limits => At(48, 32);
+
+    /// <summary>Limits that leave, once a third of them is gone, what <see cref="Limits"/> holds the questions to.</summary>
+    public static TheoryData<string, int, int> Falling => At(72, 48);
+
+    private static TheoryData<string, int, int> At(params int[] limits)
+    {
+        TheoryData<string, int, int> cases = [];
+        foreach (string question in s_questions.Keys)
+        {
+            // Its lanes' pairs are merged in memory, whole, which no wait makes smaller.
+            if (question == "distinct counts")
+            {
+                continue;
+            }
+
+            foreach (int mib in limits)
+            {
+                cases.Add(question, 4, mib);
+            }
+        }
+
+        return cases;
+    }
+
     [Theory]
     [MemberData(nameof(Cases))]
-    public async Task QuestionsThatShareABudgetTooSmallForThemAllAnswer(string question, int degree, int kib)
+    public Task QuestionsThatShareABudgetTooSmallForThemAllAnswer(string question, int degree, int kib) =>
+        AnswerAsync(question, degree, new QueryMemoryBudget((long)kib << 10));
+
+    /// <summary>
+    /// Under a limit, as a process's: a budget of no ceiling of its own under one that is passed by a sixteenth at most. What a question takes to write its groups to the scratch waits its turn as well, or no memory would come back.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Limits))]
+    public Task QuestionsThatShareALimitNoneMayPassAnswer(string question, int degree, int mib) =>
+        AnswerAsync(question, degree, new QueryMemoryBudget(long.MaxValue / 4, new QueryMemoryBudget((long)mib << 20) { BoundsAsProcess = true }));
+
+    /// <summary>
+    /// Under a limit that falls by a third as a first question waits, as a process's does when the rest of its memory grows: the questions hold
+    /// more than what is left then, and what those that wait can write to the scratch is all that makes room for the first of them.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Falling))]
+    public async Task QuestionsWhoseLimitFallsUnderWhatTheyHoldAnswer(string question, int degree, int mib)
+    {
+        QueryMemoryBudget limit = new QueryMemoryBudget((long)mib << 20) { BoundsAsProcess = true };
+        QueryMemoryBudget budget = new QueryMemoryBudget(long.MaxValue / 4, limit);
+        long rest = limit.CeilingBytes / 3;
+        int fell = 0;
+        budget.ServeFault = () =>
+        {
+            if (Interlocked.Exchange(ref fell, 1) == 0)
+            {
+                limit.Count(rest);
+            }
+        };
+
+        await AnswerAsync(question, degree, budget);
+        Assert.Equal(fell * rest, limit.ReservedBytes);
+    }
+
+    private async Task AnswerAsync(string question, int degree, QueryMemoryBudget budget)
     {
         Func<VortexFile, Task<long>> ask = s_questions[question];
         long expected = await files.AloneAsync(question, ask);
-        QueryMemoryBudget budget = new QueryMemoryBudget((long)kib << 10);
         string scratch = TestScratch.Create("vorticity-scarce-");
         try
         {

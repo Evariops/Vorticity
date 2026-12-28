@@ -47,6 +47,118 @@ public sealed class MemoryTurnTests
         Assert.Equal(Mib, budget.PeakBytes);
     }
 
+    /// <summary>
+    /// The question that began first is served first, whenever it was refused: served in the order they were refused, the
+    /// questions took turns a block at a time, each keeping what it held, and none ended.
+    /// </summary>
+    [Fact]
+    public async Task AnOlderQuestionPassesAYoungerOneThatWaitsAlready()
+    {
+        QueryMemoryBudget budget = Budget(Mib);
+        using QueryMemory holder = new QueryMemory(budget);
+        using QueryMemory.Doing running = holder.Runs();
+        Assert.True(holder.TryGrow(Mib));
+        using QueryMemory older = new QueryMemory(budget);
+        using QueryMemory younger = new QueryMemory(budget);
+        using QueryMemory youngest = new QueryMemory(budget);
+        using MemoryStep first = older.Step();
+        using MemoryStep second = younger.Step();
+        using MemoryStep third = youngest.Step();
+        Task<bool> last = third.HoldAsync(Mib / 4, Ct).AsTask();
+        Task<bool> next = second.HoldAsync(Mib / 4, Ct).AsTask();
+        Task<bool> one = first.HoldAsync(Mib / 4, Ct).AsTask();
+        holder.Shrink(Mib / 4);
+        Assert.True(await one.WaitAsync(Soon, Ct));
+        Assert.False(next.IsCompleted);
+        holder.Shrink(Mib / 4);
+        Assert.True(await next.WaitAsync(Soon, Ct));
+        Assert.False(last.IsCompleted);
+        holder.Shrink(Mib / 4);
+        Assert.True(await last.WaitAsync(Soon, Ct));
+        Assert.Equal(Mib, budget.ReservedBytes);
+    }
+
+    /// <summary>
+    /// Past a ceiling the process bounds, the work that cannot stop takes a thirty-second of it more, and the first of the line,
+    /// once nothing else goes on, a sixteenth: a room of its own to write what it holds to the scratch.
+    /// </summary>
+    [Fact]
+    public async Task HalfOfTheMarginPastTheProcessIsLeftToTheFirstOfTheLine()
+    {
+        QueryMemoryBudget budget = new QueryMemoryBudget(Mib, QueryMemoryBudget.Process) { BoundsAsProcess = true };
+        using QueryMemory question = new QueryMemory(budget);
+        Assert.True(question.TryGrow(Mib));
+        Assert.True(question.TryForce(Mib / 32));
+        Assert.False(question.TryForce(4096));
+        using MemoryStep step = question.Step();
+        Assert.True(await step.HoldAsync(Mib / 64, Ct));
+        Assert.True(await step.HoldAsync(Mib / 32, Ct));
+        Assert.False(await step.HoldAsync(Mib / 16, Ct));
+        Assert.Equal(Mib + (Mib / 16), budget.ReservedBytes);
+    }
+
+    /// <summary>
+    /// The questions that wait each hold groups they can write to the scratch, and no one goes on: the youngest is told to give its own
+    /// back, the oldest served from them, rather than each keep what the others wait for.
+    /// </summary>
+    [Fact]
+    public async Task TheYoungestThatWaitsGivesBackWhatItHoldsToTheOldest()
+    {
+        QueryMemoryBudget budget = new QueryMemoryBudget(Mib, QueryMemoryBudget.Process) { BoundsAsProcess = true };
+        using QueryMemory oldest = new QueryMemory(budget);
+        using QueryMemory middle = new QueryMemory(budget);
+        using QueryMemory youngest = new QueryMemory(budget);
+        Assert.True(oldest.TryGrow(Mib / 4));
+        Assert.True(middle.TryGrow(Mib / 4));
+        Assert.True(youngest.TryGrow(Mib / 2));
+        using MemoryStep first = oldest.Step();
+        using MemoryStep second = middle.Step();
+        using MemoryStep third = youngest.Step();
+        Task<bool> last = third.RoomAsync(Mib / 8, Ct, gives: true).AsTask();
+        Task<bool> next = second.RoomAsync(Mib / 8, Ct, gives: true).AsTask();
+        Assert.False(last.IsCompleted);
+        Task<bool> one = first.RoomAsync(Mib / 2, Ct, gives: true).AsTask();
+
+        Assert.False(await last.WaitAsync(Soon, Ct));
+        Assert.True(third.ToldToGive);
+        Assert.False(one.IsCompleted);
+        Assert.False(next.IsCompleted);
+        youngest.Shrink(Mib / 2);
+        Assert.True(await one.WaitAsync(Soon, Ct));
+        Assert.False(first.ToldToGive);
+        Assert.False(next.IsCompleted);
+        Assert.Equal(Mib, budget.ReservedBytes);
+    }
+
+    /// <summary>
+    /// What stands in the way of the one question that goes on is a batch another's reader has in hand: it goes past the margin rather
+    /// than fail, one question at a time, and not for more than the limit by itself.
+    /// </summary>
+    [Fact]
+    public async Task TheOneThatGoesOnIsNotRefusedForWhatAReaderHasInHand()
+    {
+        QueryMemoryBudget budget = new QueryMemoryBudget(Mib, QueryMemoryBudget.Process) { BoundsAsProcess = true };
+        using QueryMemory read = new QueryMemory(budget);
+        Assert.True(read.TryGrow(Mib));
+        using QueryMemory asking = new QueryMemory(budget);
+        using MemoryStep step = asking.Step();
+        Assert.False(await step.HoldAsync(Mib + 4096, Ct).AsTask().WaitAsync(Soon, Ct));
+        Assert.True(await step.HoldAsync(Mib / 2, Ct).AsTask().WaitAsync(Soon, Ct));
+        Assert.Equal(Mib + (Mib / 2), budget.ReservedBytes);
+        step.Keep();
+
+        // Past the margin already: the next is refused.
+        using QueryMemory another = new QueryMemory(budget);
+        using MemoryStep beside = another.Step();
+        using (asking.Outside())
+        {
+            Assert.False(await beside.HoldAsync(Mib / 2, Ct).AsTask().WaitAsync(Soon, Ct));
+        }
+
+        read.Shrink(Mib);
+        Assert.True(await beside.HoldAsync(Mib / 2, Ct).AsTask().WaitAsync(Soon, Ct));
+    }
+
     [Fact]
     public async Task OnceEveryQuestionWaitsTheFirstGoesPastTheCeilingAndTheNextOnceItEnds()
     {

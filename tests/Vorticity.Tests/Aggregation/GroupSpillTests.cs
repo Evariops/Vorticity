@@ -638,16 +638,16 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
     }
 
     [Fact]
-    public async Task AStateWithReferencesIsRefusedTypedPastTheBudget()
+    public async Task AStateWithReferencesIsRefusedTypedPastTheProcess()
     {
         // A caller's aggregator whose state holds a reference: no byte holds it, and the lanes cannot
-        // spill it; past the budget, the typed refusal, nothing left.
+        // spill it; past what the process holds, the typed refusal, nothing left.
         (string path, _) = await Fixture.Async;
         long result = await CountPeakAsync(path);
         string scratch = TestScratch.Create("vorticity-group-spill-");
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(result / 10);
+            QueryMemoryBudget budget = new QueryMemoryBudget(result / 10) { BoundsAsProcess = true };
             await using VortexSession session = Session(4, budget, scratch);
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             await Assert.ThrowsAsync<VortexMemoryException>(async () =>

@@ -1470,14 +1470,19 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
 
     /// <summary>A writer at <paramref name="path"/>, in <paramref name="session"/>: a pipe over the file's handle, whose flush is the only I/O.</summary>
     /// <remarks>The options are checked before the file is opened, so a refused writer leaves whatever was at the path.</remarks>
-    internal static VortexFileWriter Create(string path, DType schema, VortexWriteOptions options, VortexSession session)
+    /// <param name="path">The destination path; a file there is replaced once this one completes.</param>
+    /// <param name="schema">The file's dtype.</param>
+    /// <param name="options">Write-time policy.</param>
+    /// <param name="session">The session the writer belongs to.</param>
+    /// <param name="counted">What the writer's blocks are counted in, closed with it; an account of its own when null (<see cref="AccountFor"/>).</param>
+    internal static VortexFileWriter Create(string path, DType schema, VortexWriteOptions options, VortexSession session, WorkAccount? counted = null)
     {
         ArgumentNullException.ThrowIfNull(path);
         Validate(schema, options, session.Options.Extensions);
         options = Identified(options, session);
 
         // One account for the writer and the pipe it writes through, whose segments are the writer's bytes in flight.
-        WorkAccount account = AccountFor(session);
+        WorkAccount account = counted ?? AccountFor(session);
         FilePipeWriter pipe = FilePipeWriter.Create(path, new AccountMemoryPool(account), options.Durable);
         try
         {

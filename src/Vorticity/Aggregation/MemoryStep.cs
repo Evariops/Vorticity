@@ -25,11 +25,18 @@ internal sealed class MemoryStep : IDisposable
     private int _waiting;
     private bool _ended;
 
+    // Nothing else goes on that would make the room the piece asked for, which the process could not hold ahead: its blocks
+    // come as the first of the line's, until what it holds ahead is given back.
+    private bool _alone;
+
     internal MemoryStep(QueryMemory memory)
     {
         _memory = memory;
         memory.StepBegan();
     }
+
+    /// <summary>When its question began (<see cref="QueryMemory.Began"/>).</summary>
+    internal long Began => _memory.Began;
 
     /// <summary>The bytes reserved ahead that no block drew yet.</summary>
     internal long Ahead => _ahead;
@@ -38,15 +45,38 @@ internal sealed class MemoryStep : IDisposable
     /// Reserves <paramref name="bytes"/> for a block about to be taken, from what the piece holds ahead first, then as
     /// <see cref="QueryMemory.TryGrowNeeded"/>; false, and nothing reserved, when the budget does not grant the rest.
     /// </summary>
-    internal bool TryGrow(long bytes)
+    /// <param name="bytes">The bytes to reserve.</param>
+    /// <param name="needed">Whether the block cannot do without them; false for what it would only reserve ahead (<see cref="QueryMemory.TryGrow"/>).</param>
+    internal bool TryGrow(long bytes, bool needed = true)
     {
         long rest = bytes - Math.Min(_ahead, bytes);
-        if (rest > 0 && !_memory.TryGrowNeeded(rest))
+        if (rest > 0 && !(needed ? _memory.TryGrowNeeded(rest) || (_alone && _memory.TryForce(rest, first: true)) : _memory.TryGrow(rest)))
         {
             return false;
         }
 
         _ahead -= bytes - rest;
+        return true;
+    }
+
+    /// <summary>
+    /// Whether the piece holds <paramref name="bytes"/> ahead, reserving now what it lacks of them while the room is there and
+    /// no other work waits for it; false, and nothing more reserved, when it is to wait for them (<see cref="HoldAsync"/>).
+    /// </summary>
+    internal bool Holds(long bytes)
+    {
+        long more = bytes - _ahead;
+        if (more <= 0)
+        {
+            return true;
+        }
+
+        if (!_memory.LineIsEmpty || !_memory.TryGrowInRoom(more))
+        {
+            return false;
+        }
+
+        _ahead += more;
         return true;
     }
 
@@ -70,21 +100,41 @@ internal sealed class MemoryStep : IDisposable
     /// <summary>
     /// Holds <paramref name="bytes"/> ahead before the piece goes on: at once when the budget has the room and no other work
     /// waits for it, in turn otherwise, and past the ceiling once nothing else goes on that would make it. False when the
-    /// process itself cannot hold them, no other question's work going on in it.
+    /// process cannot hold them, were the others' memory given back, no other work going on that would give some back.
     /// </summary>
-    internal async ValueTask<bool> HoldAsync(long bytes, CancellationToken cancellationToken)
+    /// <param name="bytes">The bytes to hold.</param>
+    /// <param name="cancellationToken">Cancels the wait.</param>
+    /// <param name="writes">Whether the piece is what writes the rows its question can write to the scratch (<see cref="QueryMemory.GivesWay"/>), which are not written once more for it.</param>
+    internal async ValueTask<bool> HoldAsync(long bytes, CancellationToken cancellationToken, bool writes = false)
     {
-        while (!await RoomAsync(bytes, cancellationToken).ConfigureAwait(false))
+        if (Holds(bytes))
+        {
+            return true;
+        }
+
+        while (!await RoomAsync(bytes, cancellationToken, writes).ConfigureAwait(false))
         {
             long more = bytes - _ahead;
-            if (_memory.TryForce(more))
+            if (_memory.TryForce(more, first: true))
             {
                 _ahead += more;
                 break;
             }
 
-            if (_memory.AloneInProcess)
+            if (_memory.NoneElseGoesOn(more))
             {
+                if (_memory.TryPass(more))
+                {
+                    _ahead += more;
+                    break;
+                }
+
+                if (!_alone)
+                {
+                    _alone = true;
+                    _memory.First(1);
+                }
+
                 return false;
             }
         }
@@ -94,9 +144,17 @@ internal sealed class MemoryStep : IDisposable
 
     /// <summary>
     /// As <see cref="HoldAsync"/>, but false, and nothing more reserved, once nothing else goes on that would make the room:
-    /// the piece may then be made smaller, or go past the ceiling.
+    /// the piece may then be made smaller, or go past the ceiling. What its question can write aside
+    /// (<see cref="QueryMemory.GivesWay"/>) goes first.
     /// </summary>
-    internal async ValueTask<bool> RoomAsync(long bytes, CancellationToken cancellationToken)
+    /// <param name="bytes">The bytes to hold.</param>
+    /// <param name="cancellationToken">Cancels the wait.</param>
+    /// <param name="writes">As for <see cref="HoldAsync"/>.</param>
+    /// <param name="gives">
+    /// Whether the piece holds memory it gives back when told no, then asks again: false comes then for the first of the line
+    /// too, another question's, which needs that memory (<see cref="ToldToGive"/>).
+    /// </param>
+    internal async ValueTask<bool> RoomAsync(long bytes, CancellationToken cancellationToken, bool writes = false, bool gives = false)
     {
         long more = bytes - _ahead;
         if (more <= 0)
@@ -104,13 +162,44 @@ internal sealed class MemoryStep : IDisposable
             return true;
         }
 
-        if ((_memory.LineIsEmpty && _memory.TryGrow(more)) || await _memory.TurnAsync(more, this, cancellationToken).ConfigureAwait(false))
+        bool held = _memory.LineIsEmpty && _memory.TryGrow(more);
+        Func<CancellationToken, ValueTask>? givesWay = writes ? null : _memory.GivesWay;
+        while (!held)
+        {
+            ToldToGive = false;
+            held = await _memory.TurnAsync(more, this, gives || givesWay is not null, cancellationToken).ConfigureAwait(false);
+            if (held || givesWay is null)
+            {
+                break;
+            }
+
+            // Behind the pieces that write, which may wait in the line themselves.
+            Task given = givesWay(cancellationToken).AsTask();
+            using (Behind(given))
+            {
+                await given.ConfigureAwait(false);
+            }
+
+            givesWay = null;
+        }
+
+        if (held)
         {
             _ahead += more;
             return true;
         }
 
         return false;
+    }
+
+    /// <summary>Whether the last wait ended for the piece to give back what it holds, which an older question waits for.</summary>
+    internal bool ToldToGive { get; private set; }
+
+    /// <summary>The piece's wait ends for it to give back what it holds: it goes on again.</summary>
+    internal void TellToGive()
+    {
+        ToldToGive = true;
+        Resume();
     }
 
     /// <summary>What the piece holds ahead stays the question's when it ends: a lane's working memory, which the pass gives back.</summary>
@@ -134,10 +223,44 @@ internal sealed class MemoryStep : IDisposable
         }
     }
 
-    private void GiveBackAhead()
+    /// <summary>
+    /// The piece out of the work that goes on, until disposed, while it waits for <paramref name="other"/>, another piece of its
+    /// question's work that ends or gives back memory: the other may be in the budget's line itself.
+    /// </summary>
+    internal Waiting Behind(Task other)
+    {
+        if (!other.IsCompleted)
+        {
+            Park();
+        }
+
+        return new Waiting(this);
+    }
+
+    /// <summary><see cref="Behind(Task)"/> for <paramref name="step"/>, nothing for no step.</summary>
+    internal static Waiting Behind(MemoryStep? step, Task other) => step?.Behind(other) ?? default;
+
+    /// <summary>A wait behind another piece of work (<see cref="Behind(Task)"/>), ended once disposed.</summary>
+    internal readonly struct Waiting : IDisposable
+    {
+        private readonly MemoryStep? _step;
+
+        internal Waiting(MemoryStep step) => _step = step;
+
+        public void Dispose() => _step?.Resume();
+    }
+
+    /// <summary>What the piece holds ahead, which its blocks did not draw, given back.</summary>
+    internal void GiveBackAhead()
     {
         long ahead = _ahead;
         _ahead = 0;
+        if (_alone)
+        {
+            _alone = false;
+            _memory.First(-1);
+        }
+
         if (ahead > 0)
         {
             _memory.Shrink(ahead);

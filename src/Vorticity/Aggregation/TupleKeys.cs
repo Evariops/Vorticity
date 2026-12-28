@@ -638,6 +638,8 @@ internal sealed class TupleKeys : GroupKeys
 
     internal override void CountParts(Span<int> counts, LaneCore lane) => _tuples.CountParts(counts, lane);
 
+    internal override void PartsOf(PartBatch batch, int first, LaneCore lane, Span<int> parts) => _tuples.PartsOf(batch, first, lane, parts);
+
     internal override int CopyEntries(ReadOnlySpan<ulong> records, EntryShape shape, int from, Span<ulong> entries, out int written) =>
         _tuples.CopyEntries(records, shape, from, entries, out written);
 

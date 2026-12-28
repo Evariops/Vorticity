@@ -1602,7 +1602,7 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
         List<SpillRun> runs = [];
         bool zero = false;
         long total = 0;
-        SpillBuffer page = new SpillBuffer(memory);
+        SpillBuffer page = SpillBuffer.Writing(memory);
         try
         {
             foreach (AggregateSlot slot in lanes)

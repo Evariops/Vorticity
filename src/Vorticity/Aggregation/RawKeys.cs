@@ -334,6 +334,8 @@ internal sealed class RawKeys<TWord> : GroupKeys
 
     internal override void CountParts(Span<int> counts, LaneCore lane) => EntryKeys.CountParts<TWord>(_keys.AsSpan(0, Count), -1, counts, lane);
 
+    internal override void PartsOf(PartBatch batch, int first, LaneCore lane, Span<int> parts) => EntryKeys.PartsOf<TWord>(batch, first, lane, parts);
+
     internal override int CopyEntries(ReadOnlySpan<ulong> records, EntryShape shape, int from, Span<ulong> entries, out int written) =>
         EntryKeys.Copy<TWord>(_keys.AsSpan(0, Count), -1, records, shape, from, entries, out written);
 
