@@ -85,6 +85,32 @@ public sealed partial class DatasetRollupsTests
     }
 
     /// <summary>
+    /// The rollups of a rank are summed and put side by side: a store that answers the first put once another is asked answers
+    /// them all. A put refused fails the call once none is on its way and commits nothing of its rank; the next call puts every
+    /// rollup.
+    /// </summary>
+    [Fact]
+    public async Task TheRollupsOfARankArePutSideBySide()
+    {
+        await using MemoryObjectStore memory = new MemoryObjectStore();
+        await (await WriteAsync(memory)).DisposeAsync();
+        PutsInPairs store = new PutsInPairs(memory, CommitKey.RollupPrefix) { Fails = 2 };
+        await using VortexDataset dataset = await VortexDataset.OpenAsync(store, Options(), Ct);
+        await Assert.ThrowsAsync<TimeoutException>(async () => await dataset.RollUpAsync(Ct));
+        Assert.Equal(0, store.InFlight);
+        Assert.Empty(await RollupsAsync(dataset));
+
+        store.Fails = 0;
+        store.Holding = true;
+        int put = await dataset.RollUpAsync(Ct);
+        List<RollupEntry> rollups = await RollupsAsync(dataset);
+        Assert.Equal(put, rollups.Count);
+        Assert.Contains(rollups, r => r.Rank == 2);
+        await HoldsAsync(dataset, rollups);
+        Assert.True((await dataset.VerifyAsync(cancellationToken: Ct)).Holds);
+    }
+
+    /// <summary>
     /// Objects small enough to hold their tables of contents in their own files are summed as the others are. Their entries
     /// keep a lean table that says their files' name counts: the rollup opens them, which brings each whole, and reads the
     /// counts there.
