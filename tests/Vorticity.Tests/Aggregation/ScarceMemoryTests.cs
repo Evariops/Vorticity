@@ -40,6 +40,9 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
             file.Scan<Hit>().GroupBy(h => h.User).Select(g => (g.Key, g.Quantile(h => h.Bytes, 0.5))).As<Median>().ToRecordsAsync(Ct),
             static t => HashCode.Combine(t.User, t.Bytes)),
         ["distinct"] = file => SumAsync(file.Scan<Hit>().Select(h => h.User).Distinct().ToValuesAsync(Ct), static user => user),
+        ["rows of a maximum"] = file => SumAsync(
+            file.Scan<Hit>().GroupBy(h => h.Url).Select(g => (g.Key, g.MaxBy(h => h.User).User)).As<LastUser>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.User, t.Url.Length)),
         ["of a result"] = file => SumAsync(
             file.Scan<Hit>().GroupBy(h => (h.Tenant, h.Url)).Select(g => (g.Key.Tenant, g.Key.Url, g.Count())).As<ByUrl>()
                 .GroupBy(t => t.Url).Select(g => (g.Key, g.Sum(t => t.Count))).As<Users>().ToRecordsAsync(Ct),
@@ -280,6 +283,9 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
 
     [VortexRecord]
     public partial record struct SeenBy(int Of, long Values);
+
+    [VortexRecord]
+    public partial record struct LastUser(string Url, long? User);
 
     [VortexRecord]
     public partial record struct Median(long User, double? Bytes);

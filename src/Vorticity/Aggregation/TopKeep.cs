@@ -401,7 +401,7 @@ internal sealed class TopKeep : IDisposable
         long reserved = 2 * _store.CommittedBytes;
         if (reserved > _held)
         {
-            _memory?.Hold(reserved - _held, "top rows of an order");
+            _memory?.HoldOn(reserved - _held);
         }
         else
         {

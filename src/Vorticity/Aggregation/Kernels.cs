@@ -965,12 +965,11 @@ internal struct ValueScratch<T>
     internal readonly T[] Owned => (T[])_held!;
 
     /// <summary>
-    /// Room for <paramref name="length"/> values at least, reserved under <paramref name="memory"/> for
-    /// <paramref name="what"/> when given; what the scratch held let go first, the new values zeroed. An array of the
-    /// holder's own when <paramref name="owned"/>, for a record that reads the values as one.
+    /// Room for <paramref name="length"/> values at least, counted under <paramref name="memory"/> when given, past its budget
+    /// rather than refused (<see cref="QueryMemory.HoldOn"/>); what the scratch held let go first, the new values zeroed. An
+    /// array of the holder's own when <paramref name="owned"/>, for a record that reads the values as one.
     /// </summary>
-    /// <exception cref="VortexMemoryException">The query's budget does not grant the room.</exception>
-    internal void Grow(int length, bool owned = false, QueryMemory? memory = null, string what = "")
+    internal void Grow(int length, bool owned = false, QueryMemory? memory = null)
     {
         int held = Values.Length;
         if (length <= held)
@@ -985,19 +984,14 @@ internal struct ValueScratch<T>
         {
             if (memory is not null && bytes >= Blocks.LeastCounted)
             {
-                if (!memory.TryGrowNeeded(bytes))
-                {
-                    throw memory.Exceeded(what, -1, bytes);
-                }
-
-                memory.Measure(bytes);
+                memory.HoldOn(bytes);
             }
 
             _held = new T[capacity];
             return;
         }
 
-        byte[] rented = Blocks.Rent<byte>(memory, checked((int)bytes), what).Bytes!;
+        byte[] rented = Blocks.RentOn<byte>(memory, checked((int)bytes)).Bytes!;
         rented.AsSpan().Clear();
         _held = rented;
     }

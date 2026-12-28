@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using Vorticity.Aggregating;
 using Xunit;
 
@@ -57,10 +58,10 @@ public sealed class PrefixOrderTests
     }
 
     [Fact]
-    public void AnOrderRefusedItsSecondBlockGivesTheFirstBack()
+    public void AnOrderItsBudgetDoesNotHoldIsMadeAndGivesEverythingBack()
     {
         // 131 071 nodes and the root: the values take a block of 1 MiB, the depths one of 512 KiB, and the budget of
-        // 1.25 MiB grants the first alone.
+        // 1.25 MiB holds the first alone.
         PrefixTable table = new PrefixTable(measures: 1, memory: null);
         try
         {
@@ -74,8 +75,11 @@ public sealed class PrefixOrderTests
 
             QueryMemoryBudget budget = new QueryMemoryBudget(5 * Mib / 4, QueryMemoryBudget.Process);
             using QueryMemory memory = new QueryMemory(budget);
-            Assert.Throws<VortexMemoryException>(() => PrefixQuery.Order(
-                table, nodes, memory, new PrefixAggregate(0, Ending: false), descending: true, lists: 1, keep: long.MaxValue, TestContext.Current.CancellationToken));
+            int[] ordered = [.. nodes];
+            PrefixQuery.Order(
+                table, ordered, memory, new PrefixAggregate(0, Ending: false), descending: true, lists: 1, keep: long.MaxValue, TestContext.Current.CancellationToken);
+            Assert.Equal(nodes, Enumerable.Order(ordered));
+            Assert.True(budget.PeakBytes > 5 * Mib / 4, $"{budget.PeakBytes:N0} bytes held at most");
             Assert.Equal(0, memory.Measured);
             Assert.Equal(0, memory.Held);
         }
