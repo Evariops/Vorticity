@@ -50,6 +50,9 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
     private readonly Dictionary<ParsedPage, Slot?[]> _leaves = [];
     private readonly List<Slot> _reached = [];
 
+    // The object whose entry a round of a selection bounds in the others.
+    private Slot? _lender;
+
     // The objects whose cursor is on an entry, a binary heap by key in the walk's direction, a tie
     // going to the earlier object walking up and to the later one walking down, so that the
     // walk's entry is the top's.
@@ -165,6 +168,18 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
 
         /// <summary>Counts its entries before a key, into <see cref="Slot.Cut"/>.</summary>
         Rank,
+
+        /// <summary>Puts it on the first of its candidates (<see cref="Slot.Low"/>), when it has any.</summary>
+        ToLow,
+
+        /// <summary>Puts it on <see cref="Slot.Cut"/>, when it has candidates.</summary>
+        ToCut,
+
+        /// <summary>Counts its entries before the round's pivot (<see cref="_lender"/>), into <see cref="Slot.Cut"/>.</summary>
+        Bound,
+
+        /// <summary>Puts it where the selection leaves it, when it holds an entry there.</summary>
+        Place,
     }
 
     /// <summary>
@@ -484,22 +499,33 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
         }
 
         _taken.Clear();
-        for (LevelWalk? level = Waiting(); level is not null && held <= rank; level = Waiting())
+        while (held <= rank && Waiting() is { } first)
         {
-            held += await JoinAsync(level, cancellationToken).ConfigureAwait(false);
+            // As many as may hold the entries still short, by their rows: none that one after another would not take.
+            long most = held;
+            for (LevelWalk? level = first; level is not null && most <= rank; level = Waiting())
+            {
+                Slot slot = await level.TakeNextAsync(cancellationToken).ConfigureAwait(false);
+                most += slot.Entry.Rows;
+                _taken.Add(slot);
+            }
+
+            held += await JoinAsync(cancellationToken).ConfigureAwait(false);
         }
 
         while (await RoundsAsync(rank, cancellationToken).ConfigureAwait(false))
         {
             await PlaceAsync(cancellationToken).ConfigureAwait(false);
-            bool joined = false;
-            for (LevelWalk? level = Waiting(); level is not null && MayHoldNext(level); level = Waiting())
+            while (Waiting() is { } level && MayHoldNext(level))
             {
-                await JoinAsync(level, cancellationToken).ConfigureAwait(false);
-                joined = true;
+                _taken.Add(await level.TakeNextAsync(cancellationToken).ConfigureAwait(false));
             }
 
-            if (!joined)
+            if (_taken.Count > 0)
+            {
+                await JoinAsync(cancellationToken).ConfigureAwait(false);
+            }
+            else
             {
                 if (_live > 0 && _heap[0].FirstRow < 0)
                 {
@@ -514,14 +540,20 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
         return false;
     }
 
-    /// <summary>An object takes part in a selection: the next of its level, opened, and counted.</summary>
-    private async ValueTask<long> JoinAsync(LevelWalk level, CancellationToken cancellationToken)
+    /// <summary>The objects taken take part in a selection: opened side by side, and their entries counted.</summary>
+    private async ValueTask<long> JoinAsync(CancellationToken cancellationToken)
     {
-        Slot joined = await level.TakeNextAsync(cancellationToken).ConfigureAwait(false);
-        joined.Walked = true;
-        KeyCursor? cursor = await CursorOfAsync(joined, cancellationToken).ConfigureAwait(false);
-        joined.Count = cursor?.EntryCount ?? 0;
-        return joined.Count;
+        await OpenAsync(_taken, Then.Nothing, default, cancellationToken).ConfigureAwait(false);
+        long held = 0;
+        foreach (Slot joined in _taken)
+        {
+            joined.Walked = true;
+            joined.Count = joined.Cursor?.EntryCount ?? 0;
+            held += joined.Count;
+        }
+
+        _taken.Clear();
+        return held;
     }
 
     /// <summary>
@@ -586,15 +618,8 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
             {
                 // The merge's heap orders the windows by their first keys, and gives them back until
                 // their widths pass the rank.
-                for (int s = 0; s < slots.Count; s++)
-                {
-                    Slot slot = slots[s];
-                    if (slot.Width > 0
-                        && await slot.Cursor!.SeekRankAsync(slot.Low, cancellationToken).ConfigureAwait(false))
-                    {
-                        Push(slot);
-                    }
-                }
+                await OpenAsync(slots, Then.ToLow, default, cancellationToken).ConfigureAwait(false);
+                PushCandidates();
 
                 long counted = 0;
                 while (_live > 0)
@@ -617,16 +642,11 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
                 // the candidates are counted.
                 for (int s = 0; s < slots.Count; s++)
                 {
-                    Slot slot = slots[s];
-                    if (slot.Width > 0)
-                    {
-                        slot.Cut = slot.Low + (slot.Width >> 1);
-                        if (await slot.Cursor!.SeekRankAsync(slot.Cut, cancellationToken).ConfigureAwait(false))
-                        {
-                            Push(slot);
-                        }
-                    }
+                    slots[s].Cut = slots[s].Low + (slots[s].Width >> 1);
                 }
+
+                await OpenAsync(slots, Then.ToCut, default, cancellationToken).ConfigureAwait(false);
+                PushCandidates();
 
                 long counted = 0;
                 while (_live > 0 && 2 * counted < candidates)
@@ -636,24 +656,12 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
                 }
             }
 
-            KeyCursor lender = pivot.Cursor!;
+            _lender = pivot;
+            await OpenAsync(slots, Then.Bound, default, cancellationToken).ConfigureAwait(false);
             long before = 0;
             for (int s = 0; s < slots.Count; s++)
             {
-                Slot slot = slots[s];
-                if (slot != pivot)
-                {
-                    long cut = slot.Low;
-                    if (slot.Width > 0)
-                    {
-                        long ranked = await slot.Cursor!.RankOfAsync(lender, upper: Order(slot, pivot) < 0, cancellationToken).ConfigureAwait(false);
-                        cut = Math.Clamp(ranked, slot.Low, slot.High);
-                    }
-
-                    slot.Cut = cut;
-                }
-
-                before += slot.Cut;
+                before += slots[s].Cut;
             }
 
             if (before == rank)
@@ -681,6 +689,18 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
         }
     }
 
+    /// <summary>The objects a round put on one of their candidates, in the heap.</summary>
+    private void PushCandidates()
+    {
+        foreach (Slot slot in _reached)
+        {
+            if (slot.Width > 0 && slot.Live)
+            {
+                Push(slot);
+            }
+        }
+    }
+
     /// <summary>
     /// Every object taking part on its bound, in the heap, and the merge resumed from there: a
     /// waiting object opens on its first entry once the walk reaches its bound.
@@ -689,11 +709,9 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
     {
         _live = 0;
         _anchor = Anchor.First;
+        await OpenAsync(_reached, Then.Place, default, cancellationToken).ConfigureAwait(false);
         foreach (Slot slot in _reached)
         {
-            slot.Live = slot.Walked
-                && slot.Cut < slot.Count
-                && await slot.Cursor!.SeekRankAsync(slot.Cut, cancellationToken).ConfigureAwait(false);
             if (slot.Live)
             {
                 Push(slot);
@@ -1516,6 +1534,12 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
     /// <summary>An object's cursor opened, and <paramref name="then"/> done with it: its slot live when it is positioned on an entry.</summary>
     private async ValueTask OpenAsync(Slot slot, Then then, FilterLiteral key, CancellationToken cancellationToken)
     {
+        if (then >= Then.ToLow)
+        {
+            await SelectAsync(slot, then, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
         KeyCursor? cursor = await CursorOfAsync(slot, cancellationToken).ConfigureAwait(false);
         if (then == Then.Position)
         {
@@ -1524,6 +1548,28 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
         else if (then == Then.Rank)
         {
             slot.Cut = cursor is null ? 0 : await cursor.RankAsync(key, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>What a selection does with an object taking part, its cursor open: one with no candidate, or none at its bound, reads nothing.</summary>
+    private async ValueTask SelectAsync(Slot slot, Then then, CancellationToken cancellationToken)
+    {
+        if (then == Then.Place ? !slot.Walked || slot.Cut >= slot.Count : slot.Width == 0)
+        {
+            slot.Live = false;
+            slot.Cut = then == Then.Bound ? slot.Low : slot.Cut;
+            return;
+        }
+
+        KeyCursor cursor = slot.Cursor!;
+        if (then != Then.Bound)
+        {
+            slot.Live = await cursor.SeekRankAsync(then == Then.ToLow ? slot.Low : slot.Cut, cancellationToken).ConfigureAwait(false);
+        }
+        else if (_lender is { } pivot && slot != pivot)
+        {
+            long ranked = await cursor.RankOfAsync(pivot.Cursor!, upper: Order(slot, pivot) < 0, cancellationToken).ConfigureAwait(false);
+            slot.Cut = Math.Clamp(ranked, slot.Low, slot.High);
         }
     }
 
