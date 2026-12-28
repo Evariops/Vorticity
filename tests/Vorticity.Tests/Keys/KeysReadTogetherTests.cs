@@ -118,6 +118,10 @@ public sealed partial class KeysReadTogetherTests
         // The forty zones, their map read with the file's tail.
         Assert.Equal(expected, await rounds.RoundsAsync(() => file.Scan<Row>().Where(r => r.Id.In(ids)).CountAsync(ct).AsTask(), [1], ct));
 
+        // A key between two zones, which their bounds place, then one of the second's own.
+        ids = [.. Enumerable.Range(3, 20).SelectMany(zone => (long[])[All[zone * 2 * Block].Id - 1, All[(zone * 2 * Block) + 9].Id])];
+        Assert.Equal(20, await rounds.RoundsAsync(() => file.Scan<Row>().Where(r => r.Id.In(ids)).CountAsync(ct).AsTask(), [1], ct));
+
         // A range's two ends, whichever is written first.
         Assert.Equal(
             All.LongCount(r => r.Id > 45_678 && r.Id <= 130_010),
@@ -142,6 +146,12 @@ public sealed partial class KeysReadTogetherTests
         int[] codes = [.. Enumerable.Range(0, 30).Select(i => 5 + (i * 160))];
         long expected = All.LongCount(r => codes.Contains(r.Code));
         Assert.Equal(expected, await rounds.RoundsAsync(() => file.Scan<Row>().Where(r => r.Code.In(codes)).CountAsync(ct).AsTask(), [1], ct));
+
+        // Texts whose entries begin in one segment and end in the next, and texts no row holds, between two that are.
+        string[] tags = [.. Enumerable.Range(0, 60).Select(i => string.Create(CultureInfo.InvariantCulture, $"t{i * 16:D4}{(i % 3 == 0 ? "x" : "")}"))];
+        Assert.Equal(
+            All.LongCount(r => tags.Contains(r.Tag)),
+            await rounds.RoundsAsync(() => file.Scan<Row>().Where(r => r.Tag.In(tags)).CountAsync(ct).AsTask(), [1], ct));
 
         // Runs whose fences lie in pages read a page each before, together.
         await using VortexFile paged = await OpenAsync(await PathAsync(FenceShape.Default, appended: true), 0, rounds);
@@ -178,15 +188,7 @@ public sealed partial class KeysReadTogetherTests
     private static IEnumerable<(VortexExpr Filter, Func<Row, bool> Keeps)> Filters(string column)
     {
         ColumnFieldExpr field = Expr.Field(column);
-        Func<Row, IComparable?> value = column switch
-        {
-            nameof(Row.Id) => r => r.Id,
-            nameof(Row.Day) => r => (long)r.Day,
-            nameof(Row.Name) => r => r.Name,
-            nameof(Row.Level) => r => r.Level,
-            nameof(Row.Code) => r => (long)r.Code,
-            _ => r => r.Tag,
-        };
+        Func<Row, IComparable?> value = ValueOf(column);
         Random random = new Random(41);
         IComparable[] held = [.. All.Select(value).OfType<IComparable>()];
         IComparable Drawn() => random.Next(8) switch
@@ -229,6 +231,16 @@ public sealed partial class KeysReadTogetherTests
             }
         }
     }
+
+    private static Func<Row, IComparable?> ValueOf(string column) => column switch
+    {
+        nameof(Row.Id) => r => r.Id,
+        nameof(Row.Day) => r => (long)r.Day,
+        nameof(Row.Name) => r => r.Name,
+        nameof(Row.Level) => r => r.Level,
+        nameof(Row.Code) => r => (long)r.Code,
+        _ => r => r.Tag,
+    };
 
     private static int Sign(IComparable left, IComparable right) => left is string text
         ? Math.Sign(string.CompareOrdinal(text, (string)right))
@@ -277,11 +289,11 @@ public sealed partial class KeysReadTogetherTests
         });
 
     /// <summary>The file over a source whose every read is a round trip, held in <paramref name="rounds"/>, its index directory read.</summary>
-    private static async Task<VortexFile> OpenAsync(string path, long indexCache, Rounds<int>? rounds)
+    private static async Task<VortexFile> OpenAsync(string path, long indexCache, Rounds<int>? rounds, bool verify = false)
     {
         VortexFile file = await VortexFile.OpenAsync(
             new RoundTrips(MemoryMappedSegmentSource.Open(path), rounds),
-            new VortexOpenOptions { IndexCacheBytes = indexCache },
+            new VortexOpenOptions { IndexCacheBytes = indexCache, VerifyStatistics = verify },
             CancellationToken.None);
         await file.ReadIndexDirectoryAsync(CancellationToken.None);
         return file;

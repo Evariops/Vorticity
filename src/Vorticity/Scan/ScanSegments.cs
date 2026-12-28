@@ -204,6 +204,25 @@ internal sealed class ScanSegments : IDisposable
         }
     }
 
+    /// <summary>Whether every segment <paramref name="requests"/> names is held, read.</summary>
+    internal bool Holds(SegmentRequestSet requests)
+    {
+        using (Enter())
+        {
+            for (int slot = 0; slot < requests.Count; slot++)
+            {
+                SegmentSpec spec = requests.GetSpec(slot);
+                int held = Find(spec.Offset, spec.Length, SegmentRequestSet.HashOf(spec.Offset, spec.Length));
+                if (held < 0 || Entries[held].Owner is null)
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
     /// <summary>
     /// Reads, while batch <paramref name="batch"/> waits for a segment another batch is reading, the segments it claimed
     /// itself, and publishes them before it waits: a batch held back by another's small segment then makes its own read at

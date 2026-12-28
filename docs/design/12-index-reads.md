@@ -154,6 +154,11 @@ fall were the runs spread alike, which over runs that interleave is the segment 
 Where a read is a round trip, the runs are probed together, then put on their entries together: a
 seek waits for one segment, not for one a run.
 
+A walk there reads ahead of its place as many bytes as it has read since its seek, 4 MiB at most: the
+zones a sorted column comes to next, or the runs' next segments in the order the merge steps into them.
+A walk of `n` segments waits for `O(log n)` round trips, up to that bound, and one that stops has read at
+most twice what it walked.
+
 ### 3.6 Composite keys
 
 A sorted run over the row encoding of `(a, b, …)` (see [composite

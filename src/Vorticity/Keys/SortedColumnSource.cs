@@ -42,6 +42,12 @@ internal sealed class SortedColumnSource : ISortedEntries
     private ScanSegments? _held;
     private RetainedChunks? _retained;
     private bool _ownsHeld = true;
+
+    // The walk under way (ReadAheadAsync): the way its last load went, 0 for one that was no step, the bytes read for it, and
+    // the set it reads ahead with, kept from one load to the next.
+    private int _way;
+    private long _walked;
+    private SegmentRequestSet? _coming;
     private long _loadedStart = -1;
     private long _loadedEnd = -1;
     private int _column = -1;
@@ -298,9 +304,19 @@ internal sealed class SortedColumnSource : ISortedEntries
             return prepared;
         }
 
-        // Claimed as the last load that may ask for them, two bounds a zone: a load drops what no load from its own on uses.
+        // Two bounds a zone.
+        await ReadTogetherAsync(requests, 2L * zones, cancellationToken).ConfigureAwait(false);
+        return prepared;
+    }
+
+    /// <summary>
+    /// Reads the segments <paramref name="requests"/> names and holds them for the next <paramref name="loads"/> loads.
+    /// </summary>
+    private async ValueTask ReadTogetherAsync(SegmentRequestSet requests, long loads, CancellationToken cancellationToken)
+    {
+        // Claimed as the last load that may ask for them: a load drops what no load from its own on uses.
         ScanSegments held = _held ??= new ScanSegments(1);
-        long last = held.NextTicket() + (2L * zones);
+        long last = held.NextTicket() + loads;
         VortexFile.FillFromTail(_file.Segments, requests);
         held.Claim(requests, last, waiter: null);
         try
@@ -323,7 +339,66 @@ internal sealed class SortedColumnSource : ISortedEntries
         }
 
         ScanCounters.Served(Metrics, requests);
-        return prepared;
+    }
+
+    /// <summary>
+    /// Reads, with the segments of <paramref name="zone"/> that are not held, those of the zones a walk that goes on from
+    /// <paramref name="previous"/>, the zone loaded before, comes to next: as many bytes as it has read, so that a walk
+    /// waits for a number of round trips that grows with the logarithm of its length, and one that stops has read no more
+    /// than twice what it walked. A load that is no step, a seek's or a bound's, reads its zone alone.
+    /// </summary>
+    private async ValueTask ReadAheadAsync(int previous, int zone, CancellationToken cancellationToken)
+    {
+        // A scan that shares its segments reads what its windows ask for.
+        if (!_ownsHeld || !Prepares)
+        {
+            return;
+        }
+
+        int way = previous < 0 ? 0 : zone - previous;
+        if (way is not (1 or -1))
+        {
+            _way = 0;
+            return;
+        }
+
+        SegmentRequestSet requests = _coming ??= new SegmentRequestSet();
+        try
+        {
+            if (way != _way)
+            {
+                // From a seek, the zone it loaded; from a turn, nothing yet.
+                _walked = _way == 0 ? Register(previous, requests) : 0;
+                _way = way;
+                requests.Release();
+            }
+
+            long bytes = Register(zone, requests);
+            if (_held?.Holds(requests) == true)
+            {
+                return;
+            }
+
+            int zones = 1;
+            long most = Math.Min(_walked, KeySource.AheadBytes);
+            int first = ZoneOf(_firstRow);
+            int last = ZoneOf(_rowCount - 1);
+            for (int next = zone + way; bytes < most && next >= first && next <= last; next += way)
+            {
+                bytes += Register(next, requests);
+                zones++;
+            }
+
+            _walked += bytes;
+            if (zones > 1)
+            {
+                await ReadTogetherAsync(requests, zones, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            requests.Release();
+        }
     }
 
     /// <summary>
@@ -559,6 +634,8 @@ internal sealed class SortedColumnSource : ISortedEntries
         }
 
         _held = null;
+        _coming?.Dispose();
+        _coming = null;
         _column = -1;
         _loadedStart = -1;
         _loadedEnd = -1;
@@ -886,6 +963,7 @@ internal sealed class SortedColumnSource : ISortedEntries
         int zone = ZoneOf(row);
         long start = (long)zone * _zones.ZoneLength;
         long end = Math.Min(start + _zones.ZoneLength, _rowCount);
+        await ReadAheadAsync(_loadedStart < 0 ? -1 : ZoneOf(_loadedStart), zone, cancellationToken).ConfigureAwait(false);
 
         if (_context is null)
         {

@@ -63,6 +63,12 @@ internal abstract class KeySource : IAsyncDisposable
     internal const long PreparedBytes = 16L << 20;
 
     /// <summary>
+    /// The most bytes a walk reads at a time, ahead of its place: a merge walks many sources side by side, and each holds its
+    /// own.
+    /// </summary>
+    internal const long AheadBytes = 4L << 20;
+
+    /// <summary>
     /// Orders two keys as this source's entries are ordered: the total order, but on a sorted column, whose floats follow
     /// IEEE and hold the two zeros as one key (<see cref="KeyOrder"/>).
     /// </summary>
