@@ -1,6 +1,6 @@
-# Vortex Rust API, notes for the corpus generator from 0.86.1 to 0.95.0
+# Vortex Rust API, notes for the corpus generator from 0.86.1 to 0.99.0
 
-Sections 0 to 6 are verified by compiling and running against `vortex = "=0.86.1"` on rustc 1.98.1 (macOS aarch64). Section 7 says what 0.90.0 changed, verified against `=0.90.0` the same way, and the second appendix is its run. Section 8 says what 0.93.0 changed, and how its run differs from that appendix, and section 9 what 0.95.0 changed. Two runnable artefacts back these notes:
+Sections 0 to 6 are verified by compiling and running against `vortex = "=0.86.1"` on rustc 1.98.1 (macOS aarch64). Section 7 says what 0.90.0 changed, verified against `=0.90.0` the same way, and the second appendix is its run. Section 8 says what 0.93.0 changed, and how its run differs from that appendix, section 9 what 0.95.0 changed, and section 10 what 0.99.0 did. Two runnable artefacts back these notes:
 
 | what | how to run |
 | --- | --- |
@@ -754,6 +754,20 @@ The generator moved to 0.95.0 on 2026-11-30, through 0.94.0, which it skipped. T
 - `TemporalMetadata` gains `Duration`, the `vortex.duration` extension, which only the `UNSTABLE` edition declares (`vortex-edition-0.95.0/src/declarations/unstable/mod.rs:34`). No corpus column is one.
 - `vortex-parquet-variant` is built on the 60 family of arrow-rs, so the shredded-variant example takes `arrow-array`, `arrow-schema` and `parquet-variant-compute` at 60.2.0.
 - `fastlanes` moves from 0.7.2 to 0.8.3 underneath. Its transposition and its packing order keep the same formulas (`fastlanes-0.8.3/src/transpose/mod.rs:225`, `src/lib.rs:30`), and the corpus reads back value for value.
+
+## 10. What 0.99.0 changed
+
+The generator moved to 0.99.0 on 2026-12-28, through releases it skipped or was pinned to without writing the corpus again. 892 files come out, identical from one run to the next, with the same array, layout, extension and aggregate ids in all, every value and every null count the same. The two files left out showed `vortex.patched` and the scheme it made the compressor drop: neither exists any more. 780 files change bytes, and their sidecars in the header's hash, 448 of them in the `layout` line, 22 in their `zone_map` lines, 16 in `file_stats` and 5 in the `storage` their decimal rows name.
+
+- A layout's id in memory can be another than its file's. A `vortex.zoned` layout is `vortex.zoned.v2` in memory (`vortex-layout-0.99.0/src/layouts/zoned/mod.rs:183`) and its plugin writes `vortex.zoned` when it holds one zone map, `vortex.zoned.v2` when it holds several, which only the `unstable` edition admits. The sidecar and the manifest take the id `layout_serialize` returns, not `encoding_id()`.
+- A field beneath a nullable struct has a zone map again, where 0.90.0 to 0.95.0 wrote none: its statistics count the struct's absent rows as null and leave out what is stored there, and `logical_stats`, field 3 of the layout's metadata, says so (`vortex-layout-0.99.0/src/layouts/zoned/plugin/v1.rs`). The footer's statistics cover the fields of a nullable root the same way. The metadata of a zone map takes two bytes more for the flag.
+- `vortex.patched` is gone with `VORTEX_EXPERIMENTAL_PATCHED_ARRAY`. `vortex.patched.integer`, `.float` and `.bool` replace it, in the `unstable` edition, with a metadata of their own (`vortex-array-0.99.0/src/arrays/patched/vtable/plugin.rs`), and the reader takes only those three. `BitPackingScheme` and the others that patch keep their patches inline where no enabled edition admits them, so no scheme is dropped whole for it.
+- The two draft editions roll without a date, `PREVIEW` and `UNSTABLE`, and `PREVIEW_2026_08_0` is gone.
+- With the enforcement off, the default strategy competes the schemes of the `unstable` edition: runs of an arithmetic progression become `vortex.piecewise-sequence`. `containers/editions_disabled` therefore gives the writer a strategy built from the session, which keeps to core's encodings, and only the write goes unchecked.
+- Fewer array nodes carry a statistics table. The compressor leaves none on most of them, and a sequence says it is sorted.
+- A `decimal(2,1)` column of runs is written as `vortex.decimal_byte_parts`, which the reference reads back as i64 where it read i8, in five files. The values are the same.
+- A session registers 50 array ids where 0.95.0 registered 43, which a write with editions off declares in its footer: `encodings/fastlanes_delta` is one.
+- `vortex-flatbuffers` moves to flatbuffers 26, and the generator's own copy with it.
 
 ## Appendix — recorded output of `cargo run --release --example api_experiments`, at 0.86.1
 

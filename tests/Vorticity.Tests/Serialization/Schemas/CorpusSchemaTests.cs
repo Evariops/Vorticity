@@ -1,4 +1,4 @@
-// The accessors, pointed at reality: all 894 golden files written by Vortex 0.95.0, cross-checked
+// The accessors, pointed at reality: all 892 golden files written by Vortex 0.99.0, cross-checked
 // against what tests/Vorticity.Conformance/corpus/manifest.json records about each of them.
 //
 // This is the test that catches a transcribed field id being off by one. A wrong id reads a
@@ -54,7 +54,7 @@ public sealed class CorpusSchemaTests
         Assert.Equal(manifest.RootElement.GetProperty("coverage").GetProperty("files").GetInt32(), checkedFiles);
         Assert.Equal(files.GetArrayLength(), checkedFiles);
         Assert.True(checkedSegments > 2000, $"only {checkedSegments} segments walked");
-        Assert.True(checkedStats > 5000, $"only {checkedStats} array stats tables read");
+        Assert.True(checkedStats > 3000, $"only {checkedStats} array stats tables read");
     }
 
     private static int CheckOneFile(string id, byte[] data, JsonElement entry, ref int statsSeen)

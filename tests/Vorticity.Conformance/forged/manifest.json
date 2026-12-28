@@ -4,7 +4,7 @@
     "name": "conformance-gen",
     "version": "0.2.0",
     "source": "tools/conformance-gen",
-    "vortex_version": "0.95.0"
+    "vortex_version": "0.99.0"
   },
   "about": "Fixtures that no conformant writer can produce, made by byte-patching a corpus file. These are NOT reference-implementation output. Most are deliberately malformed or out-of-scope files the Rust reader is expected to reject exactly as a .NET reader should; `legacy/stats_layout` is the exception, a readable file in a layout no writer emitted before 0.93. Each record states the source file, its hash, and the exact byte patch, so the fixture can be re-derived rather than trusted.",
   "files": [
@@ -13,16 +13,16 @@
       "path": "negative/unknown_encoding_id.vortex",
       "description": "a structurally valid Vortex file whose array_specs declares `vortex.unknown01`, an encoding id registered in no edition and by no implementation",
       "source": "containers/uncompressed_canonical.vortex",
-      "source_sha256": "48ecdb5cdeaf4a202613b9eb12910e1d1441a7f1e5ff27ee2eefd7f5c5f02fcd",
+      "source_sha256": "0c86bdac87a0064f6c3eae35f506f134ded1d64bf78002484b160a24c61d5495",
       "patch": {
-        "offset": 99376,
+        "offset": 99344,
         "length": 16,
         "from": "vortex.primitive",
         "to": "vortex.unknown01",
         "why_same_length": "the id is a length-prefixed flatbuffer string; an equal-length overwrite keeps every offset in the file valid, and Vortex checksums nothing"
       },
-      "sha256": "3a031369187f137bf87876232dea19f4356269fd61a3168c86097d65921077fd",
-      "size_bytes": 100240,
+      "sha256": "ed8e9b1c5f09d5897ac2d699e222f7968652801b32a6e0cc68fd2d3dbf2d5304",
+      "size_bytes": 100208,
       "row_count": 4096,
       "expectations": [
         "opening the file and reading its dtype and layout tree succeeds: an unknown id in array_specs is not itself an error",
@@ -35,16 +35,16 @@
       "path": "negative/unknown_layout_id.vortex",
       "description": "a structurally valid file whose LAYOUT id `vortex.zzzzz` is registered nowhere. The array-level twin of this fixture renames an array id; this one renames a layout, which is a different resolution path and a different error. It exists because every test that needed an unknown LAYOUT had been using a real corpus file whose layout this build did not yet read - and each time that layout gained a reader, the test expired. A forged id cannot gain a reader",
       "source": "containers/dict_layout.vortex",
-      "source_sha256": "99a2c1dc1db3cbeec4b52a0031c8c279d116ed226c0453b3f38e423f2bce1d8c",
+      "source_sha256": "1802f026a0f50415f70de9bc3c78b903d9d98d43a5bedb4225e4fde0ca07413c",
       "patch": {
-        "offset": 4780,
+        "offset": 4604,
         "length": 12,
         "from": "vortex.zoned",
         "to": "vortex.zzzzz",
         "why_same_length": "the id is a length-prefixed flatbuffer string; an equal-length overwrite keeps every offset in the file valid, and Vortex checksums nothing"
       },
-      "sha256": "91296c2c10eb9fa6425091ddac2a4f437ce81da2aa10d08949b4c44d5d6a6417",
-      "size_bytes": 6168,
+      "sha256": "49e6d4bc3af90bea648b256c213a02fba21f101733c91b224307baaf99364964",
+      "size_bytes": 5992,
       "row_count": 4096,
       "expectations": [
         "opening the file and parsing its layout tree succeeds: an unresolvable layout id is not itself an error",
@@ -57,16 +57,16 @@
       "path": "legacy/stats_layout.vortex",
       "description": "the canonical zone-map file with its layout id renamed to `vortex.stats`, the legacy zone map of editions core2025.05.0 through core2025.10.0 that Vortex had no writer path for before 0.93. Both vtables take (data, zones) with data at child 0 — vortex-layout-0.86.1/src/layouts/zoned/mod.rs asserts exactly that for each — so a structural reader must return the source's values through a code path nothing else exercises. PARTIAL BY CONSTRUCTION: child 1 still carries the zoned zone map, not a legacy stats table, because only the twelve-byte id was patched. That is enough to exercise a reader that treats vortex.stats as structural only and never parses the child, and it is NOT a conformant legacy file — a reader that parsed the legacy stats table would find the wrong schema there",
       "source": "containers/zoned_many_zones_nulls.vortex",
-      "source_sha256": "911620702af0103eab8eb26256b34873ad76605729a451ab2af4930db74ffe13",
+      "source_sha256": "b7ab3a42b34799a713502376cc73202263cc8ba561480ec6f5e8486f2139b6d2",
       "patch": {
-        "offset": 684820,
+        "offset": 662344,
         "length": 12,
         "from": "vortex.zoned",
         "to": "vortex.stats",
         "why_same_length": "the id is a length-prefixed flatbuffer string; an equal-length overwrite keeps every offset in the file valid, and Vortex checksums nothing"
       },
-      "sha256": "28dce10cdb0867e392f7430e84c42816d15f8461a219a3422446c0730ae6b62c",
-      "size_bytes": 691364,
+      "sha256": "1fb124323e6954deaf4486214af8ff3c76e0f84da5a47c75e51e38f0c796fe02",
+      "size_bytes": 668888,
       "row_count": 65536,
       "expectations": [
         "opening the file succeeds and the layout tree reports `vortex.stats` where the source reports `vortex.zoned`, with the same layout count and the same dtype",

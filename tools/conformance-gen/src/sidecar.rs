@@ -736,18 +736,20 @@ fn layout_json(
         .as_opt::<Flat>()
         .and_then(|flat| trees.get(&*flat.segment_id()))
         .cloned();
+    // What the footer stores of the layout: a layout holds its metadata decoded, and its own id can be
+    // another than the one its file names (a layout of one zone map is `vortex.zoned.v2` in memory and
+    // `vortex.zoned` in the file). The encoding registered for it writes both again.
+    let stored = session.layout_serialize(layout.as_ref())?;
     let mut obj = serde_json::Map::new();
     obj.insert("name".into(), json!(name));
-    obj.insert("encoding_id".into(), json!(layout.encoding_id().to_string()));
+    obj.insert("encoding_id".into(), json!(stored.serialized_id.to_string()));
     // A parsed dtype tree, not a Display string: string-comparing Vortex's Display grammar would
     // make the .NET side implement a second spec that lives only in the Rust source.
     obj.insert("dtype".into(), dtype_json(layout.dtype()));
     obj.insert("dtype_display".into(), json!(layout.dtype().to_string()));
     obj.insert("row_count".into(), json!(layout.row_count()));
     obj.insert("segment_ids".into(), json!(segment_ids));
-    // A layout holds its metadata decoded; the encoding registered for its id writes it again.
-    let metadata = session.layout_serialize(layout.as_ref())?.metadata;
-    obj.insert("metadata_bytes".into(), json!(metadata.len()));
+    obj.insert("metadata_bytes".into(), json!(stored.metadata.len()));
     if let Some(tree) = array_tree {
         obj.insert("array_tree".into(), tree);
     }

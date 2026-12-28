@@ -12,7 +12,7 @@ Vendored schemas and edition manifests
 --------------------------------------
 
 Fifteen files under spec/ are copied verbatim from the Vortex repository
-(https://github.com/vortex-data/vortex) at tag 0.95.0, commit 7c61ab62bd, and
+(https://github.com/vortex-data/vortex) at tag 0.99.0, commit f2139052d2, and
 remain under its license. Upstream paths are the ones that tag uses.
 
     SPDX-License-Identifier: Apache-2.0

@@ -44,9 +44,9 @@ AOT and trimming.
 
 - Every component a Rust writer emits: 37 array encodings and 7 layouts. That covers every component
   of the core editions up to `core2026.08.3`, `vortex.zstd_buffers` from the draft `zstd2026.02.0`
-  edition, and the three components Rust writes outside every edition when an upstream flag asks for
-  them: `fastlanes.delta`, `vortex.patched` and the experimental `vortex.list` layout.
-- Every file from Rust 0.36.0 up to the version the conformance corpus is pinned to, 0.95.0, value for value ([04-conformance.md](04-conformance.md)).
+  edition, and three components of no core edition: `fastlanes.delta`, the experimental `vortex.list` layout,
+  and `vortex.patched`, which Rust wrote on request up to 0.95.0 and writes no more.
+- Every file from Rust 0.36.0 up to the version the conformance corpus is pinned to, 0.99.0, value for value ([04-conformance.md](04-conformance.md)).
 - Lazily. An id this library does not know only fails the read that needs it. An unprojected column
   may use one, and a zone-map aggregate nobody knows only disables its own pruning (see [unknown
   components](08-semantics.md#4-unknown-components-resolve-lazily-fail-on-use)).

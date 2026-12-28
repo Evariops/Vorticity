@@ -32,7 +32,7 @@ only the frames or chunks that hold them, while the others decode the chunk once
 | `fastlanes.bitpacked` | bit-packing in 1 024-value transposed blocks, with patches | `core2025.05.0` | yes | selective, through the inverse transposition |
 | `fastlanes.for` | frame of reference over bit-packing | `core2025.05.0` | yes | selective |
 | `fastlanes.rle` | run-length in FastLanes blocks | `core2025.10.0` | no. Without `fastlanes.delta`, which no core edition carries, its per-row indices cost more than run-end's ends at every run length | gather |
-| `fastlanes.delta` | per-lane deltas | no core edition: `preview2026.08.0` since Vortex 0.95.0, before it only written with edition enforcement off | no | gather |
+| `fastlanes.delta` | per-lane deltas | no core edition: a `preview` one since Vortex 0.95.0, before it only written with edition enforcement off | no | gather |
 | `vortex.zigzag` | signed integers made non-negative | `core2025.05.0` | yes | selective |
 | `vortex.sequence` | `base + i × step` | `core2025.06.0` | yes | selective |
 | `vortex.runend` | run ends and values | `core2025.05.0` | yes | selective, by a binary search in the ends |
@@ -50,7 +50,7 @@ only the frames or chunks that hold them, while the others decode the chunk once
 | `vortex.zstd_buffers` | each buffer of another array compressed separately | draft `zstd2026.02.0` | no | gather |
 | `vortex.variant` | a variant over its storage | `core2026.08.3` | a shredded variant only, an unshredded one written as `vortex.parquet.variant` | selective |
 | `vortex.parquet.variant` | the Parquet variant binary format | `core2026.08.3` | yes | gather |
-| `vortex.patched` | patches over a patch-free child | none, only written with edition enforcement off | no | gather |
+| `vortex.patched` | patches over a patch-free child | none: written with edition enforcement off up to Vortex 0.95.0, and by no release since, which write `vortex.patched.integer`, `vortex.patched.float` and `vortex.patched.bool` in the `unstable` edition | no | gather |
 
 A patched ALP or bit-packed array written normally carries its patches in its own metadata and needs
 no `vortex.patched` node. In-memory arrays with no wire id (slices, filters, shared arrays) have
@@ -117,7 +117,7 @@ a fixed field of `ArrayStats`, not in an aggregate.
 An id this library does not decode raises a `VortexUnsupportedException` naming the id and its kind,
 when a read needs it (see [unknown
 components](08-semantics.md#4-unknown-components-resolve-lazily-fail-on-use)). Every id any Rust
-release writes under a core edition has a reader, so an id that reaches that exception comes from a future edition, or from a preview or unstable one: `vortex.widen` and `vortex.decimal_byte_parts.v2`, which Vortex 0.95.0 declares in `preview2026.11.0`, have none.
+release writes under a core edition has a reader, so an id that reaches that exception comes from a future edition, or from a preview or unstable one: `vortex.widen`, `vortex.decimal_byte_parts.v2` and `vortex.fixed_size_binary`, which Vortex 0.99.0 declares in `preview`, have none, nor have the encodings and layouts of its `unstable` edition, such as `vortex.piecewise-sequence` and `vortex.zoned.v2`, whose bytes may change under the same id.
 
 ## 5. The writer's schemes and their ids
 
@@ -140,7 +140,7 @@ The writer's schemes are named after algorithms, and editions constrain the ids:
 | pco, under the size-first profile or a hint | `vortex.pco` |
 | the plain form | `vortex.primitive`, `vortex.bool`, `vortex.decimal`, and for text `vortex.varbin` or `vortex.varbinview`, whichever is smaller |
 
-A compression reaches every child: a list's elements, offsets and sizes, a struct's fields, an extension's storage, a dictionary's or a run's values, a sparse chunk's positions and values, a decimal's integers and a timestamp's parts. Validity bitmaps are one bit per row and stay plain, except in a shredded variant's tree, where a path's rows often hold it in stretches: there a validity is compressed as any column, runs where it has few. How the chooser prices each scheme is described in [choosing encodings](11-write-strategy.md#34-choose-exact-verdicts-then-bounded-trials). Over the 894 files of the conformance corpus, the writer's files are smaller than the reference's, held under a ceiling by `WrittenSizeTests`, which prints the ratio and the files that lose the most bytes.
+A compression reaches every child: a list's elements, offsets and sizes, a struct's fields, an extension's storage, a dictionary's or a run's values, a sparse chunk's positions and values, a decimal's integers and a timestamp's parts. Validity bitmaps are one bit per row and stay plain, except in a shredded variant's tree, where a path's rows often hold it in stretches: there a validity is compressed as any column, runs where it has few. How the chooser prices each scheme is described in [choosing encodings](11-write-strategy.md#34-choose-exact-verdicts-then-bounded-trials). Over the 892 files of the conformance corpus, the writer's files are smaller than the reference's, held under a ceiling by `WrittenSizeTests`, which prints the ratio and the files that lose the most bytes.
 
 ## 6. Edition targeting
 

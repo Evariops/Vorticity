@@ -84,7 +84,7 @@ pub const CLAIMED_LAYOUTS: &[&str] = &[
 /// `vortex.list` is reachable only under an edition that admits it: the corpus's own
 /// `conformance2026.11.0`, or from 0.93 the `UNSTABLE` draft (under 0.86.1,
 /// `VORTEX_EXPERIMENTAL_LIST_LAYOUT=1`); a file containing one is a forward-compatibility fixture,
-/// not a conformance target, exactly as `vortex.patched` is on the array side. Listed here so the
+/// not a conformance target, exactly as `fastlanes.delta` is on the array side. Listed here so the
 /// unclaimed-observed report stays a signal rather than a permanent known-noise line.
 pub const EXPERIMENTAL_LAYOUTS: &[&str] = &["vortex.list"];
 
