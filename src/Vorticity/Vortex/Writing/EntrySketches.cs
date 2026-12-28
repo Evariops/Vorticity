@@ -176,16 +176,11 @@ internal sealed class EntrySketches(int bits) : IDisposable
             {
                 if (++dense[window.At + (int)at] == T.Zero)
                 {
-                    if (typeof(T) == typeof(uint))
+                    Pass<T>(entries[i], bucket, window.At + (int)at);
+                    if (typeof(T) != typeof(uint))
                     {
-                        Count(Key(entries[i], sign, bucket ^ sign), 1L << 32);
-                        continue;
+                        return i + 1;
                     }
-
-                    // The count passed is nought in the narrow ones: it is written whole in the wider.
-                    Widen();
-                    Set(window.At + (int)at, uint.CreateTruncating(T.MaxValue) + 1);
-                    return i + 1;
                 }
             }
             else if (bucket != NoValue)
@@ -197,6 +192,24 @@ internal sealed class EntrySketches(int bits) : IDisposable
         }
 
         return entries.Length;
+    }
+
+    /// <summary>
+    /// Counts whole the value whose count at <paramref name="at"/> passed the greatest <typeparamref name="T"/> and is nought:
+    /// in the counts made wider, or past 32 bits in the table apart.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void Pass<T>(int entry, int bucket, int at)
+        where T : unmanaged, IBinaryInteger<T>, IMinMaxValue<T>
+    {
+        if (typeof(T) == typeof(uint))
+        {
+            Count(Key(entry, bucket >> 31, bucket ^ (bucket >> 31)), 1L << 32);
+            return;
+        }
+
+        Widen();
+        Set(at, uint.CreateTruncating(T.MaxValue) + 1);
     }
 
     /// <summary>The windows' counts, each a <typeparamref name="T"/>, as wide as they are held.</summary>
@@ -284,6 +297,8 @@ internal sealed class EntrySketches(int bits) : IDisposable
     }
 
     /// <summary>Counts a value its entry's window does not hold: a zero, a NaN, or one the window grows for or that lies out of its reach.</summary>
+    /// <remarks>Never inlined, as <see cref="Pass{T}"/>: a loop over the rows that held them spilled its registers at every row.</remarks>
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private void Reach(int entry, int bucket)
     {
         ref long zeros = ref _zeros[entry];
