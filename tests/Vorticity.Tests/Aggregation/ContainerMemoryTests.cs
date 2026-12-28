@@ -87,4 +87,43 @@ public sealed class ContainerMemoryTests
             Directory.Delete(root, recursive: true);
         }
     }
+
+    /// <summary>
+    /// What everything in a container uses counts whole against a heap that is the container's share, and against a heap
+    /// held to less only past the room that leaves: a process of 2 GiB of addresses, or of a heap limit of its own, in a
+    /// container of 16 GiB that uses 2.
+    /// </summary>
+    [Fact]
+    public void TheContainersRestCountsPastTheRoomAHeapHeldToLessLeaves()
+    {
+        const long Gib = 1L << 30;
+        Assert.Equal(2 * Gib, QueryMemoryBudget.AgainstHeap(2 * Gib, 16 * Gib, 12 * Gib));
+        Assert.Equal(2 * Gib, QueryMemoryBudget.AgainstHeap(2 * Gib, 16 * Gib, 16 * Gib));
+        Assert.Equal(0, QueryMemoryBudget.AgainstHeap(2 * Gib, 16 * Gib, 2 * Gib));
+        Assert.Equal(0, QueryMemoryBudget.AgainstHeap(10 * Gib, 16 * Gib, 2 * Gib));
+        Assert.Equal(3 * Gib, QueryMemoryBudget.AgainstHeap(13 * Gib, 16 * Gib, 2 * Gib));
+    }
+
+    /// <summary>
+    /// The collector of a 32-bit process on Linux keeps the low 32 bits of a container's limit: told by the remainder it
+    /// names, and by nothing else. The container is then judged by its own limit, full from nine tenths of it.
+    /// </summary>
+    [Fact]
+    public void ALimitTheCollectorCutTo32BitsIsReadFromTheContainer()
+    {
+        const long Gib = 1L << 30;
+        ContainerMemory container = new ContainerMemory(14_338_224_128, 1_714_920_243);
+        Assert.Same(container, VortexMemory.CutLimit(1_453_322_240, container));
+        Assert.Null(VortexMemory.CutLimit(14_338_224_128, container));
+        Assert.Null(VortexMemory.CutLimit(2 * Gib, container));
+        Assert.Null(VortexMemory.CutLimit(1_453_322_240, null));
+
+        // A limit of 4 GiB at the most is read whole, and one of a multiple of it, whose low bits are none, as no limit.
+        Assert.Null(VortexMemory.CutLimit(3 * Gib, new ContainerMemory(3 * Gib, Gib)));
+        Assert.Null(VortexMemory.CutLimit(16 * Gib, new ContainerMemory(8 * Gib, Gib)));
+
+        Assert.False(VortexMemory.NearlyFull(container));
+        Assert.False(VortexMemory.NearlyFull(new ContainerMemory(10 * Gib, (9 * Gib) - 1)));
+        Assert.True(VortexMemory.NearlyFull(new ContainerMemory(10 * Gib, 9 * Gib)));
+    }
 }

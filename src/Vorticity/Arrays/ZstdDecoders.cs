@@ -1,5 +1,5 @@
 using System.Threading;
-using ManagedCompressions.Zstd;
+using Vorticity.Codecs;
 
 namespace Vorticity.Arrays;
 
@@ -37,11 +37,11 @@ internal static class ZstdDecoders
 
     // Kept as memory the registry asks back: those no decode took since its last turn go, and all of them when a
     // reservation needs room. Outside it, up to 90 MiB of decompressors on 64 processors never came back under a low limit.
-    private static readonly Buffers.KeptObjects<ZstdDecompressor> Kept = new Buffers.KeptObjects<ZstdDecompressor>("decoders", Capacity, DecoderBytes);
+    private static readonly Buffers.KeptObjects<ZstdFrameDecoder> Kept = new Buffers.KeptObjects<ZstdFrameDecoder>("decoders", Capacity, DecoderBytes);
 
     /// <summary>A decompressor an earlier decode gave back, or a new one when none waits.</summary>
-    internal static ZstdDecompressor Rent() => Kept.Take() ?? new ZstdDecompressor();
+    internal static ZstdFrameDecoder Rent() => Kept.Take() ?? new ZstdFrameDecoder();
 
     /// <summary>Keeps <paramref name="decoder"/> for a later decode, or lets it go past the bound.</summary>
-    internal static void Return(ZstdDecompressor decoder) => Kept.Give(decoder);
+    internal static void Return(ZstdFrameDecoder decoder) => Kept.Give(decoder);
 }

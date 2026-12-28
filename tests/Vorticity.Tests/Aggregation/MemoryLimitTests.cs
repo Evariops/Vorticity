@@ -52,7 +52,8 @@ public sealed partial class MemoryLimitTests
     /// <summary>
     /// A process held to 1 GiB by <see cref="VortexMemory.LimitVariable"/>: the collector's heap to 768 MiB, the library to
     /// an eighth less, a backlog of 120 small objects with variant columns consolidated to its end, a group by of every row
-    /// spilled under a budget of 4 MiB, and the resident memory never past the limit.
+    /// spilled under a budget of 4 MiB, and the resident memory never past the limit. In a 32-bit process, whose collector
+    /// takes no limit once it runs, the library alone is held.
     /// </summary>
     [Fact]
     public async Task AProcessHeldToALimitCompactsItsBacklogWithinIt()
@@ -65,6 +66,7 @@ public sealed partial class MemoryLimitTests
     [Fact]
     public async Task ALimitSetHoldsTheHeapAndALargerOneGivesItBack()
     {
+        Assert.SkipUnless(Environment.Is64BitProcess, "the collector of a 32-bit process takes no limit once it runs");
         string said = await RunChildAsync(nameof(LimitsSetInTurn), limit: null);
         Assert.Contains("ENDED", said, StringComparison.Ordinal);
     }
@@ -103,7 +105,11 @@ public sealed partial class MemoryLimitTests
     {
         Assert.SkipWhen(Environment.GetEnvironmentVariable(Child) is null, "The child of AProcessHeldToALimitCompactsItsBacklogWithinIt, held to 1 GiB.");
         Assert.Equal(1L << 30, VortexMemory.LimitBytes);
-        Assert.Equal(768L << 20, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes);
+        if (Environment.Is64BitProcess)
+        {
+            Assert.Equal(768L << 20, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes);
+        }
+
         Assert.Equal((768L << 20) - (96L << 20), VortexDiagnostics.GetMemoryReport().LimitBytes);
 
         long[] peak = [Environment.WorkingSet];
@@ -165,7 +171,7 @@ public sealed partial class MemoryLimitTests
 
         Raise(peak, Environment.WorkingSet);
         long most = Volatile.Read(ref peak[0]);
-        Assert.True(most <= 1L << 30, $"the process held {most >> 20} MiB under a limit of 1 024 MiB");
+        Assert.True(most <= 1L << 30 || !Environment.Is64BitProcess, $"the process held {most >> 20} MiB under a limit of 1 024 MiB");
         Console.WriteLine($"ENDED, {most >> 20} MiB at most");
     }
 
@@ -197,17 +203,7 @@ public sealed partial class MemoryLimitTests
 
     private static async Task<string> RunChildAsync(string method, string? limit)
     {
-        ProcessStartInfo start = new ProcessStartInfo("dotnet")
-        {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-        };
-        start.ArgumentList.Add("exec");
-        start.ArgumentList.Add(typeof(MemoryLimitTests).Assembly.Location);
-        start.ArgumentList.Add("-method");
-        start.ArgumentList.Add($"{typeof(MemoryLimitTests).FullName}.{method}");
-        start.ArgumentList.Add("-noLogo");
+        ProcessStartInfo start = HostProcess.Alone(typeof(MemoryLimitTests), method);
         start.Environment[Child] = "1";
         start.Environment.Remove(VortexMemory.LimitVariable);
         if (limit is not null)

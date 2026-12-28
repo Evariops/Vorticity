@@ -119,6 +119,7 @@ public sealed class ReadBudgetTests
         // offsets as varints, so a page is the same size in both files only when those offsets take
         // as many bytes: the index regions come after every gap, between 2^28 and 2^35 in both --
         // five bytes each -- and are small enough to get no gap of their own.
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Windows writes the holes of a file it is not told is sparse: some twenty gigabytes");
         CancellationToken ct = TestContext.Current.CancellationToken;
         Decoders.EnsureRegistered();
         using Sparse small = await Sparse.WriteAsync(gapBytes: 48L << 20);
@@ -166,7 +167,7 @@ public sealed class ReadBudgetTests
     /// </summary>
     private static async Task<(long Requests, long Bytes)> LookupAsync(string path, int row, ReadOnlyMemory<byte>? fragment = null)
     {
-        CountingSegmentSource source = new CountingSegmentSource(MemoryMappedSegmentSource.Open(path));
+        CountingSegmentSource source = new CountingSegmentSource(VortexSession.Default.MapsFiles ? MemoryMappedSegmentSource.Open(path) : FileSegmentSource.Open(path));
         VortexOpenOptions options = new VortexOpenOptions
         {
             Read = fragment is { } bytes ? new VortexReadOptions { IndexFragments = [bytes] } : VortexReadOptions.Default,

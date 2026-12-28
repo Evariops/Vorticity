@@ -84,7 +84,9 @@ public sealed class SparseReadTests : IDisposable
     private async Task<(string[][] Rows, ScanMetrics Metrics)> ScanAsync(string path, bool mapFiles, Func<Vorticity.Scan, Vorticity.Scan> shape)
     {
         await using VortexSession session = VortexSession.Create(options => options.MapFiles = mapFiles);
-        await using ParquetFile file = await ParquetFile.OpenAsync(path, ParquetOpenOptions.Default, session, Ct);
+        await using ParquetFile file = await (mapFiles
+            ? HostProcess.OpenMappedAsync(session, path, ParquetOpenOptions.Default, Ct)
+            : ParquetFile.OpenAsync(path, ParquetOpenOptions.Default, session, Ct));
         ScanPlan plan = await shape(file.Scan()).ExplainAsync(analyze: true, Ct);
         Vorticity.Scan scan = shape(file.Scan());
         List<string[]> rows = [];

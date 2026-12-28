@@ -1,7 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Text;
-using ManagedCompressions.Zstd;
+using Vorticity.Codecs;
 using Vorticity.Parquet.Codecs;
 using Vorticity.Parquet.Encodings;
 using Vorticity.Parquet.Metadata;
@@ -13,7 +13,7 @@ namespace Vorticity.Tests.Parquet;
 /// <summary>A file this package wrote, read back through its own metadata readers.</summary>
 internal sealed class WrittenFile
 {
-    private readonly ZstdDecompressor _zstd = new();
+    private readonly ZstdFrameDecoder _zstd = new();
 
     internal WrittenFile(byte[] bytes)
     {

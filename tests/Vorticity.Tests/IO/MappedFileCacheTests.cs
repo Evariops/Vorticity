@@ -237,6 +237,7 @@ public sealed class MappedFileCacheTests
     [Fact]
     public async Task ASessionLetsGoOfTheFilesItKeepsMappedWhenAsked()
     {
+        HostProcess.MapsFiles();
         Assert.SkipUnless(FileInode.IsSupported, "the platform does not tell one file from another");
         string directory = Path.Combine(AppContext.BaseDirectory, "kept-mappings");
         Directory.CreateDirectory(directory);
@@ -266,6 +267,7 @@ public sealed class MappedFileCacheTests
     [Fact]
     public async Task AnOpenThatEndsAfterItsSessionIsDisposedClosesItsFileAndKeepsNoMapping()
     {
+        HostProcess.MapsFiles();
         Assert.SkipUnless(FileInode.IsSupported, "the platform does not tell one file from another");
         CancellationToken ct = TestContext.Current.CancellationToken;
         string directory = Path.Combine(AppContext.BaseDirectory, "kept-mappings");

@@ -149,9 +149,14 @@ internal static unsafe class NativeFile
 
         // System.IO.File spelled out: this library has a `Vorticity.File` namespace of its own.
         // FileShare.Delete gives Windows what Unix has without asking: a file being read can be
-        // deleted or replaced under its name, the reader keeping the bytes it opened.
+        // deleted or replaced under its name, the reader keeping the bytes it opened. Windows runs the
+        // reads of a handle that is not asynchronous one at a time.
         SafeFileHandle handle = TryOpenOverlapped(path) ?? System.IO.File.OpenHandle(
-            path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, FileOptions.RandomAccess);
+            path,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.Read | FileShare.Delete,
+            OperatingSystem.IsWindows() ? FileOptions.RandomAccess | FileOptions.Asynchronous : FileOptions.RandomAccess);
         try
         {
             length = RandomAccess.GetLength(handle);

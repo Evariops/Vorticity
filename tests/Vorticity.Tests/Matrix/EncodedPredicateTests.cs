@@ -131,8 +131,8 @@ public sealed class EncodedPredicateTests
         await checks.ColumnAsync("U64N", r => r.U64N, Ordered, [(ulong?)ulong.MaxValue, (ulong?)4UL]);
         await checks.ColumnAsync("Char", r => r.Char, Ordered, [char.MinValue, char.MaxValue, 'q']);
         await checks.ColumnAsync("CharN", r => r.CharN, Ordered, [(char?)char.MaxValue, (char?)'q']);
-        await checks.ColumnAsync("NInt", r => r.NInt, Ordered, [nint.MinValue, nint.MaxValue, (nint)4]);
-        await checks.ColumnAsync("NUInt", r => r.NUInt, Ordered, [nuint.MinValue, nuint.MaxValue, (nuint)4]);
+        await checks.ColumnAsync("NInt", r => r.NInt, Ordered, [NativeInteger.MinValue, NativeInteger.MaxValue, (NativeInteger)4]);
+        await checks.ColumnAsync("NUInt", r => r.NUInt, Ordered, [UnsignedNativeInteger.MinValue, UnsignedNativeInteger.MaxValue, (UnsignedNativeInteger)4]);
         await checks.ColumnAsync("Span", r => r.Span, Ordered, [TimeSpan.MinValue, TimeSpan.MaxValue, TimeSpan.FromTicks(4)]);
         await checks.ColumnAsync("SpanN", r => r.SpanN, Ordered, [(TimeSpan?)TimeSpan.MaxValue, (TimeSpan?)TimeSpan.FromTicks(4)]);
         await checks.ColumnAsync("State", r => r.State, Ordered, [Status.Draft, Status.Archived]);

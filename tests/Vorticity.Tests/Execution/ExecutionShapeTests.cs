@@ -96,7 +96,7 @@ public sealed partial class ExecutionShapeTests
             Files(LaneHandedOver()).Where(file => !file.StartsWith(Execution, StringComparison.Ordinal)).ToArray());
 
     /// <summary>The files of <c>src</c> with a line of code <paramref name="pattern"/> matches, relative to <c>src</c>, in order.</summary>
-    private static string[] Files(Regex pattern)
+    internal static string[] Files(Regex pattern)
     {
         string sources = Sources();
         List<string> found = [];

@@ -60,8 +60,10 @@ public sealed partial class SynopsisWeightTests
         long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
         Assert.NotNull(marks);
 
-        // The list of a chunk's marks is copied out of the one the parse fills, a header a chunk that has some.
-        Assert.InRange(marks.Bytes, region.Length + allocated - Aside - (chunks.Length * 24), region.Length + allocated);
+        // The list of a chunk's marks is copied out of the one the parse fills, a header a chunk that has some. An array is
+        // weighed with the header of a 64-bit process, 24 bytes where a 32-bit one's takes 12.
+        int over = Environment.Is64BitProcess ? 0 : chunks.Length * 12;
+        Assert.InRange(marks.Bytes, region.Length + allocated - Aside - (chunks.Length * 24), region.Length + allocated + over);
         Assert.True(marks.Bytes > 2 * region.Length, $"{marks.Bytes} bytes held of a region of {region.Length}");
     }
 

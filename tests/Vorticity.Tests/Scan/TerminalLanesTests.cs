@@ -107,7 +107,7 @@ public sealed partial class TerminalLanesTests
                 await writer.CompleteAsync(ct);
             }
 
-            await using VortexFile file = await VortexFile.OpenAsync(path, ct);
+            await using VortexFile file = await HostProcess.OpenMappedAsync(VortexSession.Default, path, ct);
             string city = rows[7].City;
             string region = rows.First(r => r.Region is not null).Region!;
             VortexExpr both = Expr.And(

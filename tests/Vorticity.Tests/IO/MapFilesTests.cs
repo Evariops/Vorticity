@@ -79,9 +79,10 @@ public sealed class MapFilesTests
     }
 
     [Fact]
-    public void TheDefaultSessionMapsFiles()
+    public void TheDefaultSessionMapsFilesWhereTheProcessHasTheAddresses()
     {
         Assert.True(VortexSession.Default.Options.MapFiles);
+        Assert.Equal(Environment.Is64BitProcess, VortexSession.Default.MapsFiles);
     }
 
     /// <summary>The seed of the values: random ones, which no encoding shrinks, so that each chunk keeps its size on disk.</summary>

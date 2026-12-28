@@ -96,7 +96,8 @@ public static class VortexFileRepair
 
     private static async ValueTask<long> ValidEndAsync(string path, long length, CancellationToken cancellationToken)
     {
-        MemoryMappedSegmentSource source = MemoryMappedSegmentSource.Open(path);
+        // Mapped, but in a 32-bit process, which may not have the addresses for the whole file.
+        ISegmentReader source = IntPtr.Size == sizeof(long) ? MemoryMappedSegmentSource.Open(path) : new FileSegmentSource(path);
         await using (source.ConfigureAwait(false))
         {
             // A sealed file ends where its last whole trailer does, which its bytes say without the key.
