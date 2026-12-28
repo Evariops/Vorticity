@@ -70,8 +70,48 @@ public sealed partial class KeysReadTogetherTests
         }
     }
 
-    /// <summary>The tuples of the days and the names, a granule a zone, with the sparse index of their first ones.</summary>
-    private static async Task<ObjectKeyEntries> TuplesAsync(VortexFile file, CancellationToken cancellationToken)
+    /// <summary>The bounds of a tuple are its rows' whatever granules a walk before left loaded, a sparse index of their tuples' first byte, one for all, telling none.</summary>
+    [Fact]
+    public async Task ABoundAfterAWalkIsThatOfItsRows()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using VortexFile file = await OpenAsync(await PathAsync(FenceShape.Default, appended: false), 0, rounds: null);
+        await using SortedColumnWalker sought = new SortedColumnWalker(await TuplesAsync(file, ct));
+        await using ObjectKeyEntries walked = await TuplesAsync(file, ct, told: 1);
+        Random random = new Random(12);
+        for (int walk = 0; walk < 200; walk++)
+        {
+            // Across a number of granules, up or down: the last load is of several.
+            int from = random.Next(Rows - (20 * Block));
+            bool up = walk % 2 == 0;
+            for (int granule = 0; granule < 20; granule++)
+            {
+                await walked.EnsureEntryAsync(from + ((up ? granule : 19 - granule) * Block), ct);
+            }
+
+            // A tuple of the rows walked, five of them equal, or of any others.
+            int row = walk % 3 == 0 ? random.Next(Rows) : from + random.Next(20 * Block);
+            Assert.True(await sought.SeekRankAsync(row, ct));
+            bool Same(int other) => All[other].Day == All[row].Day && All[other].Name == All[row].Name;
+            int first = row;
+            int past = row + 1;
+            while (first > 0 && Same(first - 1))
+            {
+                first--;
+            }
+
+            while (past < Rows && Same(past))
+            {
+                past++;
+            }
+
+            bool strict = random.Next(2) == 0;
+            Assert.Equal(strict ? past : first, await walked.BoundOfAsync(sought, strict, ct));
+        }
+    }
+
+    /// <summary>The tuples of the days and the names, a granule a zone, with the sparse index of the first <paramref name="told"/> bytes of each one's first.</summary>
+    private static async Task<ObjectKeyEntries> TuplesAsync(VortexFile file, CancellationToken cancellationToken, int told = int.MaxValue)
     {
         string[] paths = [nameof(Row.Day), nameof(Row.Name)];
         SortKey tuple = SortKey.OfColumns(file.DType, paths, descending: false);
@@ -85,15 +125,17 @@ public sealed partial class KeysReadTogetherTests
             {
                 if (rows % Block == 0)
                 {
-                    firsts.Add(keys.Row(row).ToArray());
+                    firsts.Add(Led(keys.Row(row)));
                 }
             }
 
-            last = keys.Row(batch.RowCount - 1).ToArray();
+            last = Led(keys.Row(batch.RowCount - 1));
         }
 
-        GranuleKeys index = GranuleKeys.From(GranuleKeys.Build(Block, Rows, 2, firsts, last, firsts.Count).Table)!;
+        GranuleKeys index = GranuleKeys.From(GranuleKeys.Build(Block, Rows, told == int.MaxValue ? 2 : 1, firsts, last, firsts.Count).Table)!;
         return new ObjectKeyEntries(file, paths, index);
+
+        byte[] Led(ReadOnlySpan<byte> key) => key[..Math.Min(told, key.Length)].ToArray();
     }
 
     /// <summary>

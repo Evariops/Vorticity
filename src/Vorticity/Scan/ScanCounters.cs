@@ -49,7 +49,8 @@ internal sealed class ScanCounters
     public long Rows => Interlocked.Read(ref _rows);
 
     /// <summary>
-    /// Windows a key-ordered scan walked; zero for a scan in file order.
+    /// Windows a key-ordered scan walked; zero for a scan in file order. Over a sorted column, those it took before it went on
+    /// as one.
     /// </summary>
     public long Windows => Interlocked.Read(ref _windows);
 
