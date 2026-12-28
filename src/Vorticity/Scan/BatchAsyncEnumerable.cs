@@ -140,7 +140,8 @@ internal sealed class BatchAsyncEnumerable : IAsyncEnumerable<RecordBatch>
         BatchAsyncEnumerator enumerator = new(
             _file, _tree, _read, _keep, _schema, _plan, Lanes, WindowFor(_take), _filter, _take, live: null, _metrics,
             cancellationToken, reverse: _reverse, compact: Compact, keepEncodings: KeepEncodings, sinkDecodes: SinkDecodes,
-            readAhead: ReadsAhead, account: Account, decoders: Decoders, handover: Handover);
+            readAhead: ReadsAhead, account: Account, decoders: Decoders, handover: Handover,
+            windows: WindowsAhead(null, _take, forRows: _take is null, cancellationToken));
         TellKeys(enumerator);
         return enumerator;
     }
@@ -196,6 +197,45 @@ internal sealed class BatchAsyncEnumerable : IAsyncEnumerable<RecordBatch>
     /// at most, read or decoded (<see cref="ReadAheadPool.ForRows"/>): held in <see cref="Prefetch"/>, negated.
     /// </summary>
     private int ReadsAhead => Prefetch < 0 ? -Prefetch : 0;
+
+    /// <summary>
+    /// The scan's segments read ahead a window of rows at a time (<see cref="SegmentsAhead"/>): those its pass reads for all
+    /// its lanes, or those it reads for itself as far as <see cref="ReadsAhead"/> grants; null for a scan that reads ahead a
+    /// split at a time, or not at all.
+    /// </summary>
+    /// <param name="live">The blocks the scan reads, or null for every one.</param>
+    /// <param name="take">The rows it reads, or null for every one.</param>
+    /// <param name="forRows">
+    /// Whether a scan whose rows go to its consumer reads further as it takes them: not one whose rows its caller named, which
+    /// asks for them all.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the reads.</param>
+    private SegmentsAhead.Range? WindowsAhead(BlockMask? live, RowSelection? take, bool forRows, CancellationToken cancellationToken)
+    {
+        int granted = ReadsAhead;
+        int places = ReadAheadPool.SplitsOf(granted);
+        if (places == 0 || _file.Source.CostsNoRoundTrip || _reverse || Handover is not null || (Granules is not null && take is not null))
+        {
+            return null;
+        }
+
+        ReadAheadPool? pool = ReadAheadPool.Of(granted);
+        if (take is null && pool?.Reads?.Of(_plan.Rows) is { } shared)
+        {
+            return shared;
+        }
+
+        FieldMask mask = _read.RootMask;
+        return SegmentsAhead.Serves(_tree, in mask, _plan, Granules is not null)
+            ? new SegmentsAhead(
+                _file, _tree, in mask, _plan, [_plan.Rows], lanes: 1, places, live, take, forRows && ReadAheadPool.IsForRows(granted), pool, cancellationToken)
+            {
+                VariantKeys = VariantKeys,
+                ZoneKeys = ZoneKeys,
+                Granules = Granules,
+            }.Of(_plan.Rows)
+            : null;
+    }
 
     /// <summary>Whether a filtered batch is compacted to its surviving rows rather than delivered whole with a selection.</summary>
     internal bool Compact { get; init; } = true;
@@ -278,7 +318,8 @@ internal sealed class BatchAsyncEnumerable : IAsyncEnumerable<RecordBatch>
         BatchAsyncEnumerator enumerator = new(
             _file, _tree, _read, _keep, _schema, _plan, Lanes, WindowFor(_take), _filter, _take, live, _metrics,
             cancellationToken, reverse: _reverse, compact: Compact, keepEncodings: KeepEncodings, sinkDecodes: SinkDecodes,
-            zones: zones, widenRows: WidenRows, readAhead: ReadsAhead, account: Account, decoders: Decoders, handover: Handover);
+            zones: zones, widenRows: WidenRows, readAhead: ReadsAhead, account: Account, decoders: Decoders, handover: Handover,
+            windows: WindowsAhead(live, _take, forRows: _take is null, cancellationToken));
         TellKeys(enumerator);
         return enumerator;
     }
@@ -303,7 +344,8 @@ internal sealed class BatchAsyncEnumerable : IAsyncEnumerable<RecordBatch>
         BatchAsyncEnumerator enumerator = new(
             _file, _tree, _read, _keep, _schema, _plan, Lanes, WindowFor(proven), _filter, proven, live, _metrics,
             cancellationToken, filterProven: true, reverse: _reverse, keepEncodings: KeepEncodings, sinkDecodes: SinkDecodes,
-            readAhead: ReadsAhead, account: Account, decoders: Decoders, handover: Handover);
+            readAhead: ReadsAhead, account: Account, decoders: Decoders, handover: Handover,
+            windows: WindowsAhead(live, proven, forRows: true, cancellationToken));
         TellKeys(enumerator);
         return enumerator;
     }
@@ -592,7 +634,8 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         int readAhead = 0,
         Buffers.MemoryAccount? account = null,
         int decoders = -1,
-        BatchHandover? handover = null)
+        BatchHandover? handover = null,
+        SegmentsAhead.Range? windows = null)
         : base(QueryMemoryBudget.Of(file.Session), "scan")
     {
         // The question's account when the scan serves one, the scan holding nothing of its own to give back; else the scan
@@ -615,6 +658,22 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         _live = live;
         _metrics = metrics;
         _source = file.Segments;
+        if (windows is not null)
+        {
+            // Its segments are read ahead for it, by the pass or beside it: it reads none itself but what those do not bring.
+            _source = windows;
+            readAhead = 0;
+            if (windows.Alone)
+            {
+                windows.Pass.Account = _account;
+            }
+        }
+        else if (take is not null && !filterProven && ReadAheadPool.IsForRows(readAhead))
+        {
+            // The rows a caller named are read ahead by the windows that hold them, or not at all: a run of them is a split.
+            readAhead = 0;
+        }
+
         _mask = read.RootMask;
         _keep = keep.RootMask;
         _schema = schema;
@@ -625,7 +684,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         // A batch reads the small segments of the splits ahead along with its own over a source whose read is a round
         // trip, a walk of the plan's splits whose numbers are those the scan gives them: not under a take, whose runs
         // follow its rows.
-        _readsAlong = !file.Source.CostsNoRoundTrip && take is null && plan.BoundaryCount > 2;
+        _readsAlong = windows is null && !file.Source.CostsNoRoundTrip && take is null && plan.BoundaryCount > 2;
 
         // A scan of one lane that asks for it, an aggregation's lane, whose decode is the caller's,
         // reads ahead over a source whose read is a round trip, as many splits as its admission granted,
@@ -930,6 +989,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         Lane lane = _lanes[0]!;
         lane.Rows = split;
         _currentLane = lane;
+        ReadAhead?.Past(split, _started);
         lane.Sequence = _started++;
         PlanAlong(lane);
         lane.Context.Batch = lane.Sequence;
@@ -1572,6 +1632,27 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
             GiveBackAhead(handover, 0);
         }
 
+        // First, so that a split in flight waits for no read ahead: those of a scan alone end here.
+        ValueTask reads = ReadAhead?.DisposeAsync() ?? default;
+        return reads.IsCompletedSuccessfully ? DisposeSplitsAsync() : DisposeAfterAsync(reads);
+    }
+
+    /// <summary>Releases the splits once the reads ahead of them have ended.</summary>
+    private async ValueTask DisposeAfterAsync(ValueTask reads)
+    {
+        try
+        {
+            await reads.ConfigureAwait(false);
+        }
+        finally
+        {
+            await DisposeSplitsAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Observes the splits in flight and releases them, the current batch and the lanes.</summary>
+    private ValueTask DisposeSplitsAsync()
+    {
         if (Ahead is { Count: > 0 } ahead)
         {
             return new ValueTask(DisposeAheadAsync(ahead));
@@ -2020,9 +2101,13 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
 
     private void Register(ScanContext context, RowRange rows)
     {
+        ReadAhead?.Enter(rows);
         SplitExecution.Register(context, _tree, in _mask, rows, _take);
         VortexFile.FillFromTail(_source, context.Segments);
     }
+
+    /// <summary>What reads the scan's segments ahead of its splits; null when the scan reads them itself.</summary>
+    private SegmentsAhead.Range? ReadAhead => _source as SegmentsAhead.Range;
 
     /// <summary>
     /// Adds what the batch is about to ask of the source to the scan's sink: the segments it
@@ -3382,6 +3467,12 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
                 PlanAlong(lane);
                 lane.Assign(this);
                 assigned++;
+            }
+
+            // Every batch before the next one the consumer takes is released, and took what it needed.
+            if (assigned > _delivered)
+            {
+                ReadAhead?.Past(_lanes[(int)(_delivered % window)]!.Rows, _delivered);
             }
         }
         finally

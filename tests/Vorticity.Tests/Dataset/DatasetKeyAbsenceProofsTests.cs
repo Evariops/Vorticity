@@ -31,7 +31,7 @@ public sealed partial class DatasetKeyAbsenceProofsTests
     /// call but one user's, and every call but two users', by service, are answered by the granules whose filters do not hold
     /// the users, the key's statistics proving every row holds a user; the four granules the filters place them in read as
     /// rows. The filter of a key whose values are nearly all distinct weighs as much as the key, 787 KB here, and a granule
-    /// read as rows reads the key's dictionary whole: the granules' path reads a tenth less than the rows';
+    /// read as rows reads the key's dictionary whole: the granules' path reads about what the rows' does;
     /// an identifier's postings are the index for such a key. An index of another kind on a key is refused.
     /// </summary>
     [Fact]
@@ -59,10 +59,11 @@ public sealed partial class DatasetKeyAbsenceProofsTests
 
     /// <summary>
     /// Asks the first <paramref name="questions"/> questions of <paramref name="store"/>, through the granules and through the
-    /// rows: the answers LINQ's, every unit answered by its granules, which read <paramref name="least"/> times fewer bytes.
+    /// rows: the answers LINQ's, every unit answered by its granules, which read <paramref name="least"/> times fewer bytes,
+    /// but for the gaps between granules a request joins, by the profile of the store, a remote one's: three at most here.
     /// Without a segment cache: the rows' second pass reads again the segments of the filter's key its first read, which a
     /// cache serves (question 0 of the Bloom filter's: 1.17 MB through the rows, 1.44 through the granules, where without
-    /// one they read 2.28 and 2.04).
+    /// one they read 2.28 and 2.37, 0.33 of it gaps).
     /// </summary>
     private static async Task AskedAsync(CountingObjectStore store, Call[] calls, int questions, int least)
     {
@@ -73,6 +74,7 @@ public sealed partial class DatasetKeyAbsenceProofsTests
             string[] expected = [.. calls.Where(c => q == 1 ? c.User != user && c.User != other : c.User != user)
                 .GroupBy(c => q == 2 ? c.Tenant : c.Service).Select(static g => $"{g.Key}:{g.Count()}").Order(StringComparer.Ordinal)];
             long[] bytes = new long[2];
+            long[] requests = new long[2];
             foreach (bool synopses in (bool[])[false, true])
             {
                 await using VortexDataset fresh = await VortexDataset.OpenAsync(store, new DatasetOptions { Session = Uncached.Session, ContentsObjectBytes = 0, SheetObjectBytes = 0, CostProfile = CostProfile.Memory }, Ct);
@@ -80,6 +82,7 @@ public sealed partial class DatasetKeyAbsenceProofsTests
                 Vorticity.Aggregation question = Asked(fresh.Scan<Call>().With(new ScanOptions { UseSynopses = synopses }), q, user, other);
                 string[] answers = [.. (await question.As<GroupCount>().ToRecordsAsync(Ct).ToListAsync(Ct)).Select(static a => $"{a.Key}:{a.Count}")];
                 bytes[synopses ? 1 : 0] = store.BytesRead;
+                requests[synopses ? 1 : 0] = store.CountOf(ObjectOperation.Read);
                 Assert.Equal(expected, answers.Order(StringComparer.Ordinal));
                 if (synopses)
                 {
@@ -88,8 +91,8 @@ public sealed partial class DatasetKeyAbsenceProofsTests
                 }
             }
 
-            Console.WriteLine($"KEY ABSENCE: question {q}, {bytes[1]} bytes through the granules, {bytes[0]} through the rows");
-            Assert.True(bytes[1] * least < bytes[0], $"question {q}: {bytes[1]} bytes through the granules, {bytes[0]} through the rows");
+            Console.WriteLine($"KEY ABSENCE: question {q}, {bytes[1]} bytes in {requests[1]} requests through the granules, {bytes[0]} in {requests[0]} through the rows");
+            Assert.True((bytes[1] - (3 * CostProfile.Remote.JoinedGap)) * least < bytes[0], $"question {q}: {bytes[1]} bytes through the granules, {bytes[0]} through the rows");
         }
 
         static Vorticity.Aggregation Asked(Scan<Call> scan, int question, string user, string other) => question switch

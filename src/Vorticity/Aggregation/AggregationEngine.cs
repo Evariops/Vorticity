@@ -5961,6 +5961,15 @@ internal static class AggregationEngine
         IAsyncDisposable? opened = source.Tasks?.OpenAhead(spec, taken is null ? ranges : FanOrder(ranges, taken), metrics, token);
         await using System.Runtime.CompilerServices.ConfiguredAsyncDisposable openedEnds = (opened ?? NoneOpened.Instance).ConfigureAwait(false);
 
+        // The segments of one file's ranges, read ahead for all the lanes together: as many windows of rows as the splits they
+        // were granted, wherever the lanes come to next.
+        SegmentsAhead? reads = pool is null ? null : ReadsAhead(source, spec, taken is null ? ranges : FanOrder(ranges, taken), running, ahead * partitions.Length, token);
+        await using System.Runtime.CompilerServices.ConfiguredAsyncDisposable readsEnd = ((IAsyncDisposable?)reads ?? NoneOpened.Instance).ConfigureAwait(false);
+        if (pool is not null)
+        {
+            pool.Reads = reads;
+        }
+
         async Task ReadAsync(int p)
         {
             AggregationPartition partition = partitions[p];
@@ -6032,6 +6041,18 @@ internal static class AggregationEngine
         lanes[0] = ReadAsync(0);
         await Task.WhenAll(lanes).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// The segments <paramref name="lanes"/> lanes at once ask for as they read <paramref name="ranges"/> of
+    /// <paramref name="spec"/>, in that order, read ahead for all of them, <paramref name="places"/> windows of rows at most
+    /// (<see cref="SegmentsAhead"/>); null for a source of several files, which opens each as its rows come, for a source whose
+    /// read is no round trip, and while the blocks the filter leaves are not known, which each lane then finds for its own rows.
+    /// </summary>
+    internal static SegmentsAhead? ReadsAhead(ScanSource source, ScanSpec spec, RowRange[] ranges, int lanes, int places, CancellationToken cancellationToken) =>
+        places > 0 && source is FileScanSource file && spec is { MatchesNothing: false, Take: null, OrderPath: null, Backward: false }
+            && (spec.Filter is null || spec.Analysis is not null || !spec.Options.UseStatistics)
+            ? file.Builder(spec, new ScanCounters()).ReadsAhead(ranges, lanes, places, spec.Analysis?.Live, pool: null, cancellationToken)
+            : null;
 
     /// <summary>The opens ahead of a source that opens none.</summary>
     private sealed class NoneOpened : IAsyncDisposable

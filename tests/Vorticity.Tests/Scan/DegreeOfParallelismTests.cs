@@ -55,7 +55,7 @@ public sealed class DegreeOfParallelismTests
     /// <summary>
     /// A scan of one lane that reads two splits ahead, as a lane of a pass at 32 lanes does, while its pass's pool holds
     /// fourteen that lanes whose ranges were all read gave up: it reads more than two ahead, sixteen at most, and gives
-    /// every one it took back. Alone, it reads two. Kept to two, the last long piece of the 99th percentile per service
+    /// every one it took back. Alone, it reads two, past the one it waits for. Kept to two, the last long piece of the 99th percentile per service
     /// over S1's last quarter of an hour (QP-6) at the S3 profile read its splits one round trip after another.
     /// </summary>
     [Fact]
@@ -73,8 +73,8 @@ public sealed class DegreeOfParallelismTests
         Report("one lane, two ahead of its own", alone, batches);
         Report("one lane, two ahead and fourteen of its pass's", peak, batches);
         Assert.True(batches > ReadAheadPool.Most, "the file must produce more batches than a scan reads ahead to be a test");
-        Assert.InRange(alone, 1, 2);
-        Assert.InRange(peak, 3, ReadAheadPool.Most);
+        Assert.InRange(alone, 1, 3);
+        Assert.InRange(peak, 4, ReadAheadPool.Most + 1);
     }
 
     [Theory]
