@@ -37,13 +37,30 @@ public sealed partial class SynopsisWeightTests
         int[] starts = [.. Enumerable.Range(0, Count + 1)];
         int[] granules = [.. Enumerable.Range(0, Count).Select(static v => v / 10)];
         byte[] region = ColumnLocate.ToBytes(Count / 10 * 16L, 16, new ArrayValues(values), starts, granules, most: 8);
-        _ = ColumnLocate.From(region);
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        ColumnLocate? locate = ColumnLocate.From(region);
-        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        (ColumnLocate? locate, long allocated) = LeastAllocated(() => ColumnLocate.From(region));
         Assert.NotNull(locate);
         Assert.InRange(locate.Bytes, region.Length + allocated - Aside, region.Length + allocated);
         Assert.True(locate.Bytes < 20 * Count, $"{locate.Bytes} bytes held of a region of {region.Length}");
+    }
+
+    /// <summary>
+    /// What <paramref name="read"/> gives, and the fewest bytes a call of it allocated. A block it borrows and gives back is
+    /// the process's: one another test took in between, or that a collection let go, is allocated again, 16 KiB that the
+    /// parsed index does not hold. That only ever adds.
+    /// </summary>
+    private static (T? Read, long Allocated) LeastAllocated<T>(Func<T?> read)
+        where T : class
+    {
+        T? made = null;
+        long least = long.MaxValue;
+        for (int call = 0; call < 8; call++)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            made = read();
+            least = Math.Min(least, GC.GetAllocatedBytesForCurrentThread() - before);
+        }
+
+        return (made, least);
     }
 
     /// <summary>The geometry of 40 chunks of 400 granules weighs its region and what reading it allocated, its starts among it.</summary>
@@ -54,10 +71,7 @@ public sealed partial class SynopsisWeightTests
             new byte[200],
             c % 4 == 0 ? [] : [new ChunkMark(1, [.. Enumerable.Range(0, 400).Select(static g => g * 1_000L)]), new ChunkMark(2, [.. Enumerable.Range(0, 400).Select(static g => g * 90L)])]))];
         byte[] region = new ColumnMarks(8_192, chunks).ToBytes();
-        _ = ColumnMarks.From(region);
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        ColumnMarks? marks = ColumnMarks.From(region);
-        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        (ColumnMarks? marks, long allocated) = LeastAllocated(() => ColumnMarks.From(region));
         Assert.NotNull(marks);
 
         // The list of a chunk's marks is copied out of the one the parse fills, a header a chunk that has some. An array is
