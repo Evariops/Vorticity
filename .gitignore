@@ -59,13 +59,14 @@ tests/**/golden/
 # ignoring the file it describes leaves a clone with a manifest pointing at nothing. The shredded
 # variants the reference wrote beside the test that reads them are a third: 18 files of 2 MB, a few
 # kilobytes each but chunks.parquet.vortex, 1.9 MB of chunks in the Parquet layout.
-# A fourth is the 12 KB file of an encoding the reference reads and no longer writes, which no
-# generated corpus can hold.
+# A fourth are the files of earlier releases that no generated corpus can hold, 28 KB: one of an
+# encoding the reference reads and no longer writes, one of zone maps it no longer writes so.
 *.vortex
 !tests/Vorticity.Conformance/corpus/**/*.vortex
 !tests/Vorticity.Conformance/forged/**/*.vortex
 !tests/Vorticity.Tests/Data/shredded-variants/*.vortex
 !tests/Vorticity.Tests/Data/retired-encodings/*.vortex
+!tests/Vorticity.Tests/Data/earlier-releases/*.vortex
 
 # ---- Fuzzing ----
 fuzz/artifacts/

@@ -132,6 +132,24 @@ public sealed class ZonedMetadataTests
         Assert.Equal(1, value.AggregateSpecCount);
     }
 
+    /// <summary>Tag 3 says whose rows the statistics describe beneath a nullable struct, and is absent from every file before 0.99.0.</summary>
+    [Fact]
+    public void LogicalStatsIsReadAndWrittenBack()
+    {
+        AggregateSpecList specs = new AggregateSpecList();
+        byte[] before = Zoned(1, 8192, Spec("vortex.null_count"u8, []));
+        Assert.False(ZonedMetadata.Read(before, specs).LogicalStats);
+        Assert.Equal(before, ZonedMetadata.Serialize(ZonedMetadata.Read(before, specs)));
+
+        byte[] after = [.. before, 0x18, 0x01];
+        ZonedMetadata value = ZonedMetadata.Read(after, specs);
+        Assert.True(value.LogicalStats);
+        Assert.Equal(8192u, value.ZoneLength);
+        Assert.Equal(1, value.AggregateSpecCount);
+        Assert.Equal(after, ZonedMetadata.Serialize(value));
+        Assert.Equal(after, ZonedMetadata.Serialize(ZonedMetadata.Create(8192, specs, logicalStats: true)));
+    }
+
     [Fact]
     public void ReadClearsTheSpecListFirst()
     {

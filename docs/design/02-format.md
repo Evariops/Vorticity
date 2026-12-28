@@ -274,12 +274,16 @@ table Layout {
 | `vortex.chunked` | row-wise partition | ≥ 1 | 0 | empty. Chunk offsets derive from the children's `row_count`s, whose sum must equal the parent's |
 | `vortex.struct` | one child per field (plus validity) | n fields | 0 | empty |
 | `vortex.dict` | dictionary shared with a child | codes + values | | `PType codes_ptype = 1; optional bool is_nullable_codes = 2; optional bool all_values_referenced = 3;` |
-| `vortex.zoned` | statistics zone map for pruning | data + stats table | | `[u8 version = 1] ++ proto { uint32 zone_len = 1; repeated AggregateSpec aggregate_specs = 2; }` |
+| `vortex.zoned` | statistics zone map for pruning | data + stats table | | `[u8 version = 1] ++ proto { uint32 zone_len = 1; repeated AggregateSpec aggregate_specs = 2; bool logical_stats = 3; }` |
 | `vortex.stats` | legacy ancestor of `zoned` | same | | must stay readable, and is read by the same machinery as `zoned` |
 
 Aggregates allowed in zone maps (core edition): `vortex.min`, `vortex.max`, `vortex.bounded_min`,
 `vortex.bounded_max`, `vortex.nan_count`, `vortex.null_count`. An unknown aggregate must not
 invalidate the file. It only disables the pruning that depends on it.
+
+`logical_stats` says that the statistics of a field beneath a nullable struct count the struct's absent
+rows as null. Without it they may describe what is stored there, and the map prunes nothing (see
+[the values a zone map describes](08-semantics.md#the-values-a-zone-map-describes)).
 
 ## 7. What the Rust writer produces
 

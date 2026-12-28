@@ -7,7 +7,8 @@ namespace Vorticity.Arrays.Metadata;
 
 /// <summary>
 /// <c>vortex.zoned</c> layout metadata: a version byte followed by
-/// <c>message ZonedMetadataProto { uint32 zone_len = 1; repeated AggregateSpecProto aggregate_specs = 2; }</c>.
+/// <c>message ZonedMetadataProto { uint32 zone_len = 1; repeated AggregateSpecProto aggregate_specs = 2;
+/// bool logical_stats = 3; }</c>.
 /// The payload is not a bare message, so a missing version byte, an unsupported version and an
 /// empty Protobuf tail are three distinct rejections.
 /// </summary>
@@ -26,11 +27,12 @@ internal readonly struct ZonedMetadata
 
     private readonly AggregateSpecList? _specs;
 
-    private ZonedMetadata(uint zoneLength, AggregateSpecList? specs, int specCount)
+    private ZonedMetadata(uint zoneLength, AggregateSpecList? specs, int specCount, bool logicalStats)
     {
         ZoneLength = zoneLength;
         _specs = specs;
         AggregateSpecCount = specCount;
+        LogicalStats = logicalStats;
     }
 
     /// <summary>
@@ -41,6 +43,13 @@ internal readonly struct ZonedMetadata
 
     /// <summary>Number of aggregate specs, i.e. the number of entries this read put in the list.</summary>
     public int AggregateSpecCount { get; }
+
+    /// <summary>
+    /// Whether the statistics of a field beneath a nullable struct count the struct's absent rows as null and leave out
+    /// what is stored there (tag 3). Absent, they describe the stored values, which is another column than a filter reads.
+    /// It says nothing of a field with no nullable struct above it, whose statistics are the same either way.
+    /// </summary>
+    public bool LogicalStats { get; }
 
     /// <summary>The list the specs were decoded into, or null for a default-constructed value.</summary>
     public AggregateSpecList? Specs => _specs;
@@ -82,6 +91,7 @@ internal readonly struct ZonedMetadata
 
         ProtoReader reader = new ProtoReader(tail);
         uint zoneLength = 0;
+        bool logicalStats = false;
         while (reader.TryReadTag(out int field, out ProtoWireType wire))
         {
             switch (field)
@@ -97,13 +107,16 @@ internal readonly struct ZonedMetadata
                     break;
                 }
 
+                case 3:
+                    logicalStats = MetadataProto.ReadBool(ref reader, wire, MessageName, "logical_stats");
+                    break;
                 default:
                     reader.SkipField(wire);
                     break;
             }
         }
 
-        return new ZonedMetadata(zoneLength, specs, specs.Count);
+        return new ZonedMetadata(zoneLength, specs, specs.Count, logicalStats);
     }
 
     /// <summary>Writes the Protobuf tail only: no version byte, no outer tag, no length prefix.</summary>
@@ -117,22 +130,19 @@ internal readonly struct ZonedMetadata
         writer.WriteUInt32(1, value.ZoneLength);
 
         int count = value.AggregateSpecCount;
-        if (count == 0)
-        {
-            return;
-        }
-
         AggregateSpecList? specs = value._specs;
-        if (specs is null || specs.Count < count)
+        if (count > 0 && (specs is null || specs.Count < count))
         {
             ThrowDetachedSpecs();
         }
 
         for (int i = 0; i < count; i++)
         {
-            AggregateSpec spec = new AggregateSpec(specs.GetIdUtf8(i), specs.GetOptions(i));
+            AggregateSpec spec = new AggregateSpec(specs!.GetIdUtf8(i), specs.GetOptions(i));
             AggregateSpec.Write(ref writer, 2, in spec);
         }
+
+        writer.WriteBool(3, value.LogicalStats);
     }
 
     /// <summary>
@@ -163,11 +173,12 @@ internal readonly struct ZonedMetadata
     /// <summary>Builds a value that writes <paramref name="specs"/> back out.</summary>
     /// <param name="zoneLength">Number of rows per zone.</param>
     /// <param name="specs">The aggregate specs to emit; the list is captured, not copied.</param>
+    /// <param name="logicalStats">Whether a field beneath a nullable struct is described as a filter reads it.</param>
     /// <exception cref="ArgumentNullException"><paramref name="specs"/> is null.</exception>
-    public static ZonedMetadata Create(uint zoneLength, AggregateSpecList specs)
+    public static ZonedMetadata Create(uint zoneLength, AggregateSpecList specs, bool logicalStats = false)
     {
         ArgumentNullException.ThrowIfNull(specs);
-        return new ZonedMetadata(zoneLength, specs, specs.Count);
+        return new ZonedMetadata(zoneLength, specs, specs.Count, logicalStats);
     }
 
     [DoesNotReturn]
