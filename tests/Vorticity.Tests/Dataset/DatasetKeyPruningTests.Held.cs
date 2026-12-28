@@ -109,9 +109,9 @@ public sealed partial class DatasetKeyPruningTests
 
     /// <summary>
     /// Objects whose sparse index lies past the tail an open reads, in a session with a disk cache and no segment cache: the
-    /// first read of each index asks the store; a second read on the handle, and one on a handle opened afterwards, ask it
-    /// nothing, the disk serving the table and the pages, and give the same keys. Nothing of an index stays in memory past
-    /// its read: a new question's pruning has kept nothing of any object.
+    /// first read of each index asks the store once, for its table and its pages together; a second read on the handle, and
+    /// one on a handle opened afterwards, ask it nothing, the disk serving the table and the pages, and give the same keys.
+    /// Nothing of an index stays in memory past its read: a new question's pruning has kept nothing of any object.
     /// </summary>
     [Fact]
     public async Task AnIndexIsReadAgainFromTheDiskCacheNotKeptInMemory()
@@ -181,7 +181,9 @@ public sealed partial class DatasetKeyPruningTests
                 })];
                 if (keysRead is null)
                 {
-                    Assert.True(store.Requests > 0, "the first read asked the store nothing");
+                    // Its table and its pages, which lie together, in one request.
+                    Assert.NotNull(contents.KeyPages);
+                    Assert.Equal(1, store.Requests);
                     keysRead = decoded;
                 }
                 else

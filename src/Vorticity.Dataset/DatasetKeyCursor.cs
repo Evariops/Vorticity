@@ -1829,7 +1829,7 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
         // On a tuple of the columns the rows run in, a seek bisects the object's granules by its sparse index rather than by
         // their rows: read through its open for the walk of the object, and given back with its cursor.
         Indexes.GranuleKeys? index = _key.InRowOrder && _key.IsComposite && !slot.Lease.IsCopy && slot.Entry.Contents is { KeyIndex: not null } contents
-            ? await VortexDataset.KeyIndexThroughAsync(slot.Lease.File, contents, cancellationToken).ConfigureAwait(false)
+            ? await VortexDataset.KeyIndexThroughAsync(slot.Lease.File, slot.Entry, contents, cancellationToken).ConfigureAwait(false)
             : null;
 
         // Every object is written in the layout key's order with null keys last, an append's as a merge's, so on that

@@ -4731,7 +4731,7 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
     }
 
     /// <summary>
-    /// The sparse index of the object <paramref name="entry"/> names, for one search, which disposes it: its table, then its
+    /// The sparse index of the object <paramref name="entry"/> names, for one search, which disposes it: its table and its
     /// pages in one request, some forty kilobytes for an object of a gibibyte. Read through <paramref name="opened"/>, the
     /// object's open, whose tail serves what it holds; with no open of the object otherwise. Nothing of it is kept past
     /// its dispose: its bytes stay where an index's regions stay, in the session's segment cache and disk cache. Null
@@ -4747,35 +4747,52 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
 
         if (opened is not null)
         {
-            return await KeysThroughAsync(opened, contents, table, cancellationToken).ConfigureAwait(false);
+            return await KeysThroughAsync(opened, entry, contents, table, cancellationToken).ConfigureAwait(false);
         }
 
         ISegmentReader source = await OpenFooterlessAsync(entry, contents, cancellationToken).ConfigureAwait(false);
         await using (source.ConfigureAwait(false))
         {
-            return await KeysThroughAsync(Footerless(source, entry, contents), contents, table, cancellationToken).ConfigureAwait(false);
+            return await KeysThroughAsync(Footerless(source, entry, contents), entry, contents, table, cancellationToken).ConfigureAwait(false);
         }
     }
 
     /// <summary>
-    /// The sparse index of the object whose open is <paramref name="opened"/>, read through it for one walk or search, which
-    /// disposes it; null when the object keeps none, or what was read does not decode.
+    /// The sparse index of the object <paramref name="entry"/> names, whose open is <paramref name="opened"/>, read through it
+    /// for one walk or search, which disposes it; null when the object keeps none, or what was read does not decode.
     /// </summary>
     internal static ValueTask<Indexes.GranuleKeys?> KeyIndexThroughAsync(
-        ISegmentReader opened, Indexes.ObjectContents contents, CancellationToken cancellationToken) =>
-        contents.KeyIndex is { } table ? KeysThroughAsync(opened, contents, table, cancellationToken) : default;
+        ISegmentReader opened, ObjectEntry entry, Indexes.ObjectContents contents, CancellationToken cancellationToken) =>
+        contents.KeyIndex is { } table ? KeysThroughAsync(opened, entry, contents, table, cancellationToken) : default;
 
     /// <summary>
     /// <see cref="KeyIndexAsync"/>'s reads through <paramref name="reader"/>: the table of <paramref name="contents"/>'s
-    /// sparse index, checked against its checksum, then its pages, which a search checks a page at a time as it reaches them.
+    /// sparse index, checked against its checksum, and its pages, which a search checks a page at a time as it reaches them.
+    /// The two are asked together, and lie together: one request, where the pages waited for the table to name them. Apart
+    /// when they lie in the tail the object's open reads, which is in hand.
     /// </summary>
     private static async ValueTask<Indexes.GranuleKeys?> KeysThroughAsync(
-        ISegmentReader reader, Indexes.ObjectContents contents, Indexes.IndexSegment table, CancellationToken cancellationToken)
+        ISegmentReader reader, ObjectEntry entry, Indexes.ObjectContents contents, Indexes.IndexSegment table, CancellationToken cancellationToken)
     {
-        Buffers.SegmentOwner? bytes = await reader.ReadAsync(SpecOf(table), cancellationToken).ConfigureAwait(false);
+        Buffers.SegmentOwner? bytes = null;
+        Buffers.SegmentOwner? pages = null;
         Indexes.GranuleKeys? keys = null;
         try
         {
+            if (contents.KeyPages is { } beside && !PathCosts.InOpen(entry, beside))
+            {
+                using SegmentRequestSet requests = new SegmentRequestSet(2);
+                int first = requests.Add(SpecOf(table));
+                int second = requests.Add(SpecOf(beside));
+                await reader.ReadManyAsync(requests, cancellationToken).ConfigureAwait(false);
+                bytes = new SliceSegmentOwner(requests.GetOwner(first), requests.GetBuffer(first));
+                pages = new SliceSegmentOwner(requests.GetOwner(second), requests.GetBuffer(second));
+            }
+            else
+            {
+                bytes = await reader.ReadAsync(SpecOf(table), cancellationToken).ConfigureAwait(false);
+            }
+
             if (!table.Holds(bytes.Buffer.Span) || Indexes.GranuleKeys.Over(bytes) is not { } read)
             {
                 return null;
@@ -4785,18 +4802,17 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
             bytes = null;
             if (keys.WantsPages)
             {
-                if (contents.KeyPages is not { } pages)
+                if (pages is null && contents.KeyPages is { } tail)
+                {
+                    pages = await reader.ReadAsync(SpecOf(tail), cancellationToken).ConfigureAwait(false);
+                }
+
+                if (pages is null || !keys.TakePages(pages))
                 {
                     return null;
                 }
 
-                bytes = await reader.ReadAsync(SpecOf(pages), cancellationToken).ConfigureAwait(false);
-                if (!keys.TakePages(bytes))
-                {
-                    return null;
-                }
-
-                bytes = null;
+                pages = null;
             }
 
             Indexes.GranuleKeys whole = keys;
@@ -4806,6 +4822,7 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
         finally
         {
             bytes?.Dispose();
+            pages?.Dispose();
             keys?.Dispose();
         }
 
