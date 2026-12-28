@@ -254,6 +254,10 @@ public sealed partial class StoreRowsTests
                 Assert.True(from % 4 == 1 || read[e] == from + 1);
             }
         }
+
+        // The spans above read the store's blocks, which go back to the pool once nothing holds the store.
+        store.Release();
+        GC.KeepAlive(built);
     }
 
     private static Validity Valid(CanonicalArena arena, DTypeArena types, int count, Func<int, bool> valid)
