@@ -110,6 +110,35 @@ public sealed class StorageAndZonesTests
         }
     }
 
+    // Windows says that a zone changes its offset at 23:59:59.999, Haiti's among them: a millisecond before the second a year's
+    // changes are kept at.
+    [Fact]
+    public void AnOffsetThatChangesWithinASecondIsTheZonesToo()
+    {
+        TimeZoneInfo.TransitionTime Midnight(int month, int day) =>
+            TimeZoneInfo.TransitionTime.CreateFixedDateRule(new DateTime(1, 1, 1, 23, 59, 59, 999), month, day);
+        TimeZoneInfo zone = TimeZoneInfo.CreateCustomTimeZone("Within a second", TimeSpan.FromHours(-5), "Within a second", "Winter", "Summer",
+            [TimeZoneInfo.AdjustmentRule.CreateAdjustmentRule(DateTime.MinValue.Date, DateTime.MaxValue.Date, TimeSpan.FromHours(1), Midnight(4, 2), Midnight(10, 29))]);
+        VortexType type = VortexType.Timestamp(TimeUnit.Microseconds, "UTC");
+        Temporal.Zoneds column = Temporal.Zoneds.Of(type, zone);
+        for (int year = 1980; year < 2040; year++)
+        {
+            foreach ((int month, int day) in ((int, int)[])[(4, 2), (10, 28)])
+            {
+                long from = new DateTime(year, month, day, 0, 0, 0, DateTimeKind.Utc).Ticks;
+                long change = Change(zone, from, from + (TimeSpan.TicksPerDay * 3));
+                Assert.NotEqual(0, change % TimeSpan.TicksPerSecond);
+                long second = change - (change % TimeSpan.TicksPerSecond);
+                foreach (long ticks in (long[])[second - 10, second, change - 10, change, change + 10, second + TimeSpan.TicksPerSecond, change - 10, second])
+                {
+                    Assert.True(TemporalUnits.TryZoned(ticks, zone, out DateTimeOffset expected));
+                    DateTimeOffset read = column.Convert((ticks - DateTime.UnixEpoch.Ticks) / TimeSpan.TicksPerMicrosecond, 0);
+                    Assert.True(expected.EqualsExact(read), $"{read:O} for {expected:O}");
+                }
+            }
+        }
+    }
+
     /// <summary>The first tick in (<paramref name="from"/>, <paramref name="to"/>] whose offset is that of <paramref name="to"/>.</summary>
     private static long Change(TimeZoneInfo zone, long from, long to)
     {

@@ -1191,6 +1191,9 @@ internal sealed class ZoneOffsets
         return (cursor.Offsets![at], starts[at], at + 1 < starts.Length ? starts[at + 1] : cursor.Until);
     }
 
+    /// <summary>The offset the zone itself gives at <paramref name="utcTicks"/>.</summary>
+    internal TimeSpan At(long utcTicks) => _zone.GetUtcOffset(new DateTime(utcTicks, DateTimeKind.Utc));
+
     private long OffsetSeconds(long utc, ref ZoneCursor cursor)
     {
         int at = Interval(utc, ref cursor);
