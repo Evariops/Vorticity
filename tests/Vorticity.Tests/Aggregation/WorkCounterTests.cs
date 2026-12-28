@@ -32,7 +32,7 @@ public sealed partial class WorkCounterTests
         "count and sum by 10^3 values: result 1501672601, rows 300000, lanes 1, lane groups 1000, arrays 3 of 36824 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, peak 1310720 B",
         "count and sum by 10^5 values: result 1501672601, rows 300000, lanes 1, lane groups 95013, arrays 23 of 5666188 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, peak 5158348 B",
         "count and sum by 10^6 values: result 1501672601, rows 300000, lanes 1, lane groups 259343, arrays 36 of 12566576 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, peak 12566640 B",
-        "count and sum by an ordered key: result 1501672601, rows 300000, lanes 1, lane groups 1, arrays 52 of 3720572 B, copied 0 B, blocks 4/0/0, merge 0 parts 0 entries, peak 3606448 B",
+        "count and sum by an ordered key: result 1501672601, rows 300000, lanes 1, lane groups 1, arrays 15 of 2097200 B, copied 0 B, blocks 4/0/0, merge 0 parts 0 entries, peak 2883696 B",
         "count and sum by a strided long: result 1501672601, rows 300000, lanes 1, lane groups 259147, arrays 79 of 27797228 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, peak 18729564 B",
         "count and sum by 10^6 values, the core: result 1501672601, rows 300000, lanes 1, lane groups 37176, arrays 73 of 18380564 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, core: flushes 2 of 267855, bypassed 0, applied 267855 made 259343",
         "distinct count by 10^5 values: result 299955, rows 300000, lanes 1, lane groups 95013, arrays 71 of 14789712 B, copied 2098432 B, blocks 0/0/4, merge 0 parts 0 entries, peak 10469376 B",
@@ -41,7 +41,7 @@ public sealed partial class WorkCounterTests
         "count by a text and an int: result 200000, rows 200000, lanes 1, lane groups 196058, arrays 83 of 15470272 B, copied 2882240 B, blocks 0/0/0, merge 0 parts 0 entries, peak 11147216 B",
         "count by a name, each once then all again: result 200000, rows 200000, lanes 1, lane groups 100000, arrays 71 of 11901980 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, peak 7947288 B",
         $"least and greatest text by 10^3 values: result 56000, rows 200000, lanes 1, lane groups 1000, arrays 22 of {(Environment.Is64BitProcess ? 172032 : 172000)} B, copied 0 B, blocks 0/0/13, merge 0 parts 0 entries, peak 1310720 B",
-        "distinct users by day: result 299552, rows 300000, lanes 1, lane groups 1, arrays 370 of 2940732 B, copied 0 B, blocks 4/0/0, merge 0 parts 0 entries, peak 2621440 B",
+        "distinct users by day: result 299552, rows 300000, lanes 1, lane groups 1, arrays 364 of 2938560 B, copied 0 B, blocks 4/0/0, merge 0 parts 0 entries, peak 2621440 B",
     ];
 
     [Fact]

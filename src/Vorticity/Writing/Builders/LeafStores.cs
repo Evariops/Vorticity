@@ -88,6 +88,14 @@ internal sealed unsafe class FixedStore : ColumnStore
 
     internal override long CommittedBytes => ((long)Committed * Width) + ValidityBytes(Committed);
 
+    internal override void EnsureRoom(int rows)
+    {
+        if (_capacity - Count < rows)
+        {
+            GrowTo((long)Count + rows);
+        }
+    }
+
     /// <summary>A span of exactly <paramref name="sizeHint"/> values past the last, or of every value the buffer holds when it is 0.</summary>
     internal Span<T> GetSpan<T>(int sizeHint)
         where T : unmanaged
@@ -290,6 +298,8 @@ internal sealed unsafe class BoolStore : ColumnStore
 
     internal override long CommittedBytes => ((Committed + 7L) >> 3) + ValidityBytes(Committed);
 
+    internal override void EnsureRoom(int rows) => GrowTo((long)Count + rows);
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void Append(bool value)
     {
@@ -425,9 +435,9 @@ internal sealed unsafe class BoolStore : ColumnStore
         base.Release();
     }
 
-    private void GrowTo(int bits)
+    private void GrowTo(long bits)
     {
-        long bytes = (bits + 7L) >> 3;
+        long bytes = (bits + 7) >> 3;
         if (bytes > _capacityBytes)
         {
             Grow(Account, ref _owner, ref _bits, ref _capacityBytes, (Count + 7L) >> 3, bytes);
@@ -466,6 +476,9 @@ internal sealed unsafe class VarBinStore : ColumnStore
 
     internal override long CommittedBytes => ((long)Committed * ViewSize) + _dataCommitted + ValidityBytes(Committed);
 
+    /// <remarks>Room for the views alone: how many bytes the values hold past them is not known.</remarks>
+    internal override void EnsureRoom(int rows) => GrowViews(rows);
+
     internal void Append(ReadOnlySpan<byte> value)
     {
         if (IsUtf8 && !Utf8.IsValid(value))
@@ -488,12 +501,7 @@ internal sealed unsafe class VarBinStore : ColumnStore
     /// </summary>
     internal Span<byte> InlineViews(int count)
     {
-        if (_capacity - Count < count)
-        {
-            Grow(Account, ref _viewsOwner, ref _views, ref _viewBytes, (long)Count * ViewSize, ((long)Count + count) * ViewSize);
-            _capacity = _viewBytes / ViewSize;
-        }
-
+        GrowViews(count);
         return new Span<byte>(_views + ((long)Count * ViewSize), count * ViewSize);
     }
 
@@ -613,6 +621,13 @@ internal sealed unsafe class VarBinStore : ColumnStore
     internal void Append(ReadOnlySpan<char> text)
     {
         EnsureData((text.Length + 1) * 3);
+        if (text.Length is >= ShortAscii.Least and <= ShortAscii.Most
+            && ShortAscii.TryWrite(ref MemoryMarshal.GetReference(text), text.Length, ref _data[_dataLength]))
+        {
+            CommitInPlace(text.Length);
+            return;
+        }
+
         Span<byte> into = new Span<byte>(_data + _dataLength, _dataCapacity - _dataLength);
         Utf8.FromUtf16(text, into, out _, out int written);
         CommitInPlace(written);
@@ -824,7 +839,15 @@ internal sealed unsafe class VarBinStore : ColumnStore
     {
         if (Count == _capacity)
         {
-            Grow(Account, ref _viewsOwner, ref _views, ref _viewBytes, (long)Count * ViewSize, ((long)Count + 1) * ViewSize);
+            GrowViews(1);
+        }
+    }
+
+    private void GrowViews(int count)
+    {
+        if (_capacity - Count < count)
+        {
+            Grow(Account, ref _viewsOwner, ref _views, ref _viewBytes, (long)Count * ViewSize, ((long)Count + count) * ViewSize);
             _capacity = _viewBytes / ViewSize;
         }
     }

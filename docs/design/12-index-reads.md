@@ -146,8 +146,18 @@ all.
 `RankAsync(k)` is the number of entries with a key `< k`, `SeekRankAsync(i)` positions on the entry
 of rank `i`, and `CountAtKeyAsync()` is the number of entries that share the current key. All three
 are exact on the two sources with rows, and refused on the others. A sorted array is its own
-counter: rank is the sum over runs of each run's lower bound, in `O(r log n)`, and select is a binary
-search over positions with a rank computed at each probe, in `O(r log² n)`.
+counter: rank is the sum over runs of each run's lower bound, in `O(r log n)`, and select narrows the
+entries of every run at once: a round takes one of them, bounds it in each run, and rules out those on
+the wrong side of its rank, in `O(log n)` rounds. The first rounds take the entry where the rank would
+fall were the runs spread alike, which over runs that interleave is the segment that holds it.
+
+Where a read is a round trip, the runs are probed together, then put on their entries together: a
+seek waits for one segment, not for one a run.
+
+A walk there reads ahead of its place as many bytes as it has read since its seek, 4 MiB at most: the
+zones a sorted column comes to next, or the runs' next segments in the order the merge steps into them.
+A walk of `n` segments waits for `O(log n)` round trips, up to that bound, and one that stops has read at
+most twice what it walked.
 
 ### 3.6 Composite keys
 
@@ -185,6 +195,12 @@ tiers per block:
 | full-block proof | the zone maps prove every non-null row of the block matches, and its null count is known | the zone maps, already read |
 | count-only decode | the block is decoded, the filter evaluated, and its true rows counted | one decode, no gather, no batch |
 
+The ranks an exact cover takes are bounds, each in the one zone or segment that holds it. Over an object
+store the bounds of all of the filter's keys are placed first, in the zone map or the fences, and what
+they lie in is read together, 16 MiB of it at a time, a long run's fence pages before: an `IN` of 64
+values waits two round trips, the zone map's and the zones', not one a value. A bound its zones or fences
+tell by themselves, a key between two of them or past the last, reads nothing.
+
 The full-block proof is the dual of pruning, with the asymmetry reversed: it only proves when the
 statistics point the safe way. For `x ≥ v`, a block matches whole when its stated minimum is `≥ v`,
 and an `Inexact` minimum still proves it. For `x = v`, only when the minimum and maximum are both `v`
@@ -202,7 +218,8 @@ These return the smallest and largest non-null value of a column among the scan'
 filter's IEEE order, so a NaN is never an extreme, as in the statistics. They try, in order, the file
 statistic when the scan covers the whole file and the statistic is `Exact`, then the zone maps, where
 an `Exact` bound answers a split and an `Inexact` one is a candidate decoded best bound first (usually
-just once), and otherwise a decode of the live blocks with a running extreme, one split at a time.
+just once), and otherwise a decode of the live blocks with a running extreme, one split at a time. A
+text column in a dictionary is not decoded for it: each value the rows name is compared once.
 
 ### 4.4 Distinct keys
 
@@ -254,9 +271,15 @@ that the zone maps' null counts prune. A consumer that stops early acts as a `LI
 past it are never read. A degree of parallelism applies within a window, whose splits are
 independent, while the windows stay in order.
 
+The rows of a sorted column already lie in its order, so its walk needs windows only to stop cheaply. It
+takes eight of them, then reads the rows left as a scan in file order does, on every lane and ahead of
+its consumer, from the last split when the order descends. Its memory is then such a scan's. A scan
+that starts from the last split reads that one alone for its first batch, then two, then four, since a
+read of the latest rows often stops at once.
+
 What it costs should be read before using it. A window of `W` entries touches as many splits as its
 rows are scattered over. On a sorted column, the rows of consecutive keys are consecutive, so the
-walk is a plain scan. On sorted runs over a column uncorrelated with file order, a window can touch
+walk costs a plain scan. On sorted runs over a column uncorrelated with file order, a window can touch
 one split per row, and a scattered take costs what it costs. Reading 64 rows of an uncorrelated
 column in key order takes about what Rust's reader takes for 64 rows scattered the same way whose
 positions it is given, a take over 64 splits: 0.9 of its time on the x64 machine, both sides reading

@@ -219,6 +219,31 @@ public sealed class DatasetVerifyTests
         }
     }
 
+    // Objects checked in turn each waited for the store as many times as they have parts: they are checked side by side, and
+    // what is wrong with them named in their order all the same, however late the first one's bytes come.
+    [Fact]
+    public async Task ObjectsAreCheckedSideBySideAndNamedInTheirOrder()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (MemoryObjectStore store, VortexDataset dataset) = await BuildAsync(indexed: false);
+        await using (store)
+        await using (dataset)
+        {
+            List<ObjectEntry> entries = await EntriesAsync(dataset);
+            string[] torn = [entries[1].Key, entries[3].Key, entries[6].Key];
+            foreach (string key in torn)
+            {
+                await FlipAsync(store, key, 0.25);
+            }
+
+            InFlightStore counted = new InFlightStore(store);
+            await using VortexDataset reader = await VortexDataset.OpenAsync(counted, Options(), ct);
+            DatasetVerification verified = await reader.VerifyAsync(cancellationToken: ct);
+            Assert.True(counted.MostInFlight >= 4, $"{counted.MostInFlight} reads of data objects in flight at most");
+            Assert.Equal(torn, verified.Problems.Select(problem => torn.Single(key => problem.Contains(key, StringComparison.Ordinal))));
+        }
+    }
+
     // ------------------------------------------------------------------------------ the tear
 
     /// <summary>

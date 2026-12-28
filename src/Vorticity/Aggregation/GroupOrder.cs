@@ -96,6 +96,12 @@ internal abstract class ColumnOrder
     internal virtual long? KeyAt(int position) => null;
 
     /// <summary>
+    /// Keeps in place, in their order, those of <paramref name="groups"/>, one a position, whose key (<see cref="KeyAt"/>) is
+    /// <paramref name="edge"/> at most; how many. All of them where the order holds no key.
+    /// </summary>
+    internal virtual int Reaching(long edge, Span<int> groups) => groups.Length;
+
+    /// <summary>
     /// Writes into <paramref name="into"/> a key of 64 bits for each position from 0 to its length, whose unsigned order is
     /// this order's, its direction folded in, and its nulls too unless <see cref="KeysLeaveNulls"/>; false, when the order
     /// gives none, which a sort of its positions then compares (<see cref="GroupSort.TrySortByKeys"/>).
@@ -836,6 +842,21 @@ internal static class ValuesOrder
         protected override int CompareValues(int a, int b) => keys[a].CompareTo(keys[b]);
 
         internal override long? KeyAt(int position) => Present(position) ? keys[position] : null;
+
+        internal override int Reaching(long edge, Span<int> groups)
+        {
+            ReadOnlySpan<long> held = keys.AsSpan(0, groups.Length);
+            int kept = 0;
+            for (int i = 0; i < groups.Length; i++)
+            {
+                if (held[i] <= edge && Present(i))
+                {
+                    groups[kept++] = groups[i];
+                }
+            }
+
+            return kept;
+        }
 
         /// <summary>A long has no key past every value for its null.</summary>
         internal override bool KeysLeaveNulls => !_whole;

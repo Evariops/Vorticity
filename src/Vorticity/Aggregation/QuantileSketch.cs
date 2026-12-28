@@ -36,6 +36,12 @@ namespace Vorticity.Aggregating;
 /// question's sketches find again, and gives them back when its slot lets it go (<see cref="Release"/>): a quantile
 /// asked again allocates nothing, where 600 services' sketches took 11.1 MB a question.
 /// </para>
+/// <para>
+/// A group by meets the values of its groups in no order, a value here and one there (<see cref="Wait(double)"/>): each
+/// group's wait as their buckets, four bytes each, and are counted together once they weigh what a window over them would.
+/// Counted as they came, each value went to a window of its own, in no cache, and each lane held a window a group for the
+/// few values it met of it: a percentile by a thousand groups took longer at 16 lanes than at one.
+/// </para>
 /// </remarks>
 internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
 {
@@ -55,8 +61,31 @@ internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
     /// <summary>The bytes a bucket of a store's map takes: its entry, and its share of the map's buckets.</summary>
     private const int WideEntryBytes = 32;
 
+    /// <summary>The buckets that wait in the sketch itself, for which it takes no block.</summary>
+    private const int FewWaiting = 8;
+
+    /// <summary>The buckets that wait whatever they span: as many weigh half of the least window.</summary>
+    private const int LeastWaiting = 64;
+
+    /// <summary>The most buckets that wait, 8 KiB of them, however wide a window they would take.</summary>
+    private const int MostWaiting = 2048;
+
+    /// <summary>The buckets put in order for a quantile of those that wait; more are counted.</summary>
+    private const int SortedWaiting = 64;
+
+    /// <summary>The span of buckets counted on the stack, 8 KiB of counts of <see cref="MostWaiting"/> at most each.</summary>
+    private const int CountedSpan = 4096;
+
     private readonly int _shift;
     private TableArrays? _account;
+
+    // The buckets of the values that wait to be counted in the stores, in the order they came: a positive value's index, and
+    // a negative one's complement, so that their order is that of the values. The first few in the sketch itself: a lane that
+    // meets fifty thousand groups a few times each took as many blocks from the pool, half its time waiting for its lock.
+    private Few _few;
+    private ScratchBlock<int> _waiting;
+    private int _waits;
+    private int _room = FewWaiting;
     private Store _positive;
     private Store _negative;
 
@@ -89,7 +118,7 @@ internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
     internal long Zeros { get; private set; }
 
     /// <summary>The bytes the sketch holds in its arrays, which grow as it meets buckets.</summary>
-    public long Bytes => _positive.Bytes + _negative.Bytes;
+    public long Bytes => _positive.Bytes + _negative.Bytes + ((long)_waiting.Length * sizeof(int));
 
     /// <summary>The fewest mantissa bits whose buckets answer within <paramref name="relativeError"/>: <c>2^-k / (2 + 2^-k)</c> at most.</summary>
     /// <exception cref="ArgumentOutOfRangeException">The error is not in (0, 1).</exception>
@@ -137,6 +166,217 @@ internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
 
         Zeros += count;
         return 0;
+    }
+
+    /// <summary>
+    /// Counts <paramref name="value"/> once, as <see cref="Add(double)"/> does, its bucket left to wait with the ones before
+    /// it, and returns the bytes the sketch grew by: for values that come one here and one there, a group by's.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal long Wait(double value)
+    {
+        int index;
+        if (value > 0)
+        {
+            index = Index(value);
+        }
+        else if (value < 0)
+        {
+            index = ~Index(-value);
+        }
+        else
+        {
+            long zero = value == 0 ? 1 : 0;
+            Count += zero;
+            Zeros += zero;
+            return 0;
+        }
+
+        Count++;
+        long grown = _waits < _room ? 0 : MakeRoom();
+        if (_waiting.IsDefault)
+        {
+            _few[_waits++] = index;
+        }
+        else
+        {
+            _waiting[_waits++] = index;
+        }
+
+        return grown;
+    }
+
+    /// <summary>The first buckets that wait, in the sketch.</summary>
+    [InlineArray(FewWaiting)]
+    private struct Few
+    {
+        private int _bucket;
+    }
+
+    /// <summary>The buckets that wait, and the room for more.</summary>
+    private Span<int> Room => _waiting.IsDefault ? _few : _waiting.AsSpan();
+
+    /// <summary>
+    /// Room for one more bucket to wait, and the bytes the sketch grew by: twice the room, while the buckets weigh less than
+    /// the window they would be counted in; or the same, once they are counted in the stores.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private long MakeRoom()
+    {
+        long before = Bytes;
+        int length = _room;
+        if (length < LeastWaiting || (length < MostWaiting && _positive.IsEmpty && _negative.IsEmpty && 2L * length * sizeof(int) <= WindowBytes(Room)))
+        {
+            // From the sketch to a block four times as long, then twice.
+            ScratchBlock<int> held = _waiting;
+            ScratchBlock<int> longer = Store.Take<int>(_account, held.IsDefault ? 4 * length : 2 * length);
+            Room[.._waits].CopyTo(longer);
+            Store.Give(_account, held);
+            _waiting = longer;
+            _room = longer.Length;
+        }
+        else
+        {
+            Settle();
+        }
+
+        return Bytes - before;
+    }
+
+    /// <summary>The bytes of the window <paramref name="buckets"/> would be counted in, those of one sign; of the widest for both.</summary>
+    private static long WindowBytes(ReadOnlySpan<int> buckets)
+    {
+        (int least, int greatest) = Extent(buckets);
+        long span = least < 0 && greatest >= 0 ? MaxWindow : (long)greatest - least + 1;
+        return Math.Min(span, MaxWindow) * sizeof(long);
+    }
+
+    /// <summary>The least and the greatest of <paramref name="buckets"/>, one at least.</summary>
+    private static (int Least, int Greatest) Extent(ReadOnlySpan<int> buckets)
+    {
+        int least = buckets[0];
+        int greatest = least;
+        int i = 0;
+        if (Vector256.IsHardwareAccelerated && buckets.Length >= Vector256<int>.Count)
+        {
+            ref int first = ref MemoryMarshal.GetReference(buckets);
+            Vector256<int> low = Vector256.Create(least);
+            Vector256<int> high = low;
+            for (; i <= buckets.Length - Vector256<int>.Count; i += Vector256<int>.Count)
+            {
+                Vector256<int> eight = Vector256.LoadUnsafe(ref first, (nuint)i);
+                low = Vector256.Min(low, eight);
+                high = Vector256.Max(high, eight);
+            }
+
+            for (int lane = 0; lane < Vector256<int>.Count; lane++)
+            {
+                least = Math.Min(least, low[lane]);
+                greatest = Math.Max(greatest, high[lane]);
+            }
+        }
+
+        for (; i < buckets.Length; i++)
+        {
+            least = Math.Min(least, buckets[i]);
+            greatest = Math.Max(greatest, buckets[i]);
+        }
+
+        return (least, greatest);
+    }
+
+    /// <summary>Counts the buckets that wait in the stores, whose arrays grow to hold them.</summary>
+    private void Settle()
+    {
+        Span<int> waiting = Room[.._waits];
+        (int least, int greatest) = Extent(waiting);
+        if (least >= 0)
+        {
+            _positive.AddEach(waiting, least, greatest, _account);
+            _waits = 0;
+            return;
+        }
+
+        int negative = SignsApart(waiting);
+        Span<int> negatives = waiting[..negative];
+        for (int i = 0; i < negatives.Length; i++)
+        {
+            negatives[i] = ~negatives[i];
+        }
+
+        (least, greatest) = Extent(negatives);
+        _negative.AddEach(negatives, least, greatest, _account);
+        if (negative < waiting.Length)
+        {
+            (least, greatest) = Extent(waiting[negative..]);
+            _positive.AddEach(waiting[negative..], least, greatest, _account);
+        }
+
+        _waits = 0;
+    }
+
+    /// <summary>
+    /// The buckets of the negative values put before the others', and how many they are: each swapped with the first of the
+    /// others, with no branch on a sign nothing foretells.
+    /// </summary>
+    private static int SignsApart(Span<int> waiting)
+    {
+        int negative = 0;
+        for (int i = 0; i < waiting.Length; i++)
+        {
+            int bucket = waiting[i];
+            waiting[i] = waiting[negative];
+            waiting[negative] = bucket;
+            negative += (int)((uint)bucket >> 31);
+        }
+
+        return negative;
+    }
+
+    /// <summary>
+    /// The buckets of one sign that hold values and their counts, ascending: the store's, and those that wait, which stay as
+    /// they are but for their order. No array is taken: a table is written to the scratch when its query is refused memory.
+    /// </summary>
+    private List<(int Index, long Count)> Entries(bool negative)
+    {
+        List<(int Index, long Count)> held = negative ? _negative.Entries() : _positive.Entries();
+        Span<int> waiting = Room[.._waits];
+        waiting.Sort();
+        int split = FirstPositive(waiting);
+        waiting = negative ? waiting[..split] : waiting[split..];
+        if (waiting.IsEmpty)
+        {
+            return held;
+        }
+
+        List<(int Index, long Count)> all = new List<(int Index, long Count)>(held.Count + waiting.Length);
+        int next = 0;
+        for (int i = 0; i < waiting.Length;)
+        {
+            // The complements of the negative values' buckets ascend from the last.
+            int bucket = negative ? ~waiting[^(i + 1)] : waiting[i];
+            long count = 0;
+            while (i < waiting.Length && (negative ? ~waiting[^(i + 1)] : waiting[i]) == bucket)
+            {
+                count++;
+                i++;
+            }
+
+            while (next < held.Count && held[next].Index < bucket)
+            {
+                all.Add(held[next++]);
+            }
+
+            if (next < held.Count && held[next].Index == bucket)
+            {
+                count += held[next++].Count;
+            }
+
+            all.Add((bucket, count));
+        }
+
+        all.AddRange(CollectionsMarshal.AsSpan(held)[next..]);
+        return all;
     }
 
     /// <summary>
@@ -269,6 +509,10 @@ internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
         Zeros = 0;
         _positive.Release(_account);
         _negative.Release(_account);
+        Store.Give(_account, _waiting);
+        _waiting = default;
+        _waits = 0;
+        _room = FewWaiting;
     }
 
     /// <summary>
@@ -278,7 +522,7 @@ internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
     /// </summary>
     internal bool TryRehome(TableArrays? account)
     {
-        if (!_positive.Uncounted || !_negative.Uncounted)
+        if (!_positive.Uncounted || !_negative.Uncounted || (long)_waiting.Length * sizeof(int) >= TableArrays.LeastCounted)
         {
             return false;
         }
@@ -292,6 +536,7 @@ internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
     {
         Count = 0;
         Zeros = 0;
+        _waits = 0;
         _positive.Clear();
         _negative.Clear();
     }
@@ -309,12 +554,24 @@ internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
         Zeros += other.Zeros;
         other._positive.AddTo(ref _positive, _account);
         other._negative.AddTo(ref _negative, _account);
+        for (ReadOnlySpan<int> theirs = other.Room[..other._waits]; !theirs.IsEmpty;)
+        {
+            if (_waits == _room)
+            {
+                MakeRoom();
+            }
+
+            int taken = Math.Min(theirs.Length, _room - _waits);
+            theirs[..taken].CopyTo(Room[_waits..]);
+            _waits += taken;
+            theirs = theirs[taken..];
+        }
     }
 
     /// <summary>The buckets that hold values, in ascending order of value, and the zeros among them.</summary>
     internal IEnumerable<(double Lower, double Upper, long Count)> Buckets()
     {
-        List<(int Index, long Count)> negative = _negative.Entries();
+        List<(int Index, long Count)> negative = Entries(negative: true);
         for (int i = negative.Count - 1; i >= 0; i--)
         {
             (double lower, double upper) = BoundsOf(negative[i].Index);
@@ -326,7 +583,7 @@ internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
             yield return (0, 0, Zeros);
         }
 
-        foreach ((int index, long count) in _positive.Entries())
+        foreach ((int index, long count) in Entries(negative: false))
         {
             (double lower, double upper) = BoundsOf(index);
             yield return (lower, upper, count);
@@ -346,6 +603,11 @@ internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
         }
 
         double rank = q * (Count - 1);
+        if (_waits > 0)
+        {
+            return Waiting(rank);
+        }
+
         long below = 0;
         if (_negative.Find(descending: true, rank, ref below) is int negative)
         {
@@ -370,6 +632,195 @@ internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
         return new Distribution(this).Quantile(q);
     }
 
+    /// <summary>
+    /// The value at <paramref name="rank"/>, in the values' order, of a sketch some of whose buckets wait: those a window
+    /// holds are counted in it, and the others, in order, lie before it or past it. No array is taken.
+    /// </summary>
+    private double Waiting(double rank)
+    {
+        if (!_negative.IsWindowOrEmpty || !_positive.IsWindowOrEmpty)
+        {
+            // Beside sorted buckets or a map of them, the buckets of both walked together.
+            double last = 0;
+            long passed = 0;
+            foreach ((double lower, double upper, long count) in Buckets())
+            {
+                last = Estimate(lower, upper);
+                passed += count;
+                if (passed > rank)
+                {
+                    break;
+                }
+            }
+
+            return last;
+        }
+
+        CountHeld();
+        Span<int> waiting = Room[.._waits];
+        int split;
+        if (waiting.Length > SortedWaiting && _negative.IsEmpty && _positive.IsEmpty)
+        {
+            long at = (long)rank;
+            split = SignsApart(waiting);
+            return at < split ? Of(InOrder(waiting[..split], (int)at))
+                : at < split + Zeros ? 0
+                : Of(InOrder(waiting[split..], (int)Math.Min(at - split - Zeros, waiting.Length - split - 1)));
+        }
+
+        waiting.Sort();
+        split = FirstPositive(waiting);
+        Span<int> negative = waiting[..split];
+        Span<int> positive = waiting[split..];
+        long below = 0;
+
+        // The negative values by descending index: past their window, in it, before it; the zeros; the positive ones, by
+        // ascending index.
+        bool windowed = _negative.Dense(out _, out int low);
+        int before = windowed ? Before(negative, ~low) : 0;
+        if (Lies(negative[..before], rank, ref below, out int bucket))
+        {
+            return Of(bucket);
+        }
+
+        if (windowed && _negative.Find(descending: true, rank, ref below) is int counted)
+        {
+            return Of(~counted);
+        }
+
+        if (Lies(negative[before..], rank, ref below, out bucket))
+        {
+            return Of(bucket);
+        }
+
+        below += Zeros;
+        if (Zeros > 0 && below > rank)
+        {
+            return 0;
+        }
+
+        windowed = _positive.Dense(out _, out low);
+        before = windowed ? Before(positive, low) : 0;
+        if (Lies(positive[..before], rank, ref below, out bucket))
+        {
+            return Of(bucket);
+        }
+
+        if (windowed && _positive.Find(descending: false, rank, ref below) is int found)
+        {
+            return Of(found);
+        }
+
+        Lies(positive[before..], rank, ref below, out bucket);
+        return Of(bucket);
+    }
+
+    /// <summary>
+    /// The bucket that lies <paramref name="at"/> others past the least of <paramref name="buckets"/>, one of a sign: found by
+    /// their counts where they span few enough for the stack, which takes a third of the time of putting them in order.
+    /// </summary>
+    private static int InOrder(Span<int> buckets, int at)
+    {
+        (int least, int greatest) = Extent(buckets);
+        long span = (long)greatest - least + 1;
+        if (span > CountedSpan)
+        {
+            buckets.Sort();
+            return buckets[at];
+        }
+
+        Span<ushort> counts = stackalloc ushort[CountedSpan];
+        counts = counts[..(int)span];
+        counts.Clear();
+        foreach (int bucket in buckets)
+        {
+            counts[bucket - least]++;
+        }
+
+        int offset = 0;
+        for (int below = counts[0]; below <= at; below += counts[offset])
+        {
+            offset++;
+        }
+
+        return least + offset;
+    }
+
+    /// <summary>What a bucket that waits answers with: a positive value's index, or a negative one's complement.</summary>
+    private double Of(int bucket)
+    {
+        (double lower, double upper) = BoundsOf(bucket >= 0 ? bucket : ~bucket);
+        return bucket >= 0 ? Estimate(lower, upper) : Estimate(-upper, -lower);
+    }
+
+    /// <summary>Whether <paramref name="rank"/> lies in <paramref name="buckets"/>, a value each in order, past the values <paramref name="below"/>: the bucket it lies at, or their count added.</summary>
+    private static bool Lies(ReadOnlySpan<int> buckets, double rank, ref long below, out int bucket)
+    {
+        if (below + buckets.Length > rank)
+        {
+            bucket = buckets[(int)((long)rank - below)];
+            return true;
+        }
+
+        below += buckets.Length;
+        bucket = buckets.IsEmpty ? 0 : buckets[^1];
+        return false;
+    }
+
+    /// <summary>How many of <paramref name="buckets"/>, ascending, lie before <paramref name="bound"/>.</summary>
+    private static int Before(ReadOnlySpan<int> buckets, int bound)
+    {
+        int low = 0;
+        int high = buckets.Length;
+        while (low < high)
+        {
+            int middle = (low + high) >> 1;
+            if (buckets[middle] < bound)
+            {
+                low = middle + 1;
+            }
+            else
+            {
+                high = middle;
+            }
+        }
+
+        return low;
+    }
+
+    /// <summary>Where the positive values' buckets start among <paramref name="waiting"/>, ascending.</summary>
+    private static int FirstPositive(ReadOnlySpan<int> waiting) => Before(waiting, 0);
+
+    /// <summary>Counts, of the buckets that wait, those a window holds; the others wait on.</summary>
+    private void CountHeld()
+    {
+        bool positive = _positive.Dense(out Span<long> above, out int firstAbove);
+        bool negative = _negative.Dense(out Span<long> under, out int firstUnder);
+        if (!positive && !negative)
+        {
+            return;
+        }
+
+        Span<int> waiting = Room[.._waits];
+        int kept = 0;
+        for (int i = 0; i < waiting.Length; i++)
+        {
+            int bucket = waiting[i];
+            Span<long> window = bucket >= 0 ? above : under;
+            int at = bucket >= 0 ? bucket - firstAbove : ~bucket - firstUnder;
+            if ((uint)at < (uint)window.Length)
+            {
+                window[at]++;
+            }
+            else
+            {
+                waiting[kept++] = bucket;
+            }
+        }
+
+        _waits = kept;
+    }
+
     /// <summary>The value a bucket answers with: <c>2LU / (L + U)</c>, as close relatively to either end; 0 for the zeros.</summary>
     internal static double Estimate(double lower, double upper)
     {
@@ -391,9 +842,9 @@ internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
     {
         word(Count);
         word(Zeros);
-        foreach (Store store in (Store[])[_negative, _positive])
+        for (int side = 0; side < 2; side++)
         {
-            List<(int Index, long Count)> entries = store.Entries();
+            List<(int Index, long Count)> entries = Entries(negative: side == 0);
             word(entries.Count);
             foreach ((int index, long count) in entries)
             {
@@ -414,6 +865,13 @@ internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
         int at = Varint(head, (ulong)Bits);
         at += Varint(head[at..], (ulong)Zeros);
         into.Advance(at);
+        if (_waits > 0)
+        {
+            Store.Encode(Entries(negative: true), into);
+            Store.Encode(Entries(negative: false), into);
+            return;
+        }
+
         _negative.Encode(into);
         _positive.Encode(into);
     }
@@ -620,6 +1078,9 @@ internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
         /// <summary>Whether the store holds no bucket and no window or map: a sparse one, empty, perhaps with its blocks.</summary>
         internal readonly bool IsEmpty => _sparse == 0 && _window.IsDefault && _wide is null;
 
+        /// <summary>Whether the store is a dense window, or holds no bucket.</summary>
+        internal readonly bool IsWindowOrEmpty => !_window.IsDefault || (_sparse == 0 && _wide is null);
+
         /// <summary>Whether the store is a dense window, and its counts and the index of its first, which a run of adds reads in place.</summary>
         internal readonly bool Dense(out Span<long> window, out int low)
         {
@@ -690,6 +1151,50 @@ internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
             _counts[insert] = count;
             _sparse++;
             return grown;
+        }
+
+        /// <summary>
+        /// Counts each of <paramref name="indices"/> once, all of them within [<paramref name="low"/>, <paramref name="high"/>]:
+        /// more than a sparse store holds in a window, which takes the length they need at once.
+        /// </summary>
+        internal void AddEach(ReadOnlySpan<int> indices, int low, int high, TableArrays? account)
+        {
+            if (_wide is null && _window.IsDefault && (indices.Length > SparseLimit || _sparse == SparseLimit))
+            {
+                int first = _sparse == 0 ? low : Math.Min(low, _keys[0]);
+                long span = (long)(_sparse == 0 ? high : Math.Max(high, _keys[_sparse - 1])) - first + 1;
+                if (span <= MaxWindow)
+                {
+                    Densify(first, (int)span, account);
+                }
+            }
+
+            if (!_window.IsDefault && low < _low)
+            {
+                Widen(low, account);
+            }
+
+            if (!_window.IsDefault && high >= _low + _window.Length)
+            {
+                Widen(high, account);
+            }
+
+            if (_window.IsDefault)
+            {
+                foreach (int index in indices)
+                {
+                    Add(index, 1, account);
+                }
+
+                return;
+            }
+
+            Span<long> window = _window;
+            int origin = _low;
+            foreach (int index in indices)
+            {
+                window[index - origin]++;
+            }
         }
 
         /// <summary>Forgets every count and gives its arrays back to <paramref name="account"/>, when they came from one.</summary>
@@ -884,25 +1389,29 @@ internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
             _low = source._low;
         }
 
+        /// <summary>The buckets of <paramref name="sorted"/>, ascending, as <see cref="QuantileSketch.Encode"/> writes them.</summary>
+        internal static void Encode(List<(int Index, long Count)> sorted, IBufferWriter<byte> into)
+        {
+            Span<byte> count = into.GetSpan(MaxVarint);
+            into.Advance(Varint(count, (ulong)sorted.Count));
+            int last = 0;
+            foreach ((int index, long held) in sorted)
+            {
+                Span<byte> entry = into.GetSpan(2 * MaxVarint);
+                int at = Varint(entry, (ulong)(index - last));
+                at += Varint(entry[at..], (ulong)held);
+                into.Advance(at);
+                last = index;
+            }
+        }
+
         /// <summary>The buckets that hold values, as <see cref="QuantileSketch.Encode"/> writes them: their count, then each one's gap and count.</summary>
         internal readonly void Encode(IBufferWriter<byte> into)
         {
             // A map's buckets, put in order first.
             if (_wide is not null)
             {
-                List<(int Index, long Count)> sorted = Entries();
-                Span<byte> count = into.GetSpan(MaxVarint);
-                into.Advance(Varint(count, (ulong)sorted.Count));
-                int last = 0;
-                foreach ((int index, long held) in sorted)
-                {
-                    Span<byte> entry = into.GetSpan(2 * MaxVarint);
-                    int at = Varint(entry, (ulong)(index - last));
-                    at += Varint(entry[at..], (ulong)held);
-                    into.Advance(at);
-                    last = index;
-                }
-
+                Encode(Entries(), into);
                 return;
             }
 
@@ -939,7 +1448,6 @@ internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
             }
         }
 
-        /// <summary>The indices that hold values and their counts, ascending.</summary>
         /// <summary>
         /// The index of the first bucket, in ascending order of index or descending, at which the counts added to
         /// <paramref name="below"/> pass <paramref name="rank"/>; null when none does, every count added.
@@ -991,6 +1499,7 @@ internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
             return null;
         }
 
+        /// <summary>The indices that hold values and their counts, ascending.</summary>
         internal readonly List<(int Index, long Count)> Entries()
         {
             List<(int Index, long Count)> entries = [];
@@ -1050,16 +1559,28 @@ internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
             }
             else
             {
-                ScratchBlock<long> window = Take<long>(account, (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max((int)span, SparseLimit * 2)));
-                for (int i = 0; i < _sparse; i++)
-                {
-                    window[_keys[i] - low] = _counts[i];
-                }
-
-                _window = window;
-                _low = low;
+                Densify(low, (int)span, account);
+                return;
             }
 
+            Give(account, _keys);
+            Give(account, _counts);
+            _keys = default;
+            _counts = default;
+            _sparse = 0;
+        }
+
+        /// <summary>Leaves the sorted indices for a dense window of <paramref name="span"/> buckets at least from <paramref name="low"/> on, which holds them.</summary>
+        private void Densify(int low, int span, TableArrays? account)
+        {
+            ScratchBlock<long> window = Take<long>(account, (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(span, SparseLimit * 2)));
+            for (int i = 0; i < _sparse; i++)
+            {
+                window[_keys[i] - low] = _counts[i];
+            }
+
+            _window = window;
+            _low = low;
             Give(account, _keys);
             Give(account, _counts);
             _keys = default;
@@ -1109,12 +1630,12 @@ internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
         /// given, made at its size otherwise, as a sketch with no account's arrays were, which its answers may keep; held
         /// whole.
         /// </summary>
-        private static ScratchBlock<T> Take<T>(TableArrays? account, int length)
+        internal static ScratchBlock<T> Take<T>(TableArrays? account, int length)
             where T : unmanaged =>
             ScratchBlock<T>.Whole(account is null ? Blocks.Allocate<T>(length) : account.Rent<T>(length, zeroed: true));
 
         /// <summary>Gives <paramref name="block"/> back to <paramref name="account"/>, when both are: a sketch with no account leaves its blocks to the collector.</summary>
-        private static void Give<T>(TableArrays? account, ScratchBlock<T> block)
+        internal static void Give<T>(TableArrays? account, ScratchBlock<T> block)
             where T : unmanaged
         {
             if (account is not null && !block.IsDefault)
@@ -1124,7 +1645,7 @@ internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
         }
 
         /// <summary><paramref name="block"/> grown to <paramref name="length"/> elements, a power of two, those it held copied.</summary>
-        private static void Grow<T>(TableArrays? account, ref ScratchBlock<T> block, int length)
+        internal static void Grow<T>(TableArrays? account, ref ScratchBlock<T> block, int length)
             where T : unmanaged
         {
             ScratchBlock<T> grown = Take<T>(account, length);

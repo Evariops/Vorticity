@@ -30,6 +30,8 @@ Vorticity.Tests.Aggregation.GrowthTests
 Vorticity.Tests.Aggregation.IndexedSumTests
 Vorticity.Tests.Aggregation.MaskedAccumulateTests
 Vorticity.Tests.Aggregation.PackedTableRowsTests
+Vorticity.Tests.Aggregation.RankedCodesTests
+Vorticity.Tests.Aggregation.SortedGroupKeysTests
 Vorticity.Tests.Aggregation.SumKernelsTests
 Vorticity.Tests.Aggregation.WidenedSumTests
 Vorticity.Tests.Api.SinkContractTests
@@ -46,4 +48,5 @@ Vorticity.Tests.Writing.DateTimePartsPlanTests
 Vorticity.Tests.Writing.DistinctTableTests
 Vorticity.Tests.Writing.InlineViewTests
 Vorticity.Tests.Writing.PlanSeedTests
+Vorticity.Tests.Writing.RecordRowsTests
 Vorticity.Tests.Writing.ZstdFramesTests

@@ -30,6 +30,12 @@ internal interface ISortedEntries : IAsyncDisposable
     /// <summary>Makes the entries read through what the scan that walks them holds; nothing to share for some.</summary>
     void Share(Scanning.ScanSegments held, Arrays.RetainedChunks retained);
 
+    /// <summary>Whether <see cref="PrepareAsync"/> has reads to join (<see cref="KeySource.Prepares"/>).</summary>
+    bool Prepares => false;
+
+    /// <summary>Reads together what the bounds of the first of <paramref name="keys"/> read (<see cref="KeySource.PrepareAsync"/>).</summary>
+    ValueTask<int> PrepareAsync(ReadOnlyMemory<FilterLiteral> keys, long budget, CancellationToken cancellationToken) => new ValueTask<int>(keys.Length);
+
     /// <summary>Decodes the part holding <paramref name="entry"/>, unless it already is; allocates nothing when it is.</summary>
     ValueTask EnsureEntryAsync(long entry, CancellationToken cancellationToken);
 

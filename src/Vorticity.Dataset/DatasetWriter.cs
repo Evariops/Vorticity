@@ -181,18 +181,7 @@ public sealed class DatasetWriter
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        ColumnsBuilder<TRecord> builder = Builder<TRecord>();
-        int before = builder.Store.Rows;
-        try
-        {
-            TRecord.WriteRows(builder, rows);
-        }
-        catch
-        {
-            builder.Store.Truncate(before);
-            throw;
-        }
-
+        RecordRows.Append(Builder<TRecord>(), rows);
         return AcceptAsync(cancellationToken);
     }
 
@@ -244,7 +233,7 @@ public sealed class DatasetWriter
                     continue;
                 }
 
-                Append(builder, staged.AsSpan(0, count));
+                RecordRows.Append(builder, staged.AsSpan(0, count));
                 appended += count;
                 count = 0;
                 if (appended < block)
@@ -260,7 +249,7 @@ public sealed class DatasetWriter
 
             if (count > 0)
             {
-                Append(builder, staged.AsSpan(0, count));
+                RecordRows.Append(builder, staged.AsSpan(0, count));
                 appended += count;
             }
 
@@ -285,22 +274,6 @@ public sealed class DatasetWriter
 
     /// <summary>The rows a stream gathers before it appends them to the builder, a column at a time.</summary>
     private const int StreamedRows = 256;
-
-    /// <summary>Appends <paramref name="rows"/> to <paramref name="builder"/>, whose rows are as they were when it throws.</summary>
-    private static void Append<TRecord>(ColumnsBuilder<TRecord> builder, ReadOnlySpan<TRecord> rows)
-        where TRecord : IVortexRecord<TRecord>
-    {
-        int before = builder.Store.Rows;
-        try
-        {
-            TRecord.WriteRows(builder, rows);
-        }
-        catch
-        {
-            builder.Store.Truncate(before);
-            throw;
-        }
-    }
 
     /// <summary>Takes a batch of a scan typed by <typeparamref name="TRecord"/>, whose members cover every column.</summary>
     /// <typeparam name="TRecord">The record the scan is typed by.</typeparam>

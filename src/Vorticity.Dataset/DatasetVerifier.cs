@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Globalization;
 using System.IO.Hashing;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity;
@@ -60,11 +61,18 @@ public sealed record DatasetVerification
 /// Checks a version against everything its references and entries promise, offline. Every page is
 /// read from its stored copy and never from the copy a header inlines, so that a torn stored page
 /// hiding under a sound inlined twin is found; each problem is reported rather than thrown, so one
-/// torn page stops only the walk below it.
+/// torn page stops only the walk below it. What waits for the store is asked for side by side, and what each check found
+/// reported in the order of what was checked.
 /// </summary>
 internal static class DatasetVerifier
 {
     private const int HashChunk = 1 << 20;
+
+    /// <summary>The objects checked side by side, each read whole: a request waits for the store far more than its hash takes.</summary>
+    private const int ObjectsAtOnce = 8;
+
+    /// <summary>The pages, and the lengths of objects, asked for side by side.</summary>
+    private const int SmallReadsAtOnce = 32;
 
     /// <summary>
     /// Verifies one version, whole or against one already verified: what the two share by reference
@@ -162,6 +170,27 @@ internal static class DatasetVerifier
 
         internal long Unhashed { get; private set; }
 
+        /// <summary>
+        /// Checks items <c>[0, count)</c>, <paramref name="atOnce"/> side by side at most, and adds what each found to the
+        /// report, in their order.
+        /// </summary>
+        private async ValueTask EachAsync(int count, int atOnce, Func<int, Found, ValueTask> check)
+        {
+            Found[] found = new Found[count];
+            await Execution.Waits.ForAsync(
+                count,
+                atOnce,
+                (at, token) => check(at, found[at] = new Found(token)),
+                cancellationToken).ConfigureAwait(false);
+            foreach (Found one in found)
+            {
+                Problems.AddRange(one.Problems);
+                _commits.UnionWith(one.Commits);
+                Fragments += one.Fragments;
+                Unhashed += one.Unhashed;
+            }
+        }
+
         internal void CheckInlined(CommitHeader header)
         {
             foreach (CommitLevel level in header.Levels)
@@ -181,26 +210,28 @@ internal static class DatasetVerifier
         /// preamble: a reader reads the pages there without asking, and a wrong one would make every
         /// such page unreadable through this version while each verified whole.
         /// </summary>
-        internal async ValueTask CheckStartsAsync(CommitHeader header)
+        internal ValueTask CheckStartsAsync(CommitHeader header)
         {
-            foreach (PagesStart start in header.Starts)
+            PagesStart[] starts = [.. header.Starts];
+            return EachAsync(starts.Length, SmallReadsAtOnce, async (at, found) =>
             {
+                PagesStart start = starts[at];
                 long actual;
                 try
                 {
-                    actual = await CommitObject.PagesStartAsync(store, CommitKey.For(start.Version), cancellationToken).ConfigureAwait(false);
+                    actual = await CommitObject.PagesStartAsync(store, CommitKey.For(start.Version), found.Token).ConfigureAwait(false);
                 }
                 catch (Exception unreadable) when (unreadable is CommitFormatException or ObjectNotFoundException)
                 {
-                    Problems.Add(Invariant($"the header says where version {start.Version}'s pages start, and that version does not say: {unreadable.Message}"));
-                    continue;
+                    found.Problems.Add(Invariant($"the header says where version {start.Version}'s pages start, and that version does not say: {unreadable.Message}"));
+                    return;
                 }
 
                 if (actual != start.Offset)
                 {
-                    Problems.Add(Invariant($"the header says version {start.Version}'s pages start at {start.Offset}, and they start at {actual}"));
+                    found.Problems.Add(Invariant($"the header says version {start.Version}'s pages start at {start.Offset}, and they start at {actual}"));
                 }
-            }
+            });
         }
 
         /// <summary>
@@ -226,40 +257,39 @@ internal static class DatasetVerifier
 
                 HashSet<PageReference> nextOurs = [];
                 HashSet<PageReference> nextTheirs = [];
-                foreach (PageReference reference in ours)
+                foreach (ReadOnlyMemory<byte> page in await ReadAsync([.. ours.Where(reference => !theirs.Contains(reference) && _checked.Add(reference))], height).ConfigureAwait(false))
                 {
-                    if (theirs.Contains(reference) || !_checked.Add(reference))
+                    if (!page.IsEmpty)
                     {
-                        continue;
-                    }
-
-                    ReadOnlyMemory<byte>? page = await ReadAsync(reference, height).ConfigureAwait(false);
-                    if (page is { } bytes)
-                    {
-                        Expand(bytes, height, nextOurs, _entries, null);
+                        Expand(page, height, nextOurs, _entries, null);
                     }
                 }
 
-                foreach (PageReference reference in theirs)
+                // The older version was verified before: its pages are read only to learn which
+                // entries it vouched for, and one that fails to read vouches for nothing.
+                PageReference[] vouching = [.. theirs.Where(reference => !ours.Contains(reference))];
+                ReadOnlyMemory<byte>[] older = new ReadOnlyMemory<byte>[vouching.Length];
+                await Execution.Waits.ForAsync(
+                    older.Length,
+                    SmallReadsAtOnce,
+                    async (at, token) =>
+                    {
+                        try
+                        {
+                            older[at] = await _pages.ReadPageAsync(vouching[at], token).ConfigureAwait(false);
+                        }
+                        catch (Exception unreadable) when (unreadable is TornCommitException or ObjectNotFoundException)
+                        {
+                            older[at] = default;
+                        }
+                    },
+                    cancellationToken).ConfigureAwait(false);
+                foreach (ReadOnlyMemory<byte> page in older)
                 {
-                    if (ours.Contains(reference))
+                    if (!page.IsEmpty)
                     {
-                        continue;
+                        Expand(page, height, nextTheirs, null, _vouched);
                     }
-
-                    // The older version was verified before: its pages are read only to learn which
-                    // entries it vouched for, and one that fails to read vouches for nothing.
-                    ReadOnlyMemory<byte> bytes;
-                    try
-                    {
-                        bytes = await _pages.ReadPageAsync(reference, cancellationToken).ConfigureAwait(false);
-                    }
-                    catch (Exception unreadable) when (unreadable is TornCommitException or ObjectNotFoundException)
-                    {
-                        continue;
-                    }
-
-                    Expand(bytes, height, nextTheirs, null, _vouched);
                 }
 
                 ours = nextOurs;
@@ -293,26 +323,32 @@ internal static class DatasetVerifier
             }
         }
 
-        private async ValueTask<ReadOnlyMemory<byte>?> ReadAsync(PageReference reference, int height)
+        /// <summary>The pages <paramref name="references"/> name, in their order, read side by side; one that does not hold is empty, and a problem.</summary>
+        private async ValueTask<ReadOnlyMemory<byte>[]> ReadAsync(PageReference[] references, int height)
         {
-            _commits.Add(reference.Version);
-            try
+            ReadOnlyMemory<byte>[] pages = new ReadOnlyMemory<byte>[references.Length];
+            await EachAsync(references.Length, SmallReadsAtOnce, async (at, found) =>
             {
-                ReadOnlyMemory<byte> page = await _pages.ReadPageAsync(reference, cancellationToken).ConfigureAwait(false);
-                if (height > 1 ? TreePage.KindOf(page.Span) != TreePageKind.Internal : TreePage.KindOf(page.Span) != TreePageKind.Leaf)
+                PageReference reference = references[at];
+                found.Commits.Add(reference.Version);
+                try
                 {
-                    Problems.Add(Invariant($"the page of version {reference.Version} at {reference.Offset} is not the kind its height needs"));
-                    return null;
-                }
+                    ReadOnlyMemory<byte> page = await _pages.ReadPageAsync(reference, found.Token).ConfigureAwait(false);
+                    if (height > 1 ? TreePage.KindOf(page.Span) != TreePageKind.Internal : TreePage.KindOf(page.Span) != TreePageKind.Leaf)
+                    {
+                        found.Problems.Add(Invariant($"the page of version {reference.Version} at {reference.Offset} is not the kind its height needs"));
+                        return;
+                    }
 
-                Pages++;
-                return page;
-            }
-            catch (Exception unreadable) when (unreadable is TornCommitException or ObjectNotFoundException or ArgumentOutOfRangeException)
-            {
-                Problems.Add(Invariant($"the page of version {reference.Version} at {reference.Offset}+{reference.Length}: {(unreadable is TornCommitException { InnerException: { } cause } ? cause : unreadable).Message}"));
-                return null;
-            }
+                    pages[at] = page;
+                }
+                catch (Exception unreadable) when (unreadable is TornCommitException or ObjectNotFoundException or ArgumentOutOfRangeException)
+                {
+                    found.Problems.Add(Invariant($"the page of version {reference.Version} at {reference.Offset}+{reference.Length}: {(unreadable is TornCommitException { InnerException: { } cause } ? cause : unreadable).Message}"));
+                }
+            }).ConfigureAwait(false);
+            Pages += pages.Count(static page => !page.IsEmpty);
+            return pages;
         }
 
         /// <summary>
@@ -329,105 +365,101 @@ internal static class DatasetVerifier
                 return;
             }
 
-            List<(PageReference Reference, int Height)> pages = [(tree.Root, tree.Depth)];
-            while (pages.Count > 0)
+            PageReference[] references = [tree.Root];
+            for (int height = tree.Depth; height >= 1; height--)
             {
-                (PageReference reference, int height) = pages[^1];
-                pages.RemoveAt(pages.Count - 1);
-                if (!_checked.Add(reference) || await ReadAsync(reference, height).ConfigureAwait(false) is not { } page)
+                List<PageReference> below = [];
+                foreach (ReadOnlyMemory<byte> page in await ReadAsync([.. references.Where(_checked.Add)], height).ConfigureAwait(false))
                 {
-                    continue;
-                }
-
-                if (height > 1)
-                {
-                    foreach (InternalEntry child in TreePage.ReadInternal(page))
+                    if (page.IsEmpty)
                     {
-                        pages.Add((child.Child, height - 1));
+                        continue;
                     }
 
-                    continue;
+                    if (height > 1)
+                    {
+                        below.AddRange(TreePage.ReadInternal(page).Select(static child => child.Child));
+                        continue;
+                    }
+
+                    (string Key, long Bytes)[] objects = [.. TreePage.ReadLeaf(page).Select(named)];
+                    Objects += objects.Length;
+                    await EachAsync(objects.Length, SmallReadsAtOnce, async (at, found) =>
+                    {
+                        (string key, long bytes) = objects[at];
+                        ObjectHead? head = await store.HeadAsync(key, found.Token).ConfigureAwait(false);
+                        if (head is not { } held)
+                        {
+                            found.Problems.Add($"the {kind} '{key}' is not in the store");
+                        }
+                        else if (held.Length != bytes)
+                        {
+                            found.Problems.Add(Invariant($"the {kind} '{key}' holds {held.Length} bytes, and its entry says {bytes}"));
+                        }
+                    }).ConfigureAwait(false);
                 }
 
-                foreach (TreeEntry leaf in TreePage.ReadLeaf(page))
-                {
-                    (string key, long bytes) = named(leaf);
-                    Objects++;
-                    ObjectHead? head = await store.HeadAsync(key, cancellationToken).ConfigureAwait(false);
-                    if (head is not { } found)
-                    {
-                        Problems.Add($"the {kind} '{key}' is not in the store");
-                    }
-                    else if (found.Length != bytes)
-                    {
-                        Problems.Add(Invariant($"the {kind} '{key}' holds {found.Length} bytes, and its entry says {bytes}"));
-                    }
-                }
+                references = [.. below];
             }
         }
 
-        internal async ValueTask CheckEntriesAsync()
+        internal ValueTask CheckEntriesAsync()
         {
-            foreach (ObjectEntry entry in _entries)
-            {
-                if (!_vouched.Contains(XxHash128.HashToUInt128(entry.ToBytes())))
-                {
-                    await CheckObjectAsync(entry).ConfigureAwait(false);
-                }
-            }
+            ObjectEntry[] entries = [.. _entries.Where(entry => !_vouched.Contains(XxHash128.HashToUInt128(entry.ToBytes())))];
+            Objects += entries.Length;
+            return EachAsync(entries.Length, ObjectsAtOnce, (at, found) => CheckObjectAsync(entries[at], found));
         }
 
-        private async ValueTask CheckObjectAsync(ObjectEntry entry)
+        private async ValueTask CheckObjectAsync(ObjectEntry entry, Found found)
         {
-            Objects++;
-            ObjectHead? head = await store.HeadAsync(entry.Key, cancellationToken).ConfigureAwait(false);
-            if (head is not { } found)
+            ObjectHead? head = await store.HeadAsync(entry.Key, found.Token).ConfigureAwait(false);
+            if (head is not { } held)
             {
-                Problems.Add($"'{entry.Key}' is not in the store");
+                found.Problems.Add($"'{entry.Key}' is not in the store");
                 return;
             }
 
-            if (found.Length != entry.Bytes)
+            if (held.Length != entry.Bytes)
             {
-                Problems.Add(Invariant($"'{entry.Key}' is {found.Length} bytes and its entry says {entry.Bytes}"));
+                found.Problems.Add(Invariant($"'{entry.Key}' is {held.Length} bytes and its entry says {entry.Bytes}"));
                 return;
             }
 
             // A sealed object's envelope first: its frames all authenticate as its plaintext is hashed,
             // and its two descriptors are the same bytes.
             if (store is SealedObjectStore { Seals: true } sealedStore
-                && await sealedStore.CheckEnvelopeAsync(entry.Key, cancellationToken).ConfigureAwait(false) is { } envelope)
+                && await sealedStore.CheckEnvelopeAsync(entry.Key, found.Token).ConfigureAwait(false) is { } envelope)
             {
-                Problems.Add(envelope);
+                found.Problems.Add(envelope);
                 return;
             }
 
             if (entry.Hash == UInt128.Zero)
             {
-                Unhashed++;
+                found.Unhashed++;
             }
-            else if (await HashAsync(entry, found.Length).ConfigureAwait(false) is { } hash && hash != entry.Hash)
+            else if (await HashAsync(entry, held.Length, found).ConfigureAwait(false) is { } hash && hash != entry.Hash)
             {
-                Problems.Add(Invariant($"'{entry.Key}' hashes to {hash:x32} and its entry says {entry.Hash:x32}"));
+                found.Problems.Add(Invariant($"'{entry.Key}' hashes to {hash:x32} and its entry says {entry.Hash:x32}"));
             }
 
             List<ReadOnlyMemory<byte>> fragments = [];
             foreach (PageReference reference in entry.Fragments)
             {
-                Fragments++;
-                _commits.Add(reference.Version);
+                found.Fragments++;
+                found.Commits.Add(reference.Version);
                 try
                 {
                     fragments.AddRange(FragmentBundle.Unpack(
-                        await _pages.ReadFragmentAsync(reference, cancellationToken).ConfigureAwait(false)));
+                        await _pages.ReadFragmentAsync(reference, found.Token).ConfigureAwait(false)));
                 }
                 catch (Exception unreadable) when (unreadable is CommitFormatException or ObjectNotFoundException or ArgumentOutOfRangeException)
                 {
-                    Problems.Add(Invariant($"'{entry.Key}': the fragment in version {reference.Version} at {reference.Offset}+{reference.Length}: {unreadable.Message}"));
+                    found.Problems.Add(Invariant($"'{entry.Key}': the fragment in version {reference.Version} at {reference.Offset}+{reference.Length}: {unreadable.Message}"));
                 }
             }
 
-            await CheckFileAsync(entry, fragments).ConfigureAwait(false);
+            await CheckFileAsync(entry, fragments, found).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -435,19 +467,19 @@ internal static class DatasetVerifier
         /// from the file and counted again: a question subtracts them from the object's own counts, and counts of other
         /// rows would answer it wrongly where its rows answer it rightly.
         /// </summary>
-        private async ValueTask CheckNegativesAsync(ObjectEntry entry, VortexFile file)
+        private async ValueTask CheckNegativesAsync(ObjectEntry entry, VortexFile file, Found found)
         {
-            _commits.Add(entry.NegativesAt.Version);
+            found.Commits.Add(entry.NegativesAt.Version);
             DeletedCounts stored;
             DeletionVector deletions;
             try
             {
-                stored = (await entry.NegativesAsync(_pages, cancellationToken).ConfigureAwait(false))!;
+                stored = (await entry.NegativesAsync(_pages, found.Token).ConfigureAwait(false))!;
                 deletions = entry.Deletions;
             }
             catch (CommitFormatException malformed)
             {
-                Problems.Add($"'{entry.Key}': its counts of deleted rows are not counts of them: {malformed.Message}");
+                found.Problems.Add($"'{entry.Key}': its counts of deleted rows are not counts of them: {malformed.Message}");
                 return;
             }
             catch (InvalidOperationException)
@@ -457,34 +489,34 @@ internal static class DatasetVerifier
             }
             catch (Exception unreadable) when (unreadable is TornCommitException or ObjectNotFoundException or ArgumentOutOfRangeException)
             {
-                Problems.Add(Invariant($"'{entry.Key}': its counts of deleted rows in version {entry.NegativesAt.Version} at {entry.NegativesAt.Offset}+{entry.NegativesAt.Length}: {(unreadable is TornCommitException { InnerException: { } cause } ? cause : unreadable).Message}"));
+                found.Problems.Add(Invariant($"'{entry.Key}': its counts of deleted rows in version {entry.NegativesAt.Version} at {entry.NegativesAt.Offset}+{entry.NegativesAt.Length}: {(unreadable is TornCommitException { InnerException: { } cause } ? cause : unreadable).Message}"));
                 return;
             }
 
             DeletedCounts.Builder counted = new DeletedCounts.Builder(file.DType, stored.Columns);
             await foreach (RecordBatch batch in file.ScanBuilder().WithCompaction(false).WithEncodings(false).Take(deletions.Rows()).ExecuteAsync()
-                .WithCancellation(cancellationToken).ConfigureAwait(false))
+                .WithCancellation(found.Token).ConfigureAwait(false))
             {
                 counted.Add(batch);
             }
 
             if (stored.Differs(counted.Finish()) is { } difference)
             {
-                Problems.Add($"'{entry.Key}': its counts of deleted rows are not those of the rows it deletes: {difference}");
+                found.Problems.Add($"'{entry.Key}': its counts of deleted rows are not those of the rows it deletes: {difference}");
             }
         }
 
-        private async ValueTask CheckFileAsync(ObjectEntry entry, List<ReadOnlyMemory<byte>> fragments)
+        private async ValueTask CheckFileAsync(ObjectEntry entry, List<ReadOnlyMemory<byte>> fragments, Found found)
         {
             VortexOpenOptions options = ObjectCache.OpenOptionsOf(entry, fragments);
             ISegmentReader source;
             try
             {
-                source = await SealedObjectStore.OpenDataAsync(store, entry.Key, entry.Uid, entry.Bytes, cancellationToken).ConfigureAwait(false);
+                source = await SealedObjectStore.OpenDataAsync(store, entry.Key, entry.Uid, entry.Bytes, found.Token).ConfigureAwait(false);
             }
             catch (Exception unreadable) when (unreadable is VortexFormatException or VortexEncryptionException)
             {
-                Problems.Add($"'{entry.Key}' does not open: {unreadable.Message}");
+                found.Problems.Add($"'{entry.Key}' does not open: {unreadable.Message}");
                 return;
             }
 
@@ -493,11 +525,11 @@ internal static class DatasetVerifier
                 VortexFile file;
                 try
                 {
-                    file = await VortexFile.OpenAsync(source, options, cancellationToken).ConfigureAwait(false);
+                    file = await VortexFile.OpenAsync(source, options, found.Token).ConfigureAwait(false);
                 }
                 catch (Exception unreadable) when (unreadable is VortexFormatException or VortexEncryptionException)
                 {
-                    Problems.Add($"'{entry.Key}' does not open: {unreadable.Message}");
+                    found.Problems.Add($"'{entry.Key}' does not open: {unreadable.Message}");
                     return;
                 }
 
@@ -506,7 +538,7 @@ internal static class DatasetVerifier
                     // The file holds its deleted rows too, which the entry counts apart.
                     if (file.RowCount != entry.PhysicalRows)
                     {
-                        Problems.Add(entry.HasDeletions
+                        found.Problems.Add(entry.HasDeletions
                             ? Invariant($"'{entry.Key}' holds {file.RowCount} rows and its entry says {entry.Rows} and {entry.DeletedRows} deleted")
                             : Invariant($"'{entry.Key}' holds {file.RowCount} rows and its entry says {entry.Rows}"));
                     }
@@ -517,50 +549,50 @@ internal static class DatasetVerifier
                     {
                         if (entry.VectorAt.Exists)
                         {
-                            _commits.Add(entry.VectorAt.Version);
+                            found.Commits.Add(entry.VectorAt.Version);
                         }
 
                         try
                         {
-                            await entry.ResolveAsync(_pages, cancellationToken).ConfigureAwait(false);
+                            await entry.ResolveAsync(_pages, found.Token).ConfigureAwait(false);
                             _ = entry.Deletions;
                         }
                         catch (CommitFormatException malformed)
                         {
-                            Problems.Add($"'{entry.Key}': its deleted rows are not a vector of its own rows: {malformed.Message}");
+                            found.Problems.Add($"'{entry.Key}': its deleted rows are not a vector of its own rows: {malformed.Message}");
                         }
                         catch (Exception unreadable) when (unreadable is TornCommitException or ObjectNotFoundException or ArgumentOutOfRangeException)
                         {
-                            Problems.Add(Invariant($"'{entry.Key}': its vector in version {entry.VectorAt.Version} at {entry.VectorAt.Offset}+{entry.VectorAt.Length}: {(unreadable is TornCommitException { InnerException: { } cause } ? cause : unreadable).Message}"));
+                            found.Problems.Add(Invariant($"'{entry.Key}': its vector in version {entry.VectorAt.Version} at {entry.VectorAt.Offset}+{entry.VectorAt.Length}: {(unreadable is TornCommitException { InnerException: { } cause } ? cause : unreadable).Message}"));
                         }
 
                         if (entry.HasNegatives)
                         {
-                            await CheckNegativesAsync(entry, file).ConfigureAwait(false);
+                            await CheckNegativesAsync(entry, file, found).ConfigureAwait(false);
                         }
                     }
 
                     if (entry.Uid != UInt128.Zero && VortexDataset.Identity(file) != entry.Uid)
                     {
-                        Problems.Add($"'{entry.Key}' is not the object its entry names: another identity");
+                        found.Problems.Add($"'{entry.Key}' is not the object its entry names: another identity");
                     }
 
-                    VortexIndexVerification indexes = await file.VerifyIndexesAsync(cancellationToken).ConfigureAwait(false);
+                    VortexIndexVerification indexes = await file.VerifyIndexesAsync(found.Token).ConfigureAwait(false);
                     foreach (string torn in indexes.Torn)
                     {
-                        Problems.Add($"'{entry.Key}': the index region {torn} does not hold its checksum");
+                        found.Problems.Add($"'{entry.Key}': the index region {torn} does not hold its checksum");
                     }
 
                     if (indexes.FileHashHolds == false)
                     {
-                        Problems.Add($"'{entry.Key}': the bytes are not the ones a fragment was built over");
+                        found.Problems.Add($"'{entry.Key}': the bytes are not the ones a fragment was built over");
                     }
 
                     for (int i = 0; i < file.IndexFragmentRefusals.Count; i++)
                     {
                         if (file.IndexFragmentRefusals[i] is { } refusal)
                         {
-                            Problems.Add(Invariant($"'{entry.Key}': fragment {i} is refused: {refusal}"));
+                            found.Problems.Add(Invariant($"'{entry.Key}': fragment {i} is refused: {refusal}"));
                         }
                     }
                 }
@@ -571,16 +603,17 @@ internal static class DatasetVerifier
         /// Checks every commit object this verify read from whole, including the checksum a reader
         /// only covers when its one open read happens to span the whole object.
         /// </summary>
-        internal async ValueTask CheckCommitsAsync(ulong version)
+        internal ValueTask CheckCommitsAsync(ulong version)
         {
             _commits.Add(version);
-            foreach (ulong commit in _commits)
+            ulong[] commits = [.. _commits];
+            return EachAsync(commits.Length, ObjectsAtOnce, async (at, found) =>
             {
-                string key = CommitKey.For(commit);
-                if (await store.HeadAsync(key, cancellationToken).ConfigureAwait(false) is not { } head)
+                string key = CommitKey.For(commits[at]);
+                if (await store.HeadAsync(key, found.Token).ConfigureAwait(false) is not { } head)
                 {
-                    Problems.Add($"'{key}' is not in the store");
-                    continue;
+                    found.Problems.Add($"'{key}' is not in the store");
+                    return;
                 }
 
                 // A sealed commit is read whole as plaintext, every frame authenticated on the way,
@@ -590,13 +623,13 @@ internal static class DatasetVerifier
                 {
                     if (store is SealedObjectStore { Seals: true } sealedStore)
                     {
-                        if (await sealedStore.CheckEnvelopeAsync(key, cancellationToken).ConfigureAwait(false) is { } envelope)
+                        if (await sealedStore.CheckEnvelopeAsync(key, found.Token).ConfigureAwait(false) is { } envelope)
                         {
-                            Problems.Add(envelope);
-                            continue;
+                            found.Problems.Add(envelope);
+                            return;
                         }
 
-                        length = await sealedStore.CommitLengthAsync(key, cancellationToken).ConfigureAwait(false);
+                        length = await sealedStore.CommitLengthAsync(key, found.Token).ConfigureAwait(false);
                     }
 
                     // Copied once into its bytes, one request a store that streams answers, where a read of a mebibyte at a
@@ -604,43 +637,43 @@ internal static class DatasetVerifier
                     byte[] bytes = new byte[length];
                     using (System.IO.MemoryStream into = new System.IO.MemoryStream(bytes, writable: true))
                     {
-                        await store.CopyToAsync(key, 0, length, into, null, cancellationToken).ConfigureAwait(false);
+                        await store.CopyToAsync(key, 0, length, into, null, found.Token).ConfigureAwait(false);
                     }
 
                     CommitObject.Open(bytes, bytes.Length);
                 }
                 catch (Exception torn) when (torn is CommitFormatException or VortexEncryptionException or VortexFormatException)
                 {
-                    Problems.Add($"'{key}': {torn.Message}");
+                    found.Problems.Add($"'{key}': {torn.Message}");
                 }
-            }
+            });
         }
 
         /// <summary>
         /// The XXH3-128 of an object's content: its bytes, or a sealed object's plaintext, every
         /// frame decrypted and checked on the way. Null, with the problem recorded, when it cannot be read.
         /// </summary>
-        private async ValueTask<UInt128?> HashAsync(ObjectEntry entry, long length)
+        private async ValueTask<UInt128?> HashAsync(ObjectEntry entry, long length, Found found)
         {
             XxHash128 hash = new XxHash128();
             if (store is not SealedObjectStore { Seals: true })
             {
                 // Copied once through the hash, a short object hashing to what its entry does not name.
                 using HashingStream hashing = new HashingStream(hash);
-                await store.CopyToAsync(entry.Key, 0, length, hashing, null, cancellationToken).ConfigureAwait(false);
+                await store.CopyToAsync(entry.Key, 0, length, hashing, null, found.Token).ConfigureAwait(false);
                 return hash.GetCurrentHashAsUInt128();
             }
 
             try
             {
-                ISegmentReader plain = await SealedObjectStore.OpenDataAsync(store, entry.Key, entry.Uid, entry.Bytes, cancellationToken).ConfigureAwait(false);
+                ISegmentReader plain = await SealedObjectStore.OpenDataAsync(store, entry.Key, entry.Uid, entry.Bytes, found.Token).ConfigureAwait(false);
                 await using (plain.ConfigureAwait(false))
                 {
-                    long plainLength = await plain.GetLengthAsync(cancellationToken).ConfigureAwait(false);
+                    long plainLength = await plain.GetLengthAsync(found.Token).ConfigureAwait(false);
                     for (long at = 0; at < plainLength; at += HashChunk)
                     {
                         Buffers.SegmentOwner chunk = await plain
-                            .ReadRangeAsync(at, (int)Math.Min(HashChunk, plainLength - at), 1, cancellationToken).ConfigureAwait(false);
+                            .ReadRangeAsync(at, (int)Math.Min(HashChunk, plainLength - at), 1, found.Token).ConfigureAwait(false);
                         try
                         {
                             hash.Append(chunk.Buffer.Span);
@@ -656,11 +689,26 @@ internal static class DatasetVerifier
             }
             catch (Exception unreadable) when (unreadable is VortexFormatException or VortexEncryptionException)
             {
-                Problems.Add($"'{entry.Key}' does not decrypt: {unreadable.Message}");
+                found.Problems.Add($"'{entry.Key}' does not decrypt: {unreadable.Message}");
                 return null;
             }
         }
 
         private static string Invariant(FormattableString text) => text.ToString(CultureInfo.InvariantCulture);
+
+        /// <summary>What the check of one page, object or commit found, apart from those checked beside it, and the token its reads take.</summary>
+        private sealed class Found(CancellationToken token)
+        {
+            internal CancellationToken Token { get; } = token;
+
+            internal List<string> Problems { get; } = [];
+
+            /// <summary>The commit objects whose pages or fragments it read.</summary>
+            internal List<ulong> Commits { get; } = [];
+
+            internal long Fragments { get; set; }
+
+            internal long Unhashed { get; set; }
+        }
     }
 }

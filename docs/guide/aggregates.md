@@ -579,7 +579,9 @@ whose integer key lies beyond them is not grouped at all. A key of a million val
 groups per lane at a time. On a sorted key, `OrderByDescending(g => g.Key).Take(7)` reads the file's
 chunks from the last one backwards and stops once the seventh group is out. A top on an aggregate,
 such as `OrderByDescending(g => g.Count()).Take(10)`, holds every group until the end, because a
-count is only known then.
+count is only known then, except on a sorted key of one column in a file: a group is whole as soon
+as the next key comes, so each lane keeps the ten best of those it has read past, and the question
+needs neither the memory nor the merge of every group.
 
 ## A question in parts, on several nodes
 

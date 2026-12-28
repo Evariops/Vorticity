@@ -698,7 +698,7 @@ internal sealed class FlatLayoutReader : LayoutReader
     /// <param name="result">The gathered node, when served.</param>
     /// <returns><see langword="false"/> when the selection is empty, no window was given, or the chunk is not to be read in ranges.</returns>
     /// <remarks>
-    /// A selection spanning at least half its batch, a row of it every <see cref="ClusterGap"/>
+    /// A selection spanning at least half its batch, a row of it every <see cref="GapOf"/>
     /// rows of its span or closer, is the rows of a pruned or filtered scan, which the next batches
     /// of the window want too, so the window is decoded and kept: its clusters would cover the span
     /// anyway. A sparser one is a take, which wants a few rows of each batch, or of each window
@@ -732,7 +732,7 @@ internal sealed class FlatLayoutReader : LayoutReader
         }
 
         int spanned = last + 1 - from;
-        if (key is long claimed && 2L * spanned >= length && (long)ClusterGap * context.SelectionCount >= spanned &&
+        if (key is long claimed && 2L * spanned >= length && (long)GapOf(node.DType) * context.SelectionCount >= spanned &&
             TryAcquireWindow(in root, in node, in fields, context, total, windowStart, windowLength, claimed, out CanonicalArena held, out int window) &&
             Holds(held, window, end))
         {
@@ -752,9 +752,22 @@ internal sealed class FlatLayoutReader : LayoutReader
     internal const int ClusterGap = 2 * Arrays.Decoders.Compressed.FastLanes.BlockSize;
 
     /// <summary>
+    /// The rows apart at which two selected rows of <paramref name="type"/> are decoded as two ranges: <see cref="ClusterGap"/>,
+    /// and for a list of a fixed size the fewest rows whose elements lie that far apart, a row of 768 numbers being as many
+    /// values between two rows as 768 rows of a number are. Two at least: neighbours are one range.
+    /// </summary>
+    internal static int GapOf(DType type) => type.Kind switch
+    {
+        DTypeKind.Extension => GapOf(type.StorageType),
+        DTypeKind.FixedSizeList when type.FixedSize is > 0 and var size =>
+            (int)((GapOf(type.ElementType) - 2 + (long)size) / size) + 1,
+        _ => ClusterGap,
+    };
+
+    /// <summary>
     /// The selection's rows out of the range <c>[from, from + spanned)</c> it spans: that range
     /// decoded, or each cluster of it when rows far apart leave most of it unwanted, a cluster
-    /// being rows closer than <see cref="ClusterGap"/>, its range decoded and gathered, and the
+    /// being rows closer than <see cref="GapOf"/>, its range decoded and gathered, and the
     /// pieces joined in order.
     /// </summary>
     /// <remarks>
@@ -766,16 +779,17 @@ internal sealed class FlatLayoutReader : LayoutReader
         in ArrayNode root, in LayoutNode node, in FieldMask fields, ScanContext context, int total, int from, int spanned)
     {
         ReadOnlySpan<int> selection = context.Selection;
+        int gap = GapOf(node.DType);
 
-        // Rows ClusterGap apart or more leave ClusterGap - 1 rows of the span unwanted between them:
+        // Rows that far apart or further leave one row fewer of the span unwanted between them:
         // a span with fewer is one cluster, as a band's contiguous rows are, without a walk of its rows,
         // which took a sixth of a narrow filter over ten million rows.
         int clusters = 1;
-        if (spanned - selection.Length >= ClusterGap - 1)
+        if (spanned - selection.Length >= gap - 1)
         {
             for (int i = 1; i < selection.Length; i++)
             {
-                clusters += selection[i] - selection[i - 1] >= ClusterGap ? 1 : 0;
+                clusters += selection[i] - selection[i - 1] >= gap ? 1 : 0;
             }
         }
 
@@ -794,7 +808,7 @@ internal sealed class FlatLayoutReader : LayoutReader
             int first = 0;
             for (int i = 1; i <= selection.Length; i++)
             {
-                if (i < selection.Length && selection[i] - selection[i - 1] < ClusterGap)
+                if (i < selection.Length && selection[i] - selection[i - 1] < gap)
                 {
                     continue;
                 }
@@ -1044,7 +1058,7 @@ internal sealed class FlatLayoutReader : LayoutReader
         bool parsed = false;
         if (Ranged(in node, context, ref wholeRoot, ref parsed) &&
             !context.Decode.SelectsWithoutFullDecode(in wholeRoot, node.DType) &&
-            Scattered(context, total) &&
+            Scattered(context, node.DType, total) &&
             context.TryGetSelectionBounds(out int first, out int last))
         {
             return Narrowed(
@@ -1080,7 +1094,7 @@ internal sealed class FlatLayoutReader : LayoutReader
     /// Whether the selection's clusters, decoded range by range, leave at least half of the
     /// <paramref name="total"/> rows undecoded.
     /// </summary>
-    private static bool Scattered(ScanContext context, int total)
+    private static bool Scattered(ScanContext context, DType type, int total)
     {
         ReadOnlySpan<int> selection = context.Selection;
         if (selection.IsEmpty)
@@ -1089,10 +1103,11 @@ internal sealed class FlatLayoutReader : LayoutReader
         }
 
         long covered = 1;
+        int apart = GapOf(type);
         for (int i = 1; i < selection.Length; i++)
         {
             int gap = selection[i] - selection[i - 1];
-            covered += gap < ClusterGap ? gap : 1;
+            covered += gap < apart ? gap : 1;
         }
 
         return 2 * covered <= total;

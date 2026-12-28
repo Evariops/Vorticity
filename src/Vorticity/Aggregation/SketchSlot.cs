@@ -249,6 +249,8 @@ internal abstract class SketchSlot<TSketch, TResult> : AggregateSlot<TResult>
 
     internal override bool SpillsStates => true;
 
+    internal override bool HoldsSketches => true;
+
     internal override void WriteStates(ReadOnlySpan<int> groups, SpillBuffer buffer)
     {
         // One delegate for the groups written, where each sketch was handed a new one: 64 bytes a group spilled.

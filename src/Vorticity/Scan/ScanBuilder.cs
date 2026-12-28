@@ -52,8 +52,8 @@ internal sealed class ScanBuilder
     private bool _reverse;
 
     /// <summary>
-    /// Reads the splits last one first, each still in file order, on one lane: what a caller that
-    /// wants the rows in the reverse of file order reverses a batch at a time.
+    /// Reads the splits last one first, each still in file order: what a caller that wants the
+    /// rows in the reverse of file order reverses a batch at a time.
     /// </summary>
     internal ScanBuilder InReverse()
     {
@@ -858,7 +858,7 @@ internal sealed class ScanBuilder
         SplitPlan plan = SplitPlan.Compute(tree, rows, read.RootMask, cap, _windowRows);
 
         batches = new BatchAsyncEnumerable(
-            _file, tree, read, keep, plan, _reverse ? 1 : _degree, _filter, _take, _metrics, _reverse && _orderPath is null, _question)
+            _file, tree, read, keep, plan, _degree, _filter, _take, _metrics, _reverse && _orderPath is null, _question)
         {
             Account = _account,
             Prefetch = _prefetch,
@@ -880,6 +880,7 @@ internal sealed class ScanBuilder
                 batches, _filter, _orderPath, _orderComposite, _descending, _prune, _indexes, (int)cap, nulls)
             {
                 Excluded = excluded,
+                InRowOrder = excluded is null ? (left, live, held) => InRowOrderAsync(tree, left, read, keep, live, held) : null,
             };
         }
 
@@ -2311,24 +2312,39 @@ internal sealed class ScanBuilder
         ScanProjection read = Union(keep, [.. _filterPaths ?? [], Expr.Field(_orderPath!)]);
         SplitPlan plan = SplitPlan.Compute(tree, rows, read.RootMask, cap, _windowRows);
         return _descending
-            ? ReversedAsync(tree, rows, read, keep, plan, filter)
-            : new FilteredBatches(
-                new BatchAsyncEnumerable(_file, tree, read, keep, plan, _degree, filter, null, _metrics) { Account = _account },
-                filter, _prune, _indexes, rows);
+            ? ReversedAsync(ScanAsync(reverse: true))
+            : ScanAsync(reverse: false);
+
+        FilteredBatches ScanAsync(bool reverse) => new FilteredBatches(
+            new BatchAsyncEnumerable(_file, tree, read, keep, plan, _degree, filter, null, _metrics, reverse) { Account = _account },
+            filter, _prune, _indexes, rows);
     }
 
-    /// <summary>The splits of <paramref name="plan"/> last first, each batch's rows reversed.</summary>
-    private async IAsyncEnumerable<RecordBatch> ReversedAsync(
-        LayoutTree tree, RowRange rows, ScanProjection read, ScanProjection keep, SplitPlan plan, VortexExpr filter)
+    /// <summary>
+    /// The rows of <paramref name="rows"/> a key-ordered scan reads of a column whose rows lie in its order, those of the
+    /// blocks <paramref name="live"/> holds: a scan of them in file order, or from the last when the order descends, that
+    /// goes on from what the walk before it left <paramref name="held"/>.
+    /// </summary>
+    private IAsyncEnumerable<RecordBatch> InRowOrderAsync(LayoutTree tree, RowRange rows, ScanProjection read, ScanProjection keep, BlockMask? live, ScanSegments held)
     {
-        // One pipeline for the whole walk, reading the plan's splits last one first. Building one
-        // per split would cost a plan, an enumerable and a filter for every batch -- a split is a
-        // batch, since both are cut to the same row cap -- which dwarfs the per-batch allocation
-        // every other scan is held to.
-        IAsyncEnumerable<RecordBatch> scan = new FilteredBatches(
-            new BatchAsyncEnumerable(_file, tree, read, keep, plan, 1, filter, null, _metrics, reverse: true) { Account = _account },
-            filter, _prune, _indexes, rows);
+        long natural = Math.Min(SplitPlan.NaturalBatchRows(tree), int.MaxValue);
+        SplitPlan plan = SplitPlan.Compute(tree, rows, read.RootMask, Capped(_filter is null ? WindowBatch(natural) : natural), _windowRows);
+        BatchAsyncEnumerable batches = new BatchAsyncEnumerable(_file, tree, read, keep, plan, _degree, _filter, null, _metrics, _descending)
+        {
+            Account = _account,
+            Prefetch = _prefetch,
+            ConsumerHoldsLane = _consumerLane,
+            GoesOnFrom = held,
+        };
 
+        // Pruned already, and its exact ranges are these rows.
+        FilteredBatches scan = new FilteredBatches(batches, _filter, prune: false, _indexes, rows) { Refined = true, Live = live };
+        return _descending ? ReversedAsync(scan) : scan;
+    }
+
+    /// <summary>The batches of <paramref name="scan"/>, a scan's from its last split on, each one's rows reversed.</summary>
+    private static async IAsyncEnumerable<RecordBatch> ReversedAsync(FilteredBatches scan)
+    {
         // The permutation of a batch of n rows is n-1 … 0 and depends on nothing else, so it is
         // shared by every batch of the same length. Kept across the walk and refilled only when the
         // length changes, it costs one array per scan instead of one per batch.
