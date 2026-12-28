@@ -146,8 +146,13 @@ all.
 `RankAsync(k)` is the number of entries with a key `< k`, `SeekRankAsync(i)` positions on the entry
 of rank `i`, and `CountAtKeyAsync()` is the number of entries that share the current key. All three
 are exact on the two sources with rows, and refused on the others. A sorted array is its own
-counter: rank is the sum over runs of each run's lower bound, in `O(r log n)`, and select is a binary
-search over positions with a rank computed at each probe, in `O(r log² n)`.
+counter: rank is the sum over runs of each run's lower bound, in `O(r log n)`, and select narrows the
+entries of every run at once: a round takes one of them, bounds it in each run, and rules out those on
+the wrong side of its rank, in `O(log n)` rounds. The first rounds take the entry where the rank would
+fall were the runs spread alike, which over runs that interleave is the segment that holds it.
+
+Where a read is a round trip, the runs are probed together, then put on their entries together: a
+seek waits for one segment, not for one a run.
 
 ### 3.6 Composite keys
 
@@ -184,6 +189,12 @@ tiers per block:
 | exact cover | a comparison, `IN`, `StartsWith`, or a conjunction of those on one column with a sorted source: the sum of the slices' lengths | `O(r log n)`, no data read |
 | full-block proof | the zone maps prove every non-null row of the block matches, and its null count is known | the zone maps, already read |
 | count-only decode | the block is decoded, the filter evaluated, and its true rows counted | one decode, no gather, no batch |
+
+The ranks an exact cover takes are bounds, each in the one zone or segment that holds it. Over an object
+store the bounds of all of the filter's keys are placed first, in the zone map or the fences, and what
+they lie in is read together, 16 MiB of it at a time, a long run's fence pages before: an `IN` of 64
+values waits two round trips, the zone map's and the zones', not one a value. A bound its zones or fences
+tell by themselves, a key between two of them or past the last, reads nothing.
 
 The full-block proof is the dual of pruning, with the asymmetry reversed: it only proves when the
 statistics point the safe way. For `x ≥ v`, a block matches whole when its stated minimum is `≥ v`,

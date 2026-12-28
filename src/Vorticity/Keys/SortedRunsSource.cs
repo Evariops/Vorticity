@@ -378,6 +378,238 @@ internal sealed partial class SortedRunsSource : KeySource
         return (new SortedRunsSource(file, layout, storage, kind, runs, source), null);
     }
 
+    // ------------------------------------------------------------------------------ reads ahead
+
+    /// <summary>What <see cref="PrepareAsync"/> read, a set for each origin of the runs, as the runs' own loads register it.</summary>
+    private List<(int Origin, SegmentRequestSet Read)>? _prepared;
+
+    /// <summary>Whether a run is read over round trips: the file's own, or a fragment's.</summary>
+    internal override bool Prepares
+    {
+        get
+        {
+            foreach (Run run in _runs)
+            {
+                if (_source == KeySourceKind.SortedRuns && !_file.IndexSourceOf(run.Meta).CostsNoRoundTrip)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
+    /// <remarks>
+    /// The segments each run's bounds of the keys lie in, as the fences place them, but those a run or the file's cache holds
+    /// decoded; the fence pages of a long run are read before, a level at a time. The bytes are held as read: the
+    /// loads decode them, each at its turn, however little the file's cache keeps.
+    /// </remarks>
+    internal override async ValueTask<int> PrepareAsync(ReadOnlyMemory<FilterLiteral> keys, long budget, CancellationToken cancellationToken)
+    {
+        Forget();
+        if (keys.IsEmpty || !Prepares)
+        {
+            return keys.Length;
+        }
+
+        int[] placed = new int[_runs.Length];
+        await Execution.Waits.ForAsync(
+            placed.Length, placed.Length, async (r, token) =>
+            {
+                Run run = _runs[r];
+                run.Named = -1;
+                run.Edge = run.Table.FirstMin;
+                placed[r] = await run.Table.PrepareAsync(_file.IndexSourceOf(run.Meta), new KeyProbes(this, keys), token).ConfigureAwait(false);
+            }, cancellationToken).ConfigureAwait(false);
+        int most = keys.Length;
+        foreach (int count in placed)
+        {
+            most = Math.Min(most, count);
+        }
+
+        List<(int Origin, SegmentRequestSet Read)> sets = [];
+        long bytes = 0;
+        int at = 0;
+        while (at < most && bytes < budget)
+        {
+            LiteralKey key = new LiteralKey(this, keys.Span[at]);
+            int next = most;
+            foreach (Run run in _runs)
+            {
+                // Past the run's last key, neither this key nor those after it read it.
+                if (run.Count > 0 && key.Order(run.Table.LastMax) >= 0)
+                {
+                    bytes += await RegisterAsync(run, key, sets, cancellationToken).ConfigureAwait(false);
+                    next = Math.Min(next, NextPast(run, keys.Span[..most], at + 1));
+                }
+            }
+
+            at = next;
+        }
+
+        int slots = 0;
+        foreach ((_, SegmentRequestSet read) in sets)
+        {
+            slots += read.Count;
+        }
+
+        // A segment alone, its keys and its rows, is read by its own load.
+        if (slots <= KeyRunOptions.SortedStride)
+        {
+            return at;
+        }
+
+        _prepared = sets;
+        try
+        {
+            await Execution.Waits.ForAsync(
+                sets.Count, sets.Count, (s, token) => ReadAsync(sets[s].Origin, sets[s].Read, token), cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            Forget();
+            throw;
+        }
+
+        return at;
+    }
+
+    private async ValueTask ReadAsync(int origin, SegmentRequestSet read, CancellationToken cancellationToken)
+    {
+        await _file.IndexSourceOf(origin).ReadManyAsync(read, cancellationToken).ConfigureAwait(false);
+        Diagnostics.VortexEventSource.RunsRead(read.Count);
+    }
+
+    /// <summary>
+    /// Registers, in the set of its origin, the segments of <paramref name="run"/> the two bounds of <paramref name="key"/> lie
+    /// in, past those the keys before it named, and says their bytes: none of a segment held decoded, nor of one whose fence
+    /// tells the bound, its first key past the one sought.
+    /// </summary>
+    private async ValueTask<long> RegisterAsync(
+        Run run, LiteralKey key, List<(int Origin, SegmentRequestSet Read)> sets, CancellationToken cancellationToken)
+    {
+        if (key.Order(run.Table.FirstMin) > 0)
+        {
+            return 0;
+        }
+
+        ISegmentReader source = _file.IndexSourceOf(run.Meta);
+        long low = await run.Table.LowerBoundAsync(source, new MaxProbe<LiteralKey>(key), cancellationToken).ConfigureAwait(false);
+        long past = await run.Table.LowerBoundAsync(source, new PastProbe<LiteralKey>(key), cancellationToken).ConfigureAwait(false);
+        long bytes = 0;
+        for (long s = low; s <= past; s += Math.Max(past - low, 1))
+        {
+            if (s <= run.Named || s >= run.Table.SegmentCount)
+            {
+                continue;
+            }
+
+            Fence fence = await run.Table.GetAsync(source, s, cancellationToken).ConfigureAwait(false);
+            if (key.Order(fence.Bounds.Min) > 0)
+            {
+                // Still to be read for a key that lies in it.
+                run.Edge = fence.Bounds.Min;
+                break;
+            }
+
+            run.Named = s;
+            run.Edge = fence.Bounds.Max;
+            IndexSegment keys = fence.Regions[0];
+            if ((run.ProbeIndex == s && run.Probe is not null) || _file.RunCache.TryGet(new RunSegmentKey(run.Meta.Origin, keys.Offset), out _))
+            {
+                continue;
+            }
+
+            SegmentRequestSet? read = Prepared(sets, run.Meta.Origin);
+            if (read is null)
+            {
+                read = new SegmentRequestSet();
+                sets.Add((run.Meta.Origin, read));
+            }
+
+            IndexSegment rows = fence.Regions[1];
+            read.Add(SpecOf(keys));
+            read.Add(SpecOf(rows));
+            bytes += (long)keys.Length + rows.Length;
+        }
+
+        return bytes;
+    }
+
+    /// <summary>The first of <paramref name="keys"/> from <paramref name="from"/> on that <paramref name="run"/> reads another segment for.</summary>
+    private int NextPast(Run run, ReadOnlySpan<FilterLiteral> keys, int from)
+    {
+        int end = keys.Length;
+        while (from < end)
+        {
+            int middle = (from + end) >>> 1;
+            if (CompareKey(run.Edge, keys[middle]) <= 0)
+            {
+                end = middle;
+            }
+            else
+            {
+                from = middle + 1;
+            }
+        }
+
+        return from;
+    }
+
+    private static SegmentSpec SpecOf(IndexSegment region) => new SegmentSpec(region.Offset, region.Length, region.AlignmentExponent, 0, 0);
+
+    /// <summary>The set of <paramref name="origin"/>; null when nothing of it was read.</summary>
+    private static SegmentRequestSet? Prepared(List<(int Origin, SegmentRequestSet Read)>? sets, int origin)
+    {
+        foreach ((int of, SegmentRequestSet read) in sets ?? [])
+        {
+            if (of == origin)
+            {
+                return read;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>Fills <paramref name="requests"/> from what <see cref="PrepareAsync"/> read, and says how many of its slots are left to read.</summary>
+    private int Take(SegmentRequestSet requests, int origin)
+    {
+        SegmentRequestSet? prepared = Prepared(_prepared, origin);
+        int left = 0;
+        for (int slot = 0; slot < requests.Count; slot++)
+        {
+            if (requests.IsFilled(slot))
+            {
+                continue;
+            }
+
+            SegmentSpec spec = requests.GetSpec(slot);
+            if (prepared?.IndexOf(spec.Offset, spec.Length) is >= 0 and int at)
+            {
+                requests.SetSharedResult(slot, prepared.GetOwner(at), prepared.GetBuffer(at));
+            }
+            else
+            {
+                left++;
+            }
+        }
+
+        return left;
+    }
+
+    /// <summary>Lets go of what <see cref="PrepareAsync"/> read.</summary>
+    private void Forget()
+    {
+        foreach ((_, SegmentRequestSet read) in _prepared ?? [])
+        {
+            read.Dispose();
+        }
+
+        _prepared = null;
+    }
+
     // ------------------------------------------------------------------------------ positioning
 
     internal override async ValueTask<bool> SeekAsync(
@@ -413,12 +645,15 @@ internal sealed partial class SortedRunsSource : KeySource
     internal override async ValueTask<bool> SeekFirstAsync(CancellationToken cancellationToken)
     {
         Reset(1);
-        for (int r = 0; r < _runs.Length; r++)
+        Block<long> at = Blocks.Rent<long>(_runs.Length);
+        try
         {
-            if (_runs[r].Count > 0)
-            {
-                await PlaceAsync(r, 0, cancellationToken).ConfigureAwait(false);
-            }
+            at.AsSpan().Clear();
+            await PlaceAllAsync(at, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            Blocks.Return(at);
         }
 
         return IsValid;
@@ -427,12 +662,19 @@ internal sealed partial class SortedRunsSource : KeySource
     internal override async ValueTask<bool> SeekLastAsync(CancellationToken cancellationToken)
     {
         Reset(-1);
-        for (int r = 0; r < _runs.Length; r++)
+        Block<long> at = Blocks.Rent<long>(_runs.Length);
+        try
         {
-            if (_runs[r].Count > 0)
+            for (int r = 0; r < _runs.Length; r++)
             {
-                await PlaceAsync(r, _runs[r].Count - 1, cancellationToken).ConfigureAwait(false);
+                at[r] = _runs[r].Count - 1;
             }
+
+            await PlaceAllAsync(at, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            Blocks.Return(at);
         }
 
         return IsValid;
@@ -602,9 +844,9 @@ internal sealed partial class SortedRunsSource : KeySource
     /// Every run's first entry at or after <c>(key, row)</c> into <paramref name="at"/>, each run's probe started before any is
     /// awaited: a run that waits for a page of its fences or a segment of its keys waits in the same round trip as the others,
     /// where probed one after another, <c>r</c> runs waited up to <c>2r</c> round trips in turn. A run's probe moves its own
-    /// state alone.
+    /// state alone. With <paramref name="uncut"/>, the runs a selection has no <see cref="Run.Cut"/> of yet, alone.
     /// </summary>
-    private async ValueTask ProbeAllAsync<TKey>(TKey key, long row, Block<long> at, CancellationToken cancellationToken)
+    private async ValueTask ProbeAllAsync<TKey>(TKey key, long row, Block<long> at, CancellationToken cancellationToken, bool uncut = false)
         where TKey : struct, IKeyOrder
     {
         Run[] runs = _runs;
@@ -615,71 +857,78 @@ internal sealed partial class SortedRunsSource : KeySource
             return;
         }
 
-        // A probe its run's caches answer is done at once, no task made for it; one that reads waits as a task, in an
-        // array the source keeps for its probes, one at a time as a cursor's are: tasks are references no block holds.
-        Task<long>?[]? waiting = null;
-        try
+        bool waits = false;
+        for (int r = 0; r < runs.Length; r++)
         {
-            for (int r = 0; r < runs.Length; r++)
+            if (uncut && runs[r].Cut >= 0)
             {
-                ValueTask<long> probe = FirstAtOrAfterAsync(runs[r], key, row, cancellationToken);
-                if (probe.IsCompletedSuccessfully)
-                {
-                    long first = await probe.ConfigureAwait(false);
-                    at[r] = first;
-                    continue;
-                }
-
-                waiting ??= _waiting ??= new Task<long>?[runs.Length];
-                waiting[r] = probe.AsTask();
+                continue;
             }
 
-            if (waiting is null)
+            ValueTask<long> probe = FirstAtOrAfterAsync(runs[r], key, row, cancellationToken);
+            if (probe.IsCompletedSuccessfully)
             {
-                return;
+                long first = await probe.ConfigureAwait(false);
+                at[r] = first;
+                continue;
             }
 
-            // Every probe awaited, the first failure kept and thrown once all are done.
-            Exception? failure = null;
-            for (int r = 0; r < runs.Length; r++)
-            {
-                if (waiting[r] is not { } task)
-                {
-                    continue;
-                }
-
-                try
-                {
-                    long first = await task.ConfigureAwait(false);
-                    at[r] = first;
-                }
-                catch (Exception caught)
-                {
-                    failure ??= caught;
-                }
-            }
-
-            if (failure is not null)
-            {
-                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
-            }
+            Keep(r, probe);
+            waits = true;
         }
-        finally
+
+        if (waits)
         {
-            if (waiting is not null)
-            {
-                Array.Clear(waiting);
-            }
+            await WaitedAsync(at).ConfigureAwait(false);
         }
     }
 
-    /// <summary>The probes of <see cref="ProbeAllAsync"/> that read, a run each; made at the first that does.</summary>
+    /// <summary>
+    /// Keeps what run <paramref name="r"/> started and has not finished, a probe or a move that reads: one its caches answer is
+    /// done at once and makes no task.
+    /// </summary>
+    private void Keep(int r, ValueTask<long> started) => (_waiting ??= new Task<long>?[_runs.Length])[r] = started.AsTask();
+
+    /// <summary>Awaits what the runs kept, each one's result into its place of <paramref name="at"/>; the first failure is thrown once all are done.</summary>
+    private async ValueTask WaitedAsync(Block<long> at)
+    {
+        Task<long>?[] waiting = _waiting!;
+        Exception? failure = null;
+        for (int r = 0; r < waiting.Length; r++)
+        {
+            if (waiting[r] is not { } task)
+            {
+                continue;
+            }
+
+            waiting[r] = null;
+            try
+            {
+                long result = await task.ConfigureAwait(false);
+                at[r] = result;
+            }
+            catch (Exception caught)
+            {
+                failure ??= caught;
+            }
+        }
+
+        if (failure is not null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
+        }
+    }
+
+    /// <summary>
+    /// What <see cref="Keep"/> kept, a run each: one round of probes or of moves at a time, as a cursor's calls are, in an
+    /// array made at the first that reads, since tasks are references no block holds.
+    /// </summary>
     private Task<long>?[]? _waiting;
 
     /// <remarks>
     /// A selection over every run at once, each run keeping the positions still candidates. A
     /// round takes a pivot among them and bounds it in every run: its rank rules out the candidates
-    /// on its wrong side. The pivot is taken two ways in turn.
+    /// on its wrong side. The pivot is taken two ways, the first alone for <see cref="SpreadRounds"/>, then in turn.
     /// <list type="bullet">
     /// <item>Where the rank would fall in the widest run, were its candidates spread like all the
     /// others: over runs that interleave, a few rounds close in on the entry.</item>
@@ -699,6 +948,20 @@ internal sealed partial class SortedRunsSource : KeySource
             return false;
         }
 
+        Block<long> at = Blocks.Rent<long>(_runs.Length);
+        try
+        {
+            return await SelectAsync(rank, at, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            Blocks.Return(at);
+        }
+    }
+
+    /// <summary><see cref="SeekRankAsync"/> of a rank an entry may have, <paramref name="at"/> a place for each run.</summary>
+    private async ValueTask<bool> SelectAsync(long rank, Block<long> at, CancellationToken cancellationToken)
+    {
         foreach (Run run in _runs)
         {
             run.Low = 0;
@@ -725,12 +988,26 @@ internal sealed partial class SortedRunsSource : KeySource
                 return false;
             }
 
+            if (round == 0 && _runs.Length > 1 && Prepares)
+            {
+                // Every run where the rank would fall in it: over runs that interleave, the segments the pivot and its bounds
+                // read, in one round trip where they took one after the other.
+                for (int r = 0; r < _runs.Length; r++)
+                {
+                    at[r] = _runs[r].Count > 0 ? Spread(rank, _runs[r].Count, candidates) : -1;
+                }
+
+                await PlaceAllAsync(at, cancellationToken).ConfigureAwait(false);
+                Reset(1);
+            }
+
+            // The first rounds close in where the runs interleave, a middle being far from where the first bounds left the rank:
+            // a segment read in each run for nothing.
             Run pivot = widest;
-            if ((round & 1) == 0)
+            if (round < SpreadRounds || (round & 1) == 0)
             {
                 long width = widest.High - widest.Low;
-                long offset = (long)((double)(rank - ruledOut) * width / candidates);
-                await MoveAsync(widest, widest.Low + Math.Clamp(offset, 0, width - 1), cancellationToken).ConfigureAwait(false);
+                await MoveAsync(widest, widest.Low + Spread(rank - ruledOut, width, candidates), cancellationToken).ConfigureAwait(false);
             }
             else
             {
@@ -739,11 +1016,10 @@ internal sealed partial class SortedRunsSource : KeySource
                 for (int r = 0; r < _runs.Length; r++)
                 {
                     Run run = _runs[r];
-                    if (run.Low < run.High)
-                    {
-                        await PlaceAsync(r, run.Low + ((run.High - run.Low) >> 1), cancellationToken).ConfigureAwait(false);
-                    }
+                    at[r] = run.Low < run.High ? run.Low + ((run.High - run.Low) >> 1) : -1;
                 }
+
+                await PlaceAllAsync(at, cancellationToken).ConfigureAwait(false);
 
                 long counted = 0;
                 do
@@ -762,6 +1038,7 @@ internal sealed partial class SortedRunsSource : KeySource
             int keyIndex = (int)(pivot.Position - pivot.CurrentStart);
             long row = CurrentRow(pivot);
             long before = 0;
+            bool far = false;
             foreach (Run run in _runs)
             {
                 if (run == pivot)
@@ -778,10 +1055,22 @@ internal sealed partial class SortedRunsSource : KeySource
                 }
                 else
                 {
-                    run.Cut = Math.Clamp(
-                        await FirstAtOrAfterAsync(run, new EntryKey(this, keySegment, keyIndex), row, cancellationToken).ConfigureAwait(false),
-                        run.Low,
-                        run.High);
+                    run.Cut = -1;
+                    far = true;
+                }
+            }
+
+            if (far)
+            {
+                await ProbeAllAsync(new EntryKey(this, keySegment, keyIndex), row, at, cancellationToken, uncut: true).ConfigureAwait(false);
+            }
+
+            for (int r = 0; r < _runs.Length; r++)
+            {
+                Run run = _runs[r];
+                if (run.Cut < 0)
+                {
+                    run.Cut = Math.Clamp(at[r], run.Low, run.High);
                 }
 
                 before += run.Cut;
@@ -792,12 +1081,10 @@ internal sealed partial class SortedRunsSource : KeySource
                 Reset(1);
                 for (int r = 0; r < _runs.Length; r++)
                 {
-                    if (_runs[r].Cut < _runs[r].Count)
-                    {
-                        await PlaceAsync(r, _runs[r].Cut, cancellationToken).ConfigureAwait(false);
-                    }
+                    at[r] = _runs[r].Cut;
                 }
 
+                await PlaceAllAsync(at, cancellationToken).ConfigureAwait(false);
                 return true;
             }
 
@@ -819,6 +1106,13 @@ internal sealed partial class SortedRunsSource : KeySource
             }
         }
     }
+
+    /// <summary>The rounds of a selection that take their pivot where the rank would fall, before the two ways take turns.</summary>
+    private const int SpreadRounds = 4;
+
+    /// <summary>Where rank <paramref name="rank"/> of <paramref name="candidates"/> entries falls among <paramref name="width"/> of them, were they spread like the others.</summary>
+    private static long Spread(long rank, long width, long candidates) =>
+        Math.Clamp((long)((double)rank * width / candidates), 0, width - 1);
 
     /// <summary>
     /// The first position of <paramref name="run"/> at or after <c>(key, row)</c>, found among
@@ -923,6 +1217,7 @@ internal sealed partial class SortedRunsSource : KeySource
     public override ValueTask DisposeAsync()
     {
         Invalidate();
+        Forget();
         foreach (Run run in _runs)
         {
             // A dictionary's segment is its run's alone, where an index's is the file's run cache's: the one goes back to
@@ -947,13 +1242,7 @@ internal sealed partial class SortedRunsSource : KeySource
         try
         {
             await ProbeAllAsync(new LiteralKey(this, key), row, found, cancellationToken).ConfigureAwait(false);
-            for (int r = 0; r < _runs.Length; r++)
-            {
-                if (found[r] < _runs[r].Count)
-                {
-                    await PlaceAsync(r, found[r], cancellationToken).ConfigureAwait(false);
-                }
-            }
+            await PlaceAllAsync(found, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -973,12 +1262,10 @@ internal sealed partial class SortedRunsSource : KeySource
             await ProbeAllAsync(new LiteralKey(this, key), row, found, cancellationToken).ConfigureAwait(false);
             for (int r = 0; r < _runs.Length; r++)
             {
-                long at = found[r] - 1;
-                if (at >= 0)
-                {
-                    await PlaceAsync(r, at, cancellationToken).ConfigureAwait(false);
-                }
+                found[r]--;
             }
+
+            await PlaceAllAsync(found, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -1036,13 +1323,44 @@ internal sealed partial class SortedRunsSource : KeySource
         _direction = direction;
     }
 
-    /// <summary>Puts run <paramref name="index"/> at <paramref name="position"/> into the heap.</summary>
-    private async ValueTask PlaceAsync(int index, long position, CancellationToken cancellationToken)
+    /// <summary>
+    /// Puts every run at its entry of <paramref name="at"/> into the heap, but the runs that have none there, each run's move
+    /// started before any is awaited, as <see cref="ProbeAllAsync"/> starts its probes: the runs that read a segment wait one
+    /// round trip between them.
+    /// </summary>
+    private async ValueTask PlaceAllAsync(Block<long> at, CancellationToken cancellationToken)
     {
-        await MoveAsync(_runs[index], position, cancellationToken).ConfigureAwait(false);
-        int slot = _heapSize++;
-        _heap[slot] = index;
-        SiftUp(slot);
+        bool waits = false;
+        for (int r = 0; r < _runs.Length; r++)
+        {
+            if (at[r] >= 0 && at[r] < _runs[r].Count)
+            {
+                ValueTask<long> move = MoveAsync(_runs[r], at[r], cancellationToken);
+                if (move.IsCompletedSuccessfully)
+                {
+                    await move.ConfigureAwait(false);
+                    continue;
+                }
+
+                Keep(r, move);
+                waits = true;
+            }
+        }
+
+        if (waits)
+        {
+            await WaitedAsync(at).ConfigureAwait(false);
+        }
+
+        for (int r = 0; r < _runs.Length; r++)
+        {
+            if (at[r] >= 0 && at[r] < _runs[r].Count)
+            {
+                int slot = _heapSize++;
+                _heap[slot] = r;
+                SiftUp(slot);
+            }
+        }
     }
 
     // ------------------------------------------------------------------------------ the heap
@@ -1148,7 +1466,8 @@ internal sealed partial class SortedRunsSource : KeySource
                 continue;
             }
 
-            if (s > low && key.Order(fence.Bounds.Min) > 0)
+            // Every key before the segment's own comes before the one sought.
+            if (key.Order(fence.Bounds.Min) > 0)
             {
                 return fence.Start;
             }
@@ -1184,8 +1503,8 @@ internal sealed partial class SortedRunsSource : KeySource
         return run.Count;
     }
 
-    /// <summary>Makes <paramref name="position"/> the run's current entry, loading its segment.</summary>
-    private async ValueTask MoveAsync(Run run, long position, CancellationToken cancellationToken)
+    /// <summary>Makes <paramref name="position"/> the run's current entry, loading its segment, and returns it.</summary>
+    private async ValueTask<long> MoveAsync(Run run, long position, CancellationToken cancellationToken)
     {
         if (run.Current is null || position < run.CurrentStart || position >= run.CurrentStart + run.Current.Count)
         {
@@ -1195,6 +1514,7 @@ internal sealed partial class SortedRunsSource : KeySource
         }
 
         run.Position = position;
+        return position;
     }
 
     /// <summary>A decoded segment of a run: the run's own last one, the file's cache, or a read.</summary>
@@ -1229,16 +1549,23 @@ internal sealed partial class SortedRunsSource : KeySource
         using (SegmentRequestSet requests = new SegmentRequestSet(2))
         {
             // A postings run's offsets and blocks are the pruner's; a cursor reads only its keys.
-            int keySlot = requests.Add(new SegmentSpec(keys.Offset, keys.Length, keys.AlignmentExponent, 0, 0));
+            int keySlot = requests.Add(SpecOf(keys));
             int rowSlot = -1;
             if (HasRows)
             {
-                IndexSegment rows = fence.Regions[1];
-                rowSlot = requests.Add(new SegmentSpec(rows.Offset, rows.Length, rows.AlignmentExponent, 0, 0));
+                rowSlot = requests.Add(SpecOf(fence.Regions[1]));
             }
 
-            await _file.IndexSourceOf(run.Meta).ReadManyAsync(requests, cancellationToken).ConfigureAwait(false);
-            Diagnostics.VortexEventSource.RunsRead(requests.Count);
+            int left = Take(requests, run.Meta.Origin);
+            if (left > 0)
+            {
+                await _file.IndexSourceOf(run.Meta).ReadManyAsync(requests, cancellationToken).ConfigureAwait(false);
+                Diagnostics.VortexEventSource.RunsRead(left);
+            }
+            else
+            {
+                requests.Complete();
+            }
 
             // A walk over torn bytes would be wrong and not merely slow, so the source refuses, as
             // it does for a run that decodes to the wrong shape.
@@ -1505,6 +1832,12 @@ internal sealed partial class SortedRunsSource : KeySource
 
         internal long ProbeIndex { get; set; } = -1;
 
+        /// <summary>The last segment <see cref="PrepareAsync"/> placed a key in, -1 before the first.</summary>
+        internal long Named { get; set; }
+
+        /// <summary>The key from which on a key reads another segment than <see cref="Named"/>.</summary>
+        internal byte[] Edge { get; set; } = [];
+
         /// <summary>A selection's first candidate.</summary>
         internal long Low { get; set; }
 
@@ -1527,6 +1860,14 @@ internal sealed partial class SortedRunsSource : KeySource
         where TKey : struct, IKeyOrder
     {
         public bool Below(ReadOnlySpan<byte> max) => key.Order(max) <= 0;
+    }
+
+    /// <summary>Keys sought in the order of the runs', which a run's fence pages are read for together.</summary>
+    private readonly struct KeyProbes(SortedRunsSource source, ReadOnlyMemory<FilterLiteral> keys) : IFenceProbes
+    {
+        public int Count => keys.Length;
+
+        public bool Below(int index, ReadOnlySpan<byte> max) => source.CompareKey(max, keys.Span[index]) < 0;
     }
 
     /// <summary>A key sought, ordered against the keys of a run.</summary>
