@@ -1044,6 +1044,62 @@ internal static class DatasetCommitter
     }
 
     /// <summary>
+    /// Reads what the operations look up in the trees before they are applied one by one: the leaves of a batch that touches
+    /// objects all over a level, such as an append to many partitions, were a round trip each on a handle that holds none
+    /// of them. The pages stay in hand, and the trees are rewritten from them.
+    /// </summary>
+    private static async ValueTask ReadAheadAsync(
+        DatasetLevels levels, IReadOnlyList<DatasetOperation> operations, CommitPageSource pages, CancellationToken cancellationToken)
+    {
+        Dictionary<int, List<byte[]>> keys = [];
+        foreach (DatasetOperation operation in operations)
+        {
+            switch (operation)
+            {
+                case DatasetOperation.AddObject add:
+                    Ask(add.Level, add.Key);
+                    break;
+                case DatasetOperation.AddFragment fragment:
+                    Ask(fragment.Level, fragment.Key);
+                    break;
+                case DatasetOperation.DropFragment drop:
+                    Ask(drop.Level, drop.Key);
+                    break;
+                case DatasetOperation.ReplaceObjects replace:
+                    foreach ((int level, ReadOnlyMemory<byte> input) in replace.Inputs)
+                    {
+                        Ask(level, input);
+                    }
+
+                    break;
+            }
+        }
+
+        // A lone key is one search, which reads its pages in turn whoever asks for them.
+        foreach ((int level, List<byte[]> asked) in keys)
+        {
+            if (asked.Count > 1)
+            {
+                asked.Sort(KeyOrder.Instance);
+                await levels[level].ReadAheadAsync(asked, pages, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        void Ask(int level, ReadOnlyMemory<byte> key)
+        {
+            if (levels[level].Depth > 1)
+            {
+                if (!keys.TryGetValue(level, out List<byte[]>? asked))
+                {
+                    keys[level] = asked = [];
+                }
+
+                asked.Add(key.ToArray());
+            }
+        }
+    }
+
+    /// <summary>
     /// Re-applies the operations to the levels as they are now; with the entries they took the place of, those of objects a
     /// replacement took out and the views a fragment's change made stale, each as the version before read it.
     /// </summary>
@@ -1077,6 +1133,7 @@ internal static class DatasetCommitter
         List<ObjectEntry> superseded = [];
         List<PageReference> retiredPages = [];
 
+        await ReadAheadAsync(levels, operations, pages, cancellationToken).ConfigureAwait(false);
         foreach (DatasetOperation operation in operations)
         {
             switch (operation)

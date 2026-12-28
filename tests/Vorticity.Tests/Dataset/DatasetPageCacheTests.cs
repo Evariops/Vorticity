@@ -13,6 +13,7 @@
 // sealed dataset's pages are kept as the store holds them, the frames that hold each and the header of its
 // commit object, which a restart decrypts.
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO.Hashing;
 using System.Linq;
@@ -238,6 +239,32 @@ public sealed class DatasetPageCacheTests
         Assert.Equal(3, store.Requests);
         Assert.True(cache.TryGetStart(version, out long start));
         Assert.Equal(opened.HeaderEnd, start);
+    }
+
+    /// <summary>
+    /// A commit of objects all over a level reads the leaves they go to side by side: a store that answers the first of them
+    /// once another is asked serves it. Each is asked once, by the searches and the rewrite together.
+    /// </summary>
+    [Fact]
+    public async Task ACommitReadsTheLeavesItsObjectsGoToSideBySide()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using MemoryObjectStore inner = new MemoryObjectStore();
+        CommitOptions options = new CommitOptions { Seed = Seed };
+        await DatasetCommitter.CommitAsync(inner, [.. Enumerable.Range(0, Objects).Select(i => Add(2L * i))], options, ct);
+
+        PairedReads store = new PairedReads(inner);
+        DatasetOperation[] added = [.. Enumerable.Range(0, 100).Select(i => Add((400L * i) + 1))];
+        CommitResult result = await DatasetCommitter.CommitAsync(store, added, options, ct);
+        Assert.All(result.Outcomes, outcome => Assert.Equal(OperationOutcome.Applied, outcome));
+        Assert.True(store.Asked.Count > 10, $"{store.Asked.Count} pages");
+        Assert.All(store.Asked.Values, times => Assert.Equal(1, times));
+        DatasetTree tree = result.Levels[1];
+        Assert.Equal(Objects + added.Length, tree.Entries);
+        foreach (DatasetOperation operation in added)
+        {
+            Assert.NotNull(await tree.FindAsync(((DatasetOperation.AddObject)operation).Key, result.Pages, ct));
+        }
     }
 
     [Fact]
@@ -1093,6 +1120,34 @@ public sealed class DatasetPageCacheTests
             }
 
             return outcome;
+        }
+    }
+
+    /// <summary>
+    /// A store that holds the first read past the one that opens a commit until another is asked, and fails after ten seconds
+    /// when none is; with where each was asked, and the times it was.
+    /// </summary>
+    private sealed class PairedReads(IObjectStore inner) : ForwardingStore(inner)
+    {
+        private readonly TaskCompletionSource _second = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _reads;
+
+        internal ConcurrentDictionary<long, int> Asked { get; } = [];
+
+        public override async ValueTask<ObjectRead> ReadAsync(string key, long offset, Memory<byte> destination, string? ifToken, CancellationToken cancellationToken)
+        {
+            if (offset > 0)
+            {
+                Asked.AddOrUpdate(offset, 1, static (_, times) => times + 1);
+                if (Interlocked.Increment(ref _reads) > 1)
+                {
+                    _second.TrySetResult();
+                }
+
+                await _second.Task.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
+            }
+
+            return await base.ReadAsync(key, offset, destination, ifToken, cancellationToken);
         }
     }
 
