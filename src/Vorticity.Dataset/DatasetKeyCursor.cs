@@ -50,9 +50,6 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
     private readonly Dictionary<ParsedPage, Slot?[]> _leaves = [];
     private readonly List<Slot> _reached = [];
 
-    // The object whose entry a round of a selection bounds in the others.
-    private Slot? _lender;
-
     // The objects whose cursor is on an entry, a binary heap by key in the walk's direction, a tie
     // going to the earlier object walking up and to the later one walking down, so that the
     // walk's entry is the top's.
@@ -85,7 +82,8 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
 
     // How the walk positions an object it opens: on its first or last entry, or relative to the
     // target, the objects before the pivot by one operator and the others by another. The pivot is
-    // the object a step against the heap's direction starts from; it steps rather than seeks.
+    // the object a step against the heap's direction starts from; it steps rather than seeks. In a selection, which positions
+    // none so, it is the object whose entry the round bounds in the others.
     private Anchor _anchor;
     private FilterLiteral _target;
     private SeekMode _beforePivot;
@@ -175,7 +173,7 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
         /// <summary>Puts it on <see cref="Slot.Cut"/>, when it has candidates.</summary>
         ToCut,
 
-        /// <summary>Counts its entries before the round's pivot (<see cref="_lender"/>), into <see cref="Slot.Cut"/>.</summary>
+        /// <summary>Counts its entries before the round's pivot (<see cref="_pivot"/>), into <see cref="Slot.Cut"/>.</summary>
         Bound,
 
         /// <summary>Puts it where the selection leaves it, when it holds an entry there.</summary>
@@ -656,7 +654,7 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
                 }
             }
 
-            _lender = pivot;
+            _pivot = pivot;
             await OpenAsync(slots, Then.Bound, default, cancellationToken).ConfigureAwait(false);
             long before = 0;
             for (int s = 0; s < slots.Count; s++)
@@ -1566,7 +1564,7 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
         {
             slot.Live = await cursor.SeekRankAsync(then == Then.ToLow ? slot.Low : slot.Cut, cancellationToken).ConfigureAwait(false);
         }
-        else if (_lender is { } pivot && slot != pivot)
+        else if (_pivot is { } pivot && slot != pivot)
         {
             long ranked = await cursor.RankOfAsync(pivot.Cursor!, upper: Order(slot, pivot) < 0, cancellationToken).ConfigureAwait(false);
             slot.Cut = Math.Clamp(ranked, slot.Low, slot.High);
