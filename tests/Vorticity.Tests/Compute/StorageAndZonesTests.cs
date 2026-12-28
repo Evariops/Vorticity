@@ -83,6 +83,33 @@ public sealed class StorageAndZonesTests
         }
     }
 
+    // .NET gives Sydney its winter offset for the last eleven hours of 2037, which end at midnight: the midnights around them
+    // have one offset. Every zone, the hours around each new year.
+    [Fact]
+    public void AnOffsetThatLastsLessThanADayIsTheZonesToo()
+    {
+        foreach (TimeZoneInfo zone in TimeZoneInfo.GetSystemTimeZones())
+        {
+            VortexType type = VortexType.Timestamp(TimeUnit.Microseconds, zone.Id);
+            Temporal.Zoneds column = Temporal.Zoneds.Of(type);
+            ZoneCursor cursor = default;
+            for (int year = 1950; year < 2060; year++)
+            {
+                DateTime start = new DateTime(year, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+                for (int hour = -36; hour <= 36; hour += 3)
+                {
+                    long stored = (start.AddHours(hour).Ticks - DateTime.UnixEpoch.Ticks) / TimeSpan.TicksPerMicrosecond;
+                    foreach (long at in (long[])[stored - 1, stored])
+                    {
+                        DateTimeOffset expected = Temporal.Zoneds.One(type, at, 0);
+                        Assert.True(expected.EqualsExact(column.Convert(at, 0)), $"{zone.Id}: {expected:O}");
+                        Assert.Equal(expected.Offset.TotalMicroseconds, ZoneOffsets.For(type.ZoneInfo).OffsetAt(at, 1_000_000, ref cursor));
+                    }
+                }
+            }
+        }
+    }
+
     /// <summary>The first tick in (<paramref name="from"/>, <paramref name="to"/>] whose offset is that of <paramref name="to"/>.</summary>
     private static long Change(TimeZoneInfo zone, long from, long to)
     {

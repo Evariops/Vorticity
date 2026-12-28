@@ -1228,18 +1228,24 @@ internal sealed class ZoneOffsets
         List<long> offsets = [Offset(day)];
         while (day.Year == held)
         {
+            // A day's last second is looked at too: a change that midnight undoes leaves the two midnights around it alike.
             DateTime next = day.AddDays(1);
-            long now = Offset(next);
-            if (now != offsets[^1])
-            {
-                starts.Add(first + (long)(Bisect(day, next, offsets[^1]) - new DateTime(held, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds);
-                offsets.Add(now);
-            }
-
+            Cross(day, next.AddSeconds(-1));
+            Cross(next.AddSeconds(-1), next);
             day = next;
         }
 
         return ([.. starts], [.. offsets]);
+
+        void Cross(DateTime from, DateTime to)
+        {
+            long now = Offset(to);
+            if (now != offsets[^1])
+            {
+                starts.Add(first + (long)(Bisect(from, to, offsets[^1]) - new DateTime(held, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds);
+                offsets.Add(now);
+            }
+        }
     }
 
     /// <summary>The first second of (<paramref name="from"/>, <paramref name="to"/>] whose offset is not <paramref name="offset"/>.</summary>
