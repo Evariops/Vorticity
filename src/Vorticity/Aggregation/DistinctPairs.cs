@@ -207,6 +207,66 @@ internal sealed class DistinctPairs<TValue>
         laid.Release();
     }
 
+    /// <summary>
+    /// Every pair of <paramref name="source"/>, whose group <c>g</c> is group <c>map[g]</c> here, merged into these when either
+    /// holds them laid: laid here from then on, with those these held, <paramref name="counts"/> back to zero as
+    /// <see cref="TryLay"/> leaves them. False, and nothing merged, when neither does. The slabs <paramref name="source"/> laid
+    /// change hands, or are given back as they are read when its values take <paramref name="numbers"/>: a table of each was
+    /// made first, past the budget, where merging is to give memory back.
+    /// </summary>
+    internal bool TryMergeLaid(DistinctPairs<TValue> source, ReadOnlySpan<int> map, ReadOnlySpan<int> numbers, Span<long> counts)
+    {
+        if (_laid is null && source._laid is null)
+        {
+            return false;
+        }
+
+        if (_laid is not { } laid)
+        {
+            laid = new LaidPairs<TValue>(_account);
+            Walk own = All();
+            while (own.Next(out int group, out TValue value))
+            {
+                laid.Add(group, new ReadOnlySpan<TValue>(in value));
+            }
+
+            LetGoTable();
+            _bits?.Release();
+            _bits = null;
+            counts.Clear();
+            _laid = laid;
+        }
+
+        if (source._laid is { } theirs)
+        {
+            if (numbers.IsEmpty)
+            {
+                laid.Take(theirs, map);
+            }
+            else
+            {
+                theirs.Drain(laid, map, numbers);
+            }
+
+            return true;
+        }
+
+        Walk walk = source.All();
+        while (walk.Next(out int group, out TValue value))
+        {
+            TValue number = numbers.IsEmpty ? value : IntegerValues.Of<TValue>(numbers[(int)IntegerValues.AsLong(value)]);
+            laid.Add(map[group], new ReadOnlySpan<TValue>(in number));
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Makes the pairs ready to be walked group by group (<see cref="Of"/>) once every one is met, with nothing taken: those
+    /// laid put in the order of their groups where they lie, a pair met twice in two of their slabs walked twice.
+    /// </summary>
+    internal void Order() => _laid?.Order();
+
     /// <summary>The pairs held; those laid, each as many times as rows gave it.</summary>
     internal long Count => _laid?.Count ?? _bits?.Count ?? _count;
 
@@ -706,14 +766,22 @@ internal sealed class DistinctPairs<TValue>
         private ulong _word;
         private int _at;
 
+        // Pairs laid, in the order of their groups (Order): the slab read, and what is left of it from the group's on.
+        private readonly LaidPairs<TValue>? _laid;
+        private int _slab;
+        private ReadOnlySpan<LaidPairs<TValue>.Entry> _rest;
+
         internal Walk(DistinctPairs<TValue> of, int group)
         {
-            if (of._laid is not null)
+            _chain = group >= 0;
+            if (of._laid is { } laid)
             {
-                throw new InvalidOperationException("Pairs laid as their rows gave them are walked once they are made a table.");
+                _laid = _chain ? laid : throw new InvalidOperationException("Pairs laid as their rows gave them are walked group by group, or once they are made a table.");
+                _group = group;
+                _slab = -1;
+                return;
             }
 
-            _chain = group >= 0;
             if (of._bits is { } bits)
             {
                 _bits = true;
@@ -739,6 +807,11 @@ internal sealed class DistinctPairs<TValue>
 
             if ((uint)_at >= (uint)_pairs.Length)
             {
+                if (_laid is not null)
+                {
+                    return NextLaid(_laid, out group, out value);
+                }
+
                 group = 0;
                 value = default;
                 return false;
@@ -748,6 +821,26 @@ internal sealed class DistinctPairs<TValue>
             group = pair.Group;
             value = pair.Value;
             _at = _chain ? pair.Next - 1 : _at + 1;
+            return true;
+        }
+
+        private bool NextLaid(LaidPairs<TValue> laid, out int group, out TValue value)
+        {
+            group = _group;
+            while (_rest.IsEmpty || _rest[0].Group != _group)
+            {
+                if (++_slab >= laid.Slabs)
+                {
+                    _rest = default;
+                    value = default;
+                    return false;
+                }
+
+                _rest = laid.From(_slab, _group);
+            }
+
+            value = _rest[0].Value;
+            _rest = _rest[1..];
             return true;
         }
 

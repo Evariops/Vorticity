@@ -167,7 +167,7 @@ public sealed class VortexMemoryException : VortexException
 
     /// <summary>
     /// The bytes a question asked and was not granted, for the piece of its work that asked them to wait for and start again
-    /// (<see cref="Vorticity.Aggregating.MemoryStep"/>); 0 for a refusal that is not a question's.
+    /// (<see cref="Vorticity.Aggregating.MemoryStep"/>); 0 for a refusal no wait would change, a scratch out of space.
     /// </summary>
     internal long Asked { get; init; }
 }

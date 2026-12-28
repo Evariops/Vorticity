@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using Vorticity.Arrays;
@@ -582,6 +583,23 @@ public sealed class RecordBatch : IDisposable
         CheckWindow(start, length);
         int root = CanonicalSlice.SliceAcross(_arena, into, _root, start, length);
         return Over(into, root, _startRow + start, spare);
+    }
+
+    /// <summary>
+    /// <see cref="Window(int, int, CanonicalArena, RecordBatch?)"/> with the rows this batch selects among them:
+    /// <paramref name="start"/> is a multiple of 64, a word of the selection.
+    /// </summary>
+    internal RecordBatch Part(int start, int length, CanonicalArena into, RecordBatch? spare)
+    {
+        RecordBatch part = Window(start, length, into, spare);
+        if (!_selection.IsEmpty)
+        {
+            Debug.Assert(start % 64 == 0, "A part starts at a word of the selection.");
+            Buffers.VortexBuffer words = _selection.Slice(start / 8, (length + 63) / 64 * sizeof(ulong));
+            part.Select(words, Aggregating.RowMasks.Count(words.Cast<ulong>(), 0, length));
+        }
+
+        return part;
     }
 
     private void CheckWindow(int start, int length)

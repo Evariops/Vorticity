@@ -122,7 +122,7 @@ internal class BudgetAccount : MemoryAccount
     internal override bool TryTake(long bytes, long reserved, bool kept)
     {
         long rest = bytes - reserved;
-        if (rest > 0 && (InjectedRefusals.Refuse() || (!Budget.TryReserve(rest, kept) && !Budget.Force(rest, kept))))
+        if (rest > 0 && (InjectedRefusals.Refuse() || (!Budget.TryReserve(rest, kept) && !Budget.Force(rest, kept, first: true))))
         {
             return false;
         }
@@ -175,7 +175,7 @@ internal class BudgetAccount : MemoryAccount
         QueryMemoryBudget process = QueryMemoryBudget.Process;
         return new VortexMemoryException(string.Create(
             CultureInfo.InvariantCulture,
-            $"The {_work} asks for a block of {bytes:N0} bytes, which the process cannot take past its limit: its budget of {Budget.CeilingBytes:N0} bytes holds {Budget.ReservedBytes:N0}, and the process leaves its work {process.CeilingBytes:N0} bytes, the rest of its memory holding {process.RestText()}. The process's work holds {process.ReservedBytes:N0} bytes in all, and its pool keeps {Pool.ParkedBytes:N0} bytes parked and {Slabs.FreeBytes:N0} free in its slabs."));
+            $"The {_work} asks for a block of {bytes:N0} bytes, which the process cannot take past its limit: its budget of {Budget.CeilingBytes:N0} bytes holds {Budget.ReservedBytes:N0}, and the process leaves its work {process.CeilingBytes:N0} bytes, the rest of its memory holding {process.RestText()}. The process's work holds {process.ReservedBytes:N0} bytes in all, and its pool keeps {Pool.ParkedBytes:N0} bytes parked and {Slabs.FreeBytes:N0} free in its slabs.")) { Asked = bytes };
     }
 }
 
@@ -228,7 +228,7 @@ internal class WorkAccount : BudgetAccount, IDisposable
             return true;
         }
 
-        if (!base.TryTake(bytes, reserved, kept))
+        if (!Take(bytes, reserved, kept))
         {
             return false;
         }
@@ -247,7 +247,7 @@ internal class WorkAccount : BudgetAccount, IDisposable
             if (held < 0)
             {
                 // Ended meanwhile: the block is the caller's alone.
-                base.Give(bytes);
+                Return(bytes);
                 return true;
             }
         }
@@ -261,7 +261,7 @@ internal class WorkAccount : BudgetAccount, IDisposable
             long seen = Interlocked.CompareExchange(ref _held, held - bytes, held);
             if (seen == held)
             {
-                base.Give(bytes);
+                Return(bytes);
                 return;
             }
 
@@ -275,15 +275,50 @@ internal class WorkAccount : BudgetAccount, IDisposable
         long held = Interlocked.Exchange(ref _held, -1);
         if (held > 0)
         {
-            base.Give(held);
+            Return(held);
         }
     }
+
+    /// <summary>Takes <paramref name="bytes"/> where the account counts them: its budget's, unless the work is a part of another's.</summary>
+    private protected virtual bool Take(long bytes, long reserved, bool kept) => base.TryTake(bytes, reserved, kept);
+
+    /// <summary>Gives back <paramref name="bytes"/> where <see cref="Take"/> took them.</summary>
+    private protected virtual void Return(long bytes) => base.Give(bytes);
 
     /// <inheritdoc/>
     public void Dispose()
     {
         Close();
         GC.SuppressFinalize(this);
+    }
+}
+
+/// <summary>
+/// The account of a file a question writes aside, a run of its sort: a piece of the question's work, whose blocks are the
+/// question's (<paramref name="question"/>), drawn first on what the question reserved for them. Counted with the jobs', as
+/// any writer's are, they found that much less room once the question had waited for them.
+/// </summary>
+internal sealed class RunAccount(QueryMemoryBudget jobs, MemoryAccount question) : WorkAccount(jobs, "run")
+{
+    /// <summary>What its blocks held when it was last refused one; 0 for never.</summary>
+    internal long HeldRefused { get; private set; }
+
+    /// <inheritdoc/>
+    private protected override bool Take(long bytes, long reserved, bool kept) => question.TryTake(bytes, reserved, kept);
+
+    /// <inheritdoc/>
+    private protected override void Return(long bytes) => question.Give(bytes);
+
+    /// <inheritdoc/>
+    internal override void Give(long bytes, bool kept) => Give(bytes);
+
+    /// <inheritdoc/>
+    internal override void Reused(long bytes) => question.Reused(bytes);
+
+    internal override VortexMemoryException Refused(long bytes)
+    {
+        HeldRefused = Held;
+        return question.Refused(bytes);
     }
 }
 

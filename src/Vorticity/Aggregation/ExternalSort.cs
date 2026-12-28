@@ -80,6 +80,12 @@ internal sealed class ExternalSort : IAsyncDisposable
     private long _held;
     private bool _disposed;
 
+    // The store wrote a run and kept the blocks of its rows: it may hold many times what its rows need.
+    private bool _worn;
+
+    // Its rows are being delivered: none is written aside any more (GiveWayAsync).
+    private bool _sorting;
+
     // The bytes of the runs the sort holds of its session's scratch budget, when it has one.
     private long _scratch;
 
@@ -137,17 +143,66 @@ internal sealed class ExternalSort : IAsyncDisposable
     /// <summary>As <see cref="AddAsync(RecordBatch, CancellationToken)"/>, of the rows of node <paramref name="root"/>.</summary>
     internal async ValueTask AddAsync(CanonicalArena arena, int root, CancellationToken cancellationToken)
     {
-        StructStore store = Store();
-        StoreRows.Append(store, arena, root, validated: true);
-        store.Commit();
+        await _gathering.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await GatherAsync(arena, root, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gathering.Release();
+        }
+    }
+
+    // Held by what adds rows, and by a step of the same query that has the rows gathered written before it waits for memory.
+    private readonly SemaphoreSlim _gathering = new SemaphoreSlim(1, 1);
+
+    /// <summary>
+    /// The rows gathered so far written as a run, and the store they lay in let go, for a step of the same query about to
+    /// wait for memory (<see cref="QueryMemory.GivesWay"/>); nothing for too few of them to make a run, in a store no larger.
+    /// </summary>
+    internal async ValueTask GiveWayAsync(CancellationToken cancellationToken)
+    {
+        if (Volatile.Read(ref _held) is > 0 and long held && held < Math.Min(QueryMemory.Chunk, _runBytes / 2) && !Volatile.Read(ref _worn))
+        {
+            return;
+        }
+
+        await _gathering.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_disposed || _sorting || _store is null)
+            {
+                return;
+            }
+
+            // Its rows written, a store keeps its blocks for the next: 10 MiB a query that waited and held no row, or a few,
+            // 32 of them waiting on each other's.
+            await WriteRunAsync(cancellationToken).ConfigureAwait(false);
+            LetStoreGo();
+        }
+        finally
+        {
+            _gathering.Release();
+        }
+    }
+
+    private async ValueTask GatherAsync(CanonicalArena arena, int root, CancellationToken cancellationToken)
+    {
+        await AppendAsync(arena, root, cancellationToken).ConfigureAwait(false);
+        StructStore store = _store!;
         long reserved = Reserved(store.CommittedBytes, store.Rows);
         if (reserved <= _held)
         {
             return;
         }
 
-        if (reserved <= _runBytes && (_memory is null || _memory.TryGrow(reserved - _held)))
+        // Written as a run while other work waits for memory, too, once the query holds its share.
+        if (reserved <= _runBytes && (_memory is null || (_memory.CanGrow(reserved - _held) && _memory.TryGrow(reserved - _held))))
         {
+            // Measured as it is let go: counted out alone, each run written had the process take the query's own rows for the
+            // rest of its memory, and leave its questions that much less.
+            _memory?.Measure(reserved - _held);
             _held = reserved;
             return;
         }
@@ -156,11 +211,50 @@ internal sealed class ExternalSort : IAsyncDisposable
     }
 
     /// <summary>
+    /// The rows of node <paramref name="root"/> appended to the store. Refused memory, the rows before them are written as a
+    /// run, their store let go, and they are appended to one of their own, once what it held and the block refused are there.
+    /// </summary>
+    private async ValueTask AppendAsync(CanonicalArena arena, int root, CancellationToken cancellationToken)
+    {
+        MemoryStep? step = null;
+        bool alone = false;
+        try
+        {
+            while (true)
+            {
+                StructStore store = Store();
+                int before = store.Rows;
+                try
+                {
+                    StoreRows.Append(store, arena, root, validated: true);
+                    store.Commit();
+                    return;
+                }
+                catch (VortexMemoryException refused) when (_memory is { } memory && refused.Asked > 0 && !alone)
+                {
+                    long held = memory.BlocksHeld;
+                    store.Truncate(before);
+                    await WriteRunAsync(cancellationToken).ConfigureAwait(false);
+                    LetStoreGo();
+                    step ??= memory.Step();
+                    step.Refused(Math.Max(0, held - memory.BlocksHeld), refused.Asked);
+                    alone = !await step.HoldAsync(step.Asked, cancellationToken, writes: true).ConfigureAwait(false);
+                }
+            }
+        }
+        finally
+        {
+            step?.Dispose();
+        }
+    }
+
+    /// <summary>
     /// The rows in order, a batch of the delivered columns at a time: sorted in memory when no run was
     /// written, merged from the runs otherwise, the rows gathered last written as one more.
     /// </summary>
     internal async ValueTask<IAsyncEnumerator<RecordBatch>> SortedAsync(CancellationToken cancellationToken)
     {
+        _sorting = true;
         if (_runs.Count == 0)
         {
             return new InMemory(this, cancellationToken);
@@ -194,6 +288,7 @@ internal sealed class ExternalSort : IAsyncDisposable
         }
 
         _disposed = true;
+        _gathering.Dispose();
         LetStoreGo();
 
         // A run the system keeps stays reserved: its bytes are on the disk until a sort's sweep takes them.
@@ -363,6 +458,7 @@ internal sealed class ExternalSort : IAsyncDisposable
         store.Truncate(0);
         store.Commit();
         arena.ResetKeepingBlocks();
+        _worn = true;
         _memory?.LetGo(_held);
         _held = 0;
 
@@ -375,16 +471,45 @@ internal sealed class ExternalSort : IAsyncDisposable
     /// </summary>
     private async ValueTask<byte[]?> WritePartAsync(int root, int start, int run, CancellationToken cancellationToken)
     {
+        if (_memory is not { } memory)
+        {
+            return await WritePartAsync(null, root, start, run, cancellationToken).ConfigureAwait(false);
+        }
+
+        using MemoryStep step = memory.Step();
+        bool alone = false;
+        while (true)
+        {
+            using RunAccount account = new RunAccount(QueryMemoryBudget.JobsOf(_session), Account);
+            long asked;
+            try
+            {
+                return await WritePartAsync(account, root, start, run, cancellationToken).ConfigureAwait(false);
+            }
+            catch (VortexMemoryException refused) when (refused.Asked > 0 && !alone)
+            {
+                // The rows are the store's still, and the file its writer left unfinished is deleted: written again whole.
+                asked = refused.Asked;
+            }
+
+            step.Refused(account.HeldRefused, asked);
+            alone = !await step.HoldAsync(step.Asked, cancellationToken, writes: true).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>One try of <see cref="WritePartAsync(int, int, int, CancellationToken)"/>, its blocks and its writer's counted in <paramref name="account"/>.</summary>
+    private async ValueTask<byte[]?> WritePartAsync(RunAccount? account, int root, int start, int run, CancellationToken cancellationToken)
+    {
+        CanonicalArena arena = new CanonicalArena(64, (MemoryAccount?)account ?? Account);
         int rows = (int)_runRows[run];
         int blockRows = _runBlockRows[run];
-        CanonicalArena arena = new CanonicalArena(64, Account);
         Block<int> positions = default;
         try
         {
             // The positions in a block of the pool, given back once the run is written.
             (positions, ColumnOrder first) = Ranked(arena, CanonicalSlice.SliceAcross(_arena!, arena, root, start, rows), rows, cancellationToken);
             byte[]? shared = SharedOf(first, positions.AsSpan(0, rows));
-            VortexFileWriter writer = _session.CreateWriter(_runs[run], _schema, RunOptions with { BlockRows = blockRows, ChunkTargetBytes = 1 });
+            VortexFileWriter writer = RunWriter(_runs[run], blockRows, account);
             await using (writer.ConfigureAwait(false))
             {
                 RecordBatch? batch = null;
@@ -420,6 +545,14 @@ internal sealed class ExternalSort : IAsyncDisposable
             Blocks.Return(positions);
             arena.Reset();
         }
+    }
+
+    /// <summary>A writer of a run at <paramref name="path"/>, a chunk a block of <paramref name="blockRows"/> rows, its blocks counted in <paramref name="account"/>, which ends with it.</summary>
+    private VortexFileWriter RunWriter(string path, int blockRows, RunAccount? account)
+    {
+        VortexFileWriter writer = VortexFileWriter.Create(path, _dtype, RunOptions with { BlockRows = blockRows, ChunkTargetBytes = 1 }, _session, account);
+        writer.Declare(_schema);
+        return writer;
     }
 
     /// <summary>
@@ -533,25 +666,28 @@ internal sealed class ExternalSort : IAsyncDisposable
         _runBlockRows.Add(blockRows);
         _runRows.Add(rows);
         _runFileBytes.Add(bytes);
-        Merge merge = new Merge(this, first, count, blockRows, whole: true, cancellationToken);
-        try
+        using (Resumption again = new Resumption(_memory))
         {
-            await merge.OpenAsync().ConfigureAwait(false);
-            VortexFileWriter writer = _session.CreateWriter(path, _schema, RunOptions with { BlockRows = blockRows, ChunkTargetBytes = 1 });
-            await using (writer.ConfigureAwait(false))
+            while (true)
             {
-                // A block a batch, a chunk each, as the runs it reads were written.
-                while (await merge.MoveNextAsync().ConfigureAwait(false))
+                using RunAccount? account = _memory is null ? null : new RunAccount(QueryMemoryBudget.JobsOf(_session), Account);
+                long held;
+                long asked;
+                try
                 {
-                    await writer.WriteAsync(merge.Current, cancellationToken).ConfigureAwait(false);
+                    await MergeRunsAsync(first, count, path, blockRows, account, cancellationToken).ConfigureAwait(false);
+                    break;
+                }
+                catch (VortexMemoryException refused) when (again.Can(refused))
+                {
+                    // Its merge waits for what its own blocks lack: what its writer lacked is waited for here, and the run
+                    // merged again whole from those it reads.
+                    held = account!.HeldRefused;
+                    asked = refused.Asked;
                 }
 
-                await writer.CompleteAsync(cancellationToken).ConfigureAwait(false);
+                await again.HoldAsync(held, asked, cancellationToken).ConfigureAwait(false);
             }
-        }
-        finally
-        {
-            await merge.DisposeAsync().ConfigureAwait(false);
         }
 
         long written = new System.IO.FileInfo(path).Length;
@@ -570,6 +706,31 @@ internal sealed class ExternalSort : IAsyncDisposable
         }
 
         _runFileBytes[^1] = written;
+    }
+
+    /// <summary>One try of a merge of runs into one at <paramref name="path"/>, its writer's blocks counted in <paramref name="account"/>.</summary>
+    private async ValueTask MergeRunsAsync(int first, int count, string path, int blockRows, RunAccount? account, CancellationToken cancellationToken)
+    {
+        Merge merge = new Merge(this, first, count, blockRows, whole: true, cancellationToken);
+        try
+        {
+            await merge.OpenAsync().ConfigureAwait(false);
+            VortexFileWriter writer = RunWriter(path, blockRows, account);
+            await using (writer.ConfigureAwait(false))
+            {
+                // A block a batch, a chunk each, as the runs it reads were written.
+                while (await merge.MoveNextAsync().ConfigureAwait(false))
+                {
+                    await writer.WriteAsync(merge.Current, cancellationToken).ConfigureAwait(false);
+                }
+
+                await writer.CompleteAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            await merge.DisposeAsync().ConfigureAwait(false);
+        }
     }
 
     /// <summary>
@@ -627,6 +788,7 @@ internal sealed class ExternalSort : IAsyncDisposable
         _arena?.Reset();
         _store = null;
         _arena = null;
+        _worn = false;
         _memory?.LetGo(_held);
         _held = 0;
     }
@@ -661,59 +823,152 @@ internal sealed class ExternalSort : IAsyncDisposable
         private CanonicalArena? _cut;
         private RecordBatch? _current;
         private Block<int> _positions;
-        private int _root;
         private int _rows;
-        private int _next = -1;
+        private int _next;
+        private readonly Resumption _again = new Resumption(sort._memory);
 
         public RecordBatch Current => _current ?? throw new InvalidOperationException("The stream has no current batch.");
 
-        public ValueTask<bool> MoveNextAsync()
+        [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
+        public async ValueTask<bool> MoveNextAsync()
         {
-            if (_next < 0)
+            // The batch before is its reader's no more.
+            _current?.Dispose();
+            while (true)
             {
-                StructStore store = sort.Store();
-                _rows = store.Rows;
-                _root = store.Build(sort._arena!, _rows);
-                (_positions, _) = sort.Ranked(sort._arena!, _root, _rows, cancellationToken);
-                _next = 0;
-                VortexSessionOptions options = sort._session.Options;
-                _out = (StructStore)ColumnStores.Create(sort._deliveredType, sort.Account, options.Extensions);
-                _outArena = new CanonicalArena(64, sort.Account);
-                _cut = new CanonicalArena(64, sort.Account);
+                try
+                {
+                    bool any = Next();
+                    _again.Built();
+                    return any;
+                }
+                catch (VortexMemoryException refused) when (_again.Can(refused))
+                {
+                    // The rows gathered stay: the batch alone is built again, from its first row.
+                    long held = _again.Held;
+                    LetBatchGo();
+                    await _again.HoldAsync(held, refused.Asked, cancellationToken).ConfigureAwait(false);
+                }
             }
+        }
 
+        private bool Next()
+        {
+            StructStore store = sort.Store();
+            CanonicalArena arena = sort._arena!;
+            arena.ResetKeepingBlocks();
+            _rows = store.Rows;
             if (_next >= _rows)
             {
-                _current?.Dispose();
-                return new ValueTask<bool>(false);
+                return false;
             }
 
             cancellationToken.ThrowIfCancellationRequested();
+            int root = store.Build(arena, _rows);
+            if (_positions.Length == 0)
+            {
+                (_positions, _) = sort.Ranked(arena, root, _rows, cancellationToken);
+            }
+
+            _out ??= (StructStore)ColumnStores.Create(sort._deliveredType, sort.Account, sort._session.Options.Extensions);
+            _outArena ??= new CanonicalArena(64, sort.Account);
+            _cut ??= new CanonicalArena(64, sort.Account);
+
+            // The gathered rows are copied into the batch's store: the sort's arena is built again for the next batch.
             int count = Math.Min(sort._batchRows, _rows - _next);
-            CanonicalArena arena = sort._arena!;
-            int gathered = CanonicalFilter.Apply(arena, _root, _positions.AsSpan(_next, count));
-            _out!.Truncate(0);
-            sort.Append(_out, arena, gathered, 0, count, _cut!);
-            _current?.Dispose();
-            _outArena!.ResetKeepingBlocks();
+            int gathered = CanonicalFilter.Apply(arena, root, _positions.AsSpan(_next, count));
+            _out.Truncate(0);
+            sort.Append(_out, arena, gathered, 0, count, _cut);
+            _outArena.ResetKeepingBlocks();
             _current = RecordBatch.Over(_outArena, _out.Build(_outArena, count), _next, _current);
             _next += count;
+            return true;
+        }
 
-            // The gathered rows were copied into the batch's store: the sort's arena is built again.
-            arena.ResetKeepingBlocks();
-            _root = sort._store!.Build(arena, _rows);
-            return new ValueTask<bool>(true);
+        private void LetBatchGo()
+        {
+            _out?.Release();
+            _out = null;
+            _outArena?.Reset();
+            _cut?.Reset();
+            sort._arena?.Reset();
         }
 
         public ValueTask DisposeAsync()
         {
             _current?.Dispose();
-            _out?.Release();
-            _outArena?.Reset();
-            _cut?.Reset();
+            LetBatchGo();
             Blocks.Return(_positions);
             _positions = default;
+            _again.Dispose();
             return ValueTask.CompletedTask;
+        }
+    }
+
+    /// <summary>
+    /// What a batch of sorted rows, or a run merged from others, is built again under once memory was refused it: what it held
+    /// then and the block refused, waited for in the budget's line (<see cref="MemoryStep"/>), then kept for its blocks, which
+    /// draw on it first.
+    /// </summary>
+    private sealed class Resumption(QueryMemory? memory) : IDisposable
+    {
+        private long _reserved;
+        private long _asked;
+        private bool _alone;
+
+        /// <summary>What the query's blocks hold.</summary>
+        internal long Held => memory?.BlocksHeld ?? 0;
+
+        /// <summary>
+        /// Whether waiting may give what <paramref name="refused"/> lacked: not for a full scratch, nor for what was refused
+        /// again while nothing else went on that would make room.
+        /// </summary>
+        internal bool Can(VortexMemoryException refused) => memory is not null && refused.Asked > 0 && !_alone;
+
+        /// <summary>Waits for the <paramref name="held"/> bytes given back since the block of <paramref name="refused"/> bytes was refused, and for that block.</summary>
+        internal async ValueTask HoldAsync(long held, long refused, CancellationToken cancellationToken)
+        {
+            GiveBack();
+
+            // No step but while it waits: what is built again may wait in a step of its own.
+            using MemoryStep step = memory!.Step();
+            _asked = Math.Max(_asked, held) + refused;
+            if (!await step.HoldAsync(_asked, cancellationToken).ConfigureAwait(false))
+            {
+                _alone = true;
+                memory.First(1);
+            }
+
+            _reserved = step.Ahead;
+            memory.Measure(_reserved);
+            step.Keep();
+        }
+
+        /// <summary>What was refused memory is built: what was held for it is kept for the next.</summary>
+        internal void Built()
+        {
+            _asked = 0;
+            if (_alone)
+            {
+                _alone = false;
+                memory!.First(-1);
+            }
+        }
+
+        private void GiveBack()
+        {
+            long reserved = _reserved;
+            _reserved = 0;
+            if (reserved > 0)
+            {
+                memory!.LetGo(reserved);
+            }
+        }
+
+        public void Dispose()
+        {
+            Built();
+            GiveBack();
         }
     }
 
@@ -745,6 +1000,12 @@ internal sealed class ExternalSort : IAsyncDisposable
         private RecordBatch? _current;
         private long _delivered;
 
+        // Where each run stood as the batch began, and whether the cursors are to be put back there: memory was refused since,
+        // and they gave back all they held.
+        private readonly long[] _from = new long[count];
+        private readonly Resumption _again = new Resumption(sort._memory);
+        private bool _away = true;
+
         // The batch being built: for each of its rows the number of the block it comes from, then its place in the store; where
         // the rows of each numbered block start in the store; and the rows in the store.
         private Block<int> _places;
@@ -753,20 +1014,28 @@ internal sealed class ExternalSort : IAsyncDisposable
 
         public RecordBatch Current => _current ?? throw new InvalidOperationException("The stream has no current batch.");
 
-        /// <summary>Each run opened and on its first row.</summary>
+        /// <summary>Each run opened.</summary>
         internal async ValueTask OpenAsync()
         {
-            VortexSessionOptions options = sort._session.Options;
-            _out = (StructStore)ColumnStores.Create(whole ? sort._dtype : sort._deliveredType, sort.Account, options.Extensions);
             _outArena = new CanonicalArena(64, sort.Account);
             _cut = new CanonicalArena(64, sort.Account);
             _places = Blocks.Rent<int>(most);
             for (int c = 0; c < _cursors.Length; c++)
             {
                 VortexFile file = await sort._session.OpenAsync(sort._runs[first + c], cancellationToken: cancellationToken).ConfigureAwait(false);
-                Cursor cursor = new Cursor(sort, file, first + c, cancellationToken);
-                _cursors[c] = cursor;
-                await cursor.NextBatchAsync().ConfigureAwait(false);
+                _cursors[c] = new Cursor(sort, file, first + c, cancellationToken);
+            }
+        }
+
+        /// <summary>Each cursor on the row its run stood on as the batch began, the first of all to start with.</summary>
+        private async ValueTask SeatAsync()
+        {
+            _out = (StructStore)ColumnStores.Create(whole ? sort._dtype : sort._deliveredType, sort.Account, sort._session.Options.Extensions);
+            _live = 0;
+            for (int c = 0; c < _cursors.Length; c++)
+            {
+                Cursor cursor = _cursors[c];
+                await cursor.StandAsync(_from[c]).ConfigureAwait(false);
                 _live += cursor.Batch is null ? 0 : 1;
                 _leads[c] = cursor.Lead;
             }
@@ -777,12 +1046,63 @@ internal sealed class ExternalSort : IAsyncDisposable
             {
                 Climb(c);
             }
+
+            _away = false;
         }
 
         [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
         public async ValueTask<bool> MoveNextAsync()
         {
             _current?.Dispose();
+            for (int c = 0; c < _from.Length && !_away; c++)
+            {
+                _from[c] = _cursors[c].Position;
+            }
+
+            while (true)
+            {
+                try
+                {
+                    if (_away)
+                    {
+                        await SeatAsync().ConfigureAwait(false);
+                    }
+
+                    bool any = await NextAsync().ConfigureAwait(false);
+                    _again.Built();
+                    return any;
+                }
+                catch (VortexMemoryException refused) when (_again.Can(refused))
+                {
+                    // Every block of the runs goes back, and the batch starts again from the rows they stood on.
+                    long held = _again.Held;
+                    await LetGoAsync().ConfigureAwait(false);
+                    await _again.HoldAsync(held, refused.Asked, cancellationToken).ConfigureAwait(false);
+                }
+            }
+        }
+
+        /// <summary>What the merge holds given back, its runs still open.</summary>
+        private async ValueTask LetGoAsync()
+        {
+            _away = true;
+            foreach (Cursor cursor in _cursors)
+            {
+                if (cursor is not null)
+                {
+                    await cursor.LeaveAsync().ConfigureAwait(false);
+                }
+            }
+
+            _out?.Release();
+            _out = null;
+            _outArena?.Reset();
+            _cut?.Reset();
+        }
+
+        [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
+        private async ValueTask<bool> NextAsync()
+        {
             _out!.Truncate(0);
             _starts.Clear();
             _staged = 0;
@@ -998,6 +1318,7 @@ internal sealed class ExternalSort : IAsyncDisposable
         public async ValueTask DisposeAsync()
         {
             _current?.Dispose();
+            await LetGoAsync().ConfigureAwait(false);
             foreach (Cursor cursor in _cursors)
             {
                 if (cursor is not null)
@@ -1006,11 +1327,9 @@ internal sealed class ExternalSort : IAsyncDisposable
                 }
             }
 
-            _out?.Release();
-            _outArena?.Reset();
-            _cut?.Reset();
             Blocks.Return(_places);
             _places = default;
+            _again.Dispose();
         }
 
         /// <summary>
@@ -1045,7 +1364,14 @@ internal sealed class ExternalSort : IAsyncDisposable
     {
         private IAsyncEnumerator<RecordBatch>? _batches;
 
+        // The run's row the batches are read from, and the one its batch starts at.
+        private long _start;
+        private long _first;
+
         internal int Ordinal { get; } = ordinal;
+
+        /// <summary>The run's row it stands on, the count of them past its last.</summary>
+        internal long Position => Batch is null ? file.RowCount : _first + Row;
 
         internal RecordBatch? Batch { get; private set; }
 
@@ -1067,6 +1393,36 @@ internal sealed class ExternalSort : IAsyncDisposable
         /// <summary>The batch's number among those the merge's batch takes rows of, -1 for none.</summary>
         internal int Number { get; set; } = -1;
 
+        /// <summary>The cursor put on row <paramref name="row"/> of its run, or past its last, from the start of the block that holds it.</summary>
+        internal async ValueTask StandAsync(long row)
+        {
+            if (row >= file.RowCount)
+            {
+                return;
+            }
+
+            _start = row - (row % sort._runBlockRows[Ordinal]);
+            Batch = null;
+            Rows = 0;
+            _first = _start;
+            if (await NextBatchAsync().ConfigureAwait(false))
+            {
+                Row = Taken = (int)(row - _start);
+            }
+        }
+
+        /// <summary>The batches' stream let go, and the batch the cursor stands in with it.</summary>
+        internal async ValueTask LeaveAsync()
+        {
+            Batch = null;
+            Number = -1;
+            if (_batches is { } batches)
+            {
+                _batches = null;
+                await batches.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+
         /// <summary>The run's next batch, its orders made over it; false past its last.</summary>
         internal async ValueTask<bool> NextBatchAsync()
         {
@@ -1077,6 +1433,7 @@ internal sealed class ExternalSort : IAsyncDisposable
                 ScanSpec spec = new ScanSpec
                 {
                     Options = ScanOptions.Default with { BatchRows = sort._runBlockRows[Ordinal], DegreeOfParallelism = 1, Prefetch = 0 },
+                    Rows = _start == 0 ? null : new RowRange(_start, file.RowCount),
                 };
                 _batches = file.ScanSource.Rows.BatchesAsync(sort._memory is { } memory ? spec.Under(memory) : spec, new ScanCounters())
                     .GetAsyncEnumerator(cancellationToken);
@@ -1090,6 +1447,7 @@ internal sealed class ExternalSort : IAsyncDisposable
                     continue;
                 }
 
+                _first += Rows;
                 Batch = batch;
                 Row = 0;
                 Taken = 0;

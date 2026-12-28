@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.InteropServices;
+using System.Threading;
 using Vorticity.Diagnostics;
 
 namespace Vorticity.Buffers;
@@ -24,6 +25,9 @@ internal sealed class CollectionSweeper<T>
     // target go first.
     private WeakGCHandle<T> _target;
 
+    // The sweeps the process had no memory for.
+    private int _missed;
+
     private CollectionSweeper(T target)
     {
         _target = new WeakGCHandle<T>(target);
@@ -41,7 +45,12 @@ internal sealed class CollectionSweeper<T>
         {
             target.Sweep();
         }
-        catch (Exception e) when (e is not OutOfMemoryException)
+        catch (OutOfMemoryException)
+        {
+            // Counted, no memory being left to say it with: the process goes on, and the next collection sweeps again.
+            Interlocked.Increment(ref _missed);
+        }
+        catch (Exception e)
         {
             // On the finalizer thread, where a failure ends the process: said, and the next collection sweeps again.
             VortexEventSource.Log.UpkeepFailed(typeof(T).Name, e.ToString());

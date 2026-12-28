@@ -297,13 +297,21 @@ internal sealed class KeySketch
         return estimate <= 2.5 * m && zeros > 0 ? m * Math.Log((double)m / zeros) : estimate;
     }
 
-    /// <summary>The sketch of <paramref name="keys"/>, their hashes taken past the budget a moment, as the table they come from is about to be let go.</summary>
-    internal static KeySketch Of(GroupKeys keys, QueryMemory? memory)
+    /// <summary>
+    /// The sketch of <paramref name="keys"/>, their hashes taken past the budget a moment, as the table they come from is about
+    /// to be let go; null when the process has no room for them, the table then written to the scratch, which needs none.
+    /// </summary>
+    internal static KeySketch? Of(GroupKeys keys, QueryMemory? memory)
     {
         KeySketch sketch = new KeySketch();
         long bytes = (long)keys.Count * sizeof(ulong);
-        memory?.Force(bytes);
+        if (memory?.TryForce(bytes) == false)
+        {
+            return null;
+        }
+
         memory?.Measure(bytes);
+
         // A block of the pool for the hashes, given back at once: an array the table's size was a large object a lane.
         Block<ulong> hashes = Blocks.Rent<ulong>(keys.Count);
         try
@@ -363,7 +371,11 @@ internal sealed class LaneRetirement
     /// </summary>
     internal async ValueTask<(bool Merged, bool Retires)> TakeAsync(AggregationPartition lane, bool retiring, CancellationToken cancellationToken)
     {
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        Task turn = _gate.WaitAsync(cancellationToken);
+        using (MemoryStep.Behind(lane.Step, turn))
+        {
+            await turn.ConfigureAwait(false);
+        }
         try
         {
             int count = lane.Keys!.Count;
@@ -372,7 +384,7 @@ internal sealed class LaneRetirement
                 // The memory the shared table holds is given back once, its groups to the scratch.
                 if (Retired is { Keys.Count: > 0 } stale)
                 {
-                    await stale.EvictAsync(cancellationToken).ConfigureAwait(false);
+                    await stale.EvictAsync(cancellationToken, lane.Step).ConfigureAwait(false);
                 }
 
                 return (false, false);
@@ -386,7 +398,12 @@ internal sealed class LaneRetirement
                     return (false, false);
                 }
 
-                _sketch = KeySketch.Of(lane.Keys, lane.Memory);
+                if (KeySketch.Of(lane.Keys, lane.Memory) is not { } first)
+                {
+                    return (false, false);
+                }
+
+                _sketch = first;
                 Retired = lane.Sibling();
                 lane.HandTo(Retired);
             }
@@ -395,7 +412,11 @@ internal sealed class LaneRetirement
                 // The keys the shared table lacks, as the sketches tell, a tenth more for their error: what
                 // it grows by. All of the lane's would ask for a doubling where the lanes meet the same keys.
                 AggregationPartition retired = Retired;
-                KeySketch sketch = KeySketch.Of(lane.Keys, lane.Memory);
+                if (KeySketch.Of(lane.Keys, lane.Memory) is not { } sketch)
+                {
+                    return (false, false);
+                }
+
                 double lacks = Math.Max(0, sketch.Estimate(_sketch) - _sketch!.Estimate());
                 int grows = (int)Math.Min(count, (1.1 * lacks) + 1_024);
 
@@ -410,7 +431,7 @@ internal sealed class LaneRetirement
                         return (false, false);
                     }
 
-                    await retired.EvictAsync(cancellationToken).ConfigureAwait(false);
+                    await retired.EvictAsync(cancellationToken, lane.Step).ConfigureAwait(false);
                     lane.HandTo(retired);
                     _sketch = sketch;
                 }
@@ -475,7 +496,7 @@ internal sealed class SpillFile : IDisposable
         long length = bytes.Length;
         if (!_claims.TryClaim(_directory, length))
         {
-            throw _scope.Memory.Exceeded("spill of a group by", -1, length);
+            throw _scope.Memory.Exceeded("spill of a group by", -1, length, scratch: true);
         }
 
         if (_budget is { } budget && !budget.TryReserve(length))
@@ -554,17 +575,39 @@ internal sealed class SpillBuffer
 {
     private readonly QueryMemory? _memory;
     private readonly MemoryStep? _step;
+    private readonly bool _writes;
     private byte[] _bytes = [];
     private int _length;
 
-    /// <summary>A buffer of a page of <see cref="PageOf"/>'s bytes, taken now, from what <paramref name="step"/> holds ahead first when it is one's.</summary>
-    internal SpillBuffer(QueryMemory? memory, int lanes = 1, MemoryStep? step = null)
+    /// <summary>A buffer of a page of <see cref="PageOf"/>'s bytes, taken now, from what <paramref name="step"/> holds ahead first.</summary>
+    internal SpillBuffer(QueryMemory memory, MemoryStep step)
     {
         _memory = memory;
         _step = step;
-        Page = PageOf(memory, lanes);
+        Page = PageOf(memory, lanes: 1);
         Grow(Page);
     }
+
+    private SpillBuffer(QueryMemory? memory, int page)
+    {
+        _memory = memory;
+        _writes = true;
+        Page = page;
+        _bytes = new byte[page];
+    }
+
+    /// <summary>
+    /// A buffer that writes what gives memory back: a page of <see cref="PageOf"/>'s bytes, less of them for want of room
+    /// (<see cref="QueryMemory.Tool"/>), and as many as a section past its page takes, a 256th of what is written.
+    /// </summary>
+    internal static SpillBuffer Writing(QueryMemory? memory, int lanes = 1)
+    {
+        int page = PageOf(memory, lanes);
+        return new SpillBuffer(memory, (int)(memory?.Tool(page, LeastPage) ?? page));
+    }
+
+    /// <summary>A buffer that reads back a page at a time what a piece of work begun goes on with, never refused either: as <see cref="Writing"/>'s.</summary>
+    internal static SpillBuffer Reading(QueryMemory memory, int lanes) => Writing(memory, lanes);
 
     private SpillBuffer(QueryMemory memory) => _memory = memory;
 
@@ -579,8 +622,10 @@ internal sealed class SpillBuffer
     internal static int PageOf(QueryMemory? memory, int lanes)
     {
         long share = (memory?.Ceiling ?? (1L << 26)) / 64 / Math.Max(1, lanes);
-        return (int)BitOperations.RoundUpToPowerOf2((ulong)Math.Clamp(share, 4096, 1 << 20));
+        return (int)BitOperations.RoundUpToPowerOf2((ulong)Math.Clamp(share, LeastPage, 1 << 20));
     }
+
+    private const int LeastPage = 4096;
 
     /// <summary>The bytes of its page.</summary>
     internal int Page { get; }
@@ -663,13 +708,21 @@ internal sealed class SpillBuffer
 
         int grown = Scratch.Capacity(length, _bytes.Length);
 
-        // Taken past the budget when it must: a spill is there to give memory back.
-        if (_step?.TryGrow(grown - _bytes.Length) != true)
+        long more = grown - _bytes.Length;
+        if (_writes)
         {
-            _memory?.Force(grown - _bytes.Length);
+            _ = _memory?.Tool(more, more);
+        }
+        else
+        {
+            if (_step?.TryGrow(more) != true && _memory?.TryForce(more) == false)
+            {
+                throw _memory.Exceeded("group by", -1, more);
+            }
+
+            _memory?.Measure(more);
         }
 
-        _memory?.Measure(grown - _bytes.Length);
         Array.Resize(ref _bytes, grown);
     }
 }
@@ -736,14 +789,20 @@ internal sealed class RunMerge(
     /// the budget, one customer's of all, is counted a share at a time where its pairs, which go whole to its part, were
     /// refused whatever the parts. Any other goes past the ceiling, the one work under the budget that does.
     /// </summary>
+    /// <remarks>
+    /// More passes make the part's tables smaller, never the page its runs are read through nor a section's states: once the
+    /// tables weigh less than those, no more passes are made, and what is asked is counted whatever the process holds. A page
+    /// refused under a limit others held whole made 1024 passes of tables still empty, thirty seconds for a million rows.
+    /// </remarks>
     internal override async ValueTask<(GroupKeys Keys, AggregateSlot[] Slots, long Reserved, long Measured)> MergeAsync(int part, CancellationToken cancellationToken)
     {
         using MemoryStep step = memory.Step();
         int passes = 1;
+        bool past = false;
         while (true)
         {
-            // What the attempt's tables held when it was refused, everything given back since.
-            Attempt attempt = new Attempt();
+            // What the attempt held when it was refused, everything given back since.
+            Attempt attempt = new Attempt { GoesPast = past };
             try
             {
                 return await MergeAsync(part, passes, step, attempt, cancellationToken).ConfigureAwait(false);
@@ -756,7 +815,8 @@ internal sealed class RunMerge(
                     continue;
                 }
 
-                if (passes < MostPasses && CountsPairs())
+                bool least = attempt.Tables <= attempt.Held - attempt.Tables;
+                if (!least && passes < MostPasses && CountsPairs())
                 {
                     passes *= 4;
                     step.Smaller();
@@ -764,16 +824,26 @@ internal sealed class RunMerge(
                 }
                 else if (!await step.HoldAsync(step.Asked, cancellationToken).ConfigureAwait(false))
                 {
-                    throw;
+                    if (!least)
+                    {
+                        throw;
+                    }
+
+                    past = true;
                 }
             }
         }
     }
 
-    /// <summary>One read of a part's runs: what its tables held of the query's memory when it was refused more.</summary>
+    /// <summary>One read of a part's runs: what it held of the query's memory when it was refused more, and what its tables did of it.</summary>
     private sealed class Attempt
     {
         internal long Held { get; set; }
+
+        internal long Tables { get; set; }
+
+        /// <summary>Whether it is refused nothing, what it takes counted past what the process may hold.</summary>
+        internal bool GoesPast { get; init; }
     }
 
     /// <summary>Whether a slot of the plan counts distinct pairs.</summary>
@@ -787,18 +857,18 @@ internal sealed class RunMerge(
 
         // Each array reserved alone, nothing ahead: a quarter of a megabyte ahead a part outweighs the
         // small parts of a small budget.
-        TableArrays account = new TableArrays(memory) { Exact = true, Step = step };
+        TableArrays account = new TableArrays(memory) { Exact = true, Step = step, Overdraws = attempt.GoesPast };
         GroupKeys keys = kind.ForSpill(account);
         AggregateSlot[] slots = AggregationPartition.NewSlots(plan, settled, source, out _, account);
 
         // The states each section is read into, counted under an account of their own and given back at each section's
         // end, the part's account holding its table alone: made on none and never given back, fifty runs of 256 sections
         // left 12 800 sets of slots to the collector, uncounted, as the query ran short of memory.
-        TableArrays reading = new TableArrays(memory) { Exact = true, Step = step };
+        TableArrays reading = new TableArrays(memory) { Exact = true, Step = step, Overdraws = attempt.GoesPast };
         SpillBuffer? buffer = null;
         try
         {
-            buffer = new SpillBuffer(memory, step: step);
+            buffer = attempt.GoesPast ? SpillBuffer.Reading(memory, lanes: 1) : new SpillBuffer(memory, step);
             for (int pass = 0; pass < passes; pass++)
             {
                 PairPass which = new PairPass(pass, passes);
@@ -854,6 +924,7 @@ internal sealed class RunMerge(
         }
         catch
         {
+            attempt.Tables = account.Reserved;
             attempt.Held = account.Reserved + reading.Reserved + (buffer?.Held ?? 0);
             buffer?.Release();
             reading.LetGo();

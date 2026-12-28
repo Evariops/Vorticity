@@ -324,7 +324,7 @@ public sealed class DistinctBitsTests
                 all.UnionWith(values);
                 if (batch % 13 == 0)
                 {
-                    SpillBuffer page = new SpillBuffer(memory);
+                    SpillBuffer page = SpillBuffer.Writing(memory);
                     await lanes[p].SpillAsync(scope, page, TestContext.Current.CancellationToken);
                     page.Release();
                 }
@@ -358,7 +358,7 @@ public sealed class DistinctBitsTests
                 all.UnionWith(values);
                 if (batch == 10)
                 {
-                    SpillBuffer page = new SpillBuffer(memory);
+                    SpillBuffer page = SpillBuffer.Writing(memory);
                     await lane.SpillAsync(scope, page, TestContext.Current.CancellationToken);
                     page.Release();
                 }

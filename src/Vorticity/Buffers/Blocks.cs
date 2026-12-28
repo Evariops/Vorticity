@@ -246,6 +246,23 @@ internal static class Blocks
         TryRent(memory, length, needed: true, out Block<T> block) ? block : throw memory!.Exceeded(what, -1, BytesFor<T>(length));
 
     /// <summary>
+    /// <see cref="Rent{T}(QueryMemory?, int, string)"/> for the little a result is put in order with beside the groups it holds
+    /// already: past the budget rather than fail the question that holds them (<see cref="QueryMemory.HoldOn"/>).
+    /// </summary>
+    internal static Block<T> RentOn<T>(QueryMemory? memory, int length)
+        where T : unmanaged
+    {
+        if (TryRent(memory, length, needed: true, out Block<T> block))
+        {
+            return block;
+        }
+
+        block = Rent<T>(length);
+        memory!.HoldOn(BytesFor<T>(length));
+        return block;
+    }
+
+    /// <summary>
     /// <see cref="Rent{T}(QueryMemory?, int, string)"/> for a caller that has a way of its own when the
     /// budget does not grant the block: false then, nothing reserved and <paramref name="block"/> empty.
     /// </summary>

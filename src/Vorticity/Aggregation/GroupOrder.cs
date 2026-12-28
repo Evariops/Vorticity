@@ -245,7 +245,7 @@ internal abstract class ColumnOrder
     /// </summary>
     internal static ColumnOrder ForKeys(GroupKeys keys, ReadOnlySpan<int> groups, int component, bool descending, QueryMemory? memory)
     {
-        Block<int> held = Blocks.Rent<int>(memory, Math.Max(1, groups.Length), "order of a group key");
+        Block<int> held = Blocks.RentOn<int>(memory, Math.Max(1, groups.Length));
         groups.CopyTo(held.AsSpan(0, groups.Length));
         return new KeyOrder(keys, held, component, descending, owns: true, memory);
     }
@@ -745,7 +745,7 @@ internal static class ValuesOrder
 
     /// <summary>A block of the pool that holds <paramref name="count"/> values of <typeparamref name="T"/>, then their keys, reserved under the query's <paramref name="memory"/>.</summary>
     internal static Block<long> Rent<T>(QueryMemory? memory, int count) =>
-        Blocks.Rent<long>(memory, Unsafe.SizeOf<T>() / sizeof(long) * count, "order of a group by");
+        Blocks.RentOn<long>(memory, Unsafe.SizeOf<T>() / sizeof(long) * count);
 
     /// <summary>The first <paramref name="count"/> values of <typeparamref name="T"/> that <paramref name="keys"/> holds before they become keys.</summary>
     internal static Span<T> Values<T>(Block<long> keys, int count)
@@ -959,7 +959,7 @@ internal static class GroupSort
             positions.AsSpan(start, Math.Min(Part, count - start)).Sort(order);
         }
 
-        Block<int> merged = Blocks.Rent<int>(memory, count, "order of a group by");
+        Block<int> merged = Blocks.RentOn<int>(memory, count);
         try
         {
             Block<int> from = positions;
@@ -1180,7 +1180,7 @@ internal static class GroupSort
         // A heap of the kept positions whose top is the last of them in order.
         int size = 0;
         int capacity = Math.Min(keep, positions.Length);
-        Block<int> heap = Blocks.Rent<int>(memory, capacity, "top of a group by");
+        Block<int> heap = Blocks.RentOn<int>(memory, capacity);
         try
         {
             for (int i = 0; i < positions.Length; i++)
@@ -1227,7 +1227,7 @@ internal static class GroupSort
         // and the top that leaves still ties with the new one, it joins them; when the new top is
         // before it, they are all out.
         int size = 0;
-        Block<int> heap = Blocks.Rent<int>(memory, keep, "top of a group by");
+        Block<int> heap = Blocks.RentOn<int>(memory, keep);
         try
         {
             int ties = 0;

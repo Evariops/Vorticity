@@ -290,7 +290,7 @@ internal sealed class KeyTop
         {
             // The order's scratch under the query's memory, as the lane's tables.
             QueryMemory? memory = partition.Memory;
-            Block<int> groups = Blocks.Rent<int>(memory, count, "top of a group by");
+            Block<int> groups = Blocks.RentOn<int>(memory, count);
             try
             {
                 for (int g = 0; g < count; g++)
@@ -355,7 +355,7 @@ internal sealed class KeyTop
             return;
         }
 
-        Block<int> groups = Blocks.Rent<int>(memory, count, "top of a group by");
+        Block<int> groups = Blocks.RentOn<int>(memory, count);
         Block<int> best = default;
         int ranked = 0;
         try

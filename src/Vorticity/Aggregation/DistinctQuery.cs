@@ -812,7 +812,8 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
     private async ValueTask ReadPartAsync(int part)
     {
         using MemoryStep step = _memory!.Step();
-        SpillBuffer buffer = new SpillBuffer(_memory);
+        _ = await step.HoldAsync(SpillBuffer.PageOf(_memory, 1), _cancellationToken).ConfigureAwait(false);
+        SpillBuffer buffer = new SpillBuffer(_memory, step);
         try
         {
             while (true)

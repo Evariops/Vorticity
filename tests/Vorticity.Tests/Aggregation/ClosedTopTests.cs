@@ -169,13 +169,12 @@ public sealed partial class ClosedTopTests
     [Theory]
     [InlineData(1)]
     [InlineData(4)]
-    public async Task ABudgetTooShortForEveryGroupHoldsTheBest(int degree)
+    public async Task ABudgetTooShortForEveryGroupAnswersTheBest(int degree)
     {
         (Row[] rows, string path) = await WriteAsync();
         try
         {
             IdCount[] expected = [.. rows.GroupBy(r => r.Id).OrderByDescending(g => g.Sum(r => r.Value)).ThenBy(g => g.Key).Take(10).Select(g => new IdCount(g.Key, g.Count()))];
-            int answered = 0;
             foreach (int kilobytes in new[] { 512, 1_024, 2_048, 4_096, 8_192, 16_384 })
             {
                 QueryMemoryBudget budget = new QueryMemoryBudget(kilobytes << 10);
@@ -187,34 +186,19 @@ public sealed partial class ClosedTopTests
 
                 await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
 
-                // Judging takes memory too, which a budget may not have: the answer or a refusal, never another answer.
-                bool every = await AnswersAsync(file, KeyTop.MostClosed + 1, expected);
-                bool best = await AnswersAsync(file, 10, expected);
-                Assert.Equal(0, budget.ReservedBytes);
-                Assert.True(best || !every, $"every group in {kilobytes} KB, and not the first ten");
-                answered += best && !every ? 1 : 0;
+                // Every group held for the first, the best alone for the second, whose judging takes memory too.
+                foreach (int take in new[] { KeyTop.MostClosed + 1, 10 })
+                {
+                    List<IdCount> first = await Scan(file).GroupBy(r => r.Id).OrderByDescending(g => g.Sum(r => r.Value)).Take(take).Select(g => (g.Key, g.Count()))
+                        .As<IdCount>().ToRecordsAsync(Ct).ToListAsync(Ct);
+                    Assert.Equal(expected, first.Take(expected.Length));
+                    Assert.Equal(0, budget.ReservedBytes);
+                }
             }
-
-            Assert.True(answered > 0, "no budget held the first ten that was too short for every group");
         }
         finally
         {
             System.IO.File.Delete(path);
-        }
-
-        static async Task<bool> AnswersAsync(VortexFile file, int take, IdCount[] expected)
-        {
-            try
-            {
-                List<IdCount> first = await Scan(file).GroupBy(r => r.Id).OrderByDescending(g => g.Sum(r => r.Value)).Take(take).Select(g => (g.Key, g.Count()))
-                    .As<IdCount>().ToRecordsAsync(Ct).ToListAsync(Ct);
-                Assert.Equal(expected, first.Take(expected.Length));
-                return true;
-            }
-            catch (VortexMemoryException)
-            {
-                return false;
-            }
         }
     }
 

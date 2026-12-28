@@ -88,15 +88,43 @@ public sealed partial class QueryMemoryTests
         Assert.Equal(0, budget.ReservedBytes);
     }
 
-    [Theory]
-    [InlineData(1)]
-    [InlineData(14)]
-    public async Task AGroupByPastItsBudgetFailsAndGivesEverythingBack(int degree)
+    /// <summary>A group by that has nothing to write aside, alone under its budget: past it rather than failed, the process having the room.</summary>
+    [Fact]
+    public async Task AGroupByThatCannotSpillGoesPastItsBudgetAlone()
     {
         string path = await WriteAsync();
         try
         {
             QueryMemoryBudget budget = new QueryMemoryBudget(2 << 20);
+            await using VortexSession session = VortexSession.Create(options =>
+            {
+                options.MaxDegreeOfParallelism = 1;
+                options.MemoryBudget = budget;
+            });
+
+            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+            Aggregation<long> sums = file.Scan<Row>().GroupBy(r => r.Key).Select(g => g.Sum(x => x.Value));
+            sums.Plan.CoreSpills = false;
+            sums.Plan.LanesSpill = false;
+            Assert.Equal(Keys, (await sums.ToListAsync(Ct)).Count);
+            Assert.True(budget.PeakBytes > budget.CeilingBytes);
+            Assert.Equal(0, budget.ReservedBytes);
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(14)]
+    public async Task AGroupByPastTheProcessFailsAndGivesEverythingBack(int degree)
+    {
+        string path = await WriteAsync();
+        try
+        {
+            QueryMemoryBudget budget = new QueryMemoryBudget(2 << 20) { BoundsAsProcess = true };
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = degree;
@@ -108,6 +136,7 @@ public sealed partial class QueryMemoryTests
             // The refusal the spill otherwise replaces (SpillTests): the spill switched off.
             Aggregation<long> sums = file.Scan<Row>().GroupBy(r => r.Key).Select(g => g.Sum(x => x.Value));
             sums.Plan.CoreSpills = false;
+            sums.Plan.LanesSpill = false;
             VortexMemoryException failure = await Assert.ThrowsAsync<VortexMemoryException>(async () => await sums.ToListAsync(Ct));
 
             Assert.Contains("group by", failure.Message, StringComparison.Ordinal);
@@ -305,14 +334,17 @@ public sealed partial class QueryMemoryTests
         {
             QueryMemoryBudget budget = new QueryMemoryBudget(1L << 30);
             QueryMemoryBudget tiny = new QueryMemoryBudget(1 << 16);
+            QueryMemoryBudget process = new QueryMemoryBudget(1 << 16) { BoundsAsProcess = true };
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 4;
                 options.MemoryBudget = budget;
             });
 
-            await using VortexSession refusing = VortexSession.Create(options => options.MemoryBudget = tiny);
+            await using VortexSession spilling = VortexSession.Create(options => options.MemoryBudget = tiny);
+            await using VortexSession refusing = VortexSession.Create(options => options.MemoryBudget = process);
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+            await using VortexFile spilled = await spilling.OpenAsync(path, cancellationToken: Ct);
             await using VortexFile refused = await refusing.OpenAsync(path, cancellationToken: Ct);
             int failures = 0;
             for (int query = 0; query < 1_000; query++)
@@ -338,24 +370,27 @@ public sealed partial class QueryMemoryTests
 
                 if (query % 10 == 0)
                 {
-                    // Every tenth, a query its budget refuses, the spill switched off: everything it took
-                    // given back; and the same query spilling under that budget, exact.
+                    // Every tenth, a query a process of that size refuses, the spill switched off: everything it took
+                    // given back; and the same query spilling under a budget of it, exact.
                     Aggregation<long> counts = refused.Scan<Row>().GroupBy(r => r.Key).Select(g => g.Count());
                     counts.Plan.CoreSpills = false;
+                    counts.Plan.LanesSpill = false;
                     await Assert.ThrowsAsync<VortexMemoryException>(async () => await counts.ToListAsync(Ct));
                     failures++;
-                    Assert.Equal(5_000, (await refused.Scan<Row>().GroupBy(r => r.Key).Select(g => g.Count()).ToListAsync(Ct)).Count);
+                    Assert.Equal(5_000, (await spilled.Scan<Row>().GroupBy(r => r.Key).Select(g => g.Count()).ToListAsync(Ct)).Count);
                 }
             }
 
             Assert.Equal(100, failures);
             Assert.Equal(0, budget.ReservedBytes);
             Assert.Equal(0, tiny.ReservedBytes);
+            Assert.Equal(0, process.ReservedBytes);
 
             // Every query left the queries that share the budgets, answered or failed: no share stays
             // divided by a query gone.
             Assert.Equal(0, budget.ActiveQueries);
             Assert.Equal(0, tiny.ActiveQueries);
+            Assert.Equal(0, process.ActiveQueries);
         }
         finally
         {
@@ -781,15 +816,16 @@ public sealed partial class QueryMemoryTests
             Assert.Equal([Keys, Keys], counts);
             Assert.Equal(0, budget.ReservedBytes);
 
-            // Too small for either query, the spill switched off: each fails apart, and the budget is
+            // As a process too small for either query, the spill switched off: each fails apart, and the budget is
             // whole after both.
-            QueryMemoryBudget small = new QueryMemoryBudget(1 << 20);
+            QueryMemoryBudget small = new QueryMemoryBudget(1 << 20) { BoundsAsProcess = true };
             await using VortexSession third = VortexSession.Create(options => options.MemoryBudget = small);
             await using VortexFile c = await third.OpenAsync(path, cancellationToken: Ct);
             for (int query = 0; query < 2; query++)
             {
                 Aggregation<long> counted = c.Scan<Row>().GroupBy(r => r.Key).Select(g => g.Count());
                 counted.Plan.CoreSpills = false;
+                counted.Plan.LanesSpill = false;
                 await Assert.ThrowsAsync<VortexMemoryException>(async () => await counted.ToListAsync(Ct));
             }
 

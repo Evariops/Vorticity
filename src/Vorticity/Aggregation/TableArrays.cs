@@ -60,6 +60,10 @@ internal sealed class TableArrays
     private bool _keepsAhead;
     private bool _forgotten;
 
+    // What the core's parts being applied hold for the tables they grow, not drawn yet, and what they held as they began (TryHold).
+    private long _held;
+    private long _holding;
+
     // Whether the bytes out of an account that is not a lane's are counted, to be given back at once: a step's, one flow's.
     private bool _whole;
 
@@ -141,11 +145,28 @@ internal sealed class TableArrays
     /// <summary>Whether the account took a block past its budget, which turns its lane to the core at the next batch.</summary>
     internal bool Overdrawn { get; private set; }
 
-    /// <summary>The lane gave back what it took past the budget, its tables written to the scratch: it may take past it again.</summary>
-    internal void Relieved() => Overdrawn = false;
+    /// <summary>
+    /// Whether the account took a block the process itself had no room for (<see cref="QueryMemory.Count"/>): a lane that gives
+    /// nothing back goes on no further once nothing else would make that room.
+    /// </summary>
+    internal bool PastProcess { get; private set; }
 
-    /// <summary>The lane took past the budget what its tables hold apart from the account's blocks: it is overdrawn as if the account had.</summary>
-    internal void Overdrew() => Overdrawn = true;
+    /// <summary>The lane gave back what it took past the budget, its tables written to the scratch: it may take past it again.</summary>
+    internal void Relieved()
+    {
+        Overdrawn = false;
+        PastProcess = false;
+    }
+
+    /// <summary>
+    /// Takes past the budget what a lane's tables hold apart from the account's blocks: it is overdrawn as if the account had
+    /// (<see cref="Overdraws"/>).
+    /// </summary>
+    internal void Overdraw(long bytes)
+    {
+        PastProcess |= Overdraw(_memory!, bytes);
+        Overdrawn = true;
+    }
 
     /// <summary>
     /// The pressure the core whose account this is was made under: while memory is still to come back, a lane's table or
@@ -166,11 +187,15 @@ internal sealed class TableArrays
     /// whose table is given back right after.
     /// </summary>
     /// <exception cref="VortexMemoryException">The query's budget does not grant the block.</exception>
-    internal Block<T> Rent<T>(int length, bool zeroed, bool overdraw = false)
+    /// <param name="length">The block's elements.</param>
+    /// <param name="zeroed">Whether they are zeroed.</param>
+    /// <param name="overdraw">Whether it is taken past the budget rather than refused.</param>
+    /// <param name="step">The lane the core's account takes it for, what it holds ahead drawn first; null for the account's own.</param>
+    internal Block<T> Rent<T>(int length, bool zeroed, bool overdraw = false, MemoryStep? step = null)
         where T : unmanaged
     {
         long bytes = (long)length * Unsafe.SizeOf<T>();
-        Count(bytes, overdraw);
+        Count(bytes, overdraw, step);
         Block<T> block = _lane && bytes > 0 && bytes < LeastCounted && TakeSpare(Blocks.BytesFor<T>(length)) is { } spare
             ? new Block<T>(spare, length)
             : Blocks.Rent<T>(length);
@@ -409,7 +434,7 @@ internal sealed class TableArrays
     }
 
     /// <summary>The bytes of a block about to be handed out, counted under the query's memory: a lane's from what it reserved ahead, the core's exactly.</summary>
-    private void Count(long bytes, bool overdraw)
+    private void Count(long bytes, bool overdraw, MemoryStep? lane = null)
     {
         if (_lane)
         {
@@ -428,6 +453,8 @@ internal sealed class TableArrays
             return;
         }
 
+        bool held = false;
+
         // What the core's sub-tables gave back stays reserved for the next: a split's halves take the lengths its table gave.
         lock (_gate!)
         {
@@ -436,22 +463,82 @@ internal sealed class TableArrays
                 _credit -= bytes;
                 return;
             }
+
+            if (_held >= bytes)
+            {
+                _held -= bytes;
+                held = true;
+            }
         }
 
-        if (!(Step is { } step ? step.TryGrow(bytes) : memory.TryGrowNeeded(bytes)))
+        if (!held && !((lane ?? Step) is { } step ? step.TryGrow(bytes) : memory.TryGrowNeeded(bytes)))
         {
             if (!overdraw && !Overdraws && Pressure is not { Owed: true })
             {
                 throw memory.Exceeded("group by", -1, bytes);
             }
 
-            memory.Force(bytes);
+            _ = Overdraw(memory, bytes);
         }
 
         memory.Measure(bytes);
         if (_whole)
         {
             _out += bytes;
+        }
+    }
+
+    /// <summary>
+    /// The bytes of a block taken past the budget (<see cref="Overdraws"/>), whatever it holds: the piece of work that takes them
+    /// held what it needs before it began, or saw the room, which the rest of the process may have taken since. Refused in the
+    /// middle, it would fail the query; it gives back what it holds once done, before the next. Whether the process had no room
+    /// for them.
+    /// </summary>
+    private static bool Overdraw(QueryMemory memory, long bytes)
+    {
+        if (memory.TryForce(bytes))
+        {
+            return false;
+        }
+
+        memory.Count(bytes);
+        return true;
+    }
+
+    /// <summary>
+    /// Reserves <paramref name="bytes"/> for the tables a part's application grows, which draw on them until
+    /// <see cref="LetHeld"/>; false, and nothing reserved, when there is no room for them or other work waits for it.
+    /// </summary>
+    internal bool TryHold(long bytes)
+    {
+        if (!_memory!.LineIsEmpty || !_memory.TryGrowInRoom(bytes))
+        {
+            return false;
+        }
+
+        lock (_gate!)
+        {
+            _held += bytes;
+            _holding += bytes;
+        }
+
+        return true;
+    }
+
+    /// <summary>The application that held <paramref name="bytes"/> (<see cref="TryHold"/>) is done: what the others still going on do not need of what is left goes back.</summary>
+    internal void LetHeld(long bytes)
+    {
+        long left;
+        lock (_gate!)
+        {
+            _holding -= bytes;
+            left = Math.Max(0, _held - _holding);
+            _held -= left;
+        }
+
+        if (left > 0)
+        {
+            _memory!.Shrink(left);
         }
     }
 
@@ -492,27 +579,19 @@ internal sealed class TableArrays
         if (_credit < bytes)
         {
             long more = Math.Max(bytes - _credit, Exact ? 0 : Ahead);
-            if (Step is { } step)
-            {
-                if (!step.TryGrow(more))
-                {
-                    throw memory.Exceeded("merge of a spilled group by", -1, more);
-                }
-            }
-            else if (!memory.TryGrow(more))
+            if (!(Step is { } step ? step.TryGrow(more, needed: false) : memory.TryGrow(more)))
             {
                 // What it reserves ahead may be what does not fit: the block alone, before failing, or before taking it past
                 // the budget when the lane turns to the core at the next batch.
                 more = bytes - _credit;
-                if (!memory.TryGrowNeeded(more))
+                if (!(Step is { } needing ? needing.TryGrow(more) : memory.TryGrowNeeded(more)))
                 {
                     if (!Overdraws)
                     {
-                        throw memory.Exceeded("group by", -1, bytes);
+                        throw memory.Exceeded("group by", -1, more);
                     }
 
-                    memory.Force(more);
-                    Overdrawn = true;
+                    Overdraw(more);
                 }
             }
 

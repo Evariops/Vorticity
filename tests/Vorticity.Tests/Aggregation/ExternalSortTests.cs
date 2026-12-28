@@ -4,6 +4,10 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Vorticity.Aggregating;
+using Vorticity.Buffers;
+using Vorticity.Expressions;
+using Vorticity.Scanning;
 using Xunit;
 
 namespace Vorticity.Tests.Aggregation;
@@ -101,6 +105,129 @@ public sealed partial class ExternalSortTests
             Assert.True(budget.PeakBytes <= budget.CeilingBytes, $"{budget.PeakBytes:N0} bytes at most under {budget.CeilingBytes:N0}");
             Assert.Equal(0, budget.ReservedBytes);
             Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
+        }
+        finally
+        {
+            Directory.Delete(scratch, recursive: true);
+            System.IO.File.Delete(path);
+        }
+    }
+
+    /// <summary>
+    /// Refused memory at random wherever it takes some, as it gathers its rows, writes them in runs, and delivers them from its
+    /// store or merged from the runs, a sort waits for what it lacked and builds that much again: it ends with every row in
+    /// its place, nothing held, nothing counted that it does not hold, and no run left.
+    /// </summary>
+    [Theory]
+    [InlineData(3_000, 1 << 30, 2)]
+    [InlineData(3_000, 1 << 30, 5)]
+    [InlineData(60_000, 3 << 20, 5)]
+    [InlineData(60_000, 3 << 20, 40)]
+    public async Task ASortRefusedMemoryWhereverItTakesSomeEndsExact(int count, int budgetBytes, int oneIn)
+    {
+        Row[] rows = Rows_()[..count];
+        long[] expected = [.. rows.OrderBy(r => r.Value is null).ThenBy(r => r.Value is { } v && double.IsNaN(v)).ThenBy(r => r.Value ?? 0).Select(r => r.Id)];
+        string path = await WriteAsync(rows);
+        string scratch = TestScratch.Create("vorticity-sort-");
+        try
+        {
+            QueryMemoryBudget budget = new QueryMemoryBudget(budgetBytes);
+            await using VortexSession session = VortexSession.Create(options =>
+            {
+                options.MaxDegreeOfParallelism = 2;
+                options.MemoryBudget = budget;
+                options.ScratchDirectory = scratch;
+            });
+
+            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+            long refusals = 0;
+            for (int seed = 0; seed < 4; seed++)
+            {
+                List<long> sorted = [];
+                using (QueryMemory memory = QueryMemory.Start(session))
+                {
+                    SortKey key = new SortKey(new ColumnFieldExpr("Value"), file.Schema[2].Type, Descending: false);
+                    await using ExternalSort sort = new ExternalSort(session, file.Schema, [key], [0], memory, batchRows: 4_096);
+                    int batches = 0;
+                    await foreach (RecordBatch batch in file.ScanSource.Rows.BatchesAsync(new ScanSpec { Options = ScanOptions.Default with { BatchRows = 2_048 } }, new ScanCounters()).WithCancellation(Ct))
+                    {
+                        // Not refused under the large budget, for the rows to stay in memory: refused, they are written.
+                        using InjectedRefusals adding = InjectedRefusals.Arm(budgetBytes < 1 << 30 ? oneIn : int.MaxValue, seed + (100 * batches++));
+                        await sort.AddAsync(batch, Ct);
+                        refusals += adding.Refused;
+                        Assert.True(memory.Measured >= 0, $"{memory.Measured:N0} bytes measured");
+                    }
+
+                    using InjectedRefusals delivering = InjectedRefusals.Arm(oneIn, seed);
+                    await using IAsyncEnumerator<RecordBatch> ordered = await sort.SortedAsync(Ct);
+                    Assert.Equal(budgetBytes < 1 << 30, Directory.EnumerateFileSystemEntries(scratch).Any());
+                    while (await ordered.MoveNextAsync())
+                    {
+                        sorted.AddRange(ordered.Current.Column(0).AsPrimitive<long>().Values);
+                        Assert.True(memory.Measured >= 0, $"{memory.Measured:N0} bytes measured");
+                    }
+
+                    refusals += delivering.Refused;
+                }
+
+                Assert.Equal(expected, sorted);
+                Assert.Equal(0, budget.ReservedBytes);
+                Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
+            }
+
+            Assert.True(refusals > 0, "no take was refused: the refusals did not reach the sort");
+        }
+        finally
+        {
+            Directory.Delete(scratch, recursive: true);
+            System.IO.File.Delete(path);
+        }
+    }
+
+    /// <summary>
+    /// A sort whose query waits for memory holds none: its rows are written as a run, and the blocks they lay in go back,
+    /// those a run written before left it too, however few rows came since.
+    /// </summary>
+    [Theory]
+    [InlineData(1 << 30, false)]
+    [InlineData(4 << 20, true)]
+    public async Task ASortWhoseQueryWaitsForMemoryHoldsNoBlock(int budgetBytes, bool wrote)
+    {
+        Row[] rows = Rows_()[..60_000];
+        string path = await WriteAsync(rows);
+        string scratch = TestScratch.Create("vorticity-sort-");
+        try
+        {
+            await using VortexSession session = VortexSession.Create(options =>
+            {
+                options.MemoryBudget = new QueryMemoryBudget(budgetBytes);
+                options.ScratchDirectory = scratch;
+            });
+
+            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+            using QueryMemory memory = QueryMemory.Start(session);
+            SortKey key = new SortKey(new ColumnFieldExpr("Id"), file.Schema[0].Type, Descending: true);
+            await using ExternalSort sort = new ExternalSort(session, file.Schema, [key], [0], memory, batchRows: 4_096);
+            await foreach (RecordBatch batch in file.ScanSource.Rows.BatchesAsync(new ScanSpec(), new ScanCounters()).WithCancellation(Ct))
+            {
+                await sort.AddAsync(batch, Ct);
+            }
+
+            Assert.Equal(wrote, Directory.EnumerateFileSystemEntries(scratch).Any());
+            Assert.True(memory.BlocksHeld > 0);
+            await sort.GiveWayAsync(Ct);
+            Assert.Equal(0, memory.BlocksHeld);
+            Assert.Equal(0, memory.Held);
+            Assert.Equal(0, memory.Measured);
+
+            List<long> sorted = [];
+            await using IAsyncEnumerator<RecordBatch> ordered = await sort.SortedAsync(Ct);
+            while (await ordered.MoveNextAsync())
+            {
+                sorted.AddRange(ordered.Current.Column(0).AsPrimitive<long>().Values);
+            }
+
+            Assert.Equal([.. rows.Select(r => r.Id).OrderDescending()], sorted);
         }
         finally
         {

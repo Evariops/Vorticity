@@ -77,7 +77,7 @@ public sealed partial class ShortTextKeysTests
         string?[] shorts = [.. Values.Where(v => v is null || Encoding.UTF8.GetByteCount(v) <= 12)];
         ShortTextKeys words = Keys(shorts);
         int[] groups = [.. Enumerable.Range(0, words.Count).Reverse()];
-        SpillBuffer run = new SpillBuffer(memory: null);
+        SpillBuffer run = SpillBuffer.Writing(memory: null);
         words.WriteKeys(groups, run);
 
         ShortTextKeys back = new ShortTextKeys(Shape(), sorted: false);
@@ -269,7 +269,7 @@ public sealed partial class ShortTextKeysTests
     /// <summary>A run of <paramref name="values"/>, as a table of bytes writes one: the null's place, then each key's hash and bytes.</summary>
     private static SpillBuffer Run(string?[] values)
     {
-        SpillBuffer run = new SpillBuffer(memory: null);
+        SpillBuffer run = SpillBuffer.Writing(memory: null);
         run.Write(Array.IndexOf(values, null));
         foreach (string? value in values)
         {

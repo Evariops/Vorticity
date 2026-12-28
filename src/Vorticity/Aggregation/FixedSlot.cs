@@ -1164,6 +1164,12 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
         // Every group of the other: its pairs in the order they lie, each to its group's target. Some
         // of them, a part of a parallel merge: their chains alone.
         FixedDistinctSlot<TValue> source = (FixedDistinctSlot<TValue>)other;
+        bool whole = _sets is null && source._sets is null && from.Length == source._groups && Numbers.AreUpto(from);
+        if (_set is null && whole && _pairs.TryMergeLaid(source._pairs, into, numbers: default, _counts))
+        {
+            return;
+        }
+
         Settle();
         source.Settle();
         if (_set is not null)
@@ -1184,7 +1190,7 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
             return;
         }
 
-        if (_sets is null && source._sets is null && from.Length == source._groups && Numbers.AreUpto(from))
+        if (whole)
         {
             _pairs.MergeAll(source._pairs, into, _counts);
             return;
@@ -1364,9 +1370,12 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
 
         // Each part's table made empty, governed, then given its share: made at its share, its first slots were the
         // table's own, outside the account that would have given them back.
+        // A part begins in its query's turn, and is counted to its end whatever its table takes.
         TableArrays tables = TableArrays.OfParts(memory);
-        await SideBySide.RunAsync(
+        tables.Overdraws = true;
+        await PairedParts.InTurnAsync(
             parts,
+            static _ => QueryMemory.Chunk,
             part =>
             {
                 DistinctValues<TValue> distinct = new DistinctValues<TValue>(skip: bits);
@@ -1387,6 +1396,7 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
                 }
             },
             degree,
+            memory,
             cancellationToken).ConfigureAwait(false);
 
         // The value of zero bits, which no slot holds, once.
@@ -1433,15 +1443,21 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
         }
 
         FixedDistinctSlot<TValue> source = (FixedDistinctSlot<TValue>)from;
+        long counts = TableGrowth.Of(_groups, groups, _counts.Length, _counts.Length, sizeof(long));
+        if (Laid && source.Laid)
+        {
+            // The slabs change hands.
+            return counts;
+        }
+
         (long least, long most) = IntegerValues.Are<TValue>() ? source._pairs.Extremes() : (long.MaxValue, long.MinValue);
-        return TableGrowth.Of(_groups, groups, _counts.Length, _counts.Length, sizeof(long))
-            + _pairs.GrowthFor(groups, (int)Math.Min(source.Pairs, int.MaxValue), least, most);
+        return counts + _pairs.GrowthFor(groups, (int)Math.Min(source.Pairs, int.MaxValue), least, most);
     }
 
     /// <summary>Each group's values, their number first.</summary>
     internal override void WriteStates(ReadOnlySpan<int> groups, SpillBuffer buffer)
     {
-        Settle();
+        _pairs.Order();
         foreach (int group in groups)
         {
             int at = buffer.Length;
@@ -1602,7 +1618,7 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
         List<SpillRun> runs = [];
         bool zero = false;
         long total = 0;
-        SpillBuffer page = new SpillBuffer(memory);
+        SpillBuffer page = SpillBuffer.Writing(memory);
         try
         {
             foreach (AggregateSlot slot in lanes)
@@ -1643,51 +1659,7 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
             async (part, token) =>
             {
                 (int first, int past) = SpillRun.Of(part, bits);
-                long capacity = 0;
-                foreach (SpillRun run in runs)
-                {
-                    capacity += run.Entries(first, past);
-                }
-
-                // The part's set, as many values as its sections hold at most: it never doubles.
-                int values = (int)Math.Min(capacity, int.MaxValue / 4);
-                long bytes = DistinctValues<TValue>.FootprintOf(values);
-
-                // Its set held before it is made, in the budget's line when other work holds the room.
-                using MemoryStep step = memory.Step();
-                if (!await step.HoldAsync(bytes, token).ConfigureAwait(false))
-                {
-                    throw memory.Exceeded("merge of a spilled distinct count", -1, bytes);
-                }
-
-                memory.Measure(bytes);
-                SpillBuffer buffer = new SpillBuffer(memory, degree);
-                try
-                {
-                    DistinctValues<TValue> distinct = new DistinctValues<TValue>(values, skip: bits);
-                    foreach (SpillRun run in runs)
-                    {
-                        // A page at a time: the run's stretch of the part may be long.
-                        long offset = run.Starts[first];
-                        long end = run.Starts[past];
-                        while (offset < end)
-                        {
-                            int length = (int)Math.Min(buffer.Page, end - offset);
-                            await run.File.ReadAsync(offset, buffer.Ensure(length), token).ConfigureAwait(false);
-                            Add(distinct, buffer.Span(length));
-                            offset += length;
-                        }
-                    }
-
-                    counts[part] = distinct.Count;
-                    distinct.Release();
-                }
-                finally
-                {
-                    // The step gives back what it held ahead, which no block drew.
-                    buffer.Release();
-                    memory.Measure(-bytes);
-                }
+                counts[part] = await CountSectionsAsync(runs, first, past, memory, degree, token).ConfigureAwait(false);
             },
             spread with { Degree = workers },
             cancellationToken).ConfigureAwait(false);
@@ -1707,6 +1679,78 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
         }
 
         _counts[0] = count;
+    }
+
+    /// <summary>
+    /// The distinct values of the sections from <paramref name="first"/> to <paramref name="past"/>, a power of two of them, in
+    /// every one of <paramref name="runs"/>: in one set when there is the room for it, waited for in the budget's line; in as
+    /// many sets one after the other as make each half the one refused otherwise, down to a section's, taken whatever is held.
+    /// </summary>
+    private static async ValueTask<long> CountSectionsAsync(List<SpillRun> runs, int first, int past, QueryMemory memory, int degree, CancellationToken cancellationToken)
+    {
+        using MemoryStep step = memory.Step();
+        long count = 0;
+        int sections = past - first;
+        while (first < past)
+        {
+            long capacity = 0;
+            foreach (SpillRun run in runs)
+            {
+                capacity += run.Entries(first, first + sections);
+            }
+
+            // As many values as the sections hold at most: the set never doubles.
+            int values = (int)Math.Min(capacity, int.MaxValue / 4);
+            long bytes = DistinctValues<TValue>.FootprintOf(values);
+            bool held = await step.HoldAsync(bytes, cancellationToken).ConfigureAwait(false);
+            if (!held && sections > 1)
+            {
+                sections /= 2;
+                continue;
+            }
+
+            if (!held)
+            {
+                memory.Count(bytes);
+            }
+
+            memory.Measure(bytes);
+            SpillBuffer buffer = SpillBuffer.Reading(memory, degree);
+            try
+            {
+                DistinctValues<TValue> distinct = new DistinctValues<TValue>(values, skip: SpillRun.SectionBits - BitOperations.Log2((uint)sections));
+                foreach (SpillRun run in runs)
+                {
+                    // A page at a time: the run's stretch of the sections may be long.
+                    long offset = run.Starts[first];
+                    long end = run.Starts[first + sections];
+                    while (offset < end)
+                    {
+                        int length = (int)Math.Min(buffer.Page, end - offset);
+                        await run.File.ReadAsync(offset, buffer.Ensure(length), cancellationToken).ConfigureAwait(false);
+                        Add(distinct, buffer.Span(length));
+                        offset += length;
+                    }
+                }
+
+                count += distinct.Count;
+                distinct.Release();
+            }
+            finally
+            {
+                // The step gives back what it held ahead, which no block drew.
+                buffer.Release();
+                memory.Measure(-bytes);
+                if (!held)
+                {
+                    memory.Shrink(bytes);
+                }
+            }
+
+            first += sections;
+        }
+
+        return count;
     }
 
     /// <summary>Adds the values of a page read back.</summary>

@@ -144,9 +144,6 @@ internal sealed class PartMerge : PartSource
         AggregationPartition.ReleaseSlots(slots);
     }
 
-    internal override ValueTask<(GroupKeys Keys, AggregateSlot[] Slots, long Reserved, long Measured)> MergeAsync(int part, CancellationToken cancellationToken) =>
-        new ValueTask<(GroupKeys, AggregateSlot[], long, long)>(Merge(part));
-
     /// <summary>
     /// A part's table and slots sized for <paramref name="expected"/> groups and a tenth, its entries at
     /// most: once its second partition is merged, its groups to come at the rate of new groups that
@@ -172,9 +169,9 @@ internal sealed class PartMerge : PartSource
     /// <summary>
     /// The part <paramref name="part"/> merged from every partition: its keys and slots, and what it
     /// reserved and measured of the query's memory, twice its groups' bytes beside the lanes' tables.
+    /// It waits in turn before it takes any of it, and is never refused once begun.
     /// </summary>
-    /// <exception cref="VortexMemoryException">The budget does not grant the part's table.</exception>
-    internal (GroupKeys Keys, AggregateSlot[] Slots, long Reserved, long Measured) Merge(int part)
+    internal override async ValueTask<(GroupKeys Keys, AggregateSlot[] Slots, long Reserved, long Measured)> MergeAsync(int part, CancellationToken cancellationToken)
     {
         int entries = 0;
         int most = 0;
@@ -199,11 +196,12 @@ internal sealed class PartMerge : PartSource
         // The part's table reserved before it is built, twice what its groups cost the lanes: a
         // doubling's room, as a lane's table keeps.
         long ahead = 2L * reserve * _perGroup;
-        if (!_memory.TryGrowNeeded(ahead))
-        {
-            throw _memory.Exceeded("merge of a group by", reserve, ahead);
-        }
+        await _memory.TakeInTurnAsync(ahead, cancellationToken).ConfigureAwait(false);
+        return Merge(part, entries, most, reserve, ahead);
+    }
 
+    private (GroupKeys Keys, AggregateSlot[] Slots, long Reserved, long Measured) Merge(int part, int entries, int most, int reserve, long ahead)
+    {
         // The part's table from the pool, counted by no account, as the reservation above stands
         // for it: given back once the part is built (LetPartGo), for the next part or query; and here, with the
         // reservation, when the part fails, its table refused past it among them, which went to the collector.
@@ -267,7 +265,7 @@ internal sealed class PartMerge : PartSource
             long more = (2 * built) - ahead;
             if (more > 0 && !_memory.TryGrowNeeded(more))
             {
-                throw _memory.Exceeded("merge of a group by", keys.Count, more);
+                _memory.Count(more);
             }
 
             lock (_gate)

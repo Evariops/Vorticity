@@ -44,13 +44,10 @@ public sealed partial class CorePressureTests
             (List<long> expected, long tables, _) = await SumsAsync(path, new QueryMemoryBudget(1L << 30), turn: false, degree: 14);
             QueryMemoryBudget under = new QueryMemoryBudget(tables / 100 * percent);
 
-            // The lanes' tables alone are refused well under their peak; near it, the ranges each lane
-            // takes from the queue move what they hold by a tenth, and the refusal with them.
-            if (percent <= 50)
-            {
-                await Assert.ThrowsAsync<VortexMemoryException>(async () => await SumsAsync(path, under, turn: false, degree: 14));
-                Assert.Equal(0, under.ReservedBytes);
-            }
+            // With no core to turn to, the lanes write their own tables to the scratch, and the answer is the same.
+            (List<long> written, _, _) = await SumsAsync(path, under, turn: false, degree: 14);
+            Assert.Equal(expected, written);
+            Assert.Equal(0, under.ReservedBytes);
 
             (List<long> pressed, _, CoreRun? core) = await SumsAsync(path, under, turn: true, degree: 14);
             Assert.Equal(expected, pressed);

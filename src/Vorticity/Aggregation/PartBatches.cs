@@ -92,6 +92,7 @@ internal sealed class PartBuilder
         try
         {
             columns ??= _sortColumns is { } sort ? sort() : _query.NewColumns();
+            using QueryMemory.Delivery delivering = outcome.Memory?.Delivers() ?? default;
             for (int from = 0; from < count; from += _batchRows)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -185,6 +186,24 @@ internal sealed class PartBuilder
         }
 
         slate.Release();
+    }
+
+    /// <summary>The stores no batch lies in let go, their blocks given back: what the result keeps for its next parts and can do without while it waits for memory.</summary>
+    internal void LetIdleGo()
+    {
+        while (true)
+        {
+            PartSlate? idle;
+            lock (_gate)
+            {
+                if (_released || !_slates.TryPop(out idle))
+                {
+                    return;
+                }
+            }
+
+            idle.Release();
+        }
     }
 
     /// <summary>Every store in the pool let go, their buffers back in the library's pool: the result is done.</summary>

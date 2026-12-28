@@ -158,6 +158,12 @@ internal sealed partial class GroupCore
     // flight, not the deposits. Chains go in and out whole, a lock a slab's worth.
     private readonly Lock _freeGate = new Lock();
     private readonly List<Block<ulong>> _slabs = [];
+
+    // The places in the list of the slabs let go before the end (LetIdleSlabs), for the next made; the batches that were cut
+    // from them, linked, which the next slab is cut into; and the batches waiting past which slabs are looked for again.
+    private readonly Stack<int> _slabsLet = new Stack<int>();
+    private PartBatch? _bare;
+    private int _idleAt = SlabBatches;
     private PartBatch? _free;
     private int _freeCount;
     private readonly int _batchWords;
@@ -550,6 +556,20 @@ internal sealed partial class GroupCore
     /// <summary>Counts the bytes of a sub-table a burst reads again.</summary>
     internal void Reloaded(long bytes) => Interlocked.Add(ref _reloaded, bytes);
 
+    /// <summary>
+    /// The bytes of the slabs that <paramref name="entries"/> entries scattered over the parts may take at most, for a lane that
+    /// holds <paramref name="free"/> batches to fill: a batch opened on every part, and one more each time one is full.
+    /// </summary>
+    internal long SlabBytes(long entries, int free)
+    {
+        long batches = BatchesFor(entries) - free;
+        return batches <= 0 ? 0 : (batches + SlabBatches - 1) / SlabBatches * SlabBatches * _batchWords * sizeof(ulong);
+    }
+
+    /// <summary>The bytes of batches that emptying a lane's table of <paramref name="groups"/> groups takes (<see cref="LaneCore.Empty"/>): exactly its entries', for one that goes out in batches of its own.</summary>
+    internal long EmptyingBytes(int groups) =>
+        groups <= Math.Max(Capacity, AggregationPartition.SampledRows) ? SlabBytes(groups, free: 0) : (long)groups * Shape.Words * sizeof(ulong);
+
     /// <summary>The batches of a slab, cut from one array.</summary>
     internal const int SlabBatches = 64;
 
@@ -561,15 +581,91 @@ internal sealed partial class GroupCore
     internal PartBatch NewSlab(LaneCore lane)
     {
         Interlocked.Add(ref _batches, SlabBatches);
-        Block<ulong> slab = _account.Rent<ulong>(SlabBatches * _batchWords, zeroed: false, overdraw: lane.Pressed);
-        PartBatch first = PartBatch.Linked(slab, SlabBatches, _batchWords, _batchEntries);
+        Block<ulong> slab = _account.Rent<ulong>(SlabBatches * _batchWords, zeroed: false, overdraw: lane.Pressed, lane.Step);
         lock (_freeGate)
         {
-            _slabs.Add(slab);
-            Made(first, SlabBatches);
-        }
+            if (_slabsLet.TryPop(out int place))
+            {
+                _slabs[place] = slab;
+            }
+            else
+            {
+                place = _slabs.Count;
+                _slabs.Add(slab);
+            }
 
-        return first;
+            if (_bare is { } bare)
+            {
+                _bare = bare.Cut(slab, place, SlabBatches, _batchWords);
+                return bare;
+            }
+
+            PartBatch first = PartBatch.Linked(slab, place, SlabBatches, _batchWords, _batchEntries);
+            Made(first, SlabBatches);
+            return first;
+        }
+    }
+
+    /// <summary>
+    /// The slabs no batch of which is being filled or holds an entry, given back to the query: what a spill leaves of the
+    /// batches it wrote. All of them, or, with <paramref name="some"/>, only once there are half as many batches waiting to be
+    /// filled again as the last time some were left.
+    /// </summary>
+    /// <remarks>
+    /// Kept to the end of the pass, they were what a query that had written every group of its core still held: up to 40 MiB
+    /// of empty batches, which eight queries under a limit of 512 MiB kept from each other while they waited for memory.
+    /// </remarks>
+    internal void LetIdleSlabs(bool some = false)
+    {
+        lock (_freeGate)
+        {
+            if (_freeCount < (some ? _idleAt : SlabBatches))
+            {
+                return;
+            }
+
+            using Vorticity.Arrays.Decoders.Canonical.Scratch<int> scratch = new(_slabs.Count, stackalloc int[128]);
+            Span<int> idle = scratch.Span[.._slabs.Count];
+            idle.Clear();
+            for (PartBatch? batch = _free; batch is not null; batch = batch.Next)
+            {
+                idle[batch.Slab]++;
+            }
+
+            // The batches of the slabs let go taken off those to fill, each slab's gathered in a chain of its own.
+            PartBatch? kept = null;
+            int left = 0;
+            Dictionary<int, PartBatch>? let = null;
+            for (PartBatch? batch = _free; batch is not null;)
+            {
+                PartBatch? next = batch.Next;
+                if (idle[batch.Slab] == SlabBatches)
+                {
+                    let ??= [];
+                    batch.Next = let.GetValueOrDefault(batch.Slab);
+                    let[batch.Slab] = batch;
+                }
+                else
+                {
+                    batch.Next = kept;
+                    kept = batch;
+                    left++;
+                }
+
+                batch = next;
+            }
+
+            _free = kept;
+            _freeCount = left;
+            _idleAt = left + Math.Max(SlabBatches, left / 2);
+            foreach ((int slab, PartBatch first) in let ?? [])
+            {
+                _bare = first.Uncut(_bare);
+                _account.Return(_slabs[slab]);
+                _slabs[slab] = default;
+                _slabsLet.Push(slab);
+            }
+        }
     }
 
     /// <summary>
@@ -577,9 +673,9 @@ internal sealed partial class GroupCore
     /// share of a lane's table emptied into the core under pressure, which its part gives
     /// back once applied (<see cref="Drop"/>).
     /// </summary>
-    internal PartBatch NewAlone(int entries)
+    internal PartBatch NewAlone(int entries, LaneCore lane)
     {
-        Block<ulong> words = _account.Rent<ulong>(entries * Shape.Words, zeroed: false, overdraw: true);
+        Block<ulong> words = _account.Rent<ulong>(entries * Shape.Words, zeroed: false, overdraw: true, lane.Step);
         Interlocked.Add(ref _alone, words.Length * sizeof(ulong));
         PartBatch batch = PartBatch.Own(words, entries);
         lock (_freeGate)
@@ -621,18 +717,38 @@ internal sealed partial class GroupCore
     /// <summary>The bytes of the batches of their own not applied yet: memory that comes back as their parts apply them.</summary>
     internal long AloneBytes => Interlocked.Read(ref _alone);
 
-    /// <summary>Every batch lanes gave back for any lane, linked, and their count; null when there is none.</summary>
-    internal PartBatch? TakeShared(out int count)
+    /// <summary>
+    /// The batches lanes gave back for any lane, linked, and their <paramref name="count"/>, <paramref name="most"/> of them at
+    /// most; null when there is none.
+    /// </summary>
+    internal PartBatch? TakeShared(out int count, int most = int.MaxValue)
     {
         lock (_freeGate)
         {
             PartBatch? first = _free;
-            count = _freeCount;
-            _free = null;
-            _freeCount = 0;
+            count = Math.Min(_freeCount, most);
+            if (count == _freeCount)
+            {
+                _free = null;
+                _freeCount = 0;
+                return first;
+            }
+
+            PartBatch last = first!;
+            for (int b = 1; b < count; b++)
+            {
+                last = last.Next!;
+            }
+
+            _free = last.Next;
+            _freeCount -= count;
+            last.Next = null;
             return first;
         }
     }
+
+    /// <summary>The batches a lane may open at most to scatter <paramref name="entries"/> entries over the parts: one on every part, and one more each time one is full.</summary>
+    internal long BatchesFor(long entries) => PartCount + (entries / _batchEntries);
 
     /// <summary>Gives <paramref name="count"/> batches, <paramref name="first"/> to <paramref name="last"/> linked, to any lane.</summary>
     internal void GiveShared(PartBatch first, PartBatch last, int count)
@@ -695,13 +811,7 @@ internal sealed partial class GroupCore
         // reader after its batch.
         if (pending > Threshold(part) && !lane.Turning && Emitter is not { Overflowing: true })
         {
-            if (Waits(pending))
-            {
-                lane.Starved = true;
-                return;
-            }
-
-            Burst(part, lane.Applier);
+            Burst(part, lane);
         }
     }
 
@@ -711,8 +821,11 @@ internal sealed partial class GroupCore
     /// a group an entry, twice over for a doubling, and a split's two halves at the sub-tables' bound.
     /// Its lane waits for the next table given back, or spills, before its next batch.
     /// </summary>
-    private bool Waits(long pending) =>
-        _memory is { } memory && !memory.CanGrow(Growth(pending)) && (Pressure is { Holding: true } || CanSpill);
+    private bool Waits(long pending, out long held)
+    {
+        held = 0;
+        return !Affords(pending, ref held) && (Pressure is { Holding: true } || CanSpill);
+    }
 
     /// <summary>The most a part's application of <paramref name="pending"/> entries may take: a group an entry, twice over for a doubling, and a split's two halves.</summary>
     private long Growth(long pending) => (2 * pending * _groupBytes) + (2 * _tableBytes);
@@ -743,13 +856,21 @@ internal sealed partial class GroupCore
         }
     }
 
-    /// <summary>Applies the part's stack while the lock is free and the count past the threshold.</summary>
-    private void Burst(CorePart part, CoreApplier applier)
+    /// <summary>Applies the part's stack while the lock is free and the count past the threshold, unless it waits for room (<see cref="Waits"/>).</summary>
+    private void Burst(CorePart part, LaneCore lane)
     {
+        CoreApplier applier = lane.Applier;
         while (part.Gate.TryEnter())
         {
+            long held = 0;
             try
             {
+                if (Waits(Volatile.Read(ref part.Pending.Value), out held))
+                {
+                    lane.Starved = true;
+                    return;
+                }
+
                 int applied = applier.Apply(part, Interlocked.Exchange(ref part.Head.Value, null), burst: true);
                 Interlocked.Add(ref part.Pending.Value, -applied);
                 Interlocked.Increment(ref _bursts);
@@ -764,6 +885,7 @@ internal sealed partial class GroupCore
             finally
             {
                 part.Gate.Exit();
+                LetApplied(held);
             }
 
             // A full fence: the release alone would let the read pass it.
@@ -992,12 +1114,17 @@ internal sealed partial class GroupCore
         lock (_freeGate)
         {
             _free = null;
-            foreach (Block<ulong> slab in _slabs)
+            _bare = null;
+            for (int s = 0; s < _slabs.Count; s++)
             {
-                _account.Return(slab);
+                if (!_slabs[s].IsDefault)
+                {
+                    _account.Return(_slabs[s]);
+                }
             }
 
             _slabs.Clear();
+            _slabsLet.Clear();
             PartBatch.Keep(_madeBatches, _madeCount);
             _madeBatches = null;
             _madeCount = 0;
@@ -1395,7 +1522,8 @@ internal sealed partial class GroupCore
     /// <summary>A part's whole stack applied; a part spilled, or one whose budget cannot take its stack's groups once it spills, writes the stack to the scratch instead.</summary>
     private async ValueTask ApplyPartAsync(CorePart part, CoreApplier applier, CancellationToken cancellationToken)
     {
-        if (Spills && (part.Runs is not null || !Affords(Volatile.Read(ref part.Pending.Value))))
+        long held = 0;
+        if (Spills && (part.Runs is not null || !Affords(Volatile.Read(ref part.Pending.Value), ref held)))
         {
             await _spilling.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
@@ -1415,12 +1543,56 @@ internal sealed partial class GroupCore
             return;
         }
 
-        int applied = applier.Apply(part, Interlocked.Exchange(ref part.Head.Value, null), burst: false);
-        Interlocked.Add(ref part.Pending.Value, -applied);
+        try
+        {
+            int applied = applier.Apply(part, Interlocked.Exchange(ref part.Head.Value, null), burst: false);
+            Interlocked.Add(ref part.Pending.Value, -applied);
+        }
+        finally
+        {
+            LetApplied(held);
+        }
     }
 
-    /// <summary>Whether the budget could take the groups of <paramref name="pending"/> entries applied at once (<see cref="Growth"/>).</summary>
-    private bool Affords(long pending) => _memory is null || _memory.CanGrow(Growth(pending));
+    /// <summary>
+    /// Whether the budget takes the groups of <paramref name="pending"/> entries applied at once (<see cref="Growth"/>): there is
+    /// room for as much on every piece of work that goes on, or it is held now, <paramref name="held"/> bytes to let go once
+    /// they are applied (<see cref="LetApplied"/>). Looked at alone, the same room was found by every lane that applied a part.
+    /// </summary>
+    private bool Affords(long pending, ref long held)
+    {
+        if (_memory is not { } memory)
+        {
+            return true;
+        }
+
+        long most = Growth(pending);
+        if (!memory.CanGrow(most))
+        {
+            return false;
+        }
+
+        if (!memory.HasRoomForEach(most))
+        {
+            if (!_account.TryHold(most))
+            {
+                return false;
+            }
+
+            held = most;
+        }
+
+        return true;
+    }
+
+    /// <summary>What was held for a stack (<see cref="Affords"/>) let go, the stack applied.</summary>
+    private void LetApplied(long held)
+    {
+        if (held > 0)
+        {
+            _account.LetHeld(held);
+        }
+    }
 
     /// <summary>What the core did, for the plan's last run.</summary>
     internal CoreRun Run()
@@ -1595,18 +1767,59 @@ internal sealed class PartBatch
     /// <summary>The batch its core made before it, in the list of every batch the core made, which the process keeps once the query is done.</summary>
     internal PartBatch? MadeNext;
 
+    /// <summary>The place of its slab among its core's; -1 for a batch of an array of its own (<see cref="Alone"/>).</summary>
+    internal int Slab { get; private set; }
+
     /// <summary>
     /// Whether the batch is an array of its own, a part's share of a lane's table emptied into the core
     /// under pressure: given back to the budget once applied, never filled again.
     /// </summary>
-    internal bool Alone { get; private set; }
+    internal bool Alone => Slab < 0;
 
     /// <summary>
-    /// <paramref name="count"/> batches, linked by <see cref="Next"/>, over <paramref name="slab"/>
-    /// from its start, <paramref name="words"/> words and <paramref name="capacity"/> entries each: those
+    /// The batches linked from this one, cut from no slab any more (<see cref="Uncut"/>), cut <paramref name="count"/> of them from
+    /// <paramref name="slab"/>, at <paramref name="place"/> among its core's: the ones past them returned, unlinked from them.
+    /// </summary>
+    internal PartBatch? Cut(Block<ulong> slab, int place, int count, int words)
+    {
+        PartBatch last = this;
+        for (int b = 0; b < count; b++)
+        {
+            last = b == 0 ? this : last.Next!;
+            last.Words = slab;
+            last.Start = b * words;
+            last.Slab = place;
+            last.Count = 0;
+        }
+
+        PartBatch? rest = last.Next;
+        last.Next = null;
+        return rest;
+    }
+
+    /// <summary>The batches linked from this one, whose slab is let go, nothing of it kept with them, linked before <paramref name="rest"/>: this one.</summary>
+    internal PartBatch Uncut(PartBatch? rest)
+    {
+        PartBatch batch = this;
+        while (true)
+        {
+            batch.Words = default;
+            if (batch.Next is not { } next)
+            {
+                batch.Next = rest;
+                return this;
+            }
+
+            batch = next;
+        }
+    }
+
+    /// <summary>
+    /// <paramref name="count"/> batches, linked by <see cref="Next"/>, over <paramref name="slab"/>, at <paramref name="place"/>
+    /// among its core's, from its start, <paramref name="words"/> words and <paramref name="capacity"/> entries each: those
     /// the process kept first, then new ones.
     /// </summary>
-    internal static PartBatch Linked(Block<ulong> slab, int count, int words, int capacity)
+    internal static PartBatch Linked(Block<ulong> slab, int place, int count, int words, int capacity)
     {
         PartBatch? kept;
         lock (s_keeping.Gate)
@@ -1641,13 +1854,13 @@ internal sealed class PartBatch
                 batch.Start = b * words;
                 batch.Capacity = capacity;
                 batch.Count = 0;
-                batch.Alone = false;
             }
             else
             {
                 batch = new PartBatch(slab, b * words, capacity);
             }
 
+            batch.Slab = place;
             batch.Next = next;
             next = batch;
         }
@@ -1656,12 +1869,7 @@ internal sealed class PartBatch
     }
 
     /// <summary>A batch of <paramref name="entries"/> entries in an array of its own, <paramref name="words"/>: one the process kept, or a new one.</summary>
-    internal static PartBatch Own(Block<ulong> words, int entries)
-    {
-        PartBatch batch = Linked(words, 1, 0, entries);
-        batch.Alone = true;
-        return batch;
-    }
+    internal static PartBatch Own(Block<ulong> words, int entries) => Linked(words, place: -1, 1, 0, entries);
 
     /// <summary>
     /// The <paramref name="count"/> batches linked from <paramref name="made"/> through <see cref="MadeNext"/>, which a
@@ -2185,6 +2393,75 @@ internal sealed class LaneCore
     /// </summary>
     internal bool Pressed { get; set; }
 
+    /// <summary>The lane's own piece of the pass, whose memory held ahead its batches draw on first; null outside a pass.</summary>
+    internal MemoryStep? Step { get; set; }
+
+    /// <summary>The bytes of batches a cache of <paramref name="groups"/> groups may take at most as it is copied into them.</summary>
+    internal long FlushBytes(long groups) => _core.SlabBytes(groups, _freeCount);
+
+    /// <summary>Takes for the lane, of the batches any lane may fill, those a cache of <paramref name="groups"/> groups may take: it asks for no new ones instead (<see cref="FlushBytes"/>).</summary>
+    internal void Stock(long groups)
+    {
+        long lacks = _core.BatchesFor(groups) - _freeCount;
+        if (lacks > 0 && _core.TakeShared(out int count, (int)lacks) is { } first)
+        {
+            Append(first, count);
+        }
+    }
+
+    private void Append(PartBatch first, int count)
+    {
+        PartBatch last = first;
+        while (last.Next is { } next)
+        {
+            last = next;
+        }
+
+        last.Next = _free;
+        _free = first;
+        _freeCount += count;
+    }
+
+    /// <summary>Whether the lane holds batches, to fill or being filled, which it can give back (<see cref="GiveBatches"/>).</summary>
+    internal bool HoldsBatches => _free is not null || Array.Exists(_open, open => open is not null);
+
+    /// <summary>The lane's batches given back between two of the pass's batches: those being filled deposited, for a spill to write, the others for any lane.</summary>
+    internal void GiveBatches()
+    {
+        for (int p = 0; p < _open.Length; p++)
+        {
+            if (_open[p] is not { } batch)
+            {
+                continue;
+            }
+
+            _open[p] = null;
+            if (batch.Count > 0)
+            {
+                _core.Deposit(p, batch, lane: null);
+            }
+            else
+            {
+                batch.Next = _free;
+                _free = batch;
+                _freeCount++;
+            }
+        }
+
+        if (_free is { } first)
+        {
+            PartBatch last = first;
+            while (last.Next is { } next)
+            {
+                last = next;
+            }
+
+            _core.GiveShared(first, last, _freeCount);
+            _free = null;
+            _freeCount = 0;
+        }
+    }
+
     /// <summary>Whether a stack the lane would have applied waits for room: the lane waits for the next table given back before its next batch.</summary>
     internal bool Starved { get; set; }
 
@@ -2353,7 +2630,7 @@ internal sealed class LaneCore
                     _core.Deposit(p, open, this);
                 }
 
-                _open[p] = _core.NewAlone(counts[p]);
+                _open[p] = _core.NewAlone(counts[p], this);
             }
         }
 
@@ -2923,6 +3200,17 @@ internal static class EntryKeys
             {
                 counts[lane.PartOf(keys[g])]++;
             }
+        }
+    }
+
+    /// <summary>The part of each entry of <paramref name="batch"/> from <paramref name="first"/> on, one for each of <paramref name="parts"/>, as <see cref="Scatter"/> would place it in <paramref name="lane"/>'s core.</summary>
+    internal static void PartsOf<TKey>(PartBatch batch, int first, LaneCore lane, Span<int> parts)
+        where TKey : unmanaged
+    {
+        EntryShape shape = lane.Shape;
+        for (int i = 0; i < parts.Length; i++)
+        {
+            parts[i] = lane.PartOf(KeyAt<TKey>(batch, shape, first + i));
         }
     }
 

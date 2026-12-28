@@ -39,8 +39,12 @@ internal sealed class QueryMemory : IDisposable
     internal QueryMemory(QueryMemoryBudget budget)
     {
         _budget = budget;
+        Began = QueryMemoryBudget.Begins();
         budget.Enter();
     }
+
+    /// <summary>When the query began, among those of the process: its place in the line of its budget (<see cref="QueryMemoryBudget.Begins"/>).</summary>
+    internal long Began { get; }
 
     /// <summary>The memory of a question that starts here, under <paramref name="session"/>'s budget, the process's when it gives none.</summary>
     internal static QueryMemory Start(VortexSession session) => new QueryMemory(QueryMemoryBudget.Of(session));
@@ -133,6 +137,9 @@ internal sealed class QueryMemory : IDisposable
         private long _held;
         private long _reserved;
 
+        /// <summary>What the question's blocks hold.</summary>
+        internal long Held => Math.Max(0, Volatile.Read(ref _held));
+
         /// <summary>What the question's blocks reserved past what the question reserved itself.</summary>
         internal long ReservedPast => Volatile.Read(ref _reserved);
 
@@ -157,10 +164,15 @@ internal sealed class QueryMemory : IDisposable
             // What a block the pool kept holds past the question's own is in the heap already, and is not weighed against
             // the rest of the process's memory.
             QueryMemoryBudget budget = memory._budget.Root;
-            if (InjectedRefusals.Refuse() || (!budget.TryReserve(extra, kept) && !budget.Force(extra, kept)))
+            if (InjectedRefusals.Refuse() || (!budget.TryReserve(extra, kept) && !budget.Force(extra, kept, first: memory.GoesFirst)))
             {
-                Interlocked.Add(ref _held, -bytes);
-                return false;
+                if (Volatile.Read(ref memory._delivering) == 0)
+                {
+                    Interlocked.Add(ref _held, -bytes);
+                    return false;
+                }
+
+                budget.Count(extra);
             }
 
             budget.Measure(extra);
@@ -216,6 +228,48 @@ internal sealed class QueryMemory : IDisposable
 
     /// <summary>The bytes the query holds of its budget.</summary>
     internal long Held => Volatile.Read(ref _held);
+
+    /// <summary>The bytes of the blocks its account counts, drawn on what the query reserved or past it.</summary>
+    internal long BlocksHeld => Volatile.Read(ref _account)?.Held ?? 0;
+
+    // The query's steps that nothing else goes on beside (MemoryStep), whose blocks come as the first of the line's.
+    private int _first;
+
+    /// <summary>Whether a step of the query is the first of the line, nothing else going on that would make it room.</summary>
+    internal bool GoesFirst => Volatile.Read(ref _first) > 0;
+
+    /// <summary>One more of the query's steps is the first of the line (<see cref="GoesFirst"/>), or one fewer.</summary>
+    internal void First(int change) => Interlocked.Add(ref _first, change);
+
+    // The stretches under way that build the result's batches (Delivers).
+    private int _delivering;
+
+    /// <summary>
+    /// A stretch that builds batches of the result from the groups the query holds, until disposed: its blocks are counted
+    /// whatever the budget has left (<see cref="Count"/>). The groups go back once their batches are read, a part's table as
+    /// soon as they are built: a batch refused for want of room failed the query with a part merged and about to be let go.
+    /// </summary>
+    internal Delivery Delivers() => new Delivery(this);
+
+    /// <summary>A stretch that builds the result's batches (<see cref="Delivers"/>), ended once disposed.</summary>
+    internal readonly struct Delivery : IDisposable
+    {
+        private readonly QueryMemory? _memory;
+
+        internal Delivery(QueryMemory memory)
+        {
+            _memory = memory;
+            Interlocked.Increment(ref memory._delivering);
+        }
+
+        public void Dispose()
+        {
+            if (_memory is { } memory)
+            {
+                Interlocked.Decrement(ref memory._delivering);
+            }
+        }
+    }
 
     /// <summary>The most bytes the query held of its budget at once.</summary>
     internal long Peak => Volatile.Read(ref _peak);
@@ -276,8 +330,8 @@ internal sealed class QueryMemory : IDisposable
         }
     }
 
-    /// <summary>The ceiling of the query's budget, as it stands.</summary>
-    internal long Ceiling => _budget.CeilingBytes;
+    /// <summary>The ceiling of the query's budget, as it stands, or the process's when that is less.</summary>
+    internal long Ceiling => _budget.LeastCeiling;
 
     /// <summary>The bytes its tables hold, as last measured: at most what it holds of its budget, which keeps room for their growth.</summary>
     internal long Measured => Volatile.Read(ref _measured);
@@ -319,22 +373,43 @@ internal sealed class QueryMemory : IDisposable
         return true;
     }
 
-    /// <summary>Whether no other work of a question goes on in the process that would give back memory.</summary>
-    internal bool AloneInProcess => _budget.AloneInProcess;
+    /// <summary><see cref="TryGrow"/>, but false at once when the room is not there: no memory kept let go, nor a collection, to make it.</summary>
+    internal bool TryGrowInRoom(long bytes) => _budget.HasRoom(bytes) && TryGrow(bytes);
+
+    /// <summary>Whether the budget and the process's hold <paramref name="bytes"/> more now, whoever waits for them.</summary>
+    internal bool HasRoom(long bytes) => _budget.HasRoom(bytes);
+
+    /// <summary>Whether nothing waits for memory, and there is room for <paramref name="bytes"/> more for each piece of work that goes on (<see cref="QueryMemoryBudget.HasRoomForEach"/>).</summary>
+    internal bool HasRoomForEach(long bytes) => LineIsEmpty && _budget.HasRoomForEach(bytes);
+
+    /// <summary>
+    /// What a query that writes its groups to the scratch goes down to: three quarters of its budget's ceiling; of its share
+    /// of it, while other work waits for memory.
+    /// </summary>
+    internal long SpillsDownTo => (_budget.LineIsEmpty ? Ceiling : Ceiling / Math.Max(1, _budget.ActiveQueries)) / 4 * 3;
+
+    /// <summary>
+    /// What the query holds aside and can write to the scratch, a sort's rows gathered: written while a step of the query waits
+    /// for memory, once the first of the line needs it. Null for nothing.
+    /// </summary>
+    internal Func<CancellationToken, ValueTask>? GivesWay { get; set; }
+
+    /// <summary>Whether no work of a question goes on beside the piece that asks that would make room for <paramref name="bytes"/> more.</summary>
+    internal bool NoneElseGoesOn(long bytes) => _budget.NoneGoesOn(bytes, asking: 1);
 
     /// <summary>Whether no work waits for memory under the query's budget nor the process's: work that comes joins the line otherwise.</summary>
     internal bool LineIsEmpty => _budget.LineIsEmpty;
 
     /// <summary>
-    /// Waits for <paramref name="bytes"/> of its budget for <paramref name="step"/>, in the budget's line, the oldest first, and
+    /// Waits for <paramref name="bytes"/> of its budget for <paramref name="step"/>, in the budget's line, the first question to begin first, and
     /// holds them once granted, as <see cref="TryGrow"/> would have: rather than fail on memory that the work holding it gives
     /// back as it goes. False, nothing held, once nothing under the budget goes on that would make the room, the step then the
-    /// one that does.
+    /// one that does; or, with <paramref name="gives"/>, when it is to give back what it holds to the first of the line.
     /// </summary>
     /// <exception cref="OperationCanceledException">The wait was cancelled; nothing is held.</exception>
-    internal async ValueTask<bool> TurnAsync(long bytes, MemoryStep step, CancellationToken cancellationToken)
+    internal async ValueTask<bool> TurnAsync(long bytes, MemoryStep step, bool gives, CancellationToken cancellationToken)
     {
-        if (await _budget.TurnAsync(bytes, step, cancellationToken).ConfigureAwait(false) is not { } grant)
+        if (await _budget.TurnAsync(bytes, step, gives, cancellationToken).ConfigureAwait(false) is not { } grant)
         {
             return false;
         }
@@ -343,16 +418,67 @@ internal sealed class QueryMemory : IDisposable
         return true;
     }
 
-    /// <summary>Reserves <paramref name="bytes"/> past the budget's ceiling; false, and nothing reserved, when the process cannot hold them.</summary>
-    internal bool TryForce(long bytes)
+    /// <summary>
+    /// Reserves <paramref name="bytes"/> past the budget's ceiling; false, and nothing reserved, when the process cannot hold
+    /// them: more of them for the <paramref name="first"/> of the line, once nothing else goes on (<see cref="QueryMemoryBudget.Force"/>).
+    /// </summary>
+    internal bool TryForce(long bytes, bool first = false)
     {
-        if (!_budget.Force(bytes))
+        if (!_budget.Force(bytes, first: first))
         {
             return false;
         }
 
         Raise(Interlocked.Add(ref _held, bytes));
         return true;
+    }
+
+    /// <summary>
+    /// Reserves <paramref name="bytes"/> for the one piece of work that goes on, which the process could hold were it not for what
+    /// the others' readers have in hand (<see cref="QueryMemoryBudget.Pass"/>); false, and nothing reserved, otherwise.
+    /// </summary>
+    internal bool TryPass(long bytes)
+    {
+        if (!_budget.Pass(bytes, Held))
+        {
+            return false;
+        }
+
+        Raise(Interlocked.Add(ref _held, bytes));
+        return true;
+    }
+
+    /// <summary>
+    /// The bytes, counted and measured, of what the query gives memory back by, a page it writes to the scratch from:
+    /// <paramref name="most"/>, half as many while there is no room for them, down to <paramref name="least"/>, which are
+    /// counted whatever the budget holds. It never waits for them: it would hold meanwhile all it is about to give back.
+    /// </summary>
+    internal long Tool(long most, long least)
+    {
+        while (most > least && !TryGrowInRoom(most))
+        {
+            most = Math.Max(least, most / 2);
+        }
+
+        if (most <= least)
+        {
+            most = least;
+            Count(most);
+        }
+
+        Measure(most);
+        return most;
+    }
+
+    /// <summary>
+    /// Counts <paramref name="bytes"/> the query holds whatever its budget has left: what it gives memory back by, and what a
+    /// piece of work goes on with to its end, whose room was there as it began and is there no more, the rest of the process
+    /// having grown.
+    /// </summary>
+    internal void Count(long bytes)
+    {
+        _budget.Count(bytes);
+        Raise(Interlocked.Add(ref _held, bytes));
     }
 
     // What the query does now, in one word so that its share of the work that goes on is read and changed at once: 16 bits
@@ -462,6 +588,35 @@ internal sealed class QueryMemory : IDisposable
         }
 
         Measure(bytes);
+    }
+
+    /// <summary><see cref="Hold"/> for the little that work goes on with to its end beside what it holds: past the budget rather than fail (<see cref="Count"/>).</summary>
+    internal void HoldOn(long bytes)
+    {
+        if (!TryGrowNeeded(bytes) && !TryForce(bytes))
+        {
+            Count(bytes);
+        }
+
+        Measure(bytes);
+    }
+
+    /// <summary>
+    /// Takes <paramref name="bytes"/> for a piece that cannot be made smaller, beside tables its question cannot write aside:
+    /// at once when there is the room, in turn otherwise, and past the ceiling once nothing else goes on that would make it.
+    /// The caller gives them back (<see cref="Shrink"/>).
+    /// </summary>
+    internal async ValueTask TakeInTurnAsync(long bytes, CancellationToken cancellationToken)
+    {
+        using MemoryStep step = Step();
+        if (await step.HoldAsync(bytes, cancellationToken).ConfigureAwait(false))
+        {
+            step.Keep();
+        }
+        else
+        {
+            Count(bytes);
+        }
     }
 
     /// <summary>Gives back <paramref name="bytes"/> <see cref="Hold"/> took for scratch the query let go: in the heap until a collection takes it.</summary>
@@ -637,7 +792,11 @@ internal sealed class QueryMemory : IDisposable
     /// groups (-1 when a table that grows does not tell), asks for <paramref name="asking"/> bytes its
     /// budget does not grant.
     /// </summary>
-    internal VortexMemoryException Exceeded(string what, long groups, long asking)
+    /// <param name="what">The operator.</param>
+    /// <param name="groups">The groups it holds, -1 when it does not tell.</param>
+    /// <param name="asking">The bytes it asks for.</param>
+    /// <param name="scratch">Whether the scratch refused them, its disk full, which no wait for memory would change.</param>
+    internal VortexMemoryException Exceeded(string what, long groups, long asking, bool scratch = false)
     {
         QueryMemoryBudget.CountRefusal();
         QueryMemoryBudget process = QueryMemoryBudget.Process;
@@ -650,6 +809,6 @@ internal sealed class QueryMemory : IDisposable
             : string.Empty;
         return new VortexMemoryException(string.Create(
             CultureInfo.InvariantCulture,
-            $"The {what} {holds} and asks for {asking:N0} more, past its memory budget of {_budget.CeilingBytes:N0} bytes, {_budget.ReservedBytes:N0} of which every query under it holds{shared}; the process leaves its queries {process.CeilingBytes:N0} bytes, the rest of its memory holding {process.RestText()}. Give its session a larger QueryMemoryBudget, group by fewer keys at once, or lower the degree of parallelism: each lane holds a table of the groups it meets.")) { Asked = asking };
+            $"The {what} {holds} and asks for {asking:N0} more, past its memory budget of {_budget.CeilingBytes:N0} bytes, {_budget.ReservedBytes:N0} of which every query under it holds{shared}; the process leaves its queries {process.CeilingBytes:N0} bytes, the rest of its memory holding {process.RestText()}. Give its session a larger QueryMemoryBudget, group by fewer keys at once, or lower the degree of parallelism: each lane holds a table of the groups it meets.")) { Asked = scratch ? 0 : asking };
     }
 }

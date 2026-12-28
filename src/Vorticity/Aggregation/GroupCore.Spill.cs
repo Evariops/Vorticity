@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -51,16 +52,24 @@ internal sealed partial class GroupCore
 
     /// <summary>
     /// The parts holding the most, their groups and their entries pending, written to the scratch, their
-    /// sub-tables and batches given back, the largest first, until the query holds three quarters
-    /// of its budget's ceiling at most: the lanes' deposits go on into the parts, empty again. One spill
-    /// at a time.
+    /// sub-tables and batches given back, the largest first, until the query holds no more than
+    /// <see cref="QueryMemory.SpillsDownTo"/>, or every part once with <paramref name="whole"/>, for an older question that needs
+    /// their room: the lanes' deposits go on into the parts, empty again. One spill at a time.
     /// </summary>
-    internal async ValueTask SpillAsync(CancellationToken cancellationToken)
+    /// <param name="step">The lane that spills, behind another's spill meanwhile.</param>
+    /// <param name="cancellationToken">Stops the spill.</param>
+    /// <param name="whole">Whether every part goes.</param>
+    internal async ValueTask SpillAsync(MemoryStep? step, CancellationToken cancellationToken, bool whole = false)
     {
-        await _spilling.WaitAsync(cancellationToken).ConfigureAwait(false);
+        Task turn = _spilling.WaitAsync(cancellationToken);
+        using (MemoryStep.Behind(step, turn))
+        {
+            await turn.ConfigureAwait(false);
+        }
         try
         {
             QueryMemory memory = _memory!;
+            int spilled = 0;
             do
             {
                 // A query that failed leaves what it held, and a part a failed burst emptied counted still
@@ -73,13 +82,116 @@ internal sealed partial class GroupCore
 
                 await EvictAsync(part, cancellationToken).ConfigureAwait(false);
                 await WritePendingAsync(part, cancellationToken).ConfigureAwait(false);
+                LetIdleSlabs(some: true);
             }
-            while (memory.Held > memory.Ceiling / 4 * 3);
+            while (whole ? ++spilled < PartCount : memory.Held > memory.SpillsDownTo);
         }
         finally
         {
             _spilling.Release();
         }
+    }
+
+    /// <summary>
+    /// The groups of <paramref name="table"/>, the table of the lane <paramref name="lane"/> about to turn to the core, written
+    /// to the scratch a page at a time, each page's entries in the order of their parts, a run a part; its null group stays,
+    /// which the lane keeps alone. Slower than its batches, which would hold the table once more: what a lane does when
+    /// nothing goes on that would make the room for them.
+    /// </summary>
+    internal async ValueTask WriteLaneAsync(AggregationPartition table, LaneCore lane, MemoryStep step, CancellationToken cancellationToken)
+    {
+        Task turn = _spilling.WaitAsync(cancellationToken);
+        using (MemoryStep.Behind(step, turn))
+        {
+            await turn.ConfigureAwait(false);
+        }
+        try
+        {
+            TakePages();
+            _account.Drops = true;
+            GroupKeys keys = table.Keys!;
+            int entryBytes = Shape.Words * sizeof(ulong);
+            int[] starts = new int[PartCount + 1];
+            int from = 0;
+            while (from < keys.Count)
+            {
+                from = keys.CopyEntries(table.Records is { } records ? records.Made : default, Shape, from, _words.AsSpan(), out int copied);
+                if (copied == 0)
+                {
+                    continue;
+                }
+
+                ByParts(keys, copied, lane, starts);
+                long at = await AppendAsync(copied, cancellationToken).ConfigureAwait(false);
+                for (int p = 0; p < PartCount; p++)
+                {
+                    if (starts[p + 1] > starts[p])
+                    {
+                        // Told to no emitter, nor any the part makes after: they may be the same.
+                        _parts[p].Silent = true;
+                        Ran(_parts[p], at + ((long)starts[p] * entryBytes), starts[p + 1] - starts[p], emitted: false);
+                    }
+                }
+            }
+
+            Engage();
+            Flushed(keys.Count - (keys.NullNumber >= 0 ? 1 : 0));
+            table.Keep(keys.NullNumber >= 0 ? [keys.NullNumber] : []);
+        }
+        finally
+        {
+            _spilling.Release();
+        }
+    }
+
+    /// <summary>The first <paramref name="count"/> entries of the words copied into the page in the order of their parts, part p's from <paramref name="starts"/>[p] to the next.</summary>
+    private void ByParts(GroupKeys keys, int count, LaneCore lane, int[] starts)
+    {
+        const int Block = 512;
+        PartBatch batch = new PartBatch(_words, 0, count) { Count = count };
+        Span<int> parts = stackalloc int[Block];
+        Array.Clear(starts);
+        for (int first = 0; first < count; first += Block)
+        {
+            Span<int> block = parts[..Math.Min(Block, count - first)];
+            keys.PartsOf(batch, first, lane, block);
+            foreach (int part in block)
+            {
+                starts[part + 1]++;
+            }
+        }
+
+        for (int p = 0; p < PartCount; p++)
+        {
+            starts[p + 1] += starts[p];
+        }
+
+        int words = Shape.Words;
+        Span<ulong> page = MemoryMarshal.Cast<byte, ulong>(Page().AsSpan());
+        Span<int> next = stackalloc int[PartCount];
+        starts.AsSpan(0, PartCount).CopyTo(next);
+        for (int first = 0; first < count; first += Block)
+        {
+            Span<int> block = parts[..Math.Min(Block, count - first)];
+            keys.PartsOf(batch, first, lane, block);
+            for (int i = 0; i < block.Length; i++)
+            {
+                _words.AsSpan((first + i) * words, words).CopyTo(page[(next[block[i]]++ * words)..]);
+            }
+        }
+    }
+
+    /// <summary>The page the scratch is written and read by (<see cref="Page"/>), and the words of its entries, as many, kept to the end of the core.</summary>
+    private void TakePages()
+    {
+        if (!_words.IsDefault)
+        {
+            return;
+        }
+
+        int page = Page().Length;
+        _ = _memory?.Tool(page, page);
+        _words = Blocks.Allocate<ulong>(page / sizeof(ulong));
     }
 
     /// <summary>The part whose sub-tables and pending entries hold the most, as their last application and deposits left them; null when none holds any.</summary>
@@ -263,7 +375,7 @@ internal sealed partial class GroupCore
         int bytes = entries * Shape.Words * sizeof(ulong);
         if (!_claims.TryClaim(_scratchDirectory!, bytes))
         {
-            throw _memory!.Exceeded("spill of a group by", -1, bytes);
+            throw _memory!.Exceeded("spill of a group by", -1, bytes, scratch: true);
         }
 
         // Under the host's scratch budget, every byte written counted, and given back when the scratch closes.
@@ -299,22 +411,27 @@ internal sealed partial class GroupCore
     }
 
     /// <summary>
-    /// The page the core writes and reads its scratch by, held past the budget's ceiling once: a
-    /// sixteenth of the ceiling, between 64 KiB and a megabyte.
+    /// The page the core writes and reads its scratch by, made the first time: a sixteenth of the ceiling, between
+    /// <see cref="LeastPage"/> and a megabyte, less of it for want of room (<see cref="QueryMemory.Tool"/>).
     /// </summary>
+    /// <remarks>
+    /// It is never waited for: it is what the groups held are given back by. Six questions that waited in the budget's line
+    /// for the megabyte of it kept 22 MiB of groups each from the first of the line, which failed for want of room.
+    /// </remarks>
     private byte[] Page()
     {
-        if (_page is null)
+        if (_page is { } made)
         {
-            int bytes = PageBytes();
-            _memory?.Force(bytes);
-            _page = new byte[bytes];
+            return made;
         }
 
-        return _page;
+        return _page = new byte[_memory?.Tool(PageBytes(), LeastPage) ?? PageBytes()];
     }
 
-    private int PageBytes() => (int)Math.Clamp((_memory?.Ceiling ?? RunScratch.PageBytes) / 16, 64 * 1024, RunScratch.PageBytes);
+    private int PageBytes() => (int)Math.Clamp(BitOperations.RoundUpToPowerOf2((ulong)Math.Max(0, _memory?.Ceiling ?? RunScratch.PageBytes) / 16), LeastPage, RunScratch.PageBytes);
+
+    /// <summary>The bytes of the scratch's page at least.</summary>
+    private const int LeastPage = 64 * 1024;
 
     /// <summary>
     /// A spilled part's groups in memory again: every run read back a page at a time and applied into
@@ -330,12 +447,7 @@ internal sealed partial class GroupCore
         // Each part brought back gives its arrays back once delivered: they leave the query's count, the
         // next part under its budget alone.
         _account.Drops = true;
-        if (_words.IsDefault)
-        {
-            _memory?.Force(Page().Length);
-            _words = Blocks.Allocate<ulong>(Page().Length / sizeof(ulong));
-        }
-
+        TakePages();
         if (_memory is not { } memory)
         {
             await ReadBackAsync(part, TakeTables(part), step: null, cancellationToken).ConfigureAwait(false);

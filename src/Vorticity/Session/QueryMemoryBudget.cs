@@ -17,7 +17,10 @@ namespace Vorticity;
 /// <para>
 /// A query reserves in its budget, and the budget in the process's: the sum of the ceilings the host
 /// sets may pass its limits, the process's ceiling stays the last guard. A query that needs more than
-/// its budget grants fails with a <see cref="VortexMemoryException"/>, everything it held given back.
+/// its budget has left writes what it can to the scratch and waits for what the others give back, the
+/// first to begin first; once none of them goes on, it goes past the budget, within the process's
+/// limit. What can do neither fails with a <see cref="VortexMemoryException"/>, everything it held
+/// given back.
 /// </para>
 /// <para>
 /// The budget belongs to the host: a session disposed leaves it to the sessions that share it. What a
@@ -84,8 +87,8 @@ public sealed class QueryMemoryBudget
     private readonly long _granted;
     private long _grantLeft;
 
-    // The reservations that wait for room (ReserveAsync), the oldest first, and how many: served in order as the work under
-    // the budget gives memory back.
+    // The reservations that wait for room (ReserveAsync, TurnAsync), in the order what asked them began (Waiter.Began), and
+    // how many: served in it as the work under the budget gives memory back.
     private readonly Lock _waitGate = new Lock();
     private Waiter? _firstWaiter;
     private Waiter? _lastWaiter;
@@ -235,6 +238,9 @@ public sealed class QueryMemoryBudget
     /// </summary>
     public long CeilingBytes => _process is null ? Available() : OwnCeiling;
 
+    /// <summary>What the queries under the budget may hold at once as things stand: its ceiling, or the process's when that is less.</summary>
+    internal long LeastCeiling => _process is null ? CeilingBytes : Math.Min(CeilingBytes, _process.LeastCeiling);
+
     /// <summary>A child's own ceiling: its share of the process's limit as it stands, or the one it was given.</summary>
     private long OwnCeiling => _share > 0 ? ProcessLimit() / _share : _ceiling;
 
@@ -331,8 +337,8 @@ public sealed class QueryMemoryBudget
 
     /// <summary>
     /// Reserves <paramref name="bytes"/> under this budget and the process's, waiting for room when the work under the budget
-    /// holds it: the reservation takes its turn, the oldest first, and is taken in the same step as the room another gives
-    /// back, so that none passes it; no thread waits meanwhile. Granted at once when the room is there. Null, nothing
+    /// holds it: the reservation takes its turn, the first to begin first, and is taken in the same step as the room another
+    /// gives back, so that none passes it; no thread waits meanwhile. Granted at once when the room is there. Null, nothing
     /// reserved, when it can never be granted: past the budget's ceiling, or nothing under the budget holds what would make
     /// room, which no release would then wake.
     /// </summary>
@@ -362,17 +368,23 @@ public sealed class QueryMemoryBudget
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        Waiter waiter = new Waiter(bytes) { Budget = this };
+        Waiter waiter = new Waiter(bytes, Begins()) { Budget = this };
         Join(waiter, cancellationToken);
         return new ValueTask<MemoryGrant?>(waiter.Task);
     }
 
     /// <summary>
     /// The turn of <paramref name="step"/>, a piece of a question's work the budget refused <paramref name="bytes"/>, in the
-    /// budget's line behind the reservations that wait already, the oldest first: granted once the room is there; null once
-    /// nothing under the budget goes on that would make it, the step then the one that does, to be made smaller or to go past
-    /// the ceiling. No thread waits meanwhile, and the step counts as going on again from the moment it is served.
+    /// budget's line behind those of the questions that began before its own (<see cref="Join"/>): granted once the room is
+    /// there; null once nothing under the budget goes on that would make it, the step then the one that does, to be made smaller or to go past
+    /// the ceiling; null too, with <paramref name="gives"/>, for the step to give back what it holds and ask again, when the
+    /// first of the line needs it (<see cref="AsksToGive"/>). No thread waits meanwhile, and the step counts as going on again
+    /// from the moment it is served.
     /// </summary>
+    /// <param name="bytes">The bytes to reserve.</param>
+    /// <param name="step">The piece of work that waits.</param>
+    /// <param name="gives">Whether it holds memory it gives back when told no: groups, rows it can write to the scratch.</param>
+    /// <param name="cancellationToken">Cancels the wait.</param>
     /// <remarks>
     /// The step may hold memory while it waits, and so may others in the line: none waits for good, since the line is served
     /// when the work that goes on (<see cref="GoesOn"/>) is down to none. Whether a turn comes is told by that count and by
@@ -380,10 +392,10 @@ public sealed class QueryMemoryBudget
     /// </remarks>
     /// <exception cref="OperationCanceledException">The wait was cancelled; nothing is reserved.</exception>
     /// <exception cref="Exception">What the reservation threw as its turn came, but an out-of-memory; nothing is reserved.</exception>
-    internal async ValueTask<MemoryGrant?> TurnAsync(long bytes, Aggregating.MemoryStep step, CancellationToken cancellationToken)
+    internal async ValueTask<MemoryGrant?> TurnAsync(long bytes, Aggregating.MemoryStep step, bool gives, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        Waiter waiter = new Waiter(bytes) { Budget = this, Step = step };
+        Waiter waiter = new Waiter(bytes, step.Began) { Budget = this, Step = step, Gives = gives };
         step.Park();
         try
         {
@@ -396,21 +408,35 @@ public sealed class QueryMemoryBudget
         }
     }
 
-    /// <summary>A reservation takes its place at the end of the line, which is served at once: room may have come since it was refused.</summary>
+    /// <summary>
+    /// A reservation takes its place in the line, behind those of the questions that began before its own and those of its
+    /// own already there; the line is served at once: room may have come since it was refused.
+    /// </summary>
+    /// <remarks>
+    /// In the order they were refused instead, a question served went back behind every other at its next block, each keeping
+    /// what it held meanwhile: under a limit of 1 GiB, 32 group bys took turns a block at a time, and none ended in 14 s.
+    /// The first to begin is always served first, ends, and gives back all it holds.
+    /// </remarks>
     private void Join(Waiter waiter, CancellationToken cancellationToken)
     {
         lock (_waitGate)
         {
-            if (_lastWaiter is null)
+            // From the end: a reservation is most often its line's youngest.
+            if (_lastWaiter is null || _lastWaiter.Began <= waiter.Began)
             {
-                _firstWaiter = waiter;
+                Follow(_lastWaiter, waiter);
             }
             else
             {
-                _lastWaiter.Next = waiter;
+                Waiter? before = null;
+                for (Waiter? next = _firstWaiter; next is not null && next.Began <= waiter.Began; next = next.Next)
+                {
+                    before = next;
+                }
+
+                Follow(before, waiter);
             }
 
-            _lastWaiter = waiter;
             Interlocked.Increment(ref _waiting);
         }
 
@@ -427,6 +453,32 @@ public sealed class QueryMemoryBudget
 
         Serve();
     }
+
+    /// <summary>Puts <paramref name="waiter"/> in the line right behind <paramref name="before"/>, at its head for null. Under the gate of the line.</summary>
+    private void Follow(Waiter? before, Waiter waiter)
+    {
+        if (before is null)
+        {
+            waiter.Next = _firstWaiter;
+            _firstWaiter = waiter;
+        }
+        else
+        {
+            waiter.Next = before.Next;
+            before.Next = waiter;
+        }
+
+        if (waiter.Next is null)
+        {
+            _lastWaiter = waiter;
+        }
+    }
+
+    // The questions and the jobs' reservations that began in the process, numbered in their order.
+    private static long s_began;
+
+    /// <summary>The number of a question, or of a job's reservation, that begins: lower than any that begins after.</summary>
+    internal static long Begins() => Interlocked.Increment(ref s_began);
 
     // The process's own: the budgets under it whose lines hold a reservation, served as any budget gives memory back.
     private readonly Lock _toldGate = new Lock();
@@ -500,23 +552,22 @@ public sealed class QueryMemoryBudget
 
     /// <summary>
     /// Whether no work of a question goes on that would make room for <paramref name="bytes"/> more: none under this budget,
-    /// when its own ceiling is in the way, nor any under the process's, when that one is.
+    /// when its own ceiling is in the way, nor any under the process's, when that one is; none but the piece that asks, with
+    /// <paramref name="asking"/> 1.
     /// </summary>
-    private bool NoneGoesOn(long bytes)
+    internal bool NoneGoesOn(long bytes, int asking = 0)
     {
         if (_process is null)
         {
-            return Volatile.Read(ref _goingOn) <= 0;
+            return Volatile.Read(ref _goingOn) <= asking;
         }
 
-        return (Volatile.Read(ref _goingOn) <= 0 || ReservedBytes + bytes <= OwnCeiling) && (_process.HasRoom(bytes) || _process.NoneGoesOn(bytes));
+        return (Volatile.Read(ref _goingOn) <= asking || ReservedBytes + bytes <= OwnCeiling)
+            && (_process.HasRoom(bytes) || _process.NoneGoesOn(bytes, asking));
     }
 
-    /// <summary>Whether one piece of work at most goes on in the whole process: none beside the one that asks.</summary>
-    internal bool AloneInProcess => Volatile.Read(ref Root._goingOn) <= 1;
-
     /// <summary>
-    /// Serves the reservations that wait, the oldest first, while the room is there: each taken in the same step, its task
+    /// Serves the reservations that wait, in the line's order, while the room is there: each taken in the same step, its task
     /// ended outside the gate. The first that does not fit stops the turn, unless nothing would wake it: nothing under the
     /// budget holds memory, for a job's; nothing under it goes on, for a question's step. It is told no then, and leaves the
     /// line. A cancelled one leaves its turn. A job's that does not fit keeps its place, and lets the first step behind it by
@@ -614,7 +665,8 @@ public sealed class QueryMemoryBudget
                             // other work would make the room.
                             granted = before is null && HasRoom(head.Bytes) && TryTake(head.Bytes, kept: false);
                             alone = !granted && NoneGoesOn(head.Bytes);
-                            granted = granted || (alone && TryTake(head.Bytes, kept: false));
+                            granted = granted || (alone && (TryTake(head.Bytes, kept: false) || (Root.CollectResident() && TryTake(head.Bytes, kept: false))));
+                            alone = alone && !granted && !AsksToGive(head);
                         }
                     }
                     catch (Exception failure) when (failure is not OutOfMemoryException)
@@ -637,25 +689,40 @@ public sealed class QueryMemoryBudget
 
                 lock (_waitGate)
                 {
-                    if (before is null)
+                    // Found again: an older question's may have come in front of it since.
+                    Waiter? ahead = null;
+                    for (Waiter? next = _firstWaiter; next != head; next = next!.Next)
+                    {
+                        ahead = next;
+                    }
+
+                    if (ahead is null)
                     {
                         _firstWaiter = head.Next;
                     }
                     else
                     {
-                        before.Next = head.Next;
+                        ahead.Next = head.Next;
                     }
 
                     if (head.Next is null)
                     {
-                        _lastWaiter = before;
+                        _lastWaiter = ahead;
                     }
 
                     Interlocked.Decrement(ref _waiting);
                     head.Next = null;
                 }
 
-                if (!cancelled)
+                if (!cancelled && !head.Claim())
+                {
+                    // Told meanwhile to give back what it holds, for the first of another line.
+                    if (granted)
+                    {
+                        Release(head.Bytes);
+                    }
+                }
+                else if (!cancelled)
                 {
                     // Going on again before the next of the line is looked at: one at a time goes past the ceiling.
                     head.Step?.Resume();
@@ -688,13 +755,74 @@ public sealed class QueryMemoryBudget
         }
     }
 
+    /// <summary>
+    /// Tells the youngest of the questions that wait holding memory they can give back (<see cref="Waiter.Gives"/>) to do so,
+    /// for <paramref name="head"/>, the first of the line, which finds no room though nothing goes on: what they hold is in its
+    /// way. Those of every line when the process's budget is what is short, those of this one otherwise. False when none holds
+    /// any: the head is the one that gives back then, or goes past the ceiling.
+    /// </summary>
+    /// <remarks>
+    /// Asked for once it is needed, not before each wait: most waits end with nothing written. And asked by the order of the
+    /// questions, not past a share of the ceiling: eight questions within their share each held 230 MiB between them, all
+    /// waiting, once the rest of the process had brought the ceiling down to 172, and the first of them failed.
+    /// </remarks>
+    private bool AsksToGive(Waiter head)
+    {
+        while (true)
+        {
+            Waiter? youngest = Younger(head, null);
+            if (_process is not null && !_process.HasRoom(head.Bytes))
+            {
+                QueryMemoryBudget root = Root;
+                youngest = root.Younger(head, youngest);
+                foreach (QueryMemoryBudget budget in Volatile.Read(ref root._told))
+                {
+                    youngest = budget == this ? youngest : budget.Younger(head, youngest);
+                }
+            }
+
+            if (youngest is null)
+            {
+                return false;
+            }
+
+            if (youngest.Claim())
+            {
+                // Going on before its wait ends, as one served: its line drops it at its next turn, as it does a cancelled one.
+                youngest.Step!.TellToGive();
+                youngest.TrySetResult(null);
+                return true;
+            }
+        }
+    }
+
+    /// <summary>The youngest of <paramref name="other"/> and of the reservations of this line, <paramref name="head"/> aside, that give memory back once told no.</summary>
+    private Waiter? Younger(Waiter head, Waiter? other)
+    {
+        lock (_waitGate)
+        {
+            for (Waiter? next = _firstWaiter; next is not null; next = next.Next)
+            {
+                if (next != head && next is { Gives: true, Claimed: false, Task.IsCompleted: false } && (other is null || next.Began >= other.Began))
+                {
+                    other = next;
+                }
+            }
+        }
+
+        return other;
+    }
+
     /// <summary>What a turn calls before it reserves for the head, for a test to make the reservation throw.</summary>
     internal Action? ServeFault { get; set; }
 
     /// <summary>A reservation waiting its turn: its bytes, its task, and the next one.</summary>
-    private sealed class Waiter(long bytes) : TaskCompletionSource<MemoryGrant?>(TaskCreationOptions.RunContinuationsAsynchronously)
+    private sealed class Waiter(long bytes, long began) : TaskCompletionSource<MemoryGrant?>(TaskCreationOptions.RunContinuationsAsynchronously)
     {
         internal readonly long Bytes = bytes;
+
+        /// <summary>When its question began, or it did for a job's (<see cref="Begins"/>): its place in the line.</summary>
+        internal readonly long Began = began;
         internal Waiter? Next;
         internal bool Granted;
         internal Exception? Failure;
@@ -703,6 +831,17 @@ public sealed class QueryMemoryBudget
 
         /// <summary>The piece of a question's work that waits; null for a job.</summary>
         internal Aggregating.MemoryStep? Step;
+
+        /// <summary>Whether the piece holds memory it gives back once told no (<see cref="AsksToGive"/>).</summary>
+        internal bool Gives;
+
+        private int _claimed;
+
+        /// <summary>Whether its wait is ended by a turn, or by the first of a line that asks it to give back.</summary>
+        internal bool Claimed => Volatile.Read(ref _claimed) != 0;
+
+        /// <summary>Takes the end of its wait: one of the two that may end it alone counts it as going on again.</summary>
+        internal bool Claim() => Interlocked.Exchange(ref _claimed, 1) == 0;
 
         /// <summary>
         /// Ends the wait, granted, told no, or failed by its reservation; a grant no one takes any more goes back to
@@ -1044,14 +1183,19 @@ public sealed class QueryMemoryBudget
     /// batch when the budget refuses it, or emptying its table into the core, counted all the same,
     /// before it gives back its table. The process's ceiling it
     /// passes by a sixteenth of the limit at most, half the margin the collector keeps: past that, the
-    /// heap itself would run out, and nothing is reserved.
+    /// heap itself would run out, and nothing is reserved. Half of that sixteenth is left to the
+    /// first of the line, one piece of work at a time: what writes groups to the scratch takes a little memory to give back
+    /// much, and once the others had taken the whole of it, none could write any more.
     /// </summary>
+    /// <param name="bytes">The bytes to reserve.</param>
+    /// <param name="kept">Whether they are those of a block the pool kept.</param>
+    /// <param name="first">Whether they are the first of the line's, or those of work that never waits, a writer's block: the whole sixteenth is theirs.</param>
     /// <returns>Whether it was reserved.</returns>
     /// <remarks>
     /// With <paramref name="kept"/>, the bytes of a block the pool kept: the process's budget counts them whatever it
     /// holds (<see cref="TakeKept"/>), and only a hard budget that is never passed refuses them.
     /// </remarks>
-    internal bool Force(long bytes, bool kept = false)
+    internal bool Force(long bytes, bool kept = false, bool first = false)
     {
         if (_process is null)
         {
@@ -1061,7 +1205,7 @@ public sealed class QueryMemoryBudget
                 return true;
             }
 
-            if (!TryAdd(ref _reserved, bytes, AvailableFor(bytes) + (Ceiling / 16)))
+            if (!TryAdd(ref _reserved, bytes, AvailableFor(bytes) + PastBy(first)))
             {
                 return false;
             }
@@ -1069,7 +1213,7 @@ public sealed class QueryMemoryBudget
             return true;
         }
 
-        if (Hard && !CountsPast)
+        if ((Hard && !CountsPast) || (BoundsAsProcess && ReservedBytes + bytes > OwnCeiling + PastBy(first)))
         {
             // A hard budget is never passed: the work under it gives way.
             Refuse();
@@ -1079,7 +1223,7 @@ public sealed class QueryMemoryBudget
         // The jobs' share passed as any budget is, the process bounding it: carved out of the process with no refusal, an append
         // of 324 000 rows under a limit of 1 GiB held 524 MiB of the share's 336, and a block of 64 MiB more failed the heap
         // (2026-11-16).
-        if (!_process.Force(bytes, kept))
+        if (!_process.Force(bytes, kept, first))
         {
             return false;
         }
@@ -1087,6 +1231,47 @@ public sealed class QueryMemoryBudget
         Raise(Interlocked.Add(ref _reserved, bytes));
         return true;
     }
+
+    /// <summary>
+    /// Counts <paramref name="bytes"/> under this budget and the process's, whatever they hold: for what a question gives
+    /// memory back by, some 64 KiB each at most. Refused, or waited for, it would keep all the question could give back.
+    /// </summary>
+    internal void Count(long bytes)
+    {
+        _process?.Count(bytes);
+        Raise(Interlocked.Add(ref _reserved, bytes));
+    }
+
+    /// <summary>
+    /// Counts <paramref name="bytes"/> past all <see cref="Force"/> allows, for the one piece of work that goes on, when it is
+    /// what others hold that leaves it no room: the results their readers have in hand, which come back once read, though
+    /// nothing tells when. Refused, a question that fits would fail for the few milliseconds another's batch is read; made to
+    /// wait, it would wait for good for the reader that asks it between two batches of the other. One at a time: false once
+    /// what is held passes the margin already, and false for a question that does not fit by itself.
+    /// </summary>
+    /// <param name="bytes">The bytes to count.</param>
+    /// <param name="held">What the question holds already.</param>
+    internal bool Pass(long bytes, long held)
+    {
+        for (QueryMemoryBudget? budget = this; budget is not null; budget = budget._process)
+        {
+            bool bounds = budget._process is null || budget.BoundsAsProcess;
+            long ceiling = budget._process is null ? budget.AvailableFor(bytes) : budget.OwnCeiling;
+            if ((budget.Hard && !budget.CountsPast) || (bounds && (held + bytes > ceiling || budget.ReservedBytes > ceiling + budget.PastBy(first: true))))
+            {
+                return false;
+            }
+        }
+
+        Count(bytes);
+        return true;
+    }
+
+    /// <summary>What the process's ceiling may be passed by (<see cref="Force"/>).</summary>
+    private long PastBy(bool first) => Ceiling / (first ? 16 : 32);
+
+    /// <summary>Whether a budget of a ceiling of its own is passed by no more than the process's is: the tests' stand-in for a process of that limit.</summary>
+    internal bool BoundsAsProcess { get; init; }
 
     /// <summary>
     /// The process's own: counts <paramref name="bytes"/> of a block the pool kept, parked or free in a slab alive, without
@@ -1139,8 +1324,18 @@ public sealed class QueryMemoryBudget
     }
 
     /// <summary>Whether this budget and the process's hold <paramref name="bytes"/> more now, no question's share looked at: what the first of the line waits for.</summary>
-    private bool HasRoom(long bytes) =>
+    internal bool HasRoom(long bytes) =>
         ReservedBytes + bytes <= (_process is null ? AvailableFor(bytes) : OwnCeiling) && (_process is null || _process.HasRoom(bytes));
+
+    /// <summary>
+    /// Whether this budget and the process's hold <paramref name="bytes"/> more now for each piece of the questions' work that
+    /// goes on (<see cref="GoesOn"/>): none needs to hold its own ahead then, for another that finds the same room to take it.
+    /// </summary>
+    internal bool HasRoomForEach(long bytes)
+    {
+        long all = bytes * Math.Max(1, Volatile.Read(ref _goingOn));
+        return ReservedBytes + all <= (_process is null ? AvailableFor(all) : OwnCeiling) && (_process is null || _process.HasRoomForEach(bytes));
+    }
 
     /// <summary>
     /// Gives back <paramref name="bytes"/> reserved, to this budget and the process's, the reservations that wait for room
@@ -1612,6 +1807,50 @@ public sealed class QueryMemoryBudget
         }
 
         return Available();
+    }
+
+    // The full collection after which the process held resident what it does (CollectResident).
+    private int _residentAt = -1;
+
+    /// <summary>
+    /// The process's own, for the first of a line when nothing else goes on: what the process holds resident past what the
+    /// registry knows read again, and, when it still leaves the work less than the heap's own numbers do, the collection
+    /// that hands back what the collector keeps free. False when neither is in the way, or none ran since the last one asked
+    /// so: nothing would change.
+    /// </summary>
+    /// <remarks>
+    /// Read once a second, after a burst it held for the rest of the process 580 MiB the collector had free: under a limit
+    /// of 1 GiB the budget left its questions nothing, all of them waiting, and the first of them failed on 128 KiB.
+    /// </remarks>
+    private bool CollectResident()
+    {
+        if (Volatile.Read(ref _containerTimer) is null || !ResidentBinds())
+        {
+            return false;
+        }
+
+        ReadContainer();
+        if (!ResidentBinds())
+        {
+            return true;
+        }
+
+        if (GC.CollectionCount(2) == Volatile.Read(ref _residentAt))
+        {
+            return false;
+        }
+
+        CollectUnlessUnderWay(GCCollectionMode.Aggressive, blocking: true);
+        ReadContainer();
+        Volatile.Write(ref _residentAt, GC.CollectionCount(2));
+        return true;
+    }
+
+    /// <summary>Whether what the process holds resident leaves its work less than what its heap was read to hold.</summary>
+    private bool ResidentBinds()
+    {
+        Rest rest = Volatile.Read(ref _rest);
+        return RestBytes > LiveOf(rest) + rest.Uncertain + rest.Reclaimable + rest.Pinned + Volatile.Read(ref _pending);
     }
 
     /// <summary>
