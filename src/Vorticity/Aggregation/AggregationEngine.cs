@@ -5086,6 +5086,12 @@ internal static class AggregationEngine
     private const int PartGroups = 512;
 
     /// <summary>
+    /// As <see cref="PartGroups"/>, where a group holds a sketch (<see cref="AggregateSlot.HoldsSketches"/>), of a kilobyte or
+    /// more: a thousand groups' percentiles, merged in series from 16 lanes, took as long as the lanes' whole work.
+    /// </summary>
+    private const int PartSketches = 16;
+
+    /// <summary>
     /// The partitions' groups merged into one outcome. With few groups, in series, into the partition
     /// that holds the most, whose cells stay where they are. With many, the key space cut into parts
     /// by the top bits of a hash of the keys seeded for the merge, a power of two of them, at most
@@ -5110,7 +5116,7 @@ internal static class AggregationEngine
         // share of that is below the entries the series would merge into the largest. Measured, two
         // lanes merge faster in series, eight in parts, four about alike.
         AggregationPartition biggest = partitions[largest];
-        int parts = biggest.Keys is null ? 1 : plan.MergeParts ?? Parts(degree, biggest.Keys.Count);
+        int parts = biggest.Keys is null ? 1 : plan.MergeParts ?? Parts(degree, biggest.Keys.Count, HoldSketches(biggest.Slots, inputs) ? PartSketches : PartGroups);
         long entries = 0;
         foreach (AggregationPartition partition in partitions)
         {
@@ -5373,17 +5379,31 @@ internal static class AggregationEngine
         }
     }
 
-    /// <summary>The parts a merge cuts its keys into: a power of two, at most twice the degree, and a part of <see cref="PartGroups"/> groups of the largest partition at least.</summary>
+    /// <summary>The parts a merge cuts its keys into: a power of two, at most twice the degree, and a part of <paramref name="least"/> groups of the largest partition at least.</summary>
     /// <remarks>
     /// A part gathers its entries from every partition, every <c>parts</c>-th group of each in
     /// effect: past a stride the prefetchers follow, each entry costs a miss of its own. Measured at
     /// fourteen lanes, 32, 64, 128 and 256 parts each merged slower than 16, by 10 to 250 %, though
     /// they balance the workers and fit a part's table in a core's private cache.
     /// </remarks>
-    private static int Parts(int degree, int largest)
+    private static int Parts(int degree, int largest, int least)
     {
-        int most = Math.Min(MostParts, Math.Min(2 * degree, largest / PartGroups));
+        int most = Math.Min(MostParts, Math.Min(2 * degree, largest / least));
         return most < 2 ? 1 : 1 << BitOperations.Log2((uint)most);
+    }
+
+    /// <summary>Whether a slot the rows are folded into holds a sketch a group.</summary>
+    private static bool HoldSketches(AggregateSlot[] slots, int[] inputs)
+    {
+        for (int s = 0; s < slots.Length; s++)
+        {
+            if (inputs[s] != AggregationPartition.Settled && slots[s].HoldsSketches)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>A partition's groups placed by part, the top bits of their keys' hashes, or of their numbers when <paramref name="byValue"/>; where each part's begin, and the end.</summary>
