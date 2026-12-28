@@ -212,8 +212,8 @@ internal sealed partial class GroupCore
         _memory = memory;
         _account = TableArrays.OfCore(memory);
 
-        // A core that spills takes past its budget what a stack asks more, and its lane spills the
-        // largest part before its next batch.
+        // A core that spills takes past its budget what a stack asks more, and its lane spills
+        // parts before its next batch.
         _account.Overdraws = memory is not null && plan.CoreSpills;
         Kind = kind;
         int keyBytes = kind.EntryBytes;
@@ -1618,6 +1618,8 @@ internal sealed partial class GroupCore
         {
             SpilledParts = SpilledParts,
             SpilledBytes = SpilledBytes,
+            SpilledRuns = SpilledRuns,
+            SpillReads = SpillReads,
             AppliedEntries = Interlocked.Read(ref _applied),
             MadeGroups = Interlocked.Read(ref _made),
             Reason = Reason,
@@ -1650,6 +1652,12 @@ internal sealed record CoreRun(
 
     /// <summary>The bytes it wrote there.</summary>
     internal long SpilledBytes { get; init; }
+
+    /// <summary>The runs it wrote there, a part's groups each time some were.</summary>
+    internal long SpilledRuns { get; init; }
+
+    /// <summary>The reads of the scratch that brought them back.</summary>
+    internal long SpillReads { get; init; }
 
     /// <summary>The entries the parts applied into their sub-tables, from the lanes' batches and from the scratch.</summary>
     internal long AppliedEntries { get; init; }

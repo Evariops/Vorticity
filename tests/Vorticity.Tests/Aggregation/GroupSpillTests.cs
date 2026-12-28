@@ -425,6 +425,42 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
             expected);
     }
 
+    /// <summary>
+    /// A budget that writes many small runs and merges them in many parts: the runs are gathered first, each byte read twice or
+    /// little more, in a tenth of the reads a stretch a part of every run takes, or fewer.
+    /// </summary>
+    [Fact]
+    public async Task ManySmallRunsAreGatheredBeforeTheyAreMerged()
+    {
+        (string path, Row[] rows) = await Fixture.Async;
+        Dictionary<string, TextTotal> expected = rows.GroupBy(r => r.Text).ToDictionary(g => g.Key, g => new TextTotal(g.Key, g.Count(), g.Sum(r => r.Value)));
+        string scratch = TestScratch.Create("vorticity-group-spill-");
+        try
+        {
+            QueryMemoryBudget budget = new QueryMemoryBudget(1L << 20);
+            await using VortexSession session = Session(1, budget, scratch);
+            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+            Vorticity.Aggregation grouped = file.Scan<Row>().GroupBy(r => r.Text).Select(g => (g.Key, g.Count(), g.Sum(x => x.Value)));
+            Dictionary<string, TextTotal> read = [];
+            await foreach (TextTotal total in grouped.As<TextTotal>().ToRecordsAsync(Ct))
+            {
+                read.Add(total.Text, total);
+            }
+
+            Assert.Equal(expected, read);
+            AggregationRun run = grouped.Plan.LastRun!;
+            long stretches = (long)run.SpilledRuns * run.MergeParts;
+            Assert.True(run.SpilledRuns > 8 && run.MergeParts > 8, $"{run.SpilledRuns} runs in {run.MergeParts} parts");
+            Assert.True(10 * run.SpillReads <= stretches, $"{run.SpillReads} reads for {run.SpilledRuns} runs in {run.MergeParts} parts, {run.SpilledBytes} bytes");
+            Assert.InRange(run.SpillReadBytes, 2 * run.SpilledBytes, 2.2 * run.SpilledBytes);
+            Assert.Equal(0, budget.ReservedBytes);
+        }
+        finally
+        {
+            Directory.Delete(scratch, recursive: true);
+        }
+    }
+
     [Fact]
     public async Task LanesThatEachMeetMostKeysRetireAndWriteNothing()
     {

@@ -190,6 +190,11 @@ internal sealed class CoreParts : ResultParts
         }
 
         _closed = true;
+        if (_core.SpilledParts > 0 && _plan.LastRun is { Core: { } core } run)
+        {
+            _plan.LastRun = run with { Core = core with { SpillReads = _core.SpillReads } };
+        }
+
         _core.CloseSpill();
         _stopping?.Dispose();
     }
