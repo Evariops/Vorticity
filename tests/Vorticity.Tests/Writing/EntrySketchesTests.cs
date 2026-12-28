@@ -84,6 +84,47 @@ public sealed class EntrySketchesTests
     }
 
     /// <summary>
+    /// A value as many times as a count of one byte or two holds, once more, and far more, beside values of a few rows: every
+    /// entry's bytes are those of a sketch of its values, and so are they once two entries, whose counts fit apart and not
+    /// together, are one. In runs of a value and in no order.
+    /// </summary>
+    [Theory]
+    [InlineData(255)]
+    [InlineData(256)]
+    [InlineData(65_535)]
+    [InlineData(65_536)]
+    [InlineData(150_000)]
+    public void ACountThatPassesItsWidthLosesNoValue(int most)
+    {
+        List<double>[] values =
+        [
+            [.. Enumerable.Repeat(3.0, most), .. Enumerable.Repeat(-0.5, (most / 2) + 1), 1.0, 2.0, 1e30],
+            [4.0, 4.0, -7.0],
+            [.. Enumerable.Repeat(3.0, (most / 2) + 1), .. Enumerable.Repeat(-0.5, most / 2), 0.0, 12.0],
+        ];
+        List<(int Entry, double Value)> runs = [.. values.SelectMany(static (held, entry) => held.Select(value => (entry, value)))];
+        (int Entry, double Value)[] shuffled = [.. runs];
+        new Random(29).Shuffle(shuffled);
+        foreach (List<(int Entry, double Value)> rows in new[] { runs, [.. shuffled] })
+        {
+            using EntrySketches apart = new EntrySketches(ColumnCountsBuilder.SketchBits);
+            Feed(apart, rows);
+            apart.Seal(values.Length);
+            for (int e = 0; e < values.Length; e++)
+            {
+                Assert.Equal(Encoded(values[e]), apart.Encoded(e));
+            }
+
+            using EntrySketches merged = new EntrySketches(ColumnCountsBuilder.SketchBits);
+            Feed(merged, rows);
+            merged.Remap([0, 1, 0]);
+            merged.Seal(2);
+            Assert.Equal(Encoded([.. values[0], .. values[2]]), merged.Encoded(0));
+            Assert.Equal(Encoded(values[1]), merged.Encoded(1));
+        }
+    }
+
+    /// <summary>
     /// Integers, signed and as their bits, and rows of no value have the buckets of the floats they are: each entry's bytes are
     /// those of a sketch of its rows' values.
     /// </summary>
