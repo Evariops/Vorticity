@@ -1,6 +1,6 @@
 using System.Threading;
-using ManagedCompressions.Zstd;
 using Vorticity.Buffers;
+using Vorticity.Codecs;
 
 namespace Vorticity.Writing;
 
@@ -28,7 +28,7 @@ internal static class ZstdEncoders
     /// <summary>What a compressor holds at the default level, close to two megabytes.</summary>
     private const long EncoderBytes = 2L << 20;
 
-    private static readonly ZstdCompressor?[] Encoders = new ZstdCompressor?[Capacity];
+    private static readonly ZstdFrameEncoder?[] Encoders = new ZstdFrameEncoder?[Capacity];
     private static int _count;
 
     private static readonly KeptWhole Kept = new KeptWhole("encoders", static () => Volatile.Read(ref _count) * EncoderBytes, LetGo);
@@ -37,19 +37,19 @@ internal static class ZstdEncoders
     internal static IHeldMemory Held => Kept;
 
     /// <summary>A compressor at the default level an earlier writer gave back, or a new one when none waits.</summary>
-    internal static ZstdCompressor Rent() => Rent(ZstdCompressor.DefaultLevel);
+    internal static ZstdFrameEncoder Rent() => Rent(ZstdFrameEncoder.DefaultLevel);
 
     /// <summary>A compressor at <paramref name="level"/> an earlier writer gave back, or a new one when none waits.</summary>
     /// <param name="level">The level; 0 is the default one.</param>
-    internal static ZstdCompressor Rent(int level)
+    internal static ZstdFrameEncoder Rent(int level)
     {
-        int wanted = level == 0 ? ZstdCompressor.DefaultLevel : level;
+        int wanted = level == 0 ? ZstdFrameEncoder.DefaultLevel : level;
         lock (Kept.Gate)
         {
             Kept.Took();
             for (int i = _count - 1; i >= 0; i--)
             {
-                ZstdCompressor encoder = Encoders[i]!;
+                ZstdFrameEncoder encoder = Encoders[i]!;
                 if (encoder.Level == wanted)
                 {
                     // Closed up rather than swapped, so that the kept stay in the order they came back.
@@ -61,11 +61,11 @@ internal static class ZstdEncoders
             }
         }
 
-        return new ZstdCompressor(wanted);
+        return new ZstdFrameEncoder(wanted);
     }
 
     /// <summary>Keeps <paramref name="encoder"/> for a later writer, in place of the one kept longest when full.</summary>
-    internal static void Return(ZstdCompressor encoder)
+    internal static void Return(ZstdFrameEncoder encoder)
     {
         lock (Kept.Gate)
         {

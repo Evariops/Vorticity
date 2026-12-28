@@ -70,7 +70,9 @@ internal sealed class Rounds<TKind> : IDisposable
         }
         finally
         {
+            // What a round that failed still holds goes on, or whoever closes what it reads would wait for it for ever.
             Holding = false;
+            Release();
         }
     }
 

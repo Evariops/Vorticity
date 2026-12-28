@@ -24,8 +24,8 @@ public sealed partial class FilteredFirstBatchTests
         string large = await WriteAsync(16 * Rows);
         try
         {
-            await using VortexFile one = await VortexFile.OpenAsync(small, Ct);
-            await using VortexFile sixteen = await VortexFile.OpenAsync(large, Ct);
+            await using VortexFile one = await HostProcess.OpenMappedAsync(VortexSession.Default, small, Ct);
+            await using VortexFile sixteen = await HostProcess.OpenMappedAsync(VortexSession.Default, large, Ct);
             long[] expected = [.. Enumerable.Range(0, 16 * Rows).Where(row => Noise(row) > 5).Take(10).Select(row => (long)row)];
 
             Projection<long> fromOne = one.Scan<Row>().Where(r => r.Noise > 5).Select(r => r.Key).Take(10);

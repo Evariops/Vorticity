@@ -60,7 +60,7 @@ public sealed class NativeTypeSurfaceTests
         Assert.Equal(rows.Aggregate(Int128.Zero, (sum, r) => sum + r.I128), await file.Scan<AllTypes>().SumAsync(r => r.I128, ct));
         Assert.Equal(rows.Aggregate(BigInteger.Zero, (sum, r) => sum + r.Big), await file.Scan<AllTypes>().SumAsync(r => r.Big, ct));
         Assert.Equal(rows.Where(r => r.BigN is not null).Aggregate(BigInteger.Zero, (sum, r) => sum + r.BigN!.Value), await file.Scan<AllTypes>().SumAsync(r => r.BigN, ct));
-        Assert.Equal(rows.Aggregate((nint)0, (sum, r) => sum + r.NInt), await file.Scan<AllTypes>().SumAsync(r => r.NInt, ct));
+        Assert.Equal(rows.Aggregate((NativeInteger)0, (sum, r) => sum + r.NInt), await file.Scan<AllTypes>().SumAsync(r => r.NInt, ct));
         Assert.Equal(rows.Max(r => r.Char), await file.Scan<AllTypes>().MaxAsync(r => r.Char, ct));
         Assert.Equal(rows.Min(r => r.Span), await file.Scan<AllTypes>().MinAsync(r => r.Span, ct));
         Assert.Equal(rows.Max(r => r.U128), await file.Scan<AllTypes>().MaxAsync(r => r.U128, ct));
@@ -138,6 +138,42 @@ public sealed class NativeTypeSurfaceTests
         Assert.Equal(rows.Length, offset);
     }
 
+    /// <summary>
+    /// A native integer as wide as the column's is one of its values; a narrower one, a 32-bit process's, is refused with the
+    /// type to read the column as.
+    /// </summary>
+    [Fact]
+    public async Task ANativeIntegerReadsItsColumnOrIsRefusedWithTheTypeToReadItAs()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        long[] values = [long.MinValue, -1, 0, 1, long.MaxValue];
+        string path = TypeEncodingMatrixTests.Temp();
+        try
+        {
+            await using (VortexFileWriter writer = VortexSession.Default.CreateWriter<WideInteger>(path))
+            {
+                await writer.WriteAsync<WideInteger>(values.Select(v => new WideInteger(v)).ToArray(), ct);
+                await writer.CompleteAsync(ct);
+            }
+
+            await using VortexFile file = await VortexFile.OpenAsync(path, ct);
+            if (Environment.Is64BitProcess)
+            {
+                Assert.Equal(values, await file.Scan<HostInteger>().ToRecordsAsync(ct).Select(r => (long)r.Value).ToArrayAsync(ct));
+            }
+            else
+            {
+                VortexSchemaException refused = await Assert.ThrowsAsync<VortexSchemaException>(
+                    async () => await file.Scan<HostInteger>().ToRecordsAsync(ct).CountAsync(ct));
+                Assert.Contains("read it as long", refused.Message, StringComparison.Ordinal);
+            }
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
     private static bool ThrowsOnValues(Column<Int128> column)
     {
         try
@@ -151,3 +187,11 @@ public sealed class NativeTypeSurfaceTests
         }
     }
 }
+
+/// <summary>A column of 64-bit integers.</summary>
+[VortexRecord]
+public partial record struct WideInteger(long Value);
+
+/// <summary><see cref="WideInteger"/>'s column, read as the integer of the process.</summary>
+[VortexRecord]
+public partial record struct HostInteger(nint Value);

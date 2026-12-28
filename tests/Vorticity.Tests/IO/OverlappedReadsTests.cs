@@ -16,7 +16,7 @@ public sealed class OverlappedReadsTests
     [SupportedOSPlatform("windows")]
     public unsafe void AReadThatFailsToStartUnpinsItsDestination()
     {
-        Assert.SkipUnless(OperatingSystem.IsWindows(), "the reads of overlapped structures are Windows'");
+        Assert.SkipUnless(OverlappedReads.Available, "the reads of overlapped structures are 64-bit Windows'");
         using TempFile file = new TempFile(Pattern(4_096));
 
         // Opened as the library opens a file it reads through its completion port: File.OpenHandle binds an asynchronous handle

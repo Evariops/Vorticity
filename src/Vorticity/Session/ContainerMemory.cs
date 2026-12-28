@@ -6,7 +6,8 @@ namespace Vorticity;
 
 /// <summary>
 /// What the container the process runs in says of its memory, read from its cgroup, v2 then v1: its limit, and its working
-/// set, what it uses less the clean file pages, the page cache the kernel takes back by itself when the memory runs short.
+/// set, what it uses less what the kernel takes back by itself when the memory runs short: the clean file pages of the page
+/// cache, and the entries it keeps of the files and directories it met.
 /// Null outside Linux, outside a container, or when the limit is unbounded. .NET exposes no such reading: the collector's
 /// own share of the limit is all <see cref="GC.GetGCMemoryInfo()"/> tells, and nothing of what the native allocator keeps.
 /// </summary>
@@ -17,22 +18,28 @@ namespace Vorticity;
 /// dirty ones and those being written back wait for the disk, and count.
 /// </remarks>
 /// <remarks>
+/// The kernel charges the container for the entries of the files it lists and opens too, in its reclaimable slabs. A host
+/// whose disk cache holds 5.1 million files lists them as it starts: 5.7 GiB of entries counted as its own beside the
+/// 1.9 GiB of memory it held, and the budget refused every question. The kernel only takes them back at the limit, which a
+/// host whose work is refused never reaches (2026-12-28).
+/// </remarks>
+/// <remarks>
 /// Read once when the process's budget is made, then again by its slow timer (<see cref="QueryMemoryBudget"/>), never on
 /// a thread that reserves: a read of three small files costs microseconds, which a reservation for each block a scan
 /// reads would pay.
 /// </remarks>
 /// <param name="Limit">The container's limit in bytes.</param>
-/// <param name="WorkingSet">What the container uses, less its clean file pages.</param>
+/// <param name="WorkingSet">What the container uses, less its clean file pages and its reclaimable slabs.</param>
 internal sealed record ContainerMemory(long Limit, long WorkingSet)
 {
-    /// <summary>The files of a cgroup v2's memory: its limit, its usage, its statistics and their file pages.</summary>
+    /// <summary>The files of a cgroup v2's memory: its limit, its usage, its statistics, their file pages and their reclaimable slabs.</summary>
     internal static readonly CgroupFiles V2 = new CgroupFiles(
-        "/sys/fs/cgroup", "memory.max", "memory.current", "memory.stat", ["file"], ["file_dirty", "file_writeback"]);
+        "/sys/fs/cgroup", "memory.max", "memory.current", "memory.stat", ["file"], ["file_dirty", "file_writeback"], ["slab_reclaimable"]);
 
-    /// <summary>The files of a cgroup v1's memory controller.</summary>
+    /// <summary>The files of a cgroup v1's memory controller, whose statistics do not name its slabs.</summary>
     internal static readonly CgroupFiles V1 = new CgroupFiles(
         "/sys/fs/cgroup/memory", "memory.limit_in_bytes", "memory.usage_in_bytes", "memory.stat",
-        ["total_active_file", "total_inactive_file"], ["total_dirty", "total_writeback"]);
+        ["total_active_file", "total_inactive_file"], ["total_dirty", "total_writeback"], []);
 
     /// <summary>The container's memory now; null outside Linux, outside a container, or under no limit.</summary>
     internal static ContainerMemory? Read()
@@ -81,7 +88,7 @@ internal sealed record ContainerMemory(long Limit, long WorkingSet)
             }
 
             long usage = (ReadText(Path.Join(bound, files.Usage)) is { } used ? Bytes(used) : null) ?? 0;
-            return new ContainerMemory(held, WorkingSetOf(usage, ReadText(Path.Join(bound, files.Stat)) ?? string.Empty, files.File, files.Unclean));
+            return new ContainerMemory(held, WorkingSetOf(usage, ReadText(Path.Join(bound, files.Stat)) ?? string.Empty, files));
         }
         catch (IOException)
         {
@@ -145,9 +152,10 @@ internal sealed record ContainerMemory(long Limit, long WorkingSet)
 
     /// <summary>
     /// Where a hierarchy's memory files lie, and their names: its mount, its limit, its usage, its statistics, the counts of
-    /// its file pages there, and those of the file pages that are not clean (dirty, being written back).
+    /// its file pages there, those of the file pages that are not clean (dirty, being written back), and those of the slabs
+    /// the kernel can take back (the entries of files and directories).
     /// </summary>
-    internal sealed record CgroupFiles(string Root, string Limit, string Usage, string Stat, string[] File, string[] Unclean);
+    internal sealed record CgroupFiles(string Root, string Limit, string Usage, string Stat, string[] File, string[] Unclean, string[] Slabs);
 
     /// <summary>A count of bytes as a cgroup file gives it; null for <c>max</c>, an unbounded limit, or what does not parse.</summary>
     internal static long? Bytes(string text) =>
@@ -156,16 +164,17 @@ internal sealed record ContainerMemory(long Limit, long WorkingSet)
             : null;
 
     /// <summary>
-    /// <paramref name="usage"/> less the clean file pages <paramref name="stat"/>, a cgroup's <c>memory.stat</c>, counts: the
-    /// file pages under <paramref name="file"/> less those under <paramref name="unclean"/>. What is left is what the kernel
-    /// cannot take back without the process giving it. A stat that names no file page counts the usage whole.
+    /// <paramref name="usage"/> less what <paramref name="stat"/>, a cgroup's <c>memory.stat</c>, counts as the kernel's to
+    /// take back: the file pages under <see cref="CgroupFiles.File"/> less those under <see cref="CgroupFiles.Unclean"/>, and
+    /// the slabs under <see cref="CgroupFiles.Slabs"/>. What is left is what the kernel cannot take back without the process
+    /// giving it. A stat that names no file page counts the usage whole.
     /// </summary>
-    internal static long WorkingSetOf(long usage, string stat, string[] file, string[] unclean)
+    internal static long WorkingSetOf(long usage, string stat, CgroupFiles files)
     {
-        ArgumentNullException.ThrowIfNull(file);
-        ArgumentNullException.ThrowIfNull(unclean);
+        ArgumentNullException.ThrowIfNull(files);
         long pages = 0;
         long waiting = 0;
+        long slabs = 0;
         bool named = false;
         foreach (ReadOnlySpan<char> line in stat.AsSpan().EnumerateLines())
         {
@@ -176,18 +185,22 @@ internal sealed record ContainerMemory(long Limit, long WorkingSet)
             }
 
             ReadOnlySpan<char> name = line[..space];
-            if (Names(file, name))
+            if (Names(files.File, name))
             {
                 pages += bytes;
                 named = true;
             }
-            else if (Names(unclean, name))
+            else if (Names(files.Unclean, name))
             {
                 waiting += bytes;
             }
+            else if (Names(files.Slabs, name))
+            {
+                slabs += bytes;
+            }
         }
 
-        return named ? Math.Max(0, usage - Math.Max(0, pages - waiting)) : usage;
+        return named ? Math.Max(0, usage - Math.Max(0, pages - waiting) - slabs) : usage;
     }
 
     // Whether one of the names is the stat's line's name.

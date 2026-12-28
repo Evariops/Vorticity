@@ -9,11 +9,11 @@ using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics.X86;
 using System.Threading;
 using System.Threading.Tasks;
-using ManagedCompressions.Zstd;
 using Vorticity.Arrays;
 using Vorticity.Arrays.Decoders.Canonical;
 using Vorticity.Arrays.Decoders.Compressed;
 using Vorticity.Buffers;
+using Vorticity.Codecs;
 using Vorticity.Compute;
 using Vorticity.Parquet.Codecs;
 using Vorticity.Parquet.Encodings;
@@ -179,7 +179,7 @@ internal sealed partial class ColumnChunkReader : IDisposable
     /// The ZSTD decompressors the reader's pages decompressed ahead use, one a page in flight, kept from
     /// one page to the next: the core's pool keeps sixteen, and a scan's lanes may be more.
     /// </summary>
-    private readonly ZstdDecompressor?[] _laneZstd = new ZstdDecompressor?[PageLanes.Depth];
+    private readonly ZstdFrameDecoder?[] _laneZstd = new ZstdFrameDecoder?[PageLanes.Depth];
 
     /// <summary>A reader of <paramref name="leaf"/>'s chunks.</summary>
     /// <param name="leaf">The column.</param>
@@ -1334,7 +1334,7 @@ internal sealed partial class ColumnChunkReader : IDisposable
             return;
         }
 
-        ZstdDecompressor zstd = ZstdDecoders.Rent();
+        ZstdFrameDecoder zstd = ZstdDecoders.Rent();
         try
         {
             PageCodecs.Decompress(_codec, source, destination, zstd);
@@ -1538,7 +1538,7 @@ internal sealed partial class ColumnChunkReader : IDisposable
     }
 
     /// <summary>A ZSTD decompressor for a page decompressed ahead: one of the reader's, or the core pool's.</summary>
-    private ZstdDecompressor TakeZstd()
+    private ZstdFrameDecoder TakeZstd()
     {
         for (int i = 0; i < _laneZstd.Length; i++)
         {
@@ -1552,7 +1552,7 @@ internal sealed partial class ColumnChunkReader : IDisposable
     }
 
     /// <summary>Keeps a decompressor for the reader's next page decompressed ahead, or gives it back to the core's pool.</summary>
-    private void GiveZstd(ZstdDecompressor zstd)
+    private void GiveZstd(ZstdFrameDecoder zstd)
     {
         for (int i = 0; i < _laneZstd.Length; i++)
         {
@@ -1742,7 +1742,7 @@ internal sealed partial class ColumnChunkReader : IDisposable
         /// </summary>
         protected override void Run()
         {
-            ZstdDecompressor? zstd = codec == CompressionCodec.Zstd ? reader.TakeZstd() : null;
+            ZstdFrameDecoder? zstd = codec == CompressionCodec.Zstd ? reader.TakeZstd() : null;
             try
             {
                 PageCodecs.Decompress(codec, Source.Span, Block.WritableSpan, zstd);

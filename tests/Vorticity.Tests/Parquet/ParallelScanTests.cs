@@ -39,7 +39,7 @@ public sealed partial class ParallelScanTests : IDisposable
     public async Task CutsTheRowsAtTheRowGroupsAndThePagesEveryColumnStarts()
     {
         await WriteAsync();
-        await using ParquetFile file = await ParquetFile.OpenAsync(_path, Ct);
+        await using ParquetFile file = await HostProcess.OpenMappedAsync(VortexSession.Default, _path, ParquetOpenOptions.Default, Ct);
         RowRange[] pieces = Assert.IsType<RowRange[]>(await file.Source.PiecesAsync(new ScanSpec(), 4, Ct));
         Assert.True(pieces.Length > 1);
         Assert.Equal(0, pieces[0].Start);
@@ -112,7 +112,7 @@ public sealed partial class ParallelScanTests : IDisposable
     {
         // One row group, its pages on the batches: it spreads over the lanes.
         Trade[] rows = await WriteAsync(new ParquetWriteOptions { RowGroupRows = GroupRows * Groups });
-        await using (ParquetFile file = await ParquetFile.OpenAsync(_path, Ct))
+        await using (ParquetFile file = await HostProcess.OpenMappedAsync(VortexSession.Default, _path, ParquetOpenOptions.Default, Ct))
         {
             RowRange[] pieces = Assert.IsType<RowRange[]>(await file.Source.PiecesAsync(new ScanSpec(), 4, Ct));
             Assert.True(pieces.Length >= 4, string.Join(", ", pieces));

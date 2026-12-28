@@ -4,10 +4,10 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
-using ManagedCompressions.Zstd;
 using Vorticity.Arrays;
 using Vorticity.Arrays.Decoders.Compressed;
 using Vorticity.Buffers;
+using Vorticity.Codecs;
 using Vorticity.Types;
 
 namespace Vorticity.Writing;
@@ -292,7 +292,7 @@ internal readonly partial struct ZstdPlan
             ValidityReader valid = ValidityReader.Of(arena, node.Validity);
             int first = (int)((long)item * BlockCount / Items);
             int end = (int)((long)(item + 1) * BlockCount / Items);
-            ZstdCompressor encoder = ZstdEncoders.Rent(_level);
+            ZstdFrameEncoder encoder = ZstdEncoders.Rent(_level);
             try
             {
                 for (int block = first; block < end; block++)
@@ -357,7 +357,7 @@ internal readonly partial struct ZstdPlan
         private static nint Address(ReadOnlySpan<byte> span) => (nint)Unsafe.AsPointer(ref MemoryMarshal.GetReference(span));
 
         /// <summary>A primitive's frame: the block's values as they lie, or its valid ones laid back to back.</summary>
-        private void CompressValues(ZstdCompressor encoder, CanonicalNode node, in ValidityReader valid, int block, int from, int to)
+        private void CompressValues(ZstdFrameEncoder encoder, CanonicalNode node, in ValidityReader valid, int block, int from, int to)
         {
             int width = _width;
             ReadOnlySpan<byte> source = node.Values.Span;
@@ -387,7 +387,7 @@ internal readonly partial struct ZstdPlan
         }
 
         /// <summary>A text's frame: the block's valid values, each behind its <c>u32</c> length.</summary>
-        private void CompressViews(ZstdCompressor encoder, CanonicalNode node, in ValidityReader valid, int block, int from, int to)
+        private void CompressViews(ZstdFrameEncoder encoder, CanonicalNode node, in ValidityReader valid, int block, int from, int to)
         {
             int rows = _rows;
             ReadOnlySpan<byte> views = node.Views.Span[..(rows * ViewSize)];
@@ -431,7 +431,7 @@ internal readonly partial struct ZstdPlan
         }
 
         /// <summary>Compresses frame <paramref name="block"/>, the stream of its <paramref name="values"/> values, into a room of its own.</summary>
-        private void Keep(ZstdCompressor encoder, int block, ReadOnlySpan<byte> stream, int values)
+        private void Keep(ZstdFrameEncoder encoder, int block, ReadOnlySpan<byte> stream, int values)
         {
             int at = block * Fields;
             _slots[at] = stream.Length;
@@ -442,7 +442,7 @@ internal readonly partial struct ZstdPlan
                 return;
             }
 
-            Block<byte> into = Blocks.Rent<byte>(ZstdCompressor.GetMaxCompressedLength(stream.Length));
+            Block<byte> into = Blocks.Rent<byte>(ZstdFrameEncoder.GetMaxCompressedLength(stream.Length));
             _rooms[block] = into;
             _slots[at + 2] = encoder.Compress(stream, into, out _, out int written) == OperationStatus.Done
                 ? written

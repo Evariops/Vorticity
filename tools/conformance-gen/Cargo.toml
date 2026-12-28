@@ -37,7 +37,7 @@ futures-lite = "2"
 # `BloomHash.XxHash64` writes must be bit-identical to a Parquet SBBF over the same keys, and the
 # only honest way to say that is to build one with Parquet's own implementation. Default features
 # off, so this pulls the format crate and not arrow; `bloom_filter::Sbbf` needs nothing else.
-parquet = { version = "=60.2.0", default-features = false }
+parquet = { version = "=60.3.0", default-features = false }
 # Only for `flatbuffers::root` over the footer's statistics table (src/field_stats.rs): the reader
 # no longer hands the legacy `field_stats` out, and the footer's generated code has no root
 # function for that table. The version the vortex crates resolve, so one copy serves both.
@@ -51,9 +51,9 @@ flatbuffers = "26.12.11"
 # them move under the corpus. They are the 60 family of arrow-rs, the one the reference accepts
 # since 0.95.0 and the one the parquet crate pinned above belongs to. A major of these three moves
 # with the vortex crates, never alone.
-arrow-array = "=60.2.0"
-arrow-schema = "=60.2.0"
-parquet-variant-compute = "=60.2.0"
+arrow-array = "=60.3.0"
+arrow-schema = "=60.3.0"
+parquet-variant-compute = "=60.3.0"
 
 [profile.release]
 opt-level = 1

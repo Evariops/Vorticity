@@ -3,8 +3,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using ManagedCompressions.Zstd;
 using Vorticity.Arrays;
+using Vorticity.Codecs;
 using Vorticity.Tests.Scan;
 using Xunit;
 
@@ -23,15 +23,15 @@ public sealed class ZstdDecodersTests
     {
         int count = Environment.ProcessorCount;
         Assert.True(ZstdDecoders.Capacity >= count, $"{ZstdDecoders.Capacity} kept for {count} processors");
-        ZstdDecompressor[] first = [.. Enumerable.Range(0, count).Select(_ => ZstdDecoders.Rent())];
-        foreach (ZstdDecompressor decoder in first)
+        ZstdFrameDecoder[] first = [.. Enumerable.Range(0, count).Select(_ => ZstdDecoders.Rent())];
+        foreach (ZstdFrameDecoder decoder in first)
         {
             ZstdDecoders.Return(decoder);
         }
 
-        HashSet<ZstdDecompressor> kept = new HashSet<ZstdDecompressor>(first, ReferenceEqualityComparer.Instance);
-        ZstdDecompressor[] second = [.. Enumerable.Range(0, count).Select(_ => ZstdDecoders.Rent())];
-        foreach (ZstdDecompressor decoder in second)
+        HashSet<ZstdFrameDecoder> kept = new HashSet<ZstdFrameDecoder>(first, ReferenceEqualityComparer.Instance);
+        ZstdFrameDecoder[] second = [.. Enumerable.Range(0, count).Select(_ => ZstdDecoders.Rent())];
+        foreach (ZstdFrameDecoder decoder in second)
         {
             ZstdDecoders.Return(decoder);
         }

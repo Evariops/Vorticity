@@ -136,16 +136,22 @@ public sealed class ShreddedVariantBlockTests
 
     /// <summary>
     /// Rows whose values take up to 255 bytes and one more, 65 535 and one more, 16 777 215 and one more, beside rows of a
-    /// few bytes: each row writes its offsets in the bytes its own values need.
+    /// few bytes: each row writes its offsets in the bytes its own values need. The largest are each in a block of their own:
+    /// the test holds several copies of a block, for which a 32-bit process has little room.
     /// </summary>
-    [Fact]
-    public void OffsetsTakeTheBytesTheirRowNeeds()
+    [Theory]
+    [InlineData(40, 254, 255, 256, 257, 65_534, 65_535, 65_536, 65_537, 60, 300, 20)]
+    [InlineData(40, 65_536, 16_777_214, 300, 20)]
+    [InlineData(40, 65_536, 16_777_215, 300, 20)]
+    [InlineData(40, 65_536, 16_777_216, 300, 20)]
+    [InlineData(40, 65_536, 16_777_217, 300, 20)]
+    public void OffsetsTakeTheBytesTheirRowNeeds(params int[] totals)
     {
         Key[] keys = [new Key("a", Leaf.Int8, false), new Key("b", Leaf.Binary, false), new Key("c", Leaf.String, true), new Key("d", Leaf.Bool, false)];
         byte[] bytes = new byte[(1 << 24) + 64];
         new Random(9).NextBytes(bytes);
         List<Row> rows = [];
-        foreach (int total in new[] { 40, 254, 255, 256, 257, 65_534, 65_535, 65_536, 65_537, 60, 16_777_214, 16_777_215, 16_777_216, 16_777_217, 300, 20 })
+        foreach (int total in totals)
         {
             // Two bytes of the first key, five and the length of the second, three of the third, one of the fourth.
             Row row = new Row();
@@ -158,7 +164,7 @@ public sealed class ShreddedVariantBlockTests
         }
 
         Name(rows, keys, Names.Own, [], new Random(1));
-        Same(keys, rows, [[rows.Count], [10, 6]]);
+        Same(keys, rows, [[rows.Count], [2, rows.Count - 2]]);
     }
 
     /// <summary>

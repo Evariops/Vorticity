@@ -110,15 +110,21 @@ internal sealed partial class ColumnChunkReader
         }
 
         _rowsLeft -= rows;
+        bool repeats = _leaf.MaxRepetitionLevel > 0;
         int left = rows;
-        while (left > 0 && _page is null && TrySkipPage(context, left, out int skipped))
+        while (left > 0)
         {
-            left -= skipped;
-        }
+            if (_page is null && TrySkipPage(context, left, out int skipped))
+            {
+                left -= skipped;
+                continue;
+            }
 
-        if (left > 0)
-        {
-            Plan(context, left);
+            // The rest of the page at hand, and no page after it: one the skip takes whole is stepped over in its turn, and
+            // a sparse read did not read it.
+            Page? page = _page ??= TryNextPage(context);
+            int taken = page is null ? left : Math.Min(left, repeats ? page.RowsUnread : page.Entries - page.EntriesRead);
+            Plan(context, taken);
             foreach (Segment segment in _plan)
             {
                 segment.Page.Read += segment.Values;
@@ -126,6 +132,7 @@ internal sealed partial class ColumnChunkReader
             }
 
             _plan.Clear();
+            left -= taken;
         }
 
         Entries = 0;

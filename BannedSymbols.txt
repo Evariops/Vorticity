@@ -105,15 +105,18 @@ M:System.Threading.Thread.#ctor(System.Threading.ParameterizedThreadStart,System
 # ---------------------------------------------------------------- zstd
 # vortex.zstd, vortex.zstd_buffers and Parquet's ZSTD go through ManagedCompressions.Zstd, a managed
 # zstd: nothing native per scan or per writer, and faster than the runtime's libzstd at decompression.
-T:System.IO.Compression.ZstandardDecoder; decompress with ManagedCompressions.Zstd.ZstdDecompressor, the scan's through ScanContext.Zstd (pooled by ZstdDecoders).
-T:System.IO.Compression.ZstandardEncoder; compress with ManagedCompressions.Zstd.ZstdCompressor, the writer's through Workspace.Zstd (pooled by ZstdEncoders).
-T:System.IO.Compression.ZstandardDictionary; pass the dictionary's bytes to the ZstdDecompressor or ZstdCompressor constructor of ManagedCompressions.Zstd.
-T:System.IO.Compression.ZstandardCompressionOptions; ManagedCompressions.Zstd.ZstdCompressor takes its level and dictionary in its constructor.
-T:System.IO.Compression.ZstandardStream; ManagedCompressions.Zstd compresses and decompresses whole frames in memory: ZstdCompressor, ZstdDecompressor.
+# It refuses 32-bit processes, whose zstd is the runtime's: ZstandardDecoder, ZstandardEncoder and
+# ZstandardDictionary are open for Codecs.RuntimeZstdDecoder and Codecs.RuntimeZstdEncoder, and
+# CodecShapeTests holds them to those two files. Everything else takes Codecs.ZstdFrameDecoder and
+# Codecs.ZstdFrameEncoder, pooled by ZstdDecoders and ZstdEncoders.
+T:System.IO.Compression.ZstandardCompressionOptions; Codecs.ZstdFrameEncoder takes its level in its constructor.
+T:System.IO.Compression.ZstandardDecompressionOptions; Codecs.ZstdFrameDecoder takes a frame's dictionary with the frame.
+T:System.IO.Compression.ZstandardStream; whole frames are compressed and decompressed in memory: Codecs.ZstdFrameEncoder, Codecs.ZstdFrameDecoder.
 # ---------------------------------------------------------------- native memory
 # The library allocates no native memory: the collector is the only allocator of every byte it holds,
 # so that a limit on the heap is a limit on the library, and a process past it gets an exception rather
-# than a kill. A block is a piece of a pinned slab of the pool (BlockOwner, Slabs), a secret a cell
+# than a kill. The one exception is the state of the runtime's zstd in a 32-bit process, above.
+# A block is a piece of a pinned slab of the pool (BlockOwner, Slabs), a secret a cell
 # of a pinned page of the pool wiped on dispose (SecretBytes). Nothing else is pinned: a small pinned
 # array keeps a region of the pinned heap alive (ResidueTests). Mapped files and system calls are the
 # system's, not allocations.

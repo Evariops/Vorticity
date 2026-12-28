@@ -175,5 +175,26 @@ public sealed class AlignmentTests
         }
     }
 
+    /// <summary>
+    /// The lead of an address reaches the next multiple of the alignment, whichever half of a 32-bit process's addresses it
+    /// is in: past two gigabytes, where 32-bit Linux maps first, it is negative as a signed integer.
+    /// </summary>
+    [Theory]
+    [InlineData(0x44D0_2018)]
+    [InlineData(0x7FFF_FFC1)]
+    [InlineData(unchecked((int)0x8000_0000))]
+    [InlineData(unchecked((int)0x8000_0008))]
+    [InlineData(unchecked((int)0xF7A0_1008))]
+    [InlineData(unchecked((int)0xFFFF_FF01))]
+    public void The_lead_of_an_address_reaches_a_multiple_wherever_it_lies(int address)
+    {
+        for (int alignment = 1; alignment <= VortexLimits.MaxAlignment; alignment <<= 1)
+        {
+            int lead = Alignment.LeadOf(address, alignment);
+            Assert.InRange(lead, 0, alignment - 1);
+            Assert.Equal(0u, ((uint)address + (uint)lead) % (uint)alignment);
+        }
+    }
+
     private static unsafe bool IsAlignedNull(int alignment) => Alignment.IsAligned(null, alignment);
 }

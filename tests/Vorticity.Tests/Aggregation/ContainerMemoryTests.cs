@@ -1,5 +1,6 @@
 // What the process reads of its container's memory: a limit, or none when unbounded; and a working set, what the
-// container uses less its clean file pages, the page cache the kernel takes back by itself, as v2 and v1 name them.
+// container uses less what the kernel takes back by itself: its clean file pages, as v2 and v1 name them, and the entries
+// of the files it met, which v2 alone counts.
 using System;
 using System.IO;
 using Xunit;
@@ -26,19 +27,25 @@ public sealed class ContainerMemoryTests
         const string V1 = "cache 600\nrss 400\ninactive_file 1\ntotal_active_file 200\ntotal_inactive_file 300\ntotal_dirty 30\ntotal_writeback 20\n";
         ContainerMemory.CgroupFiles v2 = ContainerMemory.V2;
         ContainerMemory.CgroupFiles v1 = ContainerMemory.V1;
-        Assert.Equal(550, ContainerMemory.WorkingSetOf(1_000, V2, v2.File, v2.Unclean));
-        Assert.Equal(550, ContainerMemory.WorkingSetOf(1_000, V1, v1.File, v1.Unclean));
+        Assert.Equal(550, ContainerMemory.WorkingSetOf(1_000, V2, v2));
+        Assert.Equal(550, ContainerMemory.WorkingSetOf(1_000, V1, v1));
 
         // Regression: a host whose questions read a disk cache on its NVMe, 6.77 GiB used, 2.13 of them anonymous and 4.58 of
         // file pages, 4.49 of these active: counted with them, as the kubelet does, its working set was 6.68 GiB, and the
         // budget refused its questions; it holds 2.19 GiB (2026-11-29).
         const long Gib = 1L << 30;
         string host = $"anon {213 * Gib / 100}\nfile {458 * Gib / 100}\nkernel {5 * Gib / 100}\nactive_file {449 * Gib / 100}\ninactive_file {9 * Gib / 100}\nfile_dirty 0\nfile_writeback 0\n";
-        Assert.Equal((677 * Gib / 100) - (458 * Gib / 100), ContainerMemory.WorkingSetOf(677 * Gib / 100, host, v2.File, v2.Unclean));
+        Assert.Equal((677 * Gib / 100) - (458 * Gib / 100), ContainerMemory.WorkingSetOf(677 * Gib / 100, host, v2));
+
+        // Regression: a host whose disk cache holds 5.1 million files listed them as it started, 7.71 GiB used, 1.91 of them
+        // anonymous and 5.72 of the entries of these files: counted with them, its working set was 7.65 GiB of its 10, and
+        // the budget refused every question; it holds 1.93 GiB (2026-12-28).
+        string listed = $"anon {191 * Gib / 100}\nfile {6 * Gib / 100}\nkernel {573 * Gib / 100}\nfile_dirty 0\nfile_writeback 0\nslab_reclaimable {572 * Gib / 100}\nslab_unreclaimable 0\nslab {572 * Gib / 100}\n";
+        Assert.Equal((771 * Gib / 100) - (6 * Gib / 100) - (572 * Gib / 100), ContainerMemory.WorkingSetOf(771 * Gib / 100, listed, v2));
 
         // A stat that names no file page counts the use whole; one past the use counts nothing.
-        Assert.Equal(1_000, ContainerMemory.WorkingSetOf(1_000, "anon 400\n", v2.File, v2.Unclean));
-        Assert.Equal(0, ContainerMemory.WorkingSetOf(100, V2, v2.File, v2.Unclean));
+        Assert.Equal(1_000, ContainerMemory.WorkingSetOf(1_000, "anon 400\n", v2));
+        Assert.Equal(0, ContainerMemory.WorkingSetOf(100, V2, v2));
     }
 
     /// <summary>The process's cgroup is the unified hierarchy's for v2, the memory controller's for v1, and the root when none is named.</summary>
@@ -86,5 +93,44 @@ public sealed class ContainerMemoryTests
         {
             Directory.Delete(root, recursive: true);
         }
+    }
+
+    /// <summary>
+    /// What everything in a container uses counts whole against a heap that is the container's share, and against a heap
+    /// held to less only past the room that leaves: a process of 2 GiB of addresses, or of a heap limit of its own, in a
+    /// container of 16 GiB that uses 2.
+    /// </summary>
+    [Fact]
+    public void TheContainersRestCountsPastTheRoomAHeapHeldToLessLeaves()
+    {
+        const long Gib = 1L << 30;
+        Assert.Equal(2 * Gib, QueryMemoryBudget.AgainstHeap(2 * Gib, 16 * Gib, 12 * Gib));
+        Assert.Equal(2 * Gib, QueryMemoryBudget.AgainstHeap(2 * Gib, 16 * Gib, 16 * Gib));
+        Assert.Equal(0, QueryMemoryBudget.AgainstHeap(2 * Gib, 16 * Gib, 2 * Gib));
+        Assert.Equal(0, QueryMemoryBudget.AgainstHeap(10 * Gib, 16 * Gib, 2 * Gib));
+        Assert.Equal(3 * Gib, QueryMemoryBudget.AgainstHeap(13 * Gib, 16 * Gib, 2 * Gib));
+    }
+
+    /// <summary>
+    /// The collector of a 32-bit process on Linux keeps the low 32 bits of a container's limit: told by the remainder it
+    /// names, and by nothing else. The container is then judged by its own limit, full from nine tenths of it.
+    /// </summary>
+    [Fact]
+    public void ALimitTheCollectorCutTo32BitsIsReadFromTheContainer()
+    {
+        const long Gib = 1L << 30;
+        ContainerMemory container = new ContainerMemory(14_338_224_128, 1_714_920_243);
+        Assert.Same(container, VortexMemory.CutLimit(1_453_322_240, container));
+        Assert.Null(VortexMemory.CutLimit(14_338_224_128, container));
+        Assert.Null(VortexMemory.CutLimit(2 * Gib, container));
+        Assert.Null(VortexMemory.CutLimit(1_453_322_240, null));
+
+        // A limit of 4 GiB at the most is read whole, and one of a multiple of it, whose low bits are none, as no limit.
+        Assert.Null(VortexMemory.CutLimit(3 * Gib, new ContainerMemory(3 * Gib, Gib)));
+        Assert.Null(VortexMemory.CutLimit(16 * Gib, new ContainerMemory(8 * Gib, Gib)));
+
+        Assert.False(VortexMemory.NearlyFull(container));
+        Assert.False(VortexMemory.NearlyFull(new ContainerMemory(10 * Gib, (9 * Gib) - 1)));
+        Assert.True(VortexMemory.NearlyFull(new ContainerMemory(10 * Gib, 9 * Gib)));
     }
 }

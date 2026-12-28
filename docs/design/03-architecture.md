@@ -9,8 +9,8 @@ itself is described in [14-public-api.md](14-public-api.md), and what each colum
 
 | constraint | consequence |
 |---|---|
-| no third-party dependency | FlatBuffers and Protobuf are read and written by runtimes in this repository, hand-written against the five schemas. There is no `Google.FlatBuffers`, `protobuf-net` or `Apache.Arrow`. Three packages are referenced: `System.IO.Hashing` from `dotnet/runtime`, for XXH3, which the shared framework does not carry, and `ManagedCompressions.Zstd` and `ManagedCompressions.Lz4`, the managed Zstandard and LZ4 of a sibling Evariops project, rather than the libzstd the runtime ships |
-| no allocation on the hot path | no LINQ, no `foreach` over interfaces, no capturing closures, no boxing, no `params` array (only `params ReadOnlySpan<T>`). Aligned buffers on managed arrays the runtime pins, pools for transient memory, `ref struct` views. The library allocates no native memory: the collector counts every byte it holds |
+| no third-party dependency | FlatBuffers and Protobuf are read and written by runtimes in this repository, hand-written against the five schemas. There is no `Google.FlatBuffers`, `protobuf-net` or `Apache.Arrow`. Three packages are referenced: `System.IO.Hashing` from `dotnet/runtime`, for XXH3, which the shared framework does not carry, and `ManagedCompressions.Zstd` and `ManagedCompressions.Lz4`, the managed Zstandard and LZ4 of a sibling Evariops project, rather than the libzstd the runtime ships, but [in a 32-bit process](#11-a-32-bit-process) |
+| no allocation on the hot path | no LINQ, no `foreach` over interfaces, no capturing closures, no boxing, no `params` array (only `params ReadOnlySpan<T>`). Aligned buffers on managed arrays the runtime pins, pools for transient memory, `ref struct` views. The library allocates no native memory: the collector counts every byte it holds. The one exception is the state of the runtime's zstd in a 32-bit process |
 | SIMD with a scalar twin | `System.Runtime.Intrinsics`: `Vector128` everywhere, `Vector256` and `Vector512` where the hardware has them, and a scalar path that the suite runs under `DOTNET_EnableHWIntrinsic=0` and compares bit for bit |
 | async only where there is I/O | `ValueTask` and `ConfigureAwait(false)` throughout, with no blocking public call and no synchronous twin of an asynchronous one. A source whose reads complete at once (a mapped file, bytes in memory) pays for a completed `ValueTask`, not for a second code path. Pure CPU work stays synchronous: filling a builder, row encoding, decode kernels, a merge or a sort split into parts the caller awaits. A builder never reads |
 | streaming, bounded | every source, operator and sink exchanges batches, pulled by its consumer. The async boundary is the batch, and every loop inside one is synchronous. Read-ahead is a bounded window, an operator holds its open state and never its input, a result is a stream of batches like a file's, and a consumer that stops also stops the reads. What a query costs before its first answer, and what it holds while it runs, is measured ([the flow](16-queries.md#2-the-flow)) |
@@ -32,6 +32,25 @@ file bytes in place.
 Cancellation is accepted wherever it is actionable: an open, a segment read, a scan's enumeration,
 every answer a scan computes, every write. It is not threaded through decode kernels, which are
 short and CPU-bound. The granularity is the batch.
+
+### 1.1. A 32-bit process
+
+The library is built for a 64-bit process, and runs in a 32-bit one: every offset and length of a
+format is a `long` or checked down to an `int`, and nothing it lays out depends on the size of a
+pointer. What such a process cannot do is decided in one place each:
+
+| what | in a 32-bit process | where |
+|---|---|---|
+| zstd | `ManagedCompressions.Zstd` refuses a 32-bit process, as it compares pointers moved by lengths the input declares, which a 32-bit address may wrap. The runtime's libzstd serves instead, one whole frame a call. `BannedSymbols.txt` leaves its three types open and `CodecShapeTests` holds them to the two files that adapt them | `ZstdFrameDecoder`, `ZstdFrameEncoder` |
+| LZ4 | refused there for the same reason, and the runtime has none: a codec over spans, bounds checked, which writes valid blocks and not lz4's own | `Lz4Blocks`, `SpanLz4` |
+| mapped files | none: a path is read positionally whatever `MapFiles` says, as a few files mapped whole would take the addresses the heap needs | `VortexSession.MapsFiles` |
+| memory | the collector reports a limit past what the process addresses, so budgets hold to 2 GiB of heap at most. A container's use counts against that heap only past the room the container has beyond it. On Linux the collector keeps the low 32 bits of a container's limit past 4 GiB, and would find a load high at any use: the limit is read from the container then | `VortexMemory`, `QueryMemoryBudget` |
+| addresses | half of them are negative as an `nint`: an address is never a position, and is rounded by `Alignment.LeadOf` | `Slabs`, `BlockOwner` |
+| 64-bit words | an array of bytes starts on a multiple of four, and a 32-bit Arm processor faults on an interlocked access or a load of a double that does not start on its own: words shared between lanes are 32 bits wide, and doubles at any offset of a page are read unaligned | `Slots`, `WkbBounds` |
+
+The choice of a codec is a test of `IntPtr.Size`, a constant to the JIT and to Native AOT: a 64-bit
+process runs what it would without it. CI runs the test suite in x86 processes on Windows, but for
+the classes that hold a 64-bit process to its allocations.
 
 ## 2. Where things are
 

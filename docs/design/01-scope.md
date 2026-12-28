@@ -29,7 +29,8 @@ FlatBuffers and Protobuf runtimes are written here. The Zstandard and LZ4 codecs
 project, [ManagedCompressions](https://github.com/Evariops/ManagedCompressions). The only other
 package the core references is Microsoft's `System.IO.Hashing` (see
 [the founding constraints](03-architecture.md#1-founding-constraints)). It is compatible with Native
-AOT and trimming.
+AOT and trimming, and runs in a 32-bit process as in a 64-bit one, for which it is built and measured
+([what a 32-bit process changes](03-architecture.md#11-a-32-bit-process)).
 
 | package | what it holds |
 |---|---|

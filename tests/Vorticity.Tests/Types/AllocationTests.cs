@@ -71,13 +71,15 @@ public sealed class AllocationTests
     /// <summary>
     /// Both handles are a reference plus two ints, and both were already padded to two words by the
     /// reference's alignment. Anything that pushes either past 16 bytes makes every schema array,
-    /// every statistics table and every copy of a handle cost half again as much.
+    /// every statistics table and every copy of a handle cost half again as much. In a 32-bit
+    /// process they are the three words they hold.
     /// </summary>
     [Fact]
     public void HandlesAreTwoWords()
     {
-        Assert.Equal(16, Unsafe.SizeOf<DType>());
-        Assert.Equal(16, Unsafe.SizeOf<ScalarValue>());
+        int words = IntPtr.Size == sizeof(long) ? 16 : 12;
+        Assert.Equal(words, Unsafe.SizeOf<DType>());
+        Assert.Equal(words, Unsafe.SizeOf<ScalarValue>());
     }
 
     [Fact]

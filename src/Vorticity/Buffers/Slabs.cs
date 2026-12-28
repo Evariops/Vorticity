@@ -263,7 +263,7 @@ internal static class Slabs
             Id = Interlocked.Increment(ref s_made);
             Array = GC.AllocateUninitializedArray<byte>(Regions.ArrayBytes(spanBytes), pinned: true);
             nint address = (nint)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(Array));
-            Base = (int)(Alignment.AlignUp(address, VortexLimits.MaxAlignment) - address);
+            Base = Alignment.LeadOf(address, VortexLimits.MaxAlignment);
             _heads.AsSpan().Fill(-1);
 
             // The pages the array holds whole, cut in the largest aligned pieces; the pages past them are never free.

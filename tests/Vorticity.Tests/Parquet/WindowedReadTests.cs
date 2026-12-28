@@ -130,7 +130,9 @@ public sealed class WindowedReadTests : IDisposable
     private static async Task<(UInt128[] Rows, ScanMetrics Metrics)> ScanAsync(string path, bool mapFiles, Func<Vorticity.Scan, Vorticity.Scan> shape)
     {
         await using VortexSession session = VortexSession.Create(options => options.MapFiles = mapFiles);
-        await using ParquetFile file = await ParquetFile.OpenAsync(path, Windowed, session, Ct);
+        await using ParquetFile file = await (mapFiles
+            ? HostProcess.OpenMappedAsync(session, path, Windowed, Ct)
+            : ParquetFile.OpenAsync(path, Windowed, session, Ct));
         ScanPlan plan = await shape(file.Scan().With(Batches)).ExplainAsync(analyze: true, Ct);
         Vorticity.Scan scan = shape(file.Scan().With(Batches));
         List<UInt128> rows = [];

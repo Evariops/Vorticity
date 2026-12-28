@@ -1,8 +1,8 @@
 using System;
 using System.Buffers;
-using ManagedCompressions.Zstd;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
+using Vorticity.Codecs;
 using Vorticity.Serialization.Protobuf;
 
 namespace Vorticity.Indexes;
@@ -19,10 +19,10 @@ internal static class ZstdRegion
     {
         // The frame compressed into a rented block at zstd's bound, then the region made once at its length: a region of
         // each shredded key of each object of a consolidation made both new.
-        Block<byte> frame = Blocks.Rent<byte>(ZstdCompressor.GetMaxCompressedLength(body.Length));
+        Block<byte> frame = Blocks.Rent<byte>(ZstdFrameEncoder.GetMaxCompressedLength(body.Length));
         try
         {
-            ZstdCompressor encoder = Writing.ZstdEncoders.Rent();
+            ZstdFrameEncoder encoder = Writing.ZstdEncoders.Rent();
             int written;
             try
             {
@@ -95,7 +95,7 @@ internal static class ZstdRegion
 
             int size = (int)declared;
             Block<byte> body = Blocks.Rent<byte>(size);
-            ZstdDecompressor decoder = ZstdDecoders.Rent();
+            ZstdFrameDecoder decoder = ZstdDecoders.Rent();
             bool decoded = false;
             try
             {
