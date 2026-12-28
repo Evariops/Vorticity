@@ -48,23 +48,47 @@ internal static class DatasetLayoutVerifier
         }
 
         SortKey? indexed = plan.Keyed ? SortKey.Of(plan, partition: false, components: plan.Components.Count) : null;
-        List<(int Level, byte[] First, byte[] Last, byte[] Partition, string Key)> placed = [];
+        List<PositionedObject> objects = [];
         await foreach (PositionedObject held in dataset.ScanBuilder().ObjectsAsync(cancellationToken).ConfigureAwait(false))
         {
-            // An object whose bytes, or whose vector of deleted rows, do not read is one the store's checks name.
-            byte[]? first;
-            try
-            {
-                first = await CheckObjectAsync(dataset, held, plan, tree, indexed, problems, cancellationToken).ConfigureAwait(false);
-            }
-            catch (Exception unreadable) when (unreadable is TornCommitException or CommitFormatException or ObjectNotFoundException
-                or VortexFormatException or VortexEncryptionException)
-            {
-                continue;
-            }
+            objects.Add(held);
+        }
 
+        // An object a lane of the session's: its rows are read and encoded, one waiting for the store while others encode.
+        // What each holds against the layout, in the objects' order.
+        (byte[]? First, List<string> Problems)[] found = new (byte[]?, List<string>)[objects.Count];
+        Execution.LaneBudget lanes = dataset.Session.Lanes;
+        await Execution.Lanes.ForAsync(
+            lanes,
+            objects.Count,
+            lanes.Lanes,
+            async (at, token) =>
+            {
+                List<string> named = [];
+                byte[]? first;
+                try
+                {
+                    first = await CheckObjectAsync(dataset, objects[at], plan, tree, indexed, named, token).ConfigureAwait(false);
+                }
+                catch (Exception unreadable) when (unreadable is TornCommitException or CommitFormatException or ObjectNotFoundException
+                    or VortexFormatException or VortexEncryptionException)
+                {
+                    // An object whose bytes, or whose vector of deleted rows, do not read is one the store's checks name.
+                    first = null;
+                }
+
+                found[at] = (first, named);
+            },
+            cancellationToken).ConfigureAwait(false);
+
+        List<(int Level, byte[] First, byte[] Last, byte[] Partition, string Key)> placed = [];
+        for (int at = 0; at < found.Length; at++)
+        {
+            (byte[]? first, List<string> named) = found[at];
+            problems.AddRange(named);
             if (first is not null && plan.Keyed)
             {
+                PositionedObject held = objects[at];
                 int partition = plan.Partition is null ? 0 : tree.PrefixLength(first, 1);
                 placed.Add((held.Level, first, held.Entry.LastKey.ToArray(), first[..Math.Max(partition, 0)], held.Entry.Key));
             }
