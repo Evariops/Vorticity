@@ -37,6 +37,7 @@ large=(
   Aggregation.LaidPairsTests
   Aggregation.SpreadTurnTests
   Aggregation.WideKeyTableTests
+  Dataset.DatasetGranuleReadsTests
   Dataset.JobReserveTests
   Dataset.JobScratchTests
   Types.Variants.ShreddedVariantBlockTests
