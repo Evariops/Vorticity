@@ -81,13 +81,16 @@ internal readonly ref struct VariantNested
         uint start = ParquetVariant.Unsigned(_offsets.Slice(index * _offsetWidth, _offsetWidth));
         if (start >= (uint)_values.Length)
         {
-            throw new VortexFormatException(
-                $"A variant's value {index} starts at {start}, past the {_values.Length} bytes of its values.");
+            throw Past(index, start, _values.Length);
         }
 
         ReadOnlySpan<byte> rest = _values[(int)start..];
         return rest[..ParquetVariant.SizeOf(rest)];
     }
+
+    /// <summary>The refusal of a value <paramref name="index"/> whose offset, <paramref name="start"/>, is past the <paramref name="length"/> bytes of the values.</summary>
+    internal static VortexFormatException Past(int index, uint start, int length) =>
+        new($"A variant's value {index} starts at {start}, past the {length} bytes of its values.");
 
     private static VortexFormatException Cut(int length, long needed) =>
         new($"A variant object or array of {length} bytes is cut short of the {needed} its header declares.");

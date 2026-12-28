@@ -53,6 +53,22 @@ public sealed class GzipTests
                 }
 
                 break;
+            case 4:
+                // Digits alone: literals of short codewords, one after the other.
+                for (int i = 0; i < length; i++)
+                {
+                    data[i] = (byte)('0' + random.Next(10));
+                }
+
+                break;
+            case 5:
+                // Each byte half as frequent as the one before it: codewords of every length up to the longest.
+                for (int i = 0; i < length; i++)
+                {
+                    data[i] = (byte)(3 * System.Numerics.BitOperations.TrailingZeroCount(random.NextInt64() | (1L << 24)));
+                }
+
+                break;
             default:
                 // Doubles of few values, as a column's plain pages hold them.
                 for (int i = 0; i + 8 <= length; i += 8)
@@ -91,7 +107,7 @@ public sealed class GzipTests
         CompressionLevel[] levels = [CompressionLevel.NoCompression, CompressionLevel.Fastest, CompressionLevel.Optimal, CompressionLevel.SmallestSize];
         foreach (int length in new[] { 0, 1, 2, 7, 100, 289, 290, 291, 1_000, 65_535, 65_536, 200_000, 1_100_000 })
         {
-            for (int shape = 0; shape < 5; shape++)
+            for (int shape = 0; shape < 7; shape++)
             {
                 byte[] data = Shaped(random, length, shape);
                 foreach (CompressionLevel level in levels)
@@ -100,6 +116,28 @@ public sealed class GzipTests
                     Assert.True(data.AsSpan().SequenceEqual(Decoded(member, length)), $"length {length}, shape {shape}, {level}");
                 }
             }
+        }
+    }
+
+    /// <summary>
+    /// Data cut a byte or a few before its end is refused, whichever symbol the cut falls in.
+    /// </summary>
+    [Fact]
+    public void ADestinationOrASourceShortOfTheDataIsRefused()
+    {
+        Random random = new(13);
+        for (int length = 1; length < 700; length += 1 + (length / 40))
+        {
+            byte[] data = Shaped(random, length, 4);
+            byte[] member = Gzipped(data, CompressionLevel.Optimal);
+            for (int less = 1; less <= Math.Min(3, length); less++)
+            {
+                Assert.Throws<ParquetFormatException>(() => Decoded(member, length - less));
+                Assert.Throws<ParquetFormatException>(() => Decoded(member[..^(8 + less)], length));
+            }
+
+            Assert.Throws<ParquetFormatException>(() => Decoded(member, length + 1));
+            Assert.Equal(data, Decoded(member, length));
         }
     }
 

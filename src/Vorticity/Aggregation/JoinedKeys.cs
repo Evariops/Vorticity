@@ -67,8 +67,9 @@ internal sealed class JoinedKeys : GroupKeys
     }
 
     /// <summary>Each part's keys, a run of its groups at a time: the groups of a sort's positions come in their parts' order.</summary>
-    internal override bool TryOrderKeys(ReadOnlySpan<int> groups, int component, Span<ulong> into)
+    internal override bool TryOrderKeys(ReadOnlySpan<int> groups, int component, Span<ulong> into, out bool nulls)
     {
+        nulls = false;
         Span<int> local = stackalloc int[256];
         int start = 0;
         while (start < groups.Length)
@@ -83,10 +84,12 @@ internal sealed class JoinedKeys : GroupKeys
                 run++;
             }
 
-            if (!_parts[part].TryOrderKeys(local[..run], component, into.Slice(start, run)))
+            if (!_parts[part].TryOrderKeys(local[..run], component, into.Slice(start, run), out bool some))
             {
                 return false;
             }
+
+            nulls |= some;
 
             start += run;
         }

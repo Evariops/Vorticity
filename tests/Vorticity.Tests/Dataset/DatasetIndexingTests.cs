@@ -412,6 +412,33 @@ public sealed class DatasetIndexingTests
         Assert.Equal(result.Version, again.Version);
     }
 
+    /// <summary>Two objects are indexed at once where the session has the lanes: the first one's reads end only once another's have begun.</summary>
+    [Fact]
+    public async Task ObjectsAreIndexedSideBySide()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Decoders.EnsureRegistered();
+        DTypeArena types = new DTypeArena();
+        DType schema = Schema(types);
+        await using MemoryObjectStore store = new MemoryObjectStore();
+        await using (VortexDataset written = await VortexDataset.CreateAsync(store, schema, Clustered(), ct))
+        {
+            foreach (int i in (int[])[2, 0, 3, 1])
+            {
+                await written.AppendAsync(ObjectRows(types, schema, i), ct);
+            }
+        }
+
+        await using VortexSession session = VortexSession.Create(static o => o.MaxDegreeOfParallelism = 4);
+        PairStore pairs = new PairStore(store);
+        await using VortexDataset dataset = await VortexDataset.OpenAsync(pairs, Clustered() with { Session = session }, ct);
+        pairs.Holding = true;
+        Assert.Equal(4, (await dataset.IndexAsync(PublicPolicy, cancellationToken: ct)).ObjectsIndexed);
+        Assert.True(pairs.Met);
+        Assert.True(await EveryObjectHoldsAsync(dataset));
+        await AssertAnswersAsync(dataset);
+    }
+
     [Fact]
     public async Task ACompactionByAHandleThatNeverHeardOfTheIndexesKeepsThem()
     {
@@ -720,5 +747,44 @@ public sealed class DatasetIndexingTests
         using RecordBatch batch = new RecordBatch(arena, root, 0);
         yield return batch;
         await Task.CompletedTask;
+    }
+
+    /// <summary>A store whose reads of a first object wait, while <see cref="Holding"/>, for a read of a second.</summary>
+    private sealed class PairStore(IObjectStore inner) : ForwardingStore(inner)
+    {
+        private readonly TaskCompletionSource _second = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        private string? _first;
+
+        internal bool Holding { get; set; }
+
+        /// <summary>Whether two objects were read at once.</summary>
+        internal bool Met => _second.Task.IsCompletedSuccessfully;
+
+        public override async ValueTask<ObjectRead> ReadAsync(string key, long offset, Memory<byte> destination, string? ifToken, CancellationToken cancellationToken)
+        {
+            await HoldAsync(key, cancellationToken);
+            return await Inner.ReadAsync(key, offset, destination, ifToken, cancellationToken);
+        }
+
+        public override async ValueTask<ObjectRead> ReadTailAsync(string key, Memory<byte> destination, CancellationToken cancellationToken)
+        {
+            await HoldAsync(key, cancellationToken);
+            return await Inner.ReadTailAsync(key, destination, cancellationToken);
+        }
+
+        private async Task HoldAsync(string key, CancellationToken cancellationToken)
+        {
+            if (!Holding || !key.StartsWith(CommitKey.DataPrefix, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref _first, key, null) is { } first && first != key)
+            {
+                _second.TrySetResult();
+            }
+
+            await _second.Task.WaitAsync(RoundStore.Patience, cancellationToken);
+        }
     }
 }

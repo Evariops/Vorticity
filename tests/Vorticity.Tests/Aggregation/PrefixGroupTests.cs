@@ -46,6 +46,41 @@ public sealed partial class PrefixGroupTests
         });
     }
 
+    /// <summary>
+    /// Paths of up to forty elements that share all but a few with the row's before, from the root's end, short names and long:
+    /// each cut where it leaves the last, whether both lists leave it at one element or not.
+    /// </summary>
+    [Theory]
+    [InlineData(1, ListEnd.Last)]
+    [InlineData(4, ListEnd.Last)]
+    [InlineData(1, ListEnd.First)]
+    [InlineData(4, ListEnd.First)]
+    public async Task PathsThatShareMostOfTheLastRowsAreCutWhereTheyLeaveIt(int degree, ListEnd from)
+    {
+        Sample[] rows = Successive(19, from);
+        await WithFileAsync(rows, degree, async file =>
+        {
+            Dictionary<string, Frame> expected = Oracle(rows, from, r => r.Stack);
+            List<Frame> frames = await file.Scan<Sample>().GroupByPrefixes(r => r.Stack, from)
+                .Select(g => (g.Key, g.Count(), g.Sum(r => r.Value), g.Ending.Count(), g.Ending.Sum(r => r.Value)))
+                .As<Frame>().ToRecordsAsync(Ct).ToListAsync(Ct);
+            Assert.Equal(expected.Count, frames.Count);
+            Assert.All(frames, frame => Assert.Equal(expected[Name(frame.Path)] with { Path = frame.Path }, frame));
+
+            Dictionary<string, Frame> pairs = Oracle(rows, from, r => Paired(r));
+            List<PairedFrame> paired = await file.Scan<Sample>().GroupByPrefixes(r => (r.Stack, r.Files), from)
+                .Select(g => (g.Key.Stack, g.Key.Files, g.Sum(r => r.Value), g.Ending.Sum(r => r.Value)))
+                .As<PairedFrame>().ToRecordsAsync(Ct).ToListAsync(Ct);
+            Assert.Equal(pairs.Count, paired.Count);
+            foreach (PairedFrame frame in paired)
+            {
+                string[] path = [.. frame.Path.ToArray().Zip(frame.Files.ToArray(), static (f, file) => $"{f}@{file}")];
+                Frame known = pairs[Name(path)];
+                Assert.Equal((known.Total, known.Self), (frame.Total, frame.Self));
+            }
+        });
+    }
+
     /// <summary>The empty prefix is every row's, the rows of an empty list ending there.</summary>
     [Fact]
     public async Task TheEmptyPrefixHoldsEveryRow()
@@ -88,6 +123,72 @@ public sealed partial class PrefixGroupTests
                 Assert.Equal(known.Self, frame.Self);
             }
         });
+    }
+
+    /// <summary>
+    /// Three lists walked together, of names some of which are null, of numbers and of flags, over a vocabulary each batch
+    /// meets again and again: an element is one whatever batch and whatever lane met it, and two that differ in one list alone
+    /// are two.
+    /// </summary>
+    [Theory]
+    [InlineData(1, 300)]
+    [InlineData(4, 300)]
+    [InlineData(4, 9_000)]
+    public async Task ThreeListsOfNamesNullsAndNumbersWalkTogether(int degree, int vocabulary)
+    {
+        Random random = new Random(degree + vocabulary);
+        Placed[] rows = new Placed[20_000];
+        for (int i = 0; i < rows.Length; i++)
+        {
+            int depth = random.Next(8);
+            string?[] names = new string?[depth];
+            long[] lines = new long[depth];
+            short[] flags = new short[depth];
+            for (int d = 0; d < depth; d++)
+            {
+                int element = random.Next(vocabulary);
+                names[d] = (element % 11) switch { 0 => null, 1 => "", 2 => $"f{element / 40}", _ => $"Company.Product.Function{element / 40}" };
+                lines[d] = element % 7 == 0 ? -1 : element % 5;
+                flags[d] = (short)(element % 3 - 1);
+            }
+
+            rows[i] = new Placed(names, lines, flags, random.Next(1_000));
+        }
+
+        Dictionary<string, (long Total, long Self)> expected = [];
+        foreach (Placed row in rows)
+        {
+            for (int length = 0; length <= row.Names.Length; length++)
+            {
+                string name = PlacedName(row.Names[^length..], row.Lines[^length..], row.Flags[^length..]);
+                (long total, long self) = expected.GetValueOrDefault(name);
+                expected[name] = (total + row.Value, self + (length == row.Names.Length ? row.Value : 0));
+            }
+        }
+
+        await WithFileAsync(rows, degree, async file =>
+        {
+            List<PlacedFrame> frames = await file.Scan<Placed>().GroupByPrefixes(r => (r.Names, r.Lines, r.Flags), ListEnd.Last)
+                .Select(g => (g.Key.Names, g.Key.Lines, g.Key.Flags, g.Sum(r => r.Value), g.Ending.Sum(r => r.Value)))
+                .As<PlacedFrame>().ToRecordsAsync(Ct).ToListAsync(Ct);
+
+            Assert.Equal(expected.Count, frames.Count);
+            foreach (PlacedFrame frame in frames)
+            {
+                Assert.Equal(expected[PlacedName(frame.Names.Span, frame.Lines.Span, frame.Flags.Span)], (frame.Total, frame.Self));
+            }
+        });
+    }
+
+    private static string PlacedName(ReadOnlySpan<string?> names, ReadOnlySpan<long> lines, ReadOnlySpan<short> flags)
+    {
+        System.Text.StringBuilder name = new System.Text.StringBuilder();
+        for (int i = 0; i < names.Length; i++)
+        {
+            name.Append(names[i] ?? "<null>").Append(':').Append(lines[i]).Append(':').Append(flags[i]).Append('/');
+        }
+
+        return name.ToString();
     }
 
     /// <summary>A floor on the total keeps the prefixes that reach it, each judged on its own.</summary>
@@ -215,6 +316,44 @@ public sealed partial class PrefixGroupTests
         return rows;
     }
 
+    /// <summary>Rows whose lists keep, from the end <paramref name="from"/>, all but a few of the last one's elements, or of one list's alone.</summary>
+    private static Sample[] Successive(int seed, ListEnd from)
+    {
+        Random random = new Random(seed);
+        Sample[] rows = new Sample[4_000];
+        List<string> stack = [];
+        List<string> files = [];
+        for (int i = 0; i < rows.Length; i++)
+        {
+            int kept = random.Next(50) == 0 ? random.Next(stack.Count + 1) : Math.Max(0, stack.Count - random.Next(5));
+            stack.RemoveRange(kept, stack.Count - kept);
+            files.RemoveRange(kept, files.Count - kept);
+            for (int more = random.Next(5); more > 0 && stack.Count < 40; more--)
+            {
+                int name = random.Next(6);
+                stack.Add(name < 3 ? $"f{name}" : $"Company.Product.Function{name}");
+                files.Add($"file{random.Next(2)}.go");
+            }
+
+            if (files.Count > 0 && random.Next(10) == 0)
+            {
+                files[random.Next(files.Count)] = "moved.go";
+            }
+
+            string[] names = [.. stack];
+            string[] places = [.. files];
+            if (from == ListEnd.Last)
+            {
+                Array.Reverse(names);
+                Array.Reverse(places);
+            }
+
+            rows[i] = new Sample(names, places, 1 + random.Next(1_000));
+        }
+
+        return rows;
+    }
+
     /// <summary>Each prefix's rows, total, ending rows and self, by its elements in the list's order.</summary>
     private static Dictionary<string, Frame> Oracle(Sample[] rows, ListEnd from, Func<Sample, string[]> list)
     {
@@ -241,7 +380,8 @@ public sealed partial class PrefixGroupTests
 
     private static string Name(ReadOnlyMemory<string> path) => string.Join('/', path.ToArray());
 
-    private static async Task WithFileAsync(Sample[] rows, int degree, Func<VortexFile, Task> body)
+    private static async Task WithFileAsync<T>(T[] rows, int degree, Func<VortexFile, Task> body)
+        where T : IVortexRecord<T>
     {
         string directory = Path.Combine(AppContext.BaseDirectory, "prefix-groups");
         Directory.CreateDirectory(directory);
@@ -250,9 +390,9 @@ public sealed partial class PrefixGroupTests
         {
             // Small chunks, so that the scan is cut into parts that several lanes fold.
             VortexWriteOptions options = new VortexWriteOptions { BlockRows = 1_024, ChunkTargetBytes = 32 << 10 };
-            await using (VortexFileWriter writer = VortexSession.Default.CreateWriter<Sample>(path, options))
+            await using (VortexFileWriter writer = VortexSession.Default.CreateWriter<T>(path, options))
             {
-                await writer.WriteAsync<Sample>(rows, Ct);
+                await writer.WriteAsync<T>(rows, Ct);
                 await writer.CompleteAsync(Ct);
             }
 
@@ -271,6 +411,12 @@ public sealed partial class PrefixGroupTests
 
     [VortexRecord]
     public partial record struct Frame(ReadOnlyMemory<string> Path, long Rows, long Total, long EndingRows, long Self);
+
+    [VortexRecord]
+    public partial record struct Placed(string?[] Names, long[] Lines, short[] Flags, long Value);
+
+    [VortexRecord]
+    public partial record struct PlacedFrame(ReadOnlyMemory<string?> Names, ReadOnlyMemory<long> Lines, ReadOnlyMemory<short> Flags, long Total, long Self);
 
     [VortexRecord]
     public partial record struct PairedFrame(ReadOnlyMemory<string> Path, ReadOnlyMemory<string> Files, long Total, long Self);

@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using Vorticity.Aggregating;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.Indexes;
+using Vorticity.Serialization;
 using Vorticity.Types;
 
 namespace Vorticity.Writing;
@@ -116,6 +118,13 @@ internal sealed class PathCountsBuilder
     private readonly Stack<PathsBatch> _spare = new Stack<PathsBatch>();
     private readonly List<PathsBatch> _batches = [];
     private PathStack? _stack;
+
+    // The elements of the batch folded, by what names them there.
+    private MetElements? _met;
+
+    // The numbers of the elements a row does not share with the one before it, and the hash of the path each ends.
+    private ScratchBlock<int> _numbers;
+    private ScratchBlock<ulong> _hashes;
 
     // Written by a fold on a lane, read by the preparation on the line's owner.
     private volatile string? _abandoned;
@@ -313,6 +322,8 @@ internal sealed class PathCountsBuilder
         // The row folded last in the batch, its emitter, its lists and its path's levels, the emitter's node the first, which the
         // next row takes up as far as their elements agree.
         PathStack stack = _stack ??= new PathStack(width);
+        MetElements met = _met ??= new MetElements(lists);
+        met.Next();
         int previous = -1;
         int emitter = 0;
         bool givenUp = false;
@@ -380,35 +391,44 @@ internal sealed class PathCountsBuilder
             previousStart1 = start1;
             previousStart2 = start2;
             previousCount = count;
-            ref int made = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(_made, emitter, out _);
+            ref int made = ref CollectionsMarshal.GetValueRefOrAddDefault(_made, emitter, out _);
             stack.Reserve(count - d);
-            for (; d < count; d++)
+
+            // The row's other elements numbered, and their paths' nodes asked for, before the first of them is looked for.
+            int more = count - d;
+            Scratch.Grow(ref _numbers, more);
+            Scratch.Grow(ref _hashes, more);
+            ulong path = table.PathHash(stack.Top);
+            for (int i = 0; i < more; i++)
             {
-                int at = fromLast ? count - 1 - d : d;
-                bool v0 = first.Element(start0 + at, out ReadOnlySpan<byte> e0);
-                ReadOnlySpan<byte> e1 = default;
-                ReadOnlySpan<byte> e2 = default;
-                bool v1 = lists > 1 && second.Element(start1 + at, out e1);
-                bool v2 = lists > 2 && third.Element(start2 + at, out e2);
-                int size = PrefixTable.Composer.Size(e0.Length)
-                    + (lists > 1 ? PrefixTable.Composer.Size(e1.Length) : 0)
-                    + (lists > 2 ? PrefixTable.Composer.Size(e2.Length) : 0);
-                Scratch.Grow(ref _composed, size);
-                PrefixTable.Composer element = new PrefixTable.Composer(_composed.AsSpan(0, size));
-                element.Add(v0, e0);
-                if (lists > 1)
+                int at = fromLast ? count - 1 - d - i : d + i;
+                int slot = met.Slot(first.Name(start0 + at), lists > 1 ? second.Name(start1 + at) : default, lists > 2 ? third.Name(start2 + at) : default, out bool known);
+                ulong hash;
+                int element;
+                if (known)
                 {
-                    element.Add(v1, e1);
+                    (hash, element) = met.At(slot);
+                }
+                else
+                {
+                    int size = PrefixTable.Compose(ref _composed, 0, start0 + at, start1 + at, start2 + at, in first, in second, in third, lists);
+                    ReadOnlySpan<byte> bytes = _composed.AsSpan(0, size);
+                    hash = PrefixTable.HashOf(bytes);
+                    element = table.Number(hash, bytes);
+                    met.Set(slot, hash, element);
                 }
 
-                if (lists > 2)
-                {
-                    element.Add(v2, e2);
-                }
+                path = PrefixTable.HashOf(path, hash);
+                _numbers[i] = element;
+                _hashes[i] = path;
+            }
 
+            table.Fetch(_hashes.AsSpan(0, more));
+            for (int i = 0; i < more; i++)
+            {
                 // A tree past its most nodes is given up for the object: what it folded stays, unwritten.
                 int before = table.Count;
-                int child = made < _plan.MostNodes ? table.Child(stack.Top, element.Written) : table.Find(stack.Top, element.Written);
+                int child = made < _plan.MostNodes ? table.Child(stack.Top, _hashes[i], _numbers[i]) : table.Find(stack.Top, _hashes[i], _numbers[i]);
                 if (child < 0)
                 {
                     _givenUp.Add(emitter);
@@ -480,8 +500,12 @@ internal sealed class PathCountsBuilder
         _made = [];
         _givenUp = [];
         Scratch.Return(ref _composed);
+        Scratch.Return(ref _numbers);
+        Scratch.Return(ref _hashes);
         _stack?.Release();
         _stack = null;
+        _met?.Release();
+        _met = null;
     }
 
     /// <summary>Gives the tree's blocks back, and those of every batch made ready: once no preparation nor fold runs.</summary>
@@ -511,9 +535,10 @@ internal static class PathTrees
     /// Folds <paramref name="tree"/>, an emitter's tree of <paramref name="counts"/>, into <paramref name="table"/> below
     /// <paramref name="root"/>, its own node: each node found by its parent's and its element, its ending rows and sums added
     /// where it ends, and its total, its own, its others' and its descendants', where the rows pass through it. Measure
-    /// <c>m</c> of the table is measure <c>measureOf[m]</c> of the tree.
+    /// <c>m</c> of the table is measure <c>measureOf[m]</c> of the tree. <paramref name="numbers"/> keeps the numbers of the
+    /// elements from one tree of <paramref name="counts"/> to the next.
     /// </summary>
-    internal static void Fold(PrefixTable table, int root, PathCounts counts, PathTree tree, ReadOnlySpan<int> measureOf)
+    internal static void Fold(PrefixTable table, int root, PathCounts counts, PathTree tree, ReadOnlySpan<int> measureOf, ref PathNumbers numbers)
     {
         int nodes = tree.Count;
         int measures = measureOf.Length;
@@ -542,19 +567,38 @@ internal static class PathTrees
             }
         }
 
+        // Each node's paths hashed from its parent's, and its node in the table asked for, a run of nodes ahead of the first
+        // of them being looked for.
+        numbers.Of(counts);
         int[] map = new int[nodes];
-        for (int node = 0; node < nodes; node++)
+        ulong[] paths = new ulong[nodes];
+        paths[0] = table.PathHash(root);
+        for (int start = 0; start < nodes; start += FoldedNodes)
         {
-            map[node] = node == 0 ? root : table.Child(map[tree.Parent[node]], counts.Element(tree.Element[node]));
-            table.Add(map[node], rows[node], sums.AsSpan(node * measures, measures), ending: false);
-            for (int m = 0; m < measures; m++)
+            int stop = Math.Min(start + FoldedNodes, nodes);
+            for (int node = Math.Max(start, 1); node < stop; node++)
             {
-                ending[m] = tree.EndingSums[(node * kept) + measureOf[m]];
+                map[node] = numbers.Number(table, tree.Element[node]);
+                paths[node] = PrefixTable.HashOf(paths[tree.Parent[node]], table.ElementHash(map[node]));
             }
 
-            table.Add(map[node], tree.EndingRows[node], ending.AsSpan(0, measures), ending: true);
+            table.Fetch(paths.AsSpan(start, stop - start));
+            for (int node = start; node < stop; node++)
+            {
+                map[node] = node == 0 ? root : table.Child(map[tree.Parent[node]], paths[node], map[node]);
+                table.Add(map[node], rows[node], sums.AsSpan(node * measures, measures), ending: false);
+                for (int m = 0; m < measures; m++)
+                {
+                    ending[m] = tree.EndingSums[(node * kept) + measureOf[m]];
+                }
+
+                table.Add(map[node], tree.EndingRows[node], ending.AsSpan(0, measures), ending: true);
+            }
         }
     }
+
+    /// <summary>The nodes of a tree asked for at a time as it folds.</summary>
+    private const int FoldedNodes = 256;
 
     /// <summary>
     /// The region of <paramref name="table"/>, whose nodes at depth one are emitters: each emitter's tree whole, or its key alone
@@ -602,27 +646,16 @@ internal static class PathTrees
         }
 
         // The elements, each once, numbered as first met; the emitters by their keys.
-        Dictionary<byte[], int> numbers = new Dictionary<byte[], int>(BytesEquality.Instance);
-        Dictionary<byte[], int>.AlternateLookup<ReadOnlySpan<byte>> lookup = numbers.GetAlternateLookup<ReadOnlySpan<byte>>();
-        List<byte[]> elements = [];
-        int[] numberOf = new int[count];
+        int[] written = new int[table.Elements];
+        written.AsSpan().Fill(-1);
+        List<int> elements = [];
         for (int node = 1; node < count; node++)
         {
-            if (!kept[node] || table.Parent(node) == 0)
+            if (kept[node] && table.Parent(node) != 0 && written[table.NumberOf(node)] < 0)
             {
-                continue;
+                written[table.NumberOf(node)] = elements.Count;
+                elements.Add(table.NumberOf(node));
             }
-
-            ReadOnlySpan<byte> element = table.Element(node);
-            if (!lookup.TryGetValue(element, out int number))
-            {
-                number = elements.Count;
-                byte[] owned = element.ToArray();
-                numbers.Add(owned, number);
-                elements.Add(owned);
-            }
-
-            numberOf[node] = number;
         }
 
         emitters.Sort((a, b) => table.Element(a).SequenceCompareTo(table.Element(b)));
@@ -632,19 +665,21 @@ internal static class PathTrees
         int[] nodeCounts = new int[emitters.Count];
         int[] rank = new int[count];
         Dictionary<int, int> blockOf = [];
-        for (int e = 0; e < emitters.Count; e++)
+        for (int i = 0; i < emitters.Count; i++)
         {
-            blocks[e] = [];
-            if (!kept[emitters[e]])
+            blocks[i] = [];
+            if (!kept[emitters[i]])
             {
                 continue;
             }
 
-            blockOf.Add(emitters[e], e);
-            nodeCounts[e] = 1;
-            Node(blocks[e], table, emitters[e], -1, -1, childRows, childSums, measures);
+            blockOf.Add(emitters[i], i);
+            nodeCounts[i] = 1;
+            Node(blocks[i], table, emitters[i], -1, -1, childRows, childSums, measures);
         }
 
+        int emitter = 0;
+        int e = 0;
         for (int node = 1; node < count; node++)
         {
             if (!kept[node] || table.Parent(node) == 0)
@@ -652,63 +687,81 @@ internal static class PathTrees
                 continue;
             }
 
-            int e = blockOf[emitterOf[node]];
+            // The nodes a run of rows made are one emitter's.
+            if (emitterOf[node] != emitter)
+            {
+                emitter = emitterOf[node];
+                e = blockOf[emitter];
+            }
+
             rank[node] = nodeCounts[e]++;
-            Node(blocks[e], table, node, rank[table.Parent(node)], numberOf[node], childRows, childSums, measures);
+            Node(blocks[e], table, node, rank[table.Parent(node)], written[table.NumberOf(node)], childRows, childSums, measures);
         }
 
-        List<byte> region = [PathCounts.Version];
-        Fields(region, by);
-        Fields(region, lists);
-        Fields(region, measureFields);
-        region.Add(end == ListEnd.Last ? (byte)1 : (byte)0);
+        List<byte> head = [PathCounts.Version];
+        Fields(head, by);
+        Fields(head, lists);
+        Fields(head, measureFields);
+        head.Add(end == ListEnd.Last ? (byte)1 : (byte)0);
         Span<byte> share = stackalloc byte[sizeof(double)];
         System.Buffers.Binary.BinaryPrimitives.WriteDoubleLittleEndian(share, 0);
-        region.AddRange(share);
-        PathCounts.WriteCount(region, (ulong)elements.Count);
-        foreach (byte[] element in elements)
+        head.AddRange(share);
+        PathCounts.WriteCount(head, (ulong)elements.Count);
+        foreach (int number in elements)
         {
-            PathCounts.WriteCount(region, (ulong)element.Length);
-            region.AddRange(element);
+            ReadOnlySpan<byte> element = table.ElementBytes(number);
+            PathCounts.WriteCount(head, (ulong)element.Length);
+            head.AddRange(element);
         }
 
-        PathCounts.WriteCount(region, (ulong)emitters.Count);
-        for (int e = 0; e < emitters.Count; e++)
+        PathCounts.WriteCount(head, (ulong)emitters.Count);
+        long length = 0;
+        for (int i = 0; i < emitters.Count; i++)
         {
-            ReadOnlySpan<byte> key = table.Element(emitters[e]);
-            PathCounts.WriteCount(region, (ulong)key.Length);
-            region.AddRange(key);
-            region.Add(kept[emitters[e]] ? (byte)1 : (byte)0);
-            PathCounts.WriteCount(region, (ulong)nodeCounts[e]);
-            PathCounts.WriteCount(region, (ulong)blocks[e].Count);
+            ReadOnlySpan<byte> key = table.Element(emitters[i]);
+            PathCounts.WriteCount(head, (ulong)key.Length);
+            head.AddRange(key);
+            head.Add(kept[emitters[i]] ? (byte)1 : (byte)0);
+            PathCounts.WriteCount(head, (ulong)nodeCounts[i]);
+            PathCounts.WriteCount(head, (ulong)blocks[i].Count);
+            length += blocks[i].Count;
         }
 
+        byte[] region = new byte[checked(head.Count + length)];
+        head.CopyTo(region);
+        int at = head.Count;
         foreach (List<byte> block in blocks)
         {
-            region.AddRange(block);
+            block.CopyTo(region, at);
+            at += block.Count;
         }
 
-        return [.. region];
+        return region;
     }
 
     /// <summary>A node: its parent's rank and its element's number, each plus one, its ending rows and sums, its others'.</summary>
     private static void Node(List<byte> block, PrefixTable table, int node, int parentRank, int element, long[] childRows, Int128[] childSums, int measures)
     {
-        PathCounts.WriteCount(block, (ulong)(parentRank + 1));
-        PathCounts.WriteCount(block, (ulong)(element + 1));
-        PathCounts.WriteCount(block, (ulong)table.EndingRows(node));
+        int start = block.Count;
+        CollectionsMarshal.SetCount(block, checked(start + (4 * Varint.MaxLength64) + (2 * measures * PathCounts.MaxSumLength)));
+        Span<byte> into = CollectionsMarshal.AsSpan(block)[start..];
+        int at = Varint.Write(into, (ulong)(parentRank + 1));
+        at += Varint.Write(into[at..], (ulong)(element + 1));
+        at += Varint.Write(into[at..], (ulong)table.EndingRows(node));
         ReadOnlySpan<Int128> ending = table.EndingSums(node);
         for (int m = 0; m < measures; m++)
         {
-            PathCounts.WriteSum(block, ending[m]);
+            at += PathCounts.WriteSum(into[at..], ending[m]);
         }
 
-        PathCounts.WriteCount(block, (ulong)(table.Rows(node) - table.EndingRows(node) - childRows[node]));
+        at += Varint.Write(into[at..], (ulong)(table.Rows(node) - table.EndingRows(node) - childRows[node]));
         ReadOnlySpan<Int128> through = table.Sums(node);
         for (int m = 0; m < measures; m++)
         {
-            PathCounts.WriteSum(block, through[m] - ending[m] - childSums[(node * measures) + m]);
+            at += PathCounts.WriteSum(into[at..], through[m] - ending[m] - childSums[(node * measures) + m]);
         }
+
+        CollectionsMarshal.SetCount(block, start + at);
     }
 
     private static void Fields(List<byte> into, int[] fields)
@@ -719,21 +772,34 @@ internal static class PathTrees
             PathCounts.WriteCount(into, (ulong)field);
         }
     }
+}
 
-    /// <summary>Elements equal by their bytes, found by a span of them.</summary>
-    private sealed class BytesEquality : IEqualityComparer<byte[]>, IAlternateEqualityComparer<ReadOnlySpan<byte>, byte[]>
+/// <summary>The numbers a <see cref="PrefixTable"/> gave the elements of one region of paths, each asked for once, as a tree first names it.</summary>
+internal struct PathNumbers
+{
+    private PathCounts? _counts;
+    private int[]? _numbers;
+
+    /// <summary>The region the elements are of from now on: what was known is kept when it is the same.</summary>
+    internal void Of(PathCounts counts)
     {
-        internal static readonly BytesEquality Instance = new BytesEquality();
+        if (!ReferenceEquals(_counts, counts))
+        {
+            _counts = counts;
+            _numbers = new int[counts.Elements];
+        }
+    }
 
-        public bool Equals(byte[]? x, byte[]? y) => x.AsSpan().SequenceEqual(y);
+    /// <summary>The number in <paramref name="table"/> of element <paramref name="element"/> of the region.</summary>
+    internal readonly int Number(PrefixTable table, int element)
+    {
+        ref int number = ref _numbers![element];
+        if (number == 0)
+        {
+            number = table.Number(_counts!.Element(element)) + 1;
+        }
 
-        public int GetHashCode(byte[] obj) => GetHashCode((ReadOnlySpan<byte>)obj);
-
-        public bool Equals(ReadOnlySpan<byte> alternate, byte[] other) => alternate.SequenceEqual(other);
-
-        public int GetHashCode(ReadOnlySpan<byte> alternate) => unchecked((int)System.IO.Hashing.XxHash3.HashToUInt64(alternate));
-
-        public byte[] Create(ReadOnlySpan<byte> alternate) => alternate.ToArray();
+        return number - 1;
     }
 }
 
@@ -779,6 +845,7 @@ internal sealed class PathMerge(int mostNodes)
         }
 
         PrefixTable table = _table!;
+        PathNumbers numbers = default;
         int[] identity = new int[counts.MeasureFields.Length];
         for (int m = 0; m < identity.Length; m++)
         {
@@ -795,8 +862,8 @@ internal sealed class PathMerge(int mostNodes)
             else if (!_givenUp.Contains(emitter))
             {
                 int before = table.Count;
-                PathTrees.Fold(table, emitter, counts, counts.TreeOf(e), identity);
-                ref int size = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(_sizes, emitter, out _);
+                PathTrees.Fold(table, emitter, counts, counts.TreeOf(e), identity, ref numbers);
+                ref int size = ref CollectionsMarshal.GetValueRefOrAddDefault(_sizes, emitter, out _);
                 size += table.Count - before;
                 if (size > mostNodes)
                 {

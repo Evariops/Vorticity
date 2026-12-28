@@ -161,6 +161,175 @@ public sealed class FastLanesVectorTests
         }
     }
 
+    /// <summary>
+    /// A range asked of packed blocks answers as the scalar loop does, and a reference added while they unpack gives what
+    /// the scalar loop gives with it added after: at every width of every element, the element's own included, over
+    /// several blocks, for ranges that wrap and that hold one value, none or every one.
+    /// </summary>
+    [Fact]
+    public void EveryBitWidthJudgesAndAddsAsTheScalarLoop()
+    {
+        for (int bitWidth = 1; bitWidth <= 8; bitWidth++)
+        {
+            CompareBlocks<byte>(bitWidth, 8);
+        }
+
+        for (int bitWidth = 1; bitWidth <= 16; bitWidth++)
+        {
+            CompareBlocks<ushort>(bitWidth, 16);
+        }
+
+        for (int bitWidth = 1; bitWidth <= 32; bitWidth++)
+        {
+            CompareBlocks<uint>(bitWidth, 32);
+        }
+
+        for (int bitWidth = 1; bitWidth <= 64; bitWidth++)
+        {
+            CompareBlocks<ulong>(bitWidth, 64);
+        }
+    }
+
+    /// <summary>
+    /// No kernel loads a byte past the packed blocks nor stores one past its output: each ends where a page begins that
+    /// cannot be read or written, at every width of every element. A kernel that strays does not fail the test, it ends the
+    /// process.
+    /// </summary>
+    [Fact]
+    public unsafe void NoKernelTouchesAByteOutsideItsBlocks()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        using Fenced packed = new Fenced(2 * FastLanes.BlockSize * sizeof(ulong));
+        using Fenced output = new Fenced(2 * FastLanes.BlockSize * sizeof(ulong));
+        new Random(5).NextBytes(packed.Last(2 * FastLanes.BlockSize * sizeof(ulong)));
+        for (int bitWidth = 1; bitWidth <= 64; bitWidth++)
+        {
+            Touch<byte>(bitWidth, packed, output);
+            Touch<ushort>(bitWidth, packed, output);
+            Touch<uint>(bitWidth, packed, output);
+            Touch<ulong>(bitWidth, packed, output);
+        }
+    }
+
+    private static void Touch<T>(int bitWidth, Fenced packed, Fenced output)
+        where T : unmanaged, System.Numerics.IBinaryInteger<T>, System.Numerics.IUnsignedNumber<T>, System.Numerics.IMinMaxValue<T>
+    {
+        const int Blocks = 2;
+        int size = System.Runtime.CompilerServices.Unsafe.SizeOf<T>();
+        if (bitWidth > size * 8)
+        {
+            return;
+        }
+
+        ReadOnlySpan<T> words = MemoryMarshal.Cast<byte, T>(packed.Last(Blocks * FastLanes.BlockSize / 8 * bitWidth));
+        Span<T> values = MemoryMarshal.Cast<byte, T>(output.Last(Blocks * FastLanes.BlockSize * size));
+        FastLanes.UnpackBlocks(words, bitWidth, values, Blocks);
+        T last = values[^1];
+        FastLanes.UnpackBlocks(words, bitWidth, values, Blocks, T.One);
+        Assert.Equal(last + T.One, values[^1]);
+
+        Span<ulong> bits = MemoryMarshal.Cast<byte, ulong>(output.Last(Blocks * FastLanes.BlockWords * sizeof(ulong)));
+        FastLanes.InRange(words, bitWidth, last, T.Zero, bits, Blocks);
+        Assert.Equal(1UL, bits[^1] >> 63);
+        if (bitWidth < size * 8)
+        {
+            Span<T> gathered = MemoryMarshal.Cast<byte, T>(output.Last(size));
+            FastLanes.GatherRows(words, bitWidth, 0, [(Blocks * FastLanes.BlockSize) - 1], gathered);
+            Assert.Equal(last, gathered[0]);
+        }
+    }
+
+    /// <summary>Whole pages of memory, the page after them closed to reads and to writes.</summary>
+    private sealed unsafe class Fenced : IDisposable
+    {
+        private readonly byte* _first;
+        private readonly nuint _length;
+
+        internal Fenced(int bytes)
+        {
+            nuint page = (nuint)Environment.SystemPageSize;
+            _length = ((nuint)bytes + page - 1) / page * page;
+            _first = (byte*)Map(null, _length + page, protection: 3, flags: 0x22, file: -1, offset: 0);
+            Assert.NotEqual(-1, (nint)_first);
+            Assert.Equal(0, Protect(_first + _length, page, protection: 0));
+        }
+
+        /// <summary>The last <paramref name="bytes"/> before the closed page.</summary>
+        internal Span<byte> Last(int bytes) => new Span<byte>(_first + _length - bytes, bytes);
+
+        public void Dispose() => _ = Unmap(_first, _length + (nuint)Environment.SystemPageSize);
+
+        [DllImport("libc", EntryPoint = "mmap")]
+        private static extern void* Map(void* address, nuint length, int protection, int flags, int file, nint offset);
+
+        [DllImport("libc", EntryPoint = "mprotect")]
+        private static extern int Protect(void* address, nuint length, int protection);
+
+        [DllImport("libc", EntryPoint = "munmap")]
+        private static extern int Unmap(void* address, nuint length);
+    }
+
+    private static void CompareBlocks<T>(int bitWidth, int elementBits)
+        where T : unmanaged, System.Numerics.IBinaryInteger<T>, System.Numerics.IUnsignedNumber<T>, System.Numerics.IMinMaxValue<T>
+    {
+        const int Blocks = 3;
+        int lanes = FastLanes.BlockSize / elementBits;
+        int wordsPerBlock = lanes * bitWidth;
+        T[] packed = new T[Blocks * wordsPerBlock];
+        Random random = new Random((elementBits * 1000) + bitWidth);
+        random.NextBytes(MemoryMarshal.AsBytes(packed.AsSpan()));
+
+        // One value past the output, which no kernel may write.
+        T[] values = new T[(Blocks * FastLanes.BlockSize) + 1];
+        FastLanes.UnpackBlocks<T>(packed, bitWidth, values.AsSpan(0, Blocks * FastLanes.BlockSize), Blocks);
+        T[] expected = new T[Blocks * FastLanes.BlockSize];
+        for (int b = 0; b < Blocks; b++)
+        {
+            Span<T> block = expected.AsSpan(b * FastLanes.BlockSize, FastLanes.BlockSize);
+            ReadOnlySpan<T> words = packed.AsSpan(b * wordsPerBlock, wordsPerBlock);
+            if (bitWidth == elementBits)
+            {
+                FastLanes.UnpackBlock(words, bitWidth, block);
+            }
+            else
+            {
+                FastLanes.UnpackBlockScalar(words, bitWidth, block, FastLanes.PackedIndexTable(elementBits), elementBits, lanes);
+            }
+        }
+
+        Assert.Equal(expected, values.AsSpan(0, expected.Length).ToArray());
+        Assert.Equal(T.Zero, values[^1]);
+
+        T reference = T.CreateTruncating(0xF1E2_D3C4_B5A6_9788);
+        FastLanes.UnpackBlocks(packed, bitWidth, values.AsSpan(0, expected.Length), Blocks, reference);
+        for (int i = 0; i < expected.Length; i++)
+        {
+            Assert.True(expected[i] + reference == values[i], $"{elementBits}-bit elements at width {bitWidth}, value {i} with a reference");
+        }
+
+        Assert.Equal(T.Zero, values[^1]);
+        T most = bitWidth == elementBits ? T.MaxValue : (T.One << bitWidth) - T.One;
+        foreach ((T low, T span) in new[]
+        {
+            (expected[17], T.Zero), (most / (T.One + T.One), most), (T.Zero, most), (T.MaxValue - T.One, T.One + T.One), (most, T.Zero),
+        })
+        {
+            ulong[] scalar = new ulong[Blocks * FastLanes.BlockWords];
+            FastLanes.InRangeScalar<T>(packed, bitWidth, low, span, scalar, lanes, Blocks);
+
+            // Words of any bits before, and one past the answer, which no kernel may write.
+            ulong[] vector = new ulong[scalar.Length + 1];
+            Array.Fill(vector, 0xDEAD_BEEF_0BAD_F00D);
+            FastLanes.InRange<T>(packed, bitWidth, low, span, vector, Blocks);
+            Assert.Equal(scalar, vector.AsSpan(0, scalar.Length).ToArray());
+            Assert.Equal(0xDEAD_BEEF_0BAD_F00D, vector[^1]);
+        }
+    }
+
     private static void Compare<T>(int bitWidth, int elementBits)
         where T : unmanaged, System.Numerics.IBinaryInteger<T>, System.Numerics.IUnsignedNumber<T>
     {

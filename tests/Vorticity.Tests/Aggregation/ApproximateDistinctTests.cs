@@ -8,6 +8,9 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Aggregating;
+using Vorticity.Arrays;
+using Vorticity.Types;
+using Vorticity.Types.Numerics;
 using Xunit;
 
 namespace Vorticity.Tests.Aggregation;
@@ -109,6 +112,213 @@ public sealed partial class ApproximateDistinctTests
                 Assert.Equal(whole.Estimate(), merged.Estimate());
             }
         }
+    }
+
+    /// <summary>
+    /// A sketch of every register, met whole by sketches of each form, in memory and encoded, and raised by many hashes at
+    /// once: the registers, and the form, that adding every value one at a time makes.
+    /// </summary>
+    [Fact]
+    public void RegistersRaisedTogetherAreThoseOfTheValuesOneAtATime()
+    {
+        foreach (int mine in (int[])[0, 3, 64, 65, 700, 1_100, 30_000])
+        {
+            foreach (int theirs in (int[])[1_200, 9_000, 400_000])
+            {
+                CardinalitySketch whole = Of(Enumerable.Range(0, mine).Concat(Enumerable.Range(20_000, theirs)));
+                CardinalitySketch other = Of(Enumerable.Range(20_000, theirs));
+                Assert.True(other.IsDense);
+
+                CardinalitySketch merged = Of(Enumerable.Range(0, mine));
+                merged.Merge(other);
+                Assert.Equal(Words(whole), Words(merged));
+                Assert.Equal(whole.Estimate(), merged.Estimate());
+                Assert.Equal(merged.CountedBytes, merged.Bytes);
+
+                System.Buffers.ArrayBufferWriter<byte> encoded = new System.Buffers.ArrayBufferWriter<byte>();
+                other.Encode(encoded);
+                CardinalitySketch read = Of(Enumerable.Range(0, mine));
+                read.MergeEncoded(encoded.WrittenSpan);
+                Assert.Equal(Words(whole), Words(read));
+                Assert.Equal(read.CountedBytes, read.Bytes);
+
+                if (Of(Enumerable.Range(0, mine)) is { IsDense: true } dense)
+                {
+                    dense.RaiseAll([.. Enumerable.Range(20_000, theirs).Select(Hash)]);
+                    Assert.Equal(Words(whole), Words(dense));
+                }
+            }
+        }
+
+        // The extremes of a hash: every bit past the index clear, and set.
+        CardinalitySketch one = Of(Enumerable.Range(0, 30_000));
+        CardinalitySketch all = Of(Enumerable.Range(0, 30_000));
+        ulong[] extremes = [0, ulong.MaxValue, 1UL << 13, 1UL << 14, 5UL << 50, (5UL << 50) | 1];
+        foreach (ulong hash in extremes)
+        {
+            one.Add(hash);
+        }
+
+        all.RaiseAll(extremes);
+        Assert.Equal(Words(one), Words(all));
+
+        static CardinalitySketch Of(IEnumerable<int> values)
+        {
+            CardinalitySketch sketch = new CardinalitySketch();
+            foreach (int value in values)
+            {
+                sketch.Add(Hash(value));
+            }
+
+            return sketch;
+        }
+    }
+
+    // Every register's rank in its bytes but few of them set, which no sketch writes: merged as the few it says, a table's. A
+    // rank no hash gives is refused before any register is raised.
+    [Fact]
+    public void ADenseSketchOfFewRegistersIsMergedAsTheFewItSays()
+    {
+        byte[] encoded = new byte[1 + (1 << CardinalitySketch.Precision)];
+        encoded[0] = 2;
+        encoded[1 + 77] = 9;
+        encoded[^1] = 51;
+        CardinalitySketch sketch = new CardinalitySketch();
+        sketch.MergeEncoded(encoded);
+        Assert.False(sketch.IsDense);
+        Assert.Equal([1, 2, (77 << 8) | 9, (16_383 << 8) | 51], Words(sketch));
+
+        encoded[1 + 200] = 52;
+        CardinalitySketch refused = new CardinalitySketch();
+        Assert.Contains("register 200 has rank 52", Assert.Throws<VortexFormatException>(() => refused.MergeEncoded(encoded)).Message, StringComparison.Ordinal);
+        Assert.Equal(0, refused.Estimate());
+    }
+
+    /// <summary>
+    /// The sketches of a slot over values of every width, by rows and by ranges, against each value hashed alone into its
+    /// group's: nulls, a selection of half the rows, of few and of none, a float's zeros and NaNs one value each.
+    /// </summary>
+    [Fact]
+    public void ASlotsSketchesAreThoseOfItsValuesHashedAlone()
+    {
+        Check(StorageKind.Primitive, PType.I8, random => (sbyte)random.Next(-128, 128));
+        Check(StorageKind.Primitive, PType.U16, random => (ushort)random.Next(65_536));
+        Check(StorageKind.Primitive, PType.I32, random => random.Next(100_000));
+        Check(StorageKind.Primitive, PType.I64, random => random.NextInt64(1L << 40));
+        Check(StorageKind.Primitive, PType.F16, random => random.Next(9) switch { 0 => Half.NaN, 1 => Half.NegativeZero, 2 => Half.Zero, _ => (Half)(random.Next(4_000) / 8.0) });
+        Check(StorageKind.Primitive, PType.F32, random => random.Next(9) switch { 0 => -float.NaN, 1 => -0f, 2 => 0f, 3 => float.NaN, _ => random.NextSingle() });
+        Check(StorageKind.Primitive, PType.F64, random => random.Next(9) switch { 0 => -double.NaN, 1 => -0d, 2 => 0d, 3 => double.NaN, _ => random.NextDouble() });
+        Check(StorageKind.Decimal, default, random => new Int128((ulong)random.Next(3), (ulong)random.NextInt64()));
+
+        static void Check<TValue>(StorageKind kind, PType type, Func<Random, TValue> value)
+            where TValue : unmanaged
+        {
+            const int Rows = 3_010;
+            Random random = new Random(3);
+            FixedCardinalitySlot<TValue> slot = new FixedCardinalitySlot<TValue>(kind);
+            Dictionary<int, CardinalitySketch> expected = [];
+            for (int batch = 1; batch <= 8; batch++)
+            {
+                CanonicalArena arena = new CanonicalArena();
+                TValue[] values = new TValue[Rows];
+                bool[] taken = new bool[Rows];
+                bool nulls = batch % 2 == 0;
+                int one = (batch / 2) switch { 0 => 0, 1 => 2, 2 => 20, _ => 0 };
+                Vorticity.Buffers.VortexBuffer bits = arena.Allocate((Rows + 7) / 8, 8, out Span<byte> valid);
+                ulong[] selection = one == 0 ? [] : new ulong[(Rows + 63) / 64];
+                valid.Clear();
+                for (int row = 0; row < Rows; row++)
+                {
+                    values[row] = value(random);
+                    taken[row] = true;
+                    if (nulls && random.Next(10) == 0)
+                    {
+                        taken[row] = false;
+                    }
+                    else
+                    {
+                        valid[row >> 3] |= (byte)(1 << (row & 7));
+                    }
+
+                    if (one > 0 && random.Next(one) == 0)
+                    {
+                        selection[row >> 6] |= 1UL << (row & 63);
+                    }
+                    else if (one > 0)
+                    {
+                        taken[row] = false;
+                    }
+                }
+
+                Validity validity = !nulls
+                    ? Validity.NonNullable
+                    : Validity.Bitmap(arena.AddBool(new DTypeArena().Bool(Nullability.NonNullable), Rows, Validity.NonNullable, bits, 0));
+                Vorticity.Buffers.VortexBuffer data = arena.Allocate(Rows * System.Runtime.CompilerServices.Unsafe.SizeOf<TValue>(), 16, out Span<byte> bytes);
+                System.Runtime.InteropServices.MemoryMarshal.AsBytes(values.AsSpan()).CopyTo(bytes);
+                Nullability nullability = nulls ? Nullability.Nullable : Nullability.NonNullable;
+                int node = kind == StorageKind.Decimal
+                    ? arena.AddDecimal(new DTypeArena().Decimal(38, 0, nullability), Rows, validity, DecimalStorageType.I128, 38, 0, data)
+                    : arena.AddPrimitive(new DTypeArena().Primitive(type, nullability), Rows, validity, type, data);
+
+                // Forty groups of some rows each, one of nearly all, one of a few in the middle of a word, one of every row but few taken.
+                int[] groups = [.. Enumerable.Range(0, Rows).Select(_ => random.Next(40))];
+                BatchInput input = new BatchInput(batch, arena, node, Rows, selection);
+                slot.EnsureGroups(43);
+                slot.StepRows(input, groups);
+                slot.StepRange(input, 70, 3_009, 40);
+                slot.StepRange(input, 130, 133, 41);
+                slot.StepRange(input, 0, Rows, 42);
+                slot.StepRange(input, 64, 64, 42);
+                for (int row = 0; row < Rows; row++)
+                {
+                    if (taken[row])
+                    {
+                        ulong hash = CardinalitySlot.Hash(BytesOf(values[row]));
+                        Of(groups[row]).Add(hash);
+                        Of(42).Add(hash);
+                        if (row is >= 70 and < 3_009)
+                        {
+                            Of(40).Add(hash);
+                        }
+
+                        if (row is >= 130 and < 133)
+                        {
+                            Of(41).Add(hash);
+                        }
+                    }
+                }
+            }
+
+            for (int group = 0; group < 43; group++)
+            {
+                Assert.Equal(Of(group).Estimate(), slot.Result(group));
+                if (slot.Held(group) is { } sketch)
+                {
+                    Assert.Equal(Words(Of(group)), Words(sketch));
+                    Assert.Equal(sketch.CountedBytes, sketch.Bytes);
+                }
+            }
+
+            CardinalitySketch Of(int group)
+            {
+                if (!expected.TryGetValue(group, out CardinalitySketch? sketch))
+                {
+                    expected[group] = sketch = new CardinalitySketch();
+                }
+
+                return sketch;
+            }
+        }
+
+        static byte[] BytesOf<TValue>(TValue value)
+            where TValue : unmanaged =>
+            value switch
+            {
+                double d => BitConverter.GetBytes(double.IsNaN(d) ? double.NaN : d == 0 ? 0d : d),
+                float f => BitConverter.GetBytes(float.IsNaN(f) ? float.NaN : f == 0 ? 0f : f),
+                Half h => BitConverter.GetBytes(Half.IsNaN(h) ? Half.NaN : h == Half.Zero ? Half.Zero : h),
+                _ => System.Runtime.InteropServices.MemoryMarshal.AsBytes(new ReadOnlySpan<TValue>(in value)).ToArray(),
+            };
     }
 
     /// <summary>A group by's approximate counts of a number and a text, close to the exact ones and the same at every degree.</summary>

@@ -7,6 +7,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
+using Vorticity.Indexes;
 
 namespace Vorticity.Aggregating;
 
@@ -62,6 +63,38 @@ internal abstract class CardinalitySlot : SketchSlot<CardinalitySketch, long>
         long before = sketch.Bytes;
         sketch.Add(hash);
         Grew(sketch.Bytes - before);
+    }
+
+    /// <summary>Adds values' hashes to one group's: one at a time until its sketch holds every register, then all at once.</summary>
+    private protected void AddAll(int group, ReadOnlySpan<ulong> hashes)
+    {
+        int at = 0;
+        while (at < hashes.Length)
+        {
+            if (_held[group] == InSketch && Held(group) is { IsDense: true } sketch)
+            {
+                sketch.RaiseAll(hashes[at..]);
+                return;
+            }
+
+            Add(group, hashes[at++]);
+        }
+    }
+
+    /// <summary>Adds the hash of each of a few rows to its group's: <paramref name="groups"/> beside <paramref name="hashes"/>.</summary>
+    private protected void AddEach(ReadOnlySpan<int> groups, ReadOnlySpan<ulong> hashes)
+    {
+        for (int i = 0; i < hashes.Length; i++)
+        {
+            int group = groups[i];
+            if (_held[group] == InSketch && Held(group) is { IsDense: true } sketch)
+            {
+                sketch.RaiseAll(hashes.Slice(i, 1));
+                continue;
+            }
+
+            Add(group, hashes[i]);
+        }
     }
 
     /// <summary>Moves a group's first hashes, when it holds them in line, into its sketch, which holds the group from then on.</summary>
@@ -399,51 +432,104 @@ internal sealed class FixedCardinalitySlot<TValue>(StorageKind kind) : Cardinali
 {
     private ScratchBlock<TValue> _values;
     private MaskCache _rows;
-    private ScratchBlock<ulong> _clip;
 
-    /// <summary>The sketches, then the values widened, the masks joined and the window's words, back to the pool.</summary>
+    /// <summary>The sketches, then the values widened and the masks joined, back to the pool.</summary>
     internal override void Release()
     {
         base.Release();
         Scratch.Return(ref _values);
         _rows.Release();
-        Scratch.Return(ref _clip);
     }
 
-    internal override void StepRange(in BatchInput input, int start, int end, int group)
-    {
-        ReadOnlySpan<TValue> values = FixedReader.Values(input.Arena, input.Node, kind, ref _values, out ReadOnlySpan<ulong> valid);
-        bool whole = start == 0 && end == input.Rows && input.Selection.IsEmpty;
-        Selection rows = whole ? new Selection(input.Rows) : RowMasks.Window(input.Selection, input.Rows, start, end, ref _clip);
-        foreach (int row in rows)
-        {
-            if (valid.IsEmpty || (valid[row >> 6] & (1UL << row)) != 0)
-            {
-                Add(group, HashOf(values[row]));
-            }
-        }
+    internal override void StepRange(in BatchInput input, int start, int end, int group) => Step(input, start, end, default, group);
 
-        if (!whole)
-        {
-            RowMasks.Unclip(_clip, start, end);
-        }
-    }
-
-    internal override void StepRows(in BatchInput input, ReadOnlySpan<int> groups)
-    {
-        ReadOnlySpan<TValue> values = FixedReader.Values(input.Arena, input.Node, kind, ref _values, out ReadOnlySpan<ulong> valid);
-        RowCursor rows = new RowCursor(_rows.And(input, input.Selection, valid), input.Start, input.End);
-        while (rows.Next(out int row))
-        {
-            Add(groups[row], HashOf(values[row]));
-        }
-    }
+    internal override void StepRows(in BatchInput input, ReadOnlySpan<int> groups) => Step(input, input.Start, input.End, groups, group: 0);
 
     /// <summary>
-    /// A value's hash, a float's zeros and NaNs each taken as one value, as the exact distinct count
-    /// takes them equal.
+    /// The selected rows of [<paramref name="start"/>, <paramref name="end"/>) into their groups' sketches, or, of no
+    /// <paramref name="groups"/>, into <paramref name="group"/>'s: a word of the mask at a time, its rows hashed together
+    /// where half of them or more are taken, one by one where fewer are.
     /// </summary>
-    private static ulong HashOf(TValue value)
+    [SkipLocalsInit]
+    private void Step(in BatchInput input, int start, int end, ReadOnlySpan<int> groups, int group)
+    {
+        ReadOnlySpan<TValue> values = FixedReader.Values(input.Arena, input.Node, kind, ref _values, out ReadOnlySpan<ulong> valid);
+        ReadOnlySpan<ulong> mask = _rows.And(input, input.Selection, valid);
+        Span<ulong> hashes = stackalloc ulong[64];
+        Span<TValue> normal = stackalloc TValue[Normalizes ? 64 : 0];
+        Span<int> into = stackalloc int[64];
+        for (int first = start; first < end; first = (first | 63) + 1)
+        {
+            int past = Math.Min(end, (first | 63) + 1);
+            int count = past - first;
+            ulong every = ulong.MaxValue >> (64 - count);
+            int word = first >> 6;
+            ulong taken = mask.IsEmpty ? every : word < mask.Length ? (mask[word] >> (first & 63)) & every : 0;
+            if (taken == 0)
+            {
+                continue;
+            }
+
+            int kept = BitOperations.PopCount(taken);
+            if (2 * kept < count)
+            {
+                for (; taken != 0; taken &= taken - 1)
+                {
+                    int row = first + BitOperations.TrailingZeroCount(taken);
+                    Add(groups.IsEmpty ? group : groups[row], HashOf(values[row]));
+                }
+
+                continue;
+            }
+
+            scoped ReadOnlySpan<TValue> block = values.Slice(first, count);
+            if (Normalizes)
+            {
+                for (int i = 0; i < block.Length; i++)
+                {
+                    normal[i] = Normal(block[i]);
+                }
+
+                block = normal[..count];
+            }
+
+            XxHash3Fixed.HashRows(MemoryMarshal.AsBytes(block), Unsafe.SizeOf<TValue>(), 0, count, hashes);
+            scoped ReadOnlySpan<int> rowGroups = groups.IsEmpty ? default : groups.Slice(first, count);
+            if (taken != every)
+            {
+                int next = 0;
+                for (; taken != 0; taken &= taken - 1)
+                {
+                    int i = BitOperations.TrailingZeroCount(taken);
+                    hashes[next] = hashes[i];
+                    if (!rowGroups.IsEmpty)
+                    {
+                        into[next] = rowGroups[i];
+                    }
+
+                    next++;
+                }
+
+                rowGroups = rowGroups.IsEmpty ? default : into[..kept];
+            }
+
+            if (rowGroups.IsEmpty)
+            {
+                AddAll(group, hashes[..kept]);
+            }
+            else
+            {
+                AddEach(rowGroups, hashes[..kept]);
+            }
+        }
+    }
+
+    /// <summary>Whether values of the type take another's bits before they are hashed: a float's.</summary>
+    private static bool Normalizes => typeof(TValue) == typeof(double) || typeof(TValue) == typeof(float) || typeof(TValue) == typeof(Half);
+
+    /// <summary>The value, a float's zeros and NaNs each made one value, as the exact distinct count takes them equal.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static TValue Normal(TValue value)
     {
         if (typeof(TValue) == typeof(double))
         {
@@ -460,6 +546,14 @@ internal sealed class FixedCardinalitySlot<TValue>(StorageKind kind) : Cardinali
             Half h = FloatKey.Normal(Unsafe.As<TValue, Half>(ref value));
             value = Unsafe.As<Half, TValue>(ref h);
         }
+
+        return value;
+    }
+
+    /// <summary>A value's hash, of its <see cref="Normal"/> value's bytes.</summary>
+    private static ulong HashOf(TValue value)
+    {
+        value = Normal(value);
 
         // The value's bytes as they lie, little-endian: XXH3 of its length worked out inline (ShortHash).
         if (BitConverter.IsLittleEndian && ShortHash.Agrees)

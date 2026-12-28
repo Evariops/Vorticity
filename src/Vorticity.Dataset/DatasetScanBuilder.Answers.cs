@@ -22,7 +22,8 @@ internal sealed partial class DatasetScanBuilder
     /// covered rows are all kept is counted from its entry without being opened, which is every
     /// object when there is no filter and, under a range on the sort key, an object whose
     /// summary bounds lie wholly inside it and whose key holds no null; any other object is counted
-    /// by its own file's count, from statistics, zone maps and indexes before any decode.
+    /// by its own file's count, from statistics, zone maps and indexes before any decode. With no
+    /// filter the version's header says how many rows it holds, and no page of its trees is read.
     /// </summary>
     /// <remarks>
     /// The objects it opens are opened ahead, as many at once as the session reads at once, whatever the degree. Under a
@@ -31,6 +32,11 @@ internal sealed partial class DatasetScanBuilder
     /// </remarks>
     public async ValueTask<long> CountAsync(CancellationToken cancellationToken = default)
     {
+        if (HeaderCount() is { } known)
+        {
+            return known;
+        }
+
         long rows = 0;
         KeyRange? range = CountRange();
         if (ScanDegree > 1)
@@ -101,6 +107,10 @@ internal sealed partial class DatasetScanBuilder
         return rows;
     }
 
+    /// <summary>The rows of a scan of a range of the version's, or of them all, with no filter: a difference of two numbers. Null for any other scan.</summary>
+    private long? HeaderCount() =>
+        _filter is null && _take is null && _over is null ? Math.Max(Math.Min(_to, _version.RowCount) - Math.Max(_from, 0), 0) : null;
+
     /// <summary>
     /// Whether the scan would return at least one row; the first object that holds one answers for
     /// the dataset, and one whose entry settles it answers without being opened.
@@ -111,6 +121,11 @@ internal sealed partial class DatasetScanBuilder
     /// </remarks>
     public async ValueTask<bool> AnyAsync(CancellationToken cancellationToken = default)
     {
+        if (HeaderCount() is { } known)
+        {
+            return known > 0;
+        }
+
         KeyRange? range = CountRange();
         if (ScanDegree > 1)
         {
@@ -203,6 +218,12 @@ internal sealed partial class DatasetScanBuilder
     /// turn comes (<see cref="FanOutAsync"/>). The walk is taken <see cref="ListedObjects"/> objects at a time, each such
     /// list ordered and answered before the next is read, the best so far carried from one to the next: a dataset of a
     /// million objects holds a list's worth, not every one, and loses at most an open a list to the order.
+    /// <para>
+    /// Over every row of the version, with no filter, the trees answer first: the entry of a page's parent carries the union
+    /// of its objects' bounds, exact when each is, so that a page is read only where its bounds beat the best so far and are
+    /// no value of a row, and an object's entry is parsed only when its own do. The greatest instant of a million objects is
+    /// read on the top page of each level.
+    /// </para>
     /// </remarks>
     private async ValueTask<FilterLiteral> ExtremeAsync(
         string path, bool wantMin, CancellationToken cancellationToken)
@@ -221,13 +242,14 @@ internal sealed partial class DatasetScanBuilder
         {
             lock (gate)
             {
-                if (_summaries && Loses(held.Entry.Summaries, path, best, wantMin, decimals))
+                bool known = held.Entry.Summaries.TryGet(path, out ColumnSummary column);
+                if (_summaries && known && Loses(column, best, wantMin, decimals))
                 {
                     RecordSkipped();
                     return true;
                 }
 
-                if (_summaries && _filter is null && Whole(held) && Exact(held.Entry.Summaries, path, wantMin, out FilterLiteral bound))
+                if (_summaries && known && _filter is null && Whole(held) && Exact(column, wantMin, out FilterLiteral bound))
                 {
                     if (ExtremeOrder.Beats(bound, best, wantMin, decimals))
                     {
@@ -242,17 +264,63 @@ internal sealed partial class DatasetScanBuilder
             }
         }
 
-        // An extreme opens its objects at their turn, best summary first: one opened ahead could have been refuted by the
-        // bound the ones before it set.
+        // Whether the bounds of a page's objects, or of one object, as the trees carry them, answer for it: those of a page
+        // read out of its parent (node), an object's out of its entry.
+        SummaryReader reader = new SummaryReader([path]);
+        bool SettlesSummary(ReadOnlyMemory<byte> summary, bool node)
+        {
+            ReadOnlySpan<ColumnSummary> read = summary.IsEmpty ? default : node ? reader.OfNode(summary) : reader.Of(summary);
+            if (read.IsEmpty)
+            {
+                return false;
+            }
+
+            lock (gate)
+            {
+                if (Loses(read[0], best, wantMin, decimals))
+                {
+                    if (!node)
+                    {
+                        RecordSkipped();
+                    }
+
+                    return true;
+                }
+
+                if (!Exact(read[0], wantMin, out FilterLiteral bound))
+                {
+                    return false;
+                }
+
+                // Read in place, a text is a view of the page's bytes: the best so far holds its own.
+                if (ExtremeOrder.Beats(bound, best, wantMin, decimals))
+                {
+                    best = bound.Kind == FilterLiteralKind.Bytes ? FilterLiteral.From(bound.BytesValue) : bound;
+                }
+
+                if (!node)
+                {
+                    RecordCounted();
+                }
+
+                return true;
+            }
+        }
+
         async ValueTask<bool> OpenAsync(PositionedObject held, Task<ObjectLease>? opened, CancellationToken stop)
         {
             // Asked again as its turn comes: an object opened beside it may have set a bound it loses to.
             if (Settles(held))
             {
+                if (opened is not null)
+                {
+                    await ObjectOpener.GiveBackAsync(opened).ConfigureAwait(false);
+                }
+
                 return false;
             }
 
-            ObjectLease lease = await RentAsync(held, stop).ConfigureAwait(false);
+            ObjectLease lease = await RentAsync(held, stop, opened: opened).ConfigureAwait(false);
             await using (lease.ConfigureAwait(false))
             {
                 RecordOpen(lease);
@@ -270,8 +338,25 @@ internal sealed partial class DatasetScanBuilder
             return false;
         }
 
+        // Under no filter, an extreme opens its objects at their turn, best summary first: one opened ahead could have been
+        // refuted by the bound the ones before it set. Under a filter, a summary says what a row may hold, not what a kept one
+        // does, and most objects whose bounds beat the best are read: they are opened ahead, a few more as the walk goes on.
+        bool MayWin(PositionedObject held)
+        {
+            lock (gate)
+            {
+                return !_summaries || !held.Entry.Summaries.TryGet(path, out ColumnSummary column) || !Loses(column, best, wantMin, decimals);
+            }
+        }
+
+        ValueTask<Scanning.FirstReads?> FirstAsync(PositionedObject held, ObjectLease lease, CancellationToken stop) => FirstExtremeAsync(held, lease, path, stop);
+
         List<PositionedObject> objects = [];
-        ConfiguredCancelableAsyncEnumerable<PositionedObject>.Enumerator walk = WalkAsync(cancellationToken).ConfigureAwait(false).GetAsyncEnumerator();
+        bool every = _summaries && _filter is null && _take is null && _over is null && _from <= 0 && _to >= _version.RowCount;
+        IAsyncEnumerable<PositionedObject> asked = every
+            ? _version.WalkLevelsAsync(SettlesSummary, _considers ? _metrics : null, cancellationToken)
+            : WalkAsync(cancellationToken);
+        ConfiguredCancelableAsyncEnumerable<PositionedObject>.Enumerator walk = asked.ConfigureAwait(false).GetAsyncEnumerator();
         try
         {
             for (bool more = true; more;)
@@ -295,8 +380,17 @@ internal sealed partial class DatasetScanBuilder
                     // The best summary's object first, alone: the bound it sets refutes most of the others before a lane
                     // opens them, where the first lanes all opened theirs before any bound was known.
                     await OpenAsync(objects[0], null, cancellationToken).ConfigureAwait(false);
-                    await FanOutAsync(held => Settles(held) ? Visit.Pass : Visit.Open, OpenAsync, objects.GetRange(1, objects.Count - 1), null, cancellationToken, ahead: false)
-                        .ConfigureAwait(false);
+                    await FanOutAsync(
+                        held => Settles(held) ? Visit.Pass : Visit.Open, OpenAsync, objects.GetRange(1, objects.Count - 1), null, cancellationToken,
+                        ahead: _filter is not null, opens: MayWin, first: FirstAsync).ConfigureAwait(false);
+                }
+                else if (_filter is not null)
+                {
+                    await foreach (PositionedObject held in OpenedAheadAsync(ListedAsync(objects), counts: true, null, cancellationToken, opens: MayWin, first: FirstAsync)
+                        .ConfigureAwait(false))
+                    {
+                        await OpenAsync(held, null, cancellationToken).ConfigureAwait(false);
+                    }
                 }
                 else
                 {
@@ -382,10 +476,11 @@ internal sealed partial class DatasetScanBuilder
     /// scan's degree of parallelism, in the order of <paramref name="objects"/>, or of the walk when it is null: for an
     /// answer whose parts may come in any order. Once <paramref name="visit"/> says <see cref="Visit.Stop"/>, or an answer
     /// returns true, the walk stops and the objects in flight are cancelled. Whether one did. The first failure of an
-    /// object is thrown once every lane has stopped, unless an answer stopped the question first.
+    /// object is thrown once every lane has stopped, unless an answer stopped the question first. The walk passes through
+    /// <paramref name="through"/>, for what else an answer waits for to be asked ahead.
     /// </summary>
     /// <remarks>
-    /// With <paramref name="ahead"/>, a count's, the objects a lane answers are opened ahead by the scan's opener, as many
+    /// With <paramref name="ahead"/>, the objects a lane answers are opened ahead by the scan's opener, as many
     /// at once as the session reads at once (<see cref="OpenedAheadAsync"/>), those the entries settle over
     /// <paramref name="range"/> left alone, and each open is waited for before a lane is taken: a lane computes, and waiting on
     /// the store is not computing. Each lane opened its object holding its lane, as many opens at
@@ -399,7 +494,10 @@ internal sealed partial class DatasetScanBuilder
         KeyRange? range,
         CancellationToken cancellationToken,
         bool ahead = true,
-        bool whole = false)
+        bool whole = false,
+        Func<IAsyncEnumerable<PositionedObject>, CancellationToken, IAsyncEnumerable<PositionedObject>>? through = null,
+        Func<PositionedObject, bool>? opens = null,
+        Func<PositionedObject, ObjectLease, CancellationToken, ValueTask<Scanning.FirstReads?>>? first = null)
     {
         using SemaphoreSlim slots = new SemaphoreSlim(ScanDegree);
         using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -410,9 +508,10 @@ internal sealed partial class DatasetScanBuilder
         try
         {
             IAsyncEnumerable<PositionedObject> walk = objects is null ? WalkAsync(stop.Token, granules: true) : ListedAsync(objects);
+            walk = through is null ? walk : through(walk, stop.Token);
             if (ahead)
             {
-                walk = OpenedAheadAsync(walk, counts: true, range, stop.Token, whole);
+                walk = OpenedAheadAsync(walk, counts: true, range, stop.Token, whole, opens, first);
             }
 
             await foreach (PositionedObject held in walk.ConfigureAwait(false))
@@ -510,16 +609,17 @@ internal sealed partial class DatasetScanBuilder
                 slots.Release();
             }
         }
+    }
 
-        static async IAsyncEnumerable<PositionedObject> ListedAsync(IReadOnlyList<PositionedObject> listed)
+    /// <summary>The objects <paramref name="listed"/>, as a walk.</summary>
+    private static async IAsyncEnumerable<PositionedObject> ListedAsync(IReadOnlyList<PositionedObject> listed)
+    {
+        foreach (PositionedObject held in listed)
         {
-            foreach (PositionedObject held in listed)
-            {
-                yield return held;
-            }
-
-            await Task.CompletedTask.ConfigureAwait(false);
+            yield return held;
         }
+
+        await Task.CompletedTask.ConfigureAwait(false);
     }
 
     /// <summary>How a fan-out ended: stopped by an answer, or failed by a lane; at most one of the two, the first.</summary>
@@ -553,17 +653,12 @@ internal sealed partial class DatasetScanBuilder
     }
 
     /// <summary>
-    /// Whether an object's summary proves it cannot hold a better value than the best: a decimal's bound and best compared
+    /// Whether a summary proves the rows it covers cannot hold a better value than the best: a decimal's bound and best compared
     /// as numbers, whatever their forms; any other's when they are of one kind.
     /// </summary>
-    private static bool Loses(ObjectSummaries summaries, string path, FilterLiteral best, bool wantMin, bool decimals)
+    private static bool Loses(in ColumnSummary column, FilterLiteral best, bool wantMin, bool decimals)
     {
-        if (best.Kind == FilterLiteralKind.Null || !summaries.TryGet(path, out ColumnSummary column))
-        {
-            return false;
-        }
-
-        if (!(wantMin ? column.HasMin : column.HasMax))
+        if (best.Kind == FilterLiteralKind.Null || !(wantMin ? column.HasMin : column.HasMax))
         {
             return false;
         }
@@ -575,17 +670,11 @@ internal sealed partial class DatasetScanBuilder
         return order is { } known && (wantMin ? known >= 0 : known <= 0);
     }
 
-    /// <summary>The true extreme an object's summary records, when it records one.</summary>
-    private static bool Exact(ObjectSummaries summaries, string path, bool wantMin, out FilterLiteral bound)
+    /// <summary>The true extreme a summary records, when it records one.</summary>
+    private static bool Exact(in ColumnSummary column, bool wantMin, out FilterLiteral bound)
     {
-        bound = FilterLiteral.Null;
-        if (!summaries.TryGet(path, out ColumnSummary column) || !column.IsExact)
-        {
-            return false;
-        }
-
         bound = wantMin ? column.Min : column.Max;
-        return (wantMin ? column.HasMin : column.HasMax) && bound.Kind != FilterLiteralKind.Null;
+        return column.IsExact && (wantMin ? column.HasMin : column.HasMax) && bound.Kind != FilterLiteralKind.Null;
     }
 
     /// <summary>Whether two literals are of one comparison kind, so that an order holds between them.</summary>

@@ -75,8 +75,8 @@ internal static class SpillSpace
 
 /// <summary>
 /// One writer's claims on its directory's free space (<see cref="SpillSpace"/>), the space read again once the writer has
-/// written a 64th of it since, 64 MiB at least: a read is a walk of the system's mounts, 18.6 µs and 552 bytes, which a page
-/// of 64 KiB written at a time paid as much as its write. The writer appends one page at a time.
+/// written a 64th of it since, 64 MiB at least: a read asks the system twice, 1.3 µs, which a writer of pages of 64 KiB
+/// need not pay at each one. The writer appends one page at a time.
 /// </summary>
 internal struct SpaceClaims
 {
@@ -350,7 +350,7 @@ internal sealed class LaneRetirement
     /// <summary>The lanes that retired.</summary>
     internal int Lanes { get; private set; }
 
-    /// <summary>The pass starts on <paramref name="lanes"/> lanes, each taking ranges.</summary>
+    /// <summary>The pass starts on <paramref name="lanes"/> lanes, each taking ranges: those that run, however many partitions it has.</summary>
     internal void Begin(int lanes) => _takers = lanes;
 
     /// <summary>
@@ -563,6 +563,11 @@ internal sealed class SpillBuffer
         Page = PageOf(memory, lanes);
         Grow(Page);
     }
+
+    private SpillBuffer(QueryMemory memory) => _memory = memory;
+
+    /// <summary>A buffer that takes its bytes as they are written, for what stays in memory and is never cut in pages for a file.</summary>
+    internal static SpillBuffer Growing(QueryMemory memory) => new SpillBuffer(memory);
 
     /// <summary>
     /// The bytes a lane writes or reads at a time: a 64th of the budget's ceiling shared by the lanes, a
@@ -804,7 +809,7 @@ internal sealed class RunMerge(
 
             // The table as its account counts it, and as much again for the batches its builder makes of it.
             room = account.Out;
-            if (!memory.TryGrow(room))
+            if (!memory.TryGrowNeeded(room))
             {
                 room = 0;
                 throw memory.Exceeded("merge of a spilled group by", keys.Count, account.Out);

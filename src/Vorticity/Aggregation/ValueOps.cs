@@ -460,50 +460,6 @@ internal readonly struct UnsignedTotal<TValue> : IValueOp<TValue, UInt128>
     public bool ExportState(in UInt128 state, Span<long> words, bool floats) => StateExports.Total(words, state);
 }
 
-/// <summary>A sum of unscaled decimals in 128 bits, checked.</summary>
-internal readonly struct DecimalSum : IValueOp<Int128, SumState<Int128>>
-{
-    public SumState<Int128> Seed() => default;
-
-    public void Add(ref SumState<Int128> state, Int128 value)
-    {
-        state.Sum = checked(state.Sum + value);
-        state.Count++;
-    }
-
-    public void AddSelected(ref SumState<Int128> state, Int128 value) => Add(ref state, value);
-
-    public void AddWeighted(ref SumState<Int128> state, Int128 value, long count)
-    {
-        state.Sum = checked(state.Sum + checked(value * count));
-        state.Count += count;
-    }
-
-    public void AddSpan(ref SumState<Int128> state, ReadOnlySpan<Int128> values)
-    {
-        Int128 sum = state.Sum;
-        foreach (Int128 value in values)
-        {
-            sum = checked(sum + value);
-        }
-
-        state.Sum = sum;
-        state.Count += values.Length;
-    }
-
-    public void Merge(ref SumState<Int128> into, in SumState<Int128> other)
-    {
-        into.Sum = checked(into.Sum + other.Sum);
-        into.Count += other.Count;
-    }
-
-    public void AddWords(ref SumState<Int128> state, ReadOnlySpan<Int128> block, ReadOnlySpan<ulong> words) =>
-        WordFold.Each<Int128, SumState<Int128>, DecimalSum>(in this, ref state, block, words);
-
-    /// <summary>No synopsis keeps a decimal's sum.</summary>
-    public bool FoldState(ref SumState<Int128> state, in StateInput input, int row) => false;
-}
-
 /// <summary>
 /// A sum of unscaled decimals of up to 38 digits, exact whatever their count: two such values can
 /// overflow 128 bits, so the loop keeps an <see cref="Int128"/> total and spills it into 320 bits

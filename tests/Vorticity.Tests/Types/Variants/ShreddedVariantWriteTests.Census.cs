@@ -27,7 +27,7 @@ public sealed partial class ShreddedVariantWriteTests
     public async Task ACensusOfTheShreddingAsItLiesIsTheCensusOfItsRowsPutBack(int seed)
     {
         Random random = new Random(seed);
-        Doc[] rows = [.. Enumerable.Range(0, 3_000).Select(i => new Doc(i, Document(random), random.Next(10) == 0 ? null : Document(random)))];
+        Doc[] rows = [.. Enumerable.Range(0, 3_000).Select(i => new Doc(i, Document(random), random.Next(10) == 0 ? default(Variant?) : Document(random)))];
         Dictionary<string, VariantShredding> shredding = new()
         {
             [nameof(Doc.Attributes)] = Shredding(random),
@@ -141,7 +141,7 @@ public sealed partial class ShreddedVariantWriteTests
 
     /// <summary>Seventy thousand documents, past the last of their 1,024-row blocks by 368.</summary>
     private static Doc[] Counted(Random random) =>
-        [.. Enumerable.Range(0, 70_000).Select(i => new Doc(i, Document(random), random.Next(10) == 0 ? null : Document(random)))];
+        [.. Enumerable.Range(0, 70_000).Select(i => new Doc(i, Document(random), random.Next(10) == 0 ? default(Variant?) : Document(random)))];
 
     /// <summary>The rows written in one chunk by a writer that counts their paths itself, at <paramref name="degree"/> lanes.</summary>
     private static async Task<(string Path, int Sliced)> CountedAsync(Doc[] rows, int degree)

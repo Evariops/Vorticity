@@ -67,7 +67,8 @@ internal interface IHeldMemory
 /// It lets go three ways. After each collection of the oldest generation, the pool lets go of what no rent took since
 /// the one before: under pressure the collector runs more often, and the pool empties faster. At each turn of a slow
 /// timer, every holder does the same, caches included: an idle process neither allocates nor collects, and its kept
-/// memory goes down to its floors within two turns. And when a reservation needs room, or the machine's memory load is
+/// memory goes down to its floors within two turns, then leaves the process with a collection asked for at the next
+/// (<see cref="HeapAtRest"/>). And when a reservation needs room, or the machine's memory load is
 /// high at a collection, everything above the floors goes, in the order of the kinds.
 /// </para>
 /// </remarks>
@@ -100,7 +101,7 @@ internal static class HeldMemory
 
     /// <summary>
     /// Gives back up to <paramref name="bytes"/> of the memory kept above its floors, kind after kind in the order of
-    /// <see cref="KeptKind"/>: the bytes let go, which the next collection takes. The blocks a cache lets go return to the
+    /// <see cref="KeptKind"/>: the bytes let go, which the next collection takes. The blocks a holder lets go return to the
     /// pool, which would keep them: they go too.
     /// </summary>
     internal static long GiveBack(long bytes)
@@ -122,12 +123,17 @@ internal static class HeldMemory
             cachesGave |= kind != KeptKind.Blocks && given > before;
         }
 
-        if (cachesGave)
+        // A cache counts what it lets go, whose blocks are not counted again. The contexts and the arenas kept for the next
+        // scan count nothing of theirs: asked after the pool, they left it 6 MB for a reservation that lacked them.
+        if (cachesGave || given < bytes)
         {
+            long blocks = 0;
             foreach (KeyValuePair<IHeldMemory, object?> pair in Holders)
             {
-                pair.Key.GiveBack(KeptKind.Blocks, long.MaxValue);
+                blocks += pair.Key.GiveBack(KeptKind.Blocks, long.MaxValue);
             }
+
+            given += cachesGave ? 0 : blocks;
         }
 
         return given;
@@ -263,7 +269,7 @@ internal static class HeldMemory
             Timer timer;
             using (ExecutionContext.SuppressFlow())
             {
-                timer = new Timer(static _ => LetGoUnused(collection: false), null, RestTickMilliseconds, RestTickMilliseconds);
+                timer = new Timer(static _ => Turn(), null, RestTickMilliseconds, RestTickMilliseconds);
             }
 
             Sweeper sweeper = new Sweeper(timer);
@@ -281,6 +287,13 @@ internal static class HeldMemory
             }
 
             LetGoUnused(collection: true);
+        }
+
+        /// <summary>A turn of the slow timer: what nothing used let go of, then the heap of a process at rest collected.</summary>
+        private static void Turn()
+        {
+            LetGoUnused(collection: false);
+            HeapAtRest.Turn();
         }
     }
 }

@@ -44,12 +44,12 @@ internal sealed class SizeCollector
     }
 
     /// <summary>
-    /// Adds a page: its <paramref name="values"/> PLAIN values, a byte array's behind its length, and
-    /// its levels, a byte an entry.
+    /// Adds a page: the <paramref name="plain"/> bytes its <paramref name="values"/> values take in
+    /// their PLAIN form, a byte array's behind its length, and its levels, a byte an entry.
     /// </summary>
-    internal void AddPage(ReadOnlySpan<byte> plain, int values, ReadOnlySpan<byte> repetition, ReadOnlySpan<byte> definition)
+    internal void AddPage(long plain, int values, ReadOnlySpan<byte> repetition, ReadOnlySpan<byte> definition)
     {
-        _bytes?.Add(plain.Length - ((long)sizeof(int) * values));
+        _bytes?.Add(plain - ((long)sizeof(int) * values));
         if (_repetition is not null)
         {
             Histogram(repetition, _repetitionLevels, _repetition);

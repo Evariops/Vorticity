@@ -25,8 +25,8 @@ namespace Vorticity.Writing;
 /// <para>
 /// The values lie end to end in a block of the pool the dictionary owns, text with an offset each, numbers at their width. An
 /// open-addressing table over them finds a value's code, built once. A chunk's rows are coded through it, a row whose
-/// view or bits equal the row before's taking that row's code without a probe, which a column sorted by its value pays
-/// for nearly every row.
+/// view was met lately (<see cref="RecentViews"/>), or whose bits equal the row before's, taking that row's code without
+/// a probe, which a column sorted by its value or of a few short texts pays for nearly every row.
 /// </para>
 /// <para>
 /// Text, binary and integers of 32 or 64 bits; a narrower integer has as few values as codes, and a float's order and
@@ -403,11 +403,7 @@ internal sealed class ObjectDictionary
         ViewValues values = new ViewValues(column);
         ReadOnlySpan<ulong> views = MemoryMarshal.Cast<byte, ulong>(column.Views.Span);
 
-        // Two equal views are two equal values: the same bytes inline, or the same place in the same buffer.
-        ulong low = 0;
-        ulong high = 0;
-        T last = T.Zero;
-        bool held = false;
+        RecentViews recent = new RecentViews(stackalloc ulong[RecentViews.Words]);
         for (int row = 0; row < into.Length; row++)
         {
             if (!valid.AllValid && !valid.IsValid(row))
@@ -416,23 +412,19 @@ internal sealed class ObjectDictionary
                 continue;
             }
 
-            ulong rowLow = views[row * 2];
-            ulong rowHigh = views[(row * 2) + 1];
-            if (held && rowLow == low && rowHigh == high)
+            ref ulong slot = ref recent.Slot(views[row * 2], views[(row * 2) + 1], out bool seen);
+            if (!seen)
             {
-                into[row] = last;
-                continue;
+                int code = Find(values.At(row));
+                if (code < 0)
+                {
+                    return row;
+                }
+
+                slot = (ulong)code;
             }
 
-            int code = Find(values.At(row));
-            if (code < 0)
-            {
-                return row;
-            }
-
-            last = T.CreateTruncating(code);
-            into[row] = last;
-            (low, high, held) = (rowLow, rowHigh, true);
+            into[row] = T.CreateTruncating(slot);
         }
 
         return -1;
@@ -473,6 +465,54 @@ internal sealed class ObjectDictionary
         }
 
         return -1;
+    }
+
+    /// <summary>
+    /// The views met lately in one column, with a word the caller keeps beside each: a short text's in the slot its words
+    /// give it, and the last longer one's.
+    /// </summary>
+    /// <remarks>
+    /// Two equal views are two equal values: the same bytes inline, or the same place in the same buffer. A column of a few
+    /// short texts, a level or a region, in no order, meets the same views over and over: found here, a row costs neither
+    /// the hash of its bytes nor the probe of a table of values. Rows of one longer text each view a copy of their own unless
+    /// they were gathered as a run, so a longer view is set against the last one alone.
+    /// </remarks>
+    private readonly ref struct RecentViews
+    {
+        /// <summary>The slots of the short texts, a power of two; the longer ones' follows them.</summary>
+        private const int Slots = 256;
+
+        /// <summary>The words the slots take: a view's two and the caller's, padded to four.</summary>
+        internal const int Words = (Slots + 1) * 4;
+
+        private readonly Span<ulong> _slots;
+
+        /// <summary>No view, in <paramref name="slots"/>: a length of all ones is no value's.</summary>
+        internal RecentViews(Span<ulong> slots)
+        {
+            slots.Fill(ulong.MaxValue);
+            _slots = slots;
+        }
+
+        /// <summary>
+        /// The caller's word of the view of words <paramref name="low"/> and <paramref name="high"/>, and whether the view
+        /// was <paramref name="seen"/>: when not, it takes the slot and the caller fills the word.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal ref ulong Slot(ulong low, ulong high, out bool seen)
+        {
+            int at = (uint)low <= InlineBytes
+                ? (int)(((low ^ BitOperations.RotateLeft(high, 23)) * 0x9E3779B97F4A7C15UL) >> 56)
+                : Slots;
+            Span<ulong> slot = _slots.Slice(at * 4, 4);
+            seen = slot[0] == low && slot[1] == high;
+            if (!seen)
+            {
+                (slot[0], slot[1]) = (low, high);
+            }
+
+            return ref slot[2];
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -568,10 +608,18 @@ internal sealed class ObjectDictionary
             ValidityMask valid = ValidityMask.From(arena, column.Validity);
             if (_width == 0)
             {
-                ViewValues views = new ViewValues(column);
+                ViewValues values = new ViewValues(column);
+                ReadOnlySpan<ulong> views = MemoryMarshal.Cast<byte, ulong>(column.Views.Span);
+                RecentViews recent = new RecentViews(stackalloc ulong[RecentViews.Words]);
                 for (int row = 0; row < column.Length; row++)
                 {
-                    if (valid.IsValid(row) && !AddBytes(views.At(row)))
+                    if (!valid.IsValid(row))
+                    {
+                        continue;
+                    }
+
+                    _ = recent.Slot(views[row * 2], views[(row * 2) + 1], out bool seen);
+                    if (!seen && !AddBytes(values.At(row)))
                     {
                         return false;
                     }
@@ -581,12 +629,27 @@ internal sealed class ObjectDictionary
             }
 
             ReadOnlySpan<byte> bytes = column.Values.Span;
+            ulong previous = 0;
+            bool held = false;
             for (int row = 0; row < column.Length; row++)
             {
-                if (valid.IsValid(row) && !AddBits(Bits(bytes, row, _width)))
+                if (!valid.IsValid(row))
+                {
+                    continue;
+                }
+
+                ulong bits = Bits(bytes, row, _width);
+                if (held && bits == previous)
+                {
+                    continue;
+                }
+
+                if (!AddBits(bits))
                 {
                     return false;
                 }
+
+                (previous, held) = (bits, true);
             }
 
             return true;

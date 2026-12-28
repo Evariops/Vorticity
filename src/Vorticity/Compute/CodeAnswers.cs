@@ -33,6 +33,13 @@ namespace Vorticity.Compute;
 /// gathers its answers.
 /// </para>
 /// <para>
+/// A table may hold a bit a value instead: the codes past their low three bits look a byte of eight
+/// answers up, and those three bits choose among them. No answer unknown, as every comparison's over
+/// values without a null, one table of sixteen bytes then answers 128 values and two answer 256,
+/// where answers of a byte take eight and sixteen. And with VBMI, two registers answer 1,024 values
+/// and four 2,048, as many again telling the unknown answers when there are any.
+/// </para>
+/// <para>
 /// A null row's code may be anything: a writer that leaves it as it was, or a decoder that never
 /// wrote it. It is never held to the dictionary, and its lookup, whatever it finds, is thrown away.
 /// </para>
@@ -97,6 +104,16 @@ internal static class CodeAnswers
                 return bad;
             }
         }
+        else if (rows >= 64 && answers.Length <= PermutedBits && limit > 0 && Unsafe.SizeOf<T>() <= 4 && WordBytes.IsAccelerated && Avx512Vbmi.IsSupported)
+        {
+            row = allValid
+                ? Bits512<T, AllValid>(answers, codes, limit, validity, validityOffset, destination, out int bad)
+                : Bits512<T, SomeNull>(answers, codes, limit, validity, validityOffset, destination, out bad);
+            if (bad >= 0)
+            {
+                return bad;
+            }
+        }
         else if (answers.Length <= LookedAnswers && limit > 0 && Avx2.IsSupported)
         {
             row = allValid
@@ -107,10 +124,12 @@ internal static class CodeAnswers
                 return bad;
             }
         }
-        else if ((answers.Length <= 128 || (answers.Length <= LookedAnswers && (Unsafe.SizeOf<T>() == 1 || !allValid))) && limit > 0 && WordBytes.IsAccelerated128)
+        else if (limit > 0 && WordBytes.IsAccelerated128 && (answers.Length <= 128
+            || (answers.Length <= LookedAnswers && (Unsafe.SizeOf<T>() == 1 || !allValid || !answers.Contains(Trilean.Unknown)))))
         {
-            // Sixteen tables at 128 bits cost more than a load and a store a row of codes wider than a byte, every row
-            // valid: 0.30 to 0.35 ns a row against 0.28; a byte's code, or nulls, and they cost less.
+            // Sixteen tables of answers a byte each at 128 bits cost more than a load and a store a row of codes wider than a
+            // byte, every row valid: 0.30 to 0.35 ns a row against 0.28; a byte's code, nulls, or two tables of bits, and
+            // they cost less.
             row = allValid
                 ? Looked128<T, AllValid>(answers, codes, limit, validity, validityOffset, destination, out int bad)
                 : Looked128<T, SomeNull>(answers, codes, limit, validity, validityOffset, destination, out bad);
@@ -142,8 +161,29 @@ internal static class CodeAnswers
             : Clamped(answers, codes, limit, validity, validityOffset, destination, row, rows);
     }
 
-    /// <summary>The most answers <see cref="Looked256"/> and <see cref="Looked128"/> look up: sixteen tables of sixteen.</summary>
+    /// <summary>The most answers <see cref="Looked256"/> and <see cref="Looked128"/> look up: sixteen tables of sixteen, or two of bits.</summary>
     private const int LookedAnswers = 256;
+
+    /// <summary>The answers up to which tables of a byte each, two at most, cost no more than the table of a bit each.</summary>
+    private const int FewAnswers = 32;
+
+    /// <summary>The most answers <see cref="Bits512"/> looks up, a bit each in four registers.</summary>
+    private const int PermutedBits = 2_048;
+
+    /// <summary>
+    /// The answers, none unknown, as two tables of sixteen bytes, a bit a value, then the byte of one bit each value of three
+    /// bits chooses, twice over: what <see cref="OneOfBits"/> and <see cref="TwoOfBits"/> look up.
+    /// </summary>
+    private static void BitTables(ReadOnlySpan<byte> answers, Span<byte> tables)
+    {
+        Span<ulong> words = MemoryMarshal.Cast<byte, ulong>(tables[..64]);
+        words.Clear();
+        Trilean.ToWords(answers, Trilean.True, equal: true, words);
+        words[4..].Fill(BitOfThree);
+    }
+
+    /// <summary>The byte of bit <c>i</c> alone in byte <c>i</c>.</summary>
+    private const ulong BitOfThree = 0x80_40_20_10_08_04_02_01;
 
     /// <summary>
     /// The rows of a dictionary of at most <see cref="LookedAnswers"/> values, 32 rows a step on AVX2: the codes narrowed to
@@ -166,6 +206,15 @@ internal static class CodeAnswers
         // calls, and the loop then kept its locals on the stack and called the validity's read at every step, 0.20 ns a row
         // of sixteen values with nulls at 128 bits where it takes 0.12.
         Span<byte> padded = stackalloc byte[LookedAnswers];
+        if (answers.Length > FewAnswers && !answers.Contains(Trilean.Unknown))
+        {
+            BitTables(answers, padded);
+            Tables256 bits = new Tables256(padded, 4);
+            return answers.Length <= 128
+                ? LookedRows256<T, OneOfBits, TValid>(answers, in bits, codes, limit, validity, validityOffset, destination, out bad)
+                : LookedRows256<T, TwoOfBits, TValid>(answers, in bits, codes, limit, validity, validityOffset, destination, out bad);
+        }
+
         int count = (int)BitOperations.RoundUpToPowerOf2((uint)(answers.Length + 15) >> 4);
         padded[answers.Length..(count * 16)].Clear();
         answers.CopyTo(padded);
@@ -235,6 +284,15 @@ internal static class CodeAnswers
         // calls, and the loop then kept its locals on the stack and called the validity's read at every step, 0.20 ns a row
         // of sixteen values with nulls at 128 bits where it takes 0.12.
         Span<byte> padded = stackalloc byte[LookedAnswers];
+        if (answers.Length > FewAnswers && !answers.Contains(Trilean.Unknown))
+        {
+            BitTables(answers, padded);
+            Tables128 bits = new Tables128(padded, 4);
+            return answers.Length <= 128
+                ? LookedRows128<T, OneOfBits, TValid>(answers, in bits, codes, limit, validity, validityOffset, destination, out bad)
+                : LookedRows128<T, TwoOfBits, TValid>(answers, in bits, codes, limit, validity, validityOffset, destination, out bad);
+        }
+
         int count = (int)BitOperations.RoundUpToPowerOf2((uint)(answers.Length + 15) >> 4);
         padded[answers.Length..(count * 16)].Clear();
         answers.CopyTo(padded);
@@ -657,6 +715,58 @@ internal static class CodeAnswers
     }
 
     /// <summary>
+    /// Up to 128 answers of a bit each: the byte that bits 3 to 6 of the code name, and in it the bit that bits 0 to 2 name,
+    /// its answer 1 or 0 as <see cref="Trilean.True"/> and <see cref="Trilean.False"/> are.
+    /// </summary>
+    private readonly struct OneOfBits : ITables
+    {
+        public static int Count => 1;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Vector256<byte> Look256(in Tables256 t, Vector256<byte> within, Vector256<byte> index) =>
+            Vector256.Min(
+                Avx2.Shuffle(t.T0, Eighth(index)) & Avx2.Shuffle(t.T2, index & Vector256.Create((byte)7)), Vector256<byte>.One);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Vector128<byte> Look128(in Tables128 t, Vector128<byte> within, Vector128<byte> index) =>
+            Vector128.Min(
+                Lookup(t.T0, Eighth(index)) & Lookup(t.T2, index & Vector128.Create((byte)7)), Vector128<byte>.One);
+    }
+
+    /// <summary>Up to 256 answers of a bit each, as <see cref="OneOfBits"/>, bit 7 of the code choosing between two tables.</summary>
+    private readonly struct TwoOfBits : ITables
+    {
+        public static int Count => 2;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Vector256<byte> Look256(in Tables256 t, Vector256<byte> within, Vector256<byte> index)
+        {
+            // Bit 7 is the byte's own top bit, which the blend reads.
+            Vector256<byte> eighth = Eighth(index);
+            Vector256<byte> eight = Avx2.BlendVariable(Avx2.Shuffle(t.T0, eighth), Avx2.Shuffle(t.T1, eighth), index);
+            return Vector256.Min(eight & Avx2.Shuffle(t.T2, index & Vector256.Create((byte)7)), Vector256<byte>.One);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Vector128<byte> Look128(in Tables128 t, Vector128<byte> within, Vector128<byte> index)
+        {
+            Vector128<byte> eighth = Eighth(index);
+            Vector128<byte> eight = Vector128.ConditionalSelect(Bit(index, 0x80), Lookup(t.T1, eighth), Lookup(t.T0, eighth));
+            return Vector128.Min(eight & Lookup(t.T2, index & Vector128.Create((byte)7)), Vector128<byte>.One);
+        }
+    }
+
+    /// <summary>Bits 3 to 6 of every byte, those a shift of 16 bits carries in from the byte above cleared.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<byte> Eighth(Vector256<byte> index) =>
+        Vector256.ShiftRightLogical(index.AsUInt16(), 3).AsByte() & Vector256.Create((byte)0x0F);
+
+    /// <summary><see cref="Eighth(Vector256{byte})"/> at 128 bits.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<byte> Eighth(Vector128<byte> index) =>
+        Vector128.ShiftRightLogical(index.AsUInt16(), 3).AsByte() & Vector128.Create((byte)0x0F);
+
+    /// <summary>
     /// Every byte of <paramref name="index"/> shifted left by <paramref name="shift"/>, so that bit 7 − shift reaches the
     /// byte's top bit, which a blend reads: the bits a 16-bit shift carries in from the byte below never reach it.
     /// </summary>
@@ -906,6 +1016,144 @@ internal static class CodeAnswers
         }
 
         return row;
+    }
+
+    /// <summary>
+    /// The rows of a dictionary of at most <see cref="PermutedBits"/> values coded in 32 bits or fewer, 64 rows a step: the
+    /// answers a bit each in two registers or four, whose byte the codes past their low three bits look up by <c>vpermi2b</c>,
+    /// and whose bit those three bits choose; the unknown ones in as many registers of their own, when there are any.
+    /// </summary>
+    /// <returns>
+    /// The rows answered, a multiple of 64; <paramref name="bad"/> the first valid row whose code is at or past
+    /// <paramref name="limit"/>, or -1. A null row's code may be anything: its lookup is thrown away.
+    /// </returns>
+    private static int Bits512<T, TValid>(
+        ReadOnlySpan<byte> answers, ReadOnlySpan<T> codes, ulong limit,
+        ReadOnlySpan<byte> validity, int validityOffset, Span<byte> destination, out int bad)
+        where T : unmanaged, IBinaryInteger<T>, IUnsignedNumber<T>
+        where TValid : struct, IValidity
+    {
+        Span<ulong> table = stackalloc ulong[PermutedBits / 64];
+        table.Clear();
+        Trilean.ToWords(answers, Trilean.True, equal: true, table);
+        Vector512<byte> t0 = Vector512.Create<ulong>(table[..8]).AsByte();
+        Vector512<byte> t1 = Vector512.Create<ulong>(table[8..16]).AsByte();
+        Vector512<byte> t2 = Vector512.Create<ulong>(table[16..24]).AsByte();
+        Vector512<byte> t3 = Vector512.Create<ulong>(table[24..]).AsByte();
+        bool four = answers.Length > PermutedBits / 2;
+        table.Clear();
+        bool some = Trilean.ToWords(answers, Trilean.Unknown, equal: true, table) > 0;
+        Vector512<byte> u0 = Vector512.Create<ulong>(table[..8]).AsByte();
+        Vector512<byte> u1 = Vector512.Create<ulong>(table[8..16]).AsByte();
+        Vector512<byte> u2 = Vector512.Create<ulong>(table[16..24]).AsByte();
+        Vector512<byte> u3 = Vector512.Create<ulong>(table[24..]).AsByte();
+
+        Vector512<T> last = Vector512.Create(T.CreateTruncating(limit - 1));
+        WordBytes spread = WordBytes.Create();
+        Vector512<byte> unknown = Vector512.Create(Trilean.Unknown);
+        Vector512<byte> bitOf = Vector512.Create(BitOfThree).AsByte();
+        Vector512<byte> three = Vector512.Create((byte)7);
+        ref T from = ref MemoryMarshal.GetReference(codes);
+        ref byte into = ref MemoryMarshal.GetReference(destination);
+        int rows = destination.Length;
+        int row = 0;
+        bad = -1;
+        for (; row <= rows - 64; row += 64)
+        {
+            ulong valid = TValid.All ? ulong.MaxValue : BitWords.Load(validity, validityOffset + row);
+            Vector512<byte> index = Eighths<T, TValid>(ref Unsafe.Add(ref from, row), spread, valid, out Vector512<byte> eighth, out Vector512<T> greatest);
+            if (Vector512.GreaterThanAny(greatest, last))
+            {
+                // A valid row's code names no value: the block row by row, which finds it.
+                bad = Rows(answers, codes, limit, validity, validityOffset, TValid.All, destination, row, row + 64);
+                return row;
+            }
+
+            Vector512<byte> bit = Avx512BW.Shuffle(bitOf, index & three);
+            Vector512<byte> verdicts = BitOf(t0, t1, t2, t3, eighth, bit, four);
+            if (some)
+            {
+                // A state of 2 where the unknown answers' bit is set, the true ones' being clear there.
+                Vector512<byte> none = BitOf(u0, u1, u2, u3, eighth, bit, four);
+                verdicts |= none + none;
+            }
+
+            if (!TValid.All)
+            {
+                verdicts = Vector512.ConditionalSelect(spread.Clear(valid), unknown, verdicts);
+            }
+
+            verdicts.StoreUnsafe(ref into, (nuint)row);
+        }
+
+        return row;
+    }
+
+    /// <summary>
+    /// One where the bit <paramref name="bit"/> is set of the byte <paramref name="eighth"/> names among 128 in two registers,
+    /// or 256 in four; zero elsewhere.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector512<byte> BitOf(
+        Vector512<byte> t0, Vector512<byte> t1, Vector512<byte> t2, Vector512<byte> t3, Vector512<byte> eighth, Vector512<byte> bit, bool four)
+    {
+        Vector512<byte> eight = Avx512Vbmi.PermuteVar64x8x2(t0, eighth, t1);
+        if (four)
+        {
+            // The top bit of the byte's number, the code's bit 10, chooses between the pairs.
+            eight = Vector512.ConditionalSelect(
+                Vector512.LessThan(eighth.AsSByte(), Vector512<sbyte>.Zero).AsByte(), Avx512Vbmi.PermuteVar64x8x2(t2, eighth, t3), eight);
+        }
+
+        return Vector512.Min(eight & bit, Vector512<byte>.One);
+    }
+
+    /// <summary>
+    /// <see cref="Narrowed"/>, and the same codes past their low three bits as bytes in <paramref name="eighth"/>: for codes
+    /// of 32 bits or fewer, those of the valid rows below 2,048.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector512<byte> Eighths<T, TValid>(
+        ref T at, in WordBytes spread, ulong valid, out Vector512<byte> eighth, out Vector512<T> greatest)
+        where T : unmanaged, IBinaryInteger<T>, IUnsignedNumber<T>
+        where TValid : struct, IValidity
+    {
+        if (typeof(T) == typeof(byte))
+        {
+            Vector512<byte> bytes = Narrowed<T, TValid>(ref at, spread, valid, out greatest);
+            eighth = Vector512.ShiftRightLogical(bytes.AsUInt16(), 3).AsByte() & Vector512.Create((byte)0x1F);
+            return bytes;
+        }
+
+        Vector512<ushort> low;
+        Vector512<ushort> high;
+        if (typeof(T) == typeof(ushort))
+        {
+            ref ushort first = ref Unsafe.As<T, ushort>(ref at);
+            low = Vector512.LoadUnsafe(ref first);
+            high = Vector512.LoadUnsafe(ref first, 32);
+            greatest = (TValid.All
+                ? Vector512.Max(low, high)
+                : Vector512.Max(low & spread.Lanes<ushort>(valid, 0), high & spread.Lanes<ushort>(valid, 1))).As<ushort, T>();
+        }
+        else
+        {
+            ref uint first = ref Unsafe.As<T, uint>(ref at);
+            Vector512<uint> a = Vector512.LoadUnsafe(ref first);
+            Vector512<uint> b = Vector512.LoadUnsafe(ref first, 16);
+            Vector512<uint> c = Vector512.LoadUnsafe(ref first, 32);
+            Vector512<uint> d = Vector512.LoadUnsafe(ref first, 48);
+            greatest = (TValid.All
+                ? Vector512.Max(Vector512.Max(a, b), Vector512.Max(c, d))
+                : Vector512.Max(
+                    Vector512.Max(a & spread.Lanes<uint>(valid, 0), b & spread.Lanes<uint>(valid, 1)),
+                    Vector512.Max(c & spread.Lanes<uint>(valid, 2), d & spread.Lanes<uint>(valid, 3)))).As<uint, T>();
+            low = Vector512.Narrow(a, b);
+            high = Vector512.Narrow(c, d);
+        }
+
+        eighth = Vector512.Narrow(Vector512.ShiftRightLogical(low, 3), Vector512.ShiftRightLogical(high, 3));
+        return Vector512.Narrow(low, high);
     }
 
     /// <summary>

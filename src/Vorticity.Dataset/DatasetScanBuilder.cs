@@ -379,6 +379,20 @@ internal sealed partial class DatasetScanBuilder
     private DatasetScanSource? _question;
 
     /// <summary>
+    /// Has the scan read its rows of <paramref name="objects"/>, every object that holds one and that its filter's summaries
+    /// keep, in the order of their rows, as a walk under the same filter found them: it walks the version's trees no more. Said
+    /// last, once its rows and its filter are.
+    /// </summary>
+    internal DatasetScanBuilder Over(ReadOnlyMemory<PositionedObject> objects)
+    {
+        _over = objects;
+        return this;
+    }
+
+    // The objects a walk before the scan's found of its rows (Over); null to walk the version's trees.
+    private ReadOnlyMemory<PositionedObject>? _over;
+
+    /// <summary>
     /// Makes the scan a step of the question whose memory is <paramref name="memory"/>, its objects' scans counting their
     /// blocks in <paramref name="account"/>: its reads ahead reserve in that memory rather than in one of their own, and its
     /// objects' scans count under that account rather than each under its own. Null for either leaves the scan its own.
@@ -530,11 +544,12 @@ internal sealed partial class DatasetScanBuilder
     private int[]? _fieldsRead;
 
     /// <summary>What keys the scan filter's pages (<see cref="PredicatePages"/>): its canonical text and the version's columns.</summary>
-    private UInt128 PredicateKey => _predicateKey ??=
+    private UInt128 PredicateKey => (_predicateKey ??= new StrongBox<UInt128>(
         System.IO.Hashing.XxHash128.HashToUInt128(System.Runtime.InteropServices.MemoryMarshal.AsBytes(ExprText.Format(_filter!).AsSpan()))
-        ^ System.IO.Hashing.XxHash128.HashToUInt128(_version.Schema.Bytes.Span);
+        ^ System.IO.Hashing.XxHash128.HashToUInt128(_version.Schema.Bytes.Span))).Value;
 
-    private UInt128? _predicateKey;
+    // Behind a reference, which is written whole: objects read side by side ask for the key at once.
+    private StrongBox<UInt128>? _predicateKey;
 
     /// <summary>
     /// Says that the variant columns of <paramref name="keys"/>, by name, are read only through those
@@ -563,12 +578,12 @@ internal sealed partial class DatasetScanBuilder
     /// <summary>
     /// The splits each object's scan of one lane reads ahead of the one it decodes, over a store whose read is a round
     /// trip (<see cref="ScanSpec.ReadAhead"/>): what an aggregation's lane is granted, which an object's scan reads as a
-    /// file's would.
+    /// file's would. Null grants nothing, and leaves a scan of rows to reserve its own (<see cref="ReadsAhead"/>).
     /// </summary>
-    internal DatasetScanBuilder WithReadAhead(int splits)
+    internal DatasetScanBuilder WithReadAhead(int? splits)
     {
-        _readAhead = splits;
-        _readAheadGranted = true;
+        _readAhead = splits ?? 0;
+        _readAheadGranted = splits is not null;
         return this;
     }
 
@@ -648,114 +663,35 @@ internal sealed partial class DatasetScanBuilder
         // is a wait on the store, which they took one after the other at a degree above one. A part of a question, which its
         // lanes take a piece at a time, finds its object opened by the question's opener instead (DatasetScanSource.OpenAhead).
         IAsyncEnumerable<PositionedObject> objects = WalkAsync(cancellationToken, granules: true);
-        IAsyncEnumerator<PositionedObject> walk = (_rowsSet ? objects : OpenedAheadAsync(objects, counts: false, null, cancellationToken))
+        // An aggregation reads every row it is given, and its objects are opened as a count's are.
+        IAsyncEnumerator<PositionedObject> walk = (_rowsSet ? objects : OpenedAheadAsync(objects, counts: false, null, cancellationToken, whole: _readAheadGranted))
             .GetAsyncEnumerator(cancellationToken);
         await using (walk.ConfigureAwait(false))
         {
-            using CancellationTokenSource stopped = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            bool prefetch = _options.Prefetch > 0;
-            bool readOn = false;
-            ObjectBatches? current = null;
-            Task<ObjectBatches?>? ahead = null;
-            try
+            BatchesAhead ahead = new BatchesAhead(this, walk, cancellationToken);
+            await using (ahead.ConfigureAwait(false))
             {
-                current = await NextObjectAsync(walk, 1, stopped.Token).ConfigureAwait(false);
-                while (current is { } reading)
+                while (await ahead.NextAsync().ConfigureAwait(false) is { } reading)
                 {
-                    if (readOn && prefetch)
-                    {
-                        ahead ??= NextObjectAsync(walk, 2, stopped.Token);
-                    }
-
+                    await using ConfiguredAsyncDisposable read = reading.Batches.ConfigureAwait(false);
                     for (bool more = reading.Any; more; more = await reading.Batches.MoveNextAsync().ConfigureAwait(false))
                     {
                         yield return reading.Batches.Current;
-                        if (!readOn)
-                        {
-                            // Past the scan's first batch, the consumer reads on: the next object opens ahead.
-                            readOn = true;
-                            if (prefetch)
-                            {
-                                ahead ??= NextObjectAsync(walk, 2, stopped.Token);
-                            }
-                        }
-                    }
 
-                    current = null;
-                    await reading.Batches.DisposeAsync().ConfigureAwait(false);
-                    if (ahead is { } next)
-                    {
-                        ahead = null;
-                        current = await next.ConfigureAwait(false);
+                        // Past the scan's first batch, the consumer reads on: the next objects are read ahead.
+                        ahead.ReadOn();
                     }
-                    else
-                    {
-                        current = await NextObjectAsync(walk, 1, stopped.Token).ConfigureAwait(false);
-                    }
-                }
-            }
-            finally
-            {
-                if (current is { } left)
-                {
-                    await left.Batches.DisposeAsync().ConfigureAwait(false);
-                }
-
-                if (ahead is { } late)
-                {
-                    // The consumer stopped, or a failure is on its way out: the object opened ahead
-                    // holds rows nobody asked for, and whatever its open met is not this scan's answer.
-                    await stopped.CancelAsync().ConfigureAwait(false);
-                    await ((Task)late).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-                    if (late.IsCompletedSuccessfully && await late.ConfigureAwait(false) is { } unread)
-                    {
-                        await unread.Batches.DisposeAsync().ConfigureAwait(false);
-                    }
-
-                    VortexTelemetry.Ended(late, "dataset.read_ahead");
                 }
             }
         }
-    }
-
-    /// <summary>An object being read: its batches as the dataset's rows, positioned on the first one when <paramref name="Any"/>.</summary>
-    private readonly record struct ObjectBatches(IAsyncEnumerator<RecordBatch> Batches, bool Any);
-
-    /// <summary>
-    /// The next object the scan covers, opened and positioned on its first batch, or none past the
-    /// last; <paramref name="open"/> is how many objects are open with it.
-    /// </summary>
-    private async Task<ObjectBatches?> NextObjectAsync(IAsyncEnumerator<PositionedObject> walk, int open, CancellationToken cancellationToken)
-    {
-        while (await walk.MoveNextAsync().ConfigureAwait(false))
-        {
-            PositionedObject held = walk.Current;
-            if (Covered(held) == 0)
-            {
-                continue;
-            }
-
-            IAsyncEnumerator<RecordBatch> batches = ObjectAsync(held, open, cancellationToken).GetAsyncEnumerator(cancellationToken);
-            try
-            {
-                return new ObjectBatches(batches, await batches.MoveNextAsync().ConfigureAwait(false));
-            }
-            catch
-            {
-                await batches.DisposeAsync().ConfigureAwait(false);
-                throw;
-            }
-        }
-
-        return null;
     }
 
     /// <summary>
     /// The objects of <paramref name="walk"/>, in its order, each the consumer opens (<see cref="OpensAhead"/>, a count's
-    /// over <paramref name="range"/> when <paramref name="counts"/>) opened ahead of its turn by the scan's opener, the
-    /// others passed on as they are: one ahead for the second object, then twice as many each time the consumer comes back,
+    /// over <paramref name="range"/> when <paramref name="counts"/>, or those <paramref name="opens"/> says) opened ahead of its
+    /// turn by the scan's opener, with what the question reads first of it (<paramref name="first"/>), the others passed on as they are: one ahead for the second object, then twice as many each time the consumer comes back,
     /// so that a question that stops at its first objects opens few more; as many as the session reads at once from the
-    /// second for a consumer that reads every object (<paramref name="whole"/>), a count. What they hold stays within what
+    /// first for a consumer that reads every object (<paramref name="whole"/>), a count or an aggregation. What they hold stays within what
     /// the opener reserved (<see cref="ObjectOpener"/>). The consumer takes over the lease of the object it opens (<see cref="RentAsync"/>);
     /// one it leaves is given back once it asks for the next, and an open that failed is the consumer's failure only once
     /// it reaches that object. A question over 1 712 small objects of level 0 waited for each, 37 seconds at 20 ms a
@@ -764,28 +700,61 @@ internal sealed partial class DatasetScanBuilder
     /// walk as it is.
     /// </summary>
     private async IAsyncEnumerable<PositionedObject> OpenedAheadAsync(
-        IAsyncEnumerable<PositionedObject> walk, bool counts, KeyRange? range, [EnumeratorCancellation] CancellationToken cancellationToken, bool whole = false)
+        IAsyncEnumerable<PositionedObject> walk, bool counts, KeyRange? range, [EnumeratorCancellation] CancellationToken cancellationToken,
+        bool whole = false, Func<PositionedObject, bool>? opens = null,
+        Func<PositionedObject, ObjectLease, CancellationToken, ValueTask<FirstReads?>>? first = null)
     {
         IAsyncEnumerator<PositionedObject> objects = walk.GetAsyncEnumerator(cancellationToken);
         await using (objects.ConfigureAwait(false))
         {
             // The first object is handed over as the walk gives it: a scan of one object, as most of a question's parts are,
-            // makes nothing more, and the rest is made when the consumer comes back for a second.
+            // makes nothing more, and the rest is made when the consumer comes back for a second; for a consumer that reads
+            // every object, once the walk has a second, the first then opened beside it.
             if (!await objects.MoveNextAsync().ConfigureAwait(false))
             {
                 yield break;
             }
 
-            yield return objects.Current;
+            PositionedObject leading = objects.Current;
+            bool more = true;
+            if (!whole || !(more = await objects.MoveNextAsync().ConfigureAwait(false)))
+            {
+                yield return leading;
+                if (!more)
+                {
+                    yield break;
+                }
+            }
 
             // The objects opened ahead reserve in the question's memory, in one of their own for a scan of no question.
-            ObjectOpener? opener = MayOpenAhead ? ObjectOpener.Start(_dataset, _version, _memory, _counters, cancellationToken) : null;
+            // What a count or a scan of rows reads first of an object is read as part of its open; another question says what it
+            // reads, or nothing.
+            first ??= opens is not null ? null : counts ? FirstCountedAsync : FirstReadAsync;
+            ObjectOpener? opener = MayOpenAhead ? ObjectOpener.Start(_dataset, _version, _memory, _counters, cancellationToken, first) : null;
             _opener = opener;
             Queue<PositionedObject> waiting = new Queue<PositionedObject>();
-            bool more = true;
             int window = whole && opener is not null ? opener.Most : 1;
+            void Wait(in PositionedObject next)
+            {
+                if (opener is not null && OpensAhead(next, counts, range, opens))
+                {
+                    // A count reads the tail alone; a scan of rows opens whole an object that goes little past it. The first
+                    // reads of a question that may stop at any object wait until it has gone through a few.
+                    int taken = Volatile.Read(ref _taken);
+                    opener.Open(next, rows: !counts, reads: whole || (taken < 0 ? window : taken) >= FirstObjects);
+                }
+
+                waiting.Enqueue(next);
+            }
+
             try
             {
+                if (whole)
+                {
+                    Wait(leading);
+                    Wait(objects.Current);
+                }
+
                 while (true)
                 {
                     while (more && (waiting.Count == 0 || (opener is not null && waiting.Count <= window && opener.HasRoom)))
@@ -795,14 +764,7 @@ internal sealed partial class DatasetScanBuilder
                             break;
                         }
 
-                        PositionedObject next = objects.Current;
-                        if (opener is not null && OpensAhead(next, counts, range))
-                        {
-                            // A count reads the tail alone; a scan of rows opens whole an object that goes little past it.
-                            opener.Open(next.Entry, rows: !counts);
-                        }
-
-                        waiting.Enqueue(next);
+                        Wait(objects.Current);
                     }
 
                     if (waiting.Count == 0)
@@ -814,7 +776,7 @@ internal sealed partial class DatasetScanBuilder
                     yield return held;
                     if (opener is not null)
                     {
-                        window = Math.Min(opener.Most, window * 2);
+                        window = whole ? opener.Most : Math.Min(Volatile.Read(ref _taken) is >= 0 and < FirstObjects ? Math.Min(FirstAhead, opener.Most) : opener.Most, window * 2);
                         await opener.GiveBackAsync(held.Entry).ConfigureAwait(false);
                     }
                 }
@@ -832,11 +794,28 @@ internal sealed partial class DatasetScanBuilder
     }
 
     /// <summary>
-    /// Whether the consumer of a walk opens <paramref name="held"/>, and not through the memo of level 0: a scan of rows every
-    /// object it covers rows of, a count those its entries do not settle over <paramref name="range"/> (<see cref="Settled"/>).
+    /// The objects whose batches the scan's own consumer took, for a scan of rows whose walk goes ahead of it
+    /// (<see cref="BatchesAhead"/>); -1 for a walk its consumer drives.
     /// </summary>
-    private bool OpensAhead(in PositionedObject held, bool counts, KeyRange? range) =>
-        !ThroughMemo(held, _variantKeys) && Covered(held) > 0 && (!counts || !Settled(held, range));
+    private int _taken = -1;
+
+    /// <summary>
+    /// The objects a consumer of rows takes before the walk opens more than <see cref="FirstAhead"/> of them ahead of the one it
+    /// hands over: the window doubles as the walk goes on, which runs ahead of a consumer that may stop at its next batch, and one
+    /// that read three objects of forty had them all opened.
+    /// </summary>
+    private const int FirstObjects = 4;
+
+    /// <summary>The objects opened ahead at most until the consumer took <see cref="FirstObjects"/>.</summary>
+    private const int FirstAhead = 8;
+
+    /// <summary>
+    /// Whether the consumer of a walk opens <paramref name="held"/>, and not through the memo of level 0: a scan of rows every
+    /// object it covers rows of, a count those its entries do not settle over <paramref name="range"/> (<see cref="Settled"/>),
+    /// any other question those <paramref name="opens"/> says it does.
+    /// </summary>
+    private bool OpensAhead(in PositionedObject held, bool counts, KeyRange? range, Func<PositionedObject, bool>? opens) =>
+        !ThroughMemo(held, _variantKeys) && Covered(held) > 0 && (opens?.Invoke(held) ?? (!counts || !Settled(held, range)));
 
     /// <summary>
     /// The opener of this scan's objects ahead of their turn, while its walk runs (<see cref="OpenedAheadAsync"/>) or its states
@@ -845,15 +824,12 @@ internal sealed partial class DatasetScanBuilder
     /// </summary>
     private ObjectOpener? _opener;
 
-    /// <summary>One object's batches as the dataset's rows, its lease held until the last is read.</summary>
-    private IAsyncEnumerable<RecordBatch> ObjectAsync(PositionedObject held, int open, CancellationToken cancellationToken) =>
-        RowsAsync(held, open, cancellationToken);
-
     /// <summary>
     /// The scan of rows <c>[from, to)</c> <paramref name="filter"/> keeps, as this scan reads rows, with no states asked and
     /// none of its objects counted again: an answered object's edges, or the objects between those its counts answer.
+    /// <paramref name="objects"/> are the objects the scan's walk found to hold those rows, which the part does not walk again.
     /// </summary>
-    private DatasetScanBuilder Part(VortexExpr? filter, long from, long to)
+    private DatasetScanBuilder Part(VortexExpr? filter, long from, long to, ReadOnlyMemory<PositionedObject> objects)
     {
         DatasetScanBuilder part = new DatasetScanBuilder(_dataset, _version)
         {
@@ -865,6 +841,7 @@ internal sealed partial class DatasetScanBuilder
             _from = from,
             _to = to,
             _rowsSet = true,
+            _over = objects,
             _considers = false,
             _metrics = _metrics,
             _counters = _counters,
@@ -976,20 +953,163 @@ internal sealed partial class DatasetScanBuilder
     /// </summary>
     private IAsyncEnumerable<PositionedObject> WalkAsync(CancellationToken cancellationToken, bool granules = false)
     {
-        IAsyncEnumerable<PositionedObject> walk = _version.WalkAsync(Pruner(), _from, _to, _considers ? _metrics : null, cancellationToken);
         KeyPruning? pruning = granules && _summaries && _indexes && _take is null ? KeyPruningOf(_filter) : null;
-        if (pruning is not null)
-        {
-            walk = KeyHeldAsync(walk, pruning, cancellationToken);
-        }
-
-        if (_summaries && _filter is { } filter && (SheetPruning.Asks(filter, _version.Schema.DType) || SheetPaths() is { Count: > 0 }))
-        {
-            walk = SheetPrunedAsync(walk, filter, cancellationToken);
-        }
-
+        IAsyncEnumerable<PositionedObject> walk = SheetsAsync(HeldAsync(pruning, cancellationToken), cancellationToken);
         return pruning is not null ? KeyPrunedAsync(walk, pruning, cancellationToken) : walk;
     }
+
+    /// <summary>
+    /// The objects that may hold a row of the filter, whole and in the tree's order, none opened: those the summaries keep, then
+    /// those whose key range the filter does not refute, then those the index of their partition or their columns' sheets and
+    /// indexes do not, which note the granules to read of each (<see cref="GranulesOf"/>). What a change of rows opens.
+    /// </summary>
+    internal IAsyncEnumerable<PositionedObject> MayHoldAsync(CancellationToken cancellationToken)
+    {
+        IAsyncEnumerable<PositionedObject> walk = HeldAsync(KeyPruningOf(_filter), cancellationToken);
+        if (_filter is { } filter && LookupOf(filter, _version.Header.Identifiers) is { } lookup && PartitionLookup.Of(_dataset, _version, lookup) is { } partitions)
+        {
+            walk = IndexedAsync(walk, partitions, cancellationToken);
+        }
+
+        return SheetsAsync(walk, cancellationToken);
+    }
+
+    /// <summary>
+    /// The objects of <paramref name="walk"/> the index of their partition does not say hold none of the values
+    /// <paramref name="partitions"/> seeks, those it does not cover among them: the indexes read side by side, a page each past
+    /// their directory. The places a value lies at are kept for the read of the object, whose rows a deletion leaves in place.
+    /// </summary>
+    private async IAsyncEnumerable<PositionedObject> IndexedAsync(
+        IAsyncEnumerable<PositionedObject> walk, PartitionLookup partitions, [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        using CancellationTokenSource stopped = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        try
+        {
+            List<(PositionedObject Held, bool Indexed)> objects = [];
+            await foreach (PositionedObject held in walk.ConfigureAwait(false))
+            {
+                bool indexed = OwnColumns(held);
+                objects.Add((held, indexed));
+                if (indexed)
+                {
+                    partitions.Ahead(held, stopped.Token);
+                }
+            }
+
+            foreach ((PositionedObject held, bool indexed) in objects)
+            {
+                if (indexed && await partitions.BlocksAsync(held, cancellationToken).ConfigureAwait(false) is { } located)
+                {
+                    if (located.Blocks.Length == 0)
+                    {
+                        continue;
+                    }
+
+                    (_places ??= [])[held.Entry.Uid] = located;
+                }
+
+                yield return held;
+            }
+        }
+        finally
+        {
+            await stopped.CancelAsync().ConfigureAwait(false);
+            await partitions.SettleAsync().ConfigureAwait(false);
+        }
+    }
+
+    // By the uid of an object the index of its partition covers, the places that may hold a value of the filter's identifier
+    // and the rows of a place (IndexedAsync); null before any.
+    private Dictionary<UInt128, (uint[] Blocks, int BlockRows)>? _places;
+
+    /// <summary>
+    /// The blocks of <paramref name="file"/>, the object <paramref name="entry"/> names, where a row of the filter may lie by the
+    /// indexes <see cref="MayHoldAsync"/> read; null for every block.
+    /// </summary>
+    internal Compute.BlockMask? GranulesOf(VortexFile file, ObjectEntry entry)
+    {
+        Compute.BlockMask? kept = Volatile.Read(ref _narrowed) is { } narrowed && narrowed.TryGetValue(entry.Uid, out ulong[]? granules) ? Masked(file, granules) : null;
+        if (_places is null || !_places.TryGetValue(entry.Uid, out (uint[] Blocks, int BlockRows) located))
+        {
+            return kept;
+        }
+
+        long rows = file.LayoutTree.Root.RowCount;
+        kept ??= new Compute.BlockMask(rows, Scanning.SplitPlan.NaturalBatchRows(file.LayoutTree));
+        ulong[] held = new ulong[(kept.BlockCount + 63) / 64];
+        foreach (uint place in located.Blocks)
+        {
+            long from = (long)place * located.BlockRows;
+            long to = Math.Min(from + located.BlockRows, rows);
+            for (long block = from / kept.BlockRows; block * kept.BlockRows < to; block++)
+            {
+                held[block >> 6] |= 1UL << (int)(block & 63);
+            }
+        }
+
+        kept.Keep(held);
+        return kept;
+    }
+
+    /// <summary>
+    /// The objects that hold the scan's rows and its summaries keep, in the order of their rows, counted in
+    /// <paramref name="metrics"/>: those a walk of the question or of the scan this one is a part of kept already
+    /// (<see cref="Over"/>), or the walk of the version's trees, less the entries <paramref name="covered"/> passes over, and
+    /// those that hold none of the rows the scan takes by index.
+    /// </summary>
+    private IAsyncEnumerable<PositionedObject> PlacedObjectsAsync(
+        DatasetScanCounters? metrics, CancellationToken cancellationToken, Func<int, InternalEntry, bool>? covered = null) =>
+        _over is { } known && covered is null
+            ? new KnownObjects(known, metrics)
+            : _version.WalkAsync(Pruner(), _from, _to, metrics, cancellationToken, covered, _take);
+
+    /// <summary>The objects a scan reads that another walk kept, handed over in their order with no read and no page of a tree.</summary>
+    private sealed class KnownObjects(ReadOnlyMemory<PositionedObject> objects, DatasetScanCounters? metrics) : IAsyncEnumerable<PositionedObject>
+    {
+        public IAsyncEnumerator<PositionedObject> GetAsyncEnumerator(CancellationToken cancellationToken = default) => new Enumerator(objects, metrics, cancellationToken);
+
+        private sealed class Enumerator(ReadOnlyMemory<PositionedObject> objects, DatasetScanCounters? metrics, CancellationToken cancellationToken) : IAsyncEnumerator<PositionedObject>
+        {
+            private int _at = -1;
+
+            public PositionedObject Current => objects.Span[_at];
+
+            public ValueTask<bool> MoveNextAsync()
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (_at + 1 >= objects.Length)
+                {
+                    return new ValueTask<bool>(false);
+                }
+
+                _at++;
+                if (metrics is { } counters)
+                {
+                    lock (counters)
+                    {
+                        counters.ObjectsConsidered++;
+                    }
+                }
+
+                return new ValueTask<bool>(true);
+            }
+
+            public ValueTask DisposeAsync() => default;
+        }
+    }
+
+    /// <summary>The objects the summaries keep and <paramref name="pruning"/>, when there is one, does not refute the key range of: no read past the tree's.</summary>
+    private IAsyncEnumerable<PositionedObject> HeldAsync(KeyPruning? pruning, CancellationToken cancellationToken)
+    {
+        IAsyncEnumerable<PositionedObject> walk = PlacedObjectsAsync(_considers ? _metrics : null, cancellationToken);
+        return pruning is null ? walk : KeyHeldAsync(walk, pruning, cancellationToken);
+    }
+
+    /// <summary>The objects of <paramref name="walk"/> their sheets do not refute the filter by (<see cref="SheetPrunedAsync"/>), when it asks a column for values.</summary>
+    private IAsyncEnumerable<PositionedObject> SheetsAsync(IAsyncEnumerable<PositionedObject> walk, CancellationToken cancellationToken) =>
+        _summaries && _filter is { } filter && (SheetPruning.Asks(filter, _version.Schema.DType) || SheetPaths() is { Count: > 0 })
+            ? SheetPrunedAsync(walk, filter, cancellationToken)
+            : walk;
 
     /// <summary>The objects of <paramref name="walk"/> whose key range the filter does not refute (<see cref="KeyPruning.MayHold"/>), with no read.</summary>
     private async IAsyncEnumerable<PositionedObject> KeyHeldAsync(
@@ -1036,7 +1156,8 @@ internal sealed partial class DatasetScanBuilder
         // The indexes of the next objects are asked while the walk goes on, their reads in one wave rather than a round trip
         // each; an index in hand, with nothing asked before it still waiting, answers at once and makes no task. Those still
         // on their way when the walk fails or its caller stops are called off and awaited (Ahead), none reading past it.
-        Ahead<PositionedObject, (List<(int First, int End)> Ranges, Indexes.GranuleGrid Grid)?> ahead = new(KeysAhead, "dataset.read_ahead", cancellationToken);
+        Ahead<PositionedObject, (List<(int First, int End)> Ranges, Indexes.GranuleGrid Grid)?> ahead =
+            new(SmallReads.First, SmallReads.Of(_dataset), "dataset.read_ahead", cancellationToken);
         await using System.Runtime.CompilerServices.ConfiguredAsyncDisposable aheadEnds = ahead.ConfigureAwait(false);
         await foreach (PositionedObject held in walk.WithCancellation(cancellationToken).ConfigureAwait(false))
         {
@@ -1103,9 +1224,6 @@ internal sealed partial class DatasetScanBuilder
             }
         }
     }
-
-    /// <summary>The objects whose sparse indexes <see cref="KeyPrunedAsync"/> asks for ahead of the one it hands out.</summary>
-    internal const int KeysAhead = 16;
 
     /// <summary>
     /// Whether an object is read whole, <paramref name="kept"/> the ranges of granules its index keeps: none read, or all kept;
@@ -1250,70 +1368,62 @@ internal sealed partial class DatasetScanBuilder
         }
     }
 
-    // The rule that says whose sheets the walk reads, as a delegate made once.
-    private Func<PositionedObject, bool>? _consulted;
-
-    /// <summary>The objects a sheet read at once may pass over, in the walk's order.</summary>
-    private const int SheetBatch = 16;
-
     /// <summary>
     /// The objects of <paramref name="walk"/> their column sheets do not refute <paramref name="filter"/> by: an object
-    /// whose sheets are to be read (<see cref="ReadsSheets"/>) has them read with no open of it, the objects of a
-    /// batch side by side, and one that lacks every value an equality or a set asks for there is passed over. An object
-    /// with none passes at once while no batch waits, so that a walk of small objects holds and allocates nothing.
+    /// whose sheets are to be read (<see cref="ReadsSheets"/>) has them read with no open of it, those of the walk's next
+    /// objects side by side (<see cref="SheetWindow"/>), and one that lacks every value an equality or a set asks for there is
+    /// passed over. An object with none passes at once while no other waits, so that a walk of small objects holds and
+    /// allocates nothing.
     /// </summary>
     private async IAsyncEnumerable<PositionedObject> SheetPrunedAsync(
         IAsyncEnumerable<PositionedObject> walk, VortexExpr filter, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        DType schema = _version.Schema.DType;
-        List<int>? columns = null;
-        PartitionLocates? partitions = null;
-        List<PositionedObject>? batch = null;
-        DatasetScanCounters? metrics = _considers ? _metrics : null;
-        await foreach (PositionedObject held in walk.ConfigureAwait(false))
+        SheetWindow? window = null;
+        try
         {
-            if (batch is not { Count: > 0 } && !ReadsSheets(held))
+            await foreach (PositionedObject held in walk.ConfigureAwait(false))
             {
-                yield return held;
-                continue;
+                bool reads = ReadsSheets(held);
+                if (!reads && window is not { Count: > 0 })
+                {
+                    yield return held;
+                    continue;
+                }
+
+                window ??= SheetsAhead(filter, SheetPruning.Columns(filter, _version.Schema.DType), whole: false, cancellationToken);
+                while (!window.HasRoom)
+                {
+                    (PositionedObject oldest, bool may) = await window.NextAsync().ConfigureAwait(false);
+                    if (may)
+                    {
+                        yield return oldest;
+                    }
+                }
+
+                window.Begin(held, reads);
             }
 
-            (batch ??= new List<PositionedObject>(SheetBatch)).Add(held);
-            if (batch.Count == SheetBatch)
+            while (window is { Count: > 0 })
             {
-                if (columns is null)
+                (PositionedObject oldest, bool may) = await window.NextAsync().ConfigureAwait(false);
+                if (may)
                 {
-                    columns = SheetPruning.Columns(filter, schema);
-                    partitions = LocatesOf(filter, columns);
+                    yield return oldest;
                 }
-
-                foreach (PositionedObject kept in await SheetPruning.KeptAsync(
-                    _dataset, _version.Schema, batch, filter, columns, metrics, _consulted ??= held => ReadsSheets(held), cancellationToken, _narrowing ??= Narrow,
-                    partitions, SheetPaths()).ConfigureAwait(false))
-                {
-                    yield return kept;
-                }
-
-                batch.Clear();
             }
         }
-
-        if (batch is { Count: > 0 })
+        finally
         {
-            if (columns is null)
+            if (window is not null)
             {
-                columns = SheetPruning.Columns(filter, schema);
-                partitions = LocatesOf(filter, columns);
-            }
-
-            foreach (PositionedObject kept in await SheetPruning.KeptAsync(
-                _dataset, _version.Schema, batch, filter, columns, metrics, _consulted ??= held => ReadsSheets(held), cancellationToken, _narrowing ??= Narrow,
-                partitions, SheetPaths()).ConfigureAwait(false))
-            {
-                yield return kept;
+                await window.DisposeAsync().ConfigureAwait(false);
             }
         }
     }
+
+    /// <summary>The window through which the scan reads the sheets of <paramref name="columns"/> of its next objects, through their partitions' indexes.</summary>
+    private SheetWindow SheetsAhead(VortexExpr filter, List<int> columns, bool whole, CancellationToken cancellationToken) => new SheetWindow(
+        _dataset, _version.Schema, filter, columns, _considers ? _metrics : null, _narrowing ??= Narrow, LocatesOf(filter, columns), SheetPaths(), whole, ScanDegree, cancellationToken);
 
     /// <summary>
     /// Keeps the granules of the object <paramref name="held"/> a selected row may lie in, which its read takes alone: those

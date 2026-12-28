@@ -264,6 +264,9 @@ internal sealed class UnionScanSource : ScanSource, IRowsCapability, IStatistics
             Analysis = null,
             Answering = null,
             Options = spec.Options with { Compact = true },
+
+            // A variant whole: read by its keys alone, it is no column the sort gathers, each chunk shredding them its own way.
+            VariantKeys = null,
         };
 
         int[] delivered = new int[schema.Count];

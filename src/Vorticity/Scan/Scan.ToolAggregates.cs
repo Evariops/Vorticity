@@ -226,7 +226,7 @@ public sealed class GroupedScan
         return shape.Kind switch
         {
             StorageKind.Bool => result.At<bool>(shape),
-            StorageKind.Decimal or StorageKind.Decimal256 => result.At<VortexDecimal>(shape),
+            StorageKind.ShortDecimal or StorageKind.Decimal or StorageKind.Decimal256 => result.At<VortexDecimal>(shape),
             StorageKind.Bytes => shape.Type.Kind == VortexTypeKind.Binary ? result.At<byte[]>(shape) : result.At<string>(shape),
             StorageKind.Primitive => shape.PType switch
             {

@@ -622,8 +622,9 @@ public sealed class ParquetFileWriter : IAsyncDisposable
     /// </summary>
     /// <remarks>
     /// Rows too few to pay for the threads are staged on this one, and only the pages they end are
-    /// closed side by side. A nested column always stages here, before the others: its shredding
-    /// may lay out nodes in the batch's arena, which the columns staging side by side only read.
+    /// closed side by side. A nested column stages beside the flat ones, its shredding included:
+    /// what it reads of the batch's arena, which the columns staging side by side only read, was laid
+    /// out as the batch came in.
     /// </remarks>
     private ValueTask StageAsync(CanonicalArena arena, int start, int count, bool closes)
     {
@@ -638,9 +639,9 @@ public sealed class ParquetFileWriter : IAsyncDisposable
         }
 
         bool across = (long)count * _columns.Length >= AcrossCells;
-        for (int c = 0; c < _columns.Length; c++)
+        if (!across)
         {
-            if (!across || _columns[c].Column.Nested)
+            for (int c = 0; c < _columns.Length; c++)
             {
                 _columns[c].Append(arena, _nodes[c], start, count);
             }
@@ -663,8 +664,7 @@ public sealed class ParquetFileWriter : IAsyncDisposable
 
     /// <summary>
     /// A block's work for the crew's loops, a column an item, on whichever of the writer's lanes claims
-    /// it: the column's rows staged, but a nested column's, and its page closed when the rows end the
-    /// block.
+    /// it: the column's rows staged, and its page closed when the rows end the block.
     /// </summary>
     /// <remarks>
     /// The items go longest first, by what each column's took the block before: the writing thread
@@ -701,7 +701,7 @@ public sealed class ParquetFileWriter : IAsyncDisposable
         private void RunColumn(Execution.CrewPiece fan, int item)
         {
             ColumnChunkWriter column = writer._columns[item];
-            if (Stages && !column.Column.Nested)
+            if (Stages)
             {
                 column.Append((CanonicalArena)fan.State!, writer._nodes[item], Start, fan.Value);
             }
@@ -807,16 +807,23 @@ public sealed class ParquetFileWriter : IAsyncDisposable
             WriteColumn column = _columns[c].Column;
             // A nested column is given its top-level field, which it shreds down to its leaf.
             int node = EncodedForms.Canonical(arena, _isTabular ? arena.GetNode(root).GetFieldIndex(column.Field) : root);
-            if (column.ThroughStorage && !column.Nested)
+            // What the column reads under it is laid out here, once, for the column to find it so when it stages
+            // beside the others, which only read the arena.
+            if (column.Nested)
             {
-                node = EncodedForms.Canonical(arena, arena.GetNode(node).StorageIndex);
+                Shredder.LayOut(arena, node, column);
             }
-
-            if (column.FixedElements && !column.Nested)
+            else
             {
-                // Its elements laid out here, once, for the column to find them so when it stages
-                // beside the others, which only read the arena.
-                EncodedForms.Canonical(arena, arena.GetNode(node).ElementsIndex);
+                if (column.ThroughStorage)
+                {
+                    node = EncodedForms.Canonical(arena, arena.GetNode(node).StorageIndex);
+                }
+
+                if (column.FixedElements)
+                {
+                    EncodedForms.Canonical(arena, arena.GetNode(node).ElementsIndex);
+                }
             }
 
             _nodes[c] = node;

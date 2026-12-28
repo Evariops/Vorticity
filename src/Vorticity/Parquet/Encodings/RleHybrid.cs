@@ -84,8 +84,9 @@ internal struct RleHybridDecoder
     /// <remarks>
     /// Runs of a few values each, as a column of few values that change often has, cost their
     /// header and their dispatch more than their values: a repeated run is laid out a word at a
-    /// time, its last word ending at the run's end, and a bit-packed run's whole groups are laid out
-    /// here, a word of eight values each by one bit deposit, while each group's word lies in the data.
+    /// time, its last word ending at the run's end, and a short bit-packed run's whole groups are laid
+    /// out here, a word of eight values each by one bit deposit, while each group's word lies in the
+    /// data; a longer one goes to the vectors.
     /// </remarks>
     internal void Read(ReadOnlySpan<byte> data, Span<byte> destination)
     {
@@ -98,7 +99,8 @@ internal struct RleHybridDecoder
         ref byte output = ref MemoryMarshal.GetReference(destination);
         ref byte input = ref MemoryMarshal.GetReference(data);
         bool deposits = Vorticity.Arrays.Kernels.FastBitDeposits.IsSupported && BitConverter.IsLittleEndian && _bitWidth is > 0 and < 8;
-        ulong lanes = 0x0101010101010101UL * ((1UL << _bitWidth) - 1);
+        int width = _bitWidth;
+        ulong lanes = 0x0101010101010101UL * ((1UL << width) - 1);
         int done = 0;
         while (done < count)
         {
@@ -112,16 +114,24 @@ internal struct RleHybridDecoder
             {
                 Repeat(ref Unsafe.Add(ref output, done), take, (byte)_value);
             }
-            else if (deposits && (_packedIndex & 7) == 0)
+            else if (deposits && take < BitPacking.LongRun && (_packedIndex & 7) == 0)
             {
-                // The run's groups from its next, while the word of each lies in the data.
-                int at = _packedStart + ((_packedIndex >> 3) * _bitWidth);
-                int room = data.Length - 8 - at;
-                int groups = Math.Min(take >> 3, room < 0 ? 0 : (room / _bitWidth) + 1);
+                // The run's groups from its next, while the word of each lies in the data: all of them but at the data's end.
+                int at = _packedStart + ((_packedIndex >> 3) * width);
+                int groups = take >> 3;
+                int past = at + (groups * width) + (sizeof(ulong) - width) - data.Length;
+                if (past > 0)
+                {
+                    groups = Math.Max(groups - ((past + width - 1) / width), 0);
+                }
+
+                ref byte from = ref Unsafe.Add(ref input, at);
+                ref byte into = ref Unsafe.Add(ref output, done);
                 for (int group = 0; group < groups; group++)
                 {
-                    ulong word = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref input, at + (group * _bitWidth)));
-                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref output, done + (group * 8)), Bmi2.X64.ParallelBitDeposit(word, lanes));
+                    Unsafe.WriteUnaligned(ref into, Bmi2.X64.ParallelBitDeposit(Unsafe.ReadUnaligned<ulong>(ref from), lanes));
+                    from = ref Unsafe.Add(ref from, width);
+                    into = ref Unsafe.Add(ref into, sizeof(ulong));
                 }
 
                 int laid = groups * 8;
@@ -557,8 +567,9 @@ internal static class RleHybridEncoder
     /// repeated, once the values before it are packed in whole groups of eight, borrowing from its
     /// start what completes their last group, and every other value packed. Runs are found where
     /// neighbours differ, a vector of pairs compared at a time: thirty-two levels, eight codes. When a
-    /// run to repeat must be longer than a vector, only the run that ends at a vector's first change
-    /// and the one that starts at its last can be, and the changes between are not visited.
+    /// run to repeat must be as long as a vector at least, as every width past four bits asks of
+    /// codes, only the run that ends at a vector's first change and the one that starts at its last
+    /// can be: those between two changes of one vector are shorter, and the changes are not visited.
     /// </summary>
     private static void Plan<T, TSink>(ReadOnlySpan<T> values, int bitWidth, ref TSink sink)
         where T : unmanaged, IEquatable<T>
@@ -574,7 +585,7 @@ internal static class RleHybridEncoder
         {
             int lanes = Vector256<T>.Count;
             uint all = lanes == 32 ? uint.MaxValue : (1u << lanes) - 1;
-            bool longRuns = minimum > lanes;
+            bool longRuns = minimum >= lanes;
             for (; i <= count - lanes; i += lanes)
             {
                 // Bit k: the value at i + k differs from the one before it.

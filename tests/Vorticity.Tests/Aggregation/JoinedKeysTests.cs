@@ -6,6 +6,7 @@ using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.Expressions;
 using Vorticity.Types;
+using Vorticity.Types.Numerics;
 using Xunit;
 
 namespace Vorticity.Tests.Aggregation;
@@ -36,20 +37,57 @@ public sealed class JoinedKeysTests
         }
 
         ulong[] keys = new ulong[groups.Length];
-        Assert.True(joined.TryOrderKeys(groups, 0, keys));
+        Assert.True(joined.TryOrderKeys(groups, 0, keys, out bool nulls));
+        Assert.False(nulls);
         Array.Sort(keys, groups);
         Assert.Equal(values.OrderBy(static v => v is null).ThenBy(static v => v), groups.Select(group => values[group]));
     }
 
-    // Values of 64 bits leave no key past them for the null group: none is given when it is asked, wherever it lies.
+    // Values of 64 bits leave no key past them for the null group: the caller is told of it, wherever it lies.
     [Fact]
-    public void NoSortKeyIsGivenWhenAPartGivesNone()
+    public void ANullLeftOutOfTheSortKeysOfAPartIsTold()
     {
         JoinedKeys joined = new JoinedKeys([Keyed([4L], PType.I64, holdsNull: true), Keyed([9L, -1L], PType.I64)], [0, 2], 4);
         ulong[] keys = new ulong[4];
-        Assert.False(joined.TryOrderKeys([2, 0, 1, 3], 0, keys));
-        Assert.True(joined.TryOrderKeys([2, 0, 3], 0, keys));
+        Assert.True(joined.TryOrderKeys([2, 0, 1, 3], 0, keys, out bool nulls));
+        Assert.True(nulls);
+        Assert.True(joined.IsNullKey(1, 0));
+        Assert.True(keys[3] < keys[1] && keys[1] < keys[0]);
+        Assert.True(joined.TryOrderKeys([2, 0, 3], 0, keys, out nulls));
+        Assert.False(nulls);
         Assert.True(keys[2] < keys[1] && keys[1] < keys[0]);
+    }
+
+    // Decimals of 128 bits give keys of 64 while each fits them, and none at the first that does not.
+    [Fact]
+    public void NoSortKeyIsGivenWhenAValueOfAPartFitsNone()
+    {
+        Int128 past = (Int128)long.MaxValue + 1;
+        JoinedKeys joined = new JoinedKeys([Decimals([4, long.MinValue]), Decimals([long.MaxValue, past, -past - 1])], [0, 2], 5);
+        ulong[] keys = new ulong[4];
+        Assert.True(joined.TryOrderKeys([2, 0, 1], 0, keys, out _));
+        Assert.True(keys[2] < keys[1] && keys[1] < keys[0]);
+        Assert.False(joined.TryOrderKeys([2, 0, 1, 3], 0, keys, out _));
+        Assert.False(joined.TryOrderKeys([4], 0, keys, out _));
+
+        // Their bytes rank them then.
+        Assert.True(joined.Texts(0));
+        int[] groups = [0, 1, 2, 3, 4];
+        Array.Sort(groups, (a, b) => joined.TextOf(a, 0, new byte[16]).SequenceCompareTo(joined.TextOf(b, 0, new byte[16])));
+        Assert.Equal([4, 1, 0, 2, 3], groups);
+    }
+
+    /// <summary>An index of decimals of 38 digits, a group each in their order.</summary>
+    private static FixedKeys<Int128> Decimals(Int128[] values)
+    {
+        FixedKeys<Int128> keys = new FixedKeys<Int128>(new ColumnShape(new ColumnSym(Expr.Field("k"), VortexType.Decimal(38, 0), null, null, -1, [])), sorted: false);
+        CanonicalArena batch = new CanonicalArena();
+        VortexBuffer buffer = batch.Allocate(values.Length * 16, 16, out Span<byte> bytes);
+        MemoryMarshal.AsBytes(values.AsSpan()).CopyTo(bytes);
+        int node = batch.AddDecimal(
+            Types.Decimal(38, 0, Nullability.NonNullable), values.Length, Validity.NonNullable, DecimalStorageType.I128, 38, 0, buffer);
+        keys.Assign(batch, [node], values.Length, [], Blocks.Allocate<int>(values.Length), new GroupRanges());
+        return keys;
     }
 
     /// <summary>An index of <paramref name="values"/>, a group each in their order, then the null's.</summary>

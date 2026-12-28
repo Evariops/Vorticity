@@ -285,14 +285,34 @@ internal sealed class FlatLayoutReader : LayoutReader
     /// a region of the chunk's buffers, every other byte of which is left as the arena gives it, which no decoder reads (the
     /// whole suite gave the same answers with them poisoned), the tree loaded over it, and the batch's rows
     /// decoded from it, or its selection, a FastLanes block of 1 024 at a time where the encoding selects. Nothing that would
-    /// read the rest of the chunk runs: no answer of the whole node, no retention.
+    /// read the rest of the chunk runs: no answer of the whole node, no retention. The region goes back to the pool once the
+    /// rows are decoded, unless they lie in it: kept for the batch, a region of 4 MiB a column of each split came to 72 MiB of
+    /// the 86 a question by pod over a day held, for a few kilobytes read into each.
     /// </summary>
     private static int ExecuteGranules(
         in LayoutNode node, RowRange rows, in FieldMask fields, ScanContext context, Indexes.GranulePlans.Plan plan, int total, int length)
     {
+        CanonicalArena arena = context.Canonical;
+        BlockOwner region = arena.RentApart(checked((int)plan.RegionLength), 1 << plan.Alignment);
+        int decoded = -1;
+        try
+        {
+            decoded = DecodedGranules(in node, rows, in fields, context, plan, region, total, length);
+            return decoded;
+        }
+        finally
+        {
+            arena.Settle(region, [decoded]);
+        }
+    }
+
+    private static int DecodedGranules(
+        in LayoutNode node, RowRange rows, in FieldMask fields, ScanContext context, Indexes.GranulePlans.Plan plan, BlockOwner region, int total,
+        int length)
+    {
         SegmentSpec spec = SpecOf(in node, 0);
         SegmentRequestSet segments = context.Segments;
-        VortexBuffer region = context.Canonical.AllocateUninitialized(checked((int)plan.RegionLength), 1 << plan.Alignment, out Span<byte> bytes);
+        Span<byte> bytes = region.WritableSpan;
         // The holes are not cleared: a part of a large chunk cleared every byte before its ranges, some 34 MB a question of a
         // percentile by service to copy 0.85, a memset of 14.5 % of eight clients' cycles (2026-11-02).
         foreach ((long start, long end) in plan.Ranges.Span)
@@ -301,7 +321,7 @@ internal sealed class FlatLayoutReader : LayoutReader
             segments.GetBuffer(slot).Span[..(int)(end - start)].CopyTo(bytes[(int)start..]);
         }
 
-        context.Decode.LoadBlob(plan.Tree.Span, region);
+        context.Decode.LoadBlob(plan.Tree.Span, region.Buffer);
         ArrayNode root = context.Nodes.Root;
 
         // A pushed comparison asked of the encoding over the batch's rows alone: a needle's first pass, which reads a trace's
@@ -481,7 +501,7 @@ internal sealed class FlatLayoutReader : LayoutReader
         ref ArrayNode root, ref bool loaded, out int result)
     {
         result = -1;
-        if (!WindowOf(context, rows, length, total, out int windowStart, out int windowLength))
+        if (!WindowOf(in node, context, rows, length, total, out int windowStart, out int windowLength))
         {
             return false;
         }
@@ -517,15 +537,24 @@ internal sealed class FlatLayoutReader : LayoutReader
 
     /// <summary>
     /// Whether the scan grouped the batch in flight into a window smaller than this node, which is
-    /// when a window saves anything: a window holding the whole chunk is the chunk decoded whole.
+    /// when a window saves anything: a window holding the whole chunk is the chunk decoded whole. A
+    /// chunk the scan reads this batch alone of is read as a window of the batch's rows.
     /// </summary>
     private static bool Windowed(ScanContext context, int total) =>
-        context.WindowSpan > 0 && context.WindowSpan < total;
+        context.WindowSpan > 0 && (context.WindowSpan < total || context.Share == ChunkShare.Once);
+
+    /// <summary>
+    /// The rows from which a batch of a variant is a window of its own. A variant's rows cost what putting each back together
+    /// does, however many are decoded at once, and hold several times their columns meanwhile: a window of 131,072 of them held
+    /// 110 MB, where its batches hold 25 and take no longer. A shorter batch leaves its window to the ones it is read again with.
+    /// </summary>
+    private const int VariantWindowRows = 4096;
 
     /// <summary>
     /// The window of this node the batch in flight belongs to, in the node's row space, when the
     /// scan grouped its batches into windows and the window lies inside the node.
     /// </summary>
+    /// <param name="node">The flat layout node.</param>
     /// <param name="context">The scan context, carrying the window the scan's plan gave the batch.</param>
     /// <param name="rows">The batch's rows, in the node's space.</param>
     /// <param name="length">The batch's row count.</param>
@@ -534,8 +563,15 @@ internal sealed class FlatLayoutReader : LayoutReader
     /// <param name="windowLength">The window's row count.</param>
     /// <returns><see langword="false"/> when no window was given, or the one given does not fit this node's rows.</returns>
     private static bool WindowOf(
-        ScanContext context, RowRange rows, int length, int total, out int windowStart, out int windowLength)
+        in LayoutNode node, ScanContext context, RowRange rows, int length, int total, out int windowStart, out int windowLength)
     {
+        if (context.Share == ChunkShare.Once || (node.DType.Kind == DTypeKind.Variant && length >= VariantWindowRows))
+        {
+            windowStart = (int)rows.Start;
+            windowLength = length;
+            return length > 0;
+        }
+
         windowLength = context.WindowSpan;
         long start = rows.Start - context.WindowLead;
         windowStart = (int)Math.Max(start, 0);
@@ -675,7 +711,7 @@ internal sealed class FlatLayoutReader : LayoutReader
     {
         result = -1;
         if (!context.TryGetSelectionBounds(out int from, out int last) ||
-            !WindowOf(context, rows, length, total, out int windowStart, out int windowLength))
+            !WindowOf(in node, context, rows, length, total, out int windowStart, out int windowLength))
         {
             return false;
         }
@@ -948,7 +984,7 @@ internal sealed class FlatLayoutReader : LayoutReader
                 chunkRoot = LoadRoot(in node, context);
             }
 
-            if (!context.Decode.SelectsWithoutFullDecode(in chunkRoot, node.DType))
+            if (!SelectsInScope(in chunkRoot, in node, context))
             {
                 // Where the whole chunk would be decoded to gather a few rows out of it, a window of
                 // it, or the range the selection spans, is decoded instead when the encoding can.
@@ -1021,6 +1057,23 @@ internal sealed class FlatLayoutReader : LayoutReader
         }
 
         return Push(in wholeRoot, in node, in fields, context, total);
+    }
+
+    /// <summary>
+    /// Whether the chunk's root takes a selection of its rows without decoding the rest, asked under the scope its decode
+    /// runs in: a struct answers for a field decoded whole once for every batch only where that scope keeps it.
+    /// </summary>
+    private static bool SelectsInScope(in ArrayNode root, in LayoutNode node, ScanContext context)
+    {
+        uint? outer = context.Decode.BeginNodeCheckScope(node.Segments[0]);
+        try
+        {
+            return context.Decode.SelectsWithoutFullDecode(in root, node.DType);
+        }
+        finally
+        {
+            context.Decode.EndNodeCheckScope(outer);
+        }
     }
 
     /// <summary>

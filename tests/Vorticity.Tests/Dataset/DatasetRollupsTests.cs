@@ -274,6 +274,44 @@ public sealed partial class DatasetRollupsTests
         };
     }
 
+    /// <summary>Whether an entry's rollup covers one of the keys a commit changes, told from its bytes, is what the rollup parsed says of each.</summary>
+    [Fact]
+    public async Task AnEntryTellsWhetherItsRollupCoversOneOfSeveralKeysUnparsed()
+    {
+        await using MemoryObjectStore store = new MemoryObjectStore();
+        await using VortexDataset dataset = await WriteAsync(store);
+        await dataset.RollUpAsync(Ct);
+        List<TreeEntry> entries = [];
+        await foreach (TreeEntry entry in dataset.Snapshot.Levels.Rollups.EnumerateAsync(dataset.Snapshot.Pages, Ct))
+        {
+            entries.Add(entry);
+        }
+
+        List<RollupEntry> rollups = [.. entries.Select(entry => RollupEntry.FromBytes(entry.Key.Span, entry.Value.Span))];
+        byte[][] objects = [.. (await EntriesAsync(dataset, rollups[0].Level)).Keys.Select(Convert.FromHexString)];
+        Assert.True(rollups.Count > 2 && objects.Length > 4, $"{rollups.Count} rollups over {objects.Length} objects");
+        Random random = new Random(1302);
+        int covering = 0;
+        for (int round = 0; round < 200; round++)
+        {
+            // Keys of the level's objects, some with a byte more, which lie between two of them.
+            byte[][] keys = [.. Enumerable.Range(0, random.Next(4)).Select(_ => objects[random.Next(objects.Length)])
+                .Select(key => random.Next(2) == 0 ? key : [.. key, 0])
+                .OrderBy(Convert.ToHexString, StringComparer.Ordinal)];
+            for (int i = 0; i < rollups.Count; i++)
+            {
+                bool covers = keys.Any(key => rollups[i].Covers(key));
+                covering += covers ? 1 : 0;
+                Assert.Equal(covers, RollupEntry.CoversOne(entries[i], keys));
+                Assert.Equal(covers, RollupEntry.CoversOne(rollups[i].FirstKey.Span, rollups[i].LastKey.Span, keys));
+            }
+        }
+
+        Assert.InRange(covering, 1, (200 * rollups.Count) - 1);
+        Assert.Throws<CommitFormatException>(() => RollupEntry.CoversOne(new TreeEntry(new byte[1], entries[0].Value, 1), objects));
+        Assert.Throws<CommitFormatException>(() => RollupEntry.CoversOne(entries[0] with { Value = entries[0].Value[..3] }, objects));
+    }
+
     [Fact]
     public async Task ASchemaChangeTakesEveryRollupAway()
     {

@@ -15,6 +15,9 @@ internal sealed class InFlightStore(IObjectStore inner) : ForwardingStore(inner)
     private int _most;
     private long _reads;
 
+    /// <summary>The reads of data objects in flight now.</summary>
+    internal int InFlight => Volatile.Read(ref _inFlight);
+
     /// <summary>The most reads of data objects that were in flight at once.</summary>
     internal int MostInFlight => Volatile.Read(ref _most);
 

@@ -205,6 +205,49 @@ public sealed partial class QueryMemoryTests
         Assert.Equal(0, budget.ActiveQueries);
     }
 
+    /// <summary>
+    /// The lanes of a big query passed the ceiling: a small one still takes what its steps cannot do without, up to its part
+    /// of the eighth kept for the queries within their share, 64 MiB / 8 / 2. A thousand groups to order failed on 4 KiB.
+    /// </summary>
+    [Fact]
+    public void ASmallQueryKeepsItsPartWhenABigOnePassedTheCeiling()
+    {
+        const int MiB = 1 << 20;
+        QueryMemoryBudget budget = new QueryMemoryBudget(64 * MiB);
+        QueryMemory big = new QueryMemory(budget);
+        QueryMemory small = new QueryMemory(budget);
+        Assert.True(big.TryGrow(60 * MiB));
+        big.Force(10 * MiB);
+
+        // A step with a way of its own is refused, and takes it.
+        Assert.False(small.TryGrow(MiB));
+        Assert.False(Blocks.TryRent(small, MiB, out Block<byte> _));
+
+        // A step without one is granted, to the last byte of the part and no further.
+        Block<byte> block = Blocks.Rent<byte>(small, MiB, "test");
+        small.Hold(MiB, "test");
+        Assert.True(small.TryGrowNeeded(2 * MiB));
+        Assert.Equal(4 * MiB, small.Held);
+        Assert.Equal(74 * MiB, budget.ReservedBytes);
+        Assert.False(small.TryGrowNeeded(1));
+        Assert.Throws<VortexMemoryException>(() => small.Hold(1, "test"));
+        Assert.Throws<VortexMemoryException>(() => Blocks.Rent<byte>(small, MiB, "test"));
+
+        // The big one holds more than its part: nothing more past the ceiling.
+        Assert.False(big.TryGrowNeeded(1));
+        Blocks.Return(small, block);
+        Assert.Equal(3 * MiB, small.Held);
+        small.Dispose();
+
+        // Alone, a query has the whole ceiling, which no other took.
+        using QueryMemory alone = new QueryMemory(new QueryMemoryBudget(64 * MiB));
+        Assert.True(alone.TryGrow(64 * MiB));
+        Assert.False(alone.TryGrowNeeded(1));
+        big.Dispose();
+        Assert.Equal(0, budget.ReservedBytes);
+        Assert.Equal(0, budget.ActiveQueries);
+    }
+
     [Fact]
     public void AMergeKeepsTheRoomItReservedUntilItEnds()
     {

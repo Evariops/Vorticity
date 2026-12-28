@@ -152,189 +152,33 @@ internal static class SheetPruning
         };
 
     /// <summary>
-    /// The objects of <paramref name="batch"/> whose sheets do not refute <paramref name="filter"/>, over <paramref name="schema"/>, in its order: those
-    /// <paramref name="consulted"/> says the scan reads the sheets of have their sheets of <paramref name="columns"/> read
-    /// side by side with no open of them; or, for an object that keeps where each value of every column of
-    /// <paramref name="columns"/> lies, those indexes, or the index of its partition for the values asked
-    /// (<paramref name="partitions"/>), which <paramref name="narrowed"/> is told the granules a selected row may lie in by, a
-    /// bit a granule, when they leave some out.
+    /// The objects of <paramref name="objects"/> whose sheets do not refute <paramref name="filter"/>, over the schema of
+    /// <paramref name="dataset"/>'s <paramref name="schema"/>, in their order: those <paramref name="consulted"/> says the scan
+    /// reads the sheets of have them read side by side through a <see cref="SheetWindow"/>, with no open of them.
     /// </summary>
     internal static async Task<List<PositionedObject>> KeptAsync(
-        VortexDataset dataset, DatasetSchema schema, List<PositionedObject> batch, VortexExpr filter, List<int> columns, DatasetScanCounters? metrics,
-        Func<PositionedObject, bool> consulted, CancellationToken cancellationToken, Action<PositionedObject, ulong[]>? narrowed = null,
-        PartitionLocates? partitions = null, List<(int Field, string Key, PathClass Class)>? paths = null)
+        VortexDataset dataset, DatasetSchema schema, List<PositionedObject> objects, VortexExpr filter, List<int> columns,
+        Func<PositionedObject, bool> consulted, CancellationToken cancellationToken)
     {
-        // A window of objects at a time, their reads side by side: a batch of every object of a version, as a scan's pieces
-        // hand it, began a task and a request an object at once.
-        List<PositionedObject> kept = new List<PositionedObject>(batch.Count);
-        for (int from = 0; from < batch.Count; from += Window)
+        List<PositionedObject> kept = new List<PositionedObject>(objects.Count);
+        SheetWindow window = new SheetWindow(dataset, schema, filter, columns, metrics: null, narrowed: null, partitions: null, paths: null, whole: true,
+            dataset.Session.Options.MaxDegreeOfParallelism, cancellationToken);
+        await using System.Runtime.CompilerServices.ConfiguredAsyncDisposable windowEnds = window.ConfigureAwait(false);
+        for (int next = 0; next < objects.Count || window.Count > 0;)
         {
-            await KeptWindowAsync(
-                dataset, schema, batch, from, Math.Min(batch.Count, from + Window), kept, filter, columns, metrics, consulted, narrowed, partitions, paths, cancellationToken)
-                .ConfigureAwait(false);
+            for (; next < objects.Count && window.HasRoom; next++)
+            {
+                window.Begin(objects[next], consulted(objects[next]));
+            }
+
+            (PositionedObject held, bool may) = await window.NextAsync().ConfigureAwait(false);
+            if (may)
+            {
+                kept.Add(held);
+            }
         }
 
         return kept;
-    }
-
-    /// <summary>The objects whose sheets <see cref="KeptAsync"/> reads at once: the window <c>SheetsKeptAsync</c> reads by.</summary>
-    private const int Window = 16;
-
-    /// <summary>
-    /// <see cref="KeptAsync"/> over objects <c>[from, to)</c> of <paramref name="batch"/>, those kept added to
-    /// <paramref name="kept"/>: their reads begun side by side on a token of their own, called off and awaited, each, when
-    /// one fails, none left reading past the scan.
-    /// </summary>
-    private static async Task KeptWindowAsync(
-        VortexDataset dataset, DatasetSchema schema, List<PositionedObject> batch, int from, int to, List<PositionedObject> kept, VortexExpr filter,
-        List<int> columns, DatasetScanCounters? metrics, Func<PositionedObject, bool> consulted, Action<PositionedObject, ulong[]>? narrowed,
-        PartitionLocates? partitions, List<(int Field, string Key, PathClass Class)>? paths, CancellationToken cancellationToken)
-    {
-        int count = to - from;
-        using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        Task<ColumnSheet?[]>?[] reads = new Task<ColumnSheet?[]>?[count];
-        Task<IValueGranules?[]>?[]? located = null;
-        Task<ColumnLocate?[]>?[]? pathsLie = null;
-        try
-        {
-            for (int i = 0; i < count; i++)
-            {
-                PositionedObject held = batch[from + i];
-                if (consulted(held))
-                {
-                    if (Locates(held.Entry, columns))
-                    {
-                        (located ??= new Task<IValueGranules?[]>?[count])[i] = LocatesAsync(dataset, partitions, held, columns, stop.Token);
-                    }
-                    else if (columns.Count > 0)
-                    {
-                        reads[i] = dataset.ReadSheetsAsync(held.Entry, columns, stop.Token).AsTask();
-                    }
-
-                    if (paths is { Count: > 0 } && LocatesPaths(held.Entry, paths))
-                    {
-                        (pathsLie ??= new Task<ColumnLocate?[]>?[count])[i] = dataset.ReadPathLocatesAsync(held.Entry, paths, stop.Token).AsTask();
-                    }
-                }
-            }
-
-            await JudgedAsync(schema, batch, from, kept, filter, columns, metrics, narrowed, paths, reads, located, pathsLie).ConfigureAwait(false);
-        }
-        catch
-        {
-            await stop.CancelAsync().ConfigureAwait(false);
-            await SettledAsync(reads).ConfigureAwait(false);
-            await SettledAsync(located).ConfigureAwait(false);
-            await SettledAsync(pathsLie).ConfigureAwait(false);
-            throw;
-        }
-    }
-
-    /// <summary>Awaits each of <paramref name="reads"/> begun, whatever it found: a window that failed lets them go.</summary>
-    private static async Task SettledAsync<T>(Task<T>?[]? reads)
-    {
-        foreach (Task<T>? read in reads ?? [])
-        {
-            if (read is null)
-            {
-                continue;
-            }
-
-            // The window's failure is the one thrown; this read's follows from it or adds nothing.
-            await ((Task)read).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            VortexTelemetry.Ended(read, "dataset.read_ahead");
-        }
-    }
-
-    /// <summary>The objects of the window <see cref="KeptWindowAsync"/> read, judged in their order by what their reads found.</summary>
-    private static async Task JudgedAsync(
-        DatasetSchema schema, List<PositionedObject> batch, int from, List<PositionedObject> kept, VortexExpr filter, List<int> columns,
-        DatasetScanCounters? metrics, Action<PositionedObject, ulong[]>? narrowed, List<(int Field, string Key, PathClass Class)>? paths,
-        Task<ColumnSheet?[]>?[] reads, Task<IValueGranules?[]>?[]? located, Task<ColumnLocate?[]>?[]? pathsLie)
-    {
-        for (int i = 0; i < reads.Length; i++)
-        {
-            PositionedObject held = batch[from + i];
-            if (reads[i] is { } read)
-            {
-                ColumnSheet?[] sheets = await read.ConfigureAwait(false);
-                if (!MayMatch(filter, schema.DType, field => columns.IndexOf(field) is int at and >= 0 ? sheets[at] : null))
-                {
-                    Refuted(metrics);
-                    continue;
-                }
-            }
-
-            if (located?[i] is not null || pathsLie?[i] is not null)
-            {
-                IValueGranules?[] locates = located?[i] is { } lying ? await lying.ConfigureAwait(false) : [];
-                ColumnLocate?[] pathLocates = pathsLie?[i] is { } pathLying ? await pathLying.ConfigureAwait(false) : [];
-                int granules = GranulesOf(locates, pathLocates);
-                ulong[]? may = granules == 0 ? null : GranuleAlgebra.May(
-                    filter, schema.DType, field => columns.IndexOf(field) is int at and >= 0 && at < locates.Length ? locates[at] : null, granules,
-                    path => paths!.IndexOf(path) is int at and >= 0 && at < pathLocates.Length ? pathLocates[at] : null);
-                if (may is not null && GranuleAlgebra.None(may))
-                {
-                    Refuted(metrics);
-                    continue;
-                }
-
-                if (may is not null && GranuleAlgebra.Count(may) < granules)
-                {
-                    narrowed?.Invoke(held, may);
-                }
-            }
-
-            kept.Add(held);
-        }
-    }
-
-    /// <summary>The granules of the object the first index of <paramref name="locates"/> or <paramref name="paths"/> describes; 0 for none.</summary>
-    private static int GranulesOf(IValueGranules?[] locates, ColumnLocate?[] paths)
-    {
-        foreach (IValueGranules? locate in locates)
-        {
-            if (locate is not null)
-            {
-                return locate.Granules;
-            }
-        }
-
-        foreach (ColumnLocate? path in paths)
-        {
-            if (path is not null)
-            {
-                return path.Granules;
-            }
-        }
-
-        return 0;
-    }
-
-    /// <summary>
-    /// Where the values of <paramref name="columns"/> lie in the object <paramref name="held"/>: by the index of its partition
-    /// for the values asked when it covers the object for each, else by the object's own indexes.
-    /// </summary>
-    private static async Task<IValueGranules?[]> LocatesAsync(
-        VortexDataset dataset, PartitionLocates? partitions, PositionedObject held, List<int> columns, CancellationToken cancellationToken)
-    {
-        if (partitions is not null && await partitions.LocatesAsync(held, cancellationToken).ConfigureAwait(false) is { } found)
-        {
-            return found;
-        }
-
-        return await dataset.ReadLocatesAsync(held.Entry, columns, cancellationToken).ConfigureAwait(false);
-    }
-
-    private static void Refuted(DatasetScanCounters? metrics)
-    {
-        if (metrics is not null)
-        {
-            lock (metrics)
-            {
-                metrics.ObjectsRefutedBySheets++;
-            }
-        }
     }
 
     /// <summary>Whether the object <paramref name="entry"/> names keeps where the values of every column of <paramref name="columns"/> lie.</summary>

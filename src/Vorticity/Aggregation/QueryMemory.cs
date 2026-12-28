@@ -300,6 +300,26 @@ internal sealed class QueryMemory : IDisposable
     }
 
     /// <summary>
+    /// <see cref="TryGrow"/> for a step that fails without <paramref name="bytes"/>: refused, they are taken past the ceiling
+    /// while the query holds no more than its part of the eighth the budget keeps for the queries within their share
+    /// (<see cref="QueryMemoryBudget.PartOfTheLastEighth"/>). A query of a thousand groups, 32 KiB held, failed on 4 KiB more
+    /// beside one of a hundred thousand whose lanes had passed the ceiling.
+    /// </summary>
+    internal bool TryGrowNeeded(long bytes) => TryGrow(bytes) || TryGrowPart(bytes);
+
+    /// <summary>The second half of <see cref="TryGrowNeeded"/>, for a step whose <see cref="TryGrow"/> was refused.</summary>
+    internal bool TryGrowPart(long bytes)
+    {
+        if (Held + bytes > _budget.PartOfTheLastEighth || !_budget.Force(bytes))
+        {
+            return false;
+        }
+
+        Raise(Interlocked.Add(ref _held, bytes));
+        return true;
+    }
+
+    /// <summary>
     /// Whether the query holds nothing of its budget: neither a reservation of its own nor a block reserved past it. Such a
     /// query may wait for its first memory (<see cref="WaitToGrowAsync"/>), since no other work waits on what it holds.
     /// </summary>
@@ -350,7 +370,7 @@ internal sealed class QueryMemory : IDisposable
     /// <exception cref="VortexMemoryException">The query's budget does not grant them.</exception>
     internal void Hold(long bytes, string what)
     {
-        if (!TryGrow(bytes))
+        if (!TryGrowNeeded(bytes))
         {
             throw Exceeded(what, -1, bytes);
         }

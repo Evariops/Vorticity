@@ -379,6 +379,58 @@ public sealed partial class DatasetGranuleReadsTests
     /// by a finer <paramref name="partition"/>, an object and an index of each. A row's sequence is its rank, or, when
     /// <paramref name="shuffled"/>, a rank drawn at random.
     /// </summary>
+    /// <summary>
+    /// Deletes of a few identifiers over the seven hourly partitions take the objects a read would open, by the index of each
+    /// partition or by the sheets, and of those the granules their rows lie in: each reads a small part of the objects, marks
+    /// the rows LINQ takes, and leaves LINQ's others. So does one that also names a range of the key.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ADeleteOfAnIdentifierReadsWhereItLiesAlone(bool indexed)
+    {
+        await using MemoryObjectStore memory = new MemoryObjectStore();
+        await using CountingObjectStore store = new CountingObjectStore(memory);
+        (VortexDataset dataset, Row[] rows) = await DayAsync(
+            store, identifiers: indexed ? [nameof(Row.Sequence)] : null, IdentifierLocation.Granule, CalendarUnit.Hour, shuffled: true);
+        await using (dataset)
+        {
+            long objectBytes = 0;
+            await foreach (PositionedObject held in dataset.ScanBuilder().ObjectsAsync(Ct))
+            {
+                objectBytes += held.Entry.Bytes;
+            }
+
+            List<Row> left = [.. rows];
+            Row somewhere = rows[222_222];
+            string service = somewhere.Service;
+            DateTime at = somewhere.At;
+            long one = somewhere.Sequence;
+            long[] some = [rows[5].Sequence, rows[599_990].Sequence, rows[300_000].Sequence, 999_999_999];
+            (string Name, Func<Task<RowChangeResult>> Delete, Func<Row, bool> Takes)[] deletes =
+            [
+                ("one", () => dataset.DeleteAsync<Row>(r => r.Sequence == one, Ct).AsTask(), r => r.Sequence == one),
+                ("again", () => dataset.DeleteAsync<Row>(r => r.Sequence == one, Ct).AsTask(), static _ => false),
+                ("some", () => dataset.DeleteAsync<Row>(r => r.Sequence.In(some), Ct).AsTask(), r => some.Contains(r.Sequence)),
+                ("by key", () => dataset.DeleteAsync<Row>(r => (r.Service == service) & (r.At < at) & (r.Value < 0.01), Ct).AsTask(), r => r.Service == service && r.At < at && r.Value < 0.01),
+            ];
+            foreach ((string name, Func<Task<RowChangeResult>> delete, Func<Row, bool> takes) in deletes)
+            {
+                store.Reset();
+                RowChangeResult result = await delete();
+                Console.WriteLine($"DELETE {name}, indexed {indexed}: {result.Rows} rows, {store.BytesRead} bytes in {store.Requests} requests of objects of {objectBytes}");
+                Assert.Equal(left.Count(takes), result.Rows);
+                Assert.Equal(0, result.ObjectsIn);
+                left.RemoveAll(r => takes(r));
+                Assert.True(store.BytesRead < objectBytes / (indexed ? 4 : 2), $"{name}: {store.BytesRead} bytes of {objectBytes}");
+            }
+
+            List<Row> read = await dataset.Scan<Row>().ToRecordsAsync(Ct).ToListAsync(Ct);
+            Assert.Equal(left.OrderBy(static r => r.Sequence), read.OrderBy(static r => r.Sequence));
+            Assert.Equal(0, dataset.LeasedObjects);
+        }
+    }
+
     private static async Task<(VortexDataset Dataset, Row[] Rows)> DayAsync(
         IObjectStore store, string[]? identifiers, IdentifierLocation location, CalendarUnit partition = CalendarUnit.Day, bool shuffled = false,
         VortexSession? session = null)

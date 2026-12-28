@@ -73,6 +73,41 @@ public sealed partial class DatasetKeyPruningTests
     }
 
     /// <summary>
+    /// A filter on a function of a column is one expression for every step of its question, the ranges of the column it reads as:
+    /// its key's pruning is made once, whichever of the two forms asks for it, and a question cut into a piece a lane searches
+    /// each object's sparse index once. A filter with no function is given as it was asked.
+    /// </summary>
+    [Fact]
+    public async Task AFilterOnAFunctionIsRewrittenOnceForAQuestion()
+    {
+        await using MemoryObjectStore store = new MemoryObjectStore();
+        await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Row.Schema, new DatasetOptions
+        {
+            Layout = new DatasetLayout { SortKey = [LayoutValue.Column(nameof(Row.At))] },
+        }, Ct);
+        Row[] all = [.. Enumerable.Range(0, 4_000).Select(static i => new Row(0, "svc", Start.AddMinutes(i), i, i))];
+        await using (ObjectDraft draft = dataset.StartObject())
+        {
+            await draft.Writer.WriteAsync<Row>(all, Ct);
+            await dataset.AppendAsync(draft, Ct);
+        }
+
+        DatasetScanSource source = new DatasetScanSource(dataset, dataset.Snapshot);
+        VortexExpr plain = Ge(nameof(Row.At), Micros(Start.AddHours(10)));
+        Assert.Same(plain, source.AsScansRead(plain));
+
+        VortexExpr asked = dataset.Scan<Row>().Where(static r => r.At.Truncate(CalendarUnit.Hour) == Start.AddHours(10)).Host.Spec().Filter!;
+        VortexExpr read = source.AsScansRead(asked);
+        Assert.NotSame(asked, read);
+        Assert.Same(read, source.AsScansRead(asked));
+        Assert.Same(read, source.AsScansRead(read));
+        KeyPruning pruning = source.KeyPruningOf(asked)!;
+        Assert.Same(pruning, source.KeyPruningOf(asked));
+        Assert.Same(pruning, source.KeyPruningOf(read));
+        Assert.Equal(60, await dataset.Scan<Row>().Where(static r => r.At.Truncate(CalendarUnit.Hour) == Start.AddHours(10)).CountAsync(Ct));
+    }
+
+    /// <summary>
     /// Objects whose sparse index lies past the tail an open reads, in a session with a disk cache and no segment cache: the
     /// first read of each index asks the store; a second read on the handle, and one on a handle opened afterwards, ask it
     /// nothing, the disk serving the table and the pages, and give the same keys. Nothing of an index stays in memory past

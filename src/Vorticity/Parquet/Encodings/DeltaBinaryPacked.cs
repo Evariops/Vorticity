@@ -3,7 +3,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
-using Vorticity.Buffers;
+using System.Runtime.Intrinsics.X86;
 using Vorticity.Compute;
 using Vorticity.Serialization;
 
@@ -17,7 +17,7 @@ namespace Vorticity.Parquet.Encodings;
 /// <remarks>
 /// <para>
 /// Arithmetic is two's complement and wraps, as the standard asks, so that any sequence of the type
-/// round-trips. A miniblock is unpacked whole by <see cref="BitPacking"/>'s kernels, then summed;
+/// round-trips. A block's miniblocks are unpacked by <see cref="BitPacking"/>'s kernels, then summed;
 /// the bytes of the last miniblock are the full miniblock's, padding included, and a block's
 /// miniblocks past the last value have no bytes at all.
 /// </para>
@@ -73,31 +73,34 @@ internal static class DeltaBinaryPacked
     }
 
     /// <summary>
-    /// The values of a miniblock: each of <paramref name="deltas"/> and <paramref name="minimum"/> added to the value before,
-    /// from <paramref name="last"/>, into <paramref name="destination"/>; the last value. Eight a vector where vectors are
-    /// the machine's, their prefix sums in three shifted adds and the last of the eight carried.
+    /// The values of a block: each of <paramref name="deltas"/> and <paramref name="minimum"/> added to the value before,
+    /// from <paramref name="last"/>, into <paramref name="destination"/>, the deltas' own place or another; the last value.
+    /// Eight a vector where vectors are the machine's, their prefix sums in three shifted adds.
     /// </summary>
+    /// <remarks>
+    /// A vector's own sum is taken before the values before it are added, and added to them apart: from one vector to the
+    /// next the chain is one add, not an add and the shuffle that spreads the last lane.
+    /// </remarks>
     internal static uint RunningSums(ReadOnlySpan<uint> deltas, uint minimum, uint last, Span<int> destination)
     {
         int i = 0;
         ref uint delta = ref MemoryMarshal.GetReference(deltas);
-        ref int into = ref MemoryMarshal.GetReference(destination);
-        if (Vector256.IsHardwareAccelerated && deltas.Length >= Vector256<uint>.Count)
+        ref int into = ref MemoryMarshal.GetReference(destination[..deltas.Length]);
+        if (Avx2.IsSupported && deltas.Length >= Vector256<uint>.Count)
         {
             Vector256<uint> carry = Vector256.Create(last);
             Vector256<uint> step = Vector256.Create(minimum);
-            Vector256<uint> one = Vector256.Create(0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u);
-            Vector256<uint> two = Vector256.Create(0u, 0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u);
-            Vector256<uint> four = Vector256.Create(0u, 0u, 0u, 0u, ~0u, ~0u, ~0u, ~0u);
+            Vector256<int> seventh = Vector256.Create(7);
             for (; i <= deltas.Length - Vector256<uint>.Count; i += Vector256<uint>.Count)
             {
+                // Each half summed by shifts within it, then the lower one's sum added to the upper's lanes.
                 Vector256<uint> x = Vector256.LoadUnsafe(ref delta, (nuint)i) + step;
-                x += Vector256.Shuffle(x, Vector256.Create(0u, 0, 1, 2, 3, 4, 5, 6)) & one;
-                x += Vector256.Shuffle(x, Vector256.Create(0u, 0, 0, 1, 2, 3, 4, 5)) & two;
-                x += Vector256.Shuffle(x, Vector256.Create(0u, 0, 0, 0, 0, 1, 2, 3)) & four;
-                x += carry;
-                x.AsInt32().StoreUnsafe(ref into, (nuint)i);
-                carry = Vector256.Shuffle(x, Vector256.Create(7u));
+                x += Avx2.ShiftLeftLogical128BitLane(x, 4);
+                x += Avx2.ShiftLeftLogical128BitLane(x, 8);
+                Vector256<uint> halves = Avx2.Shuffle(x, 0b11_11_11_11);
+                x += Avx2.Permute2x128(halves, halves, 0x08);
+                (x + carry).AsInt32().StoreUnsafe(ref into, (nuint)i);
+                carry += Avx2.PermuteVar8x32(x.AsInt32(), seventh).AsUInt32();
             }
 
             last = carry.ToScalar();
@@ -114,9 +117,8 @@ internal static class DeltaBinaryPacked
                 Vector128<uint> x = Vector128.LoadUnsafe(ref delta, (nuint)i) + step;
                 x += Vector128.Shuffle(x, Vector128.Create(0u, 0, 1, 2)) & one;
                 x += Vector128.Shuffle(x, Vector128.Create(0u, 0, 0, 1)) & two;
-                x += carry;
-                x.AsInt32().StoreUnsafe(ref into, (nuint)i);
-                carry = Vector128.Shuffle(x, Vector128.Create(3u));
+                (x + carry).AsInt32().StoreUnsafe(ref into, (nuint)i);
+                carry += Vector128.Shuffle(x, Vector128.Create(3u));
             }
 
             last = carry.ToScalar();
@@ -132,49 +134,45 @@ internal static class DeltaBinaryPacked
     }
 
     /// <summary>
-    /// <see cref="RunningSums(ReadOnlySpan{uint}, uint, uint, Span{int})"/> of 64-bit values, eight a vector where 512-bit
-    /// vectors are the machine's, else four: the sum carried from one vector to the next is the only chain.
+    /// <see cref="RunningSums(ReadOnlySpan{uint}, uint, uint, Span{int})"/> of 64-bit values, eight a vector where AVX-512 is
+    /// the machine's, four under AVX2.
     /// </summary>
     internal static ulong RunningSums(ReadOnlySpan<ulong> deltas, ulong minimum, ulong last, Span<long> destination)
     {
         int i = 0;
         ref ulong delta = ref MemoryMarshal.GetReference(deltas);
-        ref long into = ref MemoryMarshal.GetReference(destination);
-        if (Vector512.IsHardwareAccelerated && deltas.Length >= Vector512<ulong>.Count)
+        ref long into = ref MemoryMarshal.GetReference(destination[..deltas.Length]);
+        if (Vector512.IsHardwareAccelerated && Avx512F.IsSupported && deltas.Length >= Vector512<ulong>.Count)
         {
             Vector512<ulong> carry = Vector512.Create(last);
             Vector512<ulong> step = Vector512.Create(minimum);
-            Vector512<ulong> one = Vector512.Create(0UL, ~0UL, ~0UL, ~0UL, ~0UL, ~0UL, ~0UL, ~0UL);
-            Vector512<ulong> two = Vector512.Create(0UL, 0UL, ~0UL, ~0UL, ~0UL, ~0UL, ~0UL, ~0UL);
-            Vector512<ulong> four = Vector512.Create(0UL, 0UL, 0UL, 0UL, ~0UL, ~0UL, ~0UL, ~0UL);
+            Vector512<ulong> zero = Vector512<ulong>.Zero;
             for (; i <= deltas.Length - Vector512<ulong>.Count; i += Vector512<ulong>.Count)
             {
+                // Shifted by one lane, two, then four, zeros behind.
                 Vector512<ulong> x = Vector512.LoadUnsafe(ref delta, (nuint)i) + step;
-                x += Vector512.Shuffle(x, Vector512.Create(0UL, 0, 1, 2, 3, 4, 5, 6)) & one;
-                x += Vector512.Shuffle(x, Vector512.Create(0UL, 0, 0, 1, 2, 3, 4, 5)) & two;
-                x += Vector512.Shuffle(x, Vector512.Create(0UL, 0, 0, 0, 0, 1, 2, 3)) & four;
-                x += carry;
-                x.AsInt64().StoreUnsafe(ref into, (nuint)i);
-                carry = Vector512.Shuffle(x, Vector512.Create(7UL));
+                x += Avx512F.AlignRight64(x, zero, 7);
+                x += Avx512F.AlignRight64(x, zero, 6);
+                x += Avx512F.AlignRight64(x, zero, 4);
+                (x + carry).AsInt64().StoreUnsafe(ref into, (nuint)i);
+                carry += Vector512.Shuffle(x, Vector512.Create(7UL));
             }
 
             last = carry.ToScalar();
         }
 
-        if (Vector256.IsHardwareAccelerated && deltas.Length - i >= Vector256<ulong>.Count)
+        if (Avx2.IsSupported && deltas.Length - i >= Vector256<ulong>.Count)
         {
             Vector256<ulong> carry = Vector256.Create(last);
             Vector256<ulong> step = Vector256.Create(minimum);
-            Vector256<ulong> one = Vector256.Create(0UL, ~0UL, ~0UL, ~0UL);
-            Vector256<ulong> two = Vector256.Create(0UL, 0UL, ~0UL, ~0UL);
             for (; i <= deltas.Length - Vector256<ulong>.Count; i += Vector256<ulong>.Count)
             {
                 Vector256<ulong> x = Vector256.LoadUnsafe(ref delta, (nuint)i) + step;
-                x += Vector256.Shuffle(x, Vector256.Create(0UL, 0, 1, 2)) & one;
-                x += Vector256.Shuffle(x, Vector256.Create(0UL, 0, 0, 1)) & two;
-                x += carry;
-                x.AsInt64().StoreUnsafe(ref into, (nuint)i);
-                carry = Vector256.Shuffle(x, Vector256.Create(3UL));
+                x += Avx2.ShiftLeftLogical128BitLane(x, 8);
+                Vector256<ulong> halves = Avx2.UnpackHigh(x, x);
+                x += Avx2.Permute2x128(halves, halves, 0x08);
+                (x + carry).AsInt64().StoreUnsafe(ref into, (nuint)i);
+                carry += Avx2.Permute4x64(x, 0b11_11_11_11);
             }
 
             last = carry.ToScalar();
@@ -191,6 +189,10 @@ internal static class DeltaBinaryPacked
 
     /// <summary>Decodes INT32 values into all of <paramref name="destination"/>; the bytes the encoding took.</summary>
     /// <exception cref="ParquetFormatException">The encoding is malformed, or holds another number of values.</exception>
+    /// <remarks>
+    /// A block's deltas are unpacked where its values go, each run of miniblocks of one width by one call of the kernel, then
+    /// summed in place by another: what a call takes to start is paid a block, not a miniblock of 32 values.
+    /// </remarks>
     internal static int Decode32(ReadOnlySpan<byte> data, Span<int> destination)
     {
         Header header = ReadHeader(data);
@@ -200,88 +202,50 @@ internal static class DeltaBinaryPacked
             return header.Length;
         }
 
-        int perMiniblock = header.BlockValues / header.Miniblocks;
-        if (perMiniblock <= 256)
+        int position = header.Length;
+        uint last = (uint)header.First;
+        destination[0] = (int)last;
+        Span<uint> values = MemoryMarshal.Cast<int, uint>(destination)[1..];
+        while (!values.IsEmpty)
         {
-            return Blocks32(data, destination, header, stackalloc uint[256]);
-        }
-
-        // A miniblock longer than writers cut: its deltas in a rented block, which a decode that
-        // throws leaves to the collector.
-        Block<uint> rented = Blocks.Rent<uint>(perMiniblock);
-        int length = Blocks32(data, destination, header, rented);
-        Blocks.Return(rented);
-        return length;
-    }
-
-    /// <summary>
-    /// The blocks of an INT32 encoding. No handler surrounds the loop, so that the running value
-    /// stays in a register rather than being written through to the frame at every add.
-    /// </summary>
-    private static int Blocks32(ReadOnlySpan<byte> data, Span<int> destination, Header header, Span<uint> deltas)
-    {
-        int perMiniblock = header.BlockValues / header.Miniblocks;
-        {
-            int position = header.Length;
-            uint last = (uint)header.First;
-            destination[0] = (int)last;
-            int done = 1;
-            while (done < header.Count)
+            uint minimum = (uint)Varint.ZigZagDecode64(Varint.Read64<Errors>(data, ref position));
+            ReadOnlySpan<byte> widths = Take(data, ref position, header.Miniblocks);
+            Span<uint> block = values[..Math.Min(header.BlockValues, values.Length)];
+            values = values[block.Length..];
+            if (!widths.ContainsAnyExcept((byte)0))
             {
-                uint minimum = (uint)Varint.ZigZagDecode64(Varint.Read64<Errors>(data, ref position));
-                ReadOnlySpan<byte> widths = Take(data, ref position, header.Miniblocks);
-                if (!widths.ContainsAnyExcept((byte)0))
-                {
-                    // Every delta of the block is its minimum: the block is a progression, written
-                    // at once.
-                    int run = Math.Min(header.BlockValues, header.Count - done);
-                    Progression.Fill(MemoryMarshal.Cast<int, uint>(destination.Slice(done, run)), last + minimum, minimum);
-                    last += minimum * (uint)run;
-                    done += run;
-                    continue;
-                }
-
-                for (int m = 0; m < header.Miniblocks && done < header.Count; m++)
-                {
-                    int width = widths[m];
-                    if (width > 32)
-                    {
-                        ParquetThrow.Format($"A DELTA_BINARY_PACKED miniblock of INT32 values is {width} bits wide.");
-                    }
-
-                    int bytes = perMiniblock / 8 * width;
-                    if (bytes > data.Length - position)
-                    {
-                        ParquetThrow.Truncated("DELTA_BINARY_PACKED block");
-                    }
-
-                    int take = Math.Min(perMiniblock, header.Count - done);
-                    ref int into = ref MemoryMarshal.GetReference(destination.Slice(done, take));
-                    if (width == 0)
-                    {
-                        // Every delta is the minimum: a progression.
-                        Progression.Fill(MemoryMarshal.Cast<int, uint>(destination.Slice(done, take)), last + minimum, minimum);
-                        last += minimum * (uint)take;
-                    }
-                    else
-                    {
-                        // The kernel is given the rest of the page, so that its wide loads stay on
-                        // their fast path past the miniblock's last byte.
-                        Span<uint> block = deltas[..take];
-                        BitPacking.Unpack32(data[position..], width, block);
-                        last = RunningSums(block, minimum, last, destination.Slice(done, take));
-                    }
-
-                    position += bytes;
-                    done += take;
-                }
+                // Every delta of the block is its minimum: a progression, written at once.
+                Progression.Fill(block, last + minimum, minimum);
+                last += minimum * (uint)block.Length;
+                continue;
             }
 
-            return position;
+            Span<uint> deltas = block;
+            for (int m = 0; !deltas.IsEmpty;)
+            {
+                int width = widths[m];
+                if (width > 32)
+                {
+                    ParquetThrow.Format($"A DELTA_BINARY_PACKED miniblock of INT32 values is {width} bits wide.");
+                }
+
+                // The kernel is given the rest of the page, so that its wide loads stay on their fast path past the run's
+                // last byte.
+                int run = Run(header, widths, m, deltas.Length, data.Length - position, out int bytes);
+                m += run;
+                int take = (int)Math.Min((long)run * (header.BlockValues / header.Miniblocks), deltas.Length);
+                BitPacking.Unpack32(data[position..], width, deltas[..take]);
+                position += bytes;
+                deltas = deltas[take..];
+            }
+
+            last = RunningSums(block, minimum, last, MemoryMarshal.Cast<uint, int>(block));
         }
+
+        return position;
     }
 
-    /// <summary>Decodes INT64 values into all of <paramref name="destination"/>; the bytes the encoding took.</summary>
+    /// <summary>Decodes INT64 values into all of <paramref name="destination"/>, as <see cref="Decode32"/> does INT32 ones; the bytes the encoding took.</summary>
     /// <exception cref="ParquetFormatException">The encoding is malformed, or holds another number of values.</exception>
     internal static int Decode64(ReadOnlySpan<byte> data, Span<long> destination)
     {
@@ -292,84 +256,69 @@ internal static class DeltaBinaryPacked
             return header.Length;
         }
 
-        int perMiniblock = header.BlockValues / header.Miniblocks;
-        if (perMiniblock <= 256)
+        int position = header.Length;
+        ulong last = (ulong)header.First;
+        destination[0] = (long)last;
+        Span<ulong> values = MemoryMarshal.Cast<long, ulong>(destination)[1..];
+        while (!values.IsEmpty)
         {
-            return Blocks64(data, destination, header, stackalloc ulong[256]);
-        }
-
-        Block<ulong> rented = Blocks.Rent<ulong>(perMiniblock);
-        int length = Blocks64(data, destination, header, rented);
-        Blocks.Return(rented);
-        return length;
-    }
-
-    /// <summary>The blocks of an INT64 encoding, as <see cref="Blocks32"/> walks an INT32 one's.</summary>
-    private static int Blocks64(ReadOnlySpan<byte> data, Span<long> destination, Header header, Span<ulong> deltas)
-    {
-        int perMiniblock = header.BlockValues / header.Miniblocks;
-        {
-            int position = header.Length;
-            ulong last = (ulong)header.First;
-            destination[0] = (long)last;
-            int done = 1;
-            while (done < header.Count)
+            ulong minimum = (ulong)Varint.ZigZagDecode64(Varint.Read64<Errors>(data, ref position));
+            ReadOnlySpan<byte> widths = Take(data, ref position, header.Miniblocks);
+            Span<ulong> block = values[..Math.Min(header.BlockValues, values.Length)];
+            values = values[block.Length..];
+            if (!widths.ContainsAnyExcept((byte)0))
             {
-                ulong minimum = (ulong)Varint.ZigZagDecode64(Varint.Read64<Errors>(data, ref position));
-                ReadOnlySpan<byte> widths = Take(data, ref position, header.Miniblocks);
-                if (!widths.ContainsAnyExcept((byte)0))
-                {
-                    // Every delta of the block is its minimum: the block is a progression, written
-                    // at once.
-                    int run = Math.Min(header.BlockValues, header.Count - done);
-                    Progression.Fill(MemoryMarshal.Cast<long, ulong>(destination.Slice(done, run)), last + minimum, minimum);
-                    last += minimum * (ulong)run;
-                    done += run;
-                    continue;
-                }
-
-                for (int m = 0; m < header.Miniblocks && done < header.Count; m++)
-                {
-                    int width = widths[m];
-                    if (width > 64)
-                    {
-                        ParquetThrow.Format($"A DELTA_BINARY_PACKED miniblock of INT64 values is {width} bits wide.");
-                    }
-
-                    int bytes = perMiniblock / 8 * width;
-                    if (bytes > data.Length - position)
-                    {
-                        ParquetThrow.Truncated("DELTA_BINARY_PACKED block");
-                    }
-
-                    int take = Math.Min(perMiniblock, header.Count - done);
-                    Span<long> into = destination.Slice(done, take);
-                    if (width == 0)
-                    {
-                        // Every delta is the minimum: a progression.
-                        Progression.Fill(MemoryMarshal.Cast<long, ulong>(into), last + minimum, minimum);
-                        last += minimum * (ulong)take;
-                    }
-                    else if (width <= 57)
-                    {
-                        // Unpacked and summed in one pass, over the rest of the page so that every
-                        // load but the page's last few is one 64-bit word.
-                        last = BitPacking.UnpackSum64(data[position..], width, minimum, last, into);
-                    }
-                    else
-                    {
-                        Span<ulong> block = deltas[..take];
-                        BitPacking.Unpack64(data[position..], width, block);
-                        last = RunningSums(block, minimum, last, into);
-                    }
-
-                    position += bytes;
-                    done += take;
-                }
+                Progression.Fill(block, last + minimum, minimum);
+                last += minimum * (ulong)block.Length;
+                continue;
             }
 
-            return position;
+            Span<ulong> deltas = block;
+            for (int m = 0; !deltas.IsEmpty;)
+            {
+                int width = widths[m];
+                if (width > 64)
+                {
+                    ParquetThrow.Format($"A DELTA_BINARY_PACKED miniblock of INT64 values is {width} bits wide.");
+                }
+
+                int run = Run(header, widths, m, deltas.Length, data.Length - position, out int bytes);
+                m += run;
+                int take = (int)Math.Min((long)run * (header.BlockValues / header.Miniblocks), deltas.Length);
+                BitPacking.Unpack64(data[position..], width, deltas[..take]);
+                position += bytes;
+                deltas = deltas[take..];
+            }
+
+            last = RunningSums(block, minimum, last, MemoryMarshal.Cast<ulong, long>(block));
         }
+
+        return position;
+    }
+
+    /// <summary>
+    /// The miniblocks from <paramref name="first"/> on of its width, those of the block's <paramref name="left"/> values left
+    /// alone, which lie back to back as one packed run since a miniblock's values fill whole bytes; and their
+    /// <paramref name="bytes"/>, the last one's padding included, which <paramref name="available"/> must hold.
+    /// </summary>
+    private static int Run(Header header, ReadOnlySpan<byte> widths, int first, int left, int available, out int bytes)
+    {
+        int perMiniblock = header.BlockValues / header.Miniblocks;
+        int width = widths[first];
+        int run = 1;
+        while ((long)run * perMiniblock < left && widths[first + run] == width)
+        {
+            run++;
+        }
+
+        long taken = (long)run * (perMiniblock / 8) * width;
+        if (taken > available)
+        {
+            ParquetThrow.Truncated("DELTA_BINARY_PACKED block");
+        }
+
+        bytes = (int)taken;
+        return run;
     }
 
     /// <summary>The most bytes <see cref="Encode32"/> writes for <paramref name="count"/> values: every miniblock 32 bits wide.</summary>

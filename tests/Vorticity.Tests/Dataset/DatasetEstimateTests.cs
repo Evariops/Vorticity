@@ -164,6 +164,65 @@ public sealed partial class DatasetEstimateTests
     }
 
     /// <summary>
+    /// Nearly a group a row, drawn at 20 % then read whole: the last tier, which reads the ranges left that follow one another
+    /// as one, holds every group once with its exact count and sum, every margin 0, and says it read every range, as many as
+    /// an estimate that draws them all in tiers; the estimate gives back the memory it held.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task TheExactTierOfManyGroupsHoldsEachOnce(int degree)
+    {
+        await using MemoryObjectStore store = new MemoryObjectStore();
+        await (await FilledAsync(store)).DisposeAsync();
+        QueryMemoryBudget budget = new QueryMemoryBudget(4L << 30);
+        await using VortexSession session = VortexSession.Create(options =>
+        {
+            options.MaxDegreeOfParallelism = degree;
+            options.MemoryBudget = budget;
+        });
+        await using VortexDataset dataset = await VortexDataset.OpenAsync(store, Chunked with { Session = session }, Ct);
+        Vorticity.Aggregation question = dataset.Scan<Hit>().GroupBy(r => r.Bytes).Select(g => (g.Key, g.Count(), g.Sum(r => r.Status)));
+        Dictionary<long, (long Rows, long Sum)> direct = [];
+        await foreach (Many each in question.As<Many>().ToRecordsAsync(Ct))
+        {
+            direct.Add(each.Bytes, (each.Rows, each.Sum));
+        }
+
+        Assert.True(direct.Count > 300_000, $"{direct.Count} groups");
+        List<int> ranges = [];
+        foreach (double[] shares in (double[][])[[0.2], [0.2, 0.5, 0.9]])
+        {
+            AggregationEstimate? last = null;
+            await foreach (AggregationEstimate tier in question.EstimateAsync(Tiers with { Shares = shares, Seed = 11 }, Ct))
+            {
+                last = tier;
+                HashSet<long> met = [];
+                await foreach (ManyEstimated each in tier.As<ManyEstimated>().ToRecordsAsync(Ct))
+                {
+                    Assert.True(met.Add(each.Bytes));
+                    if (tier.IsExact)
+                    {
+                        Assert.Equal(direct[each.Bytes], (each.Rows, each.Sum));
+                        Assert.Equal((0.0, 0.0), (each.RowsMargin, each.SumMargin));
+                    }
+                }
+
+                Assert.Equal(tier.Groups, met.Count);
+            }
+
+            Assert.True(last!.IsExact);
+            Assert.Equal(1.0, last.Share);
+            Assert.Equal(direct.Count, last.Groups);
+            ranges.Add(last.Ranges);
+        }
+
+        Assert.Equal(ranges[0], ranges[1]);
+        Assert.True(ranges[0] >= 12 * Objects, $"{ranges[0]} ranges");
+        Assert.Equal(0, budget.ReservedBytes);
+    }
+
+    /// <summary>
     /// The exact answer's cost is announced before anything is read: the formula's, from the entries alone, no data object
     /// opened, the same each tier announces.
     /// </summary>
@@ -231,6 +290,12 @@ public sealed partial class DatasetEstimateTests
 
     [VortexRecord]
     public partial record struct Total(string Region, int Status, long Rows, long Bytes, double? Mean);
+
+    [VortexRecord]
+    public partial record struct Many(long Bytes, long Rows, long Sum);
+
+    [VortexRecord]
+    public partial record struct ManyEstimated(long Bytes, long Rows, long Sum, double RowsMargin, double SumMargin);
 
     [VortexRecord]
     public partial record struct Estimated(string Region, int Status, long Rows, long Bytes, double? Mean, double RowsMargin, double BytesMargin, double MeanMargin);

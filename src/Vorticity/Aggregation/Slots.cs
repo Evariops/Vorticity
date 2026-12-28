@@ -244,9 +244,20 @@ internal abstract class AggregateSlot
     /// Reserves, or chooses the form of, what its first <paramref name="rows"/> rows foretell for the
     /// <paramref name="expected"/> rows its partition expects, in <paramref name="groups"/> groups by then, as
     /// <paramref name="memory"/> grants it on each of <paramref name="lanes"/> lanes at once, which foretell together.
-    /// Nothing for a slot whose state does not grow with the values it meets.
+    /// Nothing for a slot whose state does not grow with the values it meets. With <paramref name="whole"/>, nothing reads
+    /// the slot's states before the last row is folded: they may take a form that only the end of the pass makes an answer
+    /// of (<see cref="Settle"/>, <see cref="IPairedSlot.Laid"/>).
     /// </summary>
-    internal virtual void Foretell(long rows, long expected, long groups, QueryMemory? memory, int lanes)
+    internal virtual void Foretell(long rows, long expected, long groups, QueryMemory? memory, int lanes, bool whole)
+    {
+    }
+
+    /// <summary>
+    /// Gives the states back the form every reader knows, when the end of the pass was to make an answer of them
+    /// (<see cref="Foretell"/>); nothing for a slot whose states have no other. Lanes that merge a slot side by side read it
+    /// settled.
+    /// </summary>
+    internal virtual void Settle()
     {
     }
 
@@ -617,6 +628,12 @@ internal interface IPairedSlot
     long Pairs { get; }
 
     /// <summary>
+    /// Whether the slot holds its pairs as their rows gave them (<see cref="LaidPairs{TValue}"/>), counted by
+    /// <see cref="MergeInPartsAsync"/> alone, that of one lane too; or settled first (<see cref="AggregateSlot.Settle"/>).
+    /// </summary>
+    bool Laid { get; }
+
+    /// <summary>
     /// Merges the slots of every lane, this one first, by parts of their pairs taken side by side: a
     /// pair's part the top bits of its hash under its group's target, so that equal pairs of every
     /// lane meet in one part, each part's pairs made distinct by a worker, and the counts of every part
@@ -630,6 +647,10 @@ internal interface IPairedSlot
 /// <summary>How a distinct count's merge in parts (<see cref="IPairedSlot.MergeInPartsAsync"/>) cuts its pairs.</summary>
 internal static class PairedParts
 {
+    /// <summary>A count read of pairs laid, before they were counted.</summary>
+    internal static InvalidOperationException Uncounted() =>
+        new InvalidOperationException("A distinct count is read once the pairs its rows gave are counted.");
+
     /// <summary>The groups a part owns at least on average for the parts to be cut by group.</summary>
     internal const int GroupsPerPart = 16;
 
@@ -685,7 +706,8 @@ internal static class PairedParts
     }
 
     /// <summary>
-    /// The distinct pairs of every lane counted by group into <paramref name="counts"/>, by parts side by side: groups a
+    /// The distinct pairs of every lane counted by group into <paramref name="counts"/>, by parts side by side: by the parts
+    /// a lane's rows laid theirs in, when one did (<see cref="LaidPairs{TValue}.CountAsync"/>); or groups a
     /// part, each one's values as bits, when the bits of every group weigh less than the pairs (<see cref="JoinedAsync"/>,
     /// <see cref="TogetherAsync"/>); or each lane's pairs placed by part (<see cref="CutAsync"/>), then each part's, from every lane, made distinct. Group
     /// <c>g</c> of <c>all[p]</c> is group <c>maps[p][g]</c>, and value <c>v</c>, an integer, is value <c>numbers[p][v]</c>
@@ -702,6 +724,12 @@ internal static class PairedParts
         Block<long> counts, CancellationToken cancellationToken)
         where TValue : unmanaged, IEquatable<TValue>
     {
+        if (Array.Exists(all, static lane => lane.Laid is not null))
+        {
+            await LaidPairs<TValue>.CountAsync(all, numbers, maps, groups, degree, memory, counts, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
         long pairs = 0;
         foreach (DistinctPairs<TValue> lane in all)
         {

@@ -75,6 +75,39 @@ internal sealed class ExactCover : IAsyncDisposable
     }
 
     /// <summary>
+    /// Whether an exact source of <paramref name="file"/> is there for <paramref name="filter"/>, by what its index directory
+    /// names where <see cref="MayExist"/> stops at the file having one: the directory is read, which the file keeps, and no key.
+    /// Of a filter on the column <paramref name="of"/> alone, when given.
+    /// </summary>
+    internal static async ValueTask<bool> ExistsAsync(VortexFile file, VortexExpr filter, string? of, bool indexes, CancellationToken cancellationToken)
+    {
+        string? path = null;
+        if (!OneColumn(filter, ref path) || path is null || (of is not null && !string.Equals(of, path, StringComparison.Ordinal)))
+        {
+            return false;
+        }
+
+        if (KeyCursorBuilder.StatedSorted(file, path))
+        {
+            return true;
+        }
+
+        if (!indexes || !file.HasIndexDirectory)
+        {
+            return false;
+        }
+
+        (SortedRunsSource? runs, _) = await SortedRunsSource.OpenAsync(file, path, cancellationToken).ConfigureAwait(false);
+        if (runs is null)
+        {
+            return false;
+        }
+
+        await runs.DisposeAsync().ConfigureAwait(false);
+        return true;
+    }
+
+    /// <summary>
     /// The cover of <paramref name="filter"/>, or null when no exact source serves the whole of it.
     /// </summary>
     /// <param name="file">The open file.</param>

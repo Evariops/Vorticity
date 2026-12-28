@@ -50,6 +50,9 @@ internal sealed class SplitPlan
     /// <summary>The cap every split honours.</summary>
     internal long MaxRows => _maxRows;
 
+    /// <summary>Whether the plan makes one split at most: rows of one chunk of every column read, no more of them than the cap.</summary>
+    internal bool IsOne => _count < 2 || (_count == 2 && _boundaries[1] - _boundaries[0] <= _maxRows);
+
     /// <summary>
     /// The share of a file of <paramref name="fileRows"/> rows the plan reads: its range, narrowed
     /// by the share of blocks <paramref name="live"/> keeps, or by the share of splits a take of
@@ -82,6 +85,9 @@ internal sealed class SplitPlan
     /// <summary>Boundary <paramref name="index"/>, ascending and distinct.</summary>
     /// <param name="index">0-based, below <see cref="BoundaryCount"/>.</param>
     internal long BoundaryAt(int index) => _boundaries[index];
+
+    /// <summary>The rows the plan's splits cover, from its first boundary to its last.</summary>
+    internal RowRange Rows => _count == 0 ? default : new RowRange(_boundaries[0], _boundaries[_count - 1]);
 
     /// <summary>
     /// The batch size the file's own shape implies: the first zone map's zone length, or

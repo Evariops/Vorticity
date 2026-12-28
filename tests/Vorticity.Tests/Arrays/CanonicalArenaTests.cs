@@ -2,6 +2,7 @@
 // a decoder's arithmetic and a buffer that is one element short.
 using System;
 using Vorticity.Arrays;
+using Vorticity.Arrays.Decoders.Canonical;
 using Vorticity.Buffers;
 using Vorticity.Types;
 using Vorticity.Types.Numerics;
@@ -499,4 +500,51 @@ public sealed class CanonicalArenaTests
 
         Assert.Equal(CanonicalKind.Constant, arena.GetNode(decoded.GetFieldIndex(1)).Kind);
     }
+
+    /// <summary>
+    /// Columns of nulls of one batch lie over the same zero bytes, the longest asked for so far, and a batch after it, whose
+    /// blocks the pool or the arena hands back written over, over zero bytes again.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ColumnsOfNullsShareTheirZeros(bool keepingBlocks)
+    {
+        const int Rows = 4096;
+        CanonicalArena arena = new CanonicalArena();
+        DType text = _types.Utf8(Nullability.Nullable);
+        for (int batch = 0; batch < 3; batch++)
+        {
+            VortexBuffer first = arena.Zeros(Rows * 16, 16);
+            VortexBuffer shorter = arena.Zeros(Rows * 8, 8);
+            VortexBuffer longer = arena.Zeros(Rows * 32, 64);
+            Assert.True(Same(first, shorter));
+            Assert.False(Same(first, longer));
+            Assert.Equal((Rows * 16, Rows * 8, Rows * 32), (first.Length, shorter.Length, longer.Length));
+            Assert.False(first.Span.ContainsAnyExcept((byte)0) || longer.Span.ContainsAnyExcept((byte)0));
+            Assert.True(Same(arena.Zeros(Rows * 32, 64), longer));
+            Assert.True(arena.Zeros(0, 8).IsEmpty);
+
+            int one = CanonicalFill.BuildZeroed(arena, text, Rows, Validity.AllInvalid);
+            int other = CanonicalFill.BuildZeroed(arena, text, Rows, Validity.AllInvalid);
+            Assert.True(Same(arena.GetNode(one).Views, arena.GetNode(other).Views));
+
+            // What the next batch is handed back holds something else.
+            arena.AllocateUninitialized(Rows * 16, 64, out Span<byte> written);
+            written.Fill(0xFF);
+            if (keepingBlocks)
+            {
+                arena.ResetKeepingBlocks();
+            }
+            else
+            {
+                arena.Reset();
+            }
+        }
+    }
+
+    /// <summary>Whether two buffers start at the same byte.</summary>
+    private static bool Same(VortexBuffer one, VortexBuffer other) =>
+        System.Runtime.CompilerServices.Unsafe.AreSame(
+            in System.Runtime.InteropServices.MemoryMarshal.GetReference(one.Span), in System.Runtime.InteropServices.MemoryMarshal.GetReference(other.Span));
 }

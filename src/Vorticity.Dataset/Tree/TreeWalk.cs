@@ -41,6 +41,9 @@ internal sealed class TreeWalk : IAsyncDisposable
     private int _index;
     private ObjectEntry?[]? _slots;
 
+    // The pages read ahead at once: one more for each page waited for (DatasetTree.MostPrefetched).
+    private int _window = DatasetTree.PrefetchWindow;
+
     // The ruled-out step, which Expand pushes back.
     private Pending _subtree;
 
@@ -108,7 +111,7 @@ internal sealed class TreeWalk : IAsyncDisposable
             }
 
             // The window's pages fetched: taken as they lie when the source holds them, read otherwise.
-            for (int ahead = _stack.Count - 1; ahead >= Math.Max(0, _stack.Count - DatasetTree.PrefetchWindow); ahead--)
+            for (int ahead = _stack.Count - 1; ahead >= Math.Max(0, _stack.Count - _window); ahead--)
             {
                 Pending step = _stack[ahead];
                 if (!step.RuledOut && !step.Fetched)
@@ -130,7 +133,13 @@ internal sealed class TreeWalk : IAsyncDisposable
                 return true;
             }
 
-            ReadOnlyMemory<byte> bytes = top.Read is { } read ? await read.ConfigureAwait(false) : top.Bytes;
+            ReadOnlyMemory<byte> bytes = top.Bytes;
+            if (top.Read is { } read)
+            {
+                bytes = await read.ConfigureAwait(false);
+                _window = Math.Min(_window + 1, DatasetTree.MostPrefetched);
+            }
+
             if (top.Level == 1)
             {
                 _leaf = new TreePage.LeafReader(bytes);

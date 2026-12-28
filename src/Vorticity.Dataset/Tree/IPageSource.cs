@@ -25,15 +25,16 @@ internal interface IPageSource
 
 /// <summary>
 /// Takes the pages a commit writes. Writing is synchronous where reading is not: a commit object is
-/// assembled in memory, so writing a page is a copy into a buffer.
+/// assembled in memory, so writing a page keeps its bytes until then.
 /// </summary>
 internal interface IPageSink
 {
     /// <summary>
     /// Writes one page and returns the reference that names it, whose offset the commit object
-    /// rebases when it is laid out.
+    /// rebases when it is laid out. The array is the sink's from then on: a page is 64 to 256 KiB, on the
+    /// large object heap, made for this call.
     /// </summary>
-    PageReference WritePage(ReadOnlySpan<byte> page);
+    PageReference WritePage(byte[] page);
 }
 
 /// <summary>
@@ -75,12 +76,11 @@ internal sealed class MemoryPageStore : IPageSource, IPageSink
     public void ResetReads() => Interlocked.Exchange(ref _reads, 0);
 
     /// <inheritdoc/>
-    public PageReference WritePage(ReadOnlySpan<byte> page)
+    public PageReference WritePage(byte[] page)
     {
-        byte[] bytes = page.ToArray();
         PageReference reference = new PageReference(
-            _version, _pages.Count == 0 ? 0 : Bytes, bytes.Length, System.IO.Hashing.XxHash128.HashToUInt128(bytes));
-        _pages[reference] = bytes;
+            _version, _pages.Count == 0 ? 0 : Bytes, page.Length, System.IO.Hashing.XxHash128.HashToUInt128(page));
+        _pages[reference] = page;
         return reference;
     }
 

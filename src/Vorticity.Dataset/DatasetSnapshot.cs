@@ -22,14 +22,27 @@ internal sealed class DatasetSnapshot
     private ParsedPage?[]? _roots;
 
     internal DatasetSnapshot(
-        CommitObject commit, CommitPageSource pages, ObjectCache objects, DateTimeOffset knownAt, PathCosts costs, DatasetSchema? previous = null)
+        CommitObject commit, CommitPageSource pages, ObjectCache objects, DateTimeOffset knownAt, PathCosts costs, DatasetSnapshot? previous = null)
     {
         Costs = costs;
         Commit = commit;
         Header = commit.Header;
         Levels = DatasetLevels.Of(Header);
         Pages = pages;
-        Schema = DatasetSchema.Of(Header, previous);
+        Schema = DatasetSchema.Of(Header, previous?.Schema);
+
+        // What the version before decoded of a tree this one did not change: an append changes neither its rollups nor its
+        // partitions' indexes.
+        if (previous is not null && previous.Levels.Rollups.Root == Levels.Rollups.Root)
+        {
+            _rollups = Volatile.Read(ref previous._rollups);
+        }
+
+        if (previous is not null && previous.Levels.PartitionIndexes.Root == Levels.PartitionIndexes.Root)
+        {
+            _partitionIndexes = Volatile.Read(ref previous._partitionIndexes);
+        }
+
         _objects = objects;
         _knownAt = knownAt.UtcTicks;
     }
@@ -68,6 +81,9 @@ internal sealed class DatasetSnapshot
     /// <summary>Where its tree pages are read from.</summary>
     internal CommitPageSource Pages { get; }
 
+    /// <summary>The objects a walk of it opens side by side, the most (<see cref="ObjectCache.ReadsAtOnce"/>).</summary>
+    internal int ReadsAtOnce => _objects.ReadsAtOnce;
+
     /// <summary>The rows of every object it holds.</summary>
     internal long RowCount => Levels.Rows;
 
@@ -91,7 +107,9 @@ internal sealed class DatasetSnapshot
     /// <summary>
     /// The objects inside <c>[from, to)</c> whose summaries, and their ancestors', do not refute
     /// the pruner, in key order. A null pruner keeps every object. A subtree of a level that
-    /// <paramref name="covered"/> says another answer takes whole, rollups', is passed over as a refuted one is.
+    /// <paramref name="covered"/> says another answer takes whole, rollups', is passed over as a refuted one is, and an object
+    /// that holds none of the rows <paramref name="taken"/>, ascending, when it is given, is neither parsed nor counted: over
+    /// one level, no page that holds none of them is read.
     /// </summary>
     /// <remarks>
     /// A single level takes its own walk, which places a subtree ruled out by its parent's row sum without reading it.
@@ -107,7 +125,8 @@ internal sealed class DatasetSnapshot
         long to,
         DatasetScanCounters? metrics,
         [EnumeratorCancellation] CancellationToken cancellationToken,
-        Func<int, InternalEntry, bool>? covered = null)
+        Func<int, InternalEntry, bool>? covered = null,
+        ReadOnlyMemory<long>? taken = null)
     {
         // Each node and each entry is asked about the pruner's columns alone, decoded out of its summaries in place into
         // one buffer the walk keeps; an entry is parsed whole only once it is kept, and then once a page for as long as
@@ -148,7 +167,7 @@ internal sealed class DatasetSnapshot
                 return false;
             };
 
-            await foreach (PositionedLeaf leaf in only.WalkLeavesAsync(Pages, from, to, descend, cancellationToken).ConfigureAwait(false))
+            await foreach (PositionedLeaf leaf in only.WalkLeavesHoldingAsync(Pages, from, to, taken, descend, cancellationToken).ConfigureAwait(false))
             {
                 TreePage.LeafReader entries = new TreePage.LeafReader(leaf.Page);
                 ObjectEntry?[]? slots = _objects.Entries.SlotsOf(leaf.Page, entries.Count);
@@ -157,7 +176,7 @@ internal sealed class DatasetSnapshot
                 {
                     long first = row;
                     row += held.Rows;
-                    if (first < to && row > from && Keeps(held, pruner, reader, metrics))
+                    if (first < to && row > from && (taken is not { } rows || DatasetTree.HoldsOne(rows.Span, first, row)) && Keeps(held, pruner, reader, metrics))
                     {
                         yield return new PositionedObject(EntryMemo.Of(slots, index, held.Value), first) { Level = level, TreeKey = held.Key };
                     }
@@ -214,7 +233,8 @@ internal sealed class DatasetSnapshot
                         }
                     }
                 }
-                else if (row + walk.Entry.Rows > from && Keeps(walk.Entry, pruner, reader, metrics))
+                else if (row + walk.Entry.Rows > from && (taken is not { } rows || DatasetTree.HoldsOne(rows.Span, row, row + walk.Entry.Rows))
+                    && Keeps(walk.Entry, pruner, reader, metrics))
                 {
                     yield return new PositionedObject(walk.Object, row) { Level = levels[smallest], TreeKey = walk.Entry.Key };
                 }
@@ -230,6 +250,57 @@ internal sealed class DatasetSnapshot
                 if (walk is not null)
                 {
                     await walk.DisposeAsync().ConfigureAwait(false);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// The objects of every level that <paramref name="settled"/> says no answer of, one level after the other, for a question
+    /// their places in the version do not matter to: it is told the summary of a page's objects before the page is read, and
+    /// passes over the page, then that of an object before its entry is parsed. An object's rows are placed in its level's.
+    /// </summary>
+    /// <param name="settled">Whether summaries answer for the rows they cover: a page's, out of its parent, or an object's.</param>
+    /// <param name="metrics">Where the objects considered and the pages passed over are counted.</param>
+    /// <param name="cancellationToken">Cancels the reads of the trees' pages.</param>
+    internal async IAsyncEnumerable<PositionedObject> WalkLevelsAsync(
+        Func<ReadOnlyMemory<byte>, bool, bool> settled, DatasetScanCounters? metrics, [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        List<(int Level, DatasetTree Tree)> levels = [.. Levels.Occupied()];
+        await ReadTopsAsync(levels.ConvertAll(static level => level.Tree), cancellationToken).ConfigureAwait(false);
+        bool Descends(InternalEntry node)
+        {
+            if (!settled(node.Summary, true))
+            {
+                return true;
+            }
+
+            if (metrics is { } counters)
+            {
+                lock (counters)
+                {
+                    counters.SubtreesSkipped++;
+                }
+            }
+
+            return false;
+        }
+
+        foreach ((int level, DatasetTree tree) in levels)
+        {
+            await foreach (PositionedLeaf leaf in tree.WalkLeavesAsync(Pages, 0, long.MaxValue, Descends, cancellationToken).ConfigureAwait(false))
+            {
+                TreePage.LeafReader entries = new TreePage.LeafReader(leaf.Page);
+                ObjectEntry?[]? slots = _objects.Entries.SlotsOf(leaf.Page, entries.Count);
+                long row = leaf.FirstRow;
+                for (int index = 0; entries.TryRead(out TreeEntry held); index++)
+                {
+                    if (Keeps(held, null, null, metrics) && held.Rows > 0 && !settled(ObjectEntry.SummaryOf(held.Value), false))
+                    {
+                        yield return new PositionedObject(EntryMemo.Of(slots, index, held.Value), row) { Level = level, TreeKey = held.Key };
+                    }
+
+                    row += held.Rows;
                 }
             }
         }
@@ -405,9 +476,9 @@ internal sealed class DatasetSnapshot
     private RollupEntry[]? _rollups;
 
     /// <summary>
-    /// The version's rollups, decoded, the highest rank first, then each level's in the order of their keys: decoded once a
-    /// version, which does not change, where each question a rollup may answer decoded every one again, two fifths of a count
-    /// by service over 370 rollups.
+    /// The version's rollups, decoded, the highest rank first, then each level's in the order of their keys: decoded once for
+    /// the versions a handle moves through that hold the same, where each question a rollup may answer decoded every one
+    /// again, two fifths of a count by service over 370 rollups.
     /// </summary>
     internal async ValueTask<RollupEntry[]> RollupsAsync(CancellationToken cancellationToken)
     {
@@ -505,7 +576,7 @@ internal sealed class DatasetSnapshot
 
     private async ValueTask<ParsedPage?> ReadRootAsync(ParsedPage?[] roots, int level, DatasetTree tree, CancellationToken cancellationToken)
     {
-        ParsedPage root = await ParsedPage.ReadAsync(Pages, tree.Root, cancellationToken).ConfigureAwait(false);
+        ParsedPage root = await ParsedPage.ReadAsync(Pages, _objects.Entries, tree.Root, cancellationToken).ConfigureAwait(false);
         return Interlocked.CompareExchange(ref roots[level], root, null) ?? root;
     }
 

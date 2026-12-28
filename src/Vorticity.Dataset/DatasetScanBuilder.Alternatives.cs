@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using Vorticity.Aggregating;
 using Vorticity.Indexes;
 using Vorticity.IO;
+using Vorticity.Scanning;
 
 namespace Vorticity.Dataset;
 
@@ -296,7 +297,8 @@ internal sealed partial class DatasetScanBuilder
     /// </summary>
     private bool EntryAnswers(in PositionedObject held) => _shape switch
     {
-        ExtremeShape extreme => _summaries && _filter is null && Whole(held) && Exact(held.Entry.Summaries, extreme.Path, extreme.Min, out _),
+        ExtremeShape extreme => _summaries && _filter is null && Whole(held) && held.Entry.Summaries.TryGet(extreme.Path, out ColumnSummary column)
+            && Exact(column, extreme.Min, out _),
         { ReadsColumns: false } and not AggregateShape and not KeysShape => Settled(held, _countRange ??= CountRange()),
         _ => false,
     };
@@ -582,13 +584,14 @@ internal sealed partial class DatasetScanBuilder
 
     /// <summary>
     /// Whether the scan reads the sheets of the object <paramref name="held"/> before it (spec B, 5, the rule of
-    /// consultation): the filter asks values of a column, the object keeps sheets, and reading them weighs less than the
-    /// rows of the question's columns they may spare.
+    /// consultation): the filter asks values of a column, the object keeps sheets, reading them weighs less than the
+    /// rows of the question's columns they may spare, and no index of its partition said already where the values lie.
     /// </summary>
     internal bool ReadsSheets(in PositionedObject held) =>
         (SheetColumns() ?? (SheetPaths() is { Count: > 0 } ? [] : null)) is { } columns && SheetPruning.Keeps(held.Entry, _version.Schema)
         && _version.Costs.Weight(SheetPruning.Cost(held.Entry, columns, _version.Costs, SheetPaths()))
-            < _version.Costs.Weight(_version.Costs.Rows(held.Entry, FieldsRead()));
+            < _version.Costs.Weight(_version.Costs.Rows(held.Entry, FieldsRead()))
+        && _places?.ContainsKey(held.Entry.Uid) != true;
 
     /// <summary>The shredded keys whose values the filter asks, which the walk reads where they lie (spec E, 3.3); empty for none. Found once.</summary>
     private List<(int Field, string Key, Types.Variants.PathClass Class)> SheetPaths() =>
@@ -682,10 +685,10 @@ internal sealed partial class DatasetScanBuilder
         KeyPruning? keys = _summaries && _indexes && _take is null ? KeyPruningOf(_filter) : null;
 
         // The reads still on their way when the walk fails are called off and awaited, none reading past it.
-        Ahead<Planned, (List<(int First, int End)> Ranges, Indexes.GranuleGrid Grid)?> reading = new(KeysAhead, "dataset.read_ahead", cancellationToken);
+        Ahead<Planned, (List<(int First, int End)> Ranges, Indexes.GranuleGrid Grid)?> reading = new(SmallReads.Of(_dataset), "dataset.read_ahead", cancellationToken);
         await using System.Runtime.CompilerServices.ConfiguredAsyncDisposable readingEnds = reading.ConfigureAwait(false);
-        await foreach (PositionedObject held in _version.WalkAsync(
-            Pruner(), _from, _to, read && _considers ? _metrics : null, cancellationToken, rollups is null ? null : rollups.Covers).ConfigureAwait(false))
+        await foreach (PositionedObject held in PlacedObjectsAsync(
+            read && _considers ? _metrics : null, cancellationToken, rollups is null ? null : rollups.Covers).ConfigureAwait(false))
         {
             ReadOnlyMemory<byte> first = default;
             if (keys is not null && KeyRefutes(keys, held, out first))
@@ -716,7 +719,7 @@ internal sealed partial class DatasetScanBuilder
                 // The share of its rows its key's sparse index keeps, which a read of them takes alone: found when so narrow
                 // a read could beat the choice, through the open an analysis makes anyway; a plan that reads nothing takes
                 // none, the handle keeping no index past the search that read it. The
-                // indexes of the next objects are asked while the walk goes on, as the rows' walk asks them (KeysAhead), the
+                // indexes of the next objects are asked while the walk goes on, as the rows' walk asks them (SmallReads), the
                 // oldest awaited when as many wait: each awaited in turn cost QP-1 a round trip an object on one lane.
                 if (keys is not null && unit.Weight > _version.Costs.Weight(RowsCost(held, double.Epsilon)))
                 {
@@ -771,8 +774,8 @@ internal sealed partial class DatasetScanBuilder
 
     /// <summary>
     /// <paramref name="units"/> less the objects whose column sheets refute the filter (<see cref="SheetPruning"/>), in their
-    /// order: the sheets of the objects whose choice reads rows are read side by side, <see cref="SheetBatch"/> objects at a
-    /// time, through their partitions' indexes as the walk reads them; an object its counts or its entry answer reads none,
+    /// order: the sheets of the objects whose choice reads rows are read side by side (<see cref="SheetWindow"/>), through
+    /// their partitions' indexes as the walk reads them; an object its counts or its entry answer reads none,
     /// its synopses saying which values it holds, nor does a rollup. Nothing is read when the filter asks no value of a
     /// column.
     /// </summary>
@@ -783,15 +786,6 @@ internal sealed partial class DatasetScanBuilder
             return units;
         }
 
-        HashSet<long> answered = [];
-        foreach (Planned unit in units)
-        {
-            if (unit.Run is null && unit.Chosen.Path is AnswerPath.Counts or AnswerPath.Entry)
-            {
-                answered.Add(unit.Held.FirstRow);
-            }
-        }
-
         // The units kept move down the list, in their order, past the rollups, which stay first.
         int first = 0;
         for (; first < units.Count && units[first].Run is not null; first++)
@@ -799,28 +793,20 @@ internal sealed partial class DatasetScanBuilder
         }
 
         int kept = first;
-        List<PositionedObject> batch = new List<PositionedObject>(SheetBatch);
-        DatasetScanCounters? metrics = _considers ? _metrics : null;
-        PartitionLocates? partitions = LocatesOf(filter, columns);
-        Func<PositionedObject, bool> consulted = held => !answered.Contains(held.FirstRow) && ReadsSheets(held);
-        for (int from = first; from < units.Count; from += SheetBatch)
+        SheetWindow window = SheetsAhead(filter, columns, whole: true, cancellationToken);
+        await using System.Runtime.CompilerServices.ConfiguredAsyncDisposable windowEnds = window.ConfigureAwait(false);
+        for (int taken = first, begun = first; taken < units.Count; taken++)
         {
-            int to = Math.Min(units.Count, from + SheetBatch);
-            batch.Clear();
-            for (int u = from; u < to; u++)
+            for (; begun < units.Count && window.HasRoom; begun++)
             {
-                batch.Add(units[u].Held);
+                Planned unit = units[begun];
+                bool answered = unit.Run is null && unit.Chosen.Path is AnswerPath.Counts or AnswerPath.Entry;
+                window.Begin(unit.Held, !answered && ReadsSheets(unit.Held));
             }
 
-            List<PositionedObject> passed = await SheetPruning.KeptAsync(
-                _dataset, _version.Schema, batch, filter, columns, metrics, consulted, cancellationToken, _narrowing ??= Narrow, partitions, SheetPaths()).ConfigureAwait(false);
-            for (int u = from, p = 0; u < to; u++)
+            if ((await window.NextAsync().ConfigureAwait(false)).MayMatch)
             {
-                if (p < passed.Count && passed[p].FirstRow == units[u].Held.FirstRow)
-                {
-                    units[kept++] = units[u];
-                    p++;
-                }
+                units[kept++] = units[taken];
             }
         }
 

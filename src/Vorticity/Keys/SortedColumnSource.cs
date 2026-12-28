@@ -60,6 +60,12 @@ internal sealed class SortedColumnSource : ISortedEntries
         KeyKind = kind;
     }
 
+    /// <summary>
+    /// Whether the entries may hold NaN, of rows a writer sorted: the negative ones first and the positive last, which no
+    /// zone's bounds tell. A column flagged sorted holds none.
+    /// </summary>
+    private bool MayHoldNaN { get; init; }
+
     /// <summary>The column's comparison domain, which every seek key must be in.</summary>
     public FilterLiteralKind KeyKind { get; }
 
@@ -196,7 +202,7 @@ internal sealed class SortedColumnSource : ISortedEntries
         FieldMask mask = ScanProjection.Create(builder.Build()).RootMask;
 
         return (
-            new SortedColumnSource(file, tree, field, mask, zones, kind, firstRow, endRow) { Metrics = metrics },
+            new SortedColumnSource(file, tree, field, mask, zones, kind, firstRow, endRow) { Metrics = metrics, MayHoldNaN = inRowOrder && kind == FilterLiteralKind.Float },
             null);
     }
 
@@ -257,11 +263,11 @@ internal sealed class SortedColumnSource : ISortedEntries
     /// <summary>
     /// Orders two keys the way this source's own entries are ordered: IEEE for floats, because
     /// <c>is_sorted</c> is computed with IEEE comparisons, so <c>-0.0</c> and <c>+0.0</c> are one
-    /// key here (see <see cref="KeyOrder"/>).
+    /// key here, a NaN of rows a writer sorted at the end its sign puts it (<see cref="KeyOrder.InRows(FilterLiteral, FilterLiteral)"/>).
     /// </summary>
     /// <param name="left">One key.</param>
     /// <param name="right">The other.</param>
-    internal static int Compare(FilterLiteral left, FilterLiteral right) => KeyOrder.Ieee(left, right);
+    internal static int Compare(FilterLiteral left, FilterLiteral right) => KeyOrder.InRows(left, right);
 
     int ISortedEntries.Compare(FilterLiteral left, FilterLiteral right) => Compare(left, right);
 
@@ -481,7 +487,7 @@ internal sealed class SortedColumnSource : ISortedEntries
     /// <summary>
     /// The bound of <paramref name="key"/> among the loaded rows <paramref name="start"/> to <paramref name="end"/> of a
     /// primitive column, bisected over the decoded values in the column's own type, each compared in the literal's (its
-    /// order, <see cref="KeyOrder.Ieee"/>); null for a column of another kind, which the rows' literals bisect. A literal
+    /// order, <see cref="KeyOrder.InRows(FilterLiteral, FilterLiteral)"/>); null for a column of another kind, which the rows' literals bisect. A literal
     /// read at each step of a bisection was most of a long IN's scan in key order.
     /// </summary>
     private long? TypedBound(FilterLiteral key, bool strict, long start, long end)
@@ -524,10 +530,10 @@ internal sealed class SortedColumnSource : ISortedEntries
                 found = Bisect(node.Values.Cast<byte>().Slice(from, length), key.UnsignedValue, strict);
                 break;
             case PType.F64 when key.Kind == FilterLiteralKind.Float:
-                found = Bisect(node.Values.Cast<double>().Slice(from, length), key.FloatValue, strict);
+                found = BisectFloats(node.Values.Cast<double>().Slice(from, length), key.FloatValue, strict);
                 break;
             case PType.F32 when key.Kind == FilterLiteralKind.Float:
-                found = Bisect(node.Values.Cast<float>().Slice(from, length), key.FloatValue, strict);
+                found = BisectFloats(node.Values.Cast<float>().Slice(from, length), key.FloatValue, strict);
                 break;
             default:
                 return null;
@@ -549,6 +555,29 @@ internal sealed class SortedColumnSource : ISortedEntries
             TWide value = TWide.CreateTruncating(values[mid]);
             bool before = strict ? value <= key : value < key;
             if (before)
+            {
+                low = mid + 1;
+            }
+            else
+            {
+                high = mid;
+            }
+        }
+
+        return low;
+    }
+
+    /// <summary><see cref="Bisect{T, TWide}"/> of floats, a NaN among them or sought where the order puts it.</summary>
+    private static int BisectFloats<T>(ReadOnlySpan<T> values, double key, bool strict)
+        where T : unmanaged, INumberBase<T>
+    {
+        int low = 0;
+        int high = values.Length;
+        int before = strict ? 0 : -1;
+        while (low < high)
+        {
+            int mid = (low + high) >>> 1;
+            if (KeyOrder.InRows(double.CreateTruncating(values[mid]), key) <= before)
             {
                 low = mid + 1;
             }
@@ -604,8 +633,14 @@ internal sealed class SortedColumnSource : ISortedEntries
         }
 
         int order = key.Order(bounds.Max);
-        return strict ? order <= 0 : order < 0;
+        return (strict ? order <= 0 : order < 0) && !(MayHoldNaN && EndsValues(zone));
     }
+
+    /// <summary>
+    /// Whether zone <paramref name="zone"/> is the last that states a greatest value: past it only NaN come, the first of
+    /// them in it where its rows go on past its values.
+    /// </summary>
+    private bool EndsValues(int zone) => zone + 1 >= _zoneCount || !_zones.Bounds(zone + 1).HasMax;
 
     private int ZoneOf(long row) =>
         (int)Math.Min(row / _zones.ZoneLength, Math.Max(_zoneCount - 1, 0));
@@ -758,7 +793,8 @@ internal sealed class SortedColumnSource : ISortedEntries
                 continue;
             }
 
-            if (key.Kind != KeyKind || (key.Kind == FilterLiteralKind.Float && double.IsNaN(key.FloatValue)))
+            bool nan = key.Kind == FilterLiteralKind.Float && double.IsNaN(key.FloatValue);
+            if (key.Kind != KeyKind || (nan && !MayHoldNaN))
             {
                 throw Lie($"row {row} holds a null or a NaN, which no sorted column has among its entries");
             }
@@ -768,7 +804,7 @@ internal sealed class SortedColumnSource : ISortedEntries
                 throw Lie($"row {row} is below row {row - 1}");
             }
 
-            if (Outside(own, key))
+            if (!nan && Outside(own, key))
             {
                 throw Lie($"row {row} lies outside the bounds its zone states");
             }

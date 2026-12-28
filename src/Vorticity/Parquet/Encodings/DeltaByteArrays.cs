@@ -210,8 +210,19 @@ internal static class DeltaByteArrays
         int start = 0;
         for (int i = 0; i < lengths.Length; i++)
         {
-            data.Slice(start + prefixes[i], suffixes[i]).CopyTo(destination[written..]);
-            written += suffixes[i];
+            int from = start + prefixes[i];
+            int length = suffixes[i];
+            if (length <= Vector128<byte>.Count && from <= data.Length - Vector128<byte>.Count && written <= destination.Length - Vector128<byte>.Count)
+            {
+                // The vector's bytes past the rest fall where the next goes, inside the page's own bytes.
+                Vector128.Create(data[from..]).CopyTo(destination[written..]);
+            }
+            else
+            {
+                data.Slice(from, length).CopyTo(destination[written..]);
+            }
+
+            written += length;
             start += lengths[i];
         }
 

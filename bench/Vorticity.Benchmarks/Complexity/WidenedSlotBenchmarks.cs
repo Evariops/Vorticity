@@ -1,12 +1,11 @@
 // What a sum pays for the number of groups a batch is folded in.
 //
 // One batch of 65,536 values summed over R ranges of one group each, as a grouping by a sorted or
-// run-end key folds a batch: a range per key. Decimals stored in 64 bits are read as 128-bit
-// values, so the aggregate widens them; decimals stored in 128 bits and 64-bit integers are read
-// where they are. `Library` is the library's aggregate, which widens the block once per batch; the
-// one it replaced read it again at every range, widening it each time, 75.2 ms where it takes
-// 76.7 µs for decimals stored in 64 bits at R = 4,096 (372a126a, the measure against a checkout of the
-// original).
+// run-end key folds a batch: a range per key. Decimals of 18 digits stored in 64 bits, decimals stored
+// in 128 bits and 64-bit integers are read where they are. `Library` is the library's aggregate, which widens the block once per batch; the
+// one it replaced read it again at every range, widening it each time, 75.2 ms where one widening a
+// batch took 76.7 µs for decimals stored in 64 bits at R = 4,096 (372a126a, the measure against a
+// checkout of the original).
 using System;
 using System.Runtime.InteropServices;
 
@@ -20,7 +19,7 @@ using Vorticity.Types.Numerics;
 
 namespace Vorticity.Benchmarks.Complexity;
 
-/// <summary>A narrow decimal summed over one batch, against the ranges it is folded in.</summary>
+/// <summary>A decimal or an integer summed over one batch, against the ranges it is folded in.</summary>
 [Config(typeof(BenchmarkConfig))]
 [BenchmarkCategory(BenchmarkConfig.Explore)]
 public class WidenedSlotBenchmarks
@@ -36,7 +35,7 @@ public class WidenedSlotBenchmarks
     /// <summary>A column's storage.</summary>
     public enum Summed
     {
-        /// <summary>Decimals stored in 64 bits, which the sum widens.</summary>
+        /// <summary>Decimals stored in 64 bits, which the sum reads in place.</summary>
         Decimal64,
 
         /// <summary>Decimals stored in 128 bits, which the sum reads in place.</summary>
@@ -67,7 +66,7 @@ public class WidenedSlotBenchmarks
                 Fill(MemoryMarshal.Cast<byte, long>(bytes));
                 DType dtype = types.Decimal(18, 2, Nullability.NonNullable);
                 _node = _arena.AddDecimal(dtype, Rows, Validity.NonNullable, DecimalStorageType.I64, 18, 2, buffer);
-                _library = new FixedSlot<Int128, SumState<Int128>, DecimalSum, Int128>(StorageKind.Decimal, static s => s.Sum);
+                _library = new FixedSlot<long, SumState<Int128>, SignedSum<long>, Int128>(StorageKind.ShortDecimal, static s => s.Sum);
                 break;
             }
 
@@ -82,7 +81,8 @@ public class WidenedSlotBenchmarks
 
                 DType dtype = types.Decimal(38, 2, Nullability.NonNullable);
                 _node = _arena.AddDecimal(dtype, Rows, Validity.NonNullable, DecimalStorageType.I128, 38, 2, buffer);
-                _library = new FixedSlot<Int128, SumState<Int128>, DecimalSum, Int128>(StorageKind.Decimal, static s => s.Sum);
+                _library = new FixedSlot<Int128, SumState<WideSum>, WideDecimalSum, Int128>(
+                    StorageKind.Decimal, static s => s.Sum.TryToInt256(out Int256 sum) && sum.TryToInt128(out Int128 narrow) ? narrow : throw new OverflowException());
                 break;
             }
 

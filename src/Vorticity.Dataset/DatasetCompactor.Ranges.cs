@@ -694,21 +694,16 @@ internal static partial class DatasetCompactor
         GranuleKeys?[] indexes = new GranuleKeys?[job.Inputs.Count];
         try
         {
-            int granules = 0;
-            for (int i = 0; i < indexes.Length; i++)
+            if (schema.Partitioned && !OfPartition(job, partition))
             {
-                CompactionInput input = job.Inputs[i];
-                if (schema.Partitioned && !VortexDataset.OrderOf(input.Key).Span.StartsWith(partition))
-                {
-                    return null;
-                }
+                return null;
+            }
 
-                if (input.Entry.Contents is { KeyIndex: not null } contents
-                    && await dataset.KeyIndexAsync(input.Entry, contents, cancellationToken).ConfigureAwait(false) is { } keys)
-                {
-                    indexes[i] = keys;
-                    granules += keys.Granules;
-                }
+            await ReadKeyIndexesAsync(dataset, job, indexes, cancellationToken).ConfigureAwait(false);
+            int granules = 0;
+            foreach (GranuleKeys? keys in indexes)
+            {
+                granules += keys?.Granules ?? 0;
             }
 
             int[] widths = schema.Tree is { } tree ? tree.Widths[(schema.Partitioned ? 1 : 0)..].ToArray() : [];
@@ -727,6 +722,40 @@ internal static partial class DatasetCompactor
             }
         }
     }
+
+    /// <summary>Whether every input of <paramref name="job"/> holds the rows of <paramref name="partition"/>, row-encoded, which leads its tree key.</summary>
+    private static bool OfPartition(CompactionJob job, byte[] partition)
+    {
+        foreach (CompactionInput input in job.Inputs)
+        {
+            if (!VortexDataset.OrderOf(input.Key).Span.StartsWith(partition))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Reads the sparse index of each input of <paramref name="job"/> into <paramref name="indexes"/>, at the input's place,
+    /// nothing for one that keeps none: as many at once as the session reads, each two reads of its object, one after the
+    /// other. The caller lets go of those read, whatever became of another.
+    /// </summary>
+    private static ValueTask ReadKeyIndexesAsync(
+        VortexDataset dataset, CompactionJob job, GranuleKeys?[] indexes, CancellationToken cancellationToken) =>
+        Execution.Waits.ForAsync(
+            indexes.Length,
+            dataset.Session.Options.MaxConcurrentReads,
+            async (i, token) =>
+            {
+                ObjectEntry entry = job.Inputs[i].Entry;
+                if (entry.Contents is { KeyIndex: not null } contents)
+                {
+                    indexes[i] = await dataset.KeyIndexAsync(entry, contents, token).ConfigureAwait(false);
+                }
+            },
+            cancellationToken);
 
     /// <summary>The partition <paramref name="input"/>'s rows hold, row-encoded: what leads its tree key.</summary>
     private static byte[] PartitionOf(DatasetSchema schema, CompactionInput input)

@@ -102,15 +102,27 @@ public sealed partial class LaneRetentionTests
     }
 
     // Lanes that number one span whole, the merge left to choose: the first's table is every part's, and goes with the last
-    // part built, the others' once the last is merged.
-    [Fact]
-    public async Task NoLaneTableOutlivesTheMergeOfASpan()
+    // part built, the others' once the last is merged. Three lanes, so that one at least meets the rows it takes to number the
+    // span: a lane that meets fewer, having started late, or none, other work holding the session's, brings its groups to the
+    // first's table, and its own goes.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task NoLaneTableOutlivesTheMergeOfASpan(int taken)
     {
         string path = await WriteAsync(60_000);
         try
         {
-            await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = 4);
+            await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = 3);
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+            List<long> held = [];
+            while (held.Count < taken && session.Lanes.TryEnter(out long entered))
+            {
+                held.Add(entered);
+            }
+
             Vorticity.Aggregation byKey = file.Scan<Row>().GroupBy(r => r.Key).Select(g => (g.Key, g.Count(), g.Sum(x => x.Value)));
             List<WeakReference> tables = [];
             AggregationPartition[] lanes = [];
@@ -134,9 +146,13 @@ public sealed partial class LaneRetentionTests
             }
 
             Assert.Equal(Rows, rows);
-            Assert.Equal(4, lanes.Length);
+            Assert.Equal(3, lanes.Length);
+
+            // The one part a span of as many values makes, or none, one lane alone having numbered it.
+            Assert.InRange(byKey.Plan.LastRun!.MergeParts, 0, 1);
             Assert.All(lanes, lane => Assert.Null(lane.Keys));
             Assert.Equal(0, Alive(tables));
+            held.ForEach(session.Lanes.Exit);
         }
         finally
         {

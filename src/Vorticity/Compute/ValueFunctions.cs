@@ -302,17 +302,42 @@ internal abstract class ValueFunction
         _ => (ulong.MinValue, ulong.MaxValue),
     };
 
-    /// <summary>The function's values over a column's node: a node of the same type, in the same arena.</summary>
+    /// <summary>
+    /// The rows a run of one image holds at least, on average, for a block's images to be given as runs. The maximum of a
+    /// column by the minute, 46 rows a run, took 3.7 ns a row by runs and 8.0 by rows.
+    /// </summary>
+    private const int RowsARun = 32;
+
+    /// <summary>The stretches a block's first rows may break into, however few rows each has: rows about to settle into order.</summary>
+    private const int FirstStretches = 8;
+
+    /// <summary>
+    /// The function's values over a column's node: a node of the same type, in the same arena. Values in order hold one
+    /// image for thousands of rows, whose node is then a constant's or a run-end one, which a grouping, an aggregate and a
+    /// comparison read a run at a time.
+    /// </summary>
     /// <exception cref="NotSupportedException">The block is of a form no function reads.</exception>
-    internal int Apply(CanonicalArena arena, int node)
+    internal int Apply(CanonicalArena arena, int node) => Apply(arena, node, inRuns: true);
+
+    /// <summary>
+    /// <see cref="Apply(CanonicalArena, int)"/>, the images given as runs only when <paramref name="inRuns"/> says they may be:
+    /// not those of a run-end node's values, which hold no encoded node.
+    /// </summary>
+    private int Apply(CanonicalArena arena, int node, bool inRuns)
     {
         CanonicalNode column = arena.GetNode(node);
         switch (column.Kind)
         {
             case CanonicalKind.Extension:
-                return arena.AddExtension(column.DType, column.Length, Apply(arena, column.StorageIndex));
+                return arena.AddExtension(column.DType, column.Length, Apply(arena, column.StorageIndex, inRuns));
             case CanonicalKind.Primitive:
             {
+                int runs = inRuns ? Runs(arena, in column) : -1;
+                if (runs >= 0)
+                {
+                    return runs;
+                }
+
                 VortexBuffer values = arena.AllocateUninitialized(column.Length * column.PType.ByteWidth(), 64, out Span<byte> into);
                 Map(column.PType, column.Values.Span, into);
                 return arena.AddPrimitive(column.DType, column.Length, column.Validity, column.PType, values);
@@ -327,13 +352,97 @@ internal abstract class ValueFunction
             }
 
             case CanonicalKind.RunEnd:
-                return arena.AddRunEnd(column.DType, column.Length, column.Validity, arena.RecordRef(node).BufferA, Apply(arena, column.EncodedValuesIndex));
+                return arena.AddRunEnd(
+                    column.DType, column.Length, column.Validity, arena.RecordRef(node).BufferA, Apply(arena, column.EncodedValuesIndex, inRuns: false));
             case CanonicalKind.Dictionary:
                 // Values mapped need not stay distinct, which a dictionary's are: its rows are read decoded.
-                return Apply(arena, arena.Decoded(node));
+                return Apply(arena, arena.Decoded(node), inRuns);
             default:
                 throw new NotSupportedException($"{Text} reads numbers and times, not a {column.Kind} block.");
         }
+    }
+
+    /// <summary>The node of the runs of one image a block with no null breaks into; negative when they are too many, or not told.</summary>
+    private int Runs(CanonicalArena arena, scoped in CanonicalNode column)
+    {
+        if (!column.Validity.IsAllValid || column.PType != Storage)
+        {
+            return -1;
+        }
+
+        return column.PType switch
+        {
+            PType.I64 => Runs<long>(arena, in column),
+            PType.I32 => Runs<int>(arena, in column),
+            _ => -1,
+        };
+    }
+
+    private int Runs<T>(CanonicalArena arena, scoped in CanonicalNode column)
+        where T : unmanaged, IBinaryInteger<T>
+    {
+        int length = column.Length;
+        int most = length / RowsARun;
+        if (most == 0)
+        {
+            return -1;
+        }
+
+        ReadOnlySpan<T> from = MemoryMarshal.Cast<byte, T>(column.Values.Span)[..length];
+        Block<T> images = Blocks.Rent<T>(most);
+        Block<uint> ends = Blocks.Rent<uint>(most);
+        try
+        {
+            ZoneCursor cursor = default;
+            int runs = 0;
+            int stretches = 0;
+            for (int row = 0; row < length; stretches++)
+            {
+                if (stretches == most || stretches > (row / RowsARun) + FirstStretches
+                    || !TryStretch(long.CreateTruncating(from[row]), ref cursor, out long image, out long first, out long last))
+                {
+                    return -1;
+                }
+
+                int past = from[row..].IndexOfAnyExceptInRange(T.CreateTruncating(first), T.CreateTruncating(last));
+                row = past < 0 ? length : row + past;
+
+                // Two stretches of one image side by side, a change of a zone's offset between them, are one run.
+                T value = T.CreateTruncating(image);
+                runs += runs > 0 && images[runs - 1] == value ? 0 : 1;
+                images[runs - 1] = value;
+                ends[runs - 1] = (uint)row;
+            }
+
+            ReadOnlySpan<byte> values = MemoryMarshal.AsBytes(images.AsSpan(0, runs));
+            if (runs == 1)
+            {
+                return arena.AddConstant(column.DType, length, column.Validity, values);
+            }
+
+            VortexBuffer heads = arena.AllocateUninitialized(values.Length, 64, out Span<byte> intoHeads);
+            values.CopyTo(intoHeads);
+            VortexBuffer stops = arena.AllocateUninitialized(runs * sizeof(uint), 64, out Span<byte> intoStops);
+            MemoryMarshal.AsBytes(ends.AsSpan(0, runs)).CopyTo(intoStops);
+            return arena.AddRunEnd(
+                column.DType, length, column.Validity, stops, arena.AddPrimitive(column.DType, runs, column.Validity, column.PType, heads));
+        }
+        finally
+        {
+            Blocks.Return(ends);
+            Blocks.Return(images);
+        }
+    }
+
+    /// <summary>
+    /// The values around <paramref name="value"/> that have its image, from <paramref name="first"/> to
+    /// <paramref name="last"/>, both among them and both of the storage; false when the function does not tell them.
+    /// </summary>
+    /// <remarks>They need not be all of them: a stretch that stops short of a bucket's end is followed by another.</remarks>
+    protected virtual bool TryStretch(long value, ref ZoneCursor cursor, out long image, out long first, out long last)
+    {
+        image = first = last = value;
+        return false;
     }
 
     /// <summary>Maps values of <paramref name="ptype"/> from <paramref name="source"/> into <paramref name="destination"/>, as many.</summary>
@@ -420,16 +529,44 @@ internal sealed class InstantTruncate : ValueFunction
     /// <summary>A minute, an hour, a day or a week as stored is a bucket of a fixed width.</summary>
     protected override bool TryNext(Int128 image, out Int128 next)
     {
-        long width = _zone is not null ? 0 : _unit switch
-        {
-            CalendarUnit.Minute => 60 * _second,
-            CalendarUnit.Hour => 3_600 * _second,
-            CalendarUnit.Day => _day,
-            CalendarUnit.Week => 7 * _day,
-            _ => 0,
-        };
+        long width = Width;
         next = image + width;
         return width > 0 && image != long.MinValue;
+    }
+
+    /// <summary>The width of a bucket, of the units that have one as stored; zero for a month, a longer unit, and any on a zone's calendar.</summary>
+    private long Width => _zone is not null ? 0 : _unit switch
+    {
+        CalendarUnit.Minute => 60 * _second,
+        CalendarUnit.Hour => 3_600 * _second,
+        CalendarUnit.Day => _day,
+        CalendarUnit.Week => 7 * _day,
+        _ => 0,
+    };
+
+    protected override bool TryStretch(long value, ref ZoneCursor cursor, out long image, out long first, out long last)
+    {
+        if (Width is long width and > 0)
+        {
+            image = _unit == CalendarUnit.Week ? Local(value) : Civil.FloorTo(value, width);
+            return Civil.TryStretch(image, width, out first, out last);
+        }
+
+        image = first = Truncate(value, ref cursor);
+        long changeFrom = long.MaxValue;
+        long changeAt = long.MinValue;
+        bool told = TryBucket(value, image, ref cursor, ref changeFrom, ref changeAt, out long next);
+        last = next - 1;
+
+        // The bucket's start opens the stretch where nothing before the value changes the truncation: no zone, or one offset
+        // from that start to the end told. Otherwise the stretch starts at the value.
+        if (told && _zone is not null
+            && (image > value || Truncate(image, ref cursor) != image || _zone.NextChange(image, _second, ref cursor) < next))
+        {
+            first = value;
+        }
+
+        return told;
     }
 
     protected override void Map(PType ptype, ReadOnlySpan<byte> source, Span<byte> destination)
@@ -588,6 +725,17 @@ internal sealed class DateTruncate(CalendarUnit unit) : ValueFunction
         return unit == CalendarUnit.Week && image != int.MinValue;
     }
 
+    /// <summary>The days of the unit holding the value, its next one found from a day the longest unit's length on.</summary>
+    protected override bool TryStretch(long value, ref ZoneCursor cursor, out long image, out long first, out long last)
+    {
+        long start = Civil.TruncateDays(value, unit);
+        long after = Civil.TruncateDays(
+            start + unit switch { CalendarUnit.Week => 7, CalendarUnit.Month => 31, CalendarUnit.Quarter => 92, CalendarUnit.Year => 366, _ => 1 }, unit);
+        image = first = Math.Max(start, int.MinValue);
+        last = Math.Min(after - 1, int.MaxValue);
+        return true;
+    }
+
     protected override void Map(PType ptype, ReadOnlySpan<byte> source, Span<byte> destination)
     {
         ReadOnlySpan<int> from = MemoryMarshal.Cast<byte, int>(source);
@@ -616,6 +764,12 @@ internal sealed class InstantBucket(long width, TimeSpan span) : ValueFunction
     {
         next = image + width;
         return image != long.MinValue;
+    }
+
+    protected override bool TryStretch(long value, ref ZoneCursor cursor, out long image, out long first, out long last)
+    {
+        image = Civil.FloorTo(value, width);
+        return Civil.TryStretch(image, width, out first, out last);
     }
 
     protected override void Map(PType ptype, ReadOnlySpan<byte> source, Span<byte> destination) =>
@@ -651,6 +805,15 @@ internal sealed class NumberBucket : ValueFunction
     protected override bool TryNext(Int128 image, out Int128 next)
     {
         next = Floor(image) + _integer;
+        return true;
+    }
+
+    protected override bool TryStretch(long value, ref ZoneCursor cursor, out long image, out long first, out long last)
+    {
+        (Int128 least, Int128 most) = Integers(Storage);
+        Int128 start = Floor(value);
+        image = first = (long)Int128.Max(start, least);
+        last = (long)Int128.Min(start + _integer - 1, most);
         return true;
     }
 
@@ -865,6 +1028,17 @@ internal static class Civil
 
         // Below the least value, the subtraction comes back round above the value.
         return floor <= value ? floor : long.MinValue;
+    }
+
+    /// <summary>
+    /// The values of the bucket of <paramref name="width"/> that starts at <paramref name="start"/>, as many as the storage
+    /// holds; false for the least value, which stands for every value below the first multiple and not for a width of them.
+    /// </summary>
+    internal static bool TryStretch(long start, long width, out long first, out long last)
+    {
+        first = start;
+        last = start > long.MaxValue - (width - 1) ? long.MaxValue : start + (width - 1);
+        return start != long.MinValue;
     }
 
     /// <summary>The first day of the unit holding day <paramref name="days"/> since 1970-01-01.</summary>

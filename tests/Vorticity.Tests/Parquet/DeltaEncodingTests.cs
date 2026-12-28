@@ -196,6 +196,66 @@ public sealed class DeltaEncodingTests
         }
     }
 
+    [Theory]
+    [InlineData(128, 4)]
+    [InlineData(128, 1)]
+    [InlineData(256, 2)]
+    [InlineData(512, 16)]
+    [InlineData(1_024, 32)]
+    public void DecodesMiniblocksOfWidthsThatRepeatAndChange(int block, int miniblocks)
+    {
+        // Widths drawn a miniblock at a time, the one before them kept more often than not, none among them: runs of one
+        // width of every length, cut by the values' end inside a miniblock, at one's edge and at a block's.
+        Random random = new(block + miniblocks);
+        int perMiniblock = block / miniblocks;
+        foreach (int bits in new[] { 32, 64 })
+        {
+            foreach (int count in new[] { 2, perMiniblock, perMiniblock + 1, perMiniblock + 2, block, block + 1, block + 2, (3 * block) + 1, (3 * block) + perMiniblock + 9, 5_000 })
+            {
+                long[] values = new long[count];
+                values[0] = random.NextInt64();
+                int width = random.Next(bits + 1);
+                for (int i = 1; i < count; i++)
+                {
+                    if ((i - 1) % perMiniblock == 0 && random.Next(5) < 2)
+                    {
+                        width = random.Next(3) == 0 ? 0 : random.Next(bits + 1);
+                    }
+
+                    long delta = width == 0 ? 0 : random.NextInt64(long.MinValue, long.MaxValue) & (long)(ulong.MaxValue >> (64 - width));
+                    values[i] = values[i - 1] + delta - 5;
+                }
+
+                if (bits == 32)
+                {
+                    values = [.. values.Select(value => (long)(int)value)];
+                }
+
+                byte[] encoded = Reference.Encode(values, bits, block, miniblocks);
+                Assert.Equal(values, Decode(encoded, bits, count));
+
+                // Bytes past the encoding are the next one's; a byte short is refused.
+                Assert.Equal(values, Decode([.. encoded, .. new byte[70]], bits, count));
+                Assert.Throws<ParquetFormatException>(() => Decode(encoded[..^1], bits, count));
+                Assert.Throws<ParquetFormatException>(() => Decode(encoded[..random.Next(encoded.Length)], bits, count));
+            }
+        }
+
+        static long[] Decode(byte[] encoded, int bits, int count)
+        {
+            long[] wide = new long[count];
+            if (bits == 64)
+            {
+                DeltaBinaryPacked.Decode64(encoded, wide);
+                return wide;
+            }
+
+            int[] narrow = new int[count];
+            DeltaBinaryPacked.Decode32(encoded, narrow);
+            return [.. narrow.Select(value => (long)value)];
+        }
+    }
+
     [Fact]
     public void RefusesWhatTheStandardDoesNotAllow()
     {

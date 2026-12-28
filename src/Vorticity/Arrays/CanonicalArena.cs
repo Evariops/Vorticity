@@ -609,6 +609,9 @@ internal partial class CanonicalArena
     // scan and every write.
     private int _slabUsed = -1;
 
+    // The longest zero bytes a column of the batch asked for (Zeros), in a block of the batch's; empty for none.
+    private VortexBuffer _zeros;
+
     // The 64-bit words ArenaWords has built for a bool node, by node index, until the arena is reset.
     // Kept beside the records rather than in each of them, so that an arena nobody asks for words
     // pays nothing for them: sixteen bytes a record is a kilobyte at the default capacity, on every
@@ -908,6 +911,7 @@ internal partial class CanonicalArena
     private void Clear()
     {
         _slabUsed = -1;
+        _zeros = default;
 
         // The words view blocks the reset has just returned or kept, and a node that takes one of
         // these indices after it is another node.
@@ -1008,6 +1012,82 @@ internal partial class CanonicalArena
         }
 
         return rented;
+    }
+
+    /// <summary>
+    /// A block of <paramref name="length"/> bytes on the arena's account and out of its batch: bytes a decode reads and its
+    /// result seldom does. <see cref="Settle(BlockOwner, ReadOnlySpan{int})"/> ends it.
+    /// </summary>
+    internal BlockOwner RentApart(int length, int alignment) => _pool.Rent(Account, length, alignment);
+
+    /// <summary>
+    /// Ends block <paramref name="apart"/> of <see cref="RentApart"/>: the batch's, returned with its other blocks, when one of
+    /// <paramref name="nodes"/> reads it; given back now otherwise, for the next column's.
+    /// </summary>
+    /// <param name="apart">The block.</param>
+    /// <param name="nodes">What was decoded from it and is kept; a negative index is none.</param>
+    internal unsafe void Settle(BlockOwner apart, ReadOnlySpan<int> nodes)
+    {
+        ReadOnlySpan<byte> bytes = apart.Buffer.Span;
+        byte* start = (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetReference(bytes));
+        foreach (int node in nodes)
+        {
+            if (node >= 0 && Reads(node, start, start + bytes.Length))
+            {
+                SetCursor(Behind(_slabUsed < 0 ? _owned : _owned!.NextOwned, apart));
+                return;
+            }
+        }
+
+        _pool.Return(apart);
+    }
+
+    /// <summary>Whether a buffer of node <paramref name="nodeIndex"/>, or of a node it holds, lies in <c>[start, end)</c>.</summary>
+    private unsafe bool Reads(int nodeIndex, byte* start, byte* end)
+    {
+        CanonicalRecord record = RecordRef(nodeIndex);
+        if (Lies(record.BufferA, start, end) || Lies(record.BufferB, start, end) || Lies(KeptWords(nodeIndex), start, end))
+        {
+            return true;
+        }
+
+        foreach (VortexBuffer data in DataBufferRange(record.DataBufferStart, record.DataBufferCount))
+        {
+            if (Lies(data, start, end))
+            {
+                return true;
+            }
+        }
+
+        if (record.Validity.Kind == ValidityKind.Bitmap && Reads(record.Validity.CanonicalNodeIndex, start, end))
+        {
+            return true;
+        }
+
+        for (int i = 0; i < record.ChildCount; i++)
+        {
+            if (Reads(ChildAt(record.ChildStart + i), start, end))
+            {
+                return true;
+            }
+        }
+
+        return HasTwin(in record) && Reads(record.Materialized, start, end);
+    }
+
+    /// <summary>Whether <paramref name="record"/> has a materialized twin, which only the kinds that are not one have a place for.</summary>
+    private static bool HasTwin(in CanonicalRecord record) =>
+        record.Kind is CanonicalKind.Constant or CanonicalKind.Dictionary or CanonicalKind.RunEnd or CanonicalKind.Shredded && record.Materialized >= 0;
+
+    private static unsafe bool Lies(VortexBuffer buffer, byte* start, byte* end)
+    {
+        if (buffer.Length == 0)
+        {
+            return false;
+        }
+
+        byte* at = (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetReference(buffer.Span));
+        return at >= start && at < end;
     }
 
     private void SetCursor(BlockOwner? cursor)
@@ -1478,6 +1558,34 @@ internal partial class CanonicalArena
     /// <paramref name="byteLength"/> is negative or <paramref name="alignment"/> is out of range.
     /// </exception>
     public VortexBuffer Allocate(int byteLength, int alignment) => Allocate(byteLength, alignment, out _);
+
+    /// <summary>
+    /// <paramref name="byteLength"/> zero bytes to read and never to write: the same ones for every column of the batch that
+    /// asks for as many or fewer, the views of a column of nulls, the values of one no reader reads.
+    /// </summary>
+    /// <param name="byteLength">Size in bytes, already validated against the row count.</param>
+    /// <param name="alignment">A power of two in <c>[1, VortexLimits.MaxAlignment]</c>.</param>
+    /// <returns>A non-owning view over them, valid until the next <see cref="Reset"/> call.</returns>
+    /// <remarks>
+    /// A shredded variant is null in most of its chunks where its residual lies: its metadata's views and its value's, of
+    /// two columns, were four blocks of sixteen bytes a row, cleared one after the other, 24 MB of the 35 MB a census of
+    /// a day's metrics rented.
+    /// </remarks>
+    internal VortexBuffer Zeros(int byteLength, int alignment)
+    {
+        if (_zeros.Length < byteLength || _zeros.Alignment < alignment || byteLength == 0)
+        {
+            VortexBuffer zeros = Allocate(byteLength, alignment);
+            if (byteLength > 0)
+            {
+                _zeros = zeros;
+            }
+
+            return zeros;
+        }
+
+        return _zeros.Slice(0, byteLength);
+    }
 
     /// <summary>
     /// <see cref="Allocate(int, int, out Span{byte})"/> without the zero-fill. The caller must write

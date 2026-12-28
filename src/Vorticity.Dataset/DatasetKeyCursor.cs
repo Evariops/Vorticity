@@ -4,6 +4,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Expressions;
 using Vorticity.Keys;
+using Vorticity.RowEncoding;
+using Vorticity.Scanning;
 
 namespace Vorticity.Dataset;
 
@@ -15,9 +17,11 @@ namespace Vorticity.Dataset;
 /// <remarks>
 /// <para>
 /// On the sort key an object's cursor opens only once it could hold the next key. Walking
-/// up, its tree key is an exact lower bound on its keys. Walking down, the levels above 0 are
-/// key-disjoint, so the tree key of the next object of its level is a strict upper bound on them;
-/// level 0's objects, and a late level's, which nothing bounds from above, open at the seek. On any other column every
+/// up, its tree key is an exact lower bound on its keys. Walking down, its entry bounds them from above, by the last key
+/// it states or the greatest value its statistics give a number (<see cref="LastOf"/>); the levels above 0 are key-disjoint,
+/// so the tree key of the next object of its level is a strict upper bound on them besides; an object nothing bounds opens
+/// at the seek. A seek past an object's last key leaves it closed, a rank below one counts its rows, and the objects a walk
+/// is sure to open are opened side by side (<see cref="OpenTogetherAsync"/>). On any other column every
 /// object's cursor opens at the first seek. The heap is a min-heap walking up and a max-heap
 /// walking down, and a step against its direction re-seeks every object at the current entry, as
 /// the core's merge of runs does: the entries are ordered by key, then by the dataset's row, so the
@@ -61,6 +65,20 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
 
     // The top's key, row-encoded, which the bounds of the objects still waiting are compared with.
     private byte[] _topKey = [];
+
+    // The key the walk was sought at, row-encoded; null for a walk from an end.
+    private byte[]? _sought;
+
+    // Walking down, the objects taken from their levels and not opened, by their last key, the greatest last: one opens once
+    // the walk's next key may lie at or below it. Walking up, the objects taken to be opened together.
+    private readonly List<Slot> _taken = [];
+
+    // The bound the objects taken together reach up to, kept from one taking to the next.
+    private byte[] _reach = [];
+    private int _reachLength;
+
+    // The objects the key ranked last cut.
+    private readonly List<Slot> _cut = [];
 
     // How the walk positions an object it opens: on its first or last entry, or relative to the
     // target, the objects before the pivot by one operator and the others by another. The pivot is
@@ -136,13 +154,26 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
         Target,
     }
 
+    /// <summary>What the walk does with an object once its cursor is open (<see cref="OpenAsync(List{Slot}, Then, FilterLiteral, CancellationToken)"/>).</summary>
+    private enum Then : byte
+    {
+        /// <summary>Nothing more.</summary>
+        Nothing,
+
+        /// <summary>Positions it as the walk's anchor says.</summary>
+        Position,
+
+        /// <summary>Counts its entries before a key, into <see cref="Slot.Cut"/>.</summary>
+        Rank,
+    }
+
     /// <summary>
     /// How many objects' cursors the walk has opened. A seek on the sort key opens at most
     /// level 0's objects and one per level above it; a walk opens the rest as it reaches them.
     /// </summary>
     public int Cursors => Volatile.Read(ref _cursors);
 
-    // Counted as each object's cursor opens, the walk opening several at once (OpenAllAsync).
+    // Counted as each object's cursor opens, the walk opening several at once (OpenAsync).
     private int _cursors;
 
     /// <summary>Whether the cursor is positioned on an entry.</summary>
@@ -397,7 +428,8 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
     /// </summary>
     /// <remarks>
     /// On the sort key the objects take part in the order of their bounds, until they hold
-    /// more entries than the rank; the ones left waiting hold only keys at or above their bounds.
+    /// more entries than the rank, but those whose last key lies below the last one's bound, which hold only entries before
+    /// the rank and count as their rows; the ones left waiting hold only keys at or above their bounds.
     /// Once the entry is found, the waiting objects whose bounds are at or below its key take part
     /// and the selection runs again, which can only find a smaller key, so none is left that could
     /// come before it. An object whose keys all come after the entry is not opened, as a walk
@@ -408,8 +440,51 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         await BeginAsync(1, Anchor.First, null, inclusive: true, cancellationToken).ConfigureAwait(false);
+
+        // The objects taken in the order of their bounds until their rows pass the rank: fewer entries than the rank asks for
+        // lie below the last one's bound, so the entry lies at or past it, and an object whose last key is below it holds
+        // only entries before the rank, counted by its rows and left closed.
+        long rows = 0;
+        while ((rows <= rank || !_bounded) && Waiting() is { } level)
+        {
+            if (_bounded)
+            {
+                Reach(Bound(level));
+            }
+
+            Slot slot = await level.TakeNextAsync(cancellationToken).ConfigureAwait(false);
+            rows += slot.Entry.Rows;
+            _taken.Add(slot);
+        }
+
+        long below = 0;
+        int joining = 0;
+        for (int i = 0; i < _taken.Count; i++)
+        {
+            Slot slot = _taken[i];
+            if (_bounded && CountsBelow(slot, Reached))
+            {
+                below += slot.Entry.Rows;
+            }
+            else
+            {
+                _taken[joining++] = slot;
+            }
+        }
+
+        _taken.RemoveRange(joining, _taken.Count - joining);
+        await OpenAsync(_taken, Then.Nothing, default, cancellationToken).ConfigureAwait(false);
+        rank -= below;
         long held = 0;
-        for (LevelWalk? level = Waiting(); level is not null && (held <= rank || !_bounded); level = Waiting())
+        foreach (Slot slot in _taken)
+        {
+            slot.Walked = true;
+            slot.Count = slot.Cursor?.EntryCount ?? 0;
+            held += slot.Count;
+        }
+
+        _taken.Clear();
+        for (LevelWalk? level = Waiting(); level is not null && held <= rank; level = Waiting())
         {
             held += await JoinAsync(level, cancellationToken).ConfigureAwait(false);
         }
@@ -695,20 +770,28 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
     }
 
     /// <summary>
-    /// How many entries across the objects have a key below <paramref name="key"/>; an object whose
-    /// lower bound is at or above it is counted as none without being opened.
+    /// How many entries across the objects have a key below <paramref name="key"/>. On the sort key only the objects the key
+    /// may cut are opened, side by side: one whose lower bound is at or above it counts none, one whose last key is below it
+    /// its rows, and so do, of a key-disjoint level, the objects before the last whose bound is below it, by their pages' sums.
     /// </summary>
     public async ValueTask<long> RankAsync(FilterLiteral key, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        byte[]? sought = _bounded && !_partitioned ? Encoded(key) : null;
+        byte[]? sought = _bounded ? Encoded(key) : null;
+        _cut.Clear();
         long rank = 0;
         foreach (LevelWalk level in _levels)
         {
             if (await level.RootAsync(cancellationToken).ConfigureAwait(false) is { } root)
             {
-                rank += await RankUnderAsync(root, level.Number, key, sought, cancellationToken).ConfigureAwait(false);
+                rank += await CountUnderAsync(root, level.Disjoint && !_partitioned, sought, cancellationToken).ConfigureAwait(false);
             }
+        }
+
+        await OpenAsync(_cut, Then.Rank, key, cancellationToken).ConfigureAwait(false);
+        foreach (Slot slot in _cut)
+        {
+            rank += slot.Cut;
         }
 
         return rank;
@@ -803,34 +886,110 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
     }
 
     /// <summary>
-    /// The entries below <paramref name="key"/> of every object under <paramref name="page"/> whose
-    /// bound is below <paramref name="sought"/>, all of them when there is none: a level's objects
-    /// come in the order of their bounds, so the first at or past it ends the count.
+    /// The entries below <paramref name="sought"/> that the entries under <paramref name="page"/> count with no object opened,
+    /// the objects the key may cut added to <see cref="_cut"/>: every object when there is no key to seek. A level's
+    /// objects come in the order of their bounds, so the first at or past the key ends the count; in a
+    /// <paramref name="disjoint"/> level those before the last such one hold only smaller keys, whole pages of them.
     /// </summary>
-    private async ValueTask<long> RankUnderAsync(ParsedPage page, int level, FilterLiteral key, byte[]? sought, CancellationToken cancellationToken)
+    private async ValueTask<long> CountUnderAsync(ParsedPage page, bool disjoint, byte[]? sought, CancellationToken cancellationToken)
     {
         Slot?[]? slots = page.IsLeaf ? SlotsOf(page) : null;
-        long rank = 0;
-        for (int i = 0; i < page.Count; i++)
-        {
-            if (sought is not null && VortexDataset.OrderOf(page.MinKey(i)).Span.SequenceCompareTo(sought) >= 0)
-            {
-                break;
-            }
+        int below = sought is null || _partitioned ? page.Count : page.Below(sought, inclusive: false);
 
+        // In a level disjoint by key, only the last of them may hold a key past it.
+        int first = disjoint && sought is not null && EntriesAreRows ? Math.Max(below - 1, 0) : 0;
+        long rank = page.RowsBefore(first);
+        for (int i = first; i < below; i++)
+        {
             if (slots is null)
             {
                 ParsedPage child = await page.ChildAsync(i, _version.Pages, cancellationToken).ConfigureAwait(false);
-                rank += await RankUnderAsync(child, level, key, sought, cancellationToken).ConfigureAwait(false);
+                rank += await CountUnderAsync(child, disjoint, sought, cancellationToken).ConfigureAwait(false);
+                continue;
             }
-            else if (await CursorOfAsync(SlotOf(page, slots, i), cancellationToken).ConfigureAwait(false) is { } cursor)
+
+            Slot slot = SlotOf(page, slots, i);
+            if (sought is not null && _partitioned && BoundOf(slot.TreeKey).Span.SequenceCompareTo(sought) >= 0)
             {
-                rank += await cursor.RankAsync(key, cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+
+            if (sought is not null && CountsBelow(slot, sought))
+            {
+                rank += slot.Entry.Rows;
+            }
+            else
+            {
+                _cut.Add(slot);
             }
         }
 
         return rank;
     }
+
+    /// <summary>
+    /// The values an object's tree key leads with past its partition and before its uid, on which its rows are ordered; empty
+    /// when the partition does not walk.
+    /// </summary>
+    private ReadOnlyMemory<byte> BoundOf(ReadOnlyMemory<byte> treeKey) => PastPartition(VortexDataset.OrderOf(treeKey));
+
+    /// <summary><paramref name="key"/>, a key of the version's tree, past its partition; empty when the partition does not walk.</summary>
+    private ReadOnlyMemory<byte> PastPartition(ReadOnlyMemory<byte> key)
+    {
+        if (!_partitioned)
+        {
+            return key;
+        }
+
+        int length = _version.Schema.Tree!.PrefixLength(key.Span, 1);
+        return length < 0 ? default : key[length..];
+    }
+
+    /// <summary>
+    /// A bound at or above every entry of an object of a walk of the sort key, as the walk's keys are encoded, worked out once
+    /// a walk: the last key its entry states, past the partition, or the greatest value its statistics give the key's one
+    /// column, which bounds a number's keys where the entry states none or a null, its nulls last and no entries. Empty when
+    /// neither says.
+    /// </summary>
+    private ReadOnlyMemory<byte> LastOf(Slot slot)
+    {
+        if (slot.Last is { } known)
+        {
+            return known;
+        }
+
+        ReadOnlyMemory<byte> last = slot.Entry.LastKey.IsEmpty ? default : PastPartition(slot.Entry.LastKey);
+        bool nulls = _key.MayHoldNull;
+        if (!last.IsEmpty)
+        {
+            nulls = _key.MayHoldNull && RowEncoder.ReadFirstValue(last.Span, _key.LeadingType).Kind == FilterLiteralKind.Null;
+        }
+
+        if ((last.IsEmpty || nulls) && !_key.IsComposite)
+        {
+            last = DatasetScanBuilder.HasKeyOrderBounds(_key.LeadingType) && slot.Entry.Summaries.TryGet(_key.LeadingPath, out ColumnSummary column)
+                && column.HasMax && column.Max.Kind != FilterLiteralKind.Null
+                ? _key.Encode([column.Max])
+                : default;
+        }
+
+        slot.Last = last;
+        slot.HoldsNull = nulls;
+        return last;
+    }
+
+    /// <summary>
+    /// Whether an object's entries are its rows but those whose key is null, which come last in it: a composite key's entries
+    /// leave out the tuples a null is in, wherever they lie.
+    /// </summary>
+    private bool EntriesAreRows => !_key.IsComposite || !_key.MayHoldNull;
+
+    /// <summary>
+    /// Whether every entry of an object lies below <paramref name="key"/>, encoded as the walk's keys are and no null, and its
+    /// rows count them, none with a null key among them: such an object is counted without it open.
+    /// </summary>
+    private bool CountsBelow(Slot slot, ReadOnlySpan<byte> key) =>
+        LastOf(slot) is { IsEmpty: false } last && last.Span.SequenceCompareTo(key) < 0 && EntriesAreRows && !slot.HoldsNull;
 
     /// <summary>The walk's state of a leaf's objects: an array made the first time the walk reads the leaf.</summary>
     private Slot?[] SlotsOf(ParsedPage leaf)
@@ -1015,6 +1174,7 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
             sought = Successor(sought);
         }
 
+        _sought = sought;
         foreach (LevelWalk level in _levels)
         {
             if (await level.RootAsync(cancellationToken).ConfigureAwait(false) is not { } root)
@@ -1149,26 +1309,32 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
     {
         if (!_bounded)
         {
-            await OpenAllAsync(cancellationToken).ConfigureAwait(false);
+            await TakeAllAsync(cancellationToken).ConfigureAwait(false);
         }
-
-        while (true)
+        else if (_direction > 0)
         {
-            LevelWalk? level = Waiting();
-            if (level is null || (_bounded && _live > 0 && !MayHoldNext(level)))
+            while (Waiting() is { } level && (_live == 0 || MayHoldNext(level)))
             {
-                break;
+                await TakeUpAsync(level, cancellationToken).ConfigureAwait(false);
+                await OpenTogetherAsync(0, cancellationToken).ConfigureAwait(false);
             }
-
-            Slot slot = _direction > 0
-                ? await level.TakeNextAsync(cancellationToken).ConfigureAwait(false)
-                : await level.TakePreviousAsync(cancellationToken).ConfigureAwait(false);
-            slot.Walked = true;
-            slot.Live = await CursorOfAsync(slot, cancellationToken).ConfigureAwait(false) is { } cursor
-                && await PositionAsync(slot, cursor, cancellationToken).ConfigureAwait(false);
-            if (slot.Live)
+        }
+        else
+        {
+            while (true)
             {
-                Push(slot);
+                while (Waiting() is { } level && MayComeNext(level))
+                {
+                    AddByLast(await level.TakePreviousAsync(cancellationToken).ConfigureAwait(false));
+                }
+
+                int first = FirstToOpen();
+                if (first == _taken.Count)
+                {
+                    break;
+                }
+
+                await OpenTogetherAsync(first, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -1178,54 +1344,188 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
         }
     }
 
-    /// <summary>The objects a walk the tree's key does not bound opens at once, the most.</summary>
-    private const int OpenFanOut = 16;
+    /// <summary>
+    /// Takes the next object of <paramref name="level"/>, which the walk up opens, and with it those it is sure to open after,
+    /// whatever the keys they hold: every one whose bound is at or below the key sought, which the walk's next key is at or
+    /// past, or at the first one's own bound. One whose last key is below the key sought holds nothing the walk wants, and is
+    /// passed over.
+    /// </summary>
+    private async ValueTask TakeUpAsync(LevelWalk level, CancellationToken cancellationToken)
+    {
+        Reach(_anchor == Anchor.Target && _sought is { } sought && Bound(level).SequenceCompareTo(sought) <= 0 ? sought : Bound(level));
+        for (LevelWalk? next = level; next is not null && Bound(next).SequenceCompareTo(Reached) <= 0; next = Waiting())
+        {
+            Slot slot = await next.TakeNextAsync(cancellationToken).ConfigureAwait(false);
+            if (_anchor != Anchor.Target || slot == _pivot || _sought is not { } key || LastOf(slot) is not { IsEmpty: false } last
+                || last.Span.SequenceCompareTo(key) >= 0)
+            {
+                _taken.Add(slot);
+            }
+        }
+    }
+
+    /// <summary>The bound <see cref="Reach"/> kept.</summary>
+    private ReadOnlySpan<byte> Reached => _reach.AsSpan(0, _reachLength);
+
+    /// <summary>Keeps <paramref name="bound"/>, which its level's walk overwrites as it moves on.</summary>
+    private void Reach(ReadOnlySpan<byte> bound)
+    {
+        if (_reach.Length < bound.Length)
+        {
+            _reach = new byte[bound.Length];
+        }
+
+        bound.CopyTo(_reach);
+        _reachLength = bound.Length;
+    }
+
+    /// <summary>
+    /// Walking down, whether the next object of <paramref name="level"/> may hold a greater key than those opened or taken so
+    /// far: nothing bounds it but its own entry, or its limit lies above the greatest last key among those taken and the
+    /// largest open key.
+    /// </summary>
+    private bool MayComeNext(LevelWalk level) =>
+        !HasLimit(level)
+        || ((_taken.Count == 0 || (LastOf(_taken[^1]) is { IsEmpty: false } last && Bound(level).SequenceCompareTo(last.Span) > 0))
+            && (_live == 0 || MayHoldNext(level)));
+
+    /// <summary>Puts an object among those taken walking down, by its last key, the greatest last; one that says none past them all.</summary>
+    private void AddByLast(Slot slot)
+    {
+        ReadOnlyMemory<byte> last = LastOf(slot);
+        int low = 0;
+        int high = _taken.Count;
+        while (low < high)
+        {
+            int middle = (int)((uint)(low + high) >> 1);
+            ReadOnlyMemory<byte> other = LastOf(_taken[middle]);
+            if (other.IsEmpty || (!last.IsEmpty && other.Span.SequenceCompareTo(last.Span) > 0))
+            {
+                high = middle;
+            }
+            else
+            {
+                low = middle + 1;
+            }
+        }
+
+        _taken.Insert(low, slot);
+    }
+
+    /// <summary>
+    /// The first of the objects taken walking down that the walk opens now, those after it with it; their count for none. The
+    /// greatest last key opens once it is at or above the walk's largest key, and with it those the walk is sure to open after:
+    /// those that say no last key, at or above the key sought, which the walk's next key is at or below, or at the same one.
+    /// </summary>
+    private int FirstToOpen()
+    {
+        int first = _taken.Count;
+        if (first == 0)
+        {
+            return first;
+        }
+
+        ReadOnlyMemory<byte> greatest = LastOf(_taken[^1]);
+        if (!greatest.IsEmpty && _live > 0 && greatest.Span.SequenceCompareTo(TopKey()) < 0)
+        {
+            return first;
+        }
+
+        ReadOnlySpan<byte> reach = _anchor == Anchor.Target && _sought is { } sought && (greatest.IsEmpty || greatest.Span.SequenceCompareTo(sought) > 0)
+            ? sought
+            : greatest.Span;
+        while (first > 0 && LastOf(_taken[first - 1]) is var last && (last.IsEmpty || (!reach.IsEmpty && last.Span.SequenceCompareTo(reach) >= 0)))
+        {
+            first--;
+        }
+
+        return first;
+    }
 
     /// <summary>
     /// A walk the tree's key does not bound opens every waiting object before its first key, whichever order it opens them in:
-    /// they are taken from the levels in turn, then leased, opened and positioned <see cref="OpenFanOut"/> at a time, where one
-    /// after another each waited its lease, its open and its seek in turn; pushed in the order they were taken.
+    /// they are taken from the levels in turn, then opened together.
     /// </summary>
-    private async ValueTask OpenAllAsync(CancellationToken cancellationToken)
+    private async ValueTask TakeAllAsync(CancellationToken cancellationToken)
     {
-        List<Slot>? taken = null;
         while (Waiting() is { } level)
         {
-            Slot slot = _direction > 0
+            _taken.Add(_direction > 0
                 ? await level.TakeNextAsync(cancellationToken).ConfigureAwait(false)
-                : await level.TakePreviousAsync(cancellationToken).ConfigureAwait(false);
-            slot.Walked = true;
-            (taken ??= []).Add(slot);
+                : await level.TakePreviousAsync(cancellationToken).ConfigureAwait(false));
         }
 
-        if (taken is null)
+        await OpenTogetherAsync(0, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Opens and positions the objects taken from <paramref name="first"/> on, side by side, where one after another each
+    /// waited its lease, its open and its seek in turn; pushed in the order they were taken, those that hold an entry there.
+    /// </summary>
+    private async ValueTask OpenTogetherAsync(int first, CancellationToken cancellationToken)
+    {
+        if (first == _taken.Count)
         {
             return;
         }
 
-        if (taken.Count == 1)
+        List<Slot> opening = first == 0 ? _taken : _taken.GetRange(first, _taken.Count - first);
+        await OpenAsync(opening, Then.Position, default, cancellationToken).ConfigureAwait(false);
+        foreach (Slot slot in opening)
         {
-            await OpenAsync(taken[0], cancellationToken).ConfigureAwait(false);
-        }
-        else
-        {
-            // The opens wait on the store, OpenFanOut requests out at once, on no lane.
-            await Execution.Waits.ForAsync(taken.Count, OpenFanOut, (i, token) => OpenAsync(taken[i], token), cancellationToken).ConfigureAwait(false);
-        }
-
-        foreach (Slot slot in taken)
-        {
+            slot.Walked = true;
             if (slot.Live)
             {
                 Push(slot);
             }
         }
+
+        _taken.RemoveRange(first, _taken.Count - first);
     }
 
-    /// <summary>An object's cursor opened and positioned as the walk's anchor says, its slot live when it holds an entry there.</summary>
-    private async ValueTask OpenAsync(Slot slot, CancellationToken cancellationToken) =>
-        slot.Live = await CursorOfAsync(slot, cancellationToken).ConfigureAwait(false) is { } cursor
-            && await PositionAsync(slot, cursor, cancellationToken).ConfigureAwait(false);
+    /// <summary>
+    /// The cursor of each of <paramref name="slots"/> opened, and <paramref name="then"/> done with it: one after another while
+    /// what they need is in hand, which takes no task, and side by side from the first that waits.
+    /// </summary>
+    private async ValueTask OpenAsync(List<Slot> slots, Then then, FilterLiteral key, CancellationToken cancellationToken)
+    {
+        for (int i = 0; i < slots.Count; i++)
+        {
+            ValueTask one = OpenAsync(slots[i], then, key, cancellationToken);
+            if (!one.IsCompleted)
+            {
+                await OpenRestAsync(slots, i, one.AsTask(), then, key, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            await one.ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// The slots from <paramref name="first"/> on, whose own open is <paramref name="begun"/>, as many at once as the session
+    /// reads at once: the opens wait on the store, on no lane.
+    /// </summary>
+    private ValueTask OpenRestAsync(List<Slot> slots, int first, Task begun, Then then, FilterLiteral key, CancellationToken cancellationToken) =>
+        Execution.Waits.ForAsync(
+            slots.Count - first,
+            _version.ReadsAtOnce,
+            (i, token) => i == 0 ? new ValueTask(begun) : OpenAsync(slots[first + i], then, key, token),
+            cancellationToken);
+
+    /// <summary>An object's cursor opened, and <paramref name="then"/> done with it: its slot live when it is positioned on an entry.</summary>
+    private async ValueTask OpenAsync(Slot slot, Then then, FilterLiteral key, CancellationToken cancellationToken)
+    {
+        KeyCursor? cursor = await CursorOfAsync(slot, cancellationToken).ConfigureAwait(false);
+        if (then == Then.Position)
+        {
+            slot.Live = cursor is not null && await PositionAsync(slot, cursor, cancellationToken).ConfigureAwait(false);
+        }
+        else if (then == Then.Rank)
+        {
+            slot.Cut = cursor is null ? 0 : await cursor.RankAsync(key, cancellationToken).ConfigureAwait(false);
+        }
+    }
 
     /// <summary>Positions an object's cursor as the walk's anchor says.</summary>
     private ValueTask<bool> PositionAsync(Slot slot, KeyCursor cursor, CancellationToken cancellationToken) => _anchor switch
@@ -1309,22 +1609,24 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
             return true;
         }
 
-        KeyCursor top = _heap[0].Cursor!;
-        ReadOnlySpan<byte> key;
-        if (_key.IsComposite)
-        {
-            key = top.KeyBytes;
-        }
-        else
-        {
-            // The length first: the encoding may replace the buffer with a larger one.
-            int length = _key.EncodeCurrent(top, ref _topKey);
-            key = _topKey.AsSpan(0, length);
-        }
-
+        ReadOnlySpan<byte> key = TopKey();
         return _direction > 0
             ? Bound(level).SequenceCompareTo(key) <= 0
             : key.SequenceCompareTo(Bound(level)) is var order && (order < 0 || (order == 0 && _truncated));
+    }
+
+    /// <summary>The key the heap's top holds, encoded as the bounds are, a single column's into a buffer the walk keeps.</summary>
+    private ReadOnlySpan<byte> TopKey()
+    {
+        KeyCursor top = _heap[0].Cursor!;
+        if (_key.IsComposite)
+        {
+            return top.KeyBytes;
+        }
+
+        // The length first: the encoding may replace the buffer with a larger one.
+        int length = _key.EncodeCurrent(top, ref _topKey);
+        return _topKey.AsSpan(0, length);
     }
 
     /// <summary>
@@ -1349,6 +1651,7 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
 
         _live = 0;
         _current = null;
+        _taken.Clear();
     }
 
     /// <summary>
@@ -1554,6 +1857,12 @@ internal sealed partial class DatasetKeyCursor : IKeyWalker
         internal ObjectLease? Lease { get; set; }
 
         internal KeyCursor? Cursor { get; set; }
+
+        /// <summary>The bound at or above its entries, empty when its entry says none; null before the walk asks.</summary>
+        internal ReadOnlyMemory<byte>? Last { get; set; }
+
+        /// <summary>Whether rows of it may hold a null key, which are no entries: known with <see cref="Last"/>.</summary>
+        internal bool HoldsNull { get; set; }
 
         /// <summary>Its cursor is on an entry of the current walk, and in the heap.</summary>
         internal bool Live { get; set; }
