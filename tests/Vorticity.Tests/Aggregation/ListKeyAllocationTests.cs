@@ -41,9 +41,13 @@ public sealed partial class ListKeyAllocationTests
     /// floor seen and 512 bytes at one lane, rounded up to 512 bytes; and 16 KiB at four, rounded up to 4 KiB, as
     /// GroupAllocationTests sets those of the lanes alone. Measured on 2026-12-02, M4 Pro, five runs of the class.
     /// </summary>
+    /// <remarks>
+    /// The 512 bytes are what the rest of the process allocates beside one query in two, 280 to 560 bytes: all the queries
+    /// measured meet it one time in twenty, so a floor that comes up to its ceiling fails then.
+    /// </remarks>
     private static readonly (string Axis, int Lanes, long Ceiling, Func<VortexFile, Task<long>> Query)[] Axes =
     [
-        ("a stack", 1, 29_696, StacksAsync),
+        ("a stack", 1, 30_208, StacksAsync),
         ("a stack", 4, 225_280, StacksAsync),
         ("a stack and its files", 1, 36_864, PairsAsync),
 
