@@ -96,8 +96,8 @@ internal sealed class ChosenValues<T>(ChosenColumnNode<T> column) : ChosenValues
             // Each value a fetch reads is written, or its group cleared: the values and their flags rented as they
             // are, under the query's memory, and given back once the result is built.
             GiveBack(memory);
-            _values.Grow(length, memory: memory, what: "fetch of the chosen rows");
-            _missing = Blocks.Rent<bool>(memory, length, "fetch of the chosen rows");
+            _values.Grow(length, memory: memory);
+            _missing = Blocks.RentOn<bool>(memory, length);
         }
     }
 
@@ -204,7 +204,7 @@ internal sealed class ChosenRows(VortexType type) : ChosenValues
         if (length > _rows.Length)
         {
             int capacity = Scratch.Capacity(length, _rows.Length);
-            memory?.Hold((capacity - _rows.Length) * (long)sizeof(int), "fetch of the chosen rows");
+            memory?.HoldOn((capacity - _rows.Length) * (long)sizeof(int));
             _rows = new int[capacity];
         }
 
@@ -301,7 +301,7 @@ internal sealed class ChosenRows(VortexType type) : ChosenValues
         long reserved = 2 * _store.CommittedBytes;
         if (reserved > _held)
         {
-            _memory?.Hold(reserved - _held, "fetch of the chosen rows");
+            _memory?.HoldOn(reserved - _held);
             _held = reserved;
         }
     }
@@ -338,7 +338,7 @@ internal static class ChosenFetch
         // reads by are rented under it, and the take reads the sorted positions in place.
         QueryMemory? memory = outcome.Memory;
         long scratch = (long)groups.Length * outcome.Plan.ChosenRows.Length * sizeof(long);
-        memory?.Hold(scratch, "fetch of the chosen rows");
+        memory?.HoldOn(scratch);
         try
         {
             await FetchRowsAsync(outcome, source, spec, metrics, groups, memory, cancellationToken).ConfigureAwait(false);
@@ -368,15 +368,15 @@ internal static class ChosenFetch
         // Each row a group chose, with the choice and the group it serves; a group without a row
         // for a choice has the choice's columns left empty.
         int entries = groups.Length * choices.Length;
-        Block<long> positions = Blocks.Rent<long>(memory, entries, "fetch of the chosen rows");
+        Block<long> positions = Blocks.RentOn<long>(memory, entries);
         Block<long> owners = default;
         Block<int> rowOf = default;
         Block<int> groupOf = default;
         try
         {
-            owners = Blocks.Rent<long>(memory, entries, "fetch of the chosen rows");
-            rowOf = Blocks.Rent<int>(memory, entries, "fetch of the chosen rows");
-            groupOf = Blocks.Rent<int>(memory, entries, "fetch of the chosen rows");
+            owners = Blocks.RentOn<long>(memory, entries);
+            rowOf = Blocks.RentOn<int>(memory, entries);
+            groupOf = Blocks.RentOn<int>(memory, entries);
             await ReadChosenAsync(outcome, source, spec, metrics, groups, chosen, choices, positions, owners, rowOf, groupOf, memory, cancellationToken)
                 .ConfigureAwait(false);
         }
@@ -541,8 +541,8 @@ internal static class ChosenFetch
 
         Block<long> fromPositions = positions;
         Block<long> fromOwners = owners;
-        Block<long> intoPositions = Blocks.Rent<long>(memory, count, "fetch of the chosen rows");
-        Block<long> intoOwners = Blocks.Rent<long>(memory, count, "fetch of the chosen rows");
+        Block<long> intoPositions = Blocks.RentOn<long>(memory, count);
+        Block<long> intoOwners = Blocks.RentOn<long>(memory, count);
         Block<int> starts = Blocks.Rent<int>(1 << DigitBits);
         try
         {

@@ -777,7 +777,7 @@ internal sealed class PrefixQuery : ResultQuery
     private int Keep(PrefixTable table, QueryMemory memory, MemoryAccount account, ref Block<int> kept, CancellationToken cancellationToken)
     {
         int groups = table.Count;
-        kept = Blocks.Rent<int>(memory, groups, "prefix groups");
+        kept = Blocks.RentOn<int>(memory, groups);
         if (_filter is null)
         {
             for (int g = 0; g < groups; g++)
@@ -852,9 +852,8 @@ internal sealed class PrefixQuery : ResultQuery
         PathOrder order = new PathOrder(table, lists);
         try
         {
-            // Within the try: when the budget refuses the second, the first goes back with the refusal.
-            values = Blocks.Rent<long>(memory, table.Count, "order of prefix groups");
-            depths = Blocks.Rent<int>(memory, table.Count, "order of prefix groups");
+            values = Blocks.RentOn<long>(memory, table.Count);
+            depths = Blocks.RentOn<int>(memory, table.Count);
 
             // Each node's depth, a parent made before its children in every table, merged ones too.
             depths[0] = 0;

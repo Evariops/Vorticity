@@ -418,7 +418,7 @@ internal sealed class EstimateRun
         {
             long added = _newSums;
             _newSums = 0;
-            _memory.Hold(added, "sums of an estimate's groups by stratum");
+            _memory.HoldOn(added);
             _sumsBytes += added;
         }
 
@@ -533,7 +533,7 @@ internal sealed class EstimateRun
         // The totals and the groups' places in the scaled states live while the tier is made, held for it and let go after:
         // two doubles a group, four a measure, and a place.
         long totalsBytes = ((long)groups * sizeof(double) * (2 + (4L * _measures.Length))) + ((long)groups * sizeof(int));
-        _memory.Hold(totalsBytes, "totals of an estimate's groups");
+        _memory.HoldOn(totalsBytes);
         try
         {
             Totals totals = TotalsOf(groups);
@@ -679,7 +679,7 @@ internal sealed class EstimateRun
             }
 
             // Kept by the estimate, which its caller reads: held until the run's memory is given back.
-            _memory.Hold((long)groups * sizeof(double), "margins of an estimate");
+            _memory.HoldOn((long)groups * sizeof(double));
             double[] margin = new double[groups];
             if (totals is not null)
             {
@@ -698,7 +698,7 @@ internal sealed class EstimateRun
     /// <summary>The groups <c>0</c> to <paramref name="groups"/> − 1, in order: the estimate's, which its caller reads, held until the run's memory is given back.</summary>
     private Block<int> Order(int groups)
     {
-        _memory.Hold((long)groups * sizeof(int), "order of an estimate's groups");
+        _memory.HoldOn((long)groups * sizeof(int));
         Block<int> order = Blocks.Allocate<int>(groups);
         for (int g = 0; g < groups; g++)
         {

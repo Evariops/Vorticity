@@ -469,7 +469,7 @@ internal sealed class UnionScanSource : ScanSource, IRowsCapability, IStatistics
                 }
                 else
                 {
-                    spec.Memory?.Hold((long)(last - first) * sizeof(long), "a union member's places");
+                    spec.Memory?.HoldOn((long)(last - first) * sizeof(long));
                     long[] moved = new long[last - first];
                     for (int i = 0; i < moved.Length; i++)
                     {
@@ -754,7 +754,7 @@ internal sealed class UnionScanSource : ScanSource, IRowsCapability, IStatistics
 
         // The members' places at their places in the whole: each member's ascend, and the members follow one another. Held in
         // the question's memory, which bounds how many candidates the members may bring.
-        memory.Hold((long)total * sizeof(long), "a union's candidate places");
+        memory.HoldOn((long)total * sizeof(long));
         long[] candidates = new long[total];
         int at = 0;
         for (int m = 0; m < found.Length; m++)
