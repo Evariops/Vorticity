@@ -20,7 +20,7 @@ namespace Vorticity.Tests.Aggregation;
 /// </summary>
 [Collection(nameof(CorePressureCollection))]
 [Trait("Category", "RunsAlone")]
-public sealed partial class GroupSpillTests
+public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shared>
 {
     private const int Rows = 1_200_000;
 
@@ -1150,6 +1150,15 @@ public sealed partial class GroupSpillTests
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     /// <summary>
+    /// Lets go of what the theories shared once the class has run: a gigabyte of rows and answers, which lived for the rest of
+    /// the process, and which the tests that measure its heap counted.
+    /// </summary>
+    public sealed class Shared : IDisposable
+    {
+        public void Dispose() => s_shared.Clear();
+    }
+
+    /// <summary>
     /// The rows, written once for the class: 300 000 names of twelve bytes, 150 000 integer keys, a small
     /// integer, a value of a thousand, texts of seven bytes among 50 000, a price over forty binades,
     /// of both signs, NaN one row in 97, and integers over a span of 10⁶. Then four columns null now and
@@ -1159,9 +1168,7 @@ public sealed partial class GroupSpillTests
     /// </summary>
     private static class Fixture
     {
-        private static readonly Lazy<Task<(string Path, Row[] Rows)>> s_written = new Lazy<Task<(string, Row[])>>(WriteAsync);
-
-        internal static Task<(string Path, Row[] Rows)> Async => s_written.Value;
+        internal static Task<(string Path, Row[] Rows)> Async => SharedAsync("rows", WriteAsync);
 
         private static async Task<(string, Row[])> WriteAsync()
         {

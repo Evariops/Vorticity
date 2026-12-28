@@ -44,6 +44,9 @@ public sealed class HeapAtRestTests
             return;
         }
 
+        // A process where more lives than the test leaves behind is asked for none, whoever holds it.
+        long others = GC.GetTotalMemory(forceFullCollection: true);
+        Assert.True(others <= 256 * Mebibyte, $"{others} bytes live before the test, which the tests before hold");
         Work();
         long held = QueryMemoryBudget.Process.HeapNow().Live;
         Assert.True(held >= 384 * Mebibyte, $"{held} bytes known to live");
