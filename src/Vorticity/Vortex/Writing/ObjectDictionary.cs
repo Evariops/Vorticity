@@ -45,8 +45,9 @@ internal sealed class ObjectDictionary
     private const int InlineBytes = 12;
 
     // The values end to end, in a block of the pool, which never moves: text's bytes, an offset each in `_offsets`; numbers
-    // at `_width`. Held for as long as the dictionary is, whose arena nodes read the block by its address: dropped with the
-    // dictionary, the block goes back to its slab when the collector finalizes it. Its bytes as a span, read once.
+    // at `_width`. Held for as long as the dictionary is, whose arena nodes read the block by its address, and given back by
+    // what made the dictionary (LetGo); with one dropped, the block goes back to its slab when the collector finalizes it.
+    // Its bytes as a span, read once.
     private readonly BlockOwner _block;
     private readonly int _length;
     private ReadOnlySpan<byte> Bytes => _block.WholeSpan[.._length];
@@ -110,6 +111,12 @@ internal sealed class ObjectDictionary
     internal static bool Holds(DType type) =>
         type.Kind is DTypeKind.Utf8 or DTypeKind.Binary
         || (type.Kind == DTypeKind.Primitive && type.PType is PType.I32 or PType.U32 or PType.I64 or PType.U64);
+
+    /// <summary>
+    /// Gives the values' block back to the pool, once, by what made the dictionary, nothing reading its values any more: its
+    /// count and its codes' type stay.
+    /// </summary>
+    internal void LetGo() => _block.Release();
 
     /// <summary>The bytes of the value of <paramref name="code"/>.</summary>
     internal ReadOnlySpan<byte> Value(int code) =>

@@ -62,6 +62,9 @@ public sealed class DatasetWriter
     private ObjectOutput? _direct;
     private SortedRows? _sorted;
 
+    // The dictionaries the object being written has columns written against, given back once it ends.
+    private readonly List<ObjectDictionary> _declared = [];
+
     // The rows of the builders, and the arenas a batch is laid out and cut in.
     private StructStore? _intake;
     private ColumnsBuilder? _builder;
@@ -904,6 +907,13 @@ public sealed class DatasetWriter
             keys?.Dispose();
             Blocks.Return(_account, order);
 
+            // The object's writer ended, or given up: it wrote what it reads of them.
+            foreach (ObjectDictionary dictionary in _declared)
+            {
+                dictionary.LetGo();
+            }
+
+            _declared.Clear();
             arena.ResetKeepingBlocks();
         }
 
@@ -930,7 +940,15 @@ public sealed class DatasetWriter
             int column = node.GetFieldIndex(field);
             if (ObjectDictionary.Of(arena, column) is { } dictionary)
             {
-                writer.TryDeclareDictionary(field, dictionary, rows, RowBytes(arena, column, type, rows), sorted: field == _schema.SortedColumn);
+                // Its writer reads it until the object ends; one it refuses, as it does most of a column of many values, no one.
+                if (writer.TryDeclareDictionary(field, dictionary, rows, RowBytes(arena, column, type, rows), sorted: field == _schema.SortedColumn))
+                {
+                    _declared.Add(dictionary);
+                }
+                else
+                {
+                    dictionary.LetGo();
+                }
             }
         }
     }

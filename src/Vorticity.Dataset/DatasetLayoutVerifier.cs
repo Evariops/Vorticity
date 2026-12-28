@@ -267,10 +267,17 @@ internal static class DatasetLayoutVerifier
             ObjectDictionary?[] dictionaries = await dataset.DictionariesAsync(entry, contents, cancellationToken).ConfigureAwait(false);
             for (int field = 0; field < dictionaries.Length; field++)
             {
-                if (dictionaries[field] is { } dictionary && !Ordered(dictionary))
+                if (dictionaries[field] is not { } dictionary)
+                {
+                    continue;
+                }
+
+                if (!Ordered(dictionary))
                 {
                     problems.Add(Invariant($"'{entry.Key}': the values of column {field}'s object dictionary are not in their type's order (I7)"));
                 }
+
+                dictionary.LetGo();
             }
         }
 
