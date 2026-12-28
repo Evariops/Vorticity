@@ -717,6 +717,50 @@ public sealed partial class QueryMemoryTests
         }
     }
 
+    /// <summary>
+    /// Lanes that each number the key's whole span are merged a run of it at a time, and the workers build every run ahead
+    /// of a reader that stopped at the first group, then let the lanes' tables go: the batches still to read count until
+    /// they are read, the eight bytes of a count each.
+    /// </summary>
+    [Fact]
+    public async Task TheBatchesBuiltAheadOfTheReaderCountUntilTheyAreRead()
+    {
+        const int Met = 200_000;
+        string path = await WriteAsync(row => (int)(row * 7_919L % Met), 4 * Met);
+        try
+        {
+            QueryMemoryBudget budget = new QueryMemoryBudget(1L << 30);
+            await using VortexSession session = VortexSession.Create(options =>
+            {
+                options.MaxDegreeOfParallelism = 4;
+                options.MemoryBudget = budget;
+            });
+
+            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+            Aggregation<long> counts = file.Scan<Row>().GroupBy(r => r.Key).Select(g => g.Count());
+            await using ValueEnumerator<long> read = counts.GetAsyncEnumerator(Ct);
+            Assert.True(await read.MoveNextAsync());
+
+            // Under a lane's table, a count and a bit for each value: the tables are gone, and the batches alone are left.
+            Assert.True(await Eventually.HoldsAsync(() => budget.ReservedBytes <= Met * (long)sizeof(long), Ct));
+            long waiting = budget.ReservedBytes;
+            Assert.True(waiting >= (Met - (1 << 16)) * (long)sizeof(long), $"{waiting:N0} bytes reserved");
+
+            int groups = 1;
+            while (await read.MoveNextAsync())
+            {
+                groups++;
+            }
+
+            Assert.Equal(Met, groups);
+            Assert.Equal(0, budget.ReservedBytes);
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
     [Fact]
     public async Task SessionsThatShareABudgetShareItsCeiling()
     {
@@ -778,14 +822,16 @@ public sealed partial class QueryMemoryTests
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
-    private static async Task<string> WriteAsync()
+    /// <summary>Every key once in the first rows, then keys at random among them.</summary>
+    private static Task<string> WriteAsync() =>
+        WriteAsync(row => row < Keys ? row : (int)(((ulong)row * 0x9E37_79B9_7F4A_7C15UL >> 24) % Keys), Rows);
+
+    private static async Task<string> WriteAsync(Func<int, int> keyOf, int count)
     {
-        Row[] rows = new Row[Rows];
-        for (int row = 0; row < Rows; row++)
+        Row[] rows = new Row[count];
+        for (int row = 0; row < count; row++)
         {
-            // Every key once in the first rows, then keys at random among them.
-            int key = row < Keys ? row : (int)(((ulong)row * 0x9E37_79B9_7F4A_7C15UL >> 24) % Keys);
-            rows[row] = new Row(key, row % 100);
+            rows[row] = new Row(keyOf(row), row % 100);
         }
 
         string directory = Path.Combine(AppContext.BaseDirectory, "query-memory");

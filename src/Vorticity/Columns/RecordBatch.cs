@@ -23,10 +23,10 @@ namespace Vorticity;
 /// thread-safe; it may be handed to another thread, a channel for instance, and disposed there.
 /// </para>
 /// <para>
-/// A batch never disposed keeps its buffers for as long as something references it; they are
-/// managed arrays, which the collector then takes rather than the pool getting them back. Nothing
-/// counts the buffers of the batches a caller owns, and the library asks no collection for them:
-/// dispose each batch once it is read.
+/// A batch never disposed keeps its buffers for as long as something references it, and a span read
+/// from it is no reference: once the collector has found the batch unreachable, its buffers hold
+/// other values, which a span still read would show. Nothing counts the buffers of the batches a
+/// caller owns, and the library asks no collection for them: dispose each batch once it is read.
 /// </para>
 /// </remarks>
 public sealed class RecordBatch : IDisposable

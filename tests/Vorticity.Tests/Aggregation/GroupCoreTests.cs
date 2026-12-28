@@ -360,9 +360,10 @@ public sealed partial class GroupCoreTests
     [Fact]
     public async Task ASlowedHolderLeavesNoBatchBehind()
     {
-        // A holder keeps every part's lock while the lanes deposit past it, as a burst that holds its part a long while
+        // A holder keeps half the parts' locks while the lanes deposit past it, as a burst that holds its part a long while
         // does: their bursts find the lock taken, their batches wait on the stacks, and once it lets go every batch is
-        // applied once, by a burst or at the end.
+        // applied once, by a burst or at the end. By the end alone when the holder wakes after the lanes' last deposit,
+        // so the bursts counted are those of the parts it leaves free.
         Row[] rows = Rows_(20_000);
         string path = await WriteAsync(rows);
         try
@@ -419,6 +420,9 @@ public sealed partial class GroupCoreTests
             {
                 await foreach (KeyStats _ in slowed.As<KeyStats>().ToRecordsAsync(cancel.Token))
                 {
+                    // The lanes outran a holder slow to wake: the query is cancelled as its groups are read.
+                    cancel.Token.WaitHandle.WaitOne();
+                    cancel.Token.ThrowIfCancellationRequested();
                 }
             });
             Assert.True(held.Reached, $"the lanes deposited {held.Deposited} entries past the held parts");
@@ -434,7 +438,7 @@ public sealed partial class GroupCoreTests
     private const long PastHeld = 256;
 
     /// <summary>
-    /// Holds every part of a core from a thread of its own, from the core's making until the lanes deposited
+    /// Holds half the parts of a core from a thread of its own, from the core's making until the lanes deposited
     /// <paramref name="entries"/> entries past it, then runs <paramref name="whileHeld"/>, if any, and lets go.
     /// </summary>
     private sealed class PartsHeld(long entries, Action? whileHeld = null) : IDisposable
@@ -449,7 +453,7 @@ public sealed partial class GroupCoreTests
         /// <summary>The entries on the parts' stacks when the holder let go.</summary>
         internal long Deposited { get; private set; }
 
-        /// <summary>Takes every part's lock before the making lane deposits anything; the query's first core alone.</summary>
+        /// <summary>Takes half the parts' locks before the making lane deposits anything; the query's first core alone.</summary>
         internal void Hold(GroupCore core)
         {
             if (_holder is not null)
@@ -457,7 +461,7 @@ public sealed partial class GroupCoreTests
                 return;
             }
 
-            _parts = core.Parts;
+            _parts = core.Parts[(core.Parts.Length / 2)..];
             _holder = new Thread(Run) { IsBackground = true, Name = "parts held" };
             _holder.Start();
             _taken.Wait();

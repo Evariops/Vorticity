@@ -613,7 +613,9 @@ internal sealed class MergedParts : ResultParts
     /// <summary>
     /// The part merged, then built into its batches and let go; the lanes' tables once the last part is
     /// merged. What its table held of the query's memory stays held until the reader is done with its
-    /// batches, which the library's pool holds outside any query's count.
+    /// batches, which the library's pool holds outside any query's count. A run of a span had no table of its own: its
+    /// batches are held for themselves, or the workers ahead of a slow reader would build the last, let the lanes' tables
+    /// go, and leave the result still to read counted nowhere.
     /// </summary>
     private async ValueTask<Built> BuildAsync(int part, CancellationToken cancellationToken)
     {
@@ -643,6 +645,11 @@ internal sealed class MergedParts : ResultParts
             AggregationOutcome outcome = new AggregationOutcome(_plan, slots, keys, AggregationEngine.Shuffled(order, count), count) { Memory = _memory };
             built.Result = await _builder.BuildAsync(outcome, cancellationToken).ConfigureAwait(false);
             Blocks.Return(order);
+            if (reserved == 0)
+            {
+                HoldBatches(built);
+            }
+
             return built;
         }
         catch
@@ -656,7 +663,22 @@ internal sealed class MergedParts : ResultParts
         }
     }
 
-    /// <summary>What a part's table held of the query's memory given back, once: its batches delivered or let go.</summary>
+    /// <summary>
+    /// The bytes of a part's batches held until they are delivered or let go. They are written already, beside tables the
+    /// query is about to give back: a budget that does not grant them leaves them uncounted rather than fail the query.
+    /// </summary>
+    private void HoldBatches(Built built)
+    {
+        long bytes = built.Result.Commit();
+        if (bytes > 0 && _memory.TryGrow(bytes))
+        {
+            _memory.Measure(bytes);
+            built.Measured = bytes;
+            built.Reserved = bytes;
+        }
+    }
+
+    /// <summary>What a part's table, or its batches, held of the query's memory given back, once: its batches delivered or let go.</summary>
     private void GiveBack(Built? built)
     {
         if (built is null || Interlocked.Exchange(ref built.Reserved, 0) is not (> 0 and long reserved))
@@ -673,7 +695,7 @@ internal sealed class MergedParts : ResultParts
     {
         internal long Reserved = reserved;
 
-        internal long Measured { get; } = measured;
+        internal long Measured { get; set; } = measured;
 
         internal PartResult Result { get; set; } = null!;
     }
