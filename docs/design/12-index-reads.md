@@ -202,7 +202,8 @@ These return the smallest and largest non-null value of a column among the scan'
 filter's IEEE order, so a NaN is never an extreme, as in the statistics. They try, in order, the file
 statistic when the scan covers the whole file and the statistic is `Exact`, then the zone maps, where
 an `Exact` bound answers a split and an `Inexact` one is a candidate decoded best bound first (usually
-just once), and otherwise a decode of the live blocks with a running extreme, one split at a time.
+just once), and otherwise a decode of the live blocks with a running extreme, one split at a time. A
+text column in a dictionary is not decoded for it: each value the rows name is compared once.
 
 ### 4.4 Distinct keys
 
