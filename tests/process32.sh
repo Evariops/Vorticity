@@ -40,6 +40,7 @@ large=(
   Dataset.DatasetGranuleReadsTests
   Dataset.JobReserveTests
   Dataset.JobScratchTests
+  Dataset.SpanReaderTests
   Types.Variants.ShreddedVariantBlockTests
 )
 engine=(Aggregation)
