@@ -261,6 +261,8 @@ internal static class LayoutParser
             return;
         }
 
+        bool beneath = b.BeneathNullableStruct;
+        b.BeneathNullableStruct = beneath || nullable;
         for (int i = 0; i < wireChildren; i++)
         {
             LayoutView child = view.GetChild(i);
@@ -268,6 +270,8 @@ internal static class LayoutParser
             b.ChildIndices[record.ChildStart + i] = childIndex;
             CheckFieldRows(nullable, i, validityChildren, b.Records[childIndex].RowCount, record.RowCount);
         }
+
+        b.BeneathNullableStruct = beneath;
     }
 
     /// <summary>
@@ -277,6 +281,7 @@ internal static class LayoutParser
     internal static void ParseColumn(LayoutTree.Builder b, in LayoutView root, DType rootType, int slot)
     {
         LayoutView child = root.GetChild(slot);
+        b.BeneathNullableStruct = rootType.IsNullable;
         ParseNode(b, in child, FieldType(b, rootType, rootType.IsNullable, slot), depth: 2);
     }
 
@@ -501,8 +506,11 @@ internal static class LayoutParser
         }
 
         // zone_len == 0 means "no zone map": the reader behaves as the data child
-        // (ZonedLayout::zoned_reader). An unresolvable aggregate disables pruning the same way.
-        bool pruning = derived && zoned.ZoneLength > 0;
+        // (ZonedLayout::zoned_reader). An unresolvable aggregate disables pruning the same way, and so do the
+        // statistics of a field beneath a nullable struct that describe what is stored in the struct's absent
+        // rows: a filter reads null there, so a zone they call free of nulls holds some, and a bound of theirs
+        // may be a value no row has. Vortex 0.86.1 writes such maps, and 0.99.0 ones a filter can use.
+        bool pruning = derived && zoned.ZoneLength > 0 && (zoned.LogicalStats || !b.BeneathNullableStruct);
         record.ZoneMapIndex = b.AddZoneMap(
             new ZoneMap(pruning, derived ? zoneCount : 0, zoned.ZoneLength, null, aggregateStart, aggregateCount));
     }

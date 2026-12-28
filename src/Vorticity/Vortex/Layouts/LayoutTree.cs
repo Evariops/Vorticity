@@ -521,6 +521,7 @@ internal sealed class LayoutTree
             ZoneAggregateCount = 0;
             DefersColumns = false;
             DeferredColumns = false;
+            BeneathNullableStruct = false;
             Shared = null;
             File = null;
             DetachedEncodingIds = null;
@@ -592,6 +593,9 @@ internal sealed class LayoutTree
 
         /// <summary>Whether the root left its children to be parsed as columns: the parse's tree carries them.</summary>
         internal bool DeferredColumns { get; set; }
+
+        /// <summary>Whether the node being parsed lies beneath a nullable struct, whose absent rows still store a value of it.</summary>
+        internal bool BeneathNullableStruct { get; set; }
 
         internal string[]? DetachedEncodingIds { get; private set; }
 

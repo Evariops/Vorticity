@@ -12,7 +12,8 @@ namespace Vorticity.Layouts;
 /// <para>
 /// <see cref="IsPruningAvailable"/> tells a caller whether the map is usable for pruning at all. It
 /// is <see langword="false"/> when <see cref="ZoneLength"/> is zero, when an aggregate id is one
-/// this build does not know, or when the layout is the legacy <c>vortex.stats</c>, whose metadata
+/// this build does not know, when the map lies beneath a nullable struct and describes what the
+/// struct's absent rows store, or when the layout is the legacy <c>vortex.stats</c>, whose metadata
 /// is only parsed best-effort.
 /// </para>
 /// <para>

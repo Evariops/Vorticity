@@ -35,6 +35,21 @@ The converse, pruning too little, only costs time. That asymmetry is what makes 
 testable: every filter test runs with pruning and indexes on and off, and the row sets must be equal,
 including over deliberately loose but legal `Inexact` statistics.
 
+### The values a zone map describes
+
+A field beneath a nullable struct stores some value in the rows the struct is absent from, and a filter
+reads null there. The two readings give two sets of statistics, and a filter may use only its own:
+
+| Written by | Zone maps beneath a nullable struct | `logical_stats` |
+|---|---|---|
+| Vortex 0.86.1 | of the stored values: a null count of 0 over absent rows | not written |
+| Vortex 0.90 to 0.95 | none | not written |
+| Vortex 0.99 | of the values read, absent rows counted as null | `true` |
+
+So a map beneath a nullable struct prunes when its metadata says `logical_stats`, and is left unread
+otherwise. Used as they were, the maps of 0.86.1 had `b.d.e IS NULL` find 0 rows of the 170 it has.
+A field with no nullable struct above it has one reading, and its map prunes either way.
+
 ## 2. NaN
 
 The reference computes `min` and `max` with `NumericalAggregateOpts::skip_nans()`
