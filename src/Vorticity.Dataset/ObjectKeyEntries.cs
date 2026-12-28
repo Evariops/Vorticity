@@ -32,11 +32,16 @@ internal sealed class ObjectKeyEntries : ISortedEntries
     private readonly int _granuleRows;
     private readonly long _rows;
 
-    // The granule loaded: its first row, its rows, their tuples end to end and where each ends.
+    // The granules loaded, one or those a walk comes to next: their first row, their rows, their tuples end to end and where
+    // each ends.
     private long _loadedStart = -1;
     private int _loadedRows;
     private byte[] _keys = [];
     private int[] _ends = [];
+
+    // The walk under way: the way its last load went, 0 for one that was no step, and the granules loaded for it.
+    private int _way;
+    private long _walked;
 
     /// <summary>
     /// The entries of <paramref name="file"/>, whose rows are in the order of the tuple of <paramref name="paths"/>, as the
@@ -175,7 +180,7 @@ internal sealed class ObjectKeyEntries : ISortedEntries
         }
 
         await LoadAsync(granule, cancellationToken).ConfigureAwait(false);
-        int order = Loaded(0).SequenceCompareTo(key);
+        int order = Loaded((int)((granule * (long)_granuleRows) - _loadedStart)).SequenceCompareTo(key);
         return strict ? order > 0 : order >= 0;
     }
 
@@ -217,17 +222,39 @@ internal sealed class ObjectKeyEntries : ISortedEntries
 
     private ReadOnlySpan<byte> Loaded(int at) => _keys.AsSpan(at == 0 ? 0 : _ends[at - 1], _ends[at] - (at == 0 ? 0 : _ends[at - 1]));
 
-    /// <summary>Reads granule <paramref name="granule"/>'s tuples, by its rows alone, unless it is loaded.</summary>
+    /// <summary>
+    /// Reads granule <paramref name="granule"/>'s tuples, by its rows alone, unless it is loaded; and, where a read is a round
+    /// trip, with it those a walk that goes on from the granules loaded comes to next: as many as it has loaded, so that it
+    /// waits for a number of reads that grows with the logarithm of its length, and one that stops has read no more than
+    /// twice what it walked.
+    /// </summary>
     private async ValueTask LoadAsync(long granule, CancellationToken cancellationToken)
     {
         long start = granule * _granuleRows;
-        if (start == _loadedStart)
+        long end = Math.Min(start + _granuleRows, _rows);
+        if (_loadedStart >= 0 && start >= _loadedStart && start < _loadedStart + _loadedRows)
         {
             return;
         }
 
-        long end = Math.Min(start + _granuleRows, _rows);
+        int way = _loadedStart < 0 ? 0 : start == _loadedStart + _loadedRows ? 1 : end == _loadedStart ? -1 : 0;
+        if (way == 0 || (_way != 0 && way != _way))
+        {
+            _walked = 0;
+        }
+
+        _way = way;
+        if (way != 0 && !_file.Source.CostsNoRoundTrip)
+        {
+            // The loaded tuples say what one weighs.
+            long most = KeySource.AheadBytes / Math.Max((long)_ends[_loadedRows - 1] * _granuleRows / _loadedRows, 1);
+            long others = Math.Max(Math.Min(_walked, most) - 1, 0) * _granuleRows;
+            start = way > 0 ? start : Math.Max(start - others, 0);
+            end = way > 0 ? Math.Min(end + others, _rows) : end;
+        }
+
         int rows = (int)(end - start);
+        _walked += (rows + _granuleRows - 1) / _granuleRows;
         if (_ends.Length < rows)
         {
             _ends = new int[Math.Max(rows, _granuleRows)];

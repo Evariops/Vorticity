@@ -448,6 +448,13 @@ internal sealed partial class SortedRunsSource : KeySource
             at = next;
         }
 
+        await HoldAsync(sets, cancellationToken).ConfigureAwait(false);
+        return at;
+    }
+
+    /// <summary>Reads <paramref name="sets"/> together and holds them for the loads of their segments.</summary>
+    private async ValueTask HoldAsync(List<(int Origin, SegmentRequestSet Read)> sets, CancellationToken cancellationToken)
+    {
         int slots = 0;
         foreach ((_, SegmentRequestSet read) in sets)
         {
@@ -457,7 +464,7 @@ internal sealed partial class SortedRunsSource : KeySource
         // A segment alone, its keys and its rows, is read by its own load.
         if (slots <= KeyRunOptions.SortedStride)
         {
-            return at;
+            return;
         }
 
         _prepared = sets;
@@ -471,8 +478,6 @@ internal sealed partial class SortedRunsSource : KeySource
             Forget();
             throw;
         }
-
-        return at;
     }
 
     private async ValueTask ReadAsync(int origin, SegmentRequestSet read, CancellationToken cancellationToken)
@@ -483,8 +488,8 @@ internal sealed partial class SortedRunsSource : KeySource
 
     /// <summary>
     /// Registers, in the set of its origin, the segments of <paramref name="run"/> the two bounds of <paramref name="key"/> lie
-    /// in, past those the keys before it named, and says their bytes: none of a segment held decoded, nor of one whose fence
-    /// tells the bound, its first key past the one sought.
+    /// in, past those the keys before it named, and says their bytes: none of one whose fence tells the bound, its first key
+    /// past the one sought.
     /// </summary>
     private async ValueTask<long> RegisterAsync(
         Run run, LiteralKey key, List<(int Origin, SegmentRequestSet Read)> sets, CancellationToken cancellationToken)
@@ -515,12 +520,22 @@ internal sealed partial class SortedRunsSource : KeySource
 
             run.Named = s;
             run.Edge = fence.Bounds.Max;
-            IndexSegment keys = fence.Regions[0];
-            if ((run.ProbeIndex == s && run.Probe is not null) || _file.RunCache.TryGet(new RunSegmentKey(run.Meta.Origin, keys.Offset), out _))
-            {
-                continue;
-            }
+            bytes += Register(run, fence, sets);
+        }
 
+        return bytes;
+    }
+
+    /// <summary>
+    /// Registers a segment of <paramref name="run"/> in the set of its origin, unless it is held decoded, and says its bytes
+    /// either way: what bounds a read bounds the fences looked at for it.
+    /// </summary>
+    private long Register(Run run, in Fence fence, List<(int Origin, SegmentRequestSet Read)> sets)
+    {
+        IndexSegment keys = fence.Regions[0];
+        IndexSegment rows = fence.Regions[1];
+        if (!Decoded(run, in fence))
+        {
             SegmentRequestSet? read = Prepared(sets, run.Meta.Origin);
             if (read is null)
             {
@@ -528,14 +543,91 @@ internal sealed partial class SortedRunsSource : KeySource
                 sets.Add((run.Meta.Origin, read));
             }
 
-            IndexSegment rows = fence.Regions[1];
             read.Add(SpecOf(keys));
             read.Add(SpecOf(rows));
-            bytes += (long)keys.Length + rows.Length;
         }
 
-        return bytes;
+        return (long)keys.Length + rows.Length;
     }
+
+    /// <summary>Whether a segment of <paramref name="run"/> is held decoded, by the run or by the file's cache.</summary>
+    private bool Decoded(Run run, in Fence fence) =>
+        (run.ProbeIndex == fence.Index && run.Probe is not null)
+        || _file.RunCache.TryGet(new RunSegmentKey(run.Meta.Origin, fence.Regions[0].Offset), out _);
+
+    /// <summary>
+    /// Reads, with the segment <paramref name="next"/> lies in, which <paramref name="run"/> steps into, the segments the walk
+    /// comes to after it, in the order it comes to them: as many bytes as it has read since its seek, so that a walk waits for
+    /// a number of round trips that grows with the logarithm of its length, and one that stops has read no more than twice
+    /// what it walked.
+    /// </summary>
+    /// <remarks>
+    /// A run steps into a segment past the last key of the one before, or the first walking down: the runs' next segments are
+    /// taken by those keys. What the call before read is let go of, its segments all stepped into: they came before this one.
+    /// </remarks>
+    private async ValueTask ReadAheadAsync(Run run, long next, CancellationToken cancellationToken)
+    {
+        if (!(_ahead ??= Prepares))
+        {
+            return;
+        }
+
+        Fence fence = await run.Table.OfPositionAsync(_file.IndexSourceOf(run.Meta), next, cancellationToken).ConfigureAwait(false);
+        if (Decoded(run, in fence) || Prepared(_prepared, run.Meta.Origin)?.IndexOf(fence.Regions[0].Offset, fence.Regions[0].Length) >= 0)
+        {
+            return;
+        }
+
+        Forget();
+        List<(int Origin, SegmentRequestSet Read)> sets = [];
+        long most = Math.Min(Interlocked.Read(ref _walked), AheadBytes);
+        long bytes = Register(run, in fence, sets);
+        if (bytes >= most)
+        {
+            return;
+        }
+
+        bool up = _direction > 0;
+        PriorityQueue<Run, (byte[] Key, long Row)> coming = new PriorityQueue<Run, (byte[] Key, long Row)>(_heapSize, new WalkOrder(_layout, _direction));
+        for (int slot = 0; slot < _heapSize; slot++)
+        {
+            Run walked = _runs[_heap[slot]];
+            Fence last = walked == run
+                ? fence
+                : await walked.Table.OfPositionAsync(_file.IndexSourceOf(walked.Meta), walked.CurrentStart, cancellationToken).ConfigureAwait(false);
+            walked.Named = last.Index;
+            coming.Enqueue(walked, (up ? last.Bounds.Max : last.Bounds.Min, walked.FirstRow));
+        }
+
+        while (bytes < most && coming.TryDequeue(out Run? first, out _))
+        {
+            first.Named += _direction;
+            if (first.Named >= 0 && first.Named < first.Table.SegmentCount)
+            {
+                Fence ahead = await first.Table.GetAsync(_file.IndexSourceOf(first.Meta), first.Named, cancellationToken).ConfigureAwait(false);
+                bytes += Register(first, in ahead, sets);
+                coming.Enqueue(first, (up ? ahead.Bounds.Max : ahead.Bounds.Min, first.FirstRow));
+            }
+        }
+
+        await HoldAsync(sets, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>The order a walk passes entries in: by key, those of one key by the run whose rows come first, or the other way down.</summary>
+    private sealed class WalkOrder(KeyLayout layout, int direction) : IComparer<(byte[] Key, long Row)>
+    {
+        public int Compare((byte[] Key, long Row) left, (byte[] Key, long Row) right)
+        {
+            int order = layout.Compare(left.Key, right.Key);
+            return direction * (order == 0 ? left.Row.CompareTo(right.Row) : order);
+        }
+    }
+
+    /// <summary>Whether a walk reads ahead (<see cref="Prepares"/>), looked at by its first step into a segment.</summary>
+    private bool? _ahead;
+
+    /// <summary>The bytes the walk has read since its seek.</summary>
+    private long _walked;
 
     /// <summary>The first of <paramref name="keys"/> from <paramref name="from"/> on that <paramref name="run"/> reads another segment for.</summary>
     private int NextPast(Run run, ReadOnlySpan<FilterLiteral> keys, int from)
@@ -717,6 +809,7 @@ internal sealed partial class SortedRunsSource : KeySource
             long past = edge;
             if (edge >= 0 && edge < run.Count)
             {
+                await ReadAheadAsync(run, edge, cancellationToken).ConfigureAwait(false);
                 await MoveAsync(run, edge, cancellationToken).ConfigureAwait(false);
                 past = CurrentKey(run).SequenceEqual(KeyAt(keySegment, keyIndex))
                     ? Gallop(run, KeyAt(keySegment, keyIndex), forward)
@@ -1312,6 +1405,7 @@ internal sealed partial class SortedRunsSource : KeySource
 
     private async ValueTask<bool> StepAcrossAsync(Run run, long next, CancellationToken cancellationToken)
     {
+        await ReadAheadAsync(run, next, cancellationToken).ConfigureAwait(false);
         await MoveAsync(run, next, cancellationToken).ConfigureAwait(false);
         SiftDown(0);
         return true;
@@ -1321,6 +1415,7 @@ internal sealed partial class SortedRunsSource : KeySource
     {
         _heapSize = 0;
         _direction = direction;
+        _walked = 0;
     }
 
     /// <summary>
@@ -1556,6 +1651,7 @@ internal sealed partial class SortedRunsSource : KeySource
                 rowSlot = requests.Add(SpecOf(fence.Regions[1]));
             }
 
+            Interlocked.Add(ref _walked, (long)keys.Length + (HasRows ? fence.Regions[1].Length : 0));
             int left = Take(requests, run.Meta.Origin);
             if (left > 0)
             {
