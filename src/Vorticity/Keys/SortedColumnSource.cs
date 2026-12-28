@@ -9,6 +9,7 @@ using Vorticity.Buffers;
 using Vorticity.Compute;
 using Vorticity.Expressions;
 using Vorticity.File;
+using Vorticity.IO;
 using Vorticity.Layouts;
 using Vorticity.Scanning;
 using Vorticity.Types;
@@ -260,6 +261,150 @@ internal sealed class SortedColumnSource : ISortedEntries
         _ownsHeld = false;
     }
 
+    /// <summary>Whether a zone's read is a round trip, which <see cref="PrepareAsync"/> joins.</summary>
+    public bool Prepares => !_file.Source.CostsNoRoundTrip;
+
+    /// <summary>
+    /// Reads together the segments of the zones the bounds of <paramref name="keys"/> lie in, and holds them for the loads of
+    /// those zones, which drop them as they pass.
+    /// </summary>
+    /// <param name="keys">Keys in the entries' order; none to let go of what was read before.</param>
+    /// <param name="budget">The bytes past which no other key is read for.</param>
+    /// <param name="cancellationToken">Cancels the read.</param>
+    /// <returns>How many of the keys, from the first, were read for.</returns>
+    public async ValueTask<int> PrepareAsync(ReadOnlyMemory<FilterLiteral> keys, long budget, CancellationToken cancellationToken)
+    {
+        if (keys.IsEmpty)
+        {
+            // A set the source shares is let go of by the scan it shares it with.
+            if (_ownsHeld)
+            {
+                _held?.Release(long.MaxValue);
+            }
+
+            return 0;
+        }
+
+        if (!Prepares || EntryCount <= 0)
+        {
+            return keys.Length;
+        }
+
+        using SegmentRequestSet requests = new SegmentRequestSet();
+        int prepared = Plan(keys.Span, budget, requests, out int zones);
+        if (zones < 2)
+        {
+            // One zone is read by its own load.
+            return prepared;
+        }
+
+        // Claimed as the last load that may ask for them, two bounds a zone: a load drops what no load from its own on uses.
+        ScanSegments held = _held ??= new ScanSegments(1);
+        long last = held.NextTicket() + (2L * zones);
+        VortexFile.FillFromTail(_file.Segments, requests);
+        held.Claim(requests, last, waiter: null);
+        try
+        {
+            if (ScanCounters.Note(Metrics, requests))
+            {
+                await _file.Segments.ReadManyAsync(requests, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                requests.Complete();
+            }
+
+            held.Publish(requests, last);
+        }
+        catch
+        {
+            held.Abandon(last);
+            throw;
+        }
+
+        ScanCounters.Served(Metrics, requests);
+        return prepared;
+    }
+
+    /// <summary>
+    /// Registers in <paramref name="requests"/> the segments of the zones the bounds of <paramref name="keys"/> lie in, as the
+    /// zones' own bounds place them, until they reach <paramref name="budget"/>.
+    /// </summary>
+    /// <returns>How many of the keys, from the first, the zones registered serve.</returns>
+    private int Plan(ReadOnlySpan<FilterLiteral> keys, long budget, SegmentRequestSet requests, out int zones)
+    {
+        int first = ZoneOf(_firstRow);
+        int last = ZoneOf(_rowCount - 1);
+        int named = -1;
+        long bytes = 0;
+        zones = 0;
+        for (int at = 0; at < keys.Length;)
+        {
+            // Both bounds: a key's entries may fill zones between them, which neither reads.
+            LiteralKey key = new LiteralKey(this, keys[at]);
+            int low = FirstZoneThatMayHold(key, strict: false, first, last);
+            int past = FirstZoneThatMayHold(key, strict: true, first, last);
+            if (low > named && Told(low, key, strict: false, last) is null)
+            {
+                bytes += Register(low, requests);
+                zones++;
+                named = low;
+            }
+
+            // Told, the zone stays to be read for a key that lies in it, from its least value on.
+            bool told = past > named && Told(past, key, strict: true, last) is not null;
+            if (past > named && !told)
+            {
+                bytes += Register(past, requests);
+                zones++;
+            }
+
+            named = told ? past - 1 : Math.Max(named, past);
+
+            // The keys after it whose bounds lie in the same zone need nothing more: bisected for, a long list naming each
+            // zone thousands of times.
+            int next = at + 1;
+            int end = keys.Length;
+            while (next < end)
+            {
+                int middle = (next + end) >>> 1;
+                LiteralKey later = new LiteralKey(this, keys[middle]);
+                if (told ? later.Order(_zones.Bounds(past).Min) <= 0 : Below(named, later, strict: true))
+                {
+                    end = middle;
+                }
+                else
+                {
+                    next = middle + 1;
+                }
+            }
+
+            at = next;
+            if (bytes >= budget)
+            {
+                return at;
+            }
+        }
+
+        return keys.Length;
+    }
+
+    /// <summary>Registers the segments of a zone's rows, and says the bytes they add.</summary>
+    private long Register(int zone, SegmentRequestSet requests)
+    {
+        int slot = requests.Count;
+        long start = (long)zone * _zones.ZoneLength;
+        LayoutNode root = _tree.Root;
+        SplitExecution.Register(requests, in root, in _mask, new RowRange(start, Math.Min(start + _zones.ZoneLength, _rowCount)), take: null);
+        long bytes = 0;
+        for (; slot < requests.Count; slot++)
+        {
+            bytes += requests.GetSpec(slot).Length;
+        }
+
+        return bytes;
+    }
+
     /// <summary>
     /// Orders two keys the way this source's own entries are ordered: IEEE for floats, because
     /// <c>is_sorted</c> is computed with IEEE comparisons, so <c>-0.0</c> and <c>+0.0</c> are one
@@ -443,6 +588,11 @@ internal sealed class SortedColumnSource : ISortedEntries
         int first = ZoneOf(_firstRow);
         int last = ZoneOf(_rowCount - 1);
         int zone = FirstZoneThatMayHold(key, strict, first, last);
+        if (Told(zone, key, strict, last) is long told)
+        {
+            return told;
+        }
+
         for (; zone <= last; zone++)
         {
             (long start, long end) = ZoneRows(zone);
@@ -482,6 +632,32 @@ internal sealed class SortedColumnSource : ISortedEntries
         }
 
         return entries;
+    }
+
+    /// <summary>
+    /// The bound of <paramref name="key"/> when the zones' own bounds tell it, no zone decoded: the first entry of
+    /// <paramref name="zone"/>, the first that may hold one at the key or past it, when its least value is, or one past the
+    /// last entry when even the last zone's greatest is before the key. Null when the zone's rows tell.
+    /// </summary>
+    /// <remarks>
+    /// Under <see cref="VortexReadOptions.VerifyStatistics"/> nothing is told: a zone is checked as it is decoded. Nor of rows
+    /// that may hold NaN, which no bound counts.
+    /// </remarks>
+    private long? Told<TKey>(int zone, TKey key, bool strict, int last)
+        where TKey : struct, ISoughtKey
+    {
+        if (MayHoldNaN || _file.ReadOptions.VerifyStatistics)
+        {
+            return null;
+        }
+
+        ZoneBounds bounds = _zones.Bounds(zone);
+        if (bounds.HasMin && bounds.Min.Kind == key.Kind && (strict ? key.Order(bounds.Min) > 0 : key.Order(bounds.Min) >= 0))
+        {
+            return ZoneRows(zone).Start - _firstRow;
+        }
+
+        return zone == last && Below(zone, key, strict) ? EntryCount : null;
     }
 
     /// <summary>

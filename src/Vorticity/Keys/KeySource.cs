@@ -42,6 +42,27 @@ internal abstract class KeySource : IAsyncDisposable
     }
 
     /// <summary>
+    /// Whether <see cref="PrepareAsync"/> has reads to join: the source reads over round trips. Where a read costs none, the
+    /// ranks read for themselves, one after another.
+    /// </summary>
+    internal virtual bool Prepares => false;
+
+    /// <summary>
+    /// Reads together what the ranks of the first of <paramref name="keys"/> read, as many keys as <paramref name="budget"/>
+    /// takes, and keeps it for them until the next call: a rank that reads waits a round trip, and a list of keys waited one
+    /// for each.
+    /// </summary>
+    /// <param name="keys">Keys of the source's domain, in its order; none to let go of what the call before read.</param>
+    /// <param name="budget">The bytes past which no other key is read for.</param>
+    /// <param name="cancellationToken">Cancels the reads.</param>
+    /// <returns>How many of the keys, from the first, have what they need: one at least, unless there is none.</returns>
+    internal virtual ValueTask<int> PrepareAsync(ReadOnlyMemory<FilterLiteral> keys, long budget, CancellationToken cancellationToken) =>
+        new ValueTask<int>(keys.Length);
+
+    /// <summary>The bytes a filter's ranks have <see cref="PrepareAsync"/> read at a time.</summary>
+    internal const long PreparedBytes = 16L << 20;
+
+    /// <summary>
     /// Orders two keys as this source's entries are ordered: the total order, but on a sorted column, whose floats follow
     /// IEEE and hold the two zeros as one key (<see cref="KeyOrder"/>).
     /// </summary>
