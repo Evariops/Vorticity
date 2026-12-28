@@ -831,6 +831,14 @@ internal sealed class FixedKeys<TValue> : GroupKeys
     // the table of groups they had none of are made from them, each at the first value looked up in it (Page).
     private int _ranked;
 
+    // On a sorted column, whose values come ascending: whether the groups from _run to _runEnd, whose keys ascend, are in no
+    // index, a greater value being a group none holds and any other found among them by bisection; and the groups apart from
+    // them, in the index, but the null's: those of values that came out of order, a range's after a later one's.
+    private bool _follows;
+    private int _run;
+    private int _runEnd;
+    private int _apart;
+
     // Every key a group of its own, no table looked up (Appending); the account a sub-table's blocks are rented under (ForTable).
     private readonly bool _appending;
     private readonly TableArrays _account;
@@ -870,7 +878,12 @@ internal sealed class FixedKeys<TValue> : GroupKeys
                 _span = span;
             }
         }
+
+        _follows = CanFollow;
     }
+
+    /// <summary>Whether the values come ascending, a word each at most, numbered as they come: their groups need no index (<see cref="Follow"/>).</summary>
+    private bool CanFollow => _sorted && !Wide && !_appending && _pages is null;
 
     /// <summary>
     /// A part of a core that pages its key (<see cref="GroupKeys.ForPages"/>): the part's pages side by
@@ -1300,6 +1313,12 @@ internal sealed class FixedKeys<TValue> : GroupKeys
     {
         if (_sorted)
         {
+            if (_follows && validity.IsEmpty && selection.IsEmpty && ShortRuns(canonical[..rows]))
+            {
+                FollowAll(canonical[..rows], rowGroups.AsSpan(0, rows));
+                return false;
+            }
+
             Runs(canonical, validity, rows, selection, ranges);
             return true;
         }
@@ -2224,7 +2243,7 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         + ((long)(_homes.Length + _left.Length) * sizeof(int)) + ((long)_metBits.Length * sizeof(ulong));
 
     /// <summary>A part of a merge is merged into, never assigned rows: no table of groups.</summary>
-    internal override GroupKeys ForPart(TableArrays? account = null) => new FixedKeys<TValue>(_shape, _sorted, account: account);
+    internal override GroupKeys ForPart(TableArrays? account = null) => new FixedKeys<TValue>(_shape, sorted: false, account: account);
 
     internal override (long Least, ulong Span)? ValueSpan => _pages is null || _mapSlots is not null ? null : (_directMin, _span);
 
@@ -2314,8 +2333,9 @@ internal sealed class FixedKeys<TValue> : GroupKeys
     /// <summary>The index's room for <paramref name="groups"/> groups, the slots of a hash and a group past a few thousand of a wide key.</summary>
     private void ReserveIndex(int groups)
     {
-        // Keys numbered by value take the index only past the bounds, which exact statistics never leave.
-        if (_pages is null)
+        // Keys numbered by value take the index only past the bounds, which exact statistics never leave; a sorted column's,
+        // for the few that came out of order.
+        if (_pages is null && !_follows)
         {
             if (Wide && !_compact && groups > CompactFrom)
             {
@@ -2361,6 +2381,8 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         _account.Return(_keys);
         _keys = default;
         Count = 0;
+        Forget();
+        _follows = CanFollow;
         _null = -1;
         _unmet = -1;
         _account.Return(_metBits);
@@ -2557,6 +2579,15 @@ internal sealed class FixedKeys<TValue> : GroupKeys
             _keys[i] = _keys[groups[i]];
         }
 
+        if (CanFollow && FollowsKept(groups.Length, nullGroup))
+        {
+            _index.Clear(0);
+            _null = nullGroup;
+            Count = groups.Length;
+            Renumbered();
+            return;
+        }
+
         if (Compact)
         {
             _wide.Clear(room);
@@ -2739,7 +2770,7 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         long bytes = TableGrowth.Of(Count, more, _keys.Length, _keys.Length, Unsafe.SizeOf<TValue>());
         if (_pages is null)
         {
-            return bytes + IndexGrowthFor(more);
+            return bytes + (_follows ? 0 : IndexGrowthFor(more));
         }
 
         long left = Math.Max(0, ((long)_pages.Length << PageBits) - _slabsHeld) >> PageBits;
@@ -2779,7 +2810,7 @@ internal sealed class FixedKeys<TValue> : GroupKeys
             return;
         }
 
-        if (_pages is not null || _appending)
+        if (_pages is not null || _appending || _follows)
         {
             for (int i = 0; i < count; i++)
             {
@@ -2998,6 +3029,182 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         }
     }
 
+    /// <summary>The rows whose values tell whether the runs of a block are short, and the runs among them from which they are.</summary>
+    private const int JudgedRun = 64;
+
+    private const int ManyRuns = 16;
+
+    /// <summary>The rows whose groups are found together: their values and their groups in the first level of cache.</summary>
+    private const int Followed = 1_024;
+
+    /// <summary>Whether <paramref name="values"/>, of a sorted column, start with runs of four rows or fewer: a group a row then costs less than a range a run.</summary>
+    private static bool ShortRuns(ReadOnlySpan<TValue> values)
+    {
+        int judged = Math.Min(values.Length, JudgedRun);
+        int runs = 1;
+        for (int i = 1; i < judged; i++)
+        {
+            runs += values[i].Equals(values[i - 1]) ? 0 : 1;
+        }
+
+        return runs >= ManyRuns;
+    }
+
+    /// <summary>
+    /// The group of each of <paramref name="values"/>, a sorted column's, none of them null: those of a window each greater
+    /// than the one before it, the first than every key, are groups in their order, their keys copied at once.
+    /// </summary>
+    private void FollowAll(ReadOnlySpan<TValue> values, Span<int> groups)
+    {
+        for (int start = 0; start < values.Length; start += Followed)
+        {
+            ReadOnlySpan<TValue> window = values[start..Math.Min(values.Length, start + Followed)];
+            Span<int> into = groups.Slice(start, window.Length);
+            if (Extends(window[0]) && Rises(window))
+            {
+                Append(window, into);
+                continue;
+            }
+
+            int group = Lookup(window[0]);
+            into[0] = group;
+            for (int i = 1; i < window.Length; i++)
+            {
+                group = window[i].Equals(window[i - 1]) ? group : Lookup(window[i]);
+                into[i] = group;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Whether <paramref name="value"/> is greater than every key, the run's groups being the last ones, or none made: its
+    /// group is the next. No key is apart from the run then, which would be numbered after it.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool Extends(TValue value) =>
+        _follows && (_runEnd == _run || (_runEnd == Count && value.CompareTo(_keys[_runEnd - 1]) > 0));
+
+    /// <summary>Whether each of <paramref name="values"/> is greater than the one before it.</summary>
+    private static bool Rises(ReadOnlySpan<TValue> values)
+    {
+        int i = 1;
+        if (Vector.IsHardwareAccelerated && Vector<TValue>.IsSupported)
+        {
+            ref TValue first = ref MemoryMarshal.GetReference(values);
+            for (; i <= values.Length - Vector<TValue>.Count; i += Vector<TValue>.Count)
+            {
+                if (!Vector.GreaterThanAll(Vector.LoadUnsafe(ref first, (nuint)i), Vector.LoadUnsafe(ref first, (nuint)(i - 1))))
+                {
+                    return false;
+                }
+            }
+        }
+
+        for (; i < values.Length; i++)
+        {
+            if (values[i].CompareTo(values[i - 1]) <= 0)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>Makes a group of each of <paramref name="values"/>, which extend the run, in their order.</summary>
+    private void Append(ReadOnlySpan<TValue> values, Span<int> groups)
+    {
+        while (_keys.Length - Count < values.Length)
+        {
+            Grow(_keys.IsDefault ? Math.Max(FirstKeys, (int)BitOperations.RoundUpToPowerOf2((uint)values.Length)) : DoubledUpTo(_keys.Length, _doublesUpTo));
+        }
+
+        _run = _runEnd == _run ? Count : _run;
+        values.CopyTo(_keys.AsSpan(Count));
+        Compute.Progression.Fill(groups, Count, 1);
+        Count += values.Length;
+        _runEnd = Count;
+    }
+
+    /// <summary>
+    /// The group of <paramref name="value"/> on a sorted column: the run's last, the next when it is greater, and any other
+    /// found in the run by bisection, or in the index of those apart. The keys apart past a few, as a merge of ranges in no
+    /// order brings, every group goes to the index, where a bisection a value would cost more.
+    /// </summary>
+    private int Follow(TValue value)
+    {
+        if (Extends(value))
+        {
+            _run = _runEnd == _run ? Count : _run;
+            _runEnd = Count + 1;
+            return Add(value);
+        }
+
+        if (_runEnd > _run)
+        {
+            if (value.Equals(_keys[_runEnd - 1]))
+            {
+                return _runEnd - 1;
+            }
+
+            int at = _keys.AsSpan(_run, _runEnd - _run).BinarySearch(value);
+            if (at >= 0)
+            {
+                return _run + at;
+            }
+        }
+
+        int group = GetOrAdd(value, Count);
+        if (group == Count)
+        {
+            Add(value);
+            if (++_apart > MostApart)
+            {
+                Place();
+            }
+        }
+
+        return group;
+    }
+
+    /// <summary>The groups apart from the run past which every group goes to the index.</summary>
+    private const int MostApart = 64;
+
+    /// <summary>Puts the run's groups in the index, which finds every group from now on.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void Place()
+    {
+        _follows = false;
+        ReserveIndex(Count);
+        for (int g = _run; g < _runEnd; g++)
+        {
+            GetOrAdd(_keys[g], g);
+        }
+
+        Forget();
+    }
+
+    /// <summary>No run, nor group apart from one.</summary>
+    private void Forget() => (_run, _runEnd, _apart) = (0, 0, 0);
+
+    /// <summary>
+    /// Takes up following the <paramref name="count"/> groups a keep left, the null's <paramref name="nullGroup"/> or -1:
+    /// whether their keys ascend, the null first or last, and stay out of the index.
+    /// </summary>
+    private bool FollowsKept(int count, int nullGroup)
+    {
+        Forget();
+        int from = nullGroup == 0 ? 1 : 0;
+        int to = nullGroup > 0 && nullGroup == count - 1 ? count - 1 : count;
+        _follows = CanFollow && (nullGroup < from || nullGroup >= to) && (to - from < 2 || Rises(_keys.AsSpan(from, to - from)));
+        if (_follows)
+        {
+            (_run, _runEnd) = (from, Math.Max(from, to));
+        }
+
+        return _follows;
+    }
+
     private static bool SameKey(ReadOnlySpan<TValue> values, ReadOnlySpan<ulong> validity, int left, int right)
     {
         if (validity.IsEmpty)
@@ -3012,6 +3219,11 @@ internal sealed class FixedKeys<TValue> : GroupKeys
     /// <summary>The group of <paramref name="value"/>, numbered as it first comes.</summary>
     internal int Lookup(TValue value)
     {
+        if (_follows)
+        {
+            return Follow(value);
+        }
+
         if (_appending)
         {
             return Add(value);
