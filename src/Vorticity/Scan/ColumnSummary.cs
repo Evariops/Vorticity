@@ -157,29 +157,17 @@ internal static class ColumnSummaries
 
     private static bool TryBound(ScalarValue value, bool isDecimal, out FilterLiteral literal)
     {
-        if (!isDecimal)
+        if (FileStatisticsPruner.TryLiteral(value, isDecimal, out literal) && (!isDecimal || literal.Kind == FilterLiteralKind.Signed))
         {
-            return FileStatisticsPruner.TryLiteral(value, out literal);
+            return true;
         }
 
         literal = default;
-        if (value.Kind != ScalarValueKind.Bytes)
-        {
-            return false;
-        }
-
-        ReadOnlySpan<byte> bytes = value.AsBytes;
-        if (bytes.Length is not (1 or 2 or 4 or 8 or 16 or Int256.ByteCount) ||
-            !ComparisonKernels.Widen(bytes, bytes.Length, 0).TryToInt64(out long unscaled))
-        {
-            return false;
-        }
-
-        literal = FilterLiteral.From(unscaled);
-        return true;
+        return false;
     }
 
-    private static bool IsDecimal(DType type)
+    /// <summary>Whether <paramref name="type"/> is a decimal, through any extension over one.</summary>
+    internal static bool IsDecimal(DType type)
     {
         for (int i = 0; i < VortexLimits.MaxDTypeDepth && !type.IsDefault && type.Kind == DTypeKind.Extension; i++)
         {

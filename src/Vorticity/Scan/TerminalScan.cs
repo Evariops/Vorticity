@@ -1002,7 +1002,7 @@ internal sealed partial class TerminalScan
         bool numeric = IsDecimal(_file.DType, path);
 
         if (_filter is null && _wholeFile && (_tiers & TerminalTiers.FileStatistic) != 0 &&
-            TryFileStatistic(path, wantMin, out FilterLiteral statistic))
+            TryFileStatistic(path, numeric, wantMin, out FilterLiteral statistic))
         {
             return statistic;
         }
@@ -1055,13 +1055,6 @@ internal sealed partial class TerminalScan
                 .PlanAsync(_file, _tree, Expr.IsNotNull(field), cancellationToken, steps: null, _metrics)
                 .ConfigureAwait(false);
             column = own.Zones?.Column(path);
-
-            // A decimal's bounds order as numbers, and the literal order that keeps the best
-            // bound below does not know it.
-            if (column is { IsDecimal: true })
-            {
-                column = null;
-            }
         }
 
         // Pass 1, no read: what the bounds decide, what they only bound, what they say nothing of.
@@ -1171,7 +1164,7 @@ internal sealed partial class TerminalScan
                 this, held, plan, splits, count, grows: true, live: null, keys: null, cancellationToken).ConfigureAwait(false);
             for (int i = 0; i < count; i++)
             {
-                if (i >= unbounded && best.Kind != FilterLiteralKind.Null && !Beats(candidates![i - unbounded].Bound, best, wantMin))
+                if (i >= unbounded && best.Kind != FilterLiteralKind.Null && !Beats(candidates![i - unbounded].Bound, best, wantMin, numeric))
                 {
                     break;
                 }
@@ -1207,7 +1200,7 @@ internal sealed partial class TerminalScan
     }
 
     /// <summary>The cheapest resolution: the file's own statistic, when it is the true value.</summary>
-    private bool TryFileStatistic(string path, bool wantMin, out FilterLiteral literal)
+    private bool TryFileStatistic(string path, bool numeric, bool wantMin, out FilterLiteral literal)
     {
         literal = FilterLiteral.Null;
         if (!_file.HasFileStatistics || _file.RowCount <= 0)
@@ -1233,11 +1226,11 @@ internal sealed partial class TerminalScan
         if (wantMin)
         {
             return field.HasMin && field.MinPrecision == StatPrecision.Exact &&
-                   FileStatisticsPruner.TryLiteral(field.Min, out literal);
+                   FileStatisticsPruner.TryLiteral(field.Min, numeric, out literal);
         }
 
         return field.HasMax && field.MaxPrecision == StatPrecision.Exact &&
-               FileStatisticsPruner.TryLiteral(field.Max, out literal);
+               FileStatisticsPruner.TryLiteral(field.Max, numeric, out literal);
     }
 
     /// <summary>
@@ -1284,6 +1277,12 @@ internal sealed partial class TerminalScan
             }
 
             FilterLiteral value = wantMin ? bounds.Min : bounds.Max;
+            if (column.IsDecimal && value.Kind != FilterLiteralKind.Signed)
+            {
+                // The bytes of a decimal past 64 bits, which order as a number: the bounds below are ordered as integers.
+                return false;
+            }
+
             exact &= bounds.IsExact;
             Keep(ref bound, value, wantMin);
         }
@@ -1376,8 +1375,7 @@ internal sealed partial class TerminalScan
             return;
         }
 
-        if (best.Kind == FilterLiteralKind.Null
-            || (numeric ? ExtremeOrder.Beats(candidate, best, wantMin, decimals: true) : Beats(candidate, best, wantMin)))
+        if (best.Kind == FilterLiteralKind.Null || Beats(candidate, best, wantMin, numeric))
         {
             best = candidate;
         }
@@ -1432,8 +1430,13 @@ internal sealed partial class TerminalScan
     /// zeros of both signs, which compare equal there, in IEEE 754's minimum and maximum: -0.0 the least, +0.0 the
     /// greatest, as the aggregates take them, whatever the order of the zones.
     /// </summary>
-    private static bool Beats(FilterLiteral candidate, FilterLiteral best, bool wantMin)
+    private static bool Beats(FilterLiteral candidate, FilterLiteral best, bool wantMin, bool numeric)
     {
+        if (numeric)
+        {
+            return ExtremeOrder.Beats(candidate, best, wantMin, decimals: true);
+        }
+
         if (!ZonePruner.TryCompare(candidate, best, out int order))
         {
             return false;

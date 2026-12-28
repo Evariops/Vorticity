@@ -9,6 +9,7 @@ using Vorticity.Expressions;
 using Vorticity.Editions;
 using Vorticity.Layouts;
 using Vorticity.Types;
+using Vorticity.Types.Numerics;
 
 namespace Vorticity.Writing;
 
@@ -229,6 +230,11 @@ internal static class ZoneMapWriter
             return arena.AddExtension(bound, zones.Count, Bounds(arena, types, bound.StorageType, zones, wantMin));
         }
 
+        if (bound.Kind == DTypeKind.Decimal)
+        {
+            return Decimals(arena, types, bound, zones, wantMin);
+        }
+
         PType ptype = bound.PType;
         int width = ptype.ByteWidth();
         int count = zones.Count;
@@ -248,6 +254,41 @@ internal static class ZoneMapWriter
 
         Validity validity = Validity(arena, types, zones, valid, count);
         return arena.AddPrimitive(bound, count, validity, ptype, values);
+    }
+
+    /// <summary>The same for a decimal, each bound its unscaled value.</summary>
+    private static int Decimals(
+        CanonicalArena arena, DTypeArena types, DType bound, IReadOnlyList<BlockStats> zones, bool wantMin)
+    {
+        int count = zones.Count;
+        long least = 0;
+        long most = 0;
+        for (int i = 0; i < count; i++)
+        {
+            if (zones[i].HasBounds)
+            {
+                least = Math.Min(least, zones[i].Min.SignedValue);
+                most = Math.Max(most, zones[i].Max.SignedValue);
+            }
+        }
+
+        DecimalStorageType storage = DecimalStorage.ForBounds(bound.Precision, least, most);
+        int width = DecimalStorage.ByteWidth(storage);
+        VortexBuffer values = arena.Allocate(count * width, Math.Min(width, 16), out Span<byte> destination);
+        int valid = 0;
+        for (int i = 0; i < count; i++)
+        {
+            if (!zones[i].HasBounds)
+            {
+                continue;
+            }
+
+            valid++;
+            DecimalStorage.WriteLittleEndian(destination.Slice(i * width, width), (wantMin ? zones[i].Min : zones[i].Max).SignedValue);
+        }
+
+        Validity validity = Validity(arena, types, zones, valid, count);
+        return arena.AddDecimal(bound, count, validity, storage, bound.Precision, bound.Scale, values);
     }
 
     private static int NullCounts(
