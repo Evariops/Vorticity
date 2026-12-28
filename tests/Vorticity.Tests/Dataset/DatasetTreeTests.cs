@@ -14,6 +14,7 @@
 // stronger than the entry-set equality asked of the B+tree rule, and it is the property that
 // fails the moment a boundary depends on anything but the key set and the parameters.
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -604,6 +605,56 @@ public sealed class DatasetTreeTests
             Assert.Equal(held, given);
             Assert.True(read <= 1 + (taken.Length * tree.Depth), $"{read} pages for {taken.Length} rows");
         }
+    }
+
+    /// <summary>
+    /// The pages read ahead for keys are those the searches of the keys cross, each asked once: keys the tree holds, keys it
+    /// does not, before its first and past its last, one key, none, and an empty tree.
+    /// </summary>
+    [Fact]
+    public async Task ThePagesReadAheadForKeysAreThoseTheirSearchesCross()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        MemoryPageStore store = new MemoryPageStore();
+        TreeEntry[] entries = [.. Enumerable.Range(0, 5_000).Select(i => Entry(i))];
+        DatasetTree tree = DatasetTree.Build([.. entries.Where((_, i) => i % 7 != 3 && i is > 10 and < 4_900)], Rule(), store);
+        Assert.True(tree.Depth > 2, $"{tree.Depth}");
+        int[][] asked = [[], [0], [2_500], [4_999], [3, 10, 11, 12, 700, 703, 704, 2_000, 4_899, 4_950], [.. Enumerable.Range(0, 5_000)]];
+        foreach (int[] rows in asked)
+        {
+            byte[][] keys = [.. rows.Select(row => entries[row].Key.ToArray())];
+            Asked searched = new Asked(store);
+            foreach (byte[] key in keys)
+            {
+                await tree.FindAsync(key, searched, ct);
+            }
+
+            Asked ahead = new Asked(store);
+            await tree.ReadAheadAsync(keys, ahead, ct);
+            Assert.Equal(searched.Pages.Count, searched.Pages.Keys.Intersect(ahead.Pages.Keys).Count());
+            Assert.Equal(searched.Pages.Count, ahead.Pages.Count);
+            Assert.All(ahead.Pages.Values, times => Assert.Equal(1, times));
+        }
+
+        Asked none = new Asked(store);
+        await DatasetTree.Empty.ReadAheadAsync([entries[0].Key.ToArray()], none, ct);
+        Assert.Empty(none.Pages);
+    }
+
+    /// <summary>The pages asked of a source, each with the times it was.</summary>
+    private sealed class Asked(MemoryPageStore inner) : IPageSource
+    {
+        internal ConcurrentDictionary<PageReference, int> Pages { get; } = [];
+
+        public DatasetTree.WalkStack Walks => inner.Walks;
+
+        public ValueTask<ReadOnlyMemory<byte>> ReadPageAsync(PageReference reference, CancellationToken cancellationToken)
+        {
+            Pages.AddOrUpdate(reference, 1, static (_, times) => times + 1);
+            return inner.ReadPageAsync(reference, cancellationToken);
+        }
+
+        public bool TryGetInHand(PageReference reference, out ReadOnlyMemory<byte> page) => inner.TryGetInHand(reference, out page);
     }
 
     /// <summary>

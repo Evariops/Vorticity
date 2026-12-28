@@ -260,6 +260,55 @@ internal sealed record DatasetTree(PageReference Root, int Depth, long Entries, 
     }
 
     /// <summary>
+    /// Reads the pages the searches of <paramref name="keys"/> cross, rank by rank from the root, those of a rank side by
+    /// side: as many round trips as the tree is deep, where searches made one after the other wait for each page not in
+    /// hand. For a source that keeps what it reads, whose searches of these keys then ask the store for nothing.
+    /// </summary>
+    /// <param name="keys">The keys to be searched, sorted.</param>
+    /// <param name="source">Where the pages are read, and kept.</param>
+    /// <param name="cancellationToken">Cancels the reads.</param>
+    public async ValueTask ReadAheadAsync(
+        IReadOnlyList<byte[]> keys, IPageSource source, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(keys);
+        ArgumentNullException.ThrowIfNull(source);
+
+        // The pages of the rank, each with the run of keys that go through it.
+        List<(PageReference Page, int Start, int End)> rank = IsEmpty || keys.Count == 0 ? [] : [(Root, 0, keys.Count)];
+        for (int level = Depth; rank.Count > 0; level--)
+        {
+            List<(PageReference Page, int Start, int End)> asked = rank;
+            ReadOnlyMemory<byte>[] pages = new ReadOnlyMemory<byte>[asked.Count];
+            await Execution.Waits.ForAsync(
+                pages.Length,
+                MostPrefetched,
+                async (i, token) => pages[i] = await source.ReadPageAsync(asked[i].Page, token).ConfigureAwait(false),
+                cancellationToken).ConfigureAwait(false);
+
+            rank = [];
+            for (int i = 0; i < pages.Length && level > 1; i++)
+            {
+                for (int k = asked[i].Start; k < asked[i].End; k++)
+                {
+                    if (!TryDescend(pages[i], keys[k], out PageReference child))
+                    {
+                        continue;
+                    }
+
+                    if (rank.Count > 0 && rank[^1].Page == child)
+                    {
+                        rank[^1] = rank[^1] with { End = k + 1 };
+                    }
+                    else
+                    {
+                        rank.Add((child, k, k + 1));
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>
     /// The last entry whose key is at most <paramref name="key"/>, null when none is, and the key of the
     /// entry after it, null when there is none: every key from this one up to that one finds the same
     /// entry. One path down.
