@@ -1652,7 +1652,15 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
                 // The part's set, as many values as its sections hold at most: it never doubles.
                 int values = (int)Math.Min(capacity, int.MaxValue / 4);
                 long bytes = DistinctValues<TValue>.FootprintOf(values);
-                memory.Hold(bytes, "merge of a spilled distinct count");
+
+                // Its set held before it is made, in the budget's line when other work holds the room.
+                using MemoryStep step = memory.Step();
+                if (!await step.HoldAsync(bytes, token).ConfigureAwait(false))
+                {
+                    throw memory.Exceeded("merge of a spilled distinct count", -1, bytes);
+                }
+
+                memory.Measure(bytes);
                 SpillBuffer buffer = new SpillBuffer(memory, degree);
                 try
                 {
@@ -1676,8 +1684,9 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
                 }
                 finally
                 {
+                    // The step gives back what it held ahead, which no block drew.
                     buffer.Release();
-                    memory.LetGo(bytes);
+                    memory.Measure(-bytes);
                 }
             },
             spread with { Degree = workers },

@@ -1,0 +1,173 @@
+// The line a question's work waits in for memory (QueryMemoryBudget.TurnAsync, MemoryStep): served in its order as memory is
+// given back, under whichever budget it was; never left waiting once nothing goes on that would give any back, the first of
+// the line then going past the ceiling, one at a time; and left at once by a wait that is cancelled.
+using System;
+using System.Threading;
+using System.Threading.Tasks;
+using Vorticity.Aggregating;
+using Xunit;
+
+namespace Vorticity.Tests.Aggregation;
+
+public sealed class MemoryTurnTests
+{
+    private const long Mib = 1L << 20;
+
+    private static readonly TimeSpan Soon = TimeSpan.FromSeconds(10);
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    /// <summary>A budget of its own ceiling under the process's, as a host's is.</summary>
+    private static QueryMemoryBudget Budget(long ceiling) => new QueryMemoryBudget(ceiling, QueryMemoryBudget.Process);
+
+    [Fact]
+    public async Task TheLineIsServedInItsOrderAsMemoryIsGivenBack()
+    {
+        QueryMemoryBudget budget = Budget(Mib);
+        using QueryMemory holder = new QueryMemory(budget);
+        using QueryMemory.Doing running = holder.Runs();
+        Assert.True(holder.TryGrow(Mib));
+        using QueryMemory first = new QueryMemory(budget);
+        using QueryMemory second = new QueryMemory(budget);
+        using MemoryStep large = first.Step();
+        using MemoryStep small = second.Step();
+        Task<bool> one = large.HoldAsync(Mib / 2, Ct).AsTask();
+        Task<bool> two = small.HoldAsync(Mib / 8, Ct).AsTask();
+
+        // Room for the second, which does not pass the first.
+        holder.Shrink(Mib / 4);
+        Assert.False(one.IsCompleted);
+        Assert.False(two.IsCompleted);
+        holder.Shrink(Mib / 4);
+        Assert.True(await one.WaitAsync(Soon, Ct));
+        Assert.False(two.IsCompleted);
+        holder.Shrink(Mib / 8);
+        Assert.True(await two.WaitAsync(Soon, Ct));
+        Assert.Equal(Mib, budget.ReservedBytes);
+        Assert.Equal(Mib, budget.PeakBytes);
+    }
+
+    [Fact]
+    public async Task OnceEveryQuestionWaitsTheFirstGoesPastTheCeilingAndTheNextOnceItEnds()
+    {
+        QueryMemoryBudget budget = Budget(Mib);
+        using QueryMemory first = new QueryMemory(budget);
+        using QueryMemory second = new QueryMemory(budget);
+        Assert.True(first.TryGrow(Mib / 2));
+        Assert.True(second.TryGrow(Mib / 2));
+        MemoryStep one = first.Step();
+        using MemoryStep two = second.Step();
+        Task<bool> waiting = one.HoldAsync(Mib / 4, Ct).AsTask();
+        Assert.False(waiting.IsCompleted);
+
+        // Its question's own last work waits now: the first is served, and the second waits on it.
+        Task<bool> next = two.HoldAsync(Mib / 4, Ct).AsTask();
+        Assert.True(await waiting.WaitAsync(Soon, Ct));
+        Assert.False(next.IsCompleted);
+        Assert.Equal(Mib + (Mib / 4), budget.ReservedBytes);
+        one.Dispose();
+        Assert.True(await next.WaitAsync(Soon, Ct));
+        Assert.Equal(Mib + (Mib / 4), budget.PeakBytes);
+    }
+
+    [Fact]
+    public async Task AWaitCancelledLeavesTheLineAndHoldsNothing()
+    {
+        QueryMemoryBudget budget = Budget(Mib);
+        using QueryMemory holder = new QueryMemory(budget);
+        using QueryMemory.Doing running = holder.Runs();
+        Assert.True(holder.TryGrow(Mib));
+        using QueryMemory first = new QueryMemory(budget);
+        using QueryMemory second = new QueryMemory(budget);
+        using MemoryStep left = first.Step();
+        using MemoryStep kept = second.Step();
+        using CancellationTokenSource leaving = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        Task<bool> cancelled = left.HoldAsync(Mib / 2, leaving.Token).AsTask();
+        Task<bool> waiting = kept.HoldAsync(Mib / 4, Ct).AsTask();
+        holder.Shrink(Mib / 4);
+        Assert.False(waiting.IsCompleted);
+        await leaving.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled);
+        Assert.True(await waiting.WaitAsync(Soon, Ct));
+        Assert.Equal(0, first.Held);
+        Assert.Equal(Mib, budget.ReservedBytes);
+    }
+
+    /// <summary>What stands in the way is the ceiling both budgets lie under, and what goes back does under the other one.</summary>
+    [Fact]
+    public async Task ARoomMadeUnderAnotherBudgetServesTheLine()
+    {
+        QueryMemoryBudget parent = Budget(Mib);
+        QueryMemoryBudget budget = parent.HardChild(Mib);
+        QueryMemoryBudget other = parent.HardChild(Mib);
+        using QueryMemory holder = new QueryMemory(other);
+        using QueryMemory.Doing running = holder.Runs();
+        Assert.True(holder.TryGrow(Mib));
+        using QueryMemory asking = new QueryMemory(budget);
+        using MemoryStep step = asking.Step();
+        Task<bool> waiting = step.HoldAsync(Mib / 2, Ct).AsTask();
+        Assert.False(waiting.IsCompleted);
+        holder.Shrink(Mib / 2);
+        Assert.True(await waiting.WaitAsync(Soon, Ct));
+        Assert.Equal(Mib, parent.ReservedBytes);
+        Assert.Equal(Mib, parent.PeakBytes);
+    }
+
+    /// <summary>A question whose reader has a batch in hand, or that reads another's result, may be what the one that waits holds up.</summary>
+    [Fact]
+    public async Task AQuestionThatWaitsOnTheOutsideDoesNotHoldUpTheLine()
+    {
+        QueryMemoryBudget budget = Budget(Mib);
+        using QueryMemory outer = new QueryMemory(budget);
+        using QueryMemory.Doing running = outer.Runs();
+        Assert.True(outer.TryGrow(Mib));
+        using QueryMemory inner = new QueryMemory(budget);
+        using MemoryStep step = inner.Step();
+        Task<bool> waiting = step.HoldAsync(Mib / 2, Ct).AsTask();
+        Assert.False(waiting.IsCompleted);
+        using (outer.Outside())
+        {
+            Assert.True(await waiting.WaitAsync(Soon, Ct));
+        }
+
+        Assert.Equal(Mib + (Mib / 2), budget.ReservedBytes);
+    }
+
+    /// <summary>A job at the head of the line waits for what the question behind it holds: the question goes on, and the job is served as it ends.</summary>
+    [Fact]
+    public async Task AQuestionPassesAJobThatWaitsForWhatItHolds()
+    {
+        QueryMemoryBudget budget = Budget(Mib);
+        QueryMemory asking = new QueryMemory(budget);
+        Assert.True(asking.TryGrow(3 * Mib / 4));
+        Task<MemoryGrant?> job = budget.ReserveAsync(Mib / 2, Ct).AsTask();
+        using MemoryStep step = asking.Step();
+        Assert.True(await step.HoldAsync(Mib / 2, Ct).AsTask().WaitAsync(Soon, Ct));
+        Assert.False(job.IsCompleted);
+        asking.Dispose();
+        MemoryGrant grant = (await job.WaitAsync(Soon, Ct))!;
+        Assert.Equal(Mib / 2, budget.ReservedBytes);
+        grant.Release();
+    }
+
+    /// <summary>Refused twice, a piece of work starts again with more than it held each time, whatever it held the second.</summary>
+    [Fact]
+    public async Task APieceOfWorkRefusedStartsAgainWithWhatItHeldAndTheBlockRefused()
+    {
+        QueryMemoryBudget budget = Budget(Mib);
+        using QueryMemory memory = new QueryMemory(budget);
+        using MemoryStep step = memory.Step();
+        Assert.False(step.TryGrow(2 * Mib));
+        step.Refused(held: 300_000, refused: 100_000);
+        Assert.Equal(400_000, step.Asked);
+        Assert.True(await step.HoldAsync(step.Asked, Ct));
+        Assert.Equal(400_000, memory.Held);
+        Assert.True(step.TryGrow(300_000));
+        Assert.Equal(400_000, memory.Held);
+        Assert.Equal(100_000, step.Ahead);
+        memory.Shrink(300_000);
+        step.Refused(held: 200_000, refused: 50_000);
+        Assert.Equal(450_000, step.Asked);
+        Assert.Equal(0, memory.Held);
+    }
+}

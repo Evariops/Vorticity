@@ -143,6 +143,9 @@ internal sealed partial class GroupCore
     private readonly ScanSource? _source;
     private readonly CorePart[] _parts = new CorePart[PartCount];
     private readonly TableArrays _account;
+
+    // The account of the part read back from the scratch, for the sub-tables made meanwhile; null for the core's own.
+    private TableArrays? _readBack;
     private readonly KeyFacts? _facts;
     private readonly QueryMemory? _memory;
     private readonly long _groupBytes;
@@ -648,8 +651,9 @@ internal sealed partial class GroupCore
     /// </summary>
     internal SubTable NewTable(int depth, int prefix = 0)
     {
-        AggregateSlot[] slots = AggregationPartition.NewSlots(_plan, _settled, _source, out GroupRecords? records, _account, _layout);
-        return new SubTable(Kind.ForTable(_account), slots, records, depth) { Prefix = prefix };
+        TableArrays account = _readBack ?? _account;
+        AggregateSlot[] slots = AggregationPartition.NewSlots(_plan, _settled, _source, out GroupRecords? records, account, _layout);
+        return new SubTable(Kind.ForTable(account), slots, records, depth) { Prefix = prefix };
     }
 
     /// <summary>The groups past which a sub-table splits.</summary>
@@ -1343,7 +1347,7 @@ internal sealed partial class GroupCore
             ApplyHeld(part, applier);
             if (Emitter is { Overflowing: true } emitter)
             {
-                await emitter.RoomAsync(cancellationToken).ConfigureAwait(false);
+                await emitter.ReaderAsync(_memory, cancellationToken).ConfigureAwait(false);
             }
         }
     }
@@ -1381,7 +1385,7 @@ internal sealed partial class GroupCore
             // task, where the application under the part's lock could not.
             if (Emitter is { Overflowing: true } emitter)
             {
-                await emitter.RoomAsync(cancellationToken).ConfigureAwait(false);
+                await emitter.ReaderAsync(_memory, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -1803,6 +1807,16 @@ internal abstract class CoreEmitter
     /// <summary>Completes once the reader has read enough of the values handed on for more to come, holding no thread meanwhile.</summary>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled while it waited.</exception>
     internal virtual ValueTask RoomAsync(CancellationToken cancellationToken) => ValueTask.CompletedTask;
+
+    /// <summary>
+    /// <see cref="RoomAsync"/>, the query of <paramref name="memory"/> waiting on its reader meanwhile: no work of it goes on
+    /// that another question's memory could come from.
+    /// </summary>
+    internal async ValueTask ReaderAsync(QueryMemory? memory, CancellationToken cancellationToken)
+    {
+        using QueryMemory.Doing waiting = memory?.Outside() ?? default;
+        await RoomAsync(cancellationToken).ConfigureAwait(false);
+    }
 }
 
 /// <summary>

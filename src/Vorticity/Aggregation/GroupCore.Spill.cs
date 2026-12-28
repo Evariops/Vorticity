@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -114,10 +115,7 @@ internal sealed partial class GroupCore
         bool emitted;
         try
         {
-            taken = [.. part.Tables];
-            part.Tables.Clear();
-            part.Restart();
-            Volatile.Write(ref part.Groups, 0);
+            taken = TakeTables(part);
 
             // Its keys written, a key new to its sub-tables may be one of them; and those it made
             // since a first eviction were told to no one.
@@ -132,6 +130,22 @@ internal sealed partial class GroupCore
         // From the first spill on, what the core gives back leaves the query's count rather than stay
         // reserved as the account's credit: a spill is there to give memory back.
         _account.Drops = true;
+        await WriteTablesAsync(part, taken, emitted, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>The part's sub-tables taken from it, the part empty again.</summary>
+    private static SubTable[] TakeTables(CorePart part)
+    {
+        SubTable[] taken = [.. part.Tables];
+        part.Tables.Clear();
+        part.Restart();
+        Volatile.Write(ref part.Groups, 0);
+        return taken;
+    }
+
+    /// <summary>The groups of sub-tables <paramref name="taken"/> from the part written as one of its runs, their keys <paramref name="emitted"/> or not, and their arrays let go.</summary>
+    private async ValueTask WriteTablesAsync(CorePart part, SubTable[] taken, bool emitted, CancellationToken cancellationToken)
+    {
         long start = -1;
         long entries = 0;
         try
@@ -308,7 +322,7 @@ internal sealed partial class GroupCore
     /// </summary>
     internal async ValueTask MaterializeAsync(CorePart part, CancellationToken cancellationToken)
     {
-        if (part.Runs is not { } runs)
+        if (part.Runs is null)
         {
             return;
         }
@@ -316,91 +330,156 @@ internal sealed partial class GroupCore
         // Each part brought back gives its arrays back once delivered: they leave the query's count, the
         // next part under its budget alone.
         _account.Drops = true;
-        CoreApplier applier = new CoreApplier(this, lane: null);
-        int entryBytes = Shape.Words * sizeof(ulong);
-        int perPage = Page().Length / entryBytes;
         if (_words.IsDefault)
         {
             _memory?.Force(Page().Length);
             _words = Blocks.Allocate<ulong>(Page().Length / sizeof(ulong));
         }
 
-        // The sub-tables the part made in memory since it first spilled were made in silence: their keys
-        // wait with the runs the emitter was not told of, set aside until the others are back.
-        SubTable[] silent = [];
-        if (Emitter is not null && part.Tables.Count > 0)
+        if (_memory is not { } memory)
         {
-            silent = [.. part.Tables];
-            part.Tables.Clear();
-            part.Restart();
-            Volatile.Write(ref part.Groups, 0);
+            await ReadBackAsync(part, TakeTables(part), step: null, cancellationToken).ConfigureAwait(false);
+            return;
         }
+
+        // What the part grouped in memory since it was first spilled is in no run: written as one more the first time the
+        // part is refused memory, it is there to be read again.
+        SubTable[] since = [];
+        using MemoryStep step = memory.Step();
+        while (true)
+        {
+            // An account of the attempt's own, which tells what it held and gives it all back at once. A Distinct's part,
+            // which cannot start again, takes past the budget what a page asks beyond what it waited for.
+            TableArrays account = TableArrays.OfStep(memory, step);
+            account.Overdraws = Emitter is not null;
+            _readBack = account;
+            try
+            {
+                if (part.Tables.Count > 0)
+                {
+                    since = TakeTables(part);
+                }
+
+                await ReadBackAsync(part, since, step, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            catch (VortexMemoryException refused) when (refused.Asked > 0 && Emitter is null)
+            {
+                // The part's groups are in its runs still: read again once what they held and the block refused are there.
+                long held = account.Out;
+                _ = TakeTables(part);
+                account.LetGo();
+                if (since.Length > 0)
+                {
+                    await WriteTablesAsync(part, since, emitted: false, cancellationToken).ConfigureAwait(false);
+                    since = [];
+                }
+
+                step.Refused(held, refused.Asked);
+                if (!await step.HoldAsync(step.Asked, cancellationToken).ConfigureAwait(false))
+                {
+                    throw;
+                }
+            }
+            finally
+            {
+                _readBack = null;
+                account.Step = null;
+            }
+        }
+    }
+
+    /// <summary>
+    /// The part's runs read back once and applied, then the sub-tables it made <paramref name="since"/> it first spilled, for
+    /// <paramref name="step"/>, which are let go once the part is whole. A <c>Distinct</c>'s part, whose keys are told
+    /// as they enter its set, cannot start again: each of its pages waits for its room before it is applied (<see cref="Growth"/>).
+    /// </summary>
+    private async ValueTask ReadBackAsync(CorePart part, SubTable[] since, MemoryStep? step, CancellationToken cancellationToken)
+    {
+        List<PartRun> runs = part.Runs!;
+        CoreApplier applier = new CoreApplier(this, lane: null);
+        int entryBytes = Shape.Words * sizeof(ulong);
+        int perPage = Page().Length / entryBytes;
 
         // The runs whose keys the emitter was told come back first, silently; then the others, whose
-        // keys not among them are told as they enter the part's set.
-        try
+        // keys not among them are told as they enter the part's set; the sub-tables made since, in silence too, with them.
+        foreach (bool emitted in (bool[])[true, false])
         {
-            foreach (bool emitted in (bool[])[true, false])
+            part.Silent = emitted;
+            foreach (PartRun run in runs)
             {
-                part.Silent = emitted;
-                foreach (PartRun run in runs)
+                if (run.Emitted != emitted)
                 {
-                    if (run.Emitted != emitted)
-                    {
-                        continue;
-                    }
-
-                    long offset = run.Offset;
-                    long left = run.Entries;
-                    while (left > 0)
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        int entries = (int)Math.Min(perPage, left);
-                        int bytes = entries * entryBytes;
-                        // Read into the words the batch is applied from, where they lie: no copy of the page.
-                        await _scratch!.ReadAsync(offset, _words.Bytes.AsMemory(0, bytes), cancellationToken).ConfigureAwait(false);
-                        PartBatch batch = new PartBatch(_words, 0, entries) { Count = entries };
-                        Pend(entries);
-                        applier.Apply(part, batch, burst: false);
-                        offset += bytes;
-                        left -= entries;
-                        await RoomAsync(cancellationToken).ConfigureAwait(false);
-                    }
+                    continue;
                 }
-            }
 
-            foreach (SubTable table in silent)
-            {
-                int from = 0;
-                while (from < table.Keys.Count)
+                long offset = run.Offset;
+                long left = run.Entries;
+                while (left > 0)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    from = table.CopyEntries(Shape, from, _words, out int copied);
-                    if (copied > 0)
-                    {
-                        PartBatch batch = new PartBatch(_words, 0, copied) { Count = copied };
-                        Pend(copied);
-                        applier.Apply(part, batch, burst: false);
-                        await RoomAsync(cancellationToken).ConfigureAwait(false);
-                    }
+                    int entries = (int)Math.Min(perPage, left);
+                    int bytes = entries * entryBytes;
+
+                    // Read into the words the batch is applied from, where they lie: no copy of the page.
+                    await _scratch!.ReadAsync(offset, _words.Bytes.AsMemory(0, bytes), cancellationToken).ConfigureAwait(false);
+                    await ApplyPageAsync(part, applier, entries, step, cancellationToken).ConfigureAwait(false);
+                    offset += bytes;
+                    left -= entries;
                 }
             }
         }
-        finally
+
+        foreach (SubTable table in since)
         {
-            foreach (SubTable table in silent)
+            table.DropUnmet();
+            int from = 0;
+            while (from < table.Keys.Count)
             {
-                table.Release();
+                cancellationToken.ThrowIfCancellationRequested();
+                from = table.CopyEntries(Shape, from, _words, out int copied);
+                if (copied > 0)
+                {
+                    await ApplyPageAsync(part, applier, copied, step, cancellationToken).ConfigureAwait(false);
+                }
             }
+        }
+
+        foreach (SubTable table in since)
+        {
+            table.Release();
         }
 
         part.Silent = false;
         part.Runs = null;
     }
 
-    /// <summary>A page applied, a <c>Distinct</c>'s reader waited for when the values told it pass what may wait for it.</summary>
-    private ValueTask RoomAsync(CancellationToken cancellationToken) =>
-        Emitter is { Overflowing: true } emitter ? emitter.RoomAsync(cancellationToken) : ValueTask.CompletedTask;
+    /// <summary>The first <paramref name="entries"/> entries of the words read applied to the part, its reader waited for when the values told it pass what may wait for it.</summary>
+    private async ValueTask ApplyPageAsync(CorePart part, CoreApplier applier, int entries, MemoryStep? step, CancellationToken cancellationToken)
+    {
+        if (Emitter is not null && step is not null)
+        {
+            // What the process cannot hold ahead is asked again a block at a time, as the page is applied.
+            _ = await step.HoldAsync(Growth(entries), cancellationToken).ConfigureAwait(false);
+        }
+
+        PartBatch batch = new PartBatch(_words, 0, entries) { Count = entries };
+        Pend(entries);
+        try
+        {
+            applier.Apply(part, batch, burst: false);
+        }
+        catch (VortexMemoryException)
+        {
+            Pend(-entries);
+            throw;
+        }
+
+        if (Emitter is { Overflowing: true } emitter)
+        {
+            await emitter.ReaderAsync(_memory, cancellationToken).ConfigureAwait(false);
+        }
+    }
 
     /// <summary>
     /// The part's sub-tables let go once delivered: their arrays back to the pool, their bytes kept

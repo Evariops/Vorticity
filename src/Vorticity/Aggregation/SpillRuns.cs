@@ -553,13 +553,15 @@ internal sealed class SpillRun(SpillFile file)
 internal sealed class SpillBuffer
 {
     private readonly QueryMemory? _memory;
+    private readonly MemoryStep? _step;
     private byte[] _bytes = [];
     private int _length;
 
-    /// <summary>A buffer of a page of <see cref="PageOf"/>'s bytes, taken now.</summary>
-    internal SpillBuffer(QueryMemory? memory, int lanes = 1)
+    /// <summary>A buffer of a page of <see cref="PageOf"/>'s bytes, taken now, from what <paramref name="step"/> holds ahead first when it is one's.</summary>
+    internal SpillBuffer(QueryMemory? memory, int lanes = 1, MemoryStep? step = null)
     {
         _memory = memory;
+        _step = step;
         Page = PageOf(memory, lanes);
         Grow(Page);
     }
@@ -584,6 +586,9 @@ internal sealed class SpillBuffer
     internal int Page { get; }
 
     internal int Length => _length;
+
+    /// <summary>The bytes it holds of its query's memory.</summary>
+    internal long Held => _bytes.Length;
 
     /// <summary>Whether its page is full: what it holds goes to the file before more is written.</summary>
     internal bool Full => _length >= Page;
@@ -659,7 +664,11 @@ internal sealed class SpillBuffer
         int grown = Scratch.Capacity(length, _bytes.Length);
 
         // Taken past the budget when it must: a spill is there to give memory back.
-        _memory?.Force(grown - _bytes.Length);
+        if (_step?.TryGrow(grown - _bytes.Length) != true)
+        {
+            _memory?.Force(grown - _bytes.Length);
+        }
+
         _memory?.Measure(grown - _bytes.Length);
         Array.Resize(ref _bytes, grown);
     }
@@ -720,50 +729,76 @@ internal sealed class RunMerge(
     internal const int MostPasses = 1024;
 
     /// <summary>
-    /// A part merged in one pass, as its runs hold it; when its budget cannot hold it and the plan counts distinct pairs, in
-    /// four times as many passes, and so on, each a read of the part's runs that keeps a share of the values alone
-    /// (<see cref="PairPass"/>): a group whose distinct values outweigh the budget, one customer's of all, is counted a
-    /// share at a time where its pairs, which go whole to its part, were refused whatever the parts.
+    /// A part merged in one pass, as its runs hold it. Refused memory, it gives back what it took and waits for that much and
+    /// the block it was refused, then reads its runs again (<see cref="MemoryStep"/>). Once no other work under the budget
+    /// would make the room, a plan that counts distinct pairs merges it in four times as many passes, and so on, each a read of
+    /// the part's runs that keeps a share of the values alone (<see cref="PairPass"/>): a group whose distinct values outweigh
+    /// the budget, one customer's of all, is counted a share at a time where its pairs, which go whole to its part, were
+    /// refused whatever the parts. Any other goes past the ceiling, the one work under the budget that does.
     /// </summary>
     internal override async ValueTask<(GroupKeys Keys, AggregateSlot[] Slots, long Reserved, long Measured)> MergeAsync(int part, CancellationToken cancellationToken)
     {
-        for (int passes = 1; ; passes *= 4)
+        using MemoryStep step = memory.Step();
+        int passes = 1;
+        while (true)
         {
+            // What the attempt's tables held when it was refused, everything given back since.
+            Attempt attempt = new Attempt();
             try
             {
-                return await MergeAsync(part, passes, cancellationToken).ConfigureAwait(false);
+                return await MergeAsync(part, passes, step, attempt, cancellationToken).ConfigureAwait(false);
             }
-            catch (VortexMemoryException) when (passes < MostPasses && CountsPairs())
+            catch (VortexMemoryException refused) when (refused.Asked > 0)
             {
-                // Everything the attempt took is given back: the next reads the runs again, in more passes.
-                spill.Passed(passes * 4);
+                step.Refused(attempt.Held, refused.Asked);
+                if (await step.RoomAsync(step.Asked, cancellationToken).ConfigureAwait(false))
+                {
+                    continue;
+                }
+
+                if (passes < MostPasses && CountsPairs())
+                {
+                    passes *= 4;
+                    step.Smaller();
+                    spill.Passed(passes);
+                }
+                else if (!await step.HoldAsync(step.Asked, cancellationToken).ConfigureAwait(false))
+                {
+                    throw;
+                }
             }
         }
+    }
+
+    /// <summary>One read of a part's runs: what its tables held of the query's memory when it was refused more.</summary>
+    private sealed class Attempt
+    {
+        internal long Held { get; set; }
     }
 
     /// <summary>Whether a slot of the plan counts distinct pairs.</summary>
     private bool CountsPairs() =>
         _countsPairs ??= Array.Exists(AggregationPartition.NewSlots(plan, settled, source), static slot => slot.CountsPairs);
 
-    private async ValueTask<(GroupKeys Keys, AggregateSlot[] Slots, long Reserved, long Measured)> MergeAsync(int part, int passes, CancellationToken cancellationToken)
+    private async ValueTask<(GroupKeys Keys, AggregateSlot[] Slots, long Reserved, long Measured)> MergeAsync(
+        int part, int passes, MemoryStep step, Attempt attempt, CancellationToken cancellationToken)
     {
         (int first, int past) = SpillRun.Of(part, bits);
 
         // Each array reserved alone, nothing ahead: a quarter of a megabyte ahead a part outweighs the
         // small parts of a small budget.
-        TableArrays account = new TableArrays(memory) { Exact = true };
+        TableArrays account = new TableArrays(memory) { Exact = true, Step = step };
         GroupKeys keys = kind.ForSpill(account);
         AggregateSlot[] slots = AggregationPartition.NewSlots(plan, settled, source, out _, account);
 
         // The states each section is read into, counted under an account of their own and given back at each section's
         // end, the part's account holding its table alone: made on none and never given back, fifty runs of 256 sections
         // left 12 800 sets of slots to the collector, uncounted, as the query ran short of memory.
-        TableArrays reading = new TableArrays(memory) { Exact = true };
+        TableArrays reading = new TableArrays(memory) { Exact = true, Step = step };
         SpillBuffer? buffer = null;
-        long room = 0;
         try
         {
-            buffer = new SpillBuffer(memory);
+            buffer = new SpillBuffer(memory, step: step);
             for (int pass = 0; pass < passes; pass++)
             {
                 PairPass which = new PairPass(pass, passes);
@@ -807,29 +842,22 @@ internal sealed class RunMerge(
             buffer = null;
             reading.LetGo();
 
-            // The table as its account counts it, and as much again for the batches its builder makes of it.
-            room = account.Out;
-            if (!memory.TryGrowNeeded(room))
-            {
-                room = 0;
-                throw memory.Exceeded("merge of a spilled group by", keys.Count, account.Out);
-            }
-
-            // What the account holds goes to the part, which gives it back once its batches are done with: the account
-            // forgets it, and the part's arrays go back to the pool counted nowhere. Kept by both, each part was given
-            // back twice, its arrays when built and its reservation when read, and the query's memory fell below zero
-            // in every spilled group by, the budget counting less than the query held until it ended.
-            long reserved = account.Reserved + room;
+            // What the account holds goes to the part, which gives it back once its batches are done with, their own blocks
+            // counted as they are rented: the account forgets it, and the part's arrays go back to the pool counted nowhere.
+            // Kept by both, each part was given back twice, its arrays when built and its reservation when read, and the
+            // query's memory fell below zero in every spilled group by, the budget counting less than the query held until
+            // it ended.
+            long reserved = account.Reserved;
             long measured = account.Out;
             account.Forget();
             return (keys, slots, reserved, measured);
         }
         catch
         {
+            attempt.Held = account.Reserved + reading.Reserved + (buffer?.Held ?? 0);
             buffer?.Release();
             reading.LetGo();
             account.LetGo();
-            memory.Shrink(room);
             throw;
         }
     }

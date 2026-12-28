@@ -263,6 +263,8 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
             await StartAsync().ConfigureAwait(false);
         }
 
+        // The pass of the core's path goes on by itself, waited for here.
+        using QueryMemory.Doing running = _emitter is null ? _memory!.Runs() : default;
         while (_emitter is null)
         {
             if (_tellNext < _tellEnd)
@@ -806,52 +808,77 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
     /// memory: the told run's values first, silently, then the others'; the values to tell, those past
     /// the told run's, are the set's last numbers.
     /// </summary>
+    /// <remarks>Refused memory, it lets the set go, no value of it told yet, and reads the part again in its turn (<see cref="MemoryStep"/>).</remarks>
     private async ValueTask ReadPartAsync(int part)
     {
-        (int first, int past) = SpillRun.Of(part, _bits);
-        _setAccount = new TableArrays(_memory!) { Exact = true };
-        GroupKeys set = _partition!.Keys!.ForSpill(_setAccount);
-        _set = set;
+        using MemoryStep step = _memory!.Step();
         SpillBuffer buffer = new SpillBuffer(_memory);
         try
         {
-            for (int r = 0; r < _runs.Length; r++)
+            while (true)
             {
-                if (r == 1)
+                try
                 {
-                    _next = set.Count;
+                    await ReadPartAsync(part, buffer, step).ConfigureAwait(false);
+                    _setAccount!.Step = null;
+                    return;
                 }
-
-                // As many of the run's sections at a time as a read of _readBytes takes, one at least.
-                SpillRun run = _runs[r];
-                int section = first;
-                while (section < past)
+                catch (VortexMemoryException refused) when (refused.Asked > 0)
                 {
-                    int end = section + 1;
-                    while (end < past && run.Starts[end + 1] - run.Starts[section] <= _readBytes)
+                    long held = _setAccount!.Reserved;
+                    LetPartGo();
+                    step.Refused(held, refused.Asked);
+                    if (!await step.HoldAsync(step.Asked, _cancellationToken).ConfigureAwait(false))
                     {
-                        end++;
+                        throw;
                     }
-
-                    int length = checked((int)(run.Starts[end] - run.Starts[section]));
-                    if (length > 0)
-                    {
-                        await run.File.ReadAsync(run.Starts[section], buffer.Ensure(length), _cancellationToken).ConfigureAwait(false);
-                        ReadSections(run, section, end, buffer.Span(length), set);
-                    }
-
-                    section = end;
                 }
-            }
-
-            if (_runs.Length == 1)
-            {
-                _next = set.Count;
             }
         }
         finally
         {
             buffer.Release();
+        }
+    }
+
+    private async ValueTask ReadPartAsync(int part, SpillBuffer buffer, MemoryStep step)
+    {
+        (int first, int past) = SpillRun.Of(part, _bits);
+        _setAccount = new TableArrays(_memory!) { Exact = true, Step = step };
+        GroupKeys set = _partition!.Keys!.ForSpill(_setAccount);
+        _set = set;
+        for (int r = 0; r < _runs.Length; r++)
+        {
+            if (r == 1)
+            {
+                _next = set.Count;
+            }
+
+            // As many of the run's sections at a time as a read of _readBytes takes, one at least.
+            SpillRun run = _runs[r];
+            int section = first;
+            while (section < past)
+            {
+                int end = section + 1;
+                while (end < past && run.Starts[end + 1] - run.Starts[section] <= _readBytes)
+                {
+                    end++;
+                }
+
+                int length = checked((int)(run.Starts[end] - run.Starts[section]));
+                if (length > 0)
+                {
+                    await run.File.ReadAsync(run.Starts[section], buffer.Ensure(length), _cancellationToken).ConfigureAwait(false);
+                    ReadSections(run, section, end, buffer.Span(length), set);
+                }
+
+                section = end;
+            }
+        }
+
+        if (_runs.Length == 1)
+        {
+            _next = set.Count;
         }
     }
 

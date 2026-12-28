@@ -384,6 +384,7 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
                     $"The group by spilled {parts} parts of its groups to its scratch, its memory budget holding no more: an order over them sorts in runs with filters alone before it and windows alone after it, and a window without an order needs every group at once. Give its session a larger QueryMemoryBudget, or filter the rows first.");
             }
 
+            using QueryMemory.Doing running = _outcome.Memory?.Runs() ?? default;
             first = await SortPartsAsync(sorted.Order, sorted.Skip, sorted.Reach).ConfigureAwait(false);
         }
         else
@@ -522,6 +523,7 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
     [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
     private async ValueTask<bool> NextSortedAsync()
     {
+        using QueryMemory.Doing running = _outcome?.Memory?.Runs() ?? default;
         while (true)
         {
             if (_position >= _sortReach || !await _sorted!.MoveNextAsync().ConfigureAwait(false))
@@ -574,6 +576,7 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
     [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
     private async ValueTask<bool> NextPartAsync()
     {
+        using QueryMemory.Doing running = _outcome?.Memory?.Runs() ?? default;
         while (true)
         {
             if (_part is { } part && _slate < part.Slates.Count)

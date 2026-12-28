@@ -83,6 +83,8 @@ internal sealed class ResultScanSource : StreamScanSource
 
     private protected override string Kind => "result";
 
+    private protected override bool AsksAnother => true;
+
     public override ValueTask<ScanPlan> ExplainAsync(ScanSpec spec, bool analyze, CancellationToken cancellationToken) => _query.ExplainAsync(analyze, cancellationToken);
 
     /// <summary>The result's batches, every column of every row: the query delivers them as it runs.</summary>

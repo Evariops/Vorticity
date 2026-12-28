@@ -107,6 +107,7 @@ internal static class PathQuestions
         {
             // Where the question starts: its memory goes down with the spec to the sources that read it.
             using QueryMemory memory = QueryMemory.Start(source.Session);
+            using QueryMemory.Doing running = memory.Runs();
             PathsQuestion question = new PathsQuestion(asked, exact, memory);
             await source.Rows.PathsAsync(spec.Under(memory), question, counters, cancellationToken).ConfigureAwait(false);
             reads = question.Reads;
