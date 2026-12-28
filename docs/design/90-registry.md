@@ -23,7 +23,7 @@ only the frames or chunks that hold them, while the others decode the chunk once
 | `vortex.struct` | a child per field | `core2025.05.0` | yes | per field |
 | `vortex.list` | Arrow's list, with offsets | `core2025.05.0` | yes, for lists whose rows abut, one offset per row | selective: the elements the rows name, when the elements select; the offsets decoded whole once per chunk when they do not |
 | `vortex.listview` | offsets and sizes, the plain form of lists | `core2025.10.0` | yes, for lists whose rows do not abut, and for a map's entries | selective: the elements the rows name, their ranges sorted and joined, when the elements select; the offsets and sizes decoded whole once per chunk when they do not |
-| `vortex.fixed_size_list` | a fixed-size list | `core2025.10.0` | yes | gather |
+| `vortex.fixed_size_list` | a fixed-size list | `core2025.10.0` | yes | selective: the elements the rows name, as many a row as the size, when the elements select |
 | `vortex.map` | a list view of key-value structs under the map dtype | `core2026.08.2` | yes | gather |
 | `vortex.ext` | an extension's storage | `core2025.05.0` | yes | its storage's |
 | `vortex.chunked` | a concatenation | `core2025.05.0` | no, since chunks are a layout here | per chunk |

@@ -4,6 +4,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Arrays;
 using Vorticity.Layouts;
+using Vorticity.Types;
 using Xunit;
 
 namespace Vorticity.Tests.Layouts;
@@ -148,6 +149,38 @@ public sealed partial class WindowedChunkTests
 
         Assert.Equal(string.Empty, wrong.ToString());
         Assert.True(ranged >= 14, $"only {ranged} encodings decode a range");
+    }
+
+    /// <summary>
+    /// Two rows of a list of a fixed size are decoded apart when their elements lie as far apart as two values of a number
+    /// decoded apart do, lists of lists by the elements of the innermost, and neighbours never are.
+    /// </summary>
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(5, 1)]
+    [InlineData(96, 1)]
+    [InlineData(768, 1)]
+    [InlineData(2_046, 1)]
+    [InlineData(2_047, 1)]
+    [InlineData(100_000, 1)]
+    [InlineData(4, 8)]
+    [InlineData(30, 100)]
+    public void RowsOfAListAreApartByTheirElements(int size, int inner)
+    {
+        DTypeArena types = new DTypeArena();
+        DType number = types.Primitive(PType.F32, Nullability.NonNullable);
+        int apart = FlatLayoutReader.GapOf(number);
+        DType list = types.FixedSizeList(inner == 1 ? number : types.FixedSizeList(number, (uint)inner, Nullability.NonNullable), (uint)size, Nullability.Nullable);
+
+        int gap = FlatLayoutReader.GapOf(list);
+
+        // From the last element of a row to the first of the row so many rows after it.
+        long elements = (long)size * inner;
+        Assert.InRange(gap, 2, apart);
+        Assert.True(((gap - 1) * elements) + 1 >= apart);
+        Assert.True(gap == 2 || ((gap - 2) * elements) + 1 < apart);
+        Assert.Equal(gap, FlatLayoutReader.GapOf(types.Extension("test.vector", list, default)));
+        Assert.Equal(apart, FlatLayoutReader.GapOf(types.FixedSizeList(number, 0, Nullability.NonNullable)));
     }
 
     private static bool Overrides(ArrayDecoder decoder, string method)
