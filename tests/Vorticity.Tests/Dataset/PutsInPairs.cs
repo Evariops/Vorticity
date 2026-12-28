@@ -9,11 +9,11 @@ using Vorticity.IO;
 namespace Vorticity.Tests.Dataset;
 
 /// <summary>
-/// A store that holds the first put of a data object, while <see cref="Holding"/>, until another is asked, and fails after
-/// ten seconds when none is; that refuses the put of the data object numbered <see cref="Fails"/>; and that holds the next
-/// commit until told.
+/// A store that holds the first put of an object under <paramref name="prefix"/>, a data object, while <see cref="Holding"/>,
+/// until another is asked, and fails after ten seconds when none is; that refuses the put of the one numbered
+/// <see cref="Fails"/>; and that holds the next commit until told.
 /// </summary>
-internal sealed class PutsInPairs(IObjectStore inner) : ForwardingStore(inner)
+internal sealed class PutsInPairs(IObjectStore inner, string prefix = "data/") : ForwardingStore(inner)
 {
     private readonly TaskCompletionSource _second = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     private TaskCompletionSource? _commit;
@@ -21,7 +21,7 @@ internal sealed class PutsInPairs(IObjectStore inner) : ForwardingStore(inner)
     private int _puts;
     private int _inFlight;
 
-    /// <summary>The puts of data objects the store has not answered.</summary>
+    /// <summary>The puts of those objects the store has not answered.</summary>
     internal int InFlight => Volatile.Read(ref _inFlight);
 
     /// <summary>Whether the first put is held until a second is asked.</summary>
@@ -35,7 +35,7 @@ internal sealed class PutsInPairs(IObjectStore inner) : ForwardingStore(inner)
 
     public override async ValueTask<PutOutcome> PutAsync(string key, PipeReader content, long length, PutCondition condition, CancellationToken cancellationToken)
     {
-        if (!key.StartsWith("data/", StringComparison.Ordinal))
+        if (!key.StartsWith(prefix, StringComparison.Ordinal))
         {
             if (_commit is { } held)
             {

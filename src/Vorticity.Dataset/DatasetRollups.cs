@@ -102,24 +102,33 @@ internal static class DatasetRollups
             // keys the handle has sealed under by then.
             DateTimeOffset started = dataset.Options.TimeProvider.GetUtcNow();
             long generation = dataset.KeyGeneration;
+            List<Run> due = [];
             foreach (Run run in ranks[rank - 1])
             {
                 (int first, int last) = Span(ranks, rank, run);
-                ReadOnlyMemory<byte> firstKey = objects[first].TreeKey;
-                ReadOnlyMemory<byte> lastKey = objects[last].TreeKey;
-                if (!run.Closed
-                    || (held.TryGetValue(Convert.ToHexString(firstKey.Span), out RollupEntry? kept)
-                        && kept.LastKey.Span.SequenceEqual(lastKey.Span) && kept.Children == run.Count))
+                if (run.Closed
+                    && !(held.TryGetValue(Convert.ToHexString(objects[first].TreeKey.Span), out RollupEntry? kept)
+                        && kept.LastKey.Span.SequenceEqual(objects[last].TreeKey.Span) && kept.Children == run.Count))
                 {
-                    continue;
+                    due.Add(run);
                 }
+            }
 
-                RollupEntry? written = rank == 1
-                    ? await FromObjectsAsync(dataset, version, key, bottom, objects, run, cancellationToken).ConfigureAwait(false)
-                    : await FromRollupsAsync(dataset, version, key, bottom, rank, objects, ranks, run, below, cancellationToken).ConfigureAwait(false);
-                if (written is not null)
+            // The runs of a rank side by side, a few at once, each holding its children's counts until its own is written: one
+            // after the other, each waited for its reads then its write, two or three round trips a rollup.
+            RollupEntry?[] written = new RollupEntry?[due.Count];
+            await Execution.Waits.ForAsync(
+                written.Length,
+                RunsAtOnce,
+                async (i, token) => written[i] = rank == 1
+                    ? await FromObjectsAsync(dataset, version, key, bottom, objects, due[i], token).ConfigureAwait(false)
+                    : await FromRollupsAsync(dataset, version, key, bottom, rank, objects, ranks, due[i], below, token).ConfigureAwait(false),
+                cancellationToken).ConfigureAwait(false);
+            foreach (RollupEntry? rollup in written)
+            {
+                if (rollup is not null)
                 {
-                    operations.Add(new DatasetOperation.PutRollup(written) { FirstPutAt = started, KeyGeneration = generation });
+                    operations.Add(new DatasetOperation.PutRollup(rollup) { FirstPutAt = started, KeyGeneration = generation });
                 }
             }
 
@@ -141,6 +150,9 @@ internal static class DatasetRollups
             }
         }
     }
+
+    /// <summary>The runs of a rank summed at once, at most: each reads its children side by side and holds their counts.</summary>
+    private const int RunsAtOnce = 8;
 
     /// <summary>The deepest level past 0 that holds objects, or null for none.</summary>
     private static int? Bottom(DatasetLevels levels)
@@ -390,7 +402,7 @@ internal static class DatasetRollups
         Task<byte[]?>[] reads = new Task<byte[]?>[children.Length];
         for (int c = 0; c < children.Length; c++)
         {
-            reads[c] = PlaintextAsync(dataset.Store, children[c], cancellationToken);
+            reads[c] = PlaintextAsync(dataset, children[c], cancellationToken);
         }
 
         byte[]?[] objectBytes = await Task.WhenAll(reads).ConfigureAwait(false);
@@ -447,9 +459,12 @@ internal static class DatasetRollups
     /// The plaintext of the rollup <paramref name="rollup"/>'s object, read whole through the reader of a data object, sealed
     /// or plain as the dataset is; null when the store holds fewer bytes than the reader says.
     /// </summary>
-    private static async Task<byte[]?> PlaintextAsync(IObjectStore store, RollupEntry rollup, CancellationToken cancellationToken)
+    private static async Task<byte[]?> PlaintextAsync(VortexDataset dataset, RollupEntry rollup, CancellationToken cancellationToken)
     {
-        ISegmentReader reader = await SealedObjectStore.OpenDataAsync(store, rollup.Key, rollup.Uid, rollup.Bytes, cancellationToken).ConfigureAwait(false);
+        // Through the session, which bounds the reads in flight of every run summed at once.
+        ISegmentReader reader = SessionReader.Wrap(
+            await SealedObjectStore.OpenDataAsync(dataset.Store, rollup.Key, rollup.Uid, rollup.Bytes, cancellationToken).ConfigureAwait(false),
+            dataset.Session);
         await using (reader.ConfigureAwait(false))
         {
             long length = await reader.GetLengthAsync(cancellationToken).ConfigureAwait(false);
