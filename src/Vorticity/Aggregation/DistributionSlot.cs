@@ -21,6 +21,12 @@ internal sealed class DistributionSlot<TValue, TResult> : SketchSlot<QuantileSke
     /// <summary>What a value adds at least to the growth the slot asks for: a sparse bucket's index and count.</summary>
     private const long BytesPerValue = sizeof(int) + sizeof(long);
 
+    /// <summary>
+    /// The groups whose sketches a core's cache holds, their windows and all: a value is counted there as it comes. Past
+    /// them it waits (<see cref="QuantileSketch.Wait(double)"/>): alike at 100 groups, a quarter faster and more from 200.
+    /// </summary>
+    private const int SketchesInCache = 128;
+
     private readonly int _bits;
     private readonly Func<QuantileSketch?, TResult> _final;
     private readonly bool _accounted;
@@ -136,11 +142,43 @@ internal sealed class DistributionSlot<TValue, TResult> : SketchSlot<QuantileSke
     {
         ReadOnlySpan<TValue> values = FixedReader.Values(input.Arena, input.Node, StorageKind.Primitive, ref _values, out ReadOnlySpan<ulong> valid);
         RowCursor rows = new RowCursor(_rows.And(input, input.Selection, valid), input.Start, input.End);
+        if (Groups <= SketchesInCache)
+        {
+            Count(values, groups, ref rows);
+        }
+        else
+        {
+            Wait(values, groups, ref rows);
+        }
+    }
+
+    /// <summary>
+    /// Counts each row's value in its group's sketch as it comes. A method of its own, as <see cref="Wait"/> is: in one
+    /// method, the loop the first queries did not take was compiled as one that never runs, and took twice as long.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void Count(ReadOnlySpan<TValue> values, ReadOnlySpan<int> groups, ref RowCursor rows)
+    {
         long grown = 0;
         long stepped = 0;
         while (rows.Next(out int row))
         {
             grown += Sketch(groups[row]).Add(double.CreateTruncating(values[row]));
+            stepped++;
+        }
+
+        Took(grown, stepped);
+    }
+
+    /// <summary>Leaves each row's value to wait in its group's sketch, to be counted there with others.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void Wait(ReadOnlySpan<TValue> values, ReadOnlySpan<int> groups, ref RowCursor rows)
+    {
+        long grown = 0;
+        long stepped = 0;
+        while (rows.Next(out int row))
+        {
+            grown += Sketch(groups[row]).Wait(double.CreateTruncating(values[row]));
             stepped++;
         }
 

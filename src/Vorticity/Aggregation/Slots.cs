@@ -282,6 +282,9 @@ internal abstract class AggregateSlot
     /// </summary>
     internal virtual long GrowthFor(AggregateSlot from, int groups) => GrowthFor(groups);
 
+    /// <summary>Whether a group's state is a sketch, which a merge walks whole, where another's is a few words.</summary>
+    internal virtual bool HoldsSketches => false;
+
     /// <summary>
     /// Whether the slot's states go to a lane's spill with its keys and come back: in the records, as
     /// their bytes, or written apart (<see cref="WriteStates"/>). Not a state with references, a caller's
