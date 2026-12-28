@@ -202,6 +202,187 @@ public sealed partial class ExternalSortTests
         }
     }
 
+    /// <summary>
+    /// Under a budget whose stores hold a hundred thousand rows, each is cut in a run a lane, sorted and written side by side:
+    /// more runs than stores, their ties still in the order the rows came in, within the budget.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AStoreOfManyRowsIsWrittenInARunALane(bool descending)
+    {
+        Row[] rows = Rows_();
+        string path = await WriteAsync(rows);
+        string scratch = TestScratch.Create("vorticity-sort-");
+        try
+        {
+            QueryMemoryBudget budget = new QueryMemoryBudget(48L << 20);
+            await using VortexSession session = VortexSession.Create(options =>
+            {
+                options.MaxDegreeOfParallelism = 4;
+                options.MemoryBudget = budget;
+                options.ScratchDirectory = scratch;
+            });
+
+            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+            List<NameValue> sorted = [];
+            int runs = 0;
+            await foreach (NameValue row in Sorted(file, descending).ToRecordsAsync(Ct))
+            {
+                if (sorted.Count == 0)
+                {
+                    runs = Directory.EnumerateFileSystemEntries(scratch).Count();
+                }
+
+                sorted.Add(row);
+            }
+
+            Assert.Equal(Expected(rows, descending), sorted);
+
+            // A run of 32 768 rows at the fewest: more of them than stores of a hundred thousand.
+            Assert.InRange(runs, 8, Rows / 32_768);
+            Assert.True(budget.PeakBytes <= budget.CeilingBytes, $"{budget.PeakBytes:N0} bytes at most under {budget.CeilingBytes:N0}");
+            Assert.Equal(0, budget.ReservedBytes);
+            Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
+        }
+        finally
+        {
+            Directory.Delete(scratch, recursive: true);
+            System.IO.File.Delete(path);
+        }
+    }
+
+    /// <summary>
+    /// The runs merged by a key of every kind, in both directions, alone and before another: numbers with nulls, decimals of 64
+    /// bits and past them, texts that part within their first eight bytes, after them or by their length alone,
+    /// truths and keys the rows nearly come in the order of. Many rows share a key: ties keep the order they came in.
+    /// </summary>
+    [Theory]
+    [InlineData(24, 1)]
+    [InlineData(4, 1)]
+    [InlineData(24, 4)]
+    public async Task RunsMergeInTheOrderOfAKeyOfAnyKind(int budgetOfMegabytesInEighths, int degree)
+    {
+        Wide[] rows = WideRows();
+        string directory = Path.Combine(AppContext.BaseDirectory, "external-sort");
+        Directory.CreateDirectory(directory);
+        string path = Path.Combine(directory, $"wide-{Environment.ProcessId}-{Guid.NewGuid():N}.vortex");
+        string scratch = TestScratch.Create("vorticity-sort-");
+        await using (VortexFileWriter writer = VortexSession.Default.CreateWriter<Wide>(path))
+        {
+            await writer.WriteAsync<Wide>(rows, Ct);
+            await writer.CompleteAsync(Ct);
+        }
+
+        try
+        {
+            QueryMemoryBudget budget = new QueryMemoryBudget((long)budgetOfMegabytesInEighths << 17);
+            await using VortexSession session = VortexSession.Create(options =>
+            {
+                options.MaxDegreeOfParallelism = degree;
+                options.MemoryBudget = budget;
+                options.ScratchDirectory = scratch;
+            });
+            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+
+            Comparer<string?> texts = NullLast<string>(string.CompareOrdinal);
+            Comparer<string?> textsDown = NullLast<string>((a, b) => string.CompareOrdinal(b, a));
+            Comparer<int?> numbers = NullLastValue<int>((a, b) => a.CompareTo(b));
+            Comparer<int?> numbersDown = NullLastValue<int>((a, b) => b.CompareTo(a));
+            await SameAsync(rows.OrderBy(r => r.Number, numbers), scan => scan.OrderBy(r => r.Number));
+            await SameAsync(rows.OrderBy(r => r.Number, numbersDown), scan => scan.OrderByDescending(r => r.Number));
+            await SameAsync(rows.OrderBy(r => r.Text, texts), scan => scan.OrderBy(r => r.Text));
+            await SameAsync(rows.OrderBy(r => r.Text, textsDown), scan => scan.OrderByDescending(r => r.Text));
+            await SameAsync(rows.OrderBy(r => r.Price), scan => scan.OrderBy(r => r.Price));
+            await SameAsync(rows.OrderByDescending(r => r.Price), scan => scan.OrderByDescending(r => r.Price));
+            await SameAsync(rows.OrderBy(r => r.Large), scan => scan.OrderBy(r => r.Large));
+            await SameAsync(rows.OrderByDescending(r => r.Large), scan => scan.OrderByDescending(r => r.Large));
+            await SameAsync(rows.OrderBy(r => r.Truth), scan => scan.OrderBy(r => r.Truth));
+            await SameAsync(rows.OrderByDescending(r => r.Unsigned), scan => scan.OrderByDescending(r => r.Unsigned));
+            await SameAsync(rows.OrderBy(r => r.Id), scan => scan.OrderBy(r => r.Id));
+            await SameAsync(rows.OrderByDescending(r => r.Id), scan => scan.OrderByDescending(r => r.Id));
+            // A chain of keys, the order of a group by of one row a group.
+            List<Chained> chained = [];
+            await foreach (Chained row in file.Scan<Wide>()
+                .GroupBy(r => r.Id)
+                .OrderBy(g => g.Max(r => r.Number)).ThenByDescending(g => g.Max(r => r.Large)).ThenBy(g => g.Key)
+                .Select(g => (g.Key, g.Max(r => r.Number), g.Max(r => r.Large))).As<Chained>()
+                .ToRecordsAsync(Ct))
+            {
+                chained.Add(row);
+            }
+
+            Assert.Equal(rows.OrderBy(r => r.Number, numbers).ThenByDescending(r => r.Large).ThenBy(r => r.Id).Select(r => new Chained(r.Id, r.Number, r.Large)), chained);
+            Assert.Equal(0, budget.ReservedBytes);
+            Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
+
+            async Task SameAsync(IEnumerable<Wide> expected, Func<Scan<Wide>, Scan<Wide>> sort)
+            {
+                List<Wide> sorted = [];
+                bool spilled = false;
+                Scan<Wide> scan = file.Scan<Wide>().Select(r => (r.Id, r.Number, r.Text, r.Price, r.Large, r.Truth, r.Unsigned)).As<Wide>();
+                await foreach (Wide row in sort(scan).ToRecordsAsync(Ct))
+                {
+                    spilled |= sorted.Count == 0 && Directory.EnumerateFileSystemEntries(scratch).Any();
+                    sorted.Add(row);
+                }
+
+                Assert.True(spilled, "no run written");
+                Assert.Equal(expected, sorted);
+                Assert.True(degree > 1 || budget.PeakBytes <= budget.CeilingBytes, $"{budget.PeakBytes:N0} bytes at most under {budget.CeilingBytes:N0}");
+                Assert.Equal(0, budget.ReservedBytes);
+                Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
+            }
+        }
+        finally
+        {
+            Directory.Delete(scratch, recursive: true);
+            System.IO.File.Delete(path);
+        }
+
+        static Comparer<T?> NullLast<T>(Comparison<T> values)
+            where T : class =>
+            Comparer<T?>.Create((a, b) => a is null || b is null ? (a is null).CompareTo(b is null) : values(a, b));
+
+        static Comparer<T?> NullLastValue<T>(Comparison<T> values)
+            where T : struct =>
+            Comparer<T?>.Create((a, b) => a is null || b is null ? (a is null).CompareTo(b is null) : values(a.Value, b.Value));
+    }
+
+    private static Wide[] WideRows()
+    {
+        Wide[] rows = new Wide[50_000];
+        for (int row = 0; row < rows.Length; row++)
+        {
+            ulong mix = (ulong)row * 0x9E37_79B9_7F4A_7C15UL;
+            int some = (int)((mix >> 24) % 9_000);
+
+            // Nulls in one stretch of the rows alone: a run may hold blocks with none beside blocks with some.
+            int? number = row > 20_000 && row % 3 == 0 ? null : some % 7 == 0 ? int.MaxValue : some - 4_500;
+            string? text = (some % 11) switch
+            {
+                0 => row % 2 == 0 ? null : string.Empty,
+                1 => new string('k', some % 12),
+                2 => "a name " + (some % 100),
+                3 => "a name longer than a word " + (some % 700),
+                4 => "é" + (some % 50),
+                5 => "k\0",
+                _ => some.ToString("D5", System.Globalization.CultureInfo.InvariantCulture),
+            };
+            decimal large = (some % 5) switch
+            {
+                0 => 79_228_162_514_264_337_593_543.95m - some,
+                1 => -79_228_162_514_264_337_593_543.95m + some,
+                2 => 92_233_720_368_547_758.07m + ((some % 3) * 0.01m),
+                3 => -92_233_720_368_547_758.08m - ((some % 3) * 0.01m),
+                _ => (some - 4_500) / 100m,
+            };
+            rows[row] = new Wide(row ^ 1, number, text, (some - 4_500) / 100m, large, some % 2 == 0, some % 4 == 0 ? ulong.MaxValue - (ulong)some : (ulong)some);
+        }
+
+        return rows;
+    }
+
     /// <summary>The rows sorted by their value, ties in the order they came, a null last and NaN after +∞ whichever the direction of the others.</summary>
     private static List<NameValue> Expected(Row[] rows, bool descending)
     {
@@ -274,4 +455,11 @@ public sealed partial class ExternalSortTests
 
     [VortexRecord]
     public partial record struct NameValue(string Name, double? Value);
+
+    [VortexRecord]
+    public partial record struct Chained(long Id, int? Number, [VortexColumn(Precision = 28, Scale = 2)] decimal Large);
+
+    [VortexRecord]
+    public partial record struct Wide(
+        long Id, int? Number, string? Text, [VortexColumn(Precision = 18, Scale = 2)] decimal Price, [VortexColumn(Precision = 28, Scale = 2)] decimal Large, bool Truth, ulong Unsigned);
 }

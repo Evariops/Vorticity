@@ -53,6 +53,60 @@ public sealed partial class VariantTests
         Assert.Throws<ArgumentException>(() => Variant.Object((null!, Variant.From(1L))));
     }
 
+    /// <summary>
+    /// A document is written the same after any others, and refused with the same words, whether or not the keys of those
+    /// were kept for it: the same keys at other depths, in another order, escaped, one more or one less, repeated, and texts
+    /// that are no document.
+    /// </summary>
+    [Fact]
+    public void JsonIsWrittenTheSameWhateverCameBeforeIt()
+    {
+        string many = "{" + string.Join(",", Enumerable.Range(0, 300).Select(i => $"\"key-{i % 299 + (i / 299 * 1_000)}\":{i}")) + "}";
+        string[] texts =
+        [
+            """{"a":1,"b":{"c":2}}""", """{"a":1,"b":2,"c":3}""", """{"a":{"b":{"c":4}}}""", """{"c":1,"b":2,"a":3}""", """{"a":1,"b":2}""",
+            """{"a":1,"b":2,"c":3,"d":"four"}""", """{"\u0061":1,"b":2,"c":3}""", """{"a":1,"b":2,"a":3}""", """{"a":1,"b":{"a":3}}""",
+            """[{"a":1},{"a":2}]""", """[{"a":1},{"a":2},{"a":3}]""", """{"a":1,"b":2,"c":3} 4""", """{"a":1,"b":2,"c":3""", """{"a":1,"b":2,"c":}""",
+            """{"a":1,/* said */"b":2,"c":3}""", "7", "[]", "{}", "null", "", "{\"a\":\"\\ud800\",\"b\":2,\"c\":3}", """{"ab":1,"c":2}""", """{"a":1,"bc":2}""",
+            """{"a":123456789012345678901234567890,"b":-1.5e300,"c":"é\n"}""", """{"é":1,"日本":[1,2,{"x":null}]}""", many,
+        ];
+        string[] expected = Array.ConvertAll(texts, text =>
+        {
+            // Documents of keys of their own, one after another: none is kept past them.
+            for (int i = 0; i < 20; i++)
+            {
+                _ = Variant.FromJson($"{{\"other-{i}\":1}}");
+            }
+
+            return Written(text);
+        });
+
+        Assert.Contains("ArgumentException", expected[7], StringComparison.Ordinal);
+        Random random = new Random(143);
+        for (int round = 0; round < 4_000; round++)
+        {
+            int text = random.Next(texts.Length);
+            for (int times = random.Next(1, 5); times > 0; times--)
+            {
+                string written = Written(texts[text]);
+                Assert.True(expected[text] == written, $"round {round}, {texts[text]}: {written} for {expected[text]}");
+            }
+        }
+
+        static string Written(string text)
+        {
+            try
+            {
+                Variant value = Variant.FromJson(text);
+                return Convert.ToHexString(value.Metadata.Span) + " " + Convert.ToHexString(value.Value.Span);
+            }
+            catch (ArgumentException refused)
+            {
+                return refused.GetType().Name + ": " + refused.Message;
+            }
+        }
+    }
+
     /// <summary>An object of scalars allocates its dictionary and its value, and nothing besides.</summary>
     [Fact]
     public void AnObjectOfScalarsAllocatesItsTwoArraysAlone()

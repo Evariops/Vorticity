@@ -1,3 +1,5 @@
+using System;
+using System.Buffers.Binary;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 
@@ -127,6 +129,36 @@ internal static class DecimalStorage
                 ThrowWidth(width);
                 return 0;
         }
+    }
+
+    /// <summary>
+    /// The storage of the bounds of a decimal column of <paramref name="precision"/> digits: its own, or a wider one where
+    /// they do not fit it. A column's values are not held to its digits, and a bound cut to them would bound nothing.
+    /// </summary>
+    internal static DecimalStorageType ForBounds(byte precision, long min, long max)
+    {
+        DecimalStorageType own = ForPrecision(precision);
+        while (own < DecimalStorageType.I64)
+        {
+            int unused = 64 - (8 * ByteWidth(own));
+            if ((min << unused) >> unused == min && (max << unused) >> unused == max)
+            {
+                break;
+            }
+
+            own++;
+        }
+
+        return own;
+    }
+
+    /// <summary>Writes <paramref name="value"/> over the whole of <paramref name="destination"/>, little-endian, its sign extended.</summary>
+    internal static void WriteLittleEndian(Span<byte> destination, long value)
+    {
+        Span<byte> bytes = stackalloc byte[Int256.ByteCount];
+        bytes.Fill((byte)(value >> 63));
+        BinaryPrimitives.WriteInt64LittleEndian(bytes, value);
+        bytes[..destination.Length].CopyTo(destination);
     }
 
     /// <summary>

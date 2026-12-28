@@ -62,13 +62,20 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
     /// Room for the values that <paramref name="expected"/> rows will meet, as a uniform column's: grown by doubling, their
     /// table placed every one again at each step.
     /// </summary>
-    internal override void Foretell(long rows, long expected, long groups, QueryMemory? memory, int lanes)
+    internal override void Foretell(long rows, long expected, long groups, QueryMemory? memory, int lanes, bool whole)
     {
         long values = AggregationPartition.ForetoldValues(rows, _values.Count, expected);
         if (values >= 2L * _values.Count && values <= int.MaxValue / 4
             && (memory is null || memory.CanGrow(_values.GrowthFor((int)values - _values.Count) * lanes)))
         {
             _values.Reserve((int)values, (int)values);
+        }
+
+        // Pairs whose bits, a value's number each, would weigh less than their table are left to become them.
+        if (whole && !_one && groups <= int.MaxValue
+            && DistinctBits.BytesFor((int)groups, 0, Math.Max(values, 1) - 1) > DistinctPairs<int>.BytesOf(AggregationPartition.ForetoldValues(rows, _pairs.Count, expected)))
+        {
+            _pairs.TryLay(rows, expected, groups, memory, lanes, _counts);
         }
     }
 
@@ -233,7 +240,7 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
 
             if (groups.IsEmpty)
             {
-                _counts[group] += _pairs.AddMany(group, numbers[..count]);
+                _pairs.AddMany(group, numbers[..count], _counts);
                 continue;
             }
 
@@ -418,6 +425,8 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
     internal override void MergeFrom(AggregateSlot other, ReadOnlySpan<int> from, ReadOnlySpan<int> into)
     {
         BytesDistinctSlot source = (BytesDistinctSlot)other;
+        Settle();
+        source.Settle();
         ByteKeyTable values = source._values;
         if (_one)
         {
@@ -482,7 +491,13 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
         return known >= 0 ? known : numbers[number] = _values.GetOrAdd(values.KeyOf(number), values.SeedHashOf(number), out _);
     }
 
-    internal override long Result(int group) => _counts[group];
+    internal override long Result(int group) => _pairs.Laid is null ? _counts[group] : throw PairedParts.Uncounted();
+
+    /// <inheritdoc/>
+    internal override void Settle() => _pairs.Settle(_counts);
+
+    /// <inheritdoc/>
+    public bool Laid => _pairs.Laid is not null;
 
     internal override bool SpillsStates => true;
 
@@ -503,6 +518,7 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
     /// <summary>Each group's values, their number first, each after its length.</summary>
     internal override void WriteStates(ReadOnlySpan<int> groups, SpillBuffer buffer)
     {
+        Settle();
         foreach (int group in groups)
         {
             int at = buffer.Length;
@@ -572,10 +588,18 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
     /// <summary>
     /// The values of every lane numbered alike first, by parts of their hash side by side, then the pairs of a group and
     /// one of those numbers counted by parts (<see cref="PairedParts.CountAsync"/>); for a slot of one group, the values of
-    /// the parts alone.
+    /// the parts alone. The values of one lane alone have their numbers already.
     /// </summary>
     public async Task MergeInPartsAsync(AggregateSlot[] slots, int[][] maps, int groups, int parts, Execution.Spread degree, QueryMemory? memory, CancellationToken cancellationToken)
     {
+        if (slots.Length == 1 && !_one)
+        {
+            await PairedParts.CountAsync([_pairs], null, 0, maps, groups, parts, degree, memory, _counts, cancellationToken).ConfigureAwait(false);
+            _values.Clear();
+            _pairs.Clear();
+            return;
+        }
+
         BytesDistinctSlot[] all = Array.ConvertAll(slots, static slot => (BytesDistinctSlot)slot);
         int shift = 64 - BitOperations.Log2((uint)parts);
         ((int[] Placed, int[] Starts)[] cuts, _, long cut) = await PairedParts.CutAsync(
@@ -740,7 +764,7 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
             _values.Clear();
             _codesOf = default;
         }
-        else if (!_one && _values.Count > (2L * _pairs.Count) + LeastForgotten)
+        else if (!_one && !Laid && _values.Count > (2L * _pairs.Count) + LeastForgotten)
         {
             Forget();
         }

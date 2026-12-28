@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Threading;
@@ -112,6 +113,78 @@ public sealed partial class RefreshExceptionTests
             Assert.Equal(0, Thrown.Value.Value);
             Thrown.Value = null;
             Assert.Equal((1, 1), (store.CountOf(ObjectOperation.Read), store.CountOf(ObjectOperation.Head)));
+        }
+    }
+
+    /// <summary>
+    /// A reader two versions late reads them in two round trips, each beside a head for the one after; one
+    /// <paramref name="behind"/> by more reads the newest in two more: one listing, and its read beside a head that finds
+    /// nothing after it.
+    /// </summary>
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(9)]
+    [InlineData(40)]
+    public async Task ARefreshFarBehindListsOnceAtMost(int behind)
+    {
+        await using MemoryObjectStore inner = new MemoryObjectStore();
+        await using CountingObjectStore store = new CountingObjectStore(inner);
+        await using VortexDataset writer = await VortexDataset.CreateAsync(store, Point.Schema, new DatasetOptions(), Ct);
+        await AppendAsync(writer, 1);
+        await using VortexDataset reader = await VortexDataset.OpenAsync(store, new DatasetOptions(), Ct);
+        await reader.RefreshAsync(Ct);
+        await AppendAsync(writer, 1, behind);
+        store.Reset();
+        Assert.Equal(writer.Version, await reader.RefreshAsync(Ct));
+        Assert.Equal(
+            behind == 2 ? (2, 2, 0) : (3, 3, 1),
+            (store.CountOf(ObjectOperation.Read), store.CountOf(ObjectOperation.Head), store.CountOf(ObjectOperation.List)));
+        Assert.Equal(behind + 1, await reader.Scan<Point>().CountAsync(Ct));
+    }
+
+    /// <summary>A listing that names a version passed since is no answer: heads find the versions after it, and the newest is read.</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(3)]
+    [InlineData(11)]
+    public async Task ARefreshPastAListingThatLagsFindsTheNewest(int listed)
+    {
+        await using MemoryObjectStore inner = new MemoryObjectStore();
+        LaggingLists store = new LaggingLists(inner);
+        await using VortexDataset writer = await VortexDataset.CreateAsync(inner, Point.Schema, new DatasetOptions(), Ct);
+        await AppendAsync(writer, 1);
+        await using VortexDataset reader = await VortexDataset.OpenAsync(store, new DatasetOptions(), Ct);
+        await reader.RefreshAsync(Ct);
+        await AppendAsync(writer, 1, listed);
+        store.Hidden = writer.Version;
+        await AppendAsync(writer, 1 + listed, 12);
+        Assert.Equal(writer.Version, await reader.RefreshAsync(Ct));
+        Assert.Equal(listed + 13, await reader.Scan<Point>().CountAsync(Ct));
+    }
+
+    /// <summary>A store whose listings of commits leave out the versions after <see cref="Hidden"/>, when it is not 0.</summary>
+    private sealed class LaggingLists(IObjectStore inner) : ForwardingStore(inner)
+    {
+        internal ulong Hidden { get; set; }
+
+        public override async IAsyncEnumerable<ObjectListing> ListAsync(string prefix, string? startAfter, [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            await foreach (ObjectListing listed in Inner.ListAsync(prefix, startAfter, cancellationToken))
+            {
+                if (Hidden == 0 || !CommitKey.TryParse(listed.Key, out ulong version) || version <= Hidden)
+                {
+                    yield return listed;
+                }
+            }
+        }
+    }
+
+    private static async Task AppendAsync(VortexDataset dataset, long after, int times)
+    {
+        for (int i = 0; i < times; i++)
+        {
+            await AppendAsync(dataset, after + i + 1);
         }
     }
 

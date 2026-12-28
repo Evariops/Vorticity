@@ -76,6 +76,7 @@ internal static class Aggregators
             PType.F32 => () => new ChosenBySlot<float>(max, StorageKind.Primitive),
             _ => () => new ChosenBySlot<double>(max, StorageKind.Primitive),
         },
+        StorageKind.ShortDecimal => () => new ChosenBySlot<long>(max, StorageKind.ShortDecimal),
         StorageKind.Decimal => () => new ChosenBySlot<Int128>(max, StorageKind.Decimal),
         _ => throw by.Unsupported(max ? "a MaxBy" : "a MinBy"),
     };
@@ -260,7 +261,9 @@ internal static class Aggregators
                 PType.F32 => static () => new FixedCardinalitySlot<float>(StorageKind.Primitive),
                 _ => static () => new FixedCardinalitySlot<double>(StorageKind.Primitive),
             },
-            StorageKind.Decimal => static () => new FixedCardinalitySlot<Int128>(StorageKind.Decimal),
+
+            // A decimal of any width through 38 digits is hashed as its 128 bits: a sketch meets others over the column.
+            StorageKind.ShortDecimal or StorageKind.Decimal => static () => new FixedCardinalitySlot<Int128>(StorageKind.Decimal),
             StorageKind.Decimal256 => static () => new FixedCardinalitySlot<Int256>(StorageKind.Decimal256),
             StorageKind.Uuid => static () => new FixedCardinalitySlot<UInt128>(StorageKind.Uuid),
             StorageKind.Bytes => static () => new BytesCardinalitySlot(),
@@ -287,6 +290,7 @@ internal static class Aggregators
                 PType.F32 => static () => new FixedDistinctSlot<float>(StorageKind.Primitive),
                 _ => static () => new FixedDistinctSlot<double>(StorageKind.Primitive),
             },
+            StorageKind.ShortDecimal => static () => new FixedDistinctSlot<long>(StorageKind.ShortDecimal),
             StorageKind.Decimal => static () => new FixedDistinctSlot<Int128>(StorageKind.Decimal),
             StorageKind.Decimal256 => static () => new FixedDistinctSlot<Int256>(StorageKind.Decimal256),
             StorageKind.Uuid => static () => new FixedDistinctSlot<UInt128>(StorageKind.Uuid),
@@ -316,11 +320,11 @@ internal static class Aggregators
                 PType.F32 => FloatSum<float, T>(static s => T.CreateChecked(s.Value), static s => T.CreateChecked(s.Value)),
                 _ => FloatSum<double, T>(static s => T.CreateChecked(s.Value), static s => T.CreateChecked(s.Value)),
             },
-            StorageKind.Decimal or StorageKind.Decimal256 => Unsourced(DecimalSumSlot<T>(shape)),
+            StorageKind.ShortDecimal or StorageKind.Decimal or StorageKind.Decimal256 => DecimalSumSlot<T>(shape),
             _ => throw shape.Unsupported("a sum"),
         };
 
-        Func<ScanSource?, AggregateSlot<T>>? alone = shape.Kind != StorageKind.Primitive ? null : shape.PType switch
+        Func<ScanSource?, AggregateSlot<T>>? alone = shape.Kind == StorageKind.ShortDecimal ? ShortDecimalAlone<T>(shape) : shape.Kind != StorageKind.Primitive ? null : shape.PType switch
         {
             PType.I8 => SignedAlone<sbyte, T>(shape),
             PType.I16 => SignedAlone<short, T>(shape),
@@ -346,8 +350,8 @@ internal static class Aggregators
         ColumnShape shape, Func<SumState<long>, TResult> narrow, Func<SumState<Int128>, TResult> wide)
         where TValue : unmanaged, IBinaryInteger<TValue> =>
         source => Proven(source, shape, (UInt128)long.MaxValue)
-            ? new FixedSlot<TValue, SumState<long>, NarrowSignedSum<TValue>, TResult>(StorageKind.Primitive, narrow)
-            : new FixedSlot<TValue, SumState<Int128>, SignedSum<TValue>, TResult>(StorageKind.Primitive, wide);
+            ? new FixedSlot<TValue, SumState<long>, NarrowSignedSum<TValue>, TResult>(shape.Kind, narrow)
+            : new FixedSlot<TValue, SumState<Int128>, SignedSum<TValue>, TResult>(shape.Kind, wide);
 
     /// <summary>The state of a sum of unsigned integers: 64 bits where the statistics prove its rows times its largest value stay below 2^64.</summary>
     private static Func<ScanSource?, AggregateSlot<TResult>> Unsigned<TValue, TResult>(
@@ -411,26 +415,41 @@ internal static class Aggregators
 
     /// <summary>The sum of a decimal column as a <see cref="VortexDecimal"/>, exact at any precision.</summary>
     internal static Sym<VortexDecimal> SumDecimal(ColumnShape shape) =>
-        shape.Kind is StorageKind.Decimal or StorageKind.Decimal256
-            ? new Sym<VortexDecimal>(new AggregateNode<VortexDecimal>(AggregateKind.Sum, shape, DecimalSumSlot<VortexDecimal>(shape), null))
+        shape.Kind is StorageKind.ShortDecimal or StorageKind.Decimal or StorageKind.Decimal256
+            ? new Sym<VortexDecimal>(new AggregateNode<VortexDecimal>(
+                AggregateKind.Sum, shape, DecimalSumSlot<VortexDecimal>(shape), null, alone: shape.Kind == StorageKind.ShortDecimal ? ShortDecimalAlone<VortexDecimal>(shape) : null))
             : throw shape.Unsupported("a sum as VortexDecimal");
 
     /// <summary>
-    /// The state of a decimal sum: a 128-bit total for eighteen digits or fewer, which cannot overflow
-    /// below 2^67 rows, and above that a narrow total spilled into 320 bits, which never does.
+    /// The state of a decimal sum: for eighteen digits or fewer the one of the 64-bit integers its unscaled values are, in
+    /// 128 bits, and above that a narrow total spilled into 320 bits. Neither overflows, whatever the rows and whatever the
+    /// statistics say of them.
     /// </summary>
-    private static Func<AggregateSlot<T>> DecimalSumSlot<T>(ColumnShape shape)
+    /// <remarks>
+    /// Sums of 64 bits where the statistics bound them, as <see cref="Signed{TValue, TResult}"/> takes an integer's, took a
+    /// tenth to a fifth less over a million groups and nothing less over a hundred, for a total that wraps around when a
+    /// file's statistics understate its values.
+    /// </remarks>
+    private static Func<ScanSource?, AggregateSlot<T>> DecimalSumSlot<T>(ColumnShape shape)
     {
         int precision = shape.Type.Precision;
         int scale = shape.Type.Scale;
         return shape.Kind switch
         {
-            StorageKind.Decimal when precision <= 18 =>
-                () => new FixedSlot<Int128, SumState<Int128>, DecimalSum, T>(StorageKind.Decimal, s => DecimalAs<T>(new Int256(s.Sum), precision, scale)),
+            StorageKind.ShortDecimal => _ => new FixedSlot<long, SumState<Int128>, SignedSum<long>, T>(
+                StorageKind.ShortDecimal, s => DecimalAs<T>(new Int256(s.Sum), precision, scale)),
             StorageKind.Decimal =>
-                () => new FixedSlot<Int128, SumState<WideSum>, WideDecimalSum, T>(StorageKind.Decimal, s => DecimalAs<T>(in s.Sum, precision, scale)),
-            _ => () => new FixedSlot<Int256, SumState<WideSum>, Decimal256Sum, T>(StorageKind.Decimal256, s => DecimalAs<T>(in s.Sum, precision, scale)),
+                _ => new FixedSlot<Int128, SumState<WideSum>, WideDecimalSum, T>(StorageKind.Decimal, s => DecimalAs<T>(in s.Sum, precision, scale)),
+            _ => _ => new FixedSlot<Int256, SumState<WideSum>, Decimal256Sum, T>(StorageKind.Decimal256, s => DecimalAs<T>(in s.Sum, precision, scale)),
         };
+    }
+
+    /// <summary>The state of a sum of decimals of eighteen digits or fewer that no mean reads: its unscaled total alone, in 128 bits.</summary>
+    private static Func<ScanSource?, AggregateSlot<T>> ShortDecimalAlone<T>(ColumnShape shape)
+    {
+        int precision = shape.Type.Precision;
+        int scale = shape.Type.Scale;
+        return _ => new FixedSlot<long, Int128, SignedTotal<long>, T>(StorageKind.ShortDecimal, s => DecimalAs<T>(new Int256(s), precision, scale));
     }
 
     internal static Sym<double?> Average(ColumnShape shape)
@@ -454,10 +473,10 @@ internal static class Aggregators
                     _ => FloatSum<double, double?>(static s => Mean(s.Value, s.Count), static s => Mean(s.Value, s.Count)),
                 };
                 break;
-            case StorageKind.Decimal when shape.Type.Precision <= 18:
+            case StorageKind.ShortDecimal:
             {
                 double unit = Math.Pow(10, shape.Type.Scale);
-                create = _ => new FixedSlot<Int128, SumState<Int128>, DecimalSum, double?>(StorageKind.Decimal, s => s.Count == 0 ? null : (double)s.Sum / unit / s.Count);
+                create = _ => new FixedSlot<long, SumState<Int128>, SignedSum<long>, double?>(StorageKind.ShortDecimal, s => s.Count == 0 ? null : (double)s.Sum / unit / s.Count);
                 break;
             }
 
@@ -504,6 +523,7 @@ internal static class Aggregators
                 PType.F32 => source => VarianceSlot<float>(source, shape, 1, deviation),
                 _ => source => VarianceSlot<double>(source, shape, 1, deviation),
             },
+            StorageKind.ShortDecimal => source => VarianceSlot<long>(source, shape, Math.Pow(10, -shape.Type.Scale), deviation),
             StorageKind.Decimal => source => VarianceSlot<Int128>(source, shape, Math.Pow(10, -shape.Type.Scale), deviation),
             _ => throw shape.Unsupported(deviation ? "a standard deviation" : "a variance"),
         };
@@ -584,6 +604,7 @@ internal static class Aggregators
                 PType.F32 => Extreme<float, T>(shape, max),
                 _ => Extreme<double, T>(shape, max),
             },
+            StorageKind.ShortDecimal => Extreme<long, T>(shape, max),
             StorageKind.Decimal => Extreme<Int128, T>(shape, max),
             StorageKind.Decimal256 => Unsourced(OrderedExtreme<Int256, T>(shape, max)),
             StorageKind.Uuid => Extreme<UInt128, T>(shape, max),
@@ -670,8 +691,9 @@ internal static class Aggregators
     /// <summary>
     /// The value an extreme's state starts from, which says that no value was seen, when no row of the
     /// source can hold it: NaN for a float, which no add keeps; for a decimal of 38 digits or fewer, the
-    /// end of 128 bits, past all of them; for an integer, the end of its range the extreme moves away
-    /// from, where the statistics prove the column stops short of it. A uuid may hold any 128 bits.
+    /// end of the bits its values are read in, past all of them; for an integer, the end of its range the
+    /// extreme moves away from, where the statistics prove the column stops short of it. A uuid may hold any
+    /// 128 bits.
     /// </summary>
     private static bool Unreached<TValue>(ScanSource? source, ColumnShape shape, bool max, out TValue seed)
         where TValue : unmanaged, INumber<TValue>, IMinMaxValue<TValue>
@@ -683,7 +705,7 @@ internal static class Aggregators
         }
 
         seed = max ? TValue.MinValue : TValue.MaxValue;
-        if (shape.Kind == StorageKind.Decimal)
+        if (shape.Kind is StorageKind.ShortDecimal or StorageKind.Decimal)
         {
             return true;
         }
@@ -830,7 +852,7 @@ internal static class Aggregators
                 // A float sum is the indexed sum's, the same bits under every cut; the writer's is
                 // a plain one, whose last bits follow its order.
                 return false;
-            case StorageKind.Decimal when typeof(T) == typeof(decimal) && shape.Type.Precision + 10 <= 28:
+            case StorageKind.ShortDecimal when typeof(T) == typeof(decimal):
                 if (statistics.TryGetSum(out decimal total))
                 {
                     value = Unsafe.As<decimal, T>(ref total);
@@ -873,7 +895,7 @@ internal static class Aggregators
             case StorageKind.Primitive:
                 // A float mean is the indexed sum's over the count, which the writer's sum is not.
                 return false;
-            case StorageKind.Decimal when shape.Type.Precision + 10 <= 28:
+            case StorageKind.ShortDecimal:
                 if (!statistics.TryGetSum(out decimal total))
                 {
                     return false;

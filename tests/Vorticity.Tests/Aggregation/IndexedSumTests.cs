@@ -19,6 +19,12 @@ public sealed class IndexedSumTests
     // units of 2^6.
     private static readonly double Largest = 1 - Math.ScaleB(1.0, 32);
 
+    private static readonly double[] s_specials =
+    [
+        0, -0.0, double.NaN, double.PositiveInfinity, double.NegativeInfinity, double.Epsilon, -double.Epsilon,
+        double.MaxValue, -double.MaxValue, 1e300, 1e30, -1e30, 1e-310,
+    ];
+
     // The three high parts of a wide sum's high word, below its count of epochs.
     private const long HighParts = (1L << 54) - 1;
 
@@ -208,6 +214,92 @@ public sealed class IndexedSumTests
 
         Assert.Equal(BitConverter.DoubleToInt64Bits(repeated.Value), BitConverter.DoubleToInt64Bits(weighted.Value));
         Assert.Equal(repeated.Count, weighted.Count);
+    }
+
+    // A span of any length, into an empty sum or one at any top: the words its values one at a time give, whether they lie
+    // within the top, call for a higher one, or hold a NaN, an infinity or a value past the extractors in any lane.
+    [Fact]
+    public void ASpanIsItsValuesOneAtATime()
+    {
+        Random random = new Random(20261224);
+        foreach (int length in (int[])[0, 1, 3, 4, 7, 8, 9, 15, 16, 17, 31, 33, 100, 2_047, 2_048, 2_049, 5_000])
+        {
+            for (int trial = 0; trial < 40; trial++)
+            {
+                int range = random.Next(1, 60);
+                double[] values = new double[length];
+                for (int i = 0; i < length; i++)
+                {
+                    values[i] = (random.NextDouble() - 0.5) * Math.ScaleB(1.0, random.Next(-range, range));
+                }
+
+                if (length > 0 && trial % 4 != 0)
+                {
+                    values[random.Next(length)] = s_specials[random.Next(s_specials.Length)];
+                }
+
+                IndexedSum span = default;
+                if (trial % 3 != 0)
+                {
+                    span.Add(Math.ScaleB(1.0, random.Next(-80, 80)));
+                }
+
+                IndexedSum plain = span;
+                span.AddSpan(values);
+                foreach (double value in values)
+                {
+                    plain.Add(value);
+                }
+
+                Assert.Equal(Words(in plain), Words(in span));
+            }
+        }
+    }
+
+    // A window of rows folded into their groups' sums: the words each row added to its group gives, whatever the group's top,
+    // rows of one group side by side, groups with no value yet and values of every kind among them, at any place in a record.
+    [Fact]
+    public void AWindowFoldedIsItsRowsOneAtATime()
+    {
+        Random random = new Random(20261225);
+        foreach (int groups in (int[])[1, 2, 5, 100, 3_000])
+        {
+            foreach (int rows in (int[])[0, 1, 3, 4, 5, 8, 11, 64, 2_048])
+            {
+                for (int trial = 0; trial < 12; trial++)
+                {
+                    int stride = 4 + (trial % 4);
+                    int offset = trial % 4 * sizeof(ulong);
+                    int start = trial % 3;
+                    int[] of = new int[start + rows + 3];
+                    double[] values = new double[of.Length];
+                    for (int row = 0; row < of.Length; row++)
+                    {
+                        of[row] = random.Next(groups);
+                        values[row] = (random.NextDouble() - 0.5) * (trial % 2 == 0 ? 100 : Math.ScaleB(1.0, random.Next(-60, 60)));
+                        if (trial % 5 == 4 && random.Next(9) == 0)
+                        {
+                            values[row] = s_specials[random.Next(s_specials.Length)];
+                        }
+                    }
+
+                    ulong[] folded = new ulong[groups * stride];
+                    ulong[] plain = new ulong[groups * stride];
+                    StateView<IndexedSum> states = new StateView<IndexedSum>(folded, stride, offset);
+                    StateView<IndexedSum> expected = new StateView<IndexedSum>(plain, stride, offset);
+                    for (int round = 0; round < 3; round++)
+                    {
+                        IndexedSum.Fold(states, of, values, start, start + rows);
+                        for (int row = start; row < start + rows; row++)
+                        {
+                            expected[of[row]].Add(values[row]);
+                        }
+                    }
+
+                    Assert.Equal(plain, folded);
+                }
+            }
+        }
     }
 
     [Fact]
@@ -503,6 +595,8 @@ public sealed class IndexedSumTests
 
         return sum.Value;
     }
+
+    private static (long, long, long, long) Words(in IndexedSum sum) => (sum.M0, sum.M1, sum.M2, sum.Meta);
 
     /// <summary>Values of mixed signs, their magnitudes spread over <paramref name="spread"/> binades, a few cancelling.</summary>
     private static double[] Values(int seed, int count, int spread)

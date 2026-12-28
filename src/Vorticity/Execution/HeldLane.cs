@@ -19,7 +19,7 @@ internal sealed class HeldLane(LaneBudget lanes, long entered)
 {
     private long _entered = entered;
 
-    /// <summary>The waits the lane was given back for, which were not done when the flow came to them.</summary>
+    /// <summary>The waits for the store to take what the flow wrote that the lane was given back for (<see cref="WhileAsync{T}(ValueTask{T})"/>), which were not done when the flow came to them.</summary>
     internal int GivenBack { get; private set; }
 
     /// <summary>Gives the lane back for good: the flow ends.</summary>
@@ -34,9 +34,15 @@ internal sealed class HeldLane(LaneBudget lanes, long entered)
     /// <inheritdoc cref="WhileAsync{T}(ValueTask{T})"/>
     internal ValueTask WhileAsync(ValueTask wait) => wait.IsCompleted ? wait : GiveBackAsync(wait);
 
-    private async ValueTask<T> GiveBackAsync<T>(ValueTask<T> wait)
+    /// <summary>
+    /// As <see cref="WhileAsync{T}(ValueTask{T})"/>, for a step of the flow that mostly waits without writing what the flow
+    /// made, its inputs' opens or its commit: not counted in <see cref="GivenBack"/>.
+    /// </summary>
+    internal ValueTask<T> AsideAsync<T>(ValueTask<T> step) => step.IsCompleted ? step : GiveBackAsync(step, counted: false);
+
+    private async ValueTask<T> GiveBackAsync<T>(ValueTask<T> wait, bool counted = true)
     {
-        GivenBack++;
+        GivenBack += counted ? 1 : 0;
         lanes.Exit(_entered);
         try
         {

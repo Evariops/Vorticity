@@ -22,10 +22,13 @@ public sealed partial class FootprintTests
         string path = await WriteAsync();
         try
         {
-            long one = await StateBytesAsync(path, degree: 1);
-            long four = await StateBytesAsync(path, degree: 4);
+            (long one, int alone) = await StateBytesAsync(path, degree: 1);
+            Assert.Equal(1, alone);
             Assert.InRange(one / Groups, 20, 100);
-            Assert.True(four > one, $"{four} bytes at four lanes, {one} at one");
+
+            // The lanes take their ranges from one queue: on a machine busy elsewhere, the first may have taken them all.
+            (long four, int lanes) = await StateBytesAsync(path, degree: 4);
+            Assert.True(lanes > 1 ? four > one : four >= one, $"{four} bytes at {lanes} lanes that met rows, {one} at one");
         }
         finally
         {
@@ -33,7 +36,8 @@ public sealed partial class FootprintTests
         }
     }
 
-    private static async Task<long> StateBytesAsync(string path, int degree)
+    /// <summary>The bytes the run's groups held, and the lanes that met rows.</summary>
+    private static async Task<(long Bytes, int Lanes)> StateBytesAsync(string path, int degree)
     {
         await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = degree);
         await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
@@ -45,7 +49,8 @@ public sealed partial class FootprintTests
         }
 
         Assert.Equal(Groups, groups);
-        return grouped.Plan.LastRun!.StateBytes;
+        Vorticity.Aggregating.AggregationRun run = grouped.Plan.LastRun!;
+        return (run.StateBytes, run.Lanes.Count(lane => lane.Rows > 0));
     }
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;

@@ -725,13 +725,13 @@ public sealed class DatasetPageCacheTests
         await using VortexDataset reader = await CreateAsync(store, new DatasetOptions(), 3, ct);
         await using VortexDataset writer = await VortexDataset.OpenAsync(inner, new DatasetOptions(), ct);
 
-        // No commit and one: the read and the head, together. Two: the head finds the second, a head
-        // past it finds nothing, and the second is read.
+        // No commit and one: the read and the head, together. Two: the head finds the second, which is read while a head
+        // past it finds nothing.
         ObjectOperation[][][] plans =
         [
             [[ObjectOperation.Read, ObjectOperation.Head]],
             [[ObjectOperation.Read, ObjectOperation.Head]],
-            [[ObjectOperation.Read, ObjectOperation.Head], [ObjectOperation.Head], [ObjectOperation.Read]],
+            [[ObjectOperation.Read, ObjectOperation.Head], [ObjectOperation.Read, ObjectOperation.Head]],
         ];
         for (int commits = 0; commits < plans.Length; commits++)
         {

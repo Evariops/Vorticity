@@ -48,22 +48,26 @@ internal static partial class FastLanes
             return;
         }
 
-        words[..(blocks * BlockWords)].Clear();
+        packed = packed[..(blocks * lanes * bitWidth)];
+        words = words[..(blocks * BlockWords)];
+        if (Wide512)
+        {
+            Lines512<T, Judged<T>>(
+                ref MemoryMarshal.GetReference(packed), bitWidth, ref MemoryMarshal.GetReference(MemoryMarshal.AsBytes(words)), blocks, low, span);
+            return;
+        }
+
+        if (Wide256)
+        {
+            Lines256<T, Judged<T>>(
+                ref MemoryMarshal.GetReference(packed), bitWidth, ref MemoryMarshal.GetReference(MemoryMarshal.AsBytes(words)), blocks, low, span);
+            return;
+        }
+
+        words.Clear();
 
         // A full width copies through, and has no shapes: a row is its packed word, shifted by nothing.
-        Row<T>[]? shapes = bitWidth < elementBits ? ShapesOf<T>(bitWidth) : null;
-        if (Vector512.IsHardwareAccelerated)
-        {
-            InRange512(packed, bitWidth, shapes, low, span, words, lanes, blocks);
-        }
-        else if (Vector256.IsHardwareAccelerated)
-        {
-            InRange256(packed, bitWidth, shapes, low, span, words, lanes, blocks);
-        }
-        else
-        {
-            InRange128(packed, bitWidth, shapes, low, span, words, lanes, blocks);
-        }
+        InRange128(packed, bitWidth, bitWidth < elementBits ? ShapesOf<T>(bitWidth) : null, low, span, words, lanes, blocks);
     }
 
     /// <summary>
@@ -99,124 +103,6 @@ internal static partial class FastLanes
 
     /// <summary>The first row of a block that row <paramref name="row"/> of the packing holds; its lanes follow it.</summary>
     private static int RowDestination(int row) => (Order[row / 8] * 16) + ((row % 8) * 128);
-
-    private static void InRange512<T>(
-        ReadOnlySpan<T> packed, int bitWidth, Row<T>[]? shapes, T low, T span, Span<ulong> words, int lanes, int blocks)
-        where T : unmanaged, IBinaryInteger<T>, IUnsignedNumber<T>
-    {
-        ref T source = ref MemoryMarshal.GetReference(packed);
-        ref ulong answers = ref MemoryMarshal.GetReference(words);
-        Vector512<T> least = Vector512.Create(low);
-        Vector512<T> reach = Vector512.Create(span);
-        int step = Vector512<T>.Count;
-        int rows = Unsafe.SizeOf<T>() * 8;
-        int wordsPerBlock = lanes * bitWidth;
-        for (int block = 0; block < blocks; block++)
-        {
-            nuint blockSource = (nuint)((nint)block * wordsPerBlock);
-            ref ulong answer = ref Unsafe.Add(ref answers, block * BlockWords);
-            for (int row = 0; row < rows; row++)
-            {
-                if (shapes is null)
-                {
-                    nuint word = blockSource + (nuint)(lanes * row);
-                    int first = RowDestination(row);
-                    for (int lane = 0; lane < lanes; lane += step)
-                    {
-                        Vector512<T> value = Vector512.LoadUnsafe(ref source, word + (nuint)lane);
-                        Place(ref answer, first + lane, Vector512.LessThanOrEqual(value - least, reach).ExtractMostSignificantBits());
-                    }
-
-                    continue;
-                }
-
-                ref Row<T> shape = ref shapes[row];
-                Vector512<T> lowMask = Vector512.Create(shape.LowMask);
-                Vector512<T> highMask = Vector512.Create(shape.HighMask);
-                nuint current = blockSource + (nuint)(lanes * shape.CurrentWord);
-                nuint next = blockSource + (nuint)(lanes * shape.NextWord);
-                int shift = shape.Shift;
-                int currentBits = shape.CurrentBits;
-                int destination = shape.Destination;
-                if (shape.Spills)
-                {
-                    for (int lane = 0; lane < lanes; lane += step)
-                    {
-                        Vector512<T> value = ShiftRight(Vector512.LoadUnsafe(ref source, current + (nuint)lane), shift) & lowMask;
-                        value |= ShiftLeft(Vector512.LoadUnsafe(ref source, next + (nuint)lane) & highMask, currentBits);
-                        Place(ref answer, destination + lane, Vector512.LessThanOrEqual(value - least, reach).ExtractMostSignificantBits());
-                    }
-
-                    continue;
-                }
-
-                for (int lane = 0; lane < lanes; lane += step)
-                {
-                    Vector512<T> value = ShiftRight(Vector512.LoadUnsafe(ref source, current + (nuint)lane), shift) & lowMask;
-                    Place(ref answer, destination + lane, Vector512.LessThanOrEqual(value - least, reach).ExtractMostSignificantBits());
-                }
-            }
-        }
-    }
-
-    private static void InRange256<T>(
-        ReadOnlySpan<T> packed, int bitWidth, Row<T>[]? shapes, T low, T span, Span<ulong> words, int lanes, int blocks)
-        where T : unmanaged, IBinaryInteger<T>, IUnsignedNumber<T>
-    {
-        ref T source = ref MemoryMarshal.GetReference(packed);
-        ref ulong answers = ref MemoryMarshal.GetReference(words);
-        Vector256<T> least = Vector256.Create(low);
-        Vector256<T> reach = Vector256.Create(span);
-        int step = Vector256<T>.Count;
-        int rows = Unsafe.SizeOf<T>() * 8;
-        int wordsPerBlock = lanes * bitWidth;
-        for (int block = 0; block < blocks; block++)
-        {
-            nuint blockSource = (nuint)((nint)block * wordsPerBlock);
-            ref ulong answer = ref Unsafe.Add(ref answers, block * BlockWords);
-            for (int row = 0; row < rows; row++)
-            {
-                if (shapes is null)
-                {
-                    nuint word = blockSource + (nuint)(lanes * row);
-                    int first = RowDestination(row);
-                    for (int lane = 0; lane < lanes; lane += step)
-                    {
-                        Vector256<T> value = Vector256.LoadUnsafe(ref source, word + (nuint)lane);
-                        Place(ref answer, first + lane, Vector256.LessThanOrEqual(value - least, reach).ExtractMostSignificantBits());
-                    }
-
-                    continue;
-                }
-
-                ref Row<T> shape = ref shapes[row];
-                Vector256<T> lowMask = Vector256.Create(shape.LowMask);
-                Vector256<T> highMask = Vector256.Create(shape.HighMask);
-                nuint current = blockSource + (nuint)(lanes * shape.CurrentWord);
-                nuint next = blockSource + (nuint)(lanes * shape.NextWord);
-                int shift = shape.Shift;
-                int currentBits = shape.CurrentBits;
-                int destination = shape.Destination;
-                if (shape.Spills)
-                {
-                    for (int lane = 0; lane < lanes; lane += step)
-                    {
-                        Vector256<T> value = ShiftRight(Vector256.LoadUnsafe(ref source, current + (nuint)lane), shift) & lowMask;
-                        value |= ShiftLeft(Vector256.LoadUnsafe(ref source, next + (nuint)lane) & highMask, currentBits);
-                        Place(ref answer, destination + lane, Vector256.LessThanOrEqual(value - least, reach).ExtractMostSignificantBits());
-                    }
-
-                    continue;
-                }
-
-                for (int lane = 0; lane < lanes; lane += step)
-                {
-                    Vector256<T> value = ShiftRight(Vector256.LoadUnsafe(ref source, current + (nuint)lane), shift) & lowMask;
-                    Place(ref answer, destination + lane, Vector256.LessThanOrEqual(value - least, reach).ExtractMostSignificantBits());
-                }
-            }
-        }
-    }
 
     private static void InRange128<T>(
         ReadOnlySpan<T> packed, int bitWidth, Row<T>[]? shapes, T low, T span, Span<ulong> words, int lanes, int blocks)

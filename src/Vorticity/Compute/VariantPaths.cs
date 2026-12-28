@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -297,27 +298,46 @@ internal sealed class VariantFieldExpr : FieldExpr
             return converted;
         }
 
-        ReadOnlySpan<ulong> valueValid = ArenaWords.Validity(arena, valueIndex);
-        ReadOnlySpan<ulong> typedValid = ArenaWords.Validity(arena, typedIndex);
+        // A typed column of another class than the one read holds no value the read takes: its rows are those without a
+        // value of another class, and are passed over without being read. A group by a path of texts read as an integer, a
+        // boolean and a double beside its text encoded each text three times to find so.
+        bool typedAny = typed.Validity.Kind != ValidityKind.AllInvalid && !IsPassedOver(Read, in typed);
+        if (!hasValues && !typedAny && Read is not (VariantRead.Has or VariantRead.AsBool))
+        {
+            VortexBuffer zeros = default;
+            return Output.Absent(arena, Read, rows, [], ref zeros);
+        }
+
+        ReadOnlySpan<ulong> valueValid = hasValues ? ArenaWords.Validity(arena, valueIndex) : default;
+        ReadOnlySpan<ulong> typedValid = typedAny ? ArenaWords.Validity(arena, typedIndex) : default;
         ReadOnlySpan<byte> valueViews = hasValues ? values.Views.Span : default;
         Output output = new(arena, Read, rows);
         Span<byte> scratch = stackalloc byte[ShortString + 1];
-        bool typedAny = typed.Validity.Kind != ValidityKind.AllInvalid;
-        for (int row = 0; row < rows; row++)
+        bool texts = typed.Kind == CanonicalKind.VarBinView;
+        ViewValues typedTexts = typedAny && texts ? new ViewValues(typed) : default;
+        for (int first = 0; first < rows; first += 64)
         {
-            if (hasValues && Valid(valueValid, row))
+            int count = Math.Min(rows - first, 64);
+            ulong within = count == 64 ? ulong.MaxValue : (1UL << count) - 1;
+            ulong inValues = !hasValues ? 0 : (valueValid.IsEmpty ? ulong.MaxValue : valueValid[first >> 6]) & within;
+            ulong inTyped = !typedAny ? 0 : (typedValid.IsEmpty ? ulong.MaxValue : typedValid[first >> 6]) & within & ~inValues;
+            for (ulong left = inValues; left != 0; left &= left - 1)
             {
+                int row = first + BitOperations.TrailingZeroCount(left);
                 ReadOnlySpan<byte> value = Bytes(in values, valueViews, row);
                 output.Write(row, value, valueViews, value);
             }
-            else if (typedAny && Valid(typedValid, row))
+
+            for (ulong left = inTyped; left != 0; left &= left - 1)
             {
+                int row = first + BitOperations.TrailingZeroCount(left);
+
                 // A presence reads no value; a conversion reads the typed row as the value it stands for.
                 if (Read == VariantRead.Has)
                 {
                     output.Write(row, default, default, default);
                 }
-                else if (Typed(arena, typedIndex, row, scratch, out ReadOnlySpan<byte> encoded))
+                else if (texts ? ShortText(typedTexts.At(row), scratch, out ReadOnlySpan<byte> encoded) : Typed(arena, typedIndex, row, scratch, out encoded))
                 {
                     output.Write(row, encoded, default, default);
                 }
@@ -325,6 +345,24 @@ internal sealed class VariantFieldExpr : FieldExpr
         }
 
         return output.Finish(arena, values);
+    }
+
+    /// <summary>
+    /// Whether a read of <paramref name="read"/> takes no value of the typed column <paramref name="typed"/>: a read of one
+    /// class, over a column of texts, integers, doubles or booleans that is not of that class.
+    /// </summary>
+    private static bool IsPassedOver(VariantRead read, in CanonicalNode typed)
+    {
+        VariantRead? held = typed.Kind switch
+        {
+            CanonicalKind.VarBinView when typed.DType.Kind == DTypeKind.Utf8 => VariantRead.AsString,
+            CanonicalKind.Primitive when typed.PType == PType.I64 => VariantRead.AsInt64,
+            CanonicalKind.Primitive when typed.PType == PType.F64 => VariantRead.AsDouble,
+            CanonicalKind.Bool => VariantRead.AsBool,
+            _ => null,
+        };
+        return held is { } own && own != read
+            && read is VariantRead.AsString or VariantRead.AsInt64 or VariantRead.AsDouble or VariantRead.AsBool or VariantRead.AsTimestamp;
     }
 
     /// <summary>
@@ -428,14 +466,29 @@ internal sealed class VariantFieldExpr : FieldExpr
                 scratch[0] = ParquetVariant.Primitive(literal.BoolValue ? 1 : 2);
                 encoded = scratch[..1];
                 return true;
-            case FilterLiteralKind.Bytes when literal.BytesValue.Length <= ShortString:
-                scratch[0] = (byte)((literal.BytesValue.Length << 2) | ParquetVariant.BasicShortString);
-                literal.BytesValue.CopyTo(scratch[1..]);
-                encoded = scratch[..(1 + literal.BytesValue.Length)];
-                return true;
+            case FilterLiteralKind.Bytes:
+                return ShortText(literal.BytesValue, scratch, out encoded);
             default:
                 return false;
         }
+    }
+
+    /// <summary>
+    /// The text <paramref name="text"/> as the short string it stands for, in <paramref name="scratch"/>; false for a text
+    /// longer than one, which no conversion to a number takes.
+    /// </summary>
+    private static bool ShortText(ReadOnlySpan<byte> text, Span<byte> scratch, out ReadOnlySpan<byte> encoded)
+    {
+        if (text.Length > ShortString)
+        {
+            encoded = default;
+            return false;
+        }
+
+        scratch[0] = (byte)((text.Length << 2) | ParquetVariant.BasicShortString);
+        text.CopyTo(scratch[1..]);
+        encoded = scratch[..(1 + text.Length)];
+        return true;
     }
 
     /// <summary>
@@ -785,7 +838,7 @@ internal sealed class VariantFieldExpr : FieldExpr
             Paths = paths;
             KeyOf = new int[paths.Length];
             _keys = new byte[paths.Length][];
-            _table = new int[(int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)Math.Max(paths.Length * 2, 2))];
+            _table = new int[(int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(paths.Length * 2, 2))];
             _table.AsSpan().Fill(-1);
             int count = 0;
             for (int i = 0; i < paths.Length; i++)
@@ -1292,7 +1345,7 @@ internal sealed class VariantFieldExpr : FieldExpr
                 word = (word ^ flip) >> (row & 7);
                 if (word != 0)
                 {
-                    return Math.Min(row + System.Numerics.BitOperations.TrailingZeroCount(word), end);
+                    return Math.Min(row + BitOperations.TrailingZeroCount(word), end);
                 }
 
                 row = (at + sizeof(ulong)) << 3;

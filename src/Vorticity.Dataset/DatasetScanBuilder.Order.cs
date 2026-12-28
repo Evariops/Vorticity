@@ -155,9 +155,10 @@ internal sealed partial class DatasetScanBuilder
         ProjectedSchemas? schemas = null;
         // Read downward in their own order, objects give the reverse of the key's order, the nulls of its first column last.
         SortKey key = SortKey.OfColumns(_version.Schema.DType, paths, _descending, reversed: InObjectOrder(paths));
+        ObjectOpener? opener = MayOpenAhead ? ObjectOpener.Start(_dataset, _version, _memory, _counters, cancellationToken) : null;
         KeyOrderedMerge merge = new KeyOrderedMerge(
             _version,
-            MergeObjectsAsync(paths, key, cancellationToken),
+            opener is null ? MergeObjectsAsync(paths, key, cancellationToken) : AheadOfMergeAsync(MergeObjectsAsync(paths, key, cancellationToken), opener, cancellationToken),
             key,
             rankedTies: true,
             (lease, entry, _) => OrderedBatchesAsync(lease, entry, paths, drop, cancellationToken),
@@ -165,27 +166,41 @@ internal sealed partial class DatasetScanBuilder
             cancellationToken)
         {
             Account = _account ?? QueryMemoryBudget.Process.Account,
+
+            // Opened ahead, an object's lease is the merge's to take over; its rows are read either way.
+            Rent = (entry, token) => opener?.TakeAsync(entry) is { } ahead ? new ValueTask<ObjectLease>(ahead) : _version.RentAsync(entry, token, rows: true),
         };
         RecordBatch? view = null;
         using MergedBatches batches = new MergedBatches(merge, merge.Account, _options.BatchRows, drop ? Shown : null);
-        await using (merge.ConfigureAwait(false))
+        try
         {
-            try
+            await using (merge.ConfigureAwait(false))
             {
-                while (await batches.MoveNextAsync().ConfigureAwait(false))
+                try
                 {
-                    yield return InDataset(batches.Current, batches.FirstRow, ref view);
-                }
-            }
-            finally
-            {
-                if (_metrics is { } metrics)
-                {
-                    lock (metrics)
+                    while (await batches.MoveNextAsync().ConfigureAwait(false))
                     {
-                        metrics.Cursors = Math.Max(metrics.Cursors, merge.MostOpen);
+                        yield return InDataset(batches.Current, batches.FirstRow, ref view);
                     }
                 }
+                finally
+                {
+                    if (_metrics is { } metrics)
+                    {
+                        lock (metrics)
+                        {
+                            metrics.Cursors = Math.Max(metrics.Cursors, merge.MostOpen);
+                        }
+                    }
+                }
+            }
+        }
+        finally
+        {
+            // A read stopped early gives back what was opened ahead and the merge did not take.
+            if (opener is not null)
+            {
+                await opener.DisposeAsync().ConfigureAwait(false);
             }
         }
 
@@ -195,6 +210,50 @@ internal sealed partial class DatasetScanBuilder
             kept ??= ScanProjection.Parse(batch.DType, PathsOf(mask, _version.Schema.DType));
             schemas ??= new ProjectedSchemas();
             return batch.Project(kept.Value, schemas);
+        }
+    }
+
+    /// <summary>
+    /// The objects a merge reads, <paramref name="objects"/>, in their order, opened ahead of it by <paramref name="opener"/>.
+    /// The merge asks for an object as it opens the one before: from the third on, the one asked
+    /// for is opened with it, then twice as many each time, as many as the session reads at once, so that a read that stops
+    /// at its first keys opens few more. Opened one after another, the 1,105 objects of a dataset read in key order waited
+    /// 22 seconds at 20 ms a request.
+    /// </summary>
+    private static async IAsyncEnumerable<MergeObject> AheadOfMergeAsync(
+        IAsyncEnumerable<MergeObject> objects, ObjectOpener opener, [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        IAsyncEnumerator<MergeObject> walk = objects.GetAsyncEnumerator(cancellationToken);
+        await using (walk.ConfigureAwait(false))
+        {
+            Queue<MergeObject> waiting = new Queue<MergeObject>();
+            bool more = true;
+            int window = 0;
+            for (int given = 0; ; given++)
+            {
+                window = given < 2 ? 0 : Math.Clamp(window * 2, 1, opener.Most);
+                while (more && (waiting.Count == 0 || (waiting.Count < window && opener.HasRoom)))
+                {
+                    if (!(more = await walk.MoveNextAsync().ConfigureAwait(false)))
+                    {
+                        break;
+                    }
+
+                    if (window > 0 && opener.HasRoom)
+                    {
+                        opener.Open(new PositionedObject(walk.Current.Entry, walk.Current.FirstRow), rows: true);
+                    }
+
+                    waiting.Enqueue(walk.Current);
+                }
+
+                if (!waiting.TryDequeue(out MergeObject next))
+                {
+                    yield break;
+                }
+
+                yield return next;
+            }
         }
     }
 
@@ -283,7 +342,7 @@ internal sealed partial class DatasetScanBuilder
     /// Whether a column's summary bounds are bounds in the key order (see <see cref="SummaryBound"/>). An
     /// extension's, a timestamp's say, are its storage's, which the key order encodes it as.
     /// </summary>
-    private static bool HasKeyOrderBounds(DType dtype) => dtype.Kind switch
+    internal static bool HasKeyOrderBounds(DType dtype) => dtype.Kind switch
     {
         DTypeKind.Primitive => !dtype.PType.IsFloat(),
         DTypeKind.Bool or DTypeKind.Utf8 or DTypeKind.Binary => true,

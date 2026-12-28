@@ -199,10 +199,10 @@ internal static partial class ComparisonKernels
                 StartsWithViews(node, mask, needle, destination);
                 return;
             case StringMatchOp.Contains:
-                MatchCore<ContainsMatch>(node, mask, needle, escape, destination);
+                MatchRuns<ContainsMatch>(node, mask, needle, escape, destination);
                 return;
             case StringMatchOp.Token:
-                MatchCore<TokenMatch>(node, mask, needle, escape, destination);
+                MatchRuns<TokenMatch>(node, mask, needle, escape, destination);
                 return;
             default:
                 MatchLike(node, mask, needle, escape, text, destination);
@@ -263,7 +263,7 @@ internal static partial class ComparisonKernels
                         MatchCore<EndsWithMatch>(node, mask, literal, escape, destination);
                         break;
                     default:
-                        MatchCore<ContainsMatch>(node, mask, literal, escape, destination);
+                        MatchRuns<ContainsMatch>(node, mask, literal, escape, destination);
                         break;
                 }
             }
@@ -322,11 +322,17 @@ internal static partial class ComparisonKernels
     private static void MatchCore<TMatch>(
         CanonicalNode node, ValidityMask mask, ReadOnlySpan<byte> pattern, byte escape,
         Span<byte> destination)
+        where TMatch : struct, IBytesMatch =>
+        MatchRows<TMatch>(node, mask, 0, pattern, escape, destination);
+
+    /// <summary>The same over the rows from <paramref name="row"/> to the end of <paramref name="destination"/>, each by itself.</summary>
+    private static void MatchRows<TMatch>(
+        CanonicalNode node, ValidityMask mask, int row, ReadOnlySpan<byte> pattern, byte escape, Span<byte> destination)
         where TMatch : struct, IBytesMatch
     {
         ViewValues values = new ViewValues(node);
         bool allValid = mask.AllValid;
-        for (int i = 0; i < destination.Length; i++)
+        for (int i = row; i < destination.Length; i++)
         {
             if (!allValid && !mask.IsValid(i))
             {
@@ -354,16 +360,20 @@ internal static partial class ComparisonKernels
             BytePattern.StartsWith(value, pattern);
     }
 
-    private readonly struct ContainsMatch : IBytesMatch
+    private readonly struct ContainsMatch : IRunMatch
     {
         public static bool Holds(ReadOnlySpan<byte> value, ReadOnlySpan<byte> pattern, byte escape) =>
             BytePattern.Contains(value, pattern);
+
+        public static bool HoldsWith(ReadOnlySpan<byte> value, ReadOnlySpan<byte> pattern) => true;
     }
 
-    private readonly struct TokenMatch : IBytesMatch
+    private readonly struct TokenMatch : IRunMatch
     {
         public static bool Holds(ReadOnlySpan<byte> value, ReadOnlySpan<byte> pattern, byte escape) =>
             BytePattern.HasToken(value, pattern);
+
+        public static bool HoldsWith(ReadOnlySpan<byte> value, ReadOnlySpan<byte> pattern) => BytePattern.HasToken(value, pattern);
     }
 
     private readonly struct EndsWithMatch : IBytesMatch

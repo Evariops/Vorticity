@@ -181,6 +181,40 @@ public sealed partial class SharedBudgetTests
     }
 
     /// <summary>
+    /// Nor with no collection since, nor while a background one runs, whose memory the collector tells once it ends: under
+    /// way or over by the time the budget is asked, it grants what it granted before.
+    /// </summary>
+    [Fact]
+    public void WhatTheQueriesLetGoIsBoundedBeforeACollectionTellsIt()
+    {
+        object[] held = new object[4_000_000];
+        for (int i = 0; i < held.Length; i++)
+        {
+            held[i] = new object();
+        }
+
+        QueryMemoryBudget process = new QueryMemoryBudget(64L << 30, process: null);
+        GC.Collect(0, GCCollectionMode.Forced, blocking: true);
+        Assert.True(process.CanReserve(1));
+        long before = process.CeilingBytes;
+        using QueryMemory memory = new QueryMemory(process);
+        for (int turn = 0; turn < 5; turn++)
+        {
+            for (int i = 0; i < 128; i++)
+            {
+                memory.Measure(1L << 30);
+                memory.Measure(-(1L << 30));
+            }
+
+            GC.Collect(2, GCCollectionMode.Forced, blocking: false);
+            Assert.True(process.CanReserve(64 * 1024), $"{process.CeilingBytes:N0} bytes left to the queries, {before:N0} before");
+            Assert.True(process.CeilingBytes >= before / 2, $"{process.CeilingBytes:N0} bytes left to the queries, {before:N0} before");
+        }
+
+        GC.KeepAlive(held);
+    }
+
+    /// <summary>
     /// The rest read from a collection is the heap less what the work measured when the collector ran. Blocks the work gave
     /// back to the pool and took again before the collection, a merge's windows from one of its slices to the next, are the
     /// work's when it runs: read less the fewest bytes measured since the reading before, they counted as the rest's too,

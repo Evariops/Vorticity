@@ -151,8 +151,9 @@ internal sealed class FilterEvaluator
     /// <param name="root">The file's dtype.</param>
     /// <param name="shape">The dtype of the batches the scan delivers.</param>
     /// <param name="variants">
-    /// Whether batches that hold a variant are read in two passes: where the filter's pass reads keys of a variant the
-    /// projection reads whole. A variant both passes read by its keys is decoded by each, and judged in one pass.
+    /// Whether a filter of a variant is read in two passes: where its pass reads keys of a variant the projection reads
+    /// whole. A variant both passes read by its keys is decoded by each, and judged in one pass; a filter that reads no
+    /// variant is judged first, the rows it keeps alone put back together from the variants the batch holds.
     /// </param>
     /// <param name="columns">The filter's columns, each whole.</param>
     /// <returns>
@@ -199,6 +200,9 @@ internal sealed class FilterEvaluator
         return most;
     }
 
+    /// <summary>The rows of a thousand the filter kept so far, smoothed over the splits; all of them before the first.</summary>
+    internal int KeptPerMille => _keptShare is >= 0 and int share ? share : ScanReach.Mille;
+
     /// <summary>The columns a filter reads, or <see cref="None"/> when it is not evaluated on them alone.</summary>
     private sealed class FilterColumns
     {
@@ -215,7 +219,7 @@ internal sealed class FilterEvaluator
 
         internal static FilterColumns Plan(VortexExpr filter, DType root, DType shape, bool variants)
         {
-            if (root.Kind != DTypeKind.Struct || root.IsNullable || !(variants ? CanonicalFill.Builds(shape) : CanonicalFill.CanBuild(shape)))
+            if (root.Kind != DTypeKind.Struct || root.IsNullable || !CanonicalFill.Builds(shape))
             {
                 return None;
             }
@@ -234,7 +238,7 @@ internal sealed class FilterEvaluator
                 }
 
                 int count = marks.Count(true);
-                if (count == 0)
+                if (count == 0 || (!variants && !CanonicalFill.CanBuild(shape) && NamesVariant(root, marks)))
                 {
                     return None;
                 }
@@ -261,6 +265,20 @@ internal sealed class FilterEvaluator
                 named.Dispose();
             }
         }
+    }
+
+    /// <summary>Whether a field of <paramref name="root"/> marked in <paramref name="marks"/> holds a variant.</summary>
+    private static bool NamesVariant(DType root, ReadOnlySpan<bool> marks)
+    {
+        for (int f = 0; f < marks.Length; f++)
+        {
+            if (marks[f] && !CanonicalFill.CanBuild(root.GetField(f)))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>Marks the root fields a filter names, and stops at a path that is not one.</summary>

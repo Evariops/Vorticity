@@ -73,6 +73,25 @@ public sealed class WindowedReadTests : IDisposable
     }
 
     /// <summary>
+    /// Rows asked for that begin, and end, inside pages only batches the page index rules out touch, which no window reads:
+    /// the scan steps over them without those pages.
+    /// </summary>
+    [Fact]
+    public async Task ARangeWhoseEndsThePageIndexRulesOutIsReadWithoutTheirPages()
+    {
+        string path = await WriteAsync(new ParquetWriteOptions { RowGroupRows = Rows, BlockRows = BlockRows });
+        VortexExpr filter = Expr.And(Expr.Ge(Expr.Field("id"), Expr.Literal(FilterLiteral.From(6_000L))), Expr.Lt(Expr.Field("id"), Expr.Literal(FilterLiteral.From(13_000L))));
+
+        // Batches that do not lie on the pages' grid, so that the range's first and last ones start and end inside a page.
+        ScanOptions batches = new ScanOptions { BatchRows = BlockRows - 27 };
+        Func<Vorticity.Scan, Vorticity.Scan> shape = scan => scan.With(batches).Where(filter).Rows(new RowRange(4_690, 15_005));
+        (UInt128[] mapped, _) = await ScanAsync(path, mapFiles: true, shape);
+        (UInt128[] windowed, _) = await ScanAsync(path, mapFiles: false, shape);
+        Assert.Equal(7_000, mapped.Length);
+        Assert.Equal(mapped, windowed);
+    }
+
+    /// <summary>
     /// A group sixteen times another's: its first batch asks for no more than the smaller group does
     /// whole, which a read in one request would have made it wait for sixteen times over.
     /// </summary>

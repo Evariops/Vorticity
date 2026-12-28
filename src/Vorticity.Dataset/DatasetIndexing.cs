@@ -160,43 +160,42 @@ internal static class DatasetIndexing
             List<DatasetOperation> batch = [];
             List<long> lengths = [];
             List<string> keys = [];
-            await foreach (PositionedObject held in dataset.ScanBuilder().ObjectsAsync(cancellationToken).ConfigureAwait(false))
+
+            // The fragments of the walk's next objects are built side by side, a lane of the session's each, and taken in the
+            // walk's order: an object at a time, each waited on its open, its directory and its columns with one core at work.
+            Ahead<PositionedObject, IndexFragment?> building = new(
+                Math.Max(1, dataset.Session.Options.MaxDegreeOfParallelism), "dataset.index", cancellationToken);
+            await using (building.ConfigureAwait(false))
             {
-                if (left.Contains(held.Entry.Key))
+                long rowsAhead = 0;
+                await foreach (PositionedObject held in dataset.ScanBuilder().ObjectsAsync(cancellationToken).ConfigureAwait(false))
                 {
-                    lastLeft++;
-                    continue;
+                    if (left.Contains(held.Entry.Key))
+                    {
+                        lastLeft++;
+                        continue;
+                    }
+
+                    if (done.Contains(held.Entry.Key))
+                    {
+                        continue;
+                    }
+
+                    while (building.Count > 0 && (!building.HasRoom || rowsAhead + held.Entry.Rows > RowsAhead))
+                    {
+                        (PositionedObject oldest, IndexFragment? made) = await building.NextAsync().ConfigureAwait(false);
+                        rowsAhead -= oldest.Entry.Rows;
+                        await TakeAsync(oldest, made).ConfigureAwait(false);
+                    }
+
+                    rowsAhead += held.Entry.Rows;
+                    building.Begin(held, new ValueTask<IndexFragment?>(OnLaneAsync(held, building.Token)));
                 }
 
-                if (done.Contains(held.Entry.Key))
+                while (building.Count > 0)
                 {
-                    continue;
-                }
-
-                IndexFragment? fragment = await FragmentAsync(dataset, held, wanted, build, cancellationToken).ConfigureAwait(false);
-                if (fragment is null)
-                {
-                    // Holding every index the policy names already, or nothing to index: a later walk passes it over, where
-                    // it opened it again, so that the walk that ends the run lists the objects and opens none.
-                    done.Add(held.Entry.Key);
-                    continue;
-                }
-
-                if (fragment.Bytes.IsEmpty)
-                {
-                    left.Add(held.Entry.Key);
-                    lastLeft++;
-                    continue;
-                }
-
-                built = true;
-                batch.Add(new DatasetOperation.AddFragment(held.TreeKey, held.Entry.Uid, fragment.Bytes) { Level = held.Level });
-                lengths.Add(fragment.Bytes.Length);
-                keys.Add(held.Entry.Key);
-                if (batch.Count == options.ObjectsPerCommit)
-                {
-                    (long applied, long length, bool created) = await CommitAsync(dataset, batch, lengths, keys, done, cancellationToken).ConfigureAwait(false);
-                    (indexed, bytes, commits) = (indexed + applied, bytes + length, commits + (created ? 1 : 0));
+                    (PositionedObject oldest, IndexFragment? made) = await building.NextAsync().ConfigureAwait(false);
+                    await TakeAsync(oldest, made).ConfigureAwait(false);
                 }
             }
 
@@ -219,8 +218,51 @@ internal static class DatasetIndexing
                     FragmentBytes = bytes,
                 };
             }
+
+            // What an object's fragment says of it: nothing missing, none it can take, or one more of the commit's.
+            async ValueTask TakeAsync(PositionedObject held, IndexFragment? fragment)
+            {
+                if (fragment is null)
+                {
+                    // Holding every index the policy names already, or nothing to index: a later walk passes it over, where
+                    // it opened it again, so that the walk that ends the run lists the objects and opens none.
+                    done.Add(held.Entry.Key);
+                    return;
+                }
+
+                if (fragment.Bytes.IsEmpty)
+                {
+                    left.Add(held.Entry.Key);
+                    lastLeft++;
+                    return;
+                }
+
+                built = true;
+                batch.Add(new DatasetOperation.AddFragment(held.TreeKey, held.Entry.Uid, fragment.Bytes) { Level = held.Level });
+                lengths.Add(fragment.Bytes.Length);
+                keys.Add(held.Entry.Key);
+                if (batch.Count == options.ObjectsPerCommit)
+                {
+                    (long applied, long length, bool created) = await CommitAsync(dataset, batch, lengths, keys, done, cancellationToken).ConfigureAwait(false);
+                    (indexed, bytes, commits) = (indexed + applied, bytes + length, commits + (created ? 1 : 0));
+                }
+            }
+        }
+
+        async Task<IndexFragment?> OnLaneAsync(PositionedObject held, CancellationToken token)
+        {
+            IndexFragment? fragment = null;
+            await Execution.Lanes.RunHeldAsync(
+                dataset.Session.Lanes, async () => fragment = await FragmentAsync(dataset, held, wanted, build, token).ConfigureAwait(false), token).ConfigureAwait(false);
+            return fragment;
         }
     }
+
+    /// <summary>
+    /// The rows of the objects whose fragments are built side by side, at most, past one object: an index's builder holds some
+    /// bytes a row until its object's end, twelve for hashed postings.
+    /// </summary>
+    private const long RowsAhead = 1 << 24;
 
     /// <summary>
     /// The fragment that gives <paramref name="held"/> the indexes it lacks: null when it has them all,

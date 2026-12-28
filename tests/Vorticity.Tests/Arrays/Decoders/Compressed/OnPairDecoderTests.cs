@@ -5,6 +5,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
@@ -209,14 +210,17 @@ public sealed class OnPairDecoderTests
 
     /// <summary>
     /// A selection decodes as the whole array picked at its rows, whether its codes are few enough
-    /// to be copied straight from the offsets or many enough for the token table, and whether the
-    /// dictionary was checked by an earlier read of the node or not.
+    /// to be copied straight from the offsets or many enough for the token table, whether it reads the
+    /// parts of its rows alone or each part whole, and whether the dictionary was checked by an earlier
+    /// read of the node or not.
     /// </summary>
-    [Fact]
-    public void ASelectionDecodesAsTheWholeArrayPicked()
+    [Theory]
+    [InlineData(300)]
+    [InlineData(12)]
+    public void ASelectionDecodesAsTheWholeArrayPicked(int tokenCount)
     {
         Random random = new Random(13);
-        string[] tokens = new string[300];
+        string[] tokens = new string[tokenCount];
         for (int t = 0; t < tokens.Length; t++)
         {
             char[] text = new char[1 + (t % 15)];
@@ -228,7 +232,7 @@ public sealed class OnPairDecoderTests
             tokens[t] = t % 50 == 0 ? "é" + new string(text) : new string(text);
         }
 
-        int rows = 400;
+        int rows = 4_000;
         List<ushort> codes = [];
         uint[] codeOffsets = new uint[rows + 1];
         uint[] lengths = new uint[rows];
@@ -439,6 +443,43 @@ public sealed class OnPairDecoderTests
         DType dtype = harness.Types.Utf8(Nullability.NonNullable);
 
         Assert.Throws<VortexFormatException>(() => harness.DecodeRootSelected(dtype, 4, [0]));
+    }
+
+    /// <summary>
+    /// A take of one row of many, which reads its row's part of the array alone, refuses code offsets that go back, that
+    /// run past the codes, or that name more codes than the row declares bytes.
+    /// </summary>
+    [Theory]
+    [InlineData(3u, 2u, 2u)]
+    [InlineData(3u, 101u, 2u)]
+    [InlineData(uint.MaxValue - 1, uint.MaxValue, 2u)]
+    [InlineData(0u, 64u, 63u)]
+    public void ATakeOfOneRowOfManyRefusesOffsetsOutsideItsCodes(uint start, uint end, uint declared)
+    {
+        const int rows = 3_000;
+        uint[] codeOffsets = [.. Enumerable.Range(0, rows + 1).Select(static i => (uint)i)];
+        uint[] lengths = [.. Enumerable.Repeat(1u, rows)];
+        byte[] Bounds()
+        {
+            uint[] bounds = [.. codeOffsets];
+            (bounds[20], bounds[21]) = (start, end);
+            return TestBuffers.UInt32(bounds);
+        }
+
+        lengths[20] = declared;
+        foreach (byte[] bounds in new[] { TestBuffers.UInt32(codeOffsets), Bounds() })
+        {
+            using DecodeHarness harness = DecodeHarness.Load(
+                Root(2, rows, validityBuffer: -1),
+                Encoding.UTF8.GetBytes("ab"),
+                TestBuffers.UInt32(0, 1, 2),
+                TestBuffers.UInt16([.. Enumerable.Range(0, rows).Select(static i => (ushort)(i & 1))]),
+                bounds,
+                TestBuffers.UInt32(lengths));
+            DType dtype = harness.Types.Utf8(Nullability.NonNullable);
+            Assert.Equal("a", Text(harness.Node(harness.DecodeRootSelected(dtype, rows, [18])), 0));
+            Assert.Throws<VortexFormatException>(() => harness.DecodeRootSelected(dtype, rows, [20]));
+        }
     }
 
     // ------------------------------------------------------------------------------- fixtures

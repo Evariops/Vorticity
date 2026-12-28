@@ -961,6 +961,57 @@ public sealed class SharedPoolTests
     }
 
     /// <summary>
+    /// The blocks a holder gives the pool when it is asked for them leave with the pool's own, whichever of the two is asked
+    /// first.
+    /// </summary>
+    [Fact]
+    public void The_blocks_a_holder_gives_the_pool_leave_with_the_pools_own()
+    {
+        const int megabyte = 1024 * 1024;
+        MemoryAccount.Pool.Trim();
+        Blocks.Trim();
+        Lending[] holders = [new Lending(megabyte), new Lending(megabyte), new Lending(megabyte)];
+        foreach (Lending holder in holders)
+        {
+            HeldMemory.Register(holder);
+        }
+
+        try
+        {
+            _ = HeldMemory.GiveBack(1L << 40);
+            Assert.All(holders, holder => Assert.Null(holder.Block));
+            Assert.Equal(0, MemoryAccount.Pool.ParkedCount(megabyte));
+        }
+        finally
+        {
+            Array.ForEach(holders, HeldMemory.Unregister);
+        }
+    }
+
+    /// <summary>A holder of a block of the pool, which goes back there when it is asked for blocks, uncounted.</summary>
+    private sealed class Lending(int length) : IHeldMemory
+    {
+        internal BlockOwner? Block { get; private set; } = MemoryAccount.Pool.Rent(TestAccount.Shared, length, 64);
+
+        public string Holder => "lending-test";
+
+        public long HeldBytes => Block is null ? 0 : length;
+
+        public long GiveBack(KeptKind kind, long bytes)
+        {
+            if (kind == KeptKind.Blocks && Block is { } block)
+            {
+                Block = null;
+                MemoryAccount.Pool.Return(block);
+            }
+
+            return 0;
+        }
+
+        public long LetGoUnused(bool collection) => 0;
+    }
+
+    /// <summary>
     /// A holder whose letting go fails, asked from the slow timer or after a collection where no caller hears of it and the
     /// process would end, is said on the library's event source, and the holders after it are asked still.
     /// </summary>

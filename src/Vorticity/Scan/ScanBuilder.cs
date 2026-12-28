@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using Vorticity.Aggregating;
 using Vorticity.Arrays;
 using Vorticity.Columns;
 using Vorticity.Compute;
@@ -51,8 +52,8 @@ internal sealed class ScanBuilder
     private bool _reverse;
 
     /// <summary>
-    /// Reads the splits last one first, each still in file order, on one lane: what a caller that
-    /// wants the rows in the reverse of file order reverses a batch at a time.
+    /// Reads the splits last one first, each still in file order: what a caller that wants the
+    /// rows in the reverse of file order reverses a batch at a time.
     /// </summary>
     internal ScanBuilder InReverse()
     {
@@ -106,6 +107,7 @@ internal sealed class ScanBuilder
 
     private bool _keepEncodings;
     private bool _sinkDecodes;
+    private ApartVariants _variantsApart;
 
     /// <summary>
     /// Decodes nothing ahead and reads the next <paramref name="splits"/> splits of a scan of one lane
@@ -117,6 +119,31 @@ internal sealed class ScanBuilder
     {
         _prefetch = -splits;
         return this;
+    }
+
+    /// <summary>
+    /// Has this scan of rows read ahead, over a source whose read is a round trip, as many of its splits as a pass's lanes
+    /// keep in flight together (<see cref="AggregationEngine.TotalAhead"/>), whatever its own lanes, which decode no more of
+    /// them at once than they would: reserved in <paramref name="question"/>'s memory as a pass reserves them, or in one of
+    /// its own for a scan asked of no question, half as many at a time while they would take more than a quarter of what the
+    /// budget has left, the rest being for the operators the rows go to, and none below two, the scan then reading what it
+    /// decodes. A scan whose splits all lie in the same chunks has none to read ahead, and the small objects of a dataset read
+    /// side by side would each reserve several. The reservation, held while the scan reads; the default when it reads none ahead.
+    /// </summary>
+    internal QueryMemory.Reservation ReserveReadsAhead(QueryMemory? question)
+    {
+        if (_file.Source.CostsNoRoundTrip || LargestSplitBytes(ahead: true) is not (> 0 and var split))
+        {
+            return default;
+        }
+
+        QueryMemory.Reservation reserved = ReadAheadPool.Reserve(question, _file.Session, split, AggregationEngine.ReadAheadMost, out int ahead);
+        if (ahead > 0)
+        {
+            WithReadAhead(ReadAheadPool.ForRows(ahead));
+        }
+
+        return reserved;
     }
 
     /// <summary>Lets the decoders deliver dictionary and run-end columns in their encoded form.</summary>
@@ -694,27 +721,40 @@ internal sealed class ScanBuilder
     /// <summary>
     /// The rows of the scan with its shredded variant columns handed back as their shredding holds them, and of their keys
     /// those <paramref name="keys"/> names alone decoded, every key for null (<see cref="Arrays.ScanContext.ApartKeys"/>): a
-    /// census's read of a part of the rows, whose directory says which keys they hold.
+    /// census's read of a part of the rows, whose directory says which keys they hold. Its typed columns' values, or which
+    /// rows hold one alone, as <paramref name="read"/> says.
     /// </summary>
-    internal IAsyncEnumerable<RecordBatch> ApartAsync(Types.Variants.ApartKeys? keys)
+    internal IAsyncEnumerable<RecordBatch> ApartAsync(Types.Variants.ApartKeys? keys, ApartVariants read = ApartVariants.Values)
     {
         IAsyncEnumerable<RecordBatch> scan = WholeAsync(excluded: null, out BatchAsyncEnumerable batches);
         batches.Granules = _granules;
 
-        // A census's own read of a part of the rows, no filter of its own: its enumerator told, where a flag on every scan's
-        // enumerable made each scan's allocation 8 bytes more.
-        return ReferenceEquals(scan, batches) && _variantKeys is null
-            ? new ApartBatches(batches, keys)
+        // A census's own read of a part of the rows, its blocks named by a mask at most and no filter of its own: its
+        // enumerator told, where a flag on every scan's enumerable made each scan's allocation 8 bytes more.
+        return (ReferenceEquals(scan, batches) || scan is LiveBatches) && _variantKeys is null
+            ? new ApartBatches(batches, (scan as LiveBatches)?.Live, keys, read)
             : throw new InvalidOperationException("A read of variants as their shredding holds them takes no filter, take or keys of its own.");
     }
 
+    /// <summary>
+    /// Hands the scan's shredded variant columns to its consumer as their shredding holds them, for a census of their paths
+    /// (<see cref="Types.Variants.ApartCensus"/>), when its filter reads no variant column, which it reads put back together.
+    /// </summary>
+    /// <returns>This builder.</returns>
+    internal ScanBuilder ForCensus()
+    {
+        _variantsApart = (_filterPaths ?? []).TrueForAll(path => !ReadsVariant(path)) ? ApartVariants.Presence : ApartVariants.None;
+        return this;
+    }
+
     /// <summary>The batches of a scan whose shredded variants are handed back as their shredding holds them (<see cref="Arrays.ScanContext.VariantsApart"/>).</summary>
-    private sealed class ApartBatches(BatchAsyncEnumerable batches, Types.Variants.ApartKeys? keys) : IAsyncEnumerable<RecordBatch>
+    private sealed class ApartBatches(BatchAsyncEnumerable batches, BlockMask? live, Types.Variants.ApartKeys? keys, ApartVariants read) : IAsyncEnumerable<RecordBatch>
     {
         public IAsyncEnumerator<RecordBatch> GetAsyncEnumerator(CancellationToken cancellationToken = default)
         {
-            BatchAsyncEnumerator enumerator = (BatchAsyncEnumerator)batches.GetAsyncEnumerator(cancellationToken);
-            enumerator.VariantsApart = true;
+            BatchAsyncEnumerator enumerator = (BatchAsyncEnumerator)(
+                live is null ? batches.GetAsyncEnumerator(cancellationToken) : batches.ScanAsync(live, cancellationToken));
+            enumerator.VariantsApart = read;
             enumerator.FewRowsOfChunks = true;
             if (keys is not null)
             {
@@ -818,7 +858,7 @@ internal sealed class ScanBuilder
         SplitPlan plan = SplitPlan.Compute(tree, rows, read.RootMask, cap, _windowRows);
 
         batches = new BatchAsyncEnumerable(
-            _file, tree, read, keep, plan, _reverse ? 1 : _degree, _filter, _take, _metrics, _reverse && _orderPath is null, _question)
+            _file, tree, read, keep, plan, _degree, _filter, _take, _metrics, _reverse && _orderPath is null, _question)
         {
             Account = _account,
             Prefetch = _prefetch,
@@ -827,6 +867,7 @@ internal sealed class ScanBuilder
             Compact = _compact,
             KeepEncodings = _keepEncodings,
             SinkDecodes = _sinkDecodes,
+            VariantsApart = _variantsApart,
             WidenRows = _orderPath is null && !_reverse ? (int)Capped(WindowBatch(natural)) : 0,
         };
 
@@ -839,6 +880,7 @@ internal sealed class ScanBuilder
                 batches, _filter, _orderPath, _orderComposite, _descending, _prune, _indexes, (int)cap, nulls)
             {
                 Excluded = excluded,
+                InRowOrder = excluded is null ? (left, live, held) => InRowOrderAsync(tree, left, read, keep, live, held) : null,
             };
         }
 
@@ -881,6 +923,8 @@ internal sealed class ScanBuilder
     /// <summary>The batches of an unfiltered scan that reads only the splits a mask keeps.</summary>
     private sealed class LiveBatches(BatchAsyncEnumerable batches, BlockMask live) : IAsyncEnumerable<RecordBatch>
     {
+        internal BlockMask Live => live;
+
         public IAsyncEnumerator<RecordBatch> GetAsyncEnumerator(CancellationToken cancellationToken = default) =>
             batches.ScanAsync(live, cancellationToken);
     }
@@ -912,7 +956,14 @@ internal sealed class ScanBuilder
     /// under the projection registers its offsets by the split's own rows, which its chunks do not bound, and is walked
     /// split by split.
     /// </remarks>
-    internal long LargestSplitBytes()
+    internal long LargestSplitBytes() => LargestSplitBytes(ahead: false);
+
+    /// <summary>
+    /// The same; with <paramref name="ahead"/>, for a read ahead of the splits, 0 when the first reads what every other does:
+    /// the scan has one split at most (<see cref="SplitPlan.IsOne"/>), or all of them lie in one span and none reads its
+    /// granules alone.
+    /// </summary>
+    private long LargestSplitBytes(bool ahead)
     {
         LayoutTree tree = _file.LayoutTree;
         ScanProjection keep = _fields is null ? ScanProjection.All : ScanProjection.Create(_fields.Build());
@@ -923,6 +974,11 @@ internal sealed class ScanBuilder
         LayoutReader reader = LayoutReaderTable.Require(in root);
         FieldMask mask = read.RootMask;
         bool bySpan = !RegistersByRows(in root, in mask);
+        if (ahead && (plan.IsOne || (bySpan && plan.BoundaryCount <= 2 && _granules is null)))
+        {
+            return 0;
+        }
+
         SplitCursor cursor = plan.CreateCursor();
         IO.SegmentRequestSet segments = new IO.SegmentRequestSet();
         long largest = 0;
@@ -973,11 +1029,155 @@ internal sealed class ScanBuilder
     }
 
     /// <summary>
+    /// The segments of <paramref name="ranges"/>, the rows <paramref name="lanes"/> lanes at once run this scan over, read ahead
+    /// for all of them together (<see cref="SegmentsAhead"/>), <paramref name="places"/> windows at most; null over a source that
+    /// makes no round trip, and when its windows are not worth it.
+    /// </summary>
+    internal SegmentsAhead? ReadsAhead(
+        ReadOnlySpan<RowRange> ranges, int lanes, int places, BlockMask? live, ReadAheadPool? pool, CancellationToken cancellationToken)
+    {
+        if (_file.Source.CostsNoRoundTrip || _take is not null || _orderPath is not null || _reverse || _granules is not null
+            || _variantKeys is not null || _zoneKeys is not null || FilterOnlyKeys() is not null)
+        {
+            return null;
+        }
+
+        LayoutTree tree = _file.LayoutTree;
+        ScanProjection keep = _fields is null ? ScanProjection.All : ScanProjection.Create(_fields.Build());
+        ScanProjection read = _filter is null ? keep : Union(keep, _filterPaths!);
+        (RowRange rows, _, long cap) = Frame(tree);
+        SplitPlan plan = SplitPlan.Compute(tree, rows, read.RootMask, cap, _windowRows);
+        FieldMask mask = read.RootMask;
+        return SegmentsAhead.Serves(tree, in mask, plan, granules: false)
+            ? new SegmentsAhead(_file, tree, in mask, plan, ranges, lanes, places, live, take: null, forRows: false, pool, cancellationToken)
+            {
+                Account = _account ?? QueryMemoryBudget.Of(_file.Session).Account,
+            }
+            : null;
+    }
+
+    /// <summary>
+    /// The first segments this scan asks of its source, or with <paramref name="terminal"/> a count of its rows, or the
+    /// extreme of <paramref name="extreme"/> among them when it is given, to be read ahead of the lane that runs it: those of
+    /// the splits its zone maps leave, up to <paramref name="most"/> bytes or one split's. Null when no cache lies between the
+    /// file and its store to keep them, when it holds them all, and for a scan whose splits do not say what it reads: a take, a
+    /// key order, an exact index, variants, whose keys are read apart, columns taken from their zones, granules a scan of rows
+    /// reads apart, and an extreme over several spans, which starts by the best.
+    /// </summary>
+    /// <remarks>
+    /// What the scan prunes by is read for it here, and found by the scan as it finds the segments: in the file's tail or the
+    /// cache. Nothing is decoded but the zone maps, twice then, some tens of microseconds against a round trip.
+    /// </remarks>
+    internal async ValueTask<FirstReads?> FirstReadsAsync(long most, bool terminal, string? extreme, CancellationToken cancellationToken)
+    {
+        if (_take is not null || _orderPath is not null || _reverse || _zoneKeys is not null || (terminal && _filter is null)
+            || !SessionReader.Keeps(_file.Source))
+        {
+            return null;
+        }
+
+        LayoutTree tree = _file.LayoutTree;
+        ScanProjection keep = _fields is null ? ScanProjection.All : ScanProjection.Create(_fields.Build());
+        ScanProjection read = _filter is null ? keep : terminal ? Only(_filterPaths, extreme is null ? null : Resolved(extreme)) : Union(keep, _filterPaths!);
+        FieldMask mask = read.RootMask;
+        if (_file.DType.Kind != DTypeKind.Struct || ReadsVariant(in mask)
+            || (_filter is not null && _prune && await Keys.ExactCover.ExistsAsync(_file, _filter, extreme, _indexes, cancellationToken).ConfigureAwait(false)))
+        {
+            return null;
+        }
+
+        // The splits and the pruning are the scan's own: a segment it asks for under another range is another segment.
+        (RowRange rows, _, long cap) = Frame(tree);
+        SplitPlan plan = terminal ? SplitPlan.Compute(tree, rows, in mask, cap) : SplitPlan.Compute(tree, rows, in mask, cap, _windowRows);
+        if (extreme is not null && plan.BoundaryCount > 2)
+        {
+            return null;
+        }
+
+        Compute.ZonePruningPlan.PruningPlan pruning = _filter is not null && _prune
+            ? await Compute.ZonePruningPlan
+                .PlanAsync(_file, tree, _filter, cancellationToken, steps: null, metrics: null, _indexes, proofs: terminal && extreme is null, question: _question)
+                .ConfigureAwait(false)
+            : default;
+        if (extreme is not null && (_tiers & TerminalTiers.ZoneBounds) != 0)
+        {
+            // An extreme weighs its splits by its own column's zones, which it finds held.
+            await Compute.ZonePruningPlan.PlanAsync(_file, tree, Expr.IsNotNull(Expr.Field(extreme)), cancellationToken, steps: null).ConfigureAwait(false);
+        }
+
+        BlockMask? live = _granted is null ? pruning.Live : pruning.Live is null ? _granted : Both(pruning.Live, _granted);
+        Compute.ZonePruner? zones = terminal && extreme is null && (_tiers & TerminalTiers.FullBlock) != 0 ? pruning.Zones : null;
+        IO.SegmentRequestSet segments = new IO.SegmentRequestSet();
+        try
+        {
+            segments.Granules = _granules is { } geometry ? new Indexes.GranulePlans(geometry, _file, null, live, rows) : null;
+            LayoutNode root = tree.Root;
+            LayoutReader reader = LayoutReaderTable.Require(in root);
+            SplitCursor cursor = plan.CreateCursor();
+            long bytes = 0;
+            for (int asked = 0; bytes < most && cursor.TryNext(out RowRange split);)
+            {
+                if (live is not null && !live.AnyLive(split))
+                {
+                    if (_granules is not null && !terminal)
+                    {
+                        return null;
+                    }
+
+                    continue;
+                }
+
+                if (zones is not null && Proves(zones, split))
+                {
+                    continue;
+                }
+
+                reader.RegisterSegments(in root, split, in mask, segments);
+                for (; asked < segments.Count; asked++)
+                {
+                    Serialization.Schemas.SegmentSpec spec = segments.GetSpec(asked);
+                    bytes += _file.Holds(in spec) ? 0 : spec.Length;
+                }
+            }
+
+            VortexFile.FillFromTail(_file.Segments, segments);
+            long unheld = SessionReader.Unheld(_file.Source, segments);
+            if (unheld == 0)
+            {
+                return null;
+            }
+
+            FirstReads first = new FirstReads(_file.Segments, segments, unheld);
+            segments = null!;
+            return first;
+        }
+        finally
+        {
+            segments?.Dispose();
+        }
+    }
+
+    /// <summary>Whether <paramref name="mask"/> reads a variant column of the file.</summary>
+    private bool ReadsVariant(in FieldMask mask)
+    {
+        DType schema = _file.DType;
+        for (int field = 0; field < schema.FieldCount; field++)
+        {
+            if (mask.Includes(field) && schema.GetField(field).Kind == DTypeKind.Variant)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// Whether a split of <paramref name="node"/> under <paramref name="mask"/> can register other segments than the split
     /// beside it in the same span: a list layout's offsets and validity are registered by the split's rows, and so is any
     /// layout this build does not walk. Flat, chunked, struct, dictionary and zoned layouts register their chunks whole.
     /// </summary>
-    private static bool RegistersByRows(in LayoutNode node, in FieldMask mask)
+    internal static bool RegistersByRows(in LayoutNode node, in FieldMask mask)
     {
         switch (node.Encoding)
         {
@@ -1694,7 +1894,7 @@ internal sealed class ScanBuilder
         long held = 0;
         try
         {
-            await foreach (PartRows part in PartRowsAsync(verdicts, judge, columns, keys, cancellationToken).ConfigureAwait(false))
+            await foreach (PartRows part in PartRowsAsync(verdicts, judge, columns, keys, question.Memory, cancellationToken).ConfigureAwait(false))
             {
                 RecordBatch batch = part.Batch;
                 long heldKeys = 0;
@@ -1784,10 +1984,12 @@ internal sealed class ScanBuilder
     /// and the filter's, each batch's rows told kept or left: kept when the filter keeps them, inside the scan's rows, and
     /// not left out by <paramref name="judge"/>; a row of a group not kept in part, which a split wider than a group brings,
     /// neither. A shredded variant column is read as its shredding holds it, of its keys those <paramref name="keys"/> names
-    /// alone, when the filter reads no variant column, which it evaluates put back.
+    /// alone, when the filter reads no variant column, which it evaluates put back. The groups are the live blocks of one scan,
+    /// which reads each chunk once and, over a store whose read is a round trip, reads ahead under <paramref name="memory"/>:
+    /// a scan a run of groups asked for a chunk eight runs lie in eight times, one round trip after the other.
     /// </summary>
     private async IAsyncEnumerable<PartRows> PartRowsAsync(
-        Types.Variants.GroupVerdicts verdicts, KeptRows judge, List<FieldExpr> columns, Types.Variants.ApartKeys keys,
+        Types.Variants.GroupVerdicts verdicts, KeptRows judge, List<FieldExpr> columns, Types.Variants.ApartKeys keys, QueryMemory? memory,
         [System.Runtime.CompilerServices.EnumeratorCancellation] System.Threading.CancellationToken cancellationToken)
     {
         bool apart = columns.Count > 0 && (_filterPaths ?? []).TrueForAll(path => !ReadsVariant(path));
@@ -1797,109 +1999,115 @@ internal sealed class ScanBuilder
         byte[] states = [];
         PartRows rows = new PartRows();
 
-        // Each run of groups kept in part read by its rows, which a mask of its blocks read a split at a time: a split wider
-        // than a group read the groups beside an edge too, four times the rows.
-        for (int first = 0; first < verdicts.Groups; first++)
+        BlockMask groups = new BlockMask(verdicts.Rows, verdicts.GroupRows);
+        int first = verdicts.Groups;
+        int last = 0;
+        for (int g = 0; g < verdicts.Groups; g++)
         {
-            if (!verdicts.IsPart(first))
+            if (verdicts.IsPart(g))
+            {
+                first = Math.Min(first, g);
+                last = g;
+            }
+            else
+            {
+                groups.Kill(g);
+            }
+        }
+
+        if (first > last)
+        {
+            yield break;
+        }
+
+        ScanBuilder read = new ScanBuilder(_file)
+            .Rows(new RowRange(first * verdicts.GroupRows, Math.Min((last + 1) * verdicts.GroupRows, verdicts.Rows)))
+            .WithGranules(_granules).WithPruned(groups).WithMaxBatchRows((int)Math.Min(verdicts.GroupRows, int.MaxValue));
+        read._metrics = _metrics;
+        read._indexes = _indexes;
+        FieldMaskBuilder fields = read.Fields();
+        foreach (FieldExpr column in columns)
+        {
+            ScanProjection.IncludeField(_file.DType, column, fields, nameof(columns));
+        }
+
+        foreach (FieldExpr path in _filterPaths ?? [])
+        {
+            ScanProjection.IncludeField(_file.DType, path, fields, nameof(columns));
+        }
+
+        using QueryMemory.Reservation ahead = read.ReserveReadsAhead(memory);
+        await foreach (RecordBatch batch in (apart ? read.ApartAsync(keys, ApartVariants.Presence) : read.ExecuteAsync()).WithCancellation(cancellationToken).ConfigureAwait(false))
+        {
+            int count = batch.RowCount;
+            int words = (count + 63) >> 6;
+            if (count == 0)
             {
                 continue;
             }
 
-            int last = first;
-            while (last + 1 < verdicts.Groups && verdicts.IsPart(last + 1))
+            if (rows.Keep.Length < words)
             {
-                last++;
+                rows.Keep = new ulong[words];
+                rows.Other = new ulong[words];
             }
 
-            RowRange groups = new RowRange(first * verdicts.GroupRows, Math.Min((last + 1) * verdicts.GroupRows, verdicts.Rows));
-            first = last;
-            ScanBuilder read = new ScanBuilder(_file).Rows(groups).WithGranules(_granules);
-            read._metrics = _metrics;
-            read._indexes = _indexes;
-            FieldMaskBuilder fields = read.Fields();
-            foreach (FieldExpr column in columns)
+            Span<ulong> keep = rows.Keep.AsSpan(0, words);
+            keep.Clear();
+            if (evaluator is not null)
             {
-                ScanProjection.IncludeField(_file.DType, column, fields, nameof(columns));
+                if (states.Length < count)
+                {
+                    states = new byte[count];
+                }
+
+                evaluator.Evaluate(batch.Arena, batch.RootIndex, count, states.AsSpan(0, count));
+                Trilean.ToWords(states.AsSpan(0, count), Trilean.True, equal: true, keep);
+            }
+            else
+            {
+                keep.Fill(ulong.MaxValue);
             }
 
-            foreach (FieldExpr path in _filterPaths ?? [])
+            // The rows outside the scan's, and those left out, are not kept.
+            long start = batch.StartRow;
+            long end = start + count;
+            Clear(keep, start, start, Math.Min(end, range.Start));
+            Clear(keep, start, Math.Max(start, range.End), end);
+            if (excluded is not null)
             {
-                ScanProjection.IncludeField(_file.DType, path, fields, nameof(columns));
+                for (int run = excluded.FirstEndingAfter(start); run < excluded.Runs && excluded.StartOf(run) < end; run++)
+                {
+                    Clear(keep, start, Math.Max(start, excluded.StartOf(run)), Math.Min(end, excluded.EndOf(run)));
+                }
             }
 
-            await foreach (RecordBatch batch in (apart ? read.ApartAsync(keys) : read.ExecuteAsync()).WithCancellation(cancellationToken).ConfigureAwait(false))
+            Span<ulong> other = rows.Other.AsSpan(0, words);
+            for (int w = 0; w < words; w++)
             {
-                int count = batch.RowCount;
-                int words = (count + 63) >> 6;
-                if (count == 0)
-                {
-                    continue;
-                }
-
-                if (rows.Keep.Length < words)
-                {
-                    rows.Keep = new ulong[words];
-                    rows.Other = new ulong[words];
-                }
-
-                Span<ulong> keep = rows.Keep.AsSpan(0, words);
-                keep.Clear();
-                if (evaluator is not null)
-                {
-                    if (states.Length < count)
-                    {
-                        states = new byte[count];
-                    }
-
-                    evaluator.Evaluate(batch.Arena, batch.RootIndex, count, states.AsSpan(0, count));
-                    Trilean.ToWords(states.AsSpan(0, count), Trilean.True, equal: true, keep);
-                }
-                else
-                {
-                    keep.Fill(ulong.MaxValue);
-                }
-
-                // The rows outside the scan's, and those left out, are not kept.
-                long start = batch.StartRow;
-                long end = start + count;
-                Clear(keep, start, start, Math.Min(end, range.Start));
-                Clear(keep, start, Math.Max(start, range.End), end);
-                if (excluded is not null)
-                {
-                    for (int run = excluded.FirstEndingAfter(start); run < excluded.Runs && excluded.StartOf(run) < end; run++)
-                    {
-                        Clear(keep, start, Math.Max(start, excluded.StartOf(run)), Math.Min(end, excluded.EndOf(run)));
-                    }
-                }
-
-                Span<ulong> other = rows.Other.AsSpan(0, words);
-                for (int w = 0; w < words; w++)
-                {
-                    other[w] = ~keep[w];
-                }
-
-                if ((count & 63) != 0)
-                {
-                    keep[^1] &= (1UL << (count & 63)) - 1;
-                    other[^1] &= (1UL << (count & 63)) - 1;
-                }
-
-                for (long g = start / verdicts.GroupRows; g * verdicts.GroupRows < end; g++)
-                {
-                    if (!verdicts.IsPart((int)g))
-                    {
-                        long from = Math.Max(start, g * verdicts.GroupRows);
-                        long to = Math.Min(end, (g + 1) * verdicts.GroupRows);
-                        Clear(keep, start, from, to);
-                        Clear(other, start, from, to);
-                    }
-                }
-
-                rows.Batch = batch;
-                rows.Words = words;
-                yield return rows;
+                other[w] = ~keep[w];
             }
+
+            if ((count & 63) != 0)
+            {
+                keep[^1] &= (1UL << (count & 63)) - 1;
+                other[^1] &= (1UL << (count & 63)) - 1;
+            }
+
+            for (long g = start / verdicts.GroupRows; g * verdicts.GroupRows < end; g++)
+            {
+                if (!verdicts.IsPart((int)g))
+                {
+                    long from = Math.Max(start, g * verdicts.GroupRows);
+                    long to = Math.Min(end, (g + 1) * verdicts.GroupRows);
+                    Clear(keep, start, from, to);
+                    Clear(other, start, from, to);
+                }
+            }
+
+            rows.Batch = batch;
+            rows.Words = words;
+            yield return rows;
         }
 
         static void Clear(Span<ulong> words, long first, long from, long to) => ClearRows(words, first, from, to);
@@ -2104,24 +2312,39 @@ internal sealed class ScanBuilder
         ScanProjection read = Union(keep, [.. _filterPaths ?? [], Expr.Field(_orderPath!)]);
         SplitPlan plan = SplitPlan.Compute(tree, rows, read.RootMask, cap, _windowRows);
         return _descending
-            ? ReversedAsync(tree, rows, read, keep, plan, filter)
-            : new FilteredBatches(
-                new BatchAsyncEnumerable(_file, tree, read, keep, plan, _degree, filter, null, _metrics) { Account = _account },
-                filter, _prune, _indexes, rows);
+            ? ReversedAsync(ScanAsync(reverse: true))
+            : ScanAsync(reverse: false);
+
+        FilteredBatches ScanAsync(bool reverse) => new FilteredBatches(
+            new BatchAsyncEnumerable(_file, tree, read, keep, plan, _degree, filter, null, _metrics, reverse) { Account = _account },
+            filter, _prune, _indexes, rows);
     }
 
-    /// <summary>The splits of <paramref name="plan"/> last first, each batch's rows reversed.</summary>
-    private async IAsyncEnumerable<RecordBatch> ReversedAsync(
-        LayoutTree tree, RowRange rows, ScanProjection read, ScanProjection keep, SplitPlan plan, VortexExpr filter)
+    /// <summary>
+    /// The rows of <paramref name="rows"/> a key-ordered scan reads of a column whose rows lie in its order, those of the
+    /// blocks <paramref name="live"/> holds: a scan of them in file order, or from the last when the order descends, that
+    /// goes on from what the walk before it left <paramref name="held"/>.
+    /// </summary>
+    private IAsyncEnumerable<RecordBatch> InRowOrderAsync(LayoutTree tree, RowRange rows, ScanProjection read, ScanProjection keep, BlockMask? live, ScanSegments held)
     {
-        // One pipeline for the whole walk, reading the plan's splits last one first. Building one
-        // per split would cost a plan, an enumerable and a filter for every batch -- a split is a
-        // batch, since both are cut to the same row cap -- which dwarfs the per-batch allocation
-        // every other scan is held to.
-        IAsyncEnumerable<RecordBatch> scan = new FilteredBatches(
-            new BatchAsyncEnumerable(_file, tree, read, keep, plan, 1, filter, null, _metrics, reverse: true) { Account = _account },
-            filter, _prune, _indexes, rows);
+        long natural = Math.Min(SplitPlan.NaturalBatchRows(tree), int.MaxValue);
+        SplitPlan plan = SplitPlan.Compute(tree, rows, read.RootMask, Capped(_filter is null ? WindowBatch(natural) : natural), _windowRows);
+        BatchAsyncEnumerable batches = new BatchAsyncEnumerable(_file, tree, read, keep, plan, _degree, _filter, null, _metrics, _descending)
+        {
+            Account = _account,
+            Prefetch = _prefetch,
+            ConsumerHoldsLane = _consumerLane,
+            GoesOnFrom = held,
+        };
 
+        // Pruned already, and its exact ranges are these rows.
+        FilteredBatches scan = new FilteredBatches(batches, _filter, prune: false, _indexes, rows) { Refined = true, Live = live };
+        return _descending ? ReversedAsync(scan) : scan;
+    }
+
+    /// <summary>The batches of <paramref name="scan"/>, a scan's from its last split on, each one's rows reversed.</summary>
+    private static async IAsyncEnumerable<RecordBatch> ReversedAsync(FilteredBatches scan)
+    {
         // The permutation of a batch of n rows is n-1 … 0 and depends on nothing else, so it is
         // shared by every batch of the same length. Kept across the walk and refilled only when the
         // length changes, it costs one array per scan instead of one per batch.

@@ -150,6 +150,52 @@ internal abstract class GroupKeys
     /// <returns>True when <paramref name="ranges"/> holds the answer, false when <paramref name="rowGroups"/> does.</returns>
     internal abstract bool Assign(CanonicalArena arena, ReadOnlySpan<int> nodes, int rows, ReadOnlySpan<ulong> selection, Block<int> rowGroups, GroupRanges ranges);
 
+    /// <summary>
+    /// Creates the groups <see cref="Assign"/> would of the selected rows of a batch, in the same order, for a question that
+    /// asks the group of no row: a block of codes is read no further than its dictionary's last entry with no group yet, and
+    /// not at all once every entry has one. False, nothing created, for a block of another form.
+    /// </summary>
+    internal virtual bool TryMeet(CanonicalArena arena, ReadOnlySpan<int> nodes, int rows, ReadOnlySpan<ulong> selection) => false;
+
+    /// <summary>
+    /// The next selected row of a block of codes whose code has no group yet, or, with <paramref name="nulls"/>, whose value
+    /// is null; -1 past the last.
+    /// </summary>
+    /// <param name="codes">The code of each row; a null row's says nothing.</param>
+    /// <param name="codeGroups">The group of each code, -1 for none yet.</param>
+    /// <param name="present">The rows' validity, empty when none is null.</param>
+    /// <param name="nulls">Whether the null has no group yet.</param>
+    /// <param name="selection">The rows selected, empty for all.</param>
+    /// <param name="start">The first row to read.</param>
+    /// <param name="rows">The rows of the block.</param>
+    private protected static int NextUnmet(
+        ReadOnlySpan<uint> codes, ReadOnlySpan<int> codeGroups, ReadOnlySpan<ulong> present, bool nulls, ReadOnlySpan<ulong> selection, int start, int rows)
+    {
+        if (present.IsEmpty && selection.IsEmpty)
+        {
+            for (int row = start; row < rows; row++)
+            {
+                if (codeGroups[(int)codes[row]] < 0)
+                {
+                    return row;
+                }
+            }
+
+            return -1;
+        }
+
+        RowCursor cursor = new RowCursor(selection, start, rows);
+        while (cursor.Next(out int row))
+        {
+            if (StorageValues.IsValid(present, row) ? codeGroups[(int)codes[row]] < 0 : nulls)
+            {
+                return row;
+            }
+        }
+
+        return -1;
+    }
+
     /// <summary>An empty index of the same kind, for another partition.</summary>
     internal abstract GroupKeys Fresh();
 
@@ -493,15 +539,26 @@ internal abstract class GroupKeys
 
     /// <summary>
     /// Writes into <paramref name="into"/>, for each group of <paramref name="groups"/>, a key of 64 bits whose unsigned order
-    /// is <see cref="CompareKeys(int, int, int)"/>'s for component <paramref name="component"/>, the null group last; false
-    /// when the keys give none, <paramref name="into"/> then holding nothing to read, written in part or not at all (a key
-    /// of 64 bits finds out at its null group that it leaves no key past its values): a sort by them then compares.
+    /// is <see cref="CompareKeys(int, int, int)"/>'s for component <paramref name="component"/>, the nulls last; false
+    /// when the keys give none, <paramref name="into"/> then holding nothing to read, written in part or not at all: a sort by
+    /// them then compares.
     /// </summary>
-    internal virtual bool TryOrderKeys(ReadOnlySpan<int> groups, int component, Span<ulong> into) => false;
+    /// <param name="groups">The groups.</param>
+    /// <param name="component">The component of their keys.</param>
+    /// <param name="into">A key a group.</param>
+    /// <param name="nulls">
+    /// Whether one of the groups is null of the component, its key any: values of 64 bits leave none past them, and the
+    /// caller puts the nulls (<see cref="IsNullKey"/>) after the values.
+    /// </param>
+    internal virtual bool TryOrderKeys(ReadOnlySpan<int> groups, int component, Span<ulong> into, out bool nulls)
+    {
+        nulls = false;
+        return false;
+    }
 
     /// <summary>
-    /// Whether component <paramref name="component"/> of the keys is a text or bytes that <see cref="TextOf"/> reads, which
-    /// <see cref="CompareKeys(int, int, int)"/> orders bytewise.
+    /// Whether component <paramref name="component"/> of the keys is a text or bytes that <see cref="TextOf"/> reads, or a value
+    /// it writes as bytes, which <see cref="CompareKeys(int, int, int)"/> orders bytewise.
     /// </summary>
     internal virtual bool Texts(int component) => false;
 
@@ -774,6 +831,14 @@ internal sealed class FixedKeys<TValue> : GroupKeys
     // the table of groups they had none of are made from them, each at the first value looked up in it (Page).
     private int _ranked;
 
+    // On a sorted column, whose values come ascending: whether the groups from _run to _runEnd, whose keys ascend, are in no
+    // index, a greater value being a group none holds and any other found among them by bisection; and the groups apart from
+    // them, in the index, but the null's: those of values that came out of order, a range's after a later one's.
+    private bool _follows;
+    private int _run;
+    private int _runEnd;
+    private int _apart;
+
     // Every key a group of its own, no table looked up (Appending); the account a sub-table's blocks are rented under (ForTable).
     private readonly bool _appending;
     private readonly TableArrays _account;
@@ -813,7 +878,12 @@ internal sealed class FixedKeys<TValue> : GroupKeys
                 _span = span;
             }
         }
+
+        _follows = CanFollow;
     }
+
+    /// <summary>Whether the values come ascending, a word each at most, numbered as they come: their groups need no index (<see cref="Follow"/>).</summary>
+    private bool CanFollow => _sorted && !Wide && !_appending && _pages is null;
 
     /// <summary>
     /// A part of a core that pages its key (<see cref="GroupKeys.ForPages"/>): the part's pages side by
@@ -1170,23 +1240,27 @@ internal sealed class FixedKeys<TValue> : GroupKeys
                 ReadOnlySpan<TValue> dictionary = _entries.Of(arena, 0, entries, kind, out ReadOnlySpan<ulong> valid);
                 ReadOnlySpan<ulong> present = ArenaWords.Validity(arena, node);
                 Span<int> codeGroups = CodeGroups(arena, entries, dictionary.Length);
-                RowCursor cursor = new RowCursor(selection, 0, rows);
-                while (cursor.Next(out int row))
+                CodeWalk walk = new CodeWalk(codes, codeGroups, present, selection, rows, rowGroups);
+                while (walk.Next(_null, out int start, out int end))
                 {
-                    if (!StorageValues.IsValid(present, row))
+                    RowCursor cursor = new RowCursor(selection, start, end);
+                    while (cursor.Next(out int row))
                     {
-                        rowGroups[row] = NullGroup();
-                        continue;
-                    }
+                        if (!StorageValues.IsValid(present, row))
+                        {
+                            rowGroups[row] = NullGroup();
+                            continue;
+                        }
 
-                    int code = (int)codes[row];
-                    int group = codeGroups[code];
-                    if (group < 0)
-                    {
-                        group = codeGroups[code] = StorageValues.IsValid(valid, code) ? Lookup(dictionary[code]) : NullGroup();
-                    }
+                        int code = (int)codes[row];
+                        int group = codeGroups[code];
+                        if (group < 0)
+                        {
+                            group = codeGroups[code] = StorageValues.IsValid(valid, code) ? Lookup(dictionary[code]) : NullGroup();
+                        }
 
-                    rowGroups[row] = group;
+                        rowGroups[row] = group;
+                    }
                 }
 
                 return false;
@@ -1200,6 +1274,37 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         return AssignValues(canonical, validity, rows, selection, rowGroups, ranges);
     }
 
+    internal override bool TryMeet(CanonicalArena arena, ReadOnlySpan<int> nodes, int rows, ReadOnlySpan<ulong> selection)
+    {
+        int node = nodes[0];
+        if (FixedReader.EncodingOf(arena, node, _shape.Kind) != ColumnEncoding.Dictionary)
+        {
+            return false;
+        }
+
+        Saw(ColumnEncoding.Dictionary);
+        int entries = EncodedForms.Dictionary(arena, node, out ReadOnlySpan<uint> codes);
+        ReadOnlySpan<TValue> dictionary = _entries.Of(arena, 0, entries, _shape.Kind, out ReadOnlySpan<ulong> valid);
+        ReadOnlySpan<ulong> present = ArenaWords.Validity(arena, node);
+        Span<int> codeGroups = CodeGroups(arena, entries, dictionary.Length);
+        int left = codeGroups.Count(-1);
+        int row = -1;
+        while ((left > 0 || (_null < 0 && !present.IsEmpty)) && (row = NextUnmet(codes, codeGroups, present, _null < 0, selection, row + 1, rows)) >= 0)
+        {
+            if (!StorageValues.IsValid(present, row))
+            {
+                NullGroup();
+                continue;
+            }
+
+            int code = (int)codes[row];
+            codeGroups[code] = StorageValues.IsValid(valid, code) ? Lookup(dictionary[code]) : NullGroup();
+            left--;
+        }
+
+        return true;
+    }
+
     /// <summary>
     /// <see cref="Assign"/> over a block's values in canonical form, which a caller may have made: a short
     /// text key's words (<see cref="ShortTextKeys"/>).
@@ -1208,6 +1313,12 @@ internal sealed class FixedKeys<TValue> : GroupKeys
     {
         if (_sorted)
         {
+            if (_follows && validity.IsEmpty && selection.IsEmpty && ShortRuns(canonical[..rows]))
+            {
+                FollowAll(canonical[..rows], rowGroups.AsSpan(0, rows));
+                return false;
+            }
+
             Runs(canonical, validity, rows, selection, ranges);
             return true;
         }
@@ -2132,7 +2243,7 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         + ((long)(_homes.Length + _left.Length) * sizeof(int)) + ((long)_metBits.Length * sizeof(ulong));
 
     /// <summary>A part of a merge is merged into, never assigned rows: no table of groups.</summary>
-    internal override GroupKeys ForPart(TableArrays? account = null) => new FixedKeys<TValue>(_shape, _sorted, account: account);
+    internal override GroupKeys ForPart(TableArrays? account = null) => new FixedKeys<TValue>(_shape, sorted: false, account: account);
 
     internal override (long Least, ulong Span)? ValueSpan => _pages is null || _mapSlots is not null ? null : (_directMin, _span);
 
@@ -2222,8 +2333,9 @@ internal sealed class FixedKeys<TValue> : GroupKeys
     /// <summary>The index's room for <paramref name="groups"/> groups, the slots of a hash and a group past a few thousand of a wide key.</summary>
     private void ReserveIndex(int groups)
     {
-        // Keys numbered by value take the index only past the bounds, which exact statistics never leave.
-        if (_pages is null)
+        // Keys numbered by value take the index only past the bounds, which exact statistics never leave; a sorted column's,
+        // for the few that came out of order.
+        if (_pages is null && !_follows)
         {
             if (Wide && !_compact && groups > CompactFrom)
             {
@@ -2269,6 +2381,8 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         _account.Return(_keys);
         _keys = default;
         Count = 0;
+        Forget();
+        _follows = CanFollow;
         _null = -1;
         _unmet = -1;
         _account.Return(_metBits);
@@ -2296,7 +2410,8 @@ internal sealed class FixedKeys<TValue> : GroupKeys
                     _account.Return(Block<int>.Over(_pages[at], _pages[at].Length / sizeof(int)));
                 }
 
-                _pages[at] = Unmet;
+                // The page every number reads until its own is made starts at its array's first number.
+                (_pages[at], _pageStarts![at]) = (Unmet, 0);
             }
 
             _slab = null;
@@ -2325,17 +2440,19 @@ internal sealed class FixedKeys<TValue> : GroupKeys
 
     /// <inheritdoc/>
     /// <remarks>
-    /// An integer's value, its sign bit flipped when it has one, so that its unsigned order is its order; the null group
-    /// past every value, which a value of 64 bits leaves no room for: those keys give none when the null group is asked.
+    /// An integer's value, its sign bit flipped when it has one, so that its unsigned order is its order; a decimal's too
+    /// while each fits 64 bits, as nearly every amount does. The null group past every value, which a value of 64 bits
+    /// leaves no room for.
     /// </remarks>
-    internal override bool TryOrderKeys(ReadOnlySpan<int> groups, int component, Span<ulong> into)
+    internal override bool TryOrderKeys(ReadOnlySpan<int> groups, int component, Span<ulong> into, out bool nulls)
     {
-        if (Floats || !Integers)
+        nulls = false;
+        if (!Integers && typeof(TValue) != typeof(Int128))
         {
             return false;
         }
 
-        bool wide = Unsafe.SizeOf<TValue>() == sizeof(ulong);
+        bool wide = Unsafe.SizeOf<TValue>() >= sizeof(ulong);
         Block<TValue> keys = _keys;
         int none = _null;
         for (int i = 0; i < groups.Length; i++)
@@ -2343,23 +2460,47 @@ internal sealed class FixedKeys<TValue> : GroupKeys
             int group = groups[i];
             if (group == none)
             {
-                if (wide)
-                {
-                    return false;
-                }
-
+                nulls = wide;
                 into[i] = ulong.MaxValue;
                 continue;
             }
 
-            into[i] = OrderKey(keys[group]);
+            TValue value = keys[group];
+            if (typeof(TValue) == typeof(Int128))
+            {
+                Int128 unscaled = Unsafe.As<TValue, Int128>(ref value);
+                long narrow = (long)unscaled;
+                if (narrow != unscaled)
+                {
+                    return false;
+                }
+
+                into[i] = (ulong)narrow ^ (1UL << 63);
+                continue;
+            }
+
+            into[i] = OrderKey(value);
         }
 
         return true;
     }
 
+    /// <summary>Whether the values are of 128 bits, a decimal's or a uuid's, which an order past 64 bits ranks by their bytes.</summary>
+    internal override bool Texts(int component) => typeof(TValue) == typeof(Int128) || typeof(TValue) == typeof(UInt128);
+
+    /// <summary>A value of 128 bits, the highest byte first, a decimal's sign bit flipped: its order is its bytes'.</summary>
+    internal override ReadOnlySpan<byte> TextOf(int group, int component, Span<byte> buffer)
+    {
+        TValue value = _keys[group];
+        UInt128 bits = typeof(TValue) == typeof(Int128)
+            ? (UInt128)Unsafe.As<TValue, Int128>(ref value) ^ (UInt128.One << 127)
+            : typeof(TValue) == typeof(UInt128) ? Unsafe.As<TValue, UInt128>(ref value) : throw new NotSupportedException("These keys hold no value of 128 bits.");
+        BinaryPrimitives.WriteUInt128BigEndian(buffer, bits);
+        return buffer[..Unsafe.SizeOf<UInt128>()];
+    }
+
     /// <summary>An integer as a key whose unsigned order is its order: its sign bit flipped, or its value when it has none.</summary>
-    private static ulong OrderKey(TValue value)
+    internal static ulong OrderKey(TValue value)
     {
         if (typeof(TValue) == typeof(long))
         {
@@ -2436,6 +2577,15 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         {
             nullGroup = groups[i] == _null ? i : nullGroup;
             _keys[i] = _keys[groups[i]];
+        }
+
+        if (CanFollow && FollowsKept(groups.Length, nullGroup))
+        {
+            _index.Clear(0);
+            _null = nullGroup;
+            Count = groups.Length;
+            Renumbered();
+            return;
         }
 
         if (Compact)
@@ -2620,7 +2770,7 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         long bytes = TableGrowth.Of(Count, more, _keys.Length, _keys.Length, Unsafe.SizeOf<TValue>());
         if (_pages is null)
         {
-            return bytes + IndexGrowthFor(more);
+            return bytes + (_follows ? 0 : IndexGrowthFor(more));
         }
 
         long left = Math.Max(0, ((long)_pages.Length << PageBits) - _slabsHeld) >> PageBits;
@@ -2660,7 +2810,7 @@ internal sealed class FixedKeys<TValue> : GroupKeys
             return;
         }
 
-        if (_pages is not null || _appending)
+        if (_pages is not null || _appending || _follows)
         {
             for (int i = 0; i < count; i++)
             {
@@ -2813,7 +2963,7 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         Block<TValue> keys = _keys;
         int nullGroup = _null;
         StorageKind kind = _shape.Kind;
-        if (kind == StorageKind.Primitive && store.Leaf is FixedStore leaf && leaf.Width == Unsafe.SizeOf<TValue>())
+        if (kind is StorageKind.Primitive or StorageKind.ShortDecimal && store.Leaf is FixedStore leaf && leaf.Width == Unsafe.SizeOf<TValue>())
         {
             // Into the values at once up to the null group, then one at a time from it: a call a value
             // took a group by's output six cycles a key (db-benchmark's q10, its tuples).
@@ -2879,6 +3029,182 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         }
     }
 
+    /// <summary>The rows whose values tell whether the runs of a block are short, and the runs among them from which they are.</summary>
+    private const int JudgedRun = 64;
+
+    private const int ManyRuns = 16;
+
+    /// <summary>The rows whose groups are found together: their values and their groups in the first level of cache.</summary>
+    private const int Followed = 1_024;
+
+    /// <summary>Whether <paramref name="values"/>, of a sorted column, start with runs of four rows or fewer: a group a row then costs less than a range a run.</summary>
+    private static bool ShortRuns(ReadOnlySpan<TValue> values)
+    {
+        int judged = Math.Min(values.Length, JudgedRun);
+        int runs = 1;
+        for (int i = 1; i < judged; i++)
+        {
+            runs += values[i].Equals(values[i - 1]) ? 0 : 1;
+        }
+
+        return runs >= ManyRuns;
+    }
+
+    /// <summary>
+    /// The group of each of <paramref name="values"/>, a sorted column's, none of them null: those of a window each greater
+    /// than the one before it, the first than every key, are groups in their order, their keys copied at once.
+    /// </summary>
+    private void FollowAll(ReadOnlySpan<TValue> values, Span<int> groups)
+    {
+        for (int start = 0; start < values.Length; start += Followed)
+        {
+            ReadOnlySpan<TValue> window = values[start..Math.Min(values.Length, start + Followed)];
+            Span<int> into = groups.Slice(start, window.Length);
+            if (Extends(window[0]) && Rises(window))
+            {
+                Append(window, into);
+                continue;
+            }
+
+            int group = Lookup(window[0]);
+            into[0] = group;
+            for (int i = 1; i < window.Length; i++)
+            {
+                group = window[i].Equals(window[i - 1]) ? group : Lookup(window[i]);
+                into[i] = group;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Whether <paramref name="value"/> is greater than every key, the run's groups being the last ones, or none made: its
+    /// group is the next. No key is apart from the run then, which would be numbered after it.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool Extends(TValue value) =>
+        _follows && (_runEnd == _run || (_runEnd == Count && value.CompareTo(_keys[_runEnd - 1]) > 0));
+
+    /// <summary>Whether each of <paramref name="values"/> is greater than the one before it.</summary>
+    private static bool Rises(ReadOnlySpan<TValue> values)
+    {
+        int i = 1;
+        if (Vector.IsHardwareAccelerated && Vector<TValue>.IsSupported)
+        {
+            ref TValue first = ref MemoryMarshal.GetReference(values);
+            for (; i <= values.Length - Vector<TValue>.Count; i += Vector<TValue>.Count)
+            {
+                if (!Vector.GreaterThanAll(Vector.LoadUnsafe(ref first, (nuint)i), Vector.LoadUnsafe(ref first, (nuint)(i - 1))))
+                {
+                    return false;
+                }
+            }
+        }
+
+        for (; i < values.Length; i++)
+        {
+            if (values[i].CompareTo(values[i - 1]) <= 0)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>Makes a group of each of <paramref name="values"/>, which extend the run, in their order.</summary>
+    private void Append(ReadOnlySpan<TValue> values, Span<int> groups)
+    {
+        while (_keys.Length - Count < values.Length)
+        {
+            Grow(_keys.IsDefault ? Math.Max(FirstKeys, (int)BitOperations.RoundUpToPowerOf2((uint)values.Length)) : DoubledUpTo(_keys.Length, _doublesUpTo));
+        }
+
+        _run = _runEnd == _run ? Count : _run;
+        values.CopyTo(_keys.AsSpan(Count));
+        Compute.Progression.Fill(groups, Count, 1);
+        Count += values.Length;
+        _runEnd = Count;
+    }
+
+    /// <summary>
+    /// The group of <paramref name="value"/> on a sorted column: the run's last, the next when it is greater, and any other
+    /// found in the run by bisection, or in the index of those apart. The keys apart past a few, as a merge of ranges in no
+    /// order brings, every group goes to the index, where a bisection a value would cost more.
+    /// </summary>
+    private int Follow(TValue value)
+    {
+        if (Extends(value))
+        {
+            _run = _runEnd == _run ? Count : _run;
+            _runEnd = Count + 1;
+            return Add(value);
+        }
+
+        if (_runEnd > _run)
+        {
+            if (value.Equals(_keys[_runEnd - 1]))
+            {
+                return _runEnd - 1;
+            }
+
+            int at = _keys.AsSpan(_run, _runEnd - _run).BinarySearch(value);
+            if (at >= 0)
+            {
+                return _run + at;
+            }
+        }
+
+        int group = GetOrAdd(value, Count);
+        if (group == Count)
+        {
+            Add(value);
+            if (++_apart > MostApart)
+            {
+                Place();
+            }
+        }
+
+        return group;
+    }
+
+    /// <summary>The groups apart from the run past which every group goes to the index.</summary>
+    private const int MostApart = 64;
+
+    /// <summary>Puts the run's groups in the index, which finds every group from now on.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void Place()
+    {
+        _follows = false;
+        ReserveIndex(Count);
+        for (int g = _run; g < _runEnd; g++)
+        {
+            GetOrAdd(_keys[g], g);
+        }
+
+        Forget();
+    }
+
+    /// <summary>No run, nor group apart from one.</summary>
+    private void Forget() => (_run, _runEnd, _apart) = (0, 0, 0);
+
+    /// <summary>
+    /// Takes up following the <paramref name="count"/> groups a keep left, the null's <paramref name="nullGroup"/> or -1:
+    /// whether their keys ascend, the null first or last, and stay out of the index.
+    /// </summary>
+    private bool FollowsKept(int count, int nullGroup)
+    {
+        Forget();
+        int from = nullGroup == 0 ? 1 : 0;
+        int to = nullGroup > 0 && nullGroup == count - 1 ? count - 1 : count;
+        _follows = CanFollow && (nullGroup < from || nullGroup >= to) && (to - from < 2 || Rises(_keys.AsSpan(from, to - from)));
+        if (_follows)
+        {
+            (_run, _runEnd) = (from, Math.Max(from, to));
+        }
+
+        return _follows;
+    }
+
     private static bool SameKey(ReadOnlySpan<TValue> values, ReadOnlySpan<ulong> validity, int left, int right)
     {
         if (validity.IsEmpty)
@@ -2893,6 +3219,11 @@ internal sealed class FixedKeys<TValue> : GroupKeys
     /// <summary>The group of <paramref name="value"/>, numbered as it first comes.</summary>
     internal int Lookup(TValue value)
     {
+        if (_follows)
+        {
+            return Follow(value);
+        }
+
         if (_appending)
         {
             return Add(value);
@@ -3037,23 +3368,27 @@ internal sealed class BytesKeys : GroupKeys
                 BytesBlock dictionary = BytesBlock.Canonical(arena, entries, out ReadOnlySpan<ulong> valid);
                 ReadOnlySpan<ulong> present = ArenaWords.Validity(arena, node);
                 Span<int> codeGroups = CodeGroups(arena, entries, dictionary.Length);
-                RowCursor cursor = new RowCursor(selection, 0, rows);
-                while (cursor.Next(out int row))
+                CodeWalk walk = new CodeWalk(codes, codeGroups, present, selection, rows, rowGroups);
+                while (walk.Next(_null, out int start, out int end))
                 {
-                    if (!StorageValues.IsValid(present, row))
+                    RowCursor cursor = new RowCursor(selection, start, end);
+                    while (cursor.Next(out int row))
                     {
-                        rowGroups[row] = NullGroup();
-                        continue;
-                    }
+                        if (!StorageValues.IsValid(present, row))
+                        {
+                            rowGroups[row] = NullGroup();
+                            continue;
+                        }
 
-                    int code = (int)codes[row];
-                    int group = codeGroups[code];
-                    if (group < 0)
-                    {
-                        group = codeGroups[code] = StorageValues.IsValid(valid, code) ? Lookup(dictionary[code]) : NullGroup();
-                    }
+                        int code = (int)codes[row];
+                        int group = codeGroups[code];
+                        if (group < 0)
+                        {
+                            group = codeGroups[code] = StorageValues.IsValid(valid, code) ? Lookup(dictionary[code]) : NullGroup();
+                        }
 
-                    rowGroups[row] = group;
+                        rowGroups[row] = group;
+                    }
                 }
 
                 return false;
@@ -3119,6 +3454,37 @@ internal sealed class BytesKeys : GroupKeys
         }
 
         return false;
+    }
+
+    internal override bool TryMeet(CanonicalArena arena, ReadOnlySpan<int> nodes, int rows, ReadOnlySpan<ulong> selection)
+    {
+        int node = nodes[0];
+        if (EncodedForms.EncodingOf(arena, node) != ColumnEncoding.Dictionary)
+        {
+            return false;
+        }
+
+        Saw(ColumnEncoding.Dictionary);
+        int entries = EncodedForms.Dictionary(arena, node, out ReadOnlySpan<uint> codes);
+        BytesBlock dictionary = BytesBlock.Canonical(arena, entries, out ReadOnlySpan<ulong> valid);
+        ReadOnlySpan<ulong> present = ArenaWords.Validity(arena, node);
+        Span<int> codeGroups = CodeGroups(arena, entries, dictionary.Length);
+        int left = codeGroups.Count(-1);
+        int row = -1;
+        while ((left > 0 || (_null < 0 && !present.IsEmpty)) && (row = NextUnmet(codes, codeGroups, present, _null < 0, selection, row + 1, rows)) >= 0)
+        {
+            if (!StorageValues.IsValid(present, row))
+            {
+                NullGroup();
+                continue;
+            }
+
+            int code = (int)codes[row];
+            codeGroups[code] = StorageValues.IsValid(valid, code) ? Lookup(dictionary[code]) : NullGroup();
+            left--;
+        }
+
+        return true;
     }
 
     internal override GroupKeys Fresh() => new BytesKeys(_shape, _sorted);
@@ -3440,6 +3806,18 @@ internal sealed class BoolKeys : GroupKeys
 
     /// <summary>False, true, then null: the order of their codes.</summary>
     internal override int CompareKeys(int a, int b, int component) => _keyOf[a].CompareTo(_keyOf[b]);
+
+    /// <summary>The codes themselves.</summary>
+    internal override bool TryOrderKeys(ReadOnlySpan<int> groups, int component, Span<ulong> into, out bool nulls)
+    {
+        nulls = false;
+        for (int i = 0; i < groups.Length; i++)
+        {
+            into[i] = _keyOf[groups[i]];
+        }
+
+        return true;
+    }
 
     internal override void Keep(ReadOnlySpan<int> groups)
     {

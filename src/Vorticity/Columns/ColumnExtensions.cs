@@ -2,6 +2,7 @@ using System;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using Vorticity.Arrays;
+using Vorticity.Compute;
 using Vorticity.Types;
 
 namespace Vorticity;
@@ -545,7 +546,7 @@ internal static class Temporal
         Timestamps.Of(type).Convert(ColumnData.Int64(arena, node, index), index);
 
     internal static DateTimeOffset Zoned(CanonicalArena arena, int node, VortexType type, int index) =>
-        Zoneds.Of(type).Convert(ColumnData.Int64(arena, node, index), index);
+        Zoneds.One(type, ColumnData.Int64(arena, node, index), index);
 
     /// <summary>
     /// Copies every row of a temporal column: its unit and zone read once, its storage's width chosen
@@ -710,26 +711,77 @@ internal static class Temporal
                 : OutOfRange<DateTime>(index, stored, _type);
     }
 
-    internal readonly struct Zoneds : IConvert<Zoneds, DateTimeOffset>
+    internal struct Zoneds : IConvert<Zoneds, DateTimeOffset>
     {
         private readonly VortexType _type;
-        private readonly TimeZoneInfo _zone;
+        private readonly ZoneOffsets _zone;
         private readonly long _ticksPer;
         private readonly bool _nanoseconds;
 
-        private Zoneds(VortexType type)
+        // The offset of the last instant, and the ticks from _from to _until, that one left out, the zone keeps it for: a
+        // zone changes its offset twice a year or never.
+        private ZoneCursor _cursor;
+        private long _from;
+        private long _until;
+        private TimeSpan _offset;
+
+        private Zoneds(VortexType type, TimeZoneInfo zone)
         {
             _type = type;
-            _zone = type.ZoneInfo;
+            _zone = ZoneOffsets.For(zone);
             (_ticksPer, _nanoseconds) = Scale(type);
+            if (_zone.Only is { } only)
+            {
+                (_until, _offset) = (long.MaxValue, only);
+            }
         }
 
-        public static Zoneds Of(VortexType type) => new Zoneds(type);
+        public static Zoneds Of(VortexType type) => new Zoneds(type, type.ZoneInfo);
 
-        public DateTimeOffset Convert(long stored, int index) =>
-            Instant(stored, _ticksPer, _nanoseconds, out long ticks) && TemporalUnits.TryZoned(ticks, _zone, out DateTimeOffset value)
+        /// <summary>The values of <paramref name="type"/> as <paramref name="zone"/> shows them, in place of the type's own.</summary>
+        internal static Zoneds Of(VortexType type, TimeZoneInfo zone) => new Zoneds(type, zone);
+
+        /// <summary>The value of one row, whose offset is asked of the zone itself.</summary>
+        internal static DateTimeOffset One(VortexType type, long stored, int index)
+        {
+            (long ticksPer, bool nanoseconds) = Scale(type);
+            return Instant(stored, ticksPer, nanoseconds, out long ticks) && TemporalUnits.TryZoned(ticks, type.ZoneInfo, out DateTimeOffset value)
                 ? value
-                : OutOfRange<DateTimeOffset>(index, stored, _type);
+                : OutOfRange<DateTimeOffset>(index, stored, type);
+        }
+
+        public DateTimeOffset Convert(long stored, int index)
+        {
+            if (Instant(stored, _ticksPer, _nanoseconds, out long ticks))
+            {
+                if (ticks < _from || ticks >= _until)
+                {
+                    Enter(ticks);
+                }
+
+                if (TemporalUnits.TryZoned(ticks, _offset, out DateTimeOffset value))
+                {
+                    return value;
+                }
+            }
+
+            return OutOfRange<DateTimeOffset>(index, stored, _type);
+        }
+
+        private void Enter(long ticks)
+        {
+            (long offset, long from, long until) = _zone.Around(TemporalUnits.FloorDiv(ticks - TemporalUnits.UnixEpochTicks, TimeSpan.TicksPerSecond), ref _cursor);
+            _offset = new TimeSpan(offset * TimeSpan.TicksPerSecond);
+            _from = (from * TimeSpan.TicksPerSecond) + TemporalUnits.UnixEpochTicks;
+
+            // The last second is asked of the zone, one instant at a time: some of Windows's change their offset a millisecond
+            // before the whole second a year's changes are kept at.
+            _until = ((until - 1) * TimeSpan.TicksPerSecond) + TemporalUnits.UnixEpochTicks;
+            if (ticks >= _until)
+            {
+                (_offset, _from, _until) = (_zone.At(ticks), ticks, ticks + 1);
+            }
+        }
     }
 
     /// <summary>The ticks in one of a time's or a timestamp's units, and whether it is the nanosecond, finer than a tick.</summary>

@@ -5,6 +5,8 @@ using System;
 using System.Linq;
 using System.Runtime.InteropServices;
 using Vorticity.Dataset;
+using Vorticity.Expressions;
+using Vorticity.Scanning;
 using Xunit;
 
 namespace Vorticity.Tests.Dataset;
@@ -83,6 +85,23 @@ public sealed class ObjectEntryMemoryTests
         Assert.Equal([15 << 3, 42], rewritten[^2..]);
         Assert.Equal(changed, ObjectEntry.FromBytes(rewritten.AsMemory()));
         Assert.NotEqual(read, changed);
+    }
+
+    /// <summary>The entries of a dataset summarise the same columns: each names them with the strings the one read before it holds.</summary>
+    [Fact]
+    public void EntriesNameTheirColumnsWithTheSameStrings()
+    {
+        ObjectSummaries written = ObjectSummaries.From(
+            [.. Enumerable.Range(0, 22).Select(static i => new ColumnSummary(
+                $"shared.column {i}", FilterLiteral.From((long)i), HasMin: true, FilterLiteral.From(i + 9L), HasMax: true, IsExact: true, NullCount: 3, HasNullCount: true))]);
+        byte[] bytes = written.ToBytes();
+        ObjectSummaries first = ObjectSummaries.FromBytes(bytes);
+        ObjectSummaries second = ObjectSummaries.FromBytes(bytes);
+        Assert.Equal(written, second);
+
+        // All but those whose place another path took: the process keeps the last path read of each of 512 places.
+        int shared = first.Columns.Zip(second.Columns).Count(static pair => ReferenceEquals(pair.First.Path, pair.Second.Path));
+        Assert.InRange(shared, 12, 22);
     }
 
     /// <summary>Fields of no byte behind their mark, which no writer writes, are refused.</summary>

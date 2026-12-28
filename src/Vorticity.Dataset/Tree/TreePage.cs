@@ -29,7 +29,8 @@ internal static class TreePage
             bytes += entry.Bytes;
         }
 
-        byte[] page = new byte[bytes];
+        // Every byte is written below, or the page refused.
+        byte[] page = GC.AllocateUninitializedArray<byte>(bytes);
         Span<byte> at = page;
         at[0] = (byte)TreePageKind.Leaf;
         at = at[1..];
@@ -54,7 +55,7 @@ internal static class TreePage
             bytes += entry.Bytes;
         }
 
-        byte[] page = new byte[bytes];
+        byte[] page = GC.AllocateUninitializedArray<byte>(bytes);
         Span<byte> at = page;
         at[0] = (byte)TreePageKind.Internal;
         at = at[1..];

@@ -3,8 +3,10 @@
 // keep a bad offset from becoming an out-of-bounds read.
 using System;
 using System.Buffers.Binary;
+using System.Linq;
 using System.Text;
 using Vorticity.Arrays;
+using Vorticity.Arrays.Decoders.Canonical;
 using Vorticity.Types;
 using Xunit;
 
@@ -418,6 +420,80 @@ public sealed class NestedDecoderTests
             h.Types.Primitive(PType.I32, Nullability.NonNullable), 3, Nullability.NonNullable);
 
         Assert.Throws<VortexFormatException>(() => h.Decode(b, node, dtype, 1));
+    }
+
+    /// <summary>
+    /// The rows of a list of a fixed size decoded as a range of it and as a selection of it are its rows, their elements and
+    /// their nulls, whichever part of its elements the rows are: rows side by side, every other one, a few rows apart, two
+    /// runs far apart, one row, all of them, of a list of none, of one, of several, and of lists.
+    /// </summary>
+    [Theory]
+    [InlineData(0, 1)]
+    [InlineData(1, 1)]
+    [InlineData(3, 1)]
+    [InlineData(3, 5)]
+    [InlineData(300, 1)]
+    public void FixedSizeListDecodesTheRowsAsked(int size, int inner)
+    {
+        const int Rows = 5_000;
+        int elements = size * inner;
+        using DecodeHarness h = new DecodeHarness();
+        BlobBuilder b = new BlobBuilder();
+        BlobNode values = new BlobNode("vortex.primitive").WithBuffers(b.AddBuffer(I32([.. Enumerable.Range(0, Rows * elements)])));
+        DType dtype = h.Types.Primitive(PType.I32, Nullability.NonNullable);
+        if (inner > 1)
+        {
+            values = new BlobNode("vortex.fixed_size_list").WithChildren(values);
+            dtype = h.Types.FixedSizeList(dtype, (uint)inner, Nullability.NonNullable);
+        }
+
+        // Every seventh row is null.
+        byte[] valid = new byte[(Rows + 7) / 8];
+        for (int row = 0; row < Rows; row++)
+        {
+            valid[row >> 3] |= (byte)(row % 7 == 0 ? 0 : 1 << (row & 7));
+        }
+
+        BlobNode node = new BlobNode("vortex.fixed_size_list")
+            .WithChildren(values, new BlobNode("vortex.bool").WithMetadata([]).WithBuffers(b.AddBuffer(valid)));
+        dtype = h.Types.FixedSizeList(dtype, (uint)size, Nullability.Nullable);
+        h.Decode(b, node, dtype, Rows);
+
+        foreach ((int start, int count) in ((int, int)[])[(0, 1), (Rows - 1, 1), (1_023, 2), (17, 3_000), (0, Rows)])
+        {
+            Holds(h.Scan.Decode.DecodeRootRange(h.Scan.Nodes.Root, dtype, Rows, start, count, keepEncoding: false), [.. Enumerable.Range(start, count)]);
+        }
+
+        foreach (int[] wanted in (int[][])
+            [
+                [], [0], [Rows - 1], [4, 5, 6, 7], [4, 6, 7, 9, 10], [3, 40, 41, 900, 4_990], [.. Enumerable.Range(0, Rows / 2).Select(static i => 2 * i)],
+                [.. Enumerable.Range(0, 2_100), .. Enumerable.Range(4_300, 600)], [.. Enumerable.Range(0, Rows)],
+            ])
+        {
+            Holds(h.Scan.Decode.DecodeRootSelected(h.Scan.Nodes.Root, dtype, Rows, wanted, keepEncoding: false), wanted);
+        }
+
+        void Holds(int index, int[] rows)
+        {
+            CanonicalNode lists = h.Node(index);
+            Assert.Equal((rows.Length, (uint)size), (lists.Length, lists.FixedSize));
+            CanonicalNode leaf = h.Node(lists.ElementsIndex);
+            leaf = inner > 1 ? h.Node(leaf.ElementsIndex) : leaf;
+            ReadOnlySpan<int> read = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, int>(leaf.Values.Span);
+            Assert.Equal(rows.Length * elements, leaf.Length);
+            ValidityMask mask = ValidityMask.From(h.Canonical, lists.Validity);
+            for (int i = 0; i < rows.Length; i++)
+            {
+                Assert.Equal(rows[i] % 7 != 0, mask.IsValid(i));
+                for (int e = 0; e < elements; e++)
+                {
+                    if (read[(i * elements) + e] != (rows[i] * elements) + e)
+                    {
+                        Assert.Fail($"element {e} of row {rows[i]}, the {i}th asked, is {read[(i * elements) + e]}");
+                    }
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------------------- vortex.ext

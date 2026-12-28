@@ -603,6 +603,7 @@ public static class VortexFileIndexer
             }
 
             int[] fieldNodes = new int[fields];
+            bool[] reads = new bool[fields];
             int filled = 0;
             int block = 0;
             for (int c = 0; c < chunkCount; c++)
@@ -620,15 +621,45 @@ public static class VortexFileIndexer
                     continue;
                 }
 
-                await foreach (RecordBatch batch in file.ScanBuilder()
-                    .Rows(new RowRange(from, to))
-                    .WithPruning(false)
-                    .WithIndexes(false)
-                    .ExecuteAsync()
-                    .WithCancellation(cancellationToken)
-                    .ConfigureAwait(false))
+                // The columns the builders read and no other: an index on one column of a wide file was most of it a decode of
+                // the rest. Asked of each chunk, since a builder `Auto` or its own bounds gave up reads nothing more.
+                int read = indexes.Reads(reads);
+                if (read == 0)
                 {
-                    (filled, block) = Feed(indexes, columns, batch, fieldNodes, blockRows, filled, block);
+                    // No row to read, and blocks to close all the same: the rows are counted.
+                    fieldNodes.AsSpan().Fill(-1);
+                    (filled, block) = Feed(indexes, columns, null!, checked((int)(to - from)), fieldNodes, blockRows, filled, block);
+                }
+                else
+                {
+                    ScanBuilder scan = file.ScanBuilder().Rows(new RowRange(from, to)).WithPruning(false).WithIndexes(false);
+                    if (read < fields)
+                    {
+                        int[] projected = new int[read];
+                        int next = 0;
+                        for (int field = 0; field < fields; field++)
+                        {
+                            if (reads[field])
+                            {
+                                projected[next++] = field;
+                            }
+                        }
+
+                        scan.ProjectFields(projected);
+                    }
+
+                    await foreach (RecordBatch batch in scan.ExecuteAsync().WithCancellation(cancellationToken).ConfigureAwait(false))
+                    {
+                        // The batch's columns are those read, in the file's order.
+                        CanonicalNode root = batch.Arena.GetNode(batch.RootIndex);
+                        int next = 0;
+                        for (int field = 0; field < fields; field++)
+                        {
+                            fieldNodes[field] = reads[field] ? root.GetFieldIndex(next++) : -1;
+                        }
+
+                        (filled, block) = Feed(indexes, columns, batch.Arena, batch.RowCount, fieldNodes, blockRows, filled, block);
+                    }
                 }
 
                 if (to == range.End && filled > 0)
@@ -679,18 +710,13 @@ public static class VortexFileIndexer
         }
     }
 
-    /// <summary>One batch into the builders, cut at block boundaries; the open block's fill and number after it.</summary>
+    /// <summary>
+    /// <paramref name="count"/> rows into the builders, cut at block boundaries; the open block's fill and number after them.
+    /// A column no builder reads has -1 for its node, and rows no column of is read no arena.
+    /// </summary>
     private static (int Filled, int Block) Feed(
-        IndexWriter indexes, ColumnWriter[] columns, RecordBatch batch, int[] fieldNodes, int blockRows, int filled, int block)
+        IndexWriter indexes, ColumnWriter[] columns, CanonicalArena arena, int count, int[] fieldNodes, int blockRows, int filled, int block)
     {
-        CanonicalArena arena = batch.Arena;
-        CanonicalNode root = arena.GetNode(batch.RootIndex);
-        for (int field = 0; field < fieldNodes.Length; field++)
-        {
-            fieldNodes[field] = root.GetFieldIndex(field);
-        }
-
-        int count = batch.RowCount;
         int offset = 0;
         while (offset < count)
         {

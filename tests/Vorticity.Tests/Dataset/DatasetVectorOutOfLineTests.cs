@@ -63,7 +63,7 @@ public sealed class DatasetVectorOutOfLineTests
         ObjectEntry inline = new ObjectEntry(CommitKey.ForData("0000000b"), 8, 200, 4_096, 3)
             .WithDeletions(DeletionVector.Of([.. Enumerable.Range(0, 60).Select(row => (long)row * 3)]));
         MemoryPageStore pages = new MemoryPageStore(9);
-        PageReference at = pages.WritePage(inline.EncodedDeletions.Span);
+        PageReference at = pages.WritePage(inline.EncodedDeletions.ToArray());
         ObjectEntry read = ObjectEntry.FromBytes(inline.WithVectorAt(at).ToBytes().AsMemory());
         ObjectEntry attached = read.With(new PageReference(9, 4_096, 64, 5));
         Assert.False(attached.IsResolved);

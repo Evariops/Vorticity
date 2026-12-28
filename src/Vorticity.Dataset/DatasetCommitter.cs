@@ -615,8 +615,7 @@ internal static class DatasetCommitter
         await Task.WhenAll(read, next).ConfigureAwait(false);
         if (await next.ConfigureAwait(false) is not null)
         {
-            ulong newest = await NewestFromAsync(store, first + 1, cancellationToken).ConfigureAwait(false);
-            return (newest, await OpenAsync(store, newest, cancellationToken).ConfigureAwait(false));
+            return await PastAsync(store, first + 1, cancellationToken).ConfigureAwait(false);
         }
 
         if (await read.ConfigureAwait(false) is { } commit)
@@ -625,6 +624,36 @@ internal static class DatasetCommitter
         }
 
         return held is not null ? (known, held) : throw ObjectNotFoundException.For(CommitKey.For(known));
+    }
+
+    /// <summary>
+    /// The latest version from <paramref name="present"/>, one the store holds, and its commit object, read while a head asks for
+    /// the one after it, which says it is the latest: <paramref name="present"/> itself, as most often, else the newest a listing
+    /// names. A listing that lags behind the store, or a commit made since, and the versions after it are asked for by heads
+    /// (<see cref="NewestFromAsync"/>).
+    /// </summary>
+    /// <remarks>
+    /// One round trip when <paramref name="present"/> is the latest, three however far behind it is, where heads alone took twice
+    /// the logarithm of that and a read: a rebase of a job a hundred versions behind held its place for fourteen while others
+    /// committed past it.
+    /// </remarks>
+    private static async ValueTask<(ulong Version, CommitObject? Commit)> PastAsync(IObjectStore store, ulong present, CancellationToken cancellationToken)
+    {
+        ulong newest = present;
+        for (bool listed = false; ; listed = true)
+        {
+            Task<CommitObject> read = OpenAsync(store, newest, cancellationToken).AsTask();
+            Task<ObjectHead?> next = store.HeadAsync(CommitKey.For(newest + 1), cancellationToken).AsTask();
+            await Task.WhenAll(read, next).ConfigureAwait(false);
+            if (await next.ConfigureAwait(false) is null)
+            {
+                return (newest, await read.ConfigureAwait(false));
+            }
+
+            newest = listed
+                ? await NewestFromAsync(store, newest + 1, cancellationToken).ConfigureAwait(false)
+                : Math.Max(newest + 1, await NewestVersionAsync(store, cancellationToken).ConfigureAwait(false));
+        }
     }
 
     /// <summary>
@@ -1152,10 +1181,26 @@ internal static class DatasetCommitter
                         Remove(level, input);
                     }
 
+                    // Each output is set against the inputs, and each input against the outputs, by what names them: a delete
+                    // that marks rows in a thousand objects replaces each by itself.
                     HashSet<PageReference> named = [];
+                    HashSet<string> kept = new HashSet<string>(replace.Outputs.Count, StringComparer.Ordinal);
+                    Dictionary<UInt128, int> taken = new Dictionary<UInt128, int>(currents.Length);
+                    for (int i = 0; i < currents.Length; i++)
+                    {
+                        taken.TryAdd(currents[i]!.Uid, i);
+                    }
+
                     foreach ((int level, ReadOnlyMemory<byte> key, ObjectEntry entry) in replace.Outputs)
                     {
-                        Put(level, key, WithCurrentFragments(entry, key, replace.Inputs, currents), named: named);
+                        kept.Add(entry.Key);
+                        Put(
+                            level,
+                            key,
+                            taken.TryGetValue(entry.Uid, out int input) && replace.Inputs[input].Key.Span.SequenceEqual(key.Span)
+                                ? WithCurrentFragments(entry, currents[input]!)
+                                : entry,
+                            named: named);
                     }
 
                     // The inputs an index of their partition covers leave its coverage; a new index covers the outputs and
@@ -1185,7 +1230,7 @@ internal static class DatasetCommitter
                     // same object, still read.
                     foreach (ObjectEntry? current in currents)
                     {
-                        if (current is not null && !Kept(replace, current.Key))
+                        if (current is not null && !kept.Contains(current.Key))
                         {
                             superseded.Add(current);
                         }
@@ -1409,19 +1454,6 @@ internal static class DatasetCommitter
 
         return (batches, outcomes, repack, superseded, retiredPages);
 
-        static bool Kept(DatasetOperation.ReplaceObjects replace, string key)
-        {
-            foreach ((int _, ReadOnlyMemory<byte> _, ObjectEntry output) in replace.Outputs)
-            {
-                if (string.Equals(output.Key, key, StringComparison.Ordinal))
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
         async ValueTask InvalidateAsync()
         {
             // A rollup names its columns by their places in the schema it was summed under, as an object's counts do: a
@@ -1457,46 +1489,35 @@ internal static class DatasetCommitter
 
             foreach ((int level, SortedDictionary<byte[], TreeChange> batch) in levelBatches)
             {
-
-                // The level's rollups, every rank: those the tree holds, read only when it holds any, and the batch's.
-                List<(RollupEntry Rollup, bool Held)> covering = [];
+                // The level's rollups, every rank: those the tree holds, read only when it holds any, and the batch's. Of an
+                // entry the keys it spans say it all: read whole, with its bounds, its buckets and its columns, the rollups of a
+                // level of many objects took most of the time of a commit that changes a few of them.
+                byte[][] keys = [.. batch.Keys];
                 byte[] low = RollupEntry.PrefixOf(level, 0);
                 byte[] high = RollupEntry.PrefixOf(level + 1, 0);
+                List<byte[]> covering = [];
                 if (await levels.Rollups.NextAsync(low, wrap: false, pages, cancellationToken).ConfigureAwait(false) is { } first
                     && TreePage.Compare(first.Key.Span, high) < 0)
                 {
                     await foreach (TreeEntry entry in RangeAsync(levels.Rollups, low, high, pages, cancellationToken).ConfigureAwait(false))
                     {
-                        covering.Add((RollupEntry.FromBytes(entry.Key.Span, entry.Value.Span), true));
-                    }
-                }
-
-                foreach (RollupEntry put in rollups.Values)
-                {
-                    if (put.Level == level)
-                    {
-                        covering.Add((put, false));
-                    }
-                }
-
-                foreach ((RollupEntry rollup, bool held) in covering)
-                {
-                    foreach (byte[] key in batch.Keys)
-                    {
-                        if (rollup.Covers(key))
+                        if (RollupEntry.CoversOne(entry, keys))
                         {
-                            byte[] treeKey = rollup.TreeKey;
-                            if (held)
-                            {
-                                Batch(RollupTree)[treeKey] = TreeChange.Remove(treeKey);
-                            }
-                            else
-                            {
-                                Batch(RollupTree).Remove(treeKey);
-                            }
-
-                            break;
+                            covering.Add(entry.Key.ToArray());
                         }
+                    }
+                }
+
+                foreach (byte[] treeKey in covering)
+                {
+                    Batch(RollupTree)[treeKey] = TreeChange.Remove(treeKey);
+                }
+
+                foreach ((byte[] treeKey, RollupEntry put) in rollups)
+                {
+                    if (put.Level == level && RollupEntry.CoversOne(put.FirstKey.Span, put.LastKey.Span, keys))
+                    {
+                        Batch(RollupTree).Remove(treeKey);
                     }
                 }
             }
@@ -1615,6 +1636,16 @@ internal static class DatasetCommitter
         // the subtrees whose summaries may meet the range, the ones the plan walked.
         async ValueTask<bool> ForeignAsync(DatasetOperation.ReplaceObjects replace, LevelRange range)
         {
+            HashSet<byte[]> inputs = new HashSet<byte[]>(Buffers.ByteKeys.Instance);
+            foreach ((int level, ReadOnlyMemory<byte> input) in replace.Inputs)
+            {
+                if (level == range.Level)
+                {
+                    inputs.Add(input.ToArray());
+                }
+            }
+
+            HashSet<byte[]>.AlternateLookup<ReadOnlySpan<byte>> taken = inputs.GetAlternateLookup<ReadOnlySpan<byte>>();
             await foreach (PositionedEntry held in levels[range.Level]
                 .WalkAsync(pages, 0, long.MaxValue, range.MayOverlap, cancellationToken).ConfigureAwait(false))
             {
@@ -1624,7 +1655,7 @@ internal static class DatasetCommitter
                     continue;
                 }
 
-                if (!Takes(replace, range.Level, key.Span) && range.Overlaps(key.Span, held.Entry.Value))
+                if (!taken.Contains(key.Span) && range.Overlaps(key.Span, held.Entry.Value))
                 {
                     return true;
                 }
@@ -1634,7 +1665,7 @@ internal static class DatasetCommitter
             {
                 foreach ((byte[] key, ObjectEntry? entry) in entries)
                 {
-                    if (entry is not null && !Takes(replace, range.Level, key) && range.Overlaps(key, entry))
+                    if (entry is not null && !inputs.Contains(key) && range.Overlaps(key, entry))
                     {
                         return true;
                     }
@@ -1817,20 +1848,6 @@ internal static class DatasetCommitter
         }
     }
 
-    /// <summary>Whether a replacement takes the object under <paramref name="key"/> in <paramref name="level"/> as an input.</summary>
-    private static bool Takes(DatasetOperation.ReplaceObjects replace, int level, ReadOnlySpan<byte> key)
-    {
-        foreach ((int at, ReadOnlyMemory<byte> input) in replace.Inputs)
-        {
-            if (at == level && input.Span.SequenceEqual(key))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
     /// <summary>
     /// An output that is one of the inputs under its own key, the same file with more rows marked, as
     /// a delete leaves it, or moved into the level above whole, as a trivial move does, with the
@@ -1838,24 +1855,8 @@ internal static class DatasetCommitter
     /// fragment attached to the object or dropped from it since changes no row, so the replacement
     /// goes ahead, and must neither drop the one nor bring back the other.
     /// </summary>
-    private static ObjectEntry WithCurrentFragments(
-        ObjectEntry output,
-        ReadOnlyMemory<byte> key,
-        IReadOnlyList<(int Level, ReadOnlyMemory<byte> Key)> inputs,
-        ObjectEntry?[] currents)
-    {
-        for (int i = 0; i < inputs.Count; i++)
-        {
-            if (currents[i] is { } current
-                && current.Uid == output.Uid
-                && inputs[i].Key.Span.SequenceEqual(key.Span))
-            {
-                return SameFragments(current, output) ? output : output.WithFragments(current.Fragments);
-            }
-        }
-
-        return output;
-    }
+    private static ObjectEntry WithCurrentFragments(ObjectEntry output, ObjectEntry current) =>
+        SameFragments(current, output) ? output : output.WithFragments(current.Fragments);
 
     private static bool SameFragments(ObjectEntry left, ObjectEntry right)
     {

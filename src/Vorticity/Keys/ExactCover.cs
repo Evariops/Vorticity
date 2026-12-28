@@ -75,6 +75,39 @@ internal sealed class ExactCover : IAsyncDisposable
     }
 
     /// <summary>
+    /// Whether an exact source of <paramref name="file"/> is there for <paramref name="filter"/>, by what its index directory
+    /// names where <see cref="MayExist"/> stops at the file having one: the directory is read, which the file keeps, and no key.
+    /// Of a filter on the column <paramref name="of"/> alone, when given.
+    /// </summary>
+    internal static async ValueTask<bool> ExistsAsync(VortexFile file, VortexExpr filter, string? of, bool indexes, CancellationToken cancellationToken)
+    {
+        string? path = null;
+        if (!OneColumn(filter, ref path) || path is null || (of is not null && !string.Equals(of, path, StringComparison.Ordinal)))
+        {
+            return false;
+        }
+
+        if (KeyCursorBuilder.StatedSorted(file, path))
+        {
+            return true;
+        }
+
+        if (!indexes || !file.HasIndexDirectory)
+        {
+            return false;
+        }
+
+        (SortedRunsSource? runs, _) = await SortedRunsSource.OpenAsync(file, path, cancellationToken).ConfigureAwait(false);
+        if (runs is null)
+        {
+            return false;
+        }
+
+        await runs.DisposeAsync().ConfigureAwait(false);
+        return true;
+    }
+
+    /// <summary>
     /// The cover of <paramref name="filter"/>, or null when no exact source serves the whole of it.
     /// </summary>
     /// <param name="file">The open file.</param>
@@ -104,7 +137,8 @@ internal sealed class ExactCover : IAsyncDisposable
         List<(long, long)>? slices;
         try
         {
-            slices = await SlicesAsync(filter, source, cancellationToken).ConfigureAwait(false);
+            slices = await SlicesAsync(filter, Ranks.Of(source, filter, path, KeySource.PreparedBytes), cancellationToken).ConfigureAwait(false);
+            await LetGoAsync(source, cancellationToken).ConfigureAwait(false);
         }
         catch (VortexFormatException)
         {
@@ -140,20 +174,31 @@ internal sealed class ExactCover : IAsyncDisposable
     /// <param name="source">The key source of <paramref name="path"/>.</param>
     /// <param name="path">The column the scan is ordered by.</param>
     /// <param name="cancellationToken">Cancels the reads.</param>
+    /// <param name="budget">The bytes the conjuncts' keys are read for at a time.</param>
     internal static async ValueTask<List<(long Low, long High)>> RangeAsync(
-        VortexExpr? filter, KeySource source, string path, CancellationToken cancellationToken)
+        VortexExpr? filter, KeySource source, string path, CancellationToken cancellationToken, long budget = KeySource.PreparedBytes)
     {
         List<(long, long)> slices = Slice(0, source.EntryCount!.Value);
         if (filter is not null)
         {
-            slices = await NarrowAsync(filter, source, path, slices, cancellationToken).ConfigureAwait(false);
+            slices = await NarrowAsync(filter, Ranks.Of(source, filter, path, budget), path, slices, cancellationToken).ConfigureAwait(false);
+            await LetGoAsync(source, cancellationToken).ConfigureAwait(false);
         }
 
         return slices;
     }
 
+    /// <summary>Lets go of what the ranks taken had the source read ahead.</summary>
+    private static async ValueTask LetGoAsync(KeySource source, CancellationToken cancellationToken)
+    {
+        if (source.Prepares)
+        {
+            await source.PrepareAsync(default, 0, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
     private static async ValueTask<List<(long, long)>> NarrowAsync(
-        VortexExpr conjunct, KeySource source, string path, List<(long, long)> slices, CancellationToken cancellationToken)
+        VortexExpr conjunct, Ranks source, string path, List<(long, long)> slices, CancellationToken cancellationToken)
     {
         if (conjunct is LogicalExpr { IsAnd: true } and)
         {
@@ -342,7 +387,7 @@ internal sealed class ExactCover : IAsyncDisposable
     }
 
     private static async ValueTask<List<(long, long)>?> SlicesAsync(
-        VortexExpr expr, KeySource source, CancellationToken cancellationToken)
+        VortexExpr expr, Ranks source, CancellationToken cancellationToken)
     {
         switch (expr)
         {
@@ -370,7 +415,7 @@ internal sealed class ExactCover : IAsyncDisposable
                 // The literals are looked up in key order, which turns the lookups into a merge
                 // join: each one lands in the segment the one before it left decoded, so a long
                 // list reads each segment once instead of once per literal.
-                FilterLiteral[] ordered = Ordered(@in.Values);
+                FilterLiteral[] ordered = source.Ordered(@in);
                 foreach (FilterLiteral value in ordered)
                 {
                     // An integer's or a text's slice is its two ranks, taken here; a float's equality, whose zeros
@@ -411,7 +456,7 @@ internal sealed class ExactCover : IAsyncDisposable
                 long low = await source.RankAsync(match.Pattern, cancellationToken).ConfigureAwait(false);
                 byte[]? successor = Successor(match.Pattern.BytesValue);
                 long high = successor is null
-                    ? source.EntryCount!.Value
+                    ? source.EntryCount
                     : await source.RankAsync(FilterLiteral.From(successor), cancellationToken).ConfigureAwait(false);
                 return Slice(low, high);
 
@@ -421,14 +466,14 @@ internal sealed class ExactCover : IAsyncDisposable
     }
 
     private static async ValueTask<List<(long, long)>?> ComparisonAsync(
-        ComparisonOp op, FilterLiteral value, KeySource source, CancellationToken cancellationToken)
+        ComparisonOp op, FilterLiteral value, Ranks source, CancellationToken cancellationToken)
     {
         if (value.Kind != source.KeyKind)
         {
             return null;
         }
 
-        long entries = source.EntryCount!.Value;
+        long entries = source.EntryCount;
         bool floats = value.Kind == FilterLiteralKind.Float;
         if (floats && (op == ComparisonOp.NotEqual))
         {
@@ -451,8 +496,13 @@ internal sealed class ExactCover : IAsyncDisposable
             highKey = FilterLiteral.From(0.0);
         }
 
-        long low = await source.RankAsync(lowKey, cancellationToken).ConfigureAwait(false);
-        long high = await source.UpperRankAsync(highKey, cancellationToken).ConfigureAwait(false);
+        // The bound the comparison ends at, both for an equality: a key's entries may lie over several segments.
+        long low = op is ComparisonOp.Greater or ComparisonOp.LessOrEqual
+            ? 0
+            : await source.RankAsync(lowKey, cancellationToken).ConfigureAwait(false);
+        long high = op is ComparisonOp.Less or ComparisonOp.GreaterOrEqual
+            ? 0
+            : await source.UpperRankAsync(highKey, cancellationToken).ConfigureAwait(false);
         return op switch
         {
             ComparisonOp.Equal => Slice(low, high),
@@ -467,13 +517,13 @@ internal sealed class ExactCover : IAsyncDisposable
     }
 
     /// <summary>The first rank a range can match: past the negative NaNs of a float column.</summary>
-    private static ValueTask<long> StartAsync(KeySource source, bool floats, CancellationToken cancellationToken) =>
+    private static ValueTask<long> StartAsync(Ranks source, bool floats, CancellationToken cancellationToken) =>
         floats
             ? source.RankAsync(FilterLiteral.From(double.NegativeInfinity), cancellationToken)
             : new ValueTask<long>(0);
 
     /// <summary>One past the last rank a range can match: before the positive NaNs of a float column.</summary>
-    private static ValueTask<long> EndAsync(KeySource source, bool floats, long entries, CancellationToken cancellationToken) =>
+    private static ValueTask<long> EndAsync(Ranks source, bool floats, long entries, CancellationToken cancellationToken) =>
         floats
             ? source.UpperRankAsync(FilterLiteral.From(double.PositiveInfinity), cancellationToken)
             : new ValueTask<long>(entries);
@@ -560,6 +610,144 @@ internal sealed class ExactCover : IAsyncDisposable
         }
 
         return ordered;
+    }
+
+    /// <summary>
+    /// The ranks of a filter's keys, taken from a source that reads what they need a window of keys at a time
+    /// (<see cref="KeySource.PrepareAsync"/>) when its reads are round trips.
+    /// </summary>
+    private sealed class Ranks
+    {
+        private readonly KeySource _source;
+
+        /// <summary>The filter's keys in the source's order, or none when it has no reads to join.</summary>
+        private readonly FilterLiteral[] _keys;
+
+        /// <summary>The membership whose list <see cref="_keys"/> is, or null.</summary>
+        private readonly InExpr? _list;
+
+        /// <summary>The bytes a window of keys reads.</summary>
+        private readonly long _budget;
+
+        // The keys what was read last serves: from the first to the one before the last.
+        private int _first;
+        private int _past;
+
+        private Ranks(KeySource source, FilterLiteral[] keys, InExpr? list, long budget)
+        {
+            _budget = budget;
+            _source = source;
+            _keys = keys;
+            _list = list;
+        }
+
+        internal FilterLiteralKind KeyKind => _source.KeyKind;
+
+        internal long EntryCount => _source.EntryCount!.Value;
+
+        /// <summary>The ranks of the keys the parts of <paramref name="filter"/> on <paramref name="path"/> alone name.</summary>
+        internal static Ranks Of(KeySource source, VortexExpr filter, string path, long budget)
+        {
+            if (!source.Prepares)
+            {
+                return new Ranks(source, [], null, budget);
+            }
+
+            if (filter is InExpr list)
+            {
+                FilterLiteral[] ordered = ExactCover.Ordered(list.Values);
+                return new Ranks(source, ordered.Length > 0 && ordered[0].Kind == source.KeyKind && ordered[^1].Kind == source.KeyKind ? ordered : [], list, budget);
+            }
+
+            List<FilterLiteral> keys = [];
+            Gather(filter, path, source.KeyKind, keys);
+            return new Ranks(source, keys.Count > 0 ? ExactCover.Ordered(keys) : [], null, budget);
+        }
+
+        /// <summary>The literals of <paramref name="in"/> in key order.</summary>
+        internal FilterLiteral[] Ordered(InExpr @in) => ReferenceEquals(@in, _list) && _keys.Length > 0 ? _keys : ExactCover.Ordered(@in.Values);
+
+        internal ValueTask<long> RankAsync(FilterLiteral key, CancellationToken cancellationToken) =>
+            Holds(key) ? _source.RankAsync(key, cancellationToken) : PreparedAsync(key, upper: false, cancellationToken);
+
+        internal ValueTask<long> UpperRankAsync(FilterLiteral key, CancellationToken cancellationToken) =>
+            Holds(key) ? _source.UpperRankAsync(key, cancellationToken) : PreparedAsync(key, upper: true, cancellationToken);
+
+        /// <summary>Whether nothing is to read ahead for <paramref name="key"/>: a source without round trips, or a key of the last window.</summary>
+        private bool Holds(FilterLiteral key) =>
+            _keys.Length == 0 || (_past > 0 && _source.CompareKeys(_keys[_first], key) <= 0 && _source.CompareKeys(key, _keys[_past - 1]) <= 0);
+
+        /// <summary>Reads for a window of keys, the first from the filter's first key on and the others from <paramref name="key"/> on, then ranks it.</summary>
+        private async ValueTask<long> PreparedAsync(FilterLiteral key, bool upper, CancellationToken cancellationToken)
+        {
+            if (_past == 0)
+            {
+                _past = await _source.PrepareAsync(_keys, _budget, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (!Holds(key))
+            {
+                int low = 0;
+                int high = _keys.Length;
+                while (low < high)
+                {
+                    int middle = (low + high) >>> 1;
+                    if (_source.CompareKeys(_keys[middle], key) < 0)
+                    {
+                        low = middle + 1;
+                    }
+                    else
+                    {
+                        high = middle;
+                    }
+                }
+
+                // A key the filter does not name, an infinity a range of floats ends at, reads for itself.
+                if (low < _keys.Length && _source.CompareKeys(_keys[low], key) == 0)
+                {
+                    _first = low;
+                    _past = low + await _source.PrepareAsync(_keys.AsMemory(low), _budget, cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            return upper
+                ? await _source.UpperRankAsync(key, cancellationToken).ConfigureAwait(false)
+                : await _source.RankAsync(key, cancellationToken).ConfigureAwait(false);
+        }
+
+        /// <summary>Adds the keys the parts of <paramref name="expr"/> on <paramref name="path"/> alone take a rank of.</summary>
+        private static void Gather(VortexExpr expr, string path, FilterLiteralKind kind, List<FilterLiteral> keys)
+        {
+            string? leaf = path;
+            switch (expr)
+            {
+                case LogicalExpr logical when logical.IsAnd || OneColumn(expr, ref leaf):
+                    Gather(logical.Left, path, kind, keys);
+                    Gather(logical.Right, path, kind, keys);
+                    break;
+                case ComparisonExpr comparison when OneColumn(expr, ref leaf) && comparison.Value.Kind == kind:
+                    keys.Add(comparison.Value);
+                    break;
+                case InExpr list when OneColumn(expr, ref leaf):
+                    foreach (FilterLiteral value in list.Values)
+                    {
+                        if (value.Kind == kind)
+                        {
+                            keys.Add(value);
+                        }
+                    }
+
+                    break;
+                case StringMatchExpr match when OneColumn(expr, ref leaf) && kind == FilterLiteralKind.Bytes && match.Pattern.Kind == kind:
+                    keys.Add(match.Pattern);
+                    if (Successor(match.Pattern.BytesValue) is { } successor)
+                    {
+                        keys.Add(FilterLiteral.From(successor));
+                    }
+
+                    break;
+            }
+        }
     }
 
     /// <summary>The slices of <paramref name="all"/>, in row order, with the overlaps folded in.</summary>

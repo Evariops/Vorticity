@@ -138,6 +138,20 @@ public sealed class ParquetVariantTests
         Assert.False(twice.Sorted);
         Assert.Equal(0, twice.Find("z"u8));
         Assert.Equal(1, twice.Find("a"u8));
+
+        // Looked for from the string after the last found: in order, back, past the last, a name it lacks; the first of two.
+        int next = 0;
+        Assert.Equal(0, dictionary.FindFrom("a"u8, ref next));
+        Assert.Equal(1, next);
+        Assert.Equal(1, dictionary.FindFrom("bb"u8, ref next));
+        Assert.Equal(-1, dictionary.FindFrom("bz"u8, ref next));
+        Assert.Equal(2, next);
+        Assert.Equal(2, dictionary.FindFrom("c"u8, ref next));
+        Assert.Equal(1, dictionary.FindFrom("bb"u8, ref next));
+        next = 3;
+        Assert.Equal(-1, dictionary.FindFrom("d"u8, ref next));
+        next = 2;
+        Assert.Equal(0, twice.FindFrom("z"u8, ref next));
     }
 
     [Fact]

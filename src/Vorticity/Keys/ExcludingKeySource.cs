@@ -83,6 +83,11 @@ internal sealed class ExcludingKeySource : KeySource
 
     internal override void Share(ScanSegments held, Arrays.RetainedChunks retained) => _inner.Share(held, retained);
 
+    internal override bool Prepares => _inner.Prepares;
+
+    internal override ValueTask<int> PrepareAsync(ReadOnlyMemory<FilterLiteral> keys, long budget, CancellationToken cancellationToken) =>
+        _inner.PrepareAsync(keys, budget, cancellationToken);
+
     internal override async ValueTask<bool> SeekAsync(FilterLiteral key, SeekMode op, CancellationToken cancellationToken)
     {
         bool forward = op is not (SeekMode.AtOrBefore or SeekMode.Before);

@@ -45,6 +45,19 @@ internal static class VariantShredder
     private const int ViewSize = 16;
 
     /// <summary>
+    /// The rows taken together at most, a key after the other (<see cref="ObjectGroup.TakeRun"/>): enough that a key's
+    /// columns, which no other key's lie next to, are gone to seldom. Two hundred keys were taken twice as fast by 256 rows
+    /// as by 64 (2026-12-25).
+    /// </summary>
+    private const int RunRows = 256;
+
+    /// <summary>The objects of a key taken together at most: fewer than the rows, since each level of nested objects holds its own on the stack.</summary>
+    private const int NestedRows = 64;
+
+    /// <summary>The fewest rows alike worth taking together: fewer are taken one at a time.</summary>
+    private const int LeastRun = 4;
+
+    /// <summary>
     /// What a writer holds of a shredded variant column, about, in its chunk's target bytes of values: the values
     /// gathered, once; what the shredder takes of them, three times at most, a row and a value of eight bytes or a row,
     /// a length and the bytes for each value written in four bytes or more; the typed column laid out and its blob, one.
@@ -227,6 +240,7 @@ internal static class VariantShredder
         /// would have taken its rows. Reads the part's arena alone, which may go once it is taken.
         /// </summary>
         /// <exception cref="VortexFormatException">A row's value or metadata does not decode.</exception>
+        [SkipLocalsInit]
         internal void TakeMore(in Rows rows, int offset)
         {
             CanonicalArena arena = rows.Arena;
@@ -252,6 +266,16 @@ internal static class VariantShredder
             int runStart = 0;
             int runCount = 0;
 
+            // The rows read and not taken yet, all under one metadata, which their nodes take together (Drain): a row that
+            // repeats the last of them has them taken first, and that one alone, whose nodes then take it again.
+            Span<ValueAt> waiting = stackalloc ValueAt[RunRows];
+            int waits = 0;
+
+            // Rows wait only where runs are long enough to be taken together: once this run's first rows are read, or from its
+            // first when the run before it was. Rows of a metadata each are taken as they are read.
+            int alike = 0;
+            bool waitsHere = false;
+
             // The views and data buffers resolved once, and the validities read only where some row is null: a node's accessors
             // look its record up at every call, four a row here, which the take of a run's rows paid for each of them.
             ViewValues values = new ViewValues(valueNode);
@@ -274,7 +298,8 @@ internal static class VariantShredder
 
                 int row = offset + at;
                 if (taken == at - 1 && epoch == lastEpoch && everyValue
-                    && valueViews[at] == valueViews[at - 1] && metadataViews[at] == metadataViews[at - 1])
+                    && valueViews[at] == valueViews[at - 1] && metadataViews[at] == metadataViews[at - 1]
+                    && (waits == 0 || DrainLast(in dictionary, epoch, waiting, ref waits, ref lastEpoch)))
                 {
                     if (runCount > 0 && runStart + runCount != row)
                     {
@@ -289,17 +314,26 @@ internal static class VariantShredder
                 }
 
                 taken = at;
-                ReadOnlySpan<byte> bytes = everyValue || ArenaWords.IsValid(arena, value, at) ? values.At(at) : VariantEncoding.NullValue;
+                bool held = everyValue || ArenaWords.IsValid(arena, value, at);
+                ReadOnlySpan<byte> bytes = held ? values.At(at) : VariantEncoding.NullValue;
                 ReadOnlySpan<byte> metadataBytes = metadata.At(at);
                 if (!started || !metadataBytes.SequenceEqual(previous))
                 {
+                    if (waits > 0)
+                    {
+                        Drain(in dictionary, epoch, waiting, ref waits);
+                    }
+
                     started = true;
+                    waitsHere = alike >= LeastRun;
+                    alike = 0;
                     epoch++;
                     previous = metadataBytes;
                     dictionary = VariantDictionary.Read(metadataBytes);
                 }
 
-                if (epoch == lastEpoch && bytes.SequenceEqual(lastValue))
+                if (epoch == lastEpoch && bytes.SequenceEqual(lastValue)
+                    && (waits == 0 || DrainLast(in dictionary, epoch, waiting, ref waits, ref lastEpoch)))
                 {
                     if (runCount > 0 && runStart + runCount != row)
                     {
@@ -318,10 +352,33 @@ internal static class VariantShredder
                     runCount = 0;
                 }
 
+                lastValue = bytes;
+                waitsHere |= ++alike >= LeastRun;
+                if (waitsHere && held && _root is ObjectGroup)
+                {
+                    if (waits == RunRows)
+                    {
+                        Drain(in dictionary, epoch, waiting, ref waits);
+                    }
+
+                    waiting[waits++] = new ValueAt(bytes, row);
+                    lastEpoch = epoch;
+                    continue;
+                }
+
+                if (waits > 0)
+                {
+                    Drain(in dictionary, epoch, waiting, ref waits);
+                }
+
                 _replay.Begin();
                 _root.Present(in dictionary, epoch, bytes, row);
                 lastEpoch = _replay.Whole ? epoch : -1;
-                lastValue = bytes;
+            }
+
+            if (waits > 0)
+            {
+                Drain(in dictionary, epoch, waiting, ref waits);
             }
 
             if (runCount > 0)
@@ -331,6 +388,32 @@ internal static class VariantShredder
 
             _epoch = epoch;
             Taken = offset + rows.Count;
+        }
+
+        /// <summary>Has the <paramref name="waits"/> rows of <paramref name="waiting"/>, of one metadata, taken, none of which a row that follows repeats.</summary>
+        private void Drain(in VariantDictionary dictionary, int epoch, ReadOnlySpan<ValueAt> waiting, ref int waits)
+        {
+            int count = waits;
+            waits = 0;
+            ((ObjectGroup)_root).TakeRun(in dictionary, epoch, waiting[..count]);
+        }
+
+        /// <summary>
+        /// Has the <paramref name="waits"/> rows of <paramref name="waiting"/>, of one metadata, taken, the last alone, which the
+        /// row that follows repeats: whether its nodes can take it again, which <paramref name="lastEpoch"/> then says.
+        /// </summary>
+        private bool DrainLast(in VariantDictionary dictionary, int epoch, ReadOnlySpan<ValueAt> waiting, ref int waits, ref int lastEpoch)
+        {
+            ValueAt last = waiting[--waits];
+            if (waits > 0)
+            {
+                Drain(in dictionary, epoch, waiting, ref waits);
+            }
+
+            _replay.Begin();
+            _root.Present(in dictionary, epoch, last.Bytes, last.Row);
+            lastEpoch = _replay.Whole ? epoch : -1;
+            return _replay.Whole;
         }
 
         // For a chunk that keeps them (Begin), the runs of rows that took again what the row read before them took, a first
@@ -1388,6 +1471,112 @@ internal static class VariantShredder
         }
     }
 
+    /// <summary>A value where it lies, in a buffer that does not move, and its row.</summary>
+    private readonly unsafe struct ValueAt
+    {
+        private readonly byte* _at;
+        private readonly int _length;
+
+        /// <summary>The value of row <paramref name="row"/>, <paramref name="bytes"/>, which lie in a buffer that does not move.</summary>
+        internal ValueAt(ReadOnlySpan<byte> bytes, int row)
+        {
+            _at = (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetReference(bytes));
+            _length = bytes.Length;
+            Row = row;
+        }
+
+        /// <summary>The value's row.</summary>
+        internal int Row { get; }
+
+        /// <summary>The value's bytes.</summary>
+        internal ReadOnlySpan<byte> Bytes => new ReadOnlySpan<byte>(_at, _length);
+
+        /// <summary>
+        /// Where the fields of the value lie, and its ids, <paramref name="count"/> of them; false for a value that is no object,
+        /// or one cut short, which its read refuses (<see cref="VariantNested.Read"/>).
+        /// </summary>
+        internal bool TryObject(out FieldsAt fields, out ReadOnlySpan<byte> ids, out int count)
+        {
+            fields = default;
+            ids = default;
+            count = 0;
+            if (_length < 2 || (_at[0] & 0x03) != ParquetVariant.BasicObject)
+            {
+                return false;
+            }
+
+            int flags = _at[0] >> 2;
+            int offsetWidth = (flags & 0x03) + 1;
+            int idWidth = ((flags >> 2) & 0x03) + 1;
+            uint fieldCount = _at[1];
+            int idsAt = 2;
+            if ((flags & 0x10) != 0)
+            {
+                if (_length < 5)
+                {
+                    return false;
+                }
+
+                fieldCount = Unsafe.ReadUnaligned<uint>(_at + 1);
+                idsAt = 5;
+            }
+
+            long offsetsAt = idsAt + ((long)fieldCount * idWidth);
+            long valuesAt = offsetsAt + (((long)fieldCount + 1) * offsetWidth);
+            if (valuesAt > _length)
+            {
+                return false;
+            }
+
+            uint size = ParquetVariant.Unsigned(new ReadOnlySpan<byte>(_at + valuesAt - offsetWidth, offsetWidth));
+            if (valuesAt + size > _length)
+            {
+                return false;
+            }
+
+            count = (int)fieldCount;
+            ids = new ReadOnlySpan<byte>(_at + idsAt, count * idWidth);
+            fields = new FieldsAt(_at + offsetsAt, offsetWidth, _at + valuesAt, (int)size, Row);
+            return true;
+        }
+    }
+
+    /// <summary>Where the fields of one row's object lie: their offsets, and the values they address.</summary>
+    private readonly unsafe struct FieldsAt(byte* offsets, int width, byte* values, int size, int row)
+    {
+        /// <summary>The object's row.</summary>
+        internal int Row => row;
+
+        /// <summary>
+        /// The first byte of the value of field <paramref name="field"/>, and in <paramref name="room"/> the bytes from it to the
+        /// end of the object's: none for an offset past them, which its read refuses (<see cref="Read"/>).
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal byte* Value(int field, out int room)
+        {
+            // Four bytes read at an offset wider than one lie in the object: one offset at least follows a field's.
+            uint start = width == 1
+                ? offsets[field]
+                : Unsafe.ReadUnaligned<uint>(offsets + ((nint)field * width)) & (uint.MaxValue >> (32 - (width * 8)));
+            room = start < (uint)size ? size - (int)start : 0;
+            return values + start;
+        }
+
+        /// <summary>The value of field <paramref name="field"/>, as many bytes as its encoding takes.</summary>
+        /// <exception cref="VortexFormatException">Its offset or its encoding runs past the values.</exception>
+        internal ReadOnlySpan<byte> Read(int field)
+        {
+            byte* at = Value(field, out int room);
+            if (room == 0)
+            {
+                throw VariantNested.Past(field, (uint)(at - values), size);
+            }
+
+            ReadOnlySpan<byte> rest = new ReadOnlySpan<byte>(at, room);
+            return rest[..ParquetVariant.SizeOf(rest)];
+        }
+    }
+
     private abstract class Group
     {
         /// <summary>What the node does not take of the rows that hold it: a value of another shape or class, an object's other keys.</summary>
@@ -1493,6 +1682,29 @@ internal static class VariantShredder
             Last = row;
             Record?.Note(this, offset, value.Length);
             Take(in dictionary, epoch, value, row, offset);
+        }
+
+        /// <summary>
+        /// Takes the value of field <paramref name="field"/> of each of <paramref name="objects"/>, whose rows are
+        /// <paramref name="rows"/>, in their order, the objects of a run of rows of the same metadata and of the same fields: what
+        /// <see cref="Present"/> takes of each, a row at a time but where a node takes them together. No row that follows
+        /// repeats the last of them.
+        /// </summary>
+        /// <exception cref="VortexFormatException">A value does not decode.</exception>
+        internal virtual void TakeField(in VariantDictionary dictionary, int epoch, ReadOnlySpan<FieldsAt> objects, ReadOnlySpan<int> rows, int field)
+        {
+            foreach (ref readonly FieldsAt held in objects)
+            {
+                TakeAlone(in dictionary, epoch, held.Read(field), held.Row);
+            }
+        }
+
+        /// <summary>Takes <paramref name="value"/> at row <paramref name="row"/>, which no row takes again.</summary>
+        private protected void TakeAlone(in VariantDictionary dictionary, int epoch, ReadOnlySpan<byte> value, int row)
+        {
+            Record?.Begin();
+            Last = row;
+            Take(in dictionary, epoch, value, row, 0);
         }
 
         /// <summary>Takes what the node holds of row <paramref name="row"/>, as <see cref="Present"/> says.</summary>
@@ -1603,6 +1815,34 @@ internal static class VariantShredder
 
             Values.Add(row, value);
             _typedLast = false;
+        }
+
+        /// <summary>The values typed from their headers as they lie, a stretch of rows at once, and any other read alone.</summary>
+        internal override void TakeField(in VariantDictionary dictionary, int epoch, ReadOnlySpan<FieldsAt> objects, ReadOnlySpan<int> rows, int field)
+        {
+            int at = 0;
+            while (true)
+            {
+                int typed = _typed.Plain(objects[at..], rows[at..], field, Bounds);
+                if (typed > 0)
+                {
+                    at += typed;
+                    _typedLast = true;
+                }
+
+                if (at == objects.Length)
+                {
+                    break;
+                }
+
+                TakeAlone(in dictionary, epoch, objects[at].Read(field), rows[at]);
+                if (++at == objects.Length)
+                {
+                    break;
+                }
+            }
+
+            Mark(rows[^1]);
         }
 
         // Whether the value taken last went to the typed column, which a row that repeats it takes again there.
@@ -2112,6 +2352,176 @@ internal static class VariantShredder
             Fields(in dictionary, epoch, value, row, offset);
         }
 
+        // The run of objects alike taken last (Resolve): the plan's key of each field, -1 for one kept; and for each key, the
+        // number of the run whose fields named it last.
+        private int[] _runKeys = [];
+        private int[] _runOf = [];
+        private int _run;
+
+        /// <summary>
+        /// Takes <paramref name="values"/>, at most <see cref="RunRows"/> rows of the same metadata in their order: what
+        /// <see cref="Take"/> takes of each, no row that follows repeating the last of them. The objects that follow each other
+        /// with the same field ids are taken a key after the other, each key's node its values of all of them at once.
+        /// </summary>
+        /// <exception cref="VortexFormatException">A row's value does not decode.</exception>
+        [SkipLocalsInit]
+        internal void TakeRun(in VariantDictionary dictionary, int epoch, ReadOnlySpan<ValueAt> values)
+        {
+            Span<FieldsAt> objects = stackalloc FieldsAt[values.Length];
+            Span<int> rows = stackalloc int[values.Length];
+            while (!values.IsEmpty)
+            {
+                int run = 0;
+                int count = 0;
+                ReadOnlySpan<byte> ids = default;
+                while (run < values.Length && values[run].TryObject(out objects[run], out ReadOnlySpan<byte> held, out int fields)
+                    && (run == 0 || (fields == count && held.SequenceEqual(ids))))
+                {
+                    if (run == 0)
+                    {
+                        ids = held;
+                        count = fields;
+                    }
+
+                    rows[run] = values[run].Row;
+                    run++;
+                }
+
+                if (run < LeastRun || !Resolve(in dictionary, epoch, ids, count, out int kept))
+                {
+                    run = Math.Max(run, 1);
+                    foreach (ref readonly ValueAt alone in values[..run])
+                    {
+                        TakeAlone(in dictionary, epoch, alone.Bytes, alone.Row);
+                    }
+                }
+                else
+                {
+                    Mark(rows[run - 1]);
+                    _objects.AddRange(rows[..run]);
+                    for (int i = 0; i < run && kept > 0; i++)
+                    {
+                        Values.AddObject(rows[i], VariantNested.Read(values[i].Bytes), _kept.AsSpan(0, kept));
+                    }
+
+                    for (int field = 0; field < count; field++)
+                    {
+                        if (_runKeys[field] is >= 0 and int key)
+                        {
+                            _fields[key].TakeField(in dictionary, epoch, objects[..run], rows[..run], field);
+                        }
+                    }
+                }
+
+                values = values[run..];
+            }
+        }
+
+        /// <summary>The objects of the field, taken as a chunk's rows are; a value that is no object kept whole.</summary>
+        [SkipLocalsInit]
+        internal override void TakeField(in VariantDictionary dictionary, int epoch, ReadOnlySpan<FieldsAt> objects, ReadOnlySpan<int> rows, int field)
+        {
+            Span<ValueAt> values = stackalloc ValueAt[NestedRows];
+            for (int from = 0; from < objects.Length; from += NestedRows)
+            {
+                int count = Math.Min(NestedRows, objects.Length - from);
+                for (int i = 0; i < count; i++)
+                {
+                    values[i] = new ValueAt(objects[from + i].Read(field), rows[from + i]);
+                }
+
+                TakeRun(in dictionary, epoch, values[..count]);
+            }
+        }
+
+        /// <summary>
+        /// Finds the plan's key of each of the <paramref name="count"/> fields of ids <paramref name="ids"/>, the
+        /// <paramref name="kept"/> of them it names no key of listed as the fields kept. False for ids the rows' fields are
+        /// taken one row at a time under: one the dictionary does not hold, or a key held twice.
+        /// </summary>
+        private bool Resolve(in VariantDictionary dictionary, int epoch, ReadOnlySpan<byte> ids, int count, out int kept)
+        {
+            kept = 0;
+            if (count == 0)
+            {
+                return true;
+            }
+
+            if (_runKeys.Length < count)
+            {
+                _runKeys = new int[Math.Max(count, 2 * _runKeys.Length)];
+            }
+
+            if (_kept.Length < count)
+            {
+                _kept = new int[Math.Max(count, 2 * _kept.Length)];
+            }
+
+            if (_runOf.Length == 0)
+            {
+                _runOf = new int[_fields.Length];
+            }
+
+            Enter(in dictionary, epoch);
+            int run = ++_run;
+            int width = ids.Length / count;
+            for (int i = 0; i < count; i++)
+            {
+                int id = (int)ParquetVariant.Unsigned(ids.Slice(i * width, width));
+                if ((uint)id >= (uint)dictionary.Count)
+                {
+                    return false;
+                }
+
+                int key = KeyOf(in dictionary, id);
+                _runKeys[i] = key;
+                if (key < 0)
+                {
+                    _kept[kept++] = i;
+                    continue;
+                }
+
+                if (_runOf[key] == run)
+                {
+                    return false;
+                }
+
+                _runOf[key] = run;
+            }
+
+            return true;
+        }
+
+        /// <summary>Begins a run of rows of one metadata, whose dictionary is <paramref name="dictionary"/>: no key of its ids looked up yet, -2 for each.</summary>
+        private void Enter(in VariantDictionary dictionary, int epoch)
+        {
+            if (epoch == _epoch)
+            {
+                return;
+            }
+
+            _epoch = epoch;
+            if (_keyOf.Length < dictionary.Count)
+            {
+                _keyOf = new int[Math.Max(dictionary.Count, 2 * _keyOf.Length)];
+            }
+
+            _keyOf.AsSpan(0, dictionary.Count).Fill(-2);
+        }
+
+        /// <summary>The plan's key of id <paramref name="id"/> of the run's dictionary, -1 for none, looked up once a run.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private int KeyOf(in VariantDictionary dictionary, int id)
+        {
+            int key = _keyOf[id];
+            if (key == -2)
+            {
+                _keyOf[id] = key = _plan.IndexOf(dictionary[id]);
+            }
+
+            return key;
+        }
+
         /// <summary>
         /// Takes the keys of <paramref name="kept"/>, the object of the keys another shredding left of the object at row
         /// <paramref name="row"/>, which <see cref="TakeProjected"/> took as an object: each key the plan names by its node, the
@@ -2493,36 +2903,13 @@ internal static class VariantShredder
                 _kept = new int[Math.Max(fields.Count, 2 * _kept.Length)];
             }
 
-            // The plan's key of each field id of the run's dictionary, looked up once a run: -2 for an id not looked up yet.
-            if (epoch != _epoch)
-            {
-                _epoch = epoch;
-                if (_keyOf.Length < dictionary.Count)
-                {
-                    _keyOf = new int[Math.Max(dictionary.Count, 2 * _keyOf.Length)];
-                }
-
-                _keyOf.AsSpan(0, dictionary.Count).Fill(-2);
-            }
-
+            Enter(in dictionary, epoch);
             int kept = 0;
             for (int i = 0; i < fields.Count; i++)
             {
+                // An id out of the dictionary: its read refuses it.
                 int id = fields.IdAt(i);
-                int key;
-                if ((uint)id < (uint)dictionary.Count)
-                {
-                    key = _keyOf[id];
-                    if (key == -2)
-                    {
-                        _keyOf[id] = key = _plan.IndexOf(dictionary[id]);
-                    }
-                }
-                else
-                {
-                    // An id out of the dictionary: its read refuses it.
-                    key = _plan.IndexOf(dictionary[id]);
-                }
+                int key = (uint)id < (uint)dictionary.Count ? KeyOf(in dictionary, id) : _plan.IndexOf(dictionary[id]);
 
                 // A key an object holds twice keeps its first.
                 if (key >= 0)
@@ -2826,6 +3213,20 @@ internal static class VariantShredder
         /// value, which is read whole.
         /// </summary>
         internal abstract bool Plain(int row, ReadOnlySpan<byte> value, Indexes.ChunkBlockBounds.KeyBlocks? bounds);
+
+        /// <summary>
+        /// Takes field <paramref name="field"/> of the first of <paramref name="objects"/>, at their rows <paramref name="rows"/>,
+        /// until one whose value <see cref="Plain(int, ReadOnlySpan{byte}, Indexes.ChunkBlockBounds.KeyBlocks?)"/> does not take:
+        /// how many it took.
+        /// </summary>
+        internal abstract int Plain(ReadOnlySpan<FieldsAt> objects, ReadOnlySpan<int> rows, int field, Indexes.ChunkBlockBounds.KeyBlocks? bounds);
+
+        /// <summary>A value is taken at each of <paramref name="rows"/>.</summary>
+        protected void Took(ReadOnlySpan<int> rows)
+        {
+            Rows?.AddRange(rows);
+            Count += rows.Length;
+        }
 
         /// <summary>A value is taken at row <paramref name="row"/>: its row, and one value more.</summary>
         protected void Took(int row)
@@ -3131,6 +3532,52 @@ internal static class VariantShredder
             return true;
         }
 
+        [SkipLocalsInit]
+        internal override unsafe int Plain(ReadOnlySpan<FieldsAt> objects, ReadOnlySpan<int> rows, int field, Indexes.ChunkBlockBounds.KeyBlocks? bounds)
+        {
+            // The integers of a shredding that keeps their widths, whose rows no run is read of, are taken one at a time.
+            Span<long> values = stackalloc long[RunRows];
+            int taken = 0;
+            for (; taken < objects.Length && !_keepsWidths; taken++)
+            {
+                // The headers of the integers of one, two, four and eight bytes, types 3 to 6, follow each other four apart.
+                byte* at = objects[taken].Value(field, out int room);
+                uint type = room == 0 ? uint.MaxValue : uint.RotateRight((uint)*at - ParquetVariant.Primitive(3), 2);
+                if (type > 3)
+                {
+                    break;
+                }
+
+                int width = 1 << (int)type;
+                if (room <= width)
+                {
+                    break;
+                }
+
+                // Eight bytes read whole where they are all in the object, the value's then moved to the top and back, its sign with them.
+                long bytes = room > sizeof(long) ? Unsafe.ReadUnaligned<long>(at + 1) : Few(at + 1, width);
+                int above = 64 - (width << 3);
+                values[taken] = bytes << above >> above;
+            }
+
+            Took(rows[..taken]);
+            _values.AddRange(values[..taken]);
+            for (int i = 0; i < taken && bounds is not null; i++)
+            {
+                bounds.Integer(rows[i], values[i]);
+            }
+
+            return taken;
+        }
+
+        /// <summary>The <paramref name="width"/> bytes at <paramref name="at"/>, one, two or four, in the low ones of a word.</summary>
+        private static unsafe long Few(byte* at, int width) => width switch
+        {
+            1 => *at,
+            2 => Unsafe.ReadUnaligned<ushort>(at),
+            _ => Unsafe.ReadUnaligned<uint>(at),
+        };
+
         internal override bool Holds(CanonicalNode column) => column.Kind == CanonicalKind.Primitive && column.PType == PType.I64;
 
         protected override void Range(in ColumnValues column, int first, int count)
@@ -3298,6 +3745,27 @@ internal static class VariantShredder
             return true;
         }
 
+        [SkipLocalsInit]
+        internal override unsafe int Plain(ReadOnlySpan<FieldsAt> objects, ReadOnlySpan<int> rows, int field, Indexes.ChunkBlockBounds.KeyBlocks? bounds)
+        {
+            Span<double> values = stackalloc double[RunRows];
+            int taken = 0;
+            for (; taken < objects.Length && bounds is null; taken++)
+            {
+                byte* at = objects[taken].Value(field, out int room);
+                if (room <= sizeof(double) || *at != ParquetVariant.Primitive(7))
+                {
+                    break;
+                }
+
+                values[taken] = Unsafe.ReadUnaligned<double>(at + 1);
+            }
+
+            Took(rows[..taken]);
+            _values.AddRange(values[..taken]);
+            return taken;
+        }
+
         internal override bool Holds(CanonicalNode column) => column.Kind == CanonicalKind.Primitive && column.PType == PType.F64;
 
         protected override void SeekValues(int start, bool indexed, ref FieldAt at)
@@ -3385,6 +3853,32 @@ internal static class VariantShredder
             _values.Add(held ? (byte)1 : (byte)0);
             bounds?.Boolean(row, held);
             return true;
+        }
+
+        [SkipLocalsInit]
+        internal override unsafe int Plain(ReadOnlySpan<FieldsAt> objects, ReadOnlySpan<int> rows, int field, Indexes.ChunkBlockBounds.KeyBlocks? bounds)
+        {
+            Span<byte> values = stackalloc byte[RunRows];
+            int taken = 0;
+            for (; taken < objects.Length; taken++)
+            {
+                byte* at = objects[taken].Value(field, out int room);
+                if (room == 0 || (*at != ParquetVariant.Primitive(1) && *at != ParquetVariant.Primitive(2)))
+                {
+                    break;
+                }
+
+                values[taken] = *at == ParquetVariant.Primitive(1) ? (byte)1 : (byte)0;
+            }
+
+            Took(rows[..taken]);
+            _values.AddRange(values[..taken]);
+            for (int i = 0; i < taken && bounds is not null; i++)
+            {
+                bounds.Boolean(rows[i], values[i] != 0);
+            }
+
+            return taken;
         }
 
         internal override bool Holds(CanonicalNode column) => column.Kind == CanonicalKind.Bool;
@@ -3523,6 +4017,53 @@ internal static class VariantShredder
             _lastLength = length;
             bounds?.String(row, text);
             return true;
+        }
+
+        [SkipLocalsInit]
+        internal override unsafe int Plain(ReadOnlySpan<FieldsAt> objects, ReadOnlySpan<int> rows, int field, Indexes.ChunkBlockBounds.KeyBlocks? bounds)
+        {
+            Span<int> lengths = stackalloc int[RunRows];
+            int taken = 0;
+            for (; taken < objects.Length; taken++)
+            {
+                byte* at = objects[taken].Value(field, out int room);
+                if (room == 0)
+                {
+                    break;
+                }
+
+                int header = 1;
+                int length = *at >> 2;
+                if ((*at & 0x03) != ParquetVariant.BasicShortString)
+                {
+                    // A text too long for the short form, its length in four bytes: one the short form would hold is read alone,
+                    // which says that it was not in it.
+                    header = 1 + sizeof(uint);
+                    if (room <= header || *at != ParquetVariant.Primitive(16) || (length = Unsafe.ReadUnaligned<int>(at + 1)) <= ParquetVariant.MaxShortString)
+                    {
+                        break;
+                    }
+                }
+
+                room -= header;
+                if (length > room)
+                {
+                    break;
+                }
+
+                _bytes.AddText(at + header, length, room);
+                lengths[taken] = length;
+                bounds?.String(rows[taken], new ReadOnlySpan<byte>(at + header, length));
+            }
+
+            if (taken > 0)
+            {
+                Took(rows[..taken]);
+                _lengths.AddRange(lengths[..taken]);
+                _lastLength = lengths[taken - 1];
+            }
+
+            return taken;
         }
 
         internal override bool Holds(CanonicalNode column) => column.Kind == CanonicalKind.VarBinView && column.DType.Kind == DTypeKind.Utf8;
@@ -4191,6 +4732,28 @@ internal static class VariantShredder
                 Count += take;
                 values = values[take..];
             }
+        }
+
+        /// <summary>
+        /// Appends the <paramref name="length"/> bytes at <paramref name="from"/>, of a list of bytes, <paramref name="room"/> of
+        /// which may be read: a short text by thirty-two bytes whatever its length, where both sides hold them.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void AddText(byte* from, int length, int room)
+        {
+            System.Diagnostics.Debug.Assert(typeof(T) == typeof(byte), "A text is of bytes.");
+            if (length <= 32 && room >= 32 && _left >= 32)
+            {
+                byte* into = (byte*)_next;
+                Vector128.Store(Vector128.Load(from), into);
+                Vector128.Store(Vector128.Load(from + 16), into + 16);
+                _next += length;
+                _left -= length;
+                Count += length;
+                return;
+            }
+
+            AddRange(new ReadOnlySpan<T>(from, length));
         }
 
         /// <summary>Appends <paramref name="value"/> <paramref name="count"/> times, a block's room at a time.</summary>

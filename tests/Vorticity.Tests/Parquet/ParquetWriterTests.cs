@@ -32,21 +32,30 @@ public sealed partial class ParquetWriterTests
     public partial record struct Reading(int Sensor, long Time, double? Value);
 
     /// <summary>
-    /// A block of a wide column stages its values whole before its pages are cut: 64 MiB of them,
-    /// staged in a block not yet full, are held in the writer's account, where the staging buffers
-    /// once went uncounted and only the compressed chunk was.
+    /// A block of a wide column stages its values whole before its pages are cut, as the entries of its
+    /// dictionary while it has one: 64 MiB of them, staged in a block not yet full, are held in the
+    /// writer's account, not the compressed chunk alone.
     /// </summary>
-    [Fact]
-    public async Task AWideColumnsStagedValuesAreCountedByTheWriter()
+    [Theory]
+    [InlineData(ParquetEncodingHint.Auto)]
+    [InlineData(ParquetEncodingHint.Plain)]
+    [InlineData(ParquetEncodingHint.DeltaLengthByteArray)]
+    public async Task AWideColumnsStagedValuesAreCountedByTheWriter(ParquetEncodingHint hint)
     {
         using TempPath path = new();
         string wide = new('a', 64 << 10);
         await using ParquetFileWriter writer = VortexSession.Default.CreateParquetWriter(
-            path.Value, [("text", VortexType.Utf8)], new ParquetWriteOptions { Compression = ParquetCompression.Zstd, BlockRows = 2_048, DegreeOfParallelism = 1 });
+            path.Value, [("text", VortexType.Utf8)], new ParquetWriteOptions
+            {
+                Compression = ParquetCompression.Zstd,
+                BlockRows = 2_048,
+                DegreeOfParallelism = 1,
+                Hints = new Dictionary<string, ParquetEncodingHint> { ["text"] = hint },
+            });
         ColumnsBuilder builder = writer.Builder();
         for (int row = 0; row < 1_024; row++)
         {
-            builder.Column<string>(0).Append(wide);
+            builder.Column<string>(0).Append(wide + row);
         }
 
         long built = writer.Account.Held;

@@ -96,9 +96,9 @@ public sealed partial class PathCountsFuzzTests
         PathCounts.WriteCount(region, 0);
         PathCounts.WriteCount(region, 0);
         PathCounts.WriteCount(region, forged == "rows" ? ulong.MaxValue : 1);
-        PathCounts.WriteSum(region, 5);
+        WriteSum(region, 5);
         PathCounts.WriteCount(region, 0);
-        PathCounts.WriteSum(region, 0);
+        WriteSum(region, 0);
         byte[] bytes = [.. region];
 
         long before = GC.GetAllocatedBytesForCurrentThread();
@@ -131,9 +131,9 @@ public sealed partial class PathCountsFuzzTests
         PathCounts.WriteCount(region, 0);
         PathCounts.WriteCount(region, 0);
         PathCounts.WriteCount(region, 1);
-        PathCounts.WriteSum(region, 5);
+        WriteSum(region, 5);
         PathCounts.WriteCount(region, 0);
-        PathCounts.WriteSum(region, 0);
+        WriteSum(region, 0);
 
         PathCounts counts = PathCounts.From([.. region]);
         PathTree tree = counts.TreeOf(0);
@@ -198,9 +198,9 @@ public sealed partial class PathCountsFuzzTests
             PathCounts.WriteCount(region, 0);
             PathCounts.WriteCount(region, 0);
             PathCounts.WriteCount(region, 1);
-            PathCounts.WriteSum(region, key);
+            WriteSum(region, key);
             PathCounts.WriteCount(region, 0);
-            PathCounts.WriteSum(region, 0);
+            WriteSum(region, 0);
         }
 
         return [.. region];
@@ -278,4 +278,10 @@ public sealed partial class PathCountsFuzzTests
 
     [VortexRecord]
     public partial record struct Row(string Service, string[] Stack, long Value);
+
+    private static void WriteSum(List<byte> into, Int128 value)
+    {
+        Span<byte> bytes = stackalloc byte[PathCounts.MaxSumLength];
+        into.AddRange(bytes[..PathCounts.WriteSum(bytes, value)]);
+    }
 }

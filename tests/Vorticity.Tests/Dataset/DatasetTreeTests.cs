@@ -503,6 +503,156 @@ public sealed class DatasetTreeTests
         Assert.InRange(mean, 4_096, 16_384);
     }
 
+    /// <summary>
+    /// A walk whose pages none is in hand reads twice as many ahead a round trip, from eight to sixty-four: some thousand
+    /// leaves in under thirty round trips, where eight at a time took over a hundred; and one stopped at its first leaves has
+    /// read few more than it used. The walk of one level and the one that steps over several read as many.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ALongWalkReadsMorePagesAheadAsItGoes(bool steps)
+    {
+        const int Entries = 150_000;
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        MemoryPageStore store = new MemoryPageStore();
+        DatasetTree tree = DatasetTree.Build([.. Enumerable.Range(0, Entries).Select(i => Entry(i))], new ProllyBoundaryRule(Seed, minBytes: 2_048, maxBytes: 8_192), store);
+        RoundTrips whole = new RoundTrips(store);
+        int leaves = 0;
+        await using (IAsyncEnumerator<ReadOnlyMemory<byte>> walk = Walk(whole))
+        {
+            while (await whole.AnswerAsync(walk.MoveNextAsync()))
+            {
+                leaves++;
+            }
+        }
+
+        Assert.True(steps ? leaves == Entries : leaves > 900, $"{leaves}");
+        Assert.InRange(whole.Reads, 900, 2_000);
+        Assert.InRange(whole.Rounds, 10, whole.Reads / 24);
+
+        // Ten leaves taken: the pages down to the first, and a window or two.
+        RoundTrips stopped = new RoundTrips(store);
+        IAsyncEnumerator<ReadOnlyMemory<byte>> early = Walk(stopped);
+        for (int i = 0; i < 10; i++)
+        {
+            Assert.True(await stopped.AnswerAsync(early.MoveNextAsync()));
+        }
+
+        await stopped.AnswerAsync(new ValueTask<bool>(EndAsync(early)));
+        Assert.InRange(stopped.Reads, 8, 40);
+
+        IAsyncEnumerator<ReadOnlyMemory<byte>> Walk(RoundTrips source) => (steps ? StepsAsync(source) : LeavesAsync(source)).GetAsyncEnumerator(ct);
+
+        async IAsyncEnumerable<ReadOnlyMemory<byte>> LeavesAsync(RoundTrips source)
+        {
+            await foreach (PositionedLeaf leaf in tree.WalkLeavesAsync(source, 0, long.MaxValue, null, ct))
+            {
+                yield return leaf.Page;
+            }
+        }
+
+        async IAsyncEnumerable<ReadOnlyMemory<byte>> StepsAsync(RoundTrips source)
+        {
+            await using TreeWalk walk = new TreeWalk(tree, source, null, ct);
+            while (await walk.MoveNextAsync())
+            {
+                yield return walk.Entry.Value;
+            }
+        }
+
+        static async Task<bool> EndAsync(IAsyncEnumerator<ReadOnlyMemory<byte>> walk)
+        {
+            await walk.DisposeAsync();
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// A walk for a few rows reads the pages that hold them alone, and gives the leaves a walk of every page gives them: rows
+    /// at both ends, side by side, at a page's edges, and none.
+    /// </summary>
+    [Fact]
+    public async Task AWalkForAFewRowsReadsTheirPagesAlone()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        MemoryPageStore store = new MemoryPageStore();
+        DatasetTree tree = DatasetTree.Build([.. Enumerable.Range(0, 5_000).Select(i => Entry(i))], Rule(), store);
+        List<PositionedLeaf> all = [];
+        await foreach (PositionedLeaf leaf in tree.WalkLeavesAsync(store, 0, long.MaxValue, null, ct))
+        {
+            all.Add(leaf);
+        }
+
+        long[][] asked =
+        [
+            [], [0], [tree.Rows - 1], [0, 1, tree.Rows - 1], [all[7].FirstRow - 1, all[7].FirstRow],
+            [.. all.Where((_, i) => i % 9 == 4).Select(leaf => leaf.FirstRow)],
+            [.. Enumerable.Range(0, 60).Select(i => (tree.Rows / 60 * i) + 11)],
+        ];
+        foreach (long[] taken in asked)
+        {
+            long before = store.Reads;
+            List<long> given = [];
+            await foreach (PositionedLeaf leaf in tree.WalkLeavesHoldingAsync(store, 0, long.MaxValue, taken, null, ct))
+            {
+                given.Add(leaf.FirstRow);
+            }
+
+            long read = store.Reads - before;
+            List<long> held = [.. all.Where((leaf, i) => taken.Any(row => row >= leaf.FirstRow && row < (i + 1 < all.Count ? all[i + 1].FirstRow : tree.Rows))).Select(leaf => leaf.FirstRow)];
+            Assert.Equal(held, given);
+            Assert.True(read <= 1 + (taken.Length * tree.Depth), $"{read} pages for {taken.Length} rows");
+        }
+    }
+
+    /// <summary>
+    /// The pages of a source that answers only when the walk waits, all those asked by then at once: a round trip each time.
+    /// </summary>
+    private sealed class RoundTrips(MemoryPageStore inner) : IPageSource
+    {
+        private List<(PageReference Reference, TaskCompletionSource<ReadOnlyMemory<byte>> Answer)> _asked = [];
+
+        internal int Rounds { get; private set; }
+
+        internal int Reads { get; private set; }
+
+        public DatasetTree.WalkStack Walks => inner.Walks;
+
+        public ValueTask<ReadOnlyMemory<byte>> ReadPageAsync(PageReference reference, CancellationToken cancellationToken)
+        {
+            Reads++;
+            TaskCompletionSource<ReadOnlyMemory<byte>> answer = new TaskCompletionSource<ReadOnlyMemory<byte>>();
+            _asked.Add((reference, answer));
+            return new ValueTask<ReadOnlyMemory<byte>>(answer.Task);
+        }
+
+        public bool TryGetInHand(PageReference reference, out ReadOnlyMemory<byte> page)
+        {
+            page = default;
+            return false;
+        }
+
+        /// <summary>What <paramref name="step"/> gives, the pages asked answered a round trip at a time while it waits.</summary>
+        internal async Task<bool> AnswerAsync(ValueTask<bool> step)
+        {
+            Task<bool> moved = step.AsTask();
+            while (!moved.IsCompleted)
+            {
+                Assert.NotEmpty(_asked);
+                List<(PageReference Reference, TaskCompletionSource<ReadOnlyMemory<byte>> Answer)> asked = _asked;
+                _asked = [];
+                Rounds++;
+                foreach ((PageReference reference, TaskCompletionSource<ReadOnlyMemory<byte>> answer) in asked)
+                {
+                    answer.SetResult(await inner.ReadPageAsync(reference, default));
+                }
+            }
+
+            return await moved;
+        }
+    }
+
     private static async Task<List<string>> EntriesAsync(DatasetTree tree, IPageSource source)
     {
         List<string> entries = [];

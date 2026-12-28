@@ -305,10 +305,12 @@ internal static class TestMetadata
     /// </summary>
     /// <param name="dictionarySize">Token count; the offsets child holds one more than this.</param>
     /// <param name="codesLength">How many codes the code stream holds.</param>
-    internal static byte[] OnPair(uint dictionarySize, ulong codesLength)
+    internal static byte[] OnPair(uint dictionarySize, ulong codesLength) =>
+        OnPair(dictionarySize, codesLength, lengths: PType.U32, codes: PType.U16, codeOffsets: PType.U32);
+
+    internal static byte[] OnPair(uint dictionarySize, ulong codesLength, PType lengths, PType codes, PType codeOffsets)
     {
-        OnPairMetadata value = new(
-            PType.U32, dictionarySize, codesLength, PType.U32, PType.U16, PType.U32);
+        OnPairMetadata value = new(lengths, dictionarySize, codesLength, PType.U32, codes, codeOffsets);
         ProtoWriter writer = new();
         try
         {

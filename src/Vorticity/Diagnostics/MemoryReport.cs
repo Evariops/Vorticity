@@ -54,7 +54,7 @@ public sealed record MemoryReport
     /// <summary>The slabs the library made since the process started: how fast it takes pinned memory from the collector.</summary>
     public long SlabsMade { get; init; }
 
-    /// <summary>The full collections the library asked for since the process started, to give its work the room a collection gives back.</summary>
+    /// <summary>The full collections the library asked for since the process started, to give its work the room a collection gives back, or to hand back the heap of a process at rest.</summary>
     public long CollectionsAsked { get; init; }
 
     /// <summary>The reservations refused to the work since the process started: a query failed, or a job's step gave way.</summary>

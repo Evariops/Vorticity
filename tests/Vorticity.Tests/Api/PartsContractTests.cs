@@ -1,10 +1,13 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Dataset;
+using Vorticity.Types;
+using Vorticity.Writing;
 using Xunit;
 
 namespace Vorticity.Tests.Api;
@@ -15,7 +18,7 @@ namespace Vorticity.Tests.Api;
 /// were created. What they give does not depend on the lanes.
 /// </summary>
 [Trait("Category", "ApiContract")]
-public sealed class PartsContractTests
+public sealed partial class PartsContractTests
 {
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
@@ -233,7 +236,7 @@ public sealed class PartsContractTests
     [Fact]
     public async Task RecordsWrittenOnTheLanesMakeTheFileOfOneBuilder()
     {
-        Reading[] rows = Rows(120_000);
+        Reading[] rows = Rows(320_000);
         string alone = await WriteAsync(rows, lanes: 1, chunkRows: 0);
         string across = await WriteAsync(rows, lanes: 8, chunkRows: 0, records: true);
         try
@@ -248,18 +251,121 @@ public sealed class PartsContractTests
     }
 
     /// <summary>
-    /// Records past two whole blocks a lane are cut in as many parts as the writer holds open at once: a row more than
-    /// that made one part more, which waited for a place that none of the others would give back.
+    /// The lanes that filled the parts of records are given back while the file takes one: the file's own work, which takes
+    /// the lanes free, has them, where a flow waiting for its part's turn with its lane would leave it none.
+    /// </summary>
+    [Fact]
+    public async Task TheLanesThatFilledThePartsAreFreeWhileTheFileTakesThem()
+    {
+        await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = 6);
+        Counted[] rows = [.. Enumerable.Range(0, 100_000).Select(static i => new Counted { Value = i })];
+        GatedSink sink = new GatedSink();
+        await using VortexFileWriter writer = VortexFileWriter.Create(sink, VortexTypes.ToDType(Counted.Schema, new DTypeArena()), new VortexWriteOptions { RowBlockSize = 1_024 }, session);
+        Counted.Reads = 0;
+        Task written = writer.WriteRecordsAsync<Counted>(rows, Ct).AsTask();
+        try
+        {
+            // The file waits for its sink with the first part, and every other part is filled meanwhile.
+            await sink.Reached.WaitAsync(Eventually.Patience, Ct);
+            Assert.True(await Eventually.HoldsAsync(() => Volatile.Read(ref Counted.Reads) == rows.Length, Ct), $"{Counted.Reads} records of {rows.Length} read");
+
+            // The flow that takes the parts holds a lane at most.
+            Assert.True(await Eventually.HoldsAsync(() => session.Lanes.Held <= 1, Ct), $"{session.Lanes.Held} lanes held");
+            Assert.False(written.IsCompleted);
+        }
+        finally
+        {
+            sink.Open();
+        }
+
+        await written;
+        await writer.CompleteAsync(Ct);
+        Assert.Equal(rows.Length, writer.RowCount);
+    }
+
+    /// <summary>
+    /// Records follow the rows written before them, and come before those written after, whichever way each call takes: a
+    /// few rows wait in the writer's builder, and go in the file before the parts of the records after them.
     /// </summary>
     [Theory]
-    [InlineData(2, 32_768)]
-    [InlineData(2, 32_769)]
-    [InlineData(3, 49_153)]
-    [InlineData(8, 131_073)]
+    [InlineData(100, false)]
+    [InlineData(100, true)]
+    [InlineData(1_024, true)]
+    [InlineData(5_000, false)]
+    public async Task RecordsFollowTheRowsWrittenBeforeThem(int few, bool records)
+    {
+        Reading[] rows = [.. Enumerable.Range(0, 100_000).Select(static i => new Reading(i, i, "city"))];
+        string path = Path.Combine(Path.GetTempPath(), $"vorticity-parts-{Guid.NewGuid():N}.vortex");
+        try
+        {
+            await using (VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = 4))
+            await using (VortexFileWriter writer = session.CreateWriter<Reading>(path, new VortexWriteOptions { RowBlockSize = 1_024 }))
+            {
+                int middle = rows.Length - few;
+                await FewAsync(writer, rows.AsMemory(0, few));
+                await writer.WriteRecordsAsync<Reading>(rows.AsMemory(few, middle - few), Ct);
+                await FewAsync(writer, rows.AsMemory(middle));
+                await writer.CompleteAsync(Ct);
+            }
+
+            Assert.Equal(rows, await RowsOfAsync(path));
+
+            // A part of the caller's own follows them too.
+            await using (VortexFileWriter writer = VortexSession.Default.CreateWriter<Reading>(path))
+            {
+                await FewAsync(writer, rows.AsMemory(0, few));
+                using WritePart<Reading> part = await writer.CreatePartAsync<Reading>(Ct);
+                Reading.WriteRows(part.Builder, rows.AsSpan(few));
+                await part.WriteAsync(Ct);
+                await writer.CompleteAsync(Ct);
+            }
+
+            Assert.Equal(rows, await RowsOfAsync(path));
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+
+        ValueTask FewAsync(VortexFileWriter writer, ReadOnlyMemory<Reading> some) =>
+            records ? writer.WriteRecordsAsync(some, Ct) : writer.WriteAsync(some.Span, Ct);
+    }
+
+    /// <summary>A writer held to one thread reads the records on its caller's, whatever the lanes its session has free.</summary>
+    [Fact]
+    public async Task AWriterOfOneThreadReadsTheRecordsOnItsCallers()
+    {
+        await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = 8);
+        Watched[] rows = [.. Enumerable.Range(0, 300_000).Select(static i => new Watched { Value = i })];
+        string path = Path.Combine(Path.GetTempPath(), $"vorticity-parts-{Guid.NewGuid():N}.vortex");
+        try
+        {
+            await using VortexFileWriter writer = session.CreateWriter<Watched>(path, new VortexWriteOptions { DegreeOfParallelism = 1, RowBlockSize = 1_024 });
+            Watched.Readers.Clear();
+            await writer.WriteRecordsAsync<Watched>(rows, Ct);
+            Assert.Single(Watched.Readers);
+            await writer.CompleteAsync(Ct);
+            Assert.Equal(rows.Length, writer.RowCount);
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
+    /// <summary>
+    /// Records past two whole parts a lane, of sixteen blocks, are cut in as many parts as the writer holds open at once: a
+    /// row more than that made one part more, which waited for a place that none of the others would give back.
+    /// </summary>
+    [Theory]
+    [InlineData(2, 65_536)]
+    [InlineData(2, 65_537)]
+    [InlineData(3, 98_305)]
+    [InlineData(8, 262_145)]
     public async Task RecordsARowPastTheBlocksOfTheLanesAreWritten(int lanes, int count)
     {
         Reading[] rows = Rows(count);
-        string path = await WriteAsync(rows, lanes, chunkRows: 0, records: true).WaitAsync(TimeSpan.FromSeconds(60), Ct);
+        string path = await WriteAsync(rows, lanes, chunkRows: 0, records: true, blockRows: 1_024).WaitAsync(TimeSpan.FromSeconds(60), Ct);
         try
         {
             Assert.Equal(rows, await RowsOfAsync(path));
@@ -274,7 +380,7 @@ public sealed class PartsContractTests
     [Fact]
     public async Task ADatasetTakesRecordsOnTheLanesAsItTakesASpan()
     {
-        Reading[] rows = Rows(90_000);
+        Reading[] rows = Rows(300_000);
         List<List<Reading>> read = [];
         foreach (bool lanes in (bool[])[false, true])
         {
@@ -311,11 +417,12 @@ public sealed class PartsContractTests
     private static Reading[] Rows(int count) =>
         [.. Enumerable.Range(0, count).Select(static i => new Reading(i % 365, i % 7 == 0 ? null : (i % 1000) / 10.0, $"city-{i % 40}"))];
 
-    private static async Task<string> WriteAsync(Reading[] rows, int lanes, int chunkRows, bool records = false)
+    private static async Task<string> WriteAsync(Reading[] rows, int lanes, int chunkRows, bool records = false, int? blockRows = null)
     {
         string path = Path.Combine(Path.GetTempPath(), $"vorticity-parts-{Guid.NewGuid():N}.vortex");
         await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = lanes);
-        VortexWriteOptions? options = chunkRows > 0 ? new VortexWriteOptions { ChunkTargetBytes = chunkRows * 4 } : null;
+        VortexWriteOptions options = chunkRows > 0 ? new VortexWriteOptions { ChunkTargetBytes = chunkRows * 4 } : new VortexWriteOptions();
+        options = blockRows is { } block ? options with { RowBlockSize = block } : options;
         await using VortexFileWriter writer = session.CreateWriter<Reading>(path, options);
         if (records)
         {
@@ -328,6 +435,67 @@ public sealed class PartsContractTests
 
         await writer.CompleteAsync(Ct);
         return path;
+    }
+
+    /// <summary>A record that counts the times its value is read, once a record written.</summary>
+    [VortexRecord]
+    public partial record struct Counted
+    {
+        internal static int Reads;
+        private int _value;
+
+        public int Value
+        {
+            readonly get
+            {
+                Interlocked.Increment(ref Reads);
+                return _value;
+            }
+
+            set => _value = value;
+        }
+    }
+
+    /// <summary>A record that keeps the threads its value is read on.</summary>
+    [VortexRecord]
+    public partial record struct Watched
+    {
+        private int _value;
+
+        internal static ConcurrentDictionary<int, bool> Readers { get; } = new ConcurrentDictionary<int, bool>();
+
+        public int Value
+        {
+            readonly get
+            {
+                Readers.TryAdd(Environment.CurrentManagedThreadId, true);
+                return _value;
+            }
+
+            set => _value = value;
+        }
+    }
+
+    /// <summary>A sink whose first write waits until it is opened.</summary>
+    private sealed class GatedSink : ISegmentSink
+    {
+        private readonly TaskCompletionSource _reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _open = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public long Position { get; private set; }
+
+        internal Task Reached => _reached.Task;
+
+        internal void Open() => _open.TrySetResult();
+
+        public async ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken)
+        {
+            _reached.TrySetResult();
+            await _open.Task.ConfigureAwait(false);
+            Position += data.Length;
+        }
+
+        public ValueTask FlushAsync(CancellationToken cancellationToken) => ValueTask.CompletedTask;
     }
 
     private readonly record struct Totals(long Rows, long Nulls, double Celsius, long CityBytes);

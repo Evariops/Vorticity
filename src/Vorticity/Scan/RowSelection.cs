@@ -277,6 +277,30 @@ internal sealed class RowSelection
         return end - first;
     }
 
+    /// <summary>
+    /// How many blocks of <paramref name="blockRows"/> rows, a power of two, the requested rows inside <paramref name="split"/>
+    /// fall in, counted no further than <paramref name="most"/>: a search a block, however many rows it holds.
+    /// </summary>
+    internal int BlocksIn(RowRange split, int blockRows, int most)
+    {
+        ReadOnlySpan<long> rows = Rows;
+        rows = rows[..LowerBound(rows, split.End)];
+        int at = LowerBound(rows, split.Start);
+        int blocks = 0;
+        while (at < rows.Length && blocks < most)
+        {
+            blocks++;
+            long next = (rows[at] & -(long)blockRows) + blockRows;
+            at++;
+            if (at < rows.Length && rows[at] < next)
+            {
+                at += LowerBound(rows[at..], next);
+            }
+        }
+
+        return blocks;
+    }
+
     /// <summary>The first index of <paramref name="rows"/> whose row is at or after <paramref name="row"/>.</summary>
     private static int LowerBound(ReadOnlySpan<long> rows, long row)
     {

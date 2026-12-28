@@ -41,6 +41,11 @@ internal sealed class SortedColumnWalker : KeySource
 
     internal override void Share(Scanning.ScanSegments held, Arrays.RetainedChunks retained) => _source.Share(held, retained);
 
+    internal override bool Prepares => _source.Prepares;
+
+    internal override ValueTask<int> PrepareAsync(ReadOnlyMemory<FilterLiteral> keys, long budget, CancellationToken cancellationToken) =>
+        _source.PrepareAsync(keys, budget, cancellationToken);
+
     internal override async ValueTask<bool> SeekAsync(
         FilterLiteral key, SeekMode op, CancellationToken cancellationToken)
     {

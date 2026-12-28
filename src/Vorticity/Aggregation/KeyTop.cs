@@ -31,6 +31,13 @@ namespace Vorticity.Aggregating;
 /// value lies past the <c>k</c>-th best changes none of them, nor makes one: the lane drops it before
 /// grouping it. One pass, no table of every group.
 /// </para>
+/// <para>
+/// On anything else its groups hold, a sum or a count, only where the key is sorted (<see cref="ClosedOf"/>): a value's
+/// rows lie together, so that every group of a range of rows has all of its own once the next begins, but the first and
+/// the last the range met, whose rows the ranges beside it may hold. Those stay, whatever they hold, and rank against
+/// none until the lanes merge; of the others, the <c>k</c> best stay. A table of every group, filled on each lane and
+/// merged, was most of such a question's time, and gained nothing from more lanes.
+/// </para>
 /// </remarks>
 internal sealed class KeyTop
 {
@@ -43,13 +50,47 @@ internal sealed class KeyTop
     private readonly int _ceiling;
     private long _peak;
 
-    // The tightest edge a lane's trim has set (TopEdge), long.MaxValue before any: a key no row passes.
+    // The tightest edge a lane's trim has set (TopEdge), or the ranking of its closed groups, long.MaxValue before any: a key
+    // no row passes, nor group.
     private long _sharedEdge = long.MaxValue;
 
     // Whether the order is a column's largest value, from the largest, or its smallest, from the smallest.
     private readonly bool _extreme;
 
-    private KeyTop(AggregationQuery query, GroupOrder? order, int keep, bool extreme)
+    /// <summary>
+    /// The groups a top of closed groups lets come past those it keeps before it judges them, or <see cref="ClosedTimes"/>
+    /// as many as it keeps: those of a short batch or two, whose table stays in a core's cache. A batch that brings more is
+    /// judged whole.
+    /// </summary>
+    private const int ClosedAhead = 8_192;
+
+    /// <summary>
+    /// How many times the groups it keeps come before it judges them: every judging moves those kept, which twice as many
+    /// halves, and past four the table leaves the cache for what is left to win.
+    /// </summary>
+    private const int ClosedTimes = 4;
+
+    /// <summary>
+    /// The rows after which it judges fewer: a group may hold a set of its values, of which a lane then keeps the best
+    /// groups' alone.
+    /// </summary>
+    private const int ClosedRows = 1 << 20;
+
+    /// <summary>
+    /// The most groups a top of closed groups keeps: on several lanes, whose merge of every group it saves; on one, where it
+    /// only saves the table its misses. Past them, moving the groups kept costs what it saves.
+    /// </summary>
+    internal const int MostClosed = 20_000;
+
+    internal const int MostClosedAlone = 1_000;
+
+    /// <summary>The groups it judges at a range's end, whose lane may read no other: those the merge would take in.</summary>
+    private const int ClosedAtEnd = 1_024;
+
+    /// <summary>What judging a group takes at most: its number and its place, and the values it is ordered by.</summary>
+    private const int JudgedBytes = 64;
+
+    private KeyTop(AggregationQuery query, GroupOrder? order, int keep, bool extreme, bool closed = false)
     {
         _query = query;
         _order = order;
@@ -57,7 +98,8 @@ internal sealed class KeyTop
         _ceiling = keep + ((keep + 1) / 2);
         _extreme = extreme;
         Descending = order is { } ordered && ordered.Keys[0].Descending;
-        _narrows = !extreme && order is not null && query.Keys.Length == 1 && order.Keys.Length == 1;
+        Closed = closed;
+        _narrows = !extreme && !closed && order is not null && query.Keys.Length == 1 && order.Keys.Length == 1;
     }
 
     /// <summary>
@@ -65,6 +107,12 @@ internal sealed class KeyTop
     /// lane alone, since lanes would each keep groups the others drop.
     /// </summary>
     internal bool FirstMet => _order is null;
+
+    /// <summary>The groups the top keeps.</summary>
+    internal int Kept => _keep;
+
+    /// <summary>Whether the top ranks the groups of a sorted key that have every one of their rows (<see cref="ClosedOf"/>).</summary>
+    internal bool Closed { get; }
 
     // Whether the order is the one key's alone, which a lane's frontier compares a row's key to.
     private readonly bool _narrows;
@@ -90,7 +138,8 @@ internal sealed class KeyTop
     {
         get
         {
-            long edge = Volatile.Read(ref _sharedEdge);
+            // A row says nothing of what its group will hold, but on an extreme.
+            long edge = Closed ? long.MaxValue : Volatile.Read(ref _sharedEdge);
             return edge == long.MaxValue ? null : edge;
         }
     }
@@ -119,22 +168,52 @@ internal sealed class KeyTop
             }
         }
 
-        // The groups of the order the windows can reach: each passes over its skip from where the one
-        // before it starts, and keeps its take from there.
+        long reach = Reach(query, 1);
+        return reach is > 0 and <= MostKept ? new KeyTop(query, order, (int)reach, extreme) : null;
+    }
+
+    /// <summary>
+    /// The top of <paramref name="query"/> over a file whose one key the statistics say is sorted, on an order of what its
+    /// groups hold, or null. Filters on the groups may come before the order: a group with every one of its rows passes
+    /// them or never will.
+    /// </summary>
+    /// <remarks>
+    /// Not on a custom aggregate, whose answer the caller's own code gives once a group; nor where the order or a filter
+    /// before it reads a chosen row's columns, or a growth, neither known before the pass is over.
+    /// </remarks>
+    internal static KeyTop? ClosedOf(AggregationQuery query, ScanSource source)
+    {
+        GroupOperator[] operators = query.Operators;
+        AggregationPlan plan = query.Plan;
+        int at = Array.FindIndex(operators, static op => op is not GroupFilter);
+        if (at < 0 || operators[at] is not GroupOrder order || plan.Keys.Length != 1 || plan.HoldsGroups || query.Exports || GroupSelection.ChosenReader(operators) <= at
+            || Array.Exists(plan.Aggregates, static aggregate => aggregate.Kind == AggregateKind.Custom)
+            || source is not FileScanSource || !AggregationEngine.IsSorted(source, plan.Keys[0]))
+        {
+            return null;
+        }
+
+        long reach = Reach(query, at + 1);
+        return reach is > 0 and <= MostClosed ? new KeyTop(query, order, (int)reach, extreme: false, closed: true) : null;
+    }
+
+    /// <summary>
+    /// The groups of an order the windows at once after it can reach, from operator <paramref name="first"/> on, the
+    /// result's own after them when nothing else comes: each passes over its skip from where the one before it starts, and
+    /// keeps its take from there.
+    /// </summary>
+    private static long Reach(AggregationQuery query, int first)
+    {
+        GroupOperator[] operators = query.Operators;
         long start = 0;
         long reach = long.MaxValue;
-        int o = 1;
+        int o = first;
         for (; o < operators.Length && operators[o] is GroupWindow window; o++)
         {
             (start, reach) = Narrowed(start, reach, window.Skip, window.Take);
         }
 
-        if (o == operators.Length)
-        {
-            (_, reach) = Narrowed(start, reach, query.Skip, query.Take);
-        }
-
-        return reach is > 0 and <= MostKept ? new KeyTop(query, order, (int)reach, extreme) : null;
+        return o == operators.Length ? Narrowed(start, reach, query.Skip, query.Take).Reach : reach;
     }
 
     /// <summary>
@@ -173,19 +252,7 @@ internal sealed class KeyTop
             return null;
         }
 
-        long start = 0;
-        long reach = long.MaxValue;
-        int o = 0;
-        for (; o < operators.Length && operators[o] is GroupWindow window; o++)
-        {
-            (start, reach) = Narrowed(start, reach, window.Skip, window.Take);
-        }
-
-        if (o == operators.Length)
-        {
-            (_, reach) = Narrowed(start, reach, query.Skip, query.Take);
-        }
-
+        long reach = Reach(query, 0);
         return reach is > 0 and <= MostKept ? new KeyTop(query, null, (int)reach, extreme: false) : null;
     }
 
@@ -207,7 +274,11 @@ internal sealed class KeyTop
         GroupKeys keys = partition.Keys!;
         int count = keys.Count;
         partition.PeakGroups = Math.Max(partition.PeakGroups, count);
-        if (_order is null)
+        if (Closed)
+        {
+            TrimClosed(partition, count, final);
+        }
+        else if (_order is null)
         {
             // The first met are the first numbered: the others go.
             if (count > (final ? _keep : _ceiling))
@@ -255,8 +326,128 @@ internal sealed class KeyTop
 
         if (final)
         {
-            Interlocked.Add(ref _peak, partition.PeakGroups);
-            partition.PeakGroups = 0;
+            // Each lane counts once, at its fullest, however many ranges it reads.
+            Interlocked.Add(ref _peak, partition.PeakGroups - partition.PeakCounted);
+            partition.PeakCounted = partition.PeakGroups;
+        }
+    }
+
+    /// <summary>
+    /// Judges the groups <paramref name="partition"/>, of <paramref name="count"/>, met since the last time, once they are
+    /// enough: of those that have every one of their rows, the filters before the order drop some, and the worst of the
+    /// <c>k</c> best any lane ranked most of the others, by one comparison each. The rest stay, and rank once they pass
+    /// one and a half times <c>k</c>. The groups still open stay whatever they hold: the first and the last of each range,
+    /// the one the lane is at, and the null.
+    /// </summary>
+    private void TrimClosed(AggregationPartition partition, int count, bool final)
+    {
+        int judged = partition.JudgedGroups;
+        int met = count - judged;
+        if (met < Math.Max(final ? ClosedAtEnd : ClosedAhead, ClosedTimes * judged) && (partition.RowsSinceTrim < ClosedRows || met <= judged / 4))
+        {
+            return;
+        }
+
+        // Judging takes memory of its own: a budget that has no room for it leaves the groups where they are.
+        QueryMemory? memory = partition.Memory;
+        if (memory?.CanGrow((long)count * JudgedBytes) == false)
+        {
+            return;
+        }
+
+        Block<int> groups = Blocks.Rent<int>(memory, count, "top of a group by");
+        Block<int> best = default;
+        int ranked = 0;
+        try
+        {
+            AggregationOutcome outcome = new AggregationOutcome(_query.Plan, partition.Slots, partition.Keys, default) { Memory = memory };
+            ReadOnlySpan<int> open = partition.OpenGroups();
+            int closed = Without(open, judged, count, groups);
+            closed = Reaching(outcome, groups, Passing(partition, outcome, groups, closed));
+            closed += Without(open, 0, judged, groups.AsSpan(closed));
+            ReadOnlySpan<int> left = groups.AsSpan(0, closed);
+            if (closed > _ceiling)
+            {
+                (best, ranked) = GroupSelection.Order(_query, outcome, _order!, groups, closed, _keep, CancellationToken.None);
+                left = best.AsSpan(0, ranked);
+                if (Edge(outcome, best[ranked - 1]) is long edge)
+                {
+                    Tighten(edge);
+                }
+            }
+
+            // In the order they were met, as the groups of a lane are numbered, those still open among them.
+            Span<int> stay = groups.AsSpan(0, left.Length + open.Length);
+            left.CopyTo(stay);
+            open.CopyTo(stay[left.Length..]);
+            stay.Sort();
+            partition.Judged(stay);
+        }
+        finally
+        {
+            if (ranked > 0)
+            {
+                GroupSelection.LetGo(memory, best, ranked);
+            }
+
+            Blocks.Return(memory, groups);
+        }
+    }
+
+    /// <summary>The groups from <paramref name="from"/> to <paramref name="to"/> but those of <paramref name="open"/>, ascending, written into <paramref name="into"/>; how many.</summary>
+    private static int Without(ReadOnlySpan<int> open, int from, int to, Span<int> into)
+    {
+        int next = open.BinarySearch(from);
+        next = next < 0 ? ~next : next;
+        int written = 0;
+        for (int group = from; group < to; group++)
+        {
+            if (next < open.Length && open[next] == group)
+            {
+                next++;
+                continue;
+            }
+
+            into[written++] = group;
+        }
+
+        return written;
+    }
+
+    /// <summary>The first <paramref name="count"/> of <paramref name="groups"/> less those the filters before the order drop, in place; how many are left.</summary>
+    private int Passing(AggregationPartition partition, AggregationOutcome outcome, Block<int> groups, int count)
+    {
+        GroupOperator[] operators = _query.Operators;
+        for (int at = 0; count > 0 && operators[at] is GroupFilter filter; at++)
+        {
+            count = partition.FilterRun(_query, at, filter).Keep(outcome, groups, count, CancellationToken.None);
+        }
+
+        return count;
+    }
+
+    /// <summary>
+    /// The first <paramref name="count"/> of <paramref name="groups"/> less those whose first value in the order falls short
+    /// of the edge the lanes share, in place; how many are left: all of them before any lane ranked its own.
+    /// </summary>
+    private int Reaching(AggregationOutcome outcome, Block<int> groups, int count)
+    {
+        long edge = Volatile.Read(ref _sharedEdge);
+        ResultColumn column = _order!.Keys[0].Field.Column(_query.Keys);
+        if (edge == long.MaxValue || count == 0 || !column.ReadsOrder)
+        {
+            return count;
+        }
+
+        Span<int> judged = groups.AsSpan(0, count);
+        ColumnOrder? order = column.OrderOf(outcome, judged, Descending);
+        try
+        {
+            return order?.Reaching(edge, judged) ?? count;
+        }
+        finally
+        {
+            order?.Release();
         }
     }
 

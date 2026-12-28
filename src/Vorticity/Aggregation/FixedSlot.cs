@@ -770,11 +770,16 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
     /// visits at one lane, more than a quarter at fourteen. Values held as bits have their room already.
     /// With a key, the form of the pairs (<see cref="DistinctPairs{TValue}.Foretell"/>).
     /// </summary>
-    internal override void Foretell(long rows, long expected, long groups, QueryMemory? memory, int lanes)
+    internal override void Foretell(long rows, long expected, long groups, QueryMemory? memory, int lanes, bool whole)
     {
         if (_set is not { } set || Pairs == 0)
         {
             _pairs.Foretell(rows, expected, groups, memory, lanes);
+            if (whole && _set is null && _sets is null)
+            {
+                _pairs.TryLay(rows, expected, groups, memory, lanes, _counts);
+            }
+
             return;
         }
 
@@ -892,21 +897,6 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
             {
                 ReadOnlySpan<TValue> values = _values.Of(arena, input.Batch, node, _kind, out ReadOnlySpan<ulong> valid);
                 ReadOnlySpan<ulong> kept = _rows.And(input, input.Selection, valid);
-                if (_sets is not null)
-                {
-                    // The range's one set, taken once.
-                    RowCursor rows = new RowCursor(kept, start, end);
-                    DistinctValues<TValue> set = SetOf(group);
-                    long added = 0;
-                    while (rows.Next(out int row))
-                    {
-                        added += set.Add(values[row]) ? 1 : 0;
-                    }
-
-                    _counts[group] += added;
-                    return;
-                }
-
                 if (kept.IsEmpty)
                 {
                     for (; start < end; start += Chunk)
@@ -977,18 +967,19 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
     {
         if (_sets is null)
         {
-            _counts[group] += _set is null ? _pairs.AddMany(group, values) : AddAll(values);
+            if (_set is null)
+            {
+                _pairs.AddMany(group, values, _counts);
+            }
+            else
+            {
+                _counts[group] += AddAll(values);
+            }
+
             return;
         }
 
-        DistinctValues<TValue> set = SetOf(group);
-        long added = 0;
-        foreach (TValue value in values)
-        {
-            added += set.Add(value) ? 1 : 0;
-        }
-
-        _counts[group] += added;
+        _counts[group] += SetOf(group).AddMany(values);
     }
 
     /// <summary>Adds <paramref name="values"/> to a slot of one group: as bits while they weigh less than the set would, to the set otherwise; those that were new.</summary>
@@ -1005,13 +996,7 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
             }
         }
 
-        long added = 0;
-        foreach (TValue value in values)
-        {
-            added += set.Add(value) ? 1 : 0;
-        }
-
-        return added;
+        return set.AddMany(values);
     }
 
     /// <summary>
@@ -1179,6 +1164,8 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
         // Every group of the other: its pairs in the order they lie, each to its group's target. Some
         // of them, a part of a parallel merge: their chains alone.
         FixedDistinctSlot<TValue> source = (FixedDistinctSlot<TValue>)other;
+        Settle();
+        source.Settle();
         if (_set is not null)
         {
             if (source._bits is { Count: > 0 } theirs && (_bits is not null || _set.Count == 0))
@@ -1239,7 +1226,13 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
         return _sets is not null ? source._pairs.AddTo(SetOf(into), from) : _pairs.MergeGroup(source._pairs, from, into);
     }
 
-    internal override long Result(int group) => _counts[group];
+    internal override long Result(int group) => _pairs.Laid is null ? _counts[group] : throw PairedParts.Uncounted();
+
+    /// <inheritdoc/>
+    internal override void Settle() => _pairs.Settle(_counts);
+
+    /// <inheritdoc/>
+    public bool Laid => _pairs.Laid is not null;
 
     /// <summary>The pairs held; none for a slot of sets by group, which merges in series, group by group, as a streaming group by's ranges follow one another.</summary>
     public long Pairs => _set is { } set ? _bits?.Count ?? set.Count : (_sets is not null ? 0 : _pairs.Count);
@@ -1448,6 +1441,7 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
     /// <summary>Each group's values, their number first.</summary>
     internal override void WriteStates(ReadOnlySpan<int> groups, SpillBuffer buffer)
     {
+        Settle();
         foreach (int group in groups)
         {
             int at = buffer.Length;
@@ -1615,6 +1609,10 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
             {
                 FixedDistinctSlot<TValue> lane = (FixedDistinctSlot<TValue>)slot;
                 await lane.SpillAsync(scope, page, cancellationToken).ConfigureAwait(false);
+
+                // What the lane reserved ahead to write its values goes back with them: it folds no more, and a few lanes'
+                // would outweigh a small budget before the first part asks for its own.
+                lane._account.GiveBackAhead();
                 foreach (SpillRun run in lane._runs ?? [])
                 {
                     runs.Add(run);

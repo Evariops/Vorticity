@@ -246,8 +246,14 @@ internal sealed class AggregationPlan
         };
     }
 
+    /// <summary>The pairs of distinct counts the lanes of the last run laid for the merge to count (<see cref="LaidPairs{TValue}"/>), one met twice counted twice.</summary>
+    internal long LastLaidPairs { get; set; }
+
     /// <summary>Called with the lanes' partitions once made, before the pass: what a test watches their tables by. Null but in tests.</summary>
     internal Action<AggregationPartition[]>? Watch { get; set; }
+
+    /// <summary>Called with each lane under pressure as it is told ended, before its table is merged or left to another lane. Null but in tests.</summary>
+    internal Action<AggregationPartition>? WatchEnd { get; set; }
 
     /// <summary>
     /// Whether the lanes' groups merge in parts (true) or in series (false), or as the merge weighs
@@ -459,6 +465,13 @@ internal sealed class AggregationPlan
     internal bool CoreDistinct { get; set; } = true;
 
     /// <summary>
+    /// The rows from which a <c>Distinct</c> of this plan, on several lanes, reads its first rows on the reader's thread and
+    /// judges from the values they hold whether lanes with an index each are worth the rest (<see cref="DistinctLanes"/>). A
+    /// setting for the tests to take the lanes over a few rows, and the reader's thread over many.
+    /// </summary>
+    internal long DistinctLanesFrom { get; set; } = 1L << 19;
+
+    /// <summary>
     /// The most bytes of a <c>Distinct</c>'s batches its core hands on ahead of the reader, held under the budget; past
     /// them, its appliers wait for the reader. A setting for the tests to meet that wait.
     /// </summary>
@@ -490,6 +503,12 @@ internal sealed class AggregationPlan
     /// the tests compare them with.
     /// </summary>
     internal bool NumberWhole { get; set; } = true;
+
+    /// <summary>
+    /// Whether a lane lays the pairs of a distinct count that its first rows foretell nearly all new, counted once the last
+    /// row is read (<see cref="LaidPairs{TValue}"/>): false for a table of them, the switch the tests compare them with.
+    /// </summary>
+    internal bool LaysPairs { get; set; } = true;
 
     /// <summary>
     /// Whether the core pages a key numbered by value over a span no wider than the rows
@@ -671,6 +690,7 @@ internal sealed class AggregationPlan
                 PType.F32 => new FixedKeys<float>(key, sorted, probeAhead: probeAhead, account: account, aheadBytes: aheadBytes),
                 _ => new FixedKeys<double>(key, sorted, probeAhead: probeAhead, account: account, aheadBytes: aheadBytes),
             },
+            StorageKind.ShortDecimal => new FixedKeys<long>(key, sorted, bounds, probeAhead, rows, account: account, aheadBytes: aheadBytes),
             StorageKind.Decimal => new FixedKeys<Int128>(key, sorted, probeAhead: probeAhead, account: account, aheadBytes: aheadBytes),
             StorageKind.Decimal256 => new FixedKeys<Vorticity.Types.Numerics.Int256>(key, sorted, probeAhead: probeAhead, account: account, aheadBytes: aheadBytes),
             StorageKind.Uuid => new FixedKeys<UInt128>(key, sorted, probeAhead: probeAhead, account: account, aheadBytes: aheadBytes),
@@ -1829,6 +1849,27 @@ internal sealed class AggregationPartition
         }
     }
 
+    /// <summary>
+    /// Whether nothing reads the partition's states before the merge that ends its pass: a slot may leave to it what it would
+    /// do at each row (<see cref="AggregateSlot.Foretell"/>). Never with a top or the core, which read them as the rows go.
+    /// </summary>
+    internal bool LaysPairs { get; init; }
+
+    /// <summary>The pairs the partition's slots left the merge to count (<see cref="IPairedSlot.Laid"/>).</summary>
+    internal long LaidPairs
+    {
+        get
+        {
+            long pairs = 0;
+            foreach (AggregateSlot slot in Slots)
+            {
+                pairs += slot is IPairedSlot { Laid: true } paired ? paired.Pairs : 0;
+            }
+
+            return pairs;
+        }
+    }
+
     // Whether the slots were told of the rows to come (ForetellSlots).
     private bool _slotsForetold;
 
@@ -1849,7 +1890,7 @@ internal sealed class AggregationPartition
         {
             if (_inputs[i] != Settled)
             {
-                Slots[i].Foretell(_rowsFolded, ExpectedRows, groups, Memory, Lanes);
+                Slots[i].Foretell(_rowsFolded, ExpectedRows, groups, Memory, Lanes, LaysPairs && _core is null);
             }
         }
     }
@@ -1930,6 +1971,7 @@ internal sealed class AggregationPartition
         Slots = [];
         Records = null;
         GiveBackRowGroups();
+        LetFiltersGo();
 
         // The scratch of the folds, back to the pool, which the next query's lanes take theirs from:
         // dropped, each lane of a top on 32 lanes allocated its narrowed selection anew.
@@ -2187,14 +2229,20 @@ internal sealed class AggregationPartition
     /// table with those of the lanes that ran out before it, in series into the largest, each let go
     /// once merged: they give back memory now, not at the pass's end, to the lanes that still run.
     /// </summary>
+    /// <remarks>
+    /// The groups of its rows go back first. Once it is told ended, another lane may merge it and let it go, whatever
+    /// this one does: given back after, they went back twice now and then, and the pool lent them to two lanes at once.
+    /// </remarks>
     internal async ValueTask EndedAsync(CancellationToken cancellationToken)
     {
+        FoldsNoMore();
         if (Pressure is not { } pressure || _core is not null)
         {
             return;
         }
 
         Volatile.Write(ref _ended, true);
+        _plan.WatchEnd?.Invoke(this);
         GroupCore? core = pressure.Turned ? pressure.Core : null;
         if (core is not null)
         {
@@ -2254,8 +2302,11 @@ internal sealed class AggregationPartition
         }
     }
 
-    /// <summary>Whether the lane ran out of rows without turning to the core, under pressure.</summary>
+    /// <summary>Whether the lane ran out of rows without turning to the core, under pressure: any lane may merge it from then on.</summary>
     internal bool HasEnded => Volatile.Read(ref _ended);
+
+    /// <summary>Whether the partition holds the groups of a batch's rows: never once it <see cref="HasEnded"/>.</summary>
+    internal bool HoldsRowGroups => _rowGroups.Length > 0;
 
     // Whether the lane kept its table when it was to turn, the core unable to hold the query or its table
     // too small to repay emptying it.
@@ -2580,6 +2631,15 @@ internal sealed class AggregationPartition
             LastValueGroup = groups.IndexOf(LastValueGroup);
         }
 
+        // The first and the last group of a range are kept, all of them: their new numbers ascend as their old ones did.
+        for (int i = 0; i < _edges.Count; i++)
+        {
+            _edges[i] = groups.BinarySearch(_edges[i]);
+        }
+
+        // Of the one value a stream keeps and the null, neither comes before the other.
+        Front = -1;
+
         if (carry)
         {
             Keys!.Carry(groups);
@@ -2607,7 +2667,65 @@ internal sealed class AggregationPartition
     }
 
     /// <summary>The first groups of an order on the key the query takes, which the partition keeps alone as it goes; null to keep every group.</summary>
-    internal KeyTop? Top { get; init; }
+    internal KeyTop? Top
+    {
+        get => _top;
+        init
+        {
+            _top = value;
+            _opening = value is { Closed: true };
+        }
+    }
+
+    private readonly KeyTop? _top;
+
+    // On a top of closed groups: whether the range the partition reads has met no value yet, whose first group is then one a
+    // range before may hold rows of; the first and the last group of each range it met, ascending; those and the ones open
+    // at the last batch's end (OpenGroups); and the rows folded when it last judged its groups.
+    private bool _opening;
+    private readonly List<int> _edges = [];
+    private readonly List<int> _open = [];
+    private long _judgedAt;
+
+    /// <summary>The rows folded since a top of closed groups last judged them.</summary>
+    internal long RowsSinceTrim => _rowsFolded - _judgedAt;
+
+    /// <summary>The groups a top of closed groups judged and kept, the first ones: those from there on it has not judged.</summary>
+    internal int JudgedGroups { get; private set; }
+
+    /// <summary>
+    /// Keeps the groups <paramref name="kept"/> alone, ascending, which a top of closed groups judged, and the open ones. The
+    /// one the last batch ended in is judged once it closes: the last numbered, unless a range began or ended in it.
+    /// </summary>
+    internal void Judged(ReadOnlySpan<int> kept)
+    {
+        Keep(kept, carry: true);
+        JudgedGroups = LastValueGroup < 0 || _edges.BinarySearch(LastValueGroup) >= 0 ? kept.Length : LastValueGroup;
+        _judgedAt = _rowsFolded;
+    }
+
+    /// <summary>
+    /// The groups of a sorted key whose rows other ranges may hold, or the next batch, ascending: the first and the last of
+    /// each range read, the one the last batch ended in, and the null.
+    /// </summary>
+    internal ReadOnlySpan<int> OpenGroups()
+    {
+        _open.Clear();
+        _open.AddRange(_edges);
+        Mark(_open, LastValueGroup);
+        Mark(_open, Keys!.NullNumber);
+        return System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_open);
+    }
+
+    /// <summary>Puts <paramref name="group"/> in its place among <paramref name="groups"/>, ascending, when it is a group and is not there yet.</summary>
+    private static void Mark(List<int> groups, int group)
+    {
+        int at = group < 0 ? 0 : groups.BinarySearch(group);
+        if (at < 0)
+        {
+            groups.Insert(~at, group);
+        }
+    }
 
     /// <summary>
     /// Whether a key numbered by value may number its span whole (<see cref="GroupKeys.NumberWhole"/>): a
@@ -2746,6 +2864,12 @@ internal sealed class AggregationPartition
         }
     }
 
+    /// <summary>
+    /// Whether the partition met too few rows to judge whether its key's span is worth numbering whole, those of a lane that
+    /// started late, or none, the session having had no lane left for it: its groups, no more than those rows, are all in its table.
+    /// </summary>
+    internal bool MetFewRows => !_denseJudged && !Evicted && Keys is { } keys && (_rowsFolded > 0 || keys.Count == 0);
+
     /// <summary>Whether the partition's key still numbers its span whole, the values no row met among its groups (<see cref="GroupKeys.HoldsSpan"/>).</summary>
     internal bool HoldsSpan => Keys is { HoldsSpan: true };
 
@@ -2788,10 +2912,42 @@ internal sealed class AggregationPartition
     /// back with the partition's release, which the partition a merge in series keeps as the result
     /// never has: the next query's lane made another, half a megabyte.
     /// </summary>
-    internal void FoldsNoMore() => GiveBackRowGroups();
+    internal void FoldsNoMore()
+    {
+        GiveBackRowGroups();
+        LetFiltersGo();
+    }
 
-    /// <summary>The groups the partition held at most since its top last counted them.</summary>
+    // The filters a top of closed groups passes its groups through, by operator, with what they read them into: made once
+    // for every judging of the lane, where each made another.
+    private GroupSelection.GroupFilterRun?[] _filters = [];
+
+    /// <summary>The lane's own run of <paramref name="filter"/>, the operator <paramref name="at"/> of <paramref name="query"/>.</summary>
+    internal GroupSelection.GroupFilterRun FilterRun(AggregationQuery query, int at, GroupFilter filter)
+    {
+        if (_filters.Length == 0)
+        {
+            _filters = new GroupSelection.GroupFilterRun?[query.Operators.Length];
+        }
+
+        return _filters[at] ??= new GroupSelection.GroupFilterRun(query, filter, Memory);
+    }
+
+    private void LetFiltersGo()
+    {
+        foreach (GroupSelection.GroupFilterRun? run in _filters)
+        {
+            run?.Dispose();
+        }
+
+        _filters = [];
+    }
+
+    /// <summary>The groups the partition held at most when its top trimmed them.</summary>
     internal int PeakGroups { get; set; }
+
+    /// <summary>Those of them the top counted among the groups its lanes held, at the end of a range before.</summary>
+    internal int PeakCounted { get; set; }
 
     /// <summary>The worst of the groups the top kept at its last trim, which no row past it joins; -1 before.</summary>
     internal int TopFrontier { get; set; } = -1;
@@ -2817,6 +2973,12 @@ internal sealed class AggregationPartition
     {
         FoldSettled(long.MaxValue);
         Top?.Trim(this, final: true);
+        if (Top is { Closed: true })
+        {
+            // The range's last group stays open, and the next range's first will be.
+            Mark(_edges, LastValueGroup);
+            _opening = true;
+        }
     }
 
     internal void Process(RecordBatch batch)
@@ -3072,6 +3234,29 @@ internal sealed class AggregationPartition
         return column.Values.Cast<long>();
     }
 
+    /// <summary>
+    /// The <paramref name="count"/> values <paramref name="written"/> holds, as another index wrote them
+    /// <see cref="DistinctLanes.Slice"/> at a time, looked up in this partition's, the new ones added in their order.
+    /// </summary>
+    internal void Learn(ReadOnlySpan<byte> written, int count)
+    {
+        SpillReader reader = new SpillReader(written);
+        ScratchBlock<int> groups = ScratchBlock<int>.Rent(Math.Min(count, DistinctLanes.Slice));
+        try
+        {
+            for (int left = count; left > 0; left -= DistinctLanes.Slice)
+            {
+                Keys!.ReadKeys(ref reader, groups.AsSpan(0, Math.Min(left, DistinctLanes.Slice)));
+            }
+        }
+        finally
+        {
+            Scratch.Return(ref groups);
+        }
+
+        Recount();
+    }
+
     /// <summary>Reserves what the partition's groups grew to through a merge into it.</summary>
     internal void Recount()
     {
@@ -3139,7 +3324,7 @@ internal sealed class AggregationPartition
         if (!memory.TryGrow(grow))
         {
             // The megabyte ahead may be what does not fit: the need alone, before failing.
-            if (grow == need || !memory.TryGrow(need))
+            if (!(grow == need ? memory.TryGrowPart(need) : memory.TryGrowNeeded(need)))
             {
                 // A lane on the core folds a batch into its cache before it measures it: a batch of new
                 // groups past the cache's capacity, at most, which the next flush empties. It is counted
@@ -3294,6 +3479,19 @@ internal sealed class AggregationPartition
             NumberDense();
         }
 
+        // A question of the keys alone asks the group of no row.
+        if (Slots.Length == 0 && _componentKeys is null && _streaming < 0 && Top is null && _core is null
+            && Keys.TryMeet(arena, _nodes.AsSpan(0, _keyCount), rows, selection))
+        {
+            _rowsFolded += rows;
+            if (!_foretold && _rowsFolded >= JudgedRows)
+            {
+                Foretell();
+            }
+
+            return;
+        }
+
         if (_rowGroups.Length < rows)
         {
             RentRowGroups(rows);
@@ -3311,6 +3509,12 @@ internal sealed class AggregationPartition
             {
                 fill[_ranges.StartAt(r).._ranges.EndAt(r)].Fill(_ranges.GroupAt(r));
             }
+        }
+
+        if (_opening && ValueGroup(first: true, ranged, rows, selection) is >= 0 and int opened)
+        {
+            Mark(_edges, opened);
+            _opening = false;
         }
 
         LastValueGroup = _componentKeys is null
@@ -3508,33 +3712,37 @@ internal sealed class AggregationPartition
     }
 
     /// <summary>The group of the batch's last selected row whose key is not null, its first when read <see cref="Backward"/>; <paramref name="previous"/> when every one is null.</summary>
-    private int LastValue(bool ranged, int rows, ReadOnlySpan<ulong> selection, int previous)
+    private int LastValue(bool ranged, int rows, ReadOnlySpan<ulong> selection, int previous) =>
+        ValueGroup(first: Backward, ranged, rows, selection) is >= 0 and int group ? group : previous;
+
+    /// <summary>The group of the batch's <paramref name="first"/> selected row whose key is not null, or of its last; -1 when every one is null.</summary>
+    private int ValueGroup(bool first, bool ranged, int rows, ReadOnlySpan<ulong> selection)
     {
         int nullGroup = Keys!.NullNumber;
         if (ranged)
         {
             for (int at = 0; at < _ranges.Count; at++)
             {
-                int r = Backward ? at : _ranges.Count - 1 - at;
+                int r = first ? at : _ranges.Count - 1 - at;
                 if (_ranges.GroupAt(r) != nullGroup)
                 {
                     return _ranges.GroupAt(r);
                 }
             }
 
-            return previous;
+            return -1;
         }
 
         for (int at = 0; at < rows; at++)
         {
-            int row = Backward ? at : rows - 1 - at;
+            int row = first ? at : rows - 1 - at;
             if ((selection.IsEmpty || ((selection[row >> 6] >> (row & 63)) & 1) != 0) && _rowGroups[row] != nullGroup)
             {
                 return _rowGroups[row];
             }
         }
 
-        return previous;
+        return -1;
     }
 
     /// <summary>
@@ -3580,6 +3788,35 @@ internal sealed class AggregationPartition
 
         return Overdrew();
     }
+
+    /// <summary>
+    /// <see cref="AbsorbPast"/> on a sorted key of one column, whose groups go out in the order of their rows:
+    /// <paramref name="earlier"/> holds the last value met and the null alone. A value this partition did not meet comes
+    /// before every one it did, and takes the last number: <see cref="Front"/> tells it.
+    /// </summary>
+    internal bool AbsorbOpen(AggregationPartition earlier, ref int[]? numbers)
+    {
+        bool overdraws = OverdrawFrom();
+        try
+        {
+            int before = Keys!.Count;
+            int[] map = MergeFrom(earlier, ref numbers, apart: null);
+            if (earlier.LastValueGroup is >= 0 and int open)
+            {
+                Front = map[open] >= before ? map[open] : -1;
+                LastValueGroup = LastValueGroup < 0 ? map[open] : LastValueGroup;
+            }
+        }
+        finally
+        {
+            OverdrawTo(overdraws);
+        }
+
+        return Overdrew();
+    }
+
+    /// <summary>The group that comes before every other of a sorted key, though its number does not (<see cref="AbsorbOpen"/>); -1 when the numbers tell.</summary>
+    internal int Front { get; private set; } = -1;
 
     /// <summary>The partition's arrays taken past the budget from now on; whether they were before.</summary>
     private bool OverdrawFrom()
@@ -3875,9 +4112,9 @@ internal abstract class AggregationHost
         {
             ScanSpec spec = await AlignedSpecAsync(query.Plan, query.RowFilter, cancellationToken, query.Operators).ConfigureAwait(false);
 
-            // The first groups of an order on the key: each lane keeps the best it has met alone; with
-            // no order, one lane keeps the first it met.
-            KeyTop? top = KeyTop.Of(query) ?? KeyTop.FirstOf(query);
+            // The first groups of an order on the key, or of any order where the key is sorted: each lane keeps the best
+            // it has met alone; with no order, one lane keeps the first it met.
+            KeyTop? top = KeyTop.Of(query) ?? KeyTop.ClosedOf(query, Source) ?? KeyTop.FirstOf(query);
 
             // With no order nor window over the groups, a core delivers them part by part.
             bool parted = query.Plan.CoreParted && top is null && !Array.Exists(query.Operators, op => op is GroupOrder or GroupWindow);
@@ -4101,6 +4338,10 @@ internal static class AggregationEngine
             int spilledRow = spill is not null && plan.Grouped && !sorted && top is null
                 && memory.Ceiling / 16 / asked / LaneRowBytes < GroupBatches.BatchRows && !GroupCore.Holds(plan, settled, source, facts) ? LaneRowBytes : 0;
             pass = Batched(pass, memory, asked, spilledRow);
+            if (top is { Closed: true, Kept: > KeyTop.MostClosedAlone } && asked == 1)
+            {
+                top = null;
+            }
 
             // Lanes that read ahead over a source that copies its reads hold their splits in flight beside
             // their working memory, admitted with it: the largest split of the layout, so many a lane. A pass on
@@ -4137,6 +4378,7 @@ internal static class AggregationEngine
                 {
                     Top = top,
                     NumbersWhole = plan.NumberWhole,
+                    LaysPairs = plan.LaysPairs && core is null && top is null,
                     Core = core?.Lane(),
                     Pressure = pressure,
                     Spill = spill,
@@ -4182,6 +4424,7 @@ internal static class AggregationEngine
                     {
                         Top = top is { FirstMet: true } ? null : top,
                         NumbersWhole = plan.NumberWhole,
+                        LaysPairs = plan.LaysPairs && core is null && top is null,
                         Core = core?.Lane(),
                         Pressure = pressure,
                         TurnOnNew = pressure is not null && plan.CoreOnNew && lanes >= (plan.CoreLanes ?? GroupCore.DefaultLanes)
@@ -4206,14 +4449,12 @@ internal static class AggregationEngine
                     pressure.Lanes = partitions;
                 }
 
-                spill?.Retirement.Begin(lanes);
-
                 plan.Watch?.Invoke(partitions);
 
                 // Lanes that judge their key on their first rows start across the source, unless the
                 // zones settle blocks in the order of the rows.
                 bool fan = settling is null && plan.Fan && Array.Exists(partitions, partition => partition.TurnOnNew || partition.TurnOnSpread);
-                await RunQueueAsync(source, pass, metrics, partitions, ranges, settling, fan, ahead, cancellationToken).ConfigureAwait(false);
+                await RunQueueAsync(source, pass, metrics, partitions, ranges, settling, fan, ahead, spill?.Retirement, cancellationToken).ConfigureAwait(false);
 
                 // The reads in flight end with the pass.
                 if (splitBytes > 0)
@@ -4227,16 +4468,17 @@ internal static class AggregationEngine
             // The lanes that retired under pressure left their groups in a table of their own, merged with
             // the lanes' at the end.
             AggregationPartition[] tables = spill?.Retirement.Retired is { } retired ? [.. partitions, retired] : partitions;
-            if (parted && builder is not null && pressure is not { Turned: true } && SpanMerge.Takes(tables))
+            if (parted && builder is not null && pressure is not { Turned: true } && SpanMerge.Of(tables) is { } spanned)
             {
                 // Every lane numbers the key's span whole: merged a run of the span at a time, each run built into its
                 // batches by whoever merged it.
                 pressure?.Settle();
                 spill?.Dispose();
                 plan.LastKeyBlocks = KeyBlocks(tables);
-                SpanMerge spans = new SpanMerge(tables, plan, settled, source);
-                AggregationRun run = Gathered(partitions, Stopwatch.GetTimestamp() - merging, tables.Length > 1 ? spans.Parts : 0, 0);
-                plan.LastRun = run with { MergeEntries = tables.Length > 1 ? Entries(run) : 0 };
+                long few = JoinFew(tables, spanned[0]);
+                SpanMerge spans = new SpanMerge(spanned, plan, settled, source);
+                AggregationRun run = Gathered(partitions, Stopwatch.GetTimestamp() - merging, spanned.Length > 1 ? spans.Parts : 0, few);
+                plan.LastRun = run with { MergeEntries = spanned.Length > 1 ? Entries(run) : 0 };
                 plan.LastGroups = 0;
                 (GroupKeys none, AggregateSlot[] noSlots) = spans.Empty();
                 memory.LetGo(partitions.Length * Working(pass.Options.BatchRows));
@@ -4844,25 +5086,25 @@ internal static class AggregationEngine
     /// <returns>The largest, which holds their groups; null when every lane turned.</returns>
     internal static AggregationPartition? MergeUnturned(AggregationPartition[] partitions, bool ended = false)
     {
+        // Which lanes ran out of rows is read once: one that does while the others are merged would join them with the values
+        // no row met still among its groups. It merges its own table in its turn.
+        AggregationPartition[] unturned = Array.FindAll(partitions, partition => partition.Core is null && partition.Keys is not null && (!ended || partition.HasEnded));
         AggregationPartition? largest = null;
-        foreach (AggregationPartition partition in partitions)
+        foreach (AggregationPartition partition in unturned)
         {
-            if (partition.Core is null && partition.Keys is { } keys && (!ended || partition.HasEnded))
+            // A lane whose key numbers its span whole still holds the values no row met, which are no groups.
+            partition.DropUnmet();
+            partition.Trim();
+            if (largest is null || partition.Keys!.Count > largest.Keys!.Count)
             {
-                // A lane whose key numbers its span whole still holds the values no row met, which are no groups.
-                partition.DropUnmet();
-                partition.Trim();
-                if (largest is null || keys.Count > largest.Keys!.Count)
-                {
-                    largest = partition;
-                }
+                largest = partition;
             }
         }
 
         int[]? numbers = null;
-        foreach (AggregationPartition partition in partitions)
+        foreach (AggregationPartition partition in unturned)
         {
-            if (partition.Core is null && partition.Keys is not null && (!ended || partition.HasEnded) && !ReferenceEquals(partition, largest))
+            if (!ReferenceEquals(partition, largest))
             {
                 largest!.MergeFrom(partition, ref numbers);
                 largest.Recount();
@@ -4884,6 +5126,32 @@ internal static class AggregationEngine
         }
 
         return entries;
+    }
+
+    /// <summary>The groups of the <paramref name="tables"/> whose lanes met too few rows to number their span whole, merged into <paramref name="first"/>, whose key does, and each let go.</summary>
+    /// <returns>The bytes those tables held, which the run counts with the others' (<see cref="AggregationRun.StateBytes"/>).</returns>
+    private static long JoinFew(AggregationPartition[] tables, AggregationPartition first)
+    {
+        long held = 0;
+        int[]? numbers = null;
+        foreach (AggregationPartition table in tables)
+        {
+            if (table.HoldsSpan)
+            {
+                continue;
+            }
+
+            if (table.Keys!.Count > 0)
+            {
+                first.MergeFrom(table, ref numbers);
+                first.Recount();
+            }
+
+            held += table.Footprint;
+            table.LetGo();
+        }
+
+        return held;
     }
 
     /// <summary>
@@ -4935,6 +5203,12 @@ internal static class AggregationEngine
     private const int PartGroups = 512;
 
     /// <summary>
+    /// As <see cref="PartGroups"/>, where a group holds a sketch (<see cref="AggregateSlot.HoldsSketches"/>), of a kilobyte or
+    /// more: a thousand groups' percentiles, merged in series from 16 lanes, took as long as the lanes' whole work.
+    /// </summary>
+    private const int PartSketches = 16;
+
+    /// <summary>
     /// The partitions' groups merged into one outcome. With few groups, in series, into the partition
     /// that holds the most, whose cells stay where they are. With many, the key space cut into parts
     /// by the top bits of a hash of the keys seeded for the merge, a power of two of them, at most
@@ -4959,7 +5233,7 @@ internal static class AggregationEngine
         // share of that is below the entries the series would merge into the largest. Measured, two
         // lanes merge faster in series, eight in parts, four about alike.
         AggregationPartition biggest = partitions[largest];
-        int parts = biggest.Keys is null ? 1 : plan.MergeParts ?? Parts(degree, biggest.Keys.Count);
+        int parts = biggest.Keys is null ? 1 : plan.MergeParts ?? Parts(degree, biggest.Keys.Count, HoldSketches(biggest.Slots, inputs) ? PartSketches : PartGroups);
         long entries = 0;
         foreach (AggregationPartition partition in partitions)
         {
@@ -4967,7 +5241,24 @@ internal static class AggregationEngine
         }
 
         long serial = entries - (biggest.Keys?.Count ?? 0);
-        bool inParts = plan.MergeInParts ?? (parts > 1 && 2 * entries < Math.Min(degree, parts) * serial);
+
+        // Pairs laid as their rows gave them have few groups for their number, and are counted by parts of their values once
+        // the groups are numbered alike: those go in series, or their pairs are made each lane's table first.
+        plan.LastLaidPairs = 0;
+        foreach (AggregationPartition partition in partitions)
+        {
+            plan.LastLaidPairs += partition.LaidPairs;
+        }
+
+        bool laid = plan.LastLaidPairs > 0;
+        bool inParts = plan.MergeInParts ?? (!laid && parts > 1 && 2 * entries < Math.Min(degree, parts) * serial);
+        if (laid && inParts)
+        {
+            laid = false;
+            await Execution.Lanes.ForAsync(
+                source.Session.Lanes, partitions.Length, degree, partition => Array.ForEach(partitions[partition].Slots, static slot => slot.Settle()), cancellationToken)
+                .ConfigureAwait(false);
+        }
 
         // The pass done, a lane's table grows no more but by a merge into it: the room it kept for a
         // doubling goes back to the budget, for the merge's own.
@@ -5000,7 +5291,7 @@ internal static class AggregationEngine
             // The keys and the states in series, into the largest; a distinct count's pairs, when they
             // are many, apart, by parts of the pairs taken side by side.
             int[]? numbers = null;
-            bool[]? apart = partitions.Length > 1 && degree > 1 ? Paired(partitions, inputs) : null;
+            bool[]? apart = laid || (partitions.Length > 1 && degree > 1) ? Paired(partitions, inputs) : null;
             int[][]? maps = apart is null ? null : new int[partitions.Length][];
             for (int p = 0; p < partitions.Length; p++)
             {
@@ -5054,7 +5345,7 @@ internal static class AggregationEngine
         // Each partition's groups by part, a task each: hashed, counted, placed. The places, an int a
         // group, and its part, a byte, reserved before.
         long cut = laneGroups * (sizeof(int) + sizeof(byte));
-        if (!memory.TryGrow(cut))
+        if (!memory.TryGrowNeeded(cut))
         {
             throw memory.Exceeded("merge of a group by", laneGroups, cut);
         }
@@ -5123,7 +5414,7 @@ internal static class AggregationEngine
     /// <summary>The pairs past which a distinct count's merge in series goes by parts instead: below, handing the parts out costs more than the pairs.</summary>
     private const long PairedPairs = 1 << 16;
 
-    /// <summary>Which slots of the partitions hold pairs enough to merge apart, by parts of their pairs; null when none does.</summary>
+    /// <summary>Which slots of the partitions hold pairs enough to merge apart, by parts of their pairs, or pairs laid, however few; null when none does.</summary>
     private static bool[]? Paired(AggregationPartition[] partitions, int[] inputs)
     {
         AggregateSlot[] first = partitions[0].Slots;
@@ -5136,12 +5427,15 @@ internal static class AggregationEngine
             }
 
             long pairs = 0;
+            bool laid = false;
             foreach (AggregationPartition partition in partitions)
             {
-                pairs += ((IPairedSlot)partition.Slots[s]).Pairs;
+                IPairedSlot slot = (IPairedSlot)partition.Slots[s];
+                pairs += slot.Pairs;
+                laid |= slot.Laid;
             }
 
-            if (pairs >= PairedPairs)
+            if (laid || pairs >= PairedPairs)
             {
                 apart ??= new bool[first.Length];
                 apart[s] = true;
@@ -5202,17 +5496,31 @@ internal static class AggregationEngine
         }
     }
 
-    /// <summary>The parts a merge cuts its keys into: a power of two, at most twice the degree, and a part of <see cref="PartGroups"/> groups of the largest partition at least.</summary>
+    /// <summary>The parts a merge cuts its keys into: a power of two, at most twice the degree, and a part of <paramref name="least"/> groups of the largest partition at least.</summary>
     /// <remarks>
     /// A part gathers its entries from every partition, every <c>parts</c>-th group of each in
     /// effect: past a stride the prefetchers follow, each entry costs a miss of its own. Measured at
     /// fourteen lanes, 32, 64, 128 and 256 parts each merged slower than 16, by 10 to 250 %, though
     /// they balance the workers and fit a part's table in a core's private cache.
     /// </remarks>
-    private static int Parts(int degree, int largest)
+    private static int Parts(int degree, int largest, int least)
     {
-        int most = Math.Min(MostParts, Math.Min(2 * degree, largest / PartGroups));
+        int most = Math.Min(MostParts, Math.Min(2 * degree, largest / least));
         return most < 2 ? 1 : 1 << BitOperations.Log2((uint)most);
+    }
+
+    /// <summary>Whether a slot the rows are folded into holds a sketch a group.</summary>
+    private static bool HoldSketches(AggregateSlot[] slots, int[] inputs)
+    {
+        for (int s = 0; s < slots.Length; s++)
+        {
+            if (inputs[s] != AggregationPartition.Settled && slots[s].HoldsSketches)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>A partition's groups placed by part, the top bits of their keys' hashes, or of their numbers when <paramref name="byValue"/>; where each part's begin, and the end.</summary>
@@ -5490,7 +5798,7 @@ internal static class AggregationEngine
         {
             sorted[k] = IsSorted(source, keys[k]);
             ColumnShape key = keys[k];
-            bounds[k] = key.Kind != StorageKind.Primitive || !key.PType.IsInteger() || key.Column.FieldPath.Length != 1 || key.Field is VariantFieldExpr
+            bounds[k] = !key.Integral || key.Column.FieldPath.Length != 1 || key.Field is VariantFieldExpr
                 ? null
                 : source.Statistics is { } known ? await known.BoundsAsync(key, cancellationToken).ConfigureAwait(false) : null;
         }
@@ -5513,13 +5821,13 @@ internal static class AggregationEngine
     }
 
     /// <summary>
-    /// The smallest and the largest value of an integer column of a key, as the source bounds them
-    /// without a read: a file's statistics, a dataset's summaries in hand; what bounds a table of its
-    /// groups (<see cref="FixedKeys{TValue}"/>).
+    /// The smallest and the largest value of an integer column of a key, or of a decimal one read as its
+    /// unscaled integers, as the source bounds them without a read: a file's statistics, a dataset's
+    /// summaries in hand; what bounds a table of its groups (<see cref="FixedKeys{TValue}"/>).
     /// </summary>
     /// <remarks>A variant's path has none: the variant column's statistics describe the column, not a path in it.</remarks>
     internal static KeyBounds? Bounds(ScanSource source, ColumnShape key) =>
-        key.Kind != StorageKind.Primitive || !key.PType.IsInteger() || key.Column.FieldPath.Length != 1 || key.Field is VariantFieldExpr ? null : source.Statistics?.Bounds(key);
+        !key.Integral || key.Column.FieldPath.Length != 1 || key.Field is VariantFieldExpr ? null : source.Statistics?.Bounds(key);
 
     /// <summary>The smallest and the largest value of an integer column of a key, when <paramref name="file"/>'s statistics hold them exactly.</summary>
     internal static KeyBounds? FileBounds(VortexFile file, ColumnShape key)
@@ -5746,7 +6054,7 @@ internal static class AggregationEngine
     /// </summary>
     private static async Task RunQueueAsync(
         ScanSource source, ScanSpec spec, ScanCounters metrics, AggregationPartition[] partitions, RowRange[] ranges, ZoneSettling? settling,
-        bool fan, int ahead, CancellationToken cancellationToken)
+        bool fan, int ahead, LaneRetirement? retirement, CancellationToken cancellationToken)
     {
         using CancellationTokenSource failed = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         CancellationToken token = failed.Token;
@@ -5773,6 +6081,10 @@ internal static class AggregationEngine
         int running = 1 + entered.Length;
         metrics.NoteLanes(running);
 
+        // The last lane that runs never retires: a partition without a lane, counted among those that take ranges, would let
+        // every one that has a lane retire, and the ranges left in the queue read by none.
+        retirement?.Begin(running);
+
         // The ranges the fan's first ranges took, each its lane's before any lane starts, which the queue
         // passes over: a lane that started first would take another's from the queue. Null without a fan.
         int[]? taken = fan ? new int[ranges.Length] : null;
@@ -5785,6 +6097,15 @@ internal static class AggregationEngine
         // lanes' opens were as many at once as the lanes, each an object's round trips one after the other.
         IAsyncDisposable? opened = source.Tasks?.OpenAhead(spec, taken is null ? ranges : FanOrder(ranges, taken), metrics, token);
         await using System.Runtime.CompilerServices.ConfiguredAsyncDisposable openedEnds = (opened ?? NoneOpened.Instance).ConfigureAwait(false);
+
+        // The segments of one file's ranges, read ahead for all the lanes together: as many windows of rows as the splits they
+        // were granted, wherever the lanes come to next.
+        SegmentsAhead? reads = pool is null ? null : ReadsAhead(source, spec, taken is null ? ranges : FanOrder(ranges, taken), running, ahead * partitions.Length, token);
+        await using System.Runtime.CompilerServices.ConfiguredAsyncDisposable readsEnd = ((IAsyncDisposable?)reads ?? NoneOpened.Instance).ConfigureAwait(false);
+        if (pool is not null)
+        {
+            pool.Reads = reads;
+        }
 
         async Task ReadAsync(int p)
         {
@@ -5832,7 +6153,6 @@ internal static class AggregationEngine
                 }
 
                 await partition.EndedAsync(token).ConfigureAwait(false);
-                partition.FoldsNoMore();
             }
             catch
             {
@@ -5858,6 +6178,18 @@ internal static class AggregationEngine
         lanes[0] = ReadAsync(0);
         await Task.WhenAll(lanes).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// The segments <paramref name="lanes"/> lanes at once ask for as they read <paramref name="ranges"/> of
+    /// <paramref name="spec"/>, in that order, read ahead for all of them, <paramref name="places"/> windows of rows at most
+    /// (<see cref="SegmentsAhead"/>); null for a source of several files, which opens each as its rows come, for a source whose
+    /// read is no round trip, and while the blocks the filter leaves are not known, which each lane then finds for its own rows.
+    /// </summary>
+    internal static SegmentsAhead? ReadsAhead(ScanSource source, ScanSpec spec, RowRange[] ranges, int lanes, int places, CancellationToken cancellationToken) =>
+        places > 0 && source is FileScanSource file && spec is { MatchesNothing: false, Take: null, OrderPath: null, Backward: false }
+            && (spec.Filter is null || spec.Analysis is not null || !spec.Options.UseStatistics)
+            ? file.Builder(spec, new ScanCounters()).ReadsAhead(ranges, lanes, places, spec.Analysis?.Live, pool: null, cancellationToken)
+            : null;
 
     /// <summary>The opens ahead of a source that opens none.</summary>
     private sealed class NoneOpened : IAsyncDisposable

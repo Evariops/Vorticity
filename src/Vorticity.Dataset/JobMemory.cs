@@ -428,11 +428,14 @@ internal sealed class JobMemory : IAsyncDisposable
     // The inputs the job reads a part of, from the store rather than from a copy; null for none.
     private IReadOnlySet<string>? _partly;
 
-    /// <summary>A lease of the job's input <paramref name="entry"/>: from its copy in the scratch, or from the store.</summary>
+    /// <summary>
+    /// A lease of the job's input <paramref name="entry"/>: from its copy in the scratch, or from the store, where one the job reads
+    /// every row of and that goes little past its tail is opened whole.
+    /// </summary>
     internal ValueTask<ObjectLease> RentAsync(ObjectEntry entry, CancellationToken cancellationToken) =>
         _copies is { } copies && _partly?.Contains(entry.Key) != true
             ? copies.RentAsync(entry, cancellationToken)
-            : _dataset.RentAsync(entry, cancellationToken);
+            : _dataset.RentAsync(entry, cancellationToken, rows: _partly?.Contains(entry.Key) != true);
 
     /// <summary>
     /// Closes the copies and removes them, gives back what the inputs' blocks still hold and what its parts reserved and

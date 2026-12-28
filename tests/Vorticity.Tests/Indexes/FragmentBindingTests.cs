@@ -9,6 +9,7 @@
 using System;
 using System.IO;
 using System.IO.Hashing;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -211,6 +212,51 @@ public sealed class FragmentBindingTests
         Assert.Empty(changed.Torn);
     }
 
+    // Regions of a few dozen bytes lie end to end in a file: a verification that read each by itself waited for a remote store
+    // as many times.
+    [Fact]
+    public async Task RegionsThatLieEndToEndAreReadTogether()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Decoders.EnsureRegistered();
+        using Temp temp = new Temp();
+        await WriteAsync(temp.Path, Guid.NewGuid(), Policy);
+        Api.CountingSource source = new Api.CountingSource(MemoryMappedSegmentSource.Open(temp.Path));
+        await using VortexFile file = await VortexSession.Default.OpenAsync(source, cancellationToken: ct);
+        await file.ReadIndexDirectoryAsync(ct);
+        int before = source.Ranges.Length;
+        VortexIndexVerification verified = await file.VerifyIndexesAsync(ct);
+        Assert.True(verified.Holds);
+        Assert.True(verified.Held > 1, $"{verified.Held} regions");
+        Assert.Equal(1, source.Ranges.Length - before);
+    }
+
+    // The regions lie end to end and are read together; each is judged on its own bytes, and the one that is torn named alone.
+    [Fact]
+    public async Task RegionsReadTogetherAreEachJudgedOnTheirOwnBytes()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Decoders.EnsureRegistered();
+        using Temp temp = new Temp();
+        await WriteAsync(temp.Path, Guid.NewGuid());
+        byte[] fragment = await FragmentAsync(temp.Path);
+        IndexSegment[] regions = [.. (await RecordedAsync(temp.Path, fragment)).Entries.SelectMany(entry => entry.Runs).SelectMany(run => run.Payload)
+            .Where(region => region.Checksum is not null).OrderBy(region => region.Offset)];
+        Assert.True(regions.Length > 1, $"{regions.Length} regions");
+        foreach (IndexSegment region in regions)
+        {
+            foreach (ulong at in (ulong[])[region.Offset, region.Offset + region.Length - 1])
+            {
+                byte[] torn = (byte[])fragment.Clone();
+                torn[at] ^= 0x5A;
+                await using VortexFile file = await VortexFile.OpenAsync(temp.Path, With(torn), ct);
+                VortexIndexVerification verified = await file.VerifyIndexesAsync(ct);
+                Assert.Equal(regions.Length - 1, verified.Held);
+                Assert.EndsWith(FormattableString.Invariant($"region {region.Offset}+{region.Length}"), Assert.Single(verified.Torn), StringComparison.Ordinal);
+            }
+        }
+    }
+
     /// <summary>
     /// A trailer whose directory starts 8 bytes short of 2^64 and is 16 bytes long sums to 8, inside the fragment: the sum
     /// passed the check, and the offset, cast to a long, was negative when the directory was sliced. Compared without a
@@ -319,12 +365,13 @@ public sealed class FragmentBindingTests
         Assert.Null(foreign.StoredIdentity);
     }
 
-    private static async Task WriteAsync(string path, Guid identity)
+    private static async Task WriteAsync(string path, Guid identity, WritePolicy? policy = null)
     {
         VortexWriteOptions options = new VortexWriteOptions
         {
             RowBlockSize = 1_024,
-            WritePolicy = WritePolicy.None,
+            WritePolicy = policy ?? WritePolicy.None,
+            IndexBudgetPerMille = 1_000_000,
             Identity = identity,
         };
         await using VortexFileWriter writer = VortexFileWriter.Create(path, Schema, options);

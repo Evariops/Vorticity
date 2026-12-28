@@ -235,7 +235,8 @@ public sealed partial class GroupOrderTests
     {
         // Keys of both signs and a null group, under a count and a sum thousands of groups share: a full sort ranks them by
         // keys of 64 bits, a pass a byte that differs, the last order first (GroupSort.TrySortByKeys), as comparisons do,
-        // the null group last. A key of 64 bits with a null group leaves no key past its values: it is compared.
+        // the null group last. A key of 64 bits with a null group leaves no key past its values: the nulls follow in a pass
+        // of their own.
         Comparer<int?> smalls = Comparer<int?>.Create((a, b) => a is null || b is null ? (a is null).CompareTo(b is null) : a.Value.CompareTo(b.Value));
         Comparer<long?> wides = Comparer<long?>.Create((a, b) => a is null || b is null ? (a is null).CompareTo(b is null) : a.Value.CompareTo(b.Value));
         Signed[] rows = new Signed[80_000];
@@ -273,6 +274,80 @@ public sealed partial class GroupOrderTests
             Assert.Equal(
                 rows.Where(r => r.Wide is not null).GroupBy(r => r.Wide).OrderByDescending(g => g.Count()).ThenBy(g => g.Key, wides).Select(g => g.Key),
                 await file.Scan<Signed>().Where(r => r.Wide != null).GroupBy(r => r.Wide).OrderByDescending(g => g.Count()).Select(g => g.Key).ToListAsync(Ct));
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
+    /// <summary>
+    /// Keys of several columns and results of every type a full sort ranks by 64 bits, nulls among each, against LINQ: a word
+    /// of integers, tuples with a text, packed numbers of a decimal's and a uuid's own index, decimals that fit 64 bits
+    /// and some that do not, a nullable extreme.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task AFullSortRanksKeysOfSeveralColumnsAsTheirColumnsDo(int degree)
+    {
+        Random random = new Random(17);
+        Guid[] uids = [.. Enumerable.Range(0, 200).Select(_ => { byte[] bytes = new byte[16]; random.NextBytes(bytes); return new Guid(bytes, bigEndian: true); })];
+        Mixed[] rows = new Mixed[30_000];
+        for (int i = 0; i < rows.Length; i++)
+        {
+            rows[i] = new Mixed(
+                random.Next(9) == 0 ? null : random.Next(-60, 60),
+                random.Next(9) == 0 ? null : random.NextInt64(-40, 40) * 1_000_000_000_007L,
+                (short)random.Next(-3, 4),
+                random.Next(9) == 0 ? null : $"{(random.Next(2) == 0 ? "a text longer than twelve bytes " : "t")}{random.Next(50)}",
+                random.Next(9) == 0 ? null : random.Next(-5_000, 5_000) / 100m,
+                random.Next(9) == 0 ? null : (random.Next(4) == 0 ? 1_000_000_000_000_000_000_000m : 1m) * random.Next(-90, 90) / 100m,
+                random.Next(9) == 0 ? null : uids[random.Next(uids.Length)],
+                random.Next(5) == 0 ? null : random.Next(2) == 0);
+        }
+
+        string directory = Path.Combine(AppContext.BaseDirectory, "group-orders");
+        Directory.CreateDirectory(directory);
+        string path = Path.Combine(directory, $"mixed-{Environment.ProcessId}-{Guid.NewGuid():N}.vortex");
+        try
+        {
+            await using (VortexFileWriter writer = VortexSession.Default.CreateWriter<Mixed>(path))
+            {
+                await writer.WriteAsync<Mixed>(rows, Ct);
+                await writer.CompleteAsync(Ct);
+            }
+
+            await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = degree);
+            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+            Assert.Equal(
+                rows.GroupBy(r => (r.Small, r.Wide)).OrderByDescending(g => g.Count())
+                    .ThenBy(g => g.Key.Small is null).ThenBy(g => g.Key.Small).ThenBy(g => g.Key.Wide is null).ThenBy(g => g.Key.Wide).Select(g => new SmallWide(g.Key.Small, g.Key.Wide)),
+                await file.Scan<Mixed>().GroupBy(r => (r.Small, r.Wide)).OrderByDescending(g => g.Count()).Select(g => (g.Key.Small, g.Key.Wide)).As<SmallWide>().ToRecordsAsync(Ct).ToListAsync(Ct));
+            Assert.Equal(
+                rows.GroupBy(r => (r.Text, r.Wide)).OrderBy(g => g.Count())
+                    .ThenBy(g => g.Key.Text is null).ThenBy(g => g.Key.Text, StringComparer.Ordinal).ThenBy(g => g.Key.Wide is null).ThenBy(g => g.Key.Wide).Select(g => new TextWide(g.Key.Text, g.Key.Wide)),
+                await file.Scan<Mixed>().GroupBy(r => (r.Text, r.Wide)).OrderBy(g => g.Count()).Select(g => (g.Key.Text, g.Key.Wide)).As<TextWide>().ToRecordsAsync(Ct).ToListAsync(Ct));
+            Assert.Equal(
+                rows.GroupBy(r => (r.Amount, r.Uid)).OrderBy(g => g.Count())
+                    .ThenBy(g => g.Key.Amount is null).ThenBy(g => g.Key.Amount).ThenBy(g => g.Key.Uid is null).ThenBy(g => g.Key.Uid?.ToString("N"), StringComparer.Ordinal).Select(g => new AmountUid(g.Key.Amount, g.Key.Uid)),
+                await file.Scan<Mixed>().GroupBy(r => (r.Amount, r.Uid)).OrderBy(g => g.Count()).Select(g => (g.Key.Amount, g.Key.Uid)).As<AmountUid>().ToRecordsAsync(Ct).ToListAsync(Ct));
+            Assert.Equal(
+                rows.GroupBy(r => (r.Flag, r.Tiny, r.Large)).OrderBy(g => g.Count())
+                    .ThenBy(g => g.Key.Flag is null).ThenBy(g => g.Key.Flag).ThenBy(g => g.Key.Tiny).ThenBy(g => g.Key.Large is null).ThenBy(g => g.Key.Large).Select(g => new FlagTinyLarge(g.Key.Flag, g.Key.Tiny, g.Key.Large)),
+                await file.Scan<Mixed>().GroupBy(r => (r.Flag, r.Tiny, r.Large)).OrderBy(g => g.Count()).Select(g => (g.Key.Flag, g.Key.Tiny, g.Key.Large)).As<FlagTinyLarge>().ToRecordsAsync(Ct).ToListAsync(Ct));
+
+            // The key itself, both ways, and a sum and an extreme of it, null where a group holds none.
+            Assert.Equal(
+                rows.GroupBy(r => r.Large).OrderBy(g => g.Key is null).ThenByDescending(g => g.Key).Select(g => g.Key),
+                await file.Scan<Mixed>().GroupBy(r => r.Large).OrderByDescending(g => g.Key).Select(g => g.Key).ToListAsync(Ct));
+            Assert.Equal(
+                rows.GroupBy(r => r.Uid).OrderByDescending(g => g.Sum(r => r.Amount) ?? 0).ThenBy(g => g.Key is null).ThenBy(g => g.Key?.ToString("N"), StringComparer.Ordinal).Select(g => g.Key),
+                await file.Scan<Mixed>().GroupBy(r => r.Uid).OrderByDescending(g => g.Sum(r => r.Amount)).Select(g => g.Key).ToListAsync(Ct));
+            Assert.Equal(
+                rows.GroupBy(r => (r.Small, r.Text)).OrderBy(g => g.Max(r => r.Wide) is null).ThenByDescending(g => g.Max(r => r.Wide))
+                    .ThenBy(g => g.Key.Small is null).ThenBy(g => g.Key.Small).ThenBy(g => g.Key.Text is null).ThenBy(g => g.Key.Text, StringComparer.Ordinal).Select(g => new SmallText(g.Key.Small, g.Key.Text)),
+                await file.Scan<Mixed>().GroupBy(r => (r.Small, r.Text)).OrderByDescending(g => g.Max(r => r.Wide)).Select(g => (g.Key.Small, g.Key.Text)).As<SmallText>().ToRecordsAsync(Ct).ToListAsync(Ct));
         }
         finally
         {
@@ -515,6 +590,32 @@ public sealed partial class GroupOrderTests
 
     [VortexRecord]
     public partial record struct Draw(string Name, long Id, double? Score, int? Value);
+
+    [VortexRecord]
+    public partial record struct Mixed(
+        int? Small,
+        long? Wide,
+        short Tiny,
+        string? Text,
+        [VortexColumn(Precision = 12, Scale = 2)] decimal? Amount,
+        [VortexColumn(Precision = 28, Scale = 2)] decimal? Large,
+        Guid? Uid,
+        bool? Flag);
+
+    [VortexRecord]
+    public partial record struct SmallWide(int? Small, long? Wide);
+
+    [VortexRecord]
+    public partial record struct TextWide(string? Text, long? Wide);
+
+    [VortexRecord]
+    public partial record struct AmountUid([VortexColumn(Precision = 12, Scale = 2)] decimal? Amount, Guid? Uid);
+
+    [VortexRecord]
+    public partial record struct FlagTinyLarge(bool? Flag, short Tiny, [VortexColumn(Precision = 28, Scale = 2)] decimal? Large);
+
+    [VortexRecord]
+    public partial record struct SmallText(int? Small, string? Text);
 
     [VortexRecord]
     public partial record struct Signed(int? Small, long? Wide, long Value);

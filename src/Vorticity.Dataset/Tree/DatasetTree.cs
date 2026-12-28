@@ -37,10 +37,17 @@ internal sealed record DatasetTree(PageReference Root, int Depth, long Entries, 
     public bool IsEmpty => Depth == 0;
 
     /// <summary>
-    /// How many pages a walk reads ahead of the one it is on: the round trips a walk over siblings
+    /// How many pages a walk reads ahead of the one it is on at first: the round trips a walk over siblings
     /// saves, against the pages an early stop may have read for nothing.
     /// </summary>
     public const int PrefetchWindow = 8;
+
+    /// <summary>
+    /// How many pages a walk reads ahead at most, about 8 MiB of them. A walk reads one more ahead for each page it waited
+    /// for, twice as many a round trip: at eight throughout, a long walk of pages none of which is in hand waited a round
+    /// trip for every eight, 125 for a thousand leaves where it now waits 18.
+    /// </summary>
+    public const int MostPrefetched = 64;
 
     /// <summary>Builds a tree from every entry, which must be sorted by key and unique.</summary>
     public static DatasetTree Build(IReadOnlyList<TreeEntry> entries, IBoundaryRule rule, IPageSink sink) =>
@@ -462,10 +469,19 @@ internal sealed record DatasetTree(PageReference Root, int Depth, long Entries, 
     /// of its first entry: a page may hold entries outside <c>[from, to)</c>, which a caller passes over. A caller that
     /// reads the entries where they lie takes one step of this walk a page, rather than one of an enumerator an entry.
     /// </summary>
-    public async IAsyncEnumerable<PositionedLeaf> WalkLeavesAsync(
+    public IAsyncEnumerable<PositionedLeaf> WalkLeavesAsync(
+        IPageSource source, long from, long to, Func<InternalEntry, bool>? descend, CancellationToken cancellationToken) =>
+        WalkLeavesHoldingAsync(source, from, to, null, descend, cancellationToken);
+
+    /// <summary>
+    /// The leaf pages of <see cref="WalkLeavesAsync"/> that hold one of the rows <paramref name="taken"/>, ascending, those of
+    /// a page no such row lies under never read; every page of <c>[from, to)</c> for null.
+    /// </summary>
+    public async IAsyncEnumerable<PositionedLeaf> WalkLeavesHoldingAsync(
         IPageSource source,
         long from,
         long to,
+        ReadOnlyMemory<long>? taken,
         Func<InternalEntry, bool>? descend,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
     {
@@ -477,8 +493,9 @@ internal sealed record DatasetTree(PageReference Root, int Depth, long Entries, 
         }
 
         // The stack's top is the walk's future in order, so the pages it names are read a window
-        // ahead: one dependent round trip per window rather than one per page. The window is
-        // bounded so that a walk which stops early has read at most a window more than it used.
+        // ahead: one dependent round trip per window rather than one per page. The window starts
+        // small and grows with the pages read, so that a walk which stops early has read about as
+        // many pages more as it used, and no more than the widest window.
         // A page the source holds in hand is taken as it lies, where a read was a task a page.
         // The stack is the one the source keeps between its walks and an internal page is read where
         // it lies: a walk grew a list of 88-byte steps to its widest page's width, and made a list of
@@ -486,12 +503,13 @@ internal sealed record DatasetTree(PageReference Root, int Depth, long Entries, 
         WalkStack walks = source.Walks;
         Step[] stack = walks.Take(StackStart);
         int count = 0;
+        int window = PrefetchWindow;
         stack[count++] = new Step(Root, Depth, 0);
         try
         {
             while (count > 0)
             {
-                for (int ahead = count - 1; ahead >= Math.Max(0, count - PrefetchWindow); ahead--)
+                for (int ahead = count - 1; ahead >= Math.Max(0, count - window); ahead--)
                 {
                     if (!stack[ahead].Fetched)
                     {
@@ -504,7 +522,13 @@ internal sealed record DatasetTree(PageReference Root, int Depth, long Entries, 
 
                 Step top = stack[--count];
                 stack[count] = default;
-                ReadOnlyMemory<byte> bytes = top.Read is { } read ? await read.ConfigureAwait(false) : top.Bytes;
+                ReadOnlyMemory<byte> bytes = top.Bytes;
+                if (top.Read is { } read)
+                {
+                    bytes = await read.ConfigureAwait(false);
+                    window = Math.Min(window + 1, MostPrefetched);
+                }
+
                 if (top.Level == 1)
                 {
                     yield return new PositionedLeaf(bytes, top.Row);
@@ -518,7 +542,8 @@ internal sealed record DatasetTree(PageReference Root, int Depth, long Entries, 
                 long start = top.Row;
                 while (children.TryRead(out InternalEntry child))
                 {
-                    if (start < to && start + child.Rows > from && (descend is null || descend(child)))
+                    if (start < to && start + child.Rows > from && (taken is not { } rows || HoldsOne(rows.Span, start, start + child.Rows))
+                        && (descend is null || descend(child)))
                     {
                         if (count == stack.Length)
                         {
@@ -551,6 +576,14 @@ internal sealed record DatasetTree(PageReference Root, int Depth, long Entries, 
             Array.Clear(stack, 0, count);
             walks.Give(stack);
         }
+    }
+
+    /// <summary>Whether one of the rows <paramref name="taken"/>, ascending, lies in <c>[start, end)</c>.</summary>
+    internal static bool HoldsOne(ReadOnlySpan<long> taken, long start, long end)
+    {
+        int at = taken.BinarySearch(start);
+        at = at < 0 ? ~at : at;
+        return at < taken.Length && taken[at] < end;
     }
 
     /// <summary>The steps a walk's stack is made with: a few pages' children, most walks' widest.</summary>
@@ -669,7 +702,7 @@ internal sealed record DatasetTree(PageReference Root, int Depth, long Entries, 
             ReadOnlyMemory<byte> bytes = await source.ReadPageAsync(reference, cancellationToken).ConfigureAwait(false);
             if (level == 1)
             {
-                return move(reference) ? Write(bytes.Span) : reference;
+                return move(reference) ? Write(bytes.ToArray()) : reference;
             }
 
             IReadOnlyList<InternalEntry> page = TreePage.ReadInternal(bytes);
@@ -685,11 +718,11 @@ internal sealed record DatasetTree(PageReference Root, int Depth, long Entries, 
             }
 
             return rewritten is not null ? Write(TreePage.WriteInternal(rewritten))
-                : move(reference) ? Write(bytes.Span)
+                : move(reference) ? Write(bytes.ToArray())
                 : reference;
         }
 
-        PageReference Write(ReadOnlySpan<byte> page)
+        PageReference Write(byte[] page)
         {
             moved++;
             return sink.WritePage(page);

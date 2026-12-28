@@ -272,7 +272,7 @@ public readonly struct FieldStatistics
     private static bool TryRead<T>(bool present, ScalarValue scalar, VortexType? type, out T value)
     {
         value = default!;
-        if (!present || type is null || !Compute.FileStatisticsPruner.TryLiteral(scalar, out Expressions.FilterLiteral literal))
+        if (!present || type is null || !Compute.FileStatisticsPruner.TryLiteral(scalar, type.Kind == VortexTypeKind.Decimal, out Expressions.FilterLiteral literal))
         {
             return false;
         }

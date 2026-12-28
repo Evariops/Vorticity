@@ -17,13 +17,13 @@ only the frames or chunks that hold them, while the others decode the chunk once
 | `vortex.null` | all-null | `core2025.05.0` | yes | gather |
 | `vortex.bool` | bit-packed booleans, with a bit offset under 8 | `core2025.05.0` | yes | gather |
 | `vortex.primitive` | a fixed-width buffer, the plain form of numbers | `core2025.05.0` | yes | gather |
-| `vortex.decimal` | the plain form of decimals | `core2025.05.0` | yes | gather |
+| `vortex.decimal` | the plain form of decimals | `core2025.05.0` | yes | selective |
 | `vortex.varbinview` | 16-byte views, Arrow's string view, the plain form of text | `core2025.05.0` | yes | gather |
 | `vortex.varbin` | offsets and bytes, Arrow's string | `core2025.05.0` | yes, when smaller than views | selective |
 | `vortex.struct` | a child per field | `core2025.05.0` | yes | per field |
 | `vortex.list` | Arrow's list, with offsets | `core2025.05.0` | yes, for lists whose rows abut, one offset per row | selective: the elements the rows name, when the elements select; the offsets decoded whole once per chunk when they do not |
 | `vortex.listview` | offsets and sizes, the plain form of lists | `core2025.10.0` | yes, for lists whose rows do not abut, and for a map's entries | selective: the elements the rows name, their ranges sorted and joined, when the elements select; the offsets and sizes decoded whole once per chunk when they do not |
-| `vortex.fixed_size_list` | a fixed-size list | `core2025.10.0` | yes | gather |
+| `vortex.fixed_size_list` | a fixed-size list | `core2025.10.0` | yes | selective: the elements the rows name, as many a row as the size, when the elements select |
 | `vortex.map` | a list view of key-value structs under the map dtype | `core2026.08.2` | yes | gather |
 | `vortex.ext` | an extension's storage | `core2025.05.0` | yes | its storage's |
 | `vortex.chunked` | a concatenation | `core2025.05.0` | no, since chunks are a layout here | per chunk |
@@ -44,7 +44,7 @@ only the frames or chunks that hold them, while the others decode the chunk once
 | `vortex.fsst` | a static symbol table, 255 codes and an escape | `core2025.05.0` | yes | selective, through each row's code offsets |
 | `vortex.onpair` | a pair-merging dictionary of tokens | `core2026.08.1` | yes, for text a trained dictionary spells in a tenth fewer bytes than FSST | selective |
 | `vortex.datetimeparts` | days, seconds and subseconds stored apart | `core2025.05.0` | yes, for a timestamp coarser than its unit, priced against its instants' own plan | selective |
-| `vortex.decimal_byte_parts` | decimals split by bytes, the lower part empty | `core2025.05.0` | yes, for every decimal chunk whose values fit in 64 bits | gather |
+| `vortex.decimal_byte_parts` | decimals split by bytes, the lower part empty | `core2025.05.0` | yes, for every decimal chunk whose values fit in 64 bits | selective |
 | `vortex.zstd` | zstd frames | `core2025.06.0` | yes, one frame per block | selective, by frame |
 | `vortex.pco` | Pcodec: entropy-coded bins after a delta or a divisor | `core2025.06.0` | yes, under the size-first profile and a hint, for numbers of 16 bits and more | gather |
 | `vortex.zstd_buffers` | each buffer of another array compressed separately | draft `zstd2026.02.0` | no | gather |

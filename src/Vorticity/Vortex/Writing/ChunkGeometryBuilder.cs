@@ -141,7 +141,7 @@ internal sealed class ChunkGeometryBuilder : IDisposable
 
         ArrayBlobReader.LoadLayout(_nodes, geometry.Tree.Span, Resolved(encodings));
         ArrayNode root = _nodes.Root;
-        if (!_planner.TryPlan(in root, GranulePlans.WidthOf(dtype), rows, 0, granuleRows, layout, geometry, granuleRows))
+        if (!_planner.TryPlan(in root, ValueShape.Of(dtype), rows, 0, granuleRows, layout, geometry, granuleRows))
         {
             return regionLength;
         }

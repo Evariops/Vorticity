@@ -71,7 +71,7 @@ internal sealed partial class DatasetScanSource : IPathsCapability
         // object takes its turn with no read, so that the rows come in the walk's order. A failure calls off the reads still
         // on their way, and awaits them.
         Ahead<(PositionedObject Held, IReadOnlyList<ColumnSummary>? Summaries), Indexes.PathCounts?> reading =
-            new(DatasetScanBuilder.KeysAhead, "dataset.read_ahead", cancellationToken);
+            new(SmallReads.Of(_dataset), "dataset.read_ahead", cancellationToken);
         await using (reading.ConfigureAwait(false))
         {
             await foreach (PositionedObject held in _version.WalkAsync(pruner, 0, long.MaxValue, null, cancellationToken).ConfigureAwait(false))
@@ -160,7 +160,7 @@ internal sealed partial class DatasetScanSource : IPathsCapability
         // whose paths are then not read, as a rollup at a time read them.
         RollupEntry[] rollups = await _version.RollupsAsync(cancellationToken).ConfigureAwait(false);
         List<RollupEntry> pending = [];
-        Ahead<RollupEntry, Indexes.PathCounts?> reading = new(DatasetScanBuilder.KeysAhead, "dataset.read_ahead", cancellationToken);
+        Ahead<RollupEntry, Indexes.PathCounts?> reading = new(SmallReads.Of(_dataset), "dataset.read_ahead", cancellationToken);
         await using (reading.ConfigureAwait(false))
         {
             int next = 0;

@@ -14,7 +14,8 @@ namespace Vorticity.Indexes;
 /// <para>
 /// Each encoding says where a range of its rows lies by its geometry: a packing's rows lie in blocks of 1 024, each
 /// <c>128 × w</c> bytes; a plain column's rows <c>width</c> bytes each; a frame of reference, a zigzag, an extension, a
-/// decimal's or a timestamp's parts, the left and right parts of ALP-RD hold their rows in their children; a dictionary's
+/// decimal's or a timestamp's parts, the left and right parts of ALP-RD hold their rows in their children; a list of a fixed
+/// size holds each row's elements side by side in its child, and booleans a bit a row; a dictionary's
 /// codes hold the rows, and its values are read whole, as every row may name any of them; FSST's compressed bytes lie
 /// between the starts its marks give, and its lengths and offsets are columns of integers of their own. Patches,
 /// validities, symbol tables, a constant's value are small and read whole. A variant's parts, its metadata and values and
@@ -79,15 +80,15 @@ internal sealed class GranuleBytes
 
     /// <summary>
     /// Plans the read of rows <c>[start, start + count)</c> of a chunk of <paramref name="rows"/> rows whose tree
-    /// <paramref name="root"/> was loaded over its region, its values <paramref name="width"/> bytes each where they are
-    /// numbers; false when an encoding's geometry is not known, and the chunk is read whole.
+    /// <paramref name="root"/> was loaded over its region, its values of the shape <paramref name="values"/>; false when an
+    /// encoding's geometry is not known, and the chunk is read whole.
     /// </summary>
     internal bool TryPlan(
-        in ArrayNode root, int width, int rows, int start, int count, (long Start, long Length)[] layout, ChunkGeometry geometry,
+        in ArrayNode root, ValueShape values, int rows, int start, int count, (long Start, long Length)[] layout, ChunkGeometry geometry,
         int granuleRows)
     {
         Begin(layout, geometry, granuleRows);
-        if (!Range(in root, width, rows, start, count))
+        if (!Range(in root, values, rows, start, count))
         {
             return false;
         }
@@ -99,10 +100,10 @@ internal sealed class GranuleBytes
     /// <summary>
     /// Plans the read of the rows <paramref name="wanted"/>, ascending, as a decode of each cluster of them reads it: rows
     /// closer than <paramref name="gap"/> one range, from the first to the last; false as <see cref="TryPlan(in ArrayNode,
-    /// int, int, int, int, ValueTuple{long, long}[], ChunkGeometry, int)"/> is.
+    /// ValueShape, int, int, int, ValueTuple{long, long}[], ChunkGeometry, int)"/> is.
     /// </summary>
     internal bool TryPlan(
-        in ArrayNode root, int width, int rows, ReadOnlySpan<int> wanted, int gap, (long Start, long Length)[] layout,
+        in ArrayNode root, ValueShape values, int rows, ReadOnlySpan<int> wanted, int gap, (long Start, long Length)[] layout,
         ChunkGeometry geometry, int granuleRows)
     {
         Begin(layout, geometry, granuleRows);
@@ -119,7 +120,7 @@ internal sealed class GranuleBytes
                 continue;
             }
 
-            if (!Range(in root, width, rows, wanted[first], wanted[i - 1] + 1 - wanted[first]))
+            if (!Range(in root, values, rows, wanted[first], wanted[i - 1] + 1 - wanted[first]))
             {
                 return false;
             }
@@ -129,6 +130,21 @@ internal sealed class GranuleBytes
 
         Merge();
         return true;
+    }
+
+    /// <summary>
+    /// What reading the ranges planned last weighs in bytes: theirs, and between one and the next the bytes that lie there,
+    /// which their store reads across, or <paramref name="requestBytes"/>, what a request to it is worth, where that is less.
+    /// </summary>
+    internal long Weight(long requestBytes)
+    {
+        long weight = Bytes;
+        for (int i = 1; i < _ranges.Count; i++)
+        {
+            weight += Math.Min(_ranges[i].Start - _ranges[i - 1].End, requestBytes);
+        }
+
+        return weight;
     }
 
     private void Begin((long Start, long Length)[] layout, ChunkGeometry geometry, int granuleRows)
@@ -141,11 +157,12 @@ internal sealed class GranuleBytes
         Bytes = 0;
     }
 
-    private bool Range(in ArrayNode root, int width, int rows, int start, int count) =>
-        count > 0 && start >= 0 && (long)start + count <= rows && Walk(in root, width, rows, start, count);
+    private bool Range(in ArrayNode root, ValueShape values, int rows, int start, int count) =>
+        count > 0 && start >= 0 && (long)start + count <= rows && Walk(in root, values, rows, start, count);
 
-    private bool Walk(in ArrayNode node, int width, int length, int start, int count)
+    private bool Walk(in ArrayNode node, ValueShape values, int length, int start, int count)
     {
+        int width = values.Width;
         switch (node.Encoding)
         {
             case ArrayEncodingId.FastLanesBitPacked:
@@ -174,7 +191,7 @@ internal sealed class GranuleBytes
 
                 WholeBuffers(in node);
                 ArrayNode encoded = node.GetChild(0);
-                return Walk(in encoded, width, length, start, count);
+                return Walk(in encoded, values, length, start, count);
 
             case ArrayEncodingId.Extension:
                 if (node.ChildCount != 1)
@@ -183,7 +200,7 @@ internal sealed class GranuleBytes
                 }
 
                 ArrayNode storage = node.GetChild(0);
-                return Walk(in storage, width, length, start, count);
+                return Walk(in storage, values, length, start, count);
 
             case ArrayEncodingId.Alp:
             {
@@ -194,7 +211,7 @@ internal sealed class GranuleBytes
 
                 ArrayNode integers = node.GetChild(0);
                 WholeChildren(in node, 1);
-                return Walk(in integers, width, length, start, count);
+                return Walk(in integers, values, length, start, count);
             }
 
             case ArrayEncodingId.AlpRd:
@@ -211,8 +228,8 @@ internal sealed class GranuleBytes
                 ArrayNode left = node.GetChild(0);
                 ArrayNode right = node.GetChild(1);
                 WholeChildren(in node, 2);
-                return Walk(in left, metadata.LeftPartsPType.ByteWidth(), length, start, count)
-                    && Walk(in right, width, length, start, count);
+                return Walk(in left, new ValueShape(metadata.LeftPartsPType.ByteWidth()), length, start, count)
+                    && Walk(in right, values, length, start, count);
             }
 
             case ArrayEncodingId.Primitive:
@@ -243,13 +260,43 @@ internal sealed class GranuleBytes
                 for (int c = 0; c < node.ChildCount; c++)
                 {
                     ArrayNode part = node.GetChild(c);
-                    if (!Walk(in part, 0, length, start, count))
+                    if (!Walk(in part, default, length, start, count))
                     {
                         return false;
                     }
                 }
 
                 return true;
+            }
+
+            case ArrayEncodingId.Bool:
+            {
+                if (node.BufferCount != 1)
+                {
+                    return false;
+                }
+
+                // A bit a row, from the array's first; validity, whole.
+                long bit = (long)BoolMetadata.Read(node.Metadata).Offset + start;
+                Buffer(in node, 0, bit >> 3, (bit + count + 7) >> 3);
+                WholeChildren(in node, 0);
+                return true;
+            }
+
+            case ArrayEncodingId.FixedSizeList:
+            {
+                // As many elements a row as the list is long, side by side; validity, whole.
+                if (node.ChildCount is not (1 or 2) || values.List.IsDefault)
+                {
+                    return false;
+                }
+
+                uint size = values.List.FixedSize;
+                ArrayNode elements = node.GetChild(0);
+                WholeChildren(in node, 1);
+                return size == 0
+                    || ((long)length * size <= int.MaxValue
+                        && Walk(in elements, ValueShape.Of(values.List.ElementType), length * (int)size, start * (int)size, count * (int)size));
             }
 
             case ArrayEncodingId.RunEnd:
@@ -265,9 +312,9 @@ internal sealed class GranuleBytes
 
                 DictMetadata metadata = DictMetadata.Read(node.Metadata);
                 ArrayNode codes = node.GetChild(0);
-                ArrayNode values = node.GetChild(1);
-                Whole(in values);
-                return Walk(in codes, metadata.CodesPType.ByteWidth(), length, start, count);
+                ArrayNode entries = node.GetChild(1);
+                Whole(in entries);
+                return Walk(in codes, new ValueShape(metadata.CodesPType.ByteWidth()), length, start, count);
             }
 
             case ArrayEncodingId.DecimalByteParts:
@@ -279,7 +326,7 @@ internal sealed class GranuleBytes
 
                 DecimalBytePartsMetadata metadata = DecimalBytePartsMetadata.Read(node.Metadata);
                 ArrayNode part = node.GetChild(0);
-                return Walk(in part, metadata.ZerothChildPType.ByteWidth(), length, start, count);
+                return Walk(in part, new ValueShape(metadata.ZerothChildPType.ByteWidth()), length, start, count);
             }
 
             case ArrayEncodingId.DateTimeParts:
@@ -293,9 +340,9 @@ internal sealed class GranuleBytes
                 ArrayNode days = node.GetChild(0);
                 ArrayNode seconds = node.GetChild(1);
                 ArrayNode subseconds = node.GetChild(2);
-                return Walk(in days, metadata.DaysPType.ByteWidth(), length, start, count)
-                    && Walk(in seconds, metadata.SecondsPType.ByteWidth(), length, start, count)
-                    && Walk(in subseconds, metadata.SubsecondsPType.ByteWidth(), length, start, count);
+                return Walk(in days, new ValueShape(metadata.DaysPType.ByteWidth()), length, start, count)
+                    && Walk(in seconds, new ValueShape(metadata.SecondsPType.ByteWidth()), length, start, count)
+                    && Walk(in subseconds, new ValueShape(metadata.SubsecondsPType.ByteWidth()), length, start, count);
             }
 
             case ArrayEncodingId.Fsst:
@@ -318,8 +365,8 @@ internal sealed class GranuleBytes
                 ArrayNode lengths = node.GetChild(0);
                 ArrayNode offsets = node.GetChild(1);
                 WholeChildren(in node, 2);
-                return Walk(in lengths, metadata.UncompressedLengthsPType.ByteWidth(), length, start, count)
-                    && Walk(in offsets, metadata.CodesOffsetsPType.ByteWidth(), length + 1, start, count + 1);
+                return Walk(in lengths, new ValueShape(metadata.UncompressedLengthsPType.ByteWidth()), length, start, count)
+                    && Walk(in offsets, new ValueShape(metadata.CodesOffsetsPType.ByteWidth()), length + 1, start, count + 1);
             }
 
             case ArrayEncodingId.Zstd:
@@ -487,4 +534,19 @@ internal sealed class GranuleBytes
 
         Bytes = bytes;
     }
+}
+
+/// <summary>What a column's values are, as far as the place of a row's bytes depends on it.</summary>
+/// <param name="Width">The bytes of a value, a number or the storage of one; 0 for another type.</param>
+/// <param name="List">The type of a list of a fixed size, whose size its encoding does not say; the default for another type.</param>
+internal readonly record struct ValueShape(int Width, DType List = default)
+{
+    /// <summary>The shape of the values of <paramref name="type"/>, an extension's its storage's.</summary>
+    internal static ValueShape Of(DType type) => type.Kind switch
+    {
+        DTypeKind.Primitive => new ValueShape(type.PType.ByteWidth()),
+        DTypeKind.Extension => Of(type.StorageType),
+        DTypeKind.FixedSizeList => new ValueShape(0, type),
+        _ => default,
+    };
 }

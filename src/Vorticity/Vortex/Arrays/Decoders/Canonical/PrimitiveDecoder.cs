@@ -85,21 +85,8 @@ internal sealed class PrimitiveDecoder : ArrayDecoder
         CanonicalSupport.RequireExactBuffer(values, length, width, Id + " values");
         Validity validity = context.DecodeValiditySelected(in node, 0, dtype.Nullability, length, wanted);
 
-        int count = wanted.Length;
-        VortexBuffer gathered = VortexBuffer.Empty;
-        if (count != 0)
-        {
-            gathered = CanonicalSupport.AllocateUninitialized(
-                context, ArrayDecodeContext.CheckedMultiply(count, width, Id + " selected values"), width,
-                out Span<byte> destination);
-            if (RowKernels.Gather(
-                    MemoryMarshal.AsBytes(wanted), PType.I32, values.Span, width, length, destination, count) >= 0)
-            {
-                throw new VortexFormatException($"{Id} was asked for a row past its {length}.");
-            }
-        }
-
-        return context.Canonical.AddPrimitive(dtype, count, validity, ptype, gathered);
+        VortexBuffer gathered = CanonicalSupport.GatherFixed(context, values, width, length, wanted, Id);
+        return context.Canonical.AddPrimitive(dtype, wanted.Length, validity, ptype, gathered);
     }
 
     /// <summary>A window onto the values buffer: no byte moves, whatever the range.</summary>

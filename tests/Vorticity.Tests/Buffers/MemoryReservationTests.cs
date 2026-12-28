@@ -5,6 +5,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using Vorticity.Buffers;
 using Xunit;
 
 namespace Vorticity.Tests.Buffers;
@@ -150,7 +151,93 @@ public sealed class MemoryReservationTests
         Assert.Equal(0, budget.ReservedBytes);
     }
 
-    /// <summary>A hundred reservations wait with no thread of theirs, and are all served in their turn.</summary>
+    /// <summary>
+    /// A reservation that comes while another, of a budget that holds nothing, is being refused by the budget above sees the
+    /// bytes it asked for held, and waits for their release: refused, they wake it, and it is told no as nothing holds the
+    /// memory. They did not, and it waited for good: a compaction beside another that ended at its first block.
+    /// </summary>
+    [Fact]
+    public async Task AReservationThatWaitedOnOneRefusedIsToldNo()
+    {
+        // More than any process has, of a budget that would hold one such reservation, and not two.
+        const long Bytes = 1L << 60;
+        QueryMemoryBudget budget = new QueryMemoryBudget(Bytes + (Bytes / 2), new QueryMemoryBudget(1, process: null));
+        Task<MemoryGrant?>? waiting = null;
+
+        // The memory kept is asked for room while the first reservation is counted under the budget and not refused yet.
+        AskedForMemory during = new AskedForMemory(() => waiting = budget.ReserveAsync(Bytes, Ct).AsTask());
+        HeldMemory.Register(during);
+        try
+        {
+            Assert.False(budget.TryReserve(Bytes));
+        }
+        finally
+        {
+            HeldMemory.Unregister(during);
+        }
+
+        Assert.NotNull(waiting);
+        Assert.Null(await waiting.WaitAsync(TimeSpan.FromSeconds(10), Ct));
+        Assert.Equal(0, budget.ReservedBytes);
+    }
+
+    /// <summary>Memory kept that runs <paramref name="asked"/> once, when the thread that made it is the first to ask for room.</summary>
+    private sealed class AskedForMemory(Action asked) : IHeldMemory
+    {
+        private readonly int _thread = Environment.CurrentManagedThreadId;
+        private bool _ran;
+
+        public string Holder => "test";
+
+        public long HeldBytes => 0;
+
+        public long GiveBack(KeptKind kind, long bytes)
+        {
+            if (Environment.CurrentManagedThreadId == _thread && !_ran)
+            {
+                _ran = true;
+                asked();
+
+                // Said to be all that was asked for, so that what other tests keep is left to them.
+                return bytes;
+            }
+
+            return 0;
+        }
+
+        public long LetGoUnused(bool collection) => 0;
+    }
+
+    /// <summary>
+    /// Reservations that come, wait and release on every core are all answered: a turn asked for as the one before it ended
+    /// was not run, and the last release woke no one.
+    /// </summary>
+    [Fact]
+    public async Task NoReleaseIsMissedByTheReservationsThatWait()
+    {
+        QueryMemoryBudget budget = Budget(Mib);
+        Task[] workers = new Task[Math.Max(4, Environment.ProcessorCount)];
+        for (int w = 0; w < workers.Length; w++)
+        {
+            workers[w] = Task.Run(
+                async () =>
+                {
+                    for (int i = 0; i < 20_000; i++)
+                    {
+                        (await budget.ReserveAsync(3 * Mib / 4, Ct))?.Release();
+                    }
+                },
+                Ct);
+        }
+
+        await Task.WhenAll(workers).WaitAsync(TimeSpan.FromSeconds(60), Ct);
+        Assert.Equal(0, budget.ReservedBytes);
+    }
+
+    /// <summary>
+    /// A hundred reservations wait with no thread of theirs, and are all served in their turn. The threads counted are the
+    /// process's, to which the tests that run beside add a few: a thread a reservation would add a hundred.
+    /// </summary>
     [Fact]
     public async Task AHundredReservationsWaitOnNoThreadAndAreAllServed()
     {
@@ -164,7 +251,7 @@ public sealed class MemoryReservationTests
         }
 
         Assert.All(waiting, task => Assert.False(task.IsCompleted));
-        Assert.InRange(System.Diagnostics.Process.GetCurrentProcess().Threads.Count, 0, threads + 4);
+        Assert.InRange(System.Diagnostics.Process.GetCurrentProcess().Threads.Count, 0, threads + 50);
         budget.Release(Mib);
         MemoryGrant?[] grants = await Task.WhenAll(waiting).WaitAsync(TimeSpan.FromSeconds(10), Ct);
         Assert.Equal(100L * (8L << 10), budget.ReservedBytes);

@@ -178,6 +178,25 @@ internal abstract class ArrayDecoder
     public virtual bool SelectsByRow => SelectsWithoutFullDecode;
 
     /// <summary>
+    /// The child that alone says which rows of <paramref name="node"/> hold a value, a bit a row, its last when the node has
+    /// one: what a reader of the presence reads in place of the values (<see cref="ArrayDecodeContext.ReadsPresence"/>); -1
+    /// for an encoding that keeps it elsewhere, or does not say.
+    /// </summary>
+    /// <param name="node">The node.</param>
+    /// <param name="dtype">The DType it decodes to.</param>
+    /// <param name="length">Its rows.</param>
+    public virtual int ValidityChildOf(in ArrayNode node, DType dtype, int length) => -1;
+
+    /// <summary>
+    /// Whether the encoding hands a reader of <paramref name="node"/>'s presence which rows hold a value without decoding
+    /// their values: by its validity child, or by its children's when it lays another array's rows out.
+    /// </summary>
+    /// <param name="node">The node.</param>
+    /// <param name="dtype">The DType it decodes to.</param>
+    /// <param name="length">Its rows.</param>
+    public virtual bool ReadsPresence(in ArrayNode node, DType dtype, int length) => ValidityChildOf(in node, dtype, length) >= 0;
+
+    /// <summary>
     /// Whether <see cref="TryEvaluate"/> is overridden, i.e. whether this encoding can answer a
     /// predicate without materializing the whole node.
     /// </summary>

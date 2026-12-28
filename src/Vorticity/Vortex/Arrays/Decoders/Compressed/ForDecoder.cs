@@ -25,6 +25,9 @@ internal sealed class ForDecoder : ArrayDecoder
     public override ArrayEncodingId EncodingId => ArrayEncodingId.FastLanesFor;
 
     /// <inheritdoc/>
+    public override bool ReadsPresence(in ArrayNode node, DType dtype, int length) => true;
+
+    /// <inheritdoc/>
     public override bool SelectsWithoutFullDecode => true;
 
     /// <inheritdoc/>
@@ -102,6 +105,13 @@ internal sealed class ForDecoder : ArrayDecoder
         ArrayDecodeContext context, in ArrayNode node, DType dtype, int length,
         ReadOnlySpan<int> wanted, bool selective, int start, int count)
     {
+        if (!selective && context.ReadsPresence)
+        {
+            // The reference moves the values, never which rows hold one: the child's rows.
+            context.ReadPresenceInNext();
+            return context.DecodeChildRange(in node, 0, dtype, length, start, count);
+        }
+
         ulong referenceBits = Reference(context, in node, dtype, out PType ptype);
         int width = ptype.ByteWidth();
 

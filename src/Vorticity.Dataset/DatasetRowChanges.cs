@@ -155,13 +155,21 @@ internal static class DatasetRowChanges
             {
                 SummaryPruner? pruner = filter is null ? null : new SummaryPruner(filter);
                 List<PositionedObject> touched = [];
-                await foreach (PositionedObject held in version
-                    .WalkAsync(pruner, 0, long.MaxValue, null, cancellationToken).ConfigureAwait(false))
+
+                // The objects a read of the filter would open: judged by their keys and by where the values it asks lie too, which
+                // tell of an identifier what no bound does. An expiry takes objects by their bounds alone, and reads nothing.
+                DatasetScanBuilder? finds = filter is null || whole
+                    ? null
+                    : new DatasetScanBuilder(dataset, version).Where(filter).Project(changed is null ? FieldMask.Empty : FieldMask.All);
+                await foreach (PositionedObject held in (finds is null
+                    ? version.WalkAsync(pruner, 0, long.MaxValue, null, cancellationToken)
+                    : finds.MayHoldAsync(cancellationToken)).ConfigureAwait(false))
                 {
                     touched.Add(held);
                 }
 
-                Change[] changes = await ChangesAsync(dataset, version, touched, pruner, filter, changed, whole, doublings, cancellationToken).ConfigureAwait(false);
+                Change[] changes = await ChangesAsync(dataset, version, touched, pruner, filter, finds, changed, whole, doublings, cancellationToken)
+                    .ConfigureAwait(false);
                 for (int o = 0; o < touched.Count; o++)
                 {
                     PositionedObject held = touched[o];
@@ -292,8 +300,11 @@ internal static class DatasetRowChanges
     /// selected too. So does an object whose partition the filter covers whole, every value its column takes there
     /// selected: the days before an instant under a partition by day, whatever the object holds. The others are read,
     /// marked or rewritten (<see cref="RewriteAsync"/>): one after another when a sink takes their rows, in the order it
-    /// writes them; otherwise side by side, as many at once as the session's lanes and the jobs' memory admit, a lane
-    /// reckoned at an object's bytes held while it is rewritten, where a delete over eight objects rewrote them one by one.
+    /// writes them, their matching rows counted side by side ahead of it; otherwise side by side. Either way as many at once
+    /// as the session's lanes and the jobs' memory admit, a lane reckoned at an object's bytes held while it is rewritten,
+    /// where a delete over eight objects rewrote them one by one.
+    /// The objects are opened ahead of their turn, as many at once as the session reads (<see cref="ObjectOpener"/>):
+    /// most of them hold no row of an identifier no index tells of, and cost their open.
     /// </summary>
     private static async ValueTask<Change[]> ChangesAsync(
         VortexDataset dataset,
@@ -301,6 +312,7 @@ internal static class DatasetRowChanges
         List<PositionedObject> touched,
         SummaryPruner? pruner,
         VortexExpr? filter,
+        DatasetScanBuilder? finds,
         ChangedRows? changed,
         bool whole,
         int doublings,
@@ -325,11 +337,11 @@ internal static class DatasetRowChanges
             }
         }
 
-        if (changed is not null || read.Count <= 1)
+        if (read.Count <= 1)
         {
             foreach (int o in read)
             {
-                changes[o] = await RewriteAsync(dataset, version, touched[o], filter, changed, doublings, cancellationToken).ConfigureAwait(false);
+                changes[o] = await RewriteAsync(dataset, version, touched[o], null, filter, finds, changed, null, doublings, cancellationToken).ConfigureAwait(false);
             }
 
             return changes;
@@ -338,54 +350,144 @@ internal static class DatasetRowChanges
         // A lane holds the object it rewrites, at most as much as the store takes in one request, a window of its rows
         // decoded besides; the first is admitted whatever the budget grants.
         using Aggregating.QueryMemory memory = new Aggregating.QueryMemory(Vorticity.QueryMemoryBudget.JobsOf(dataset.Session));
+        List<PlannedOpen> order = new List<PlannedOpen>(read.Count);
         long largest = 0;
         foreach (int o in read)
         {
+            order.Add(new PlannedOpen(touched[o], Rows: true, Reads: false));
             largest = Math.Max(largest, touched[o].Entry.Bytes);
         }
 
         long perLane = Math.Min(largest, dataset.Options.StreamedObjectBytes) + Math.Min(largest, File.VortexReadOptions.DefaultVariantSliceBytes);
         memory.TryGrow(perLane);
-        int most = Math.Min(Math.Max(1, dataset.Session.Options.MaxDegreeOfParallelism), read.Count);
-        int admitted = 1;
-        while (admitted < most && memory.TryGrow(perLane))
+        ObjectOpener? opener = ObjectOpener.Start(dataset, version, memory, null, cancellationToken);
+        try
         {
-            admitted++;
+            opener?.Plan(order);
+            int most = Math.Min(Math.Max(1, dataset.Session.Options.MaxDegreeOfParallelism), read.Count);
+            int admitted = 1;
+            while (admitted < most && memory.TryGrow(perLane))
+            {
+                admitted++;
+            }
+
+            if (changed is not null)
+            {
+                await InOrderAsync(admitted).ConfigureAwait(false);
+                return changes;
+            }
+
+            // The caller and lanes of the session's free, as many as the memory admitted at most.
+            await Execution.Lanes.ForAsync(
+                dataset.Session.Lanes, read.Count, admitted,
+                async (i, token) =>
+                {
+                    int o = read[i];
+                    changes[o] = await RewriteAsync(dataset, version, touched[o], opener, filter, finds, null, null, doublings, token).ConfigureAwait(false);
+                },
+                cancellationToken).ConfigureAwait(false);
+            return changes;
+        }
+        finally
+        {
+            if (opener is not null)
+            {
+                await opener.DisposeAsync().ConfigureAwait(false);
+            }
         }
 
-        // The caller and lanes of the session's free, as many as the memory admitted at most.
-        await Execution.Lanes.ForAsync(
-            dataset.Session.Lanes, read.Count, admitted,
-            async (i, token) =>
+        // The objects whose rows a sink takes, in their order, their matching rows counted ahead, a lane each: most objects of
+        // a filter no index tells of hold none, and each was opened, counted and closed before the next one's turn.
+        async ValueTask InOrderAsync(int atOnce)
+        {
+            Ahead<int, long> counting = new Ahead<int, long>(atOnce, "dataset.update", cancellationToken);
+            await using (counting.ConfigureAwait(false))
             {
-                int o = read[i];
-                changes[o] = await RewriteAsync(dataset, version, touched[o], filter, null, doublings, token).ConfigureAwait(false);
-            },
-            cancellationToken).ConfigureAwait(false);
-        return changes;
+                for (int next = 0; next < read.Count || counting.Count > 0;)
+                {
+                    while (next < read.Count && counting.HasRoom)
+                    {
+                        PositionedObject held = touched[read[next]];
+                        counting.Begin(read[next++], new ValueTask<long>(MatchedAsync(held, counting.Token)));
+                    }
+
+                    (int o, long matched) = await counting.NextAsync().ConfigureAwait(false);
+                    changes[o] = matched == 0
+                        ? new Change(0, null, null)
+                        : await RewriteAsync(dataset, version, touched[o], null, filter, finds, changed, matched, doublings, cancellationToken).ConfigureAwait(false);
+                }
+            }
+        }
+
+        async Task<long> MatchedAsync(PositionedObject held, CancellationToken token)
+        {
+            long matched = 0;
+            ObjectLease lease = await RentAsync(version, held, opener, token).ConfigureAwait(false);
+            await using (lease.ConfigureAwait(false))
+            {
+                await Execution.Lanes.RunHeldAsync(
+                    dataset.Session.Lanes,
+                    async () => (matched, _, _) = await MatchedInAsync(version, held, lease.File, filter, finds, null, token).ConfigureAwait(false),
+                    token).ConfigureAwait(false);
+            }
+
+            return matched;
+        }
+    }
+
+    /// <summary>The object <paramref name="held"/>, opened ahead of its turn by <paramref name="opener"/> or here.</summary>
+    private static async ValueTask<ObjectLease> RentAsync(
+        DatasetSnapshot version, PositionedObject held, ObjectOpener? opener, CancellationToken cancellationToken)
+    {
+        Task<ObjectLease>? opened = opener?.TakeAsync(held.Entry);
+        return opened is not null
+            ? await opened.ConfigureAwait(false)
+            : await version.RentAsync(held.Entry, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The rows of an object the filter takes, with what tells them: the object's columns when they are not the version's, and
+    /// the blocks the indexes the walk read leave. Those <paramref name="known"/> says when they are counted already.
+    /// </summary>
+    private static async ValueTask<(long Matched, ObjectColumns? Columns, Granules? Granules)> MatchedInAsync(
+        DatasetSnapshot version, PositionedObject held, VortexFile file, VortexExpr? filter, DatasetScanBuilder? finds, long? known, CancellationToken cancellationToken)
+    {
+        ObjectColumns? columns = version.Schema.ColumnsOf(file.DType, held.Entry.Key);
+
+        // The blocks the indexes the walk read leave, of an object of the version's own columns, which they name by place.
+        Granules? granules = columns is null && finds?.GranulesOf(file, held.Entry) is { } blocks
+            ? new Granules(blocks, await finds.EveryChunkAsync(file, held, cancellationToken).ConfigureAwait(false))
+            : null;
+        long matched = known ?? (granules is null
+            ? await CountAsync(file, held, columns, filter, cancellationToken).ConfigureAwait(false)
+            : await CountInAsync(file, held, filter, granules, cancellationToken).ConfigureAwait(false));
+        return (matched, columns, granules);
     }
 
     /// <summary>
     /// Takes an object's matching rows: none when its count finds none; the whole object without a
     /// read when every live row matches and no sink wants them; the rows marked in its entry when
     /// marks are what the object can take; and otherwise one pass over its live rows that writes the
-    /// others into a new object. The matching rows go to the sink either way.
+    /// others into a new object. The matching rows go to the sink either way. Those <paramref name="known"/> says are not
+    /// counted again.
     /// </summary>
     private static async ValueTask<Change> RewriteAsync(
         VortexDataset dataset,
         DatasetSnapshot version,
         PositionedObject held,
+        ObjectOpener? opener,
         VortexExpr? filter,
+        DatasetScanBuilder? finds,
         ChangedRows? changed,
+        long? known,
         int doublings,
         CancellationToken cancellationToken)
     {
-        ObjectLease lease = await version.RentAsync(held.Entry, cancellationToken).ConfigureAwait(false);
+        ObjectLease lease = await RentAsync(version, held, opener, cancellationToken).ConfigureAwait(false);
         await using (lease.ConfigureAwait(false))
         {
             VortexFile file = lease.File;
-            ObjectColumns? columns = version.Schema.ColumnsOf(file.DType, held.Entry.Key);
-            long matched = await CountAsync(file, held, columns, filter, cancellationToken).ConfigureAwait(false);
+            (long matched, ObjectColumns? columns, Granules? granules) = await MatchedInAsync(version, held, file, filter, finds, known, cancellationToken).ConfigureAwait(false);
             if (matched == 0 || (matched == held.Entry.Rows && changed is null))
             {
                 return new Change(matched, null, null);
@@ -403,12 +505,12 @@ internal static class DatasetRowChanges
                     ? await dataset.ReadEveryCountsAsync(held.Entry, cancellationToken).ConfigureAwait(false)
                     : null;
                 (DeletionVector deletions, DeletedCounts? negatives) = await MarkAsync(
-                    file, held, columns, filter, fits ? changed : null, fits || changed is null ? counted : null, cancellationToken).ConfigureAwait(false);
+                    file, held, columns, filter, granules, fits ? changed : null, fits || changed is null ? counted : null, cancellationToken).ConfigureAwait(false);
                 if (fits || deletions.EncodedBytes <= dataset.Options.MarkedVectorBytesOf(held.Entry.Bytes))
                 {
                     if (!fits && changed is not null)
                     {
-                        (deletions, negatives) = await MarkAsync(file, held, columns, filter, changed, counted, cancellationToken).ConfigureAwait(false);
+                        (deletions, negatives) = await MarkAsync(file, held, columns, filter, granules, changed, counted, cancellationToken).ConfigureAwait(false);
                     }
 
                     if (deletions.Count - held.Entry.Deletions.Count != matched)
@@ -533,6 +635,7 @@ internal static class DatasetRowChanges
         PositionedObject held,
         ObjectColumns? columns,
         VortexExpr? filter,
+        Granules? granules,
         ChangedRows? changed,
         IReadOnlyList<(int Field, ColumnCounts Counts)>? counted,
         CancellationToken cancellationToken)
@@ -547,7 +650,7 @@ internal static class DatasetRowChanges
         DeletedCounts.Builder? negatives = counted is null ? null : new DeletedCounts.Builder(file.DType, counted, read);
         try
         {
-            await foreach (RecordBatch batch in MatchingAsync(file, columns, filter, whole: changed is not null, read, cancellationToken)
+            await foreach (RecordBatch batch in MatchingAsync(file, columns, filter, granules, whole: changed is not null, read, cancellationToken)
                 .WithCancellation(cancellationToken).ConfigureAwait(false))
             {
                 int count = batch.RowCount;
@@ -648,14 +751,15 @@ internal static class DatasetRowChanges
     /// batch selecting what the filter keeps, reshaped when it was written under another schema.
     /// With <paramref name="whole"/> every column is read, for a sink that writes the rows again;
     /// otherwise only what the filter needs, and of an object of the version's columns those
-    /// <paramref name="fields"/> names.
+    /// <paramref name="fields"/> names. Of an object of the version's columns, the blocks of <paramref name="granules"/>
+    /// are read alone, when there are some to leave.
     /// </summary>
     private static IAsyncEnumerable<RecordBatch> MatchingAsync(
-        VortexFile file, ObjectColumns? columns, VortexExpr? filter, bool whole, int[]? fields, CancellationToken cancellationToken)
+        VortexFile file, ObjectColumns? columns, VortexExpr? filter, Granules? granules, bool whole, int[]? fields, CancellationToken cancellationToken)
     {
         if (columns is null)
         {
-            ScanBuilder scan = file.ScanBuilder().WithCompaction(false).WithEncodings(false, false);
+            ScanBuilder scan = file.ScanBuilder().WithCompaction(false).WithEncodings(false, false).WithGranuleMask(granules?.Kept).WithGranules(granules?.Chunks);
             if (filter is not null)
             {
                 scan.Where(filter);
@@ -680,6 +784,9 @@ internal static class DatasetRowChanges
             ? System.Linq.AsyncEnumerable.Empty<RecordBatch>()
             : ObjectColumns.ReshapeAsync(adapted.ExecuteAsync(), read.Shape, read.Evaluated, 0, compact: false, cancellationToken);
     }
+
+    /// <summary>The blocks of an object its matching rows may lie in, and what its chunks are read by the granule by, when they are.</summary>
+    private sealed record Granules(Compute.BlockMask Kept, GranuleGeometry? Chunks);
 
     /// <summary>What a change did to one object: the rows it took, and the object rewritten without them or the entry marking them.</summary>
     private readonly record struct Change(long Taken, WrittenObject? Rewritten, ObjectEntry? Marked);
@@ -842,6 +949,17 @@ internal static class DatasetRowChanges
         return held.Entry.HasDeletions
             ? await counting.CountExcludingAsync(held.Entry.Deletions, cancellationToken).ConfigureAwait(false)
             : await counting.CountAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// <see cref="CountAsync"/> of an object of the version's columns whose matching rows lie in the blocks of
+    /// <paramref name="granules"/>: those alone are read, as the marks of the rows are found.
+    /// </summary>
+    private static async ValueTask<long> CountInAsync(
+        VortexFile file, PositionedObject held, VortexExpr? filter, Granules? granules, CancellationToken cancellationToken)
+    {
+        (DeletionVector deletions, _) = await MarkAsync(file, held, null, filter, granules, null, null, cancellationToken).ConfigureAwait(false);
+        return deletions.Count - held.Entry.Deletions.Count;
     }
 
     /// <summary>An object's live rows, whole and in order, as the version's columns.</summary>

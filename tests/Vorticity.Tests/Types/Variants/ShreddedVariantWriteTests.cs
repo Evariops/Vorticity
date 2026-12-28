@@ -39,7 +39,7 @@ public sealed partial class ShreddedVariantWriteTests
     public async Task ARandomShreddingReadsBackEveryDocument(int seed, int degree)
     {
         Random random = new Random(seed);
-        Doc[] rows = [.. Enumerable.Range(0, 3_000).Select(i => new Doc(i, Document(random), random.Next(10) == 0 ? null : Document(random)))];
+        Doc[] rows = [.. Enumerable.Range(0, 3_000).Select(i => new Doc(i, Document(random), random.Next(10) == 0 ? default(Variant?) : Document(random)))];
         Dictionary<string, VariantShredding> shredding = new()
         {
             [nameof(Doc.Attributes)] = Shredding(random),
@@ -77,7 +77,7 @@ public sealed partial class ShreddedVariantWriteTests
         while (drawn.Count < 3_000)
         {
             Variant attributes = Document(random);
-            Variant? extra = random.Next(10) == 0 ? null : Document(random);
+            Variant? extra = random.Next(10) == 0 ? default(Variant?) : Document(random);
             for (int run = 1 + random.Next(random.Next(4) == 0 ? 1 : 40); run > 0; run--)
             {
                 drawn.Add(new Doc(drawn.Count, attributes, random.Next(30) == 0 ? null : extra));
@@ -152,7 +152,7 @@ public sealed partial class ShreddedVariantWriteTests
     public async Task TwoColumnsShreddedAlikeReadBackEveryDocument(int seed, int degree)
     {
         Random random = new Random(seed);
-        Doc[] rows = [.. Enumerable.Range(0, 3_000).Select(i => new Doc(i, Document(random), random.Next(10) == 0 ? null : Document(random)))];
+        Doc[] rows = [.. Enumerable.Range(0, 3_000).Select(i => new Doc(i, Document(random), random.Next(10) == 0 ? default(Variant?) : Document(random)))];
         VariantShredding alike = Shredding(random);
         List<Doc> read = await RoundTripAsync(rows, new() { [nameof(Doc.Attributes)] = alike, [nameof(Doc.Extra)] = alike }, degree);
         Assert.Equal(rows.Length, read.Count);
@@ -229,7 +229,7 @@ public sealed partial class ShreddedVariantWriteTests
             return Variant.Object([.. top.Select(f => (f.Key, f.Value))]);
         }
 
-        Doc[] rows = [.. Enumerable.Range(0, 3_000).Select(i => new Doc(i, Document(), random.Next(10) == 0 ? null : Document()))];
+        Doc[] rows = [.. Enumerable.Range(0, 3_000).Select(i => new Doc(i, Document(), random.Next(10) == 0 ? default(Variant?) : Document()))];
         List<Doc> read = await RoundTripAsync(rows, new() { [nameof(Doc.Attributes)] = wide, [nameof(Doc.Extra)] = wide }, degree);
         Assert.Equal(rows.Length, read.Count);
         for (int i = 0; i < rows.Length; i++)
@@ -437,7 +437,7 @@ public sealed partial class ShreddedVariantWriteTests
         for (int seed = 1; seed <= 3; seed++)
         {
             Random random = new Random(seed);
-            Doc[] rows = [.. Enumerable.Range(0, 3_000).Select(i => new Doc(i, Document(random), random.Next(10) == 0 ? null : Document(random)))];
+            Doc[] rows = [.. Enumerable.Range(0, 3_000).Select(i => new Doc(i, Document(random), random.Next(10) == 0 ? default(Variant?) : Document(random)))];
             await PairAsync($"fuzz-{seed}", rows, new() { [nameof(Doc.Attributes)] = Shredding(random), [nameof(Doc.Extra)] = Shredding(random) }, 512);
         }
 
@@ -467,7 +467,7 @@ public sealed partial class ShreddedVariantWriteTests
     public async Task AChunkWrittenAColumnAtATimeIsTheBlobOfItsShreddingLaidOutWhole(int seed)
     {
         Random random = new Random(seed);
-        Doc[] rows = [.. Enumerable.Range(0, 3_000).Select(i => new Doc(i, Document(random), random.Next(10) == 0 ? null : Document(random)))];
+        Doc[] rows = [.. Enumerable.Range(0, 3_000).Select(i => new Doc(i, Document(random), random.Next(10) == 0 ? default(Variant?) : Document(random)))];
         await AssertSameBlobsAsync(rows, Shredding(random), Shredding(random));
     }
 
@@ -483,7 +483,7 @@ public sealed partial class ShreddedVariantWriteTests
             ("user", VariantShredding.Object(("id", VariantShredding.Primitive(VariantClass.Integer)))),
             ("tags", VariantShredding.List(VariantClass.String)));
         Doc[] none = [.. Enumerable.Range(0, 2_000).Select(i => new Doc(i, Variant.Object(("other", i)), null))];
-        Doc[] scalars = [.. Enumerable.Range(0, 2_000).Select(i => new Doc(i, Variant.From((long)i), i % 3 == 0 ? null : Variant.From("x")))];
+        Doc[] scalars = [.. Enumerable.Range(0, 2_000).Select(i => new Doc(i, Variant.From((long)i), i % 3 == 0 ? default(Variant?) : Variant.From("x")))];
         await AssertSameBlobsAsync(none, plan, plan);
         await AssertSameBlobsAsync(scalars, plan, plan);
     }
@@ -575,7 +575,7 @@ public sealed partial class ShreddedVariantWriteTests
                 : nested
                     ? Variant.Object(("route", "/r"), ("meta", Variant.Object((key, held), ("zone", "eu"))), ("tags", Variant.Array(Variant.From("a"))))
                     : Variant.Object(("route", "/r"), (key, held), ("tags", Variant.Array(Variant.From("a"))));
-            return new Doc(i, attributes, i % 3 == 1 ? null : attributes);
+            return new Doc(i, attributes, i % 3 == 1 ? default(Variant?) : attributes);
         })];
         return (plan, rows);
     }
@@ -589,7 +589,7 @@ public sealed partial class ShreddedVariantWriteTests
     public async Task ChunksEmittedApartWriteTheSameFileOnOneThreadAndOnFour()
     {
         Random random = new Random(23);
-        Doc[] rows = [.. Enumerable.Range(0, 30_000).Select(i => new Doc(i, Document(random), random.Next(3) == 0 ? null : Document(random)))];
+        Doc[] rows = [.. Enumerable.Range(0, 30_000).Select(i => new Doc(i, Document(random), random.Next(3) == 0 ? default(Variant?) : Document(random)))];
         Dictionary<string, VariantShredding> shredding = new() { [nameof(Doc.Attributes)] = Shredding(random), [nameof(Doc.Extra)] = Shredding(random) };
         string onePath = Path.Combine(Path.GetTempPath(), $"vorticity-ahead-{Guid.NewGuid():N}.vortex");
         string fourPath = Path.Combine(Path.GetTempPath(), $"vorticity-ahead-{Guid.NewGuid():N}.vortex");
@@ -637,7 +637,7 @@ public sealed partial class ShreddedVariantWriteTests
     public async Task ChunksWhoseChainBreaksAfterRowsGatheredThinWriteTheFileOfOneThread()
     {
         Random random = new Random(29);
-        Doc[] rows = [.. Enumerable.Range(0, 30_000).Select(i => new Doc(i, Document(random), random.Next(3) == 0 ? null : Document(random)))];
+        Doc[] rows = [.. Enumerable.Range(0, 30_000).Select(i => new Doc(i, Document(random), random.Next(3) == 0 ? default(Variant?) : Document(random)))];
         Dictionary<string, VariantShredding> shredding = new() { [nameof(Doc.Attributes)] = Shredding(random), [nameof(Doc.Extra)] = Shredding(random) };
         string onePath = Path.Combine(Path.GetTempPath(), $"vorticity-part-{Guid.NewGuid():N}.vortex");
         string fourPath = Path.Combine(Path.GetTempPath(), $"vorticity-part-{Guid.NewGuid():N}.vortex");
@@ -707,7 +707,7 @@ public sealed partial class ShreddedVariantWriteTests
     public async Task KeysWrittenInGroupsApartWriteTheFileOfOneThread(int degree)
     {
         Random random = new Random(31);
-        Doc[] rows = [.. Enumerable.Range(0, 20_000).Select(i => new Doc(i, Document(random), random.Next(3) == 0 ? null : Document(random)))];
+        Doc[] rows = [.. Enumerable.Range(0, 20_000).Select(i => new Doc(i, Document(random), random.Next(3) == 0 ? default(Variant?) : Document(random)))];
         Dictionary<string, VariantShredding> shredding = new() { [nameof(Doc.Attributes)] = Shredding(random), [nameof(Doc.Extra)] = Shredding(random) };
         string onePath = Path.Combine(Path.GetTempPath(), $"vorticity-keys-{Guid.NewGuid():N}.vortex");
         string manyPath = Path.Combine(Path.GetTempPath(), $"vorticity-keys-{Guid.NewGuid():N}.vortex");

@@ -74,11 +74,10 @@ internal sealed class PackedKeys<TKey> : GroupKeys
     // anew, three small arrays a key made.
     private Block<TKey> _keys = Buffers.Blocks.Rent<TKey>(16);
 
-    // The groups by open addressing, the slots a power of two at most half full: a slot's tag, zero
-    // for none, its top bit set and seven bits of the word below those of its home; and its group
-    // number, read only where the tags agree, as RawKeys finds its words.
-    private Block<byte> _tags = Buffers.Blocks.RentCleared<byte>(32);
-    private Block<int> _hashed = Buffers.Blocks.Rent<int>(32);
+    // The groups by open addressing, the slots a power of two at most half full: a slot's group plus one, zero
+    // for none, below the bits of the hash under its home's, a word compared only where those agree, as RawKeys
+    // finds its words. A tag and a group apart were two lines read a row past a cache.
+    private Block<uint> _words = Buffers.Blocks.RentCleared<uint>(32);
 
     // The table of groups, -1 for a tuple not met yet, none once the parts outgrow it: each part's
     // number in its own bits, from bit _shifts[p], _bits[p] of them.
@@ -283,137 +282,87 @@ internal sealed class PackedKeys<TKey> : GroupKeys
         }
     }
 
-    /// <summary>Each selected row's group by its tuple's word, a row whose word is the row before's taking its group.</summary>
+    /// <summary>
+    /// Each selected row's group by its tuple's word, a window of rows at a time: their words packed once, the groups at their
+    /// home slots read together, and the rows left looked up in their order (<see cref="WordSlots"/>).
+    /// </summary>
+    [SkipLocalsInit]
     private void HashedRows(int rows, ReadOnlySpan<ulong> selection, Block<int> rowGroups)
     {
-        TKey last = default;
-        int lastGroup = -1;
-        RowCursor cursor = new RowCursor(selection, 0, rows);
-        if (typeof(TKey) == typeof(ulong) && _parts.Length == 2)
-        {
-            Block<int> first = _ids[0];
-            Block<int> second = _ids[1];
-            if (selection.IsEmpty && Sse.IsSupported && _tags.Length >= PrefetchedSlots)
-            {
-                PairsAhead(first, second, rows, rowGroups);
-                return;
-            }
-
-            while (cursor.Next(out int row))
-            {
-                TKey key = Unsafe.BitCast<ulong, TKey>(((uint)first[row] | ((ulong)(uint)second[row] << 32)) * Odd);
-                if (lastGroup < 0 || !key.Equals(last))
-                {
-                    last = key;
-                    lastGroup = Lookup(key);
-                }
-
-                rowGroups[row] = lastGroup;
-            }
-
-            return;
-        }
-
+        Span<TKey> words = stackalloc TKey[WordSlots.Window];
+        Span<int> left = stackalloc int[WordSlots.Window];
         using Scratch<int> idScratch = new(_parts.Length, stackalloc int[StackParts]);
         Span<int> ids = idScratch.Span;
-        if (selection.IsEmpty && Sse.IsSupported && _tags.Length >= PrefetchedSlots)
+        for (int start = 0; start < rows; start += WordSlots.Window)
         {
-            using Scratch<int> nextScratch = new(_parts.Length, stackalloc int[StackParts]);
-            TuplesAhead(rows, ids, nextScratch.Span, rowGroups);
-            return;
-        }
-
-        while (cursor.Next(out int row))
-        {
-            for (int p = 0; p < _parts.Length; p++)
+            int end = Math.Min(rows, start + WordSlots.Window);
+            if (WordSlots.Sparse(selection, start, end))
             {
-                ids[p] = _ids[p][row];
-            }
-
-            TKey key = Pack(ids);
-            if (lastGroup < 0 || !key.Equals(last))
-            {
-                last = key;
-                lastGroup = Lookup(key);
-            }
-
-            rowGroups[row] = lastGroup;
-        }
-    }
-
-    /// <summary>The slots past which a pair's slot is prefetched ahead of its row: its tag and its group, past a core's private cache.</summary>
-    private const int PrefetchedSlots = 1 << 18;
-
-    /// <summary>
-    /// <see cref="HashedRows"/> of two parts, every row selected, the tag and the group of the slot of the row
-    /// <see cref="AggregationPlan.ReadAhead"/> rows on prefetched as each row is looked up, on x64.
-    /// </summary>
-    private unsafe void PairsAhead(Block<int> first, Block<int> second, int rows, Block<int> rowGroups)
-    {
-        TKey last = default;
-        int lastGroup = -1;
-        int ahead = AggregationPlan.ReadAhead;
-        for (int row = 0; row < rows; row++)
-        {
-            if (row + ahead < rows)
-            {
-                // The table's slots as they are now: a lookup that grows them leaves the next rows' prefetches stale, which
-                // costs nothing.
-                ulong next = ((uint)first[row + ahead] | ((ulong)(uint)second[row + ahead] << 32)) * Odd;
-                Block<byte> tags = _tags;
-                int slot = (int)(Hash(Unsafe.BitCast<ulong, TKey>(next)) >> Shift(tags.Length));
-                Sse.Prefetch0(Unsafe.AsPointer(ref tags[slot]));
-                Sse.Prefetch0(Unsafe.AsPointer(ref _hashed[slot]));
-            }
-
-            TKey key = Unsafe.BitCast<ulong, TKey>(((uint)first[row] | ((ulong)(uint)second[row] << 32)) * Odd);
-            if (lastGroup < 0 || !key.Equals(last))
-            {
-                last = key;
-                lastGroup = Lookup(key);
-            }
-
-            rowGroups[row] = lastGroup;
-        }
-    }
-
-    /// <summary>
-    /// <see cref="HashedRows"/> of three parts or more, every row selected, as <see cref="PairsAhead"/>: the tuple of the row
-    /// <see cref="AggregationPlan.ReadAhead"/> rows on packed too, its slot prefetched.
-    /// </summary>
-    private unsafe void TuplesAhead(int rows, Span<int> ids, Span<int> next, Block<int> rowGroups)
-    {
-        TKey last = default;
-        int lastGroup = -1;
-        int ahead = AggregationPlan.ReadAhead;
-        for (int row = 0; row < rows; row++)
-        {
-            if (row + ahead < rows)
-            {
-                for (int p = 0; p < _parts.Length; p++)
+                RowCursor selected = new RowCursor(selection, start, end);
+                while (selected.Next(out int row))
                 {
-                    next[p] = _ids[p][row + ahead];
+                    for (int p = 0; p < ids.Length; p++)
+                    {
+                        ids[p] = _ids[p][row];
+                    }
+
+                    rowGroups[row] = Lookup(Pack(ids));
                 }
 
-                Block<byte> tags = _tags;
-                int slot = (int)(Hash(Pack(next)) >> Shift(tags.Length));
-                Sse.Prefetch0(Unsafe.AsPointer(ref tags[slot]));
-                Sse.Prefetch0(Unsafe.AsPointer(ref _hashed[slot]));
+                continue;
             }
 
-            for (int p = 0; p < _parts.Length; p++)
+            Span<TKey> window = words[..(end - start)];
+            PackRows(start, window);
+            Span<int> groups = rowGroups.AsSpan(start, window.Length);
+            if (WordSlots.FindAtHome<TKey, WordHash>(_words, _keys, window, groups))
             {
-                ids[p] = _ids[p][row];
+                foreach (int i in left[..WordSlots.Left(groups, selection, start, left)])
+                {
+                    groups[i] = Lookup(window[i]);
+                }
             }
+        }
+    }
 
-            TKey key = Pack(ids);
-            if (lastGroup < 0 || !key.Equals(last))
+    /// <summary>The words of the rows from <paramref name="start"/>, as <see cref="Pack"/> packs each: two parts a word of 64 bits, a pair of parts at a time.</summary>
+    private void PackRows(int start, Span<TKey> words)
+    {
+        int stride = Unsafe.SizeOf<TKey>() / sizeof(ulong);
+        Span<ulong> halves = MemoryMarshal.Cast<TKey, ulong>(words);
+        for (int pair = 0; pair < stride; pair++)
+        {
+            int p = 2 * pair;
+            if (p >= _parts.Length)
             {
-                last = key;
-                lastGroup = Lookup(key);
+                for (int i = 0; i < words.Length; i++)
+                {
+                    halves[(i * stride) + pair] = 0;
+                }
+
+                continue;
             }
 
-            rowGroups[row] = lastGroup;
+            // The two numbers side by side; the word of two parts alone is mixed where it is packed.
+            ReadOnlySpan<int> first = _ids[p].AsSpan(start, words.Length);
+            ReadOnlySpan<int> second = p + 1 < _parts.Length ? _ids[p + 1].AsSpan(start, words.Length) : default;
+            ulong odd = stride == 1 ? Odd : 1;
+            ref ulong into = ref Unsafe.Add(ref MemoryMarshal.GetReference(halves), pair);
+            if (second.IsEmpty)
+            {
+                for (int i = 0; i < first.Length; i++)
+                {
+                    Unsafe.Add(ref into, (nint)i * stride) = (uint)first[i];
+                }
+            }
+            else
+            {
+                second = second[..first.Length];
+                for (int i = 0; i < first.Length; i++)
+                {
+                    Unsafe.Add(ref into, (nint)i * stride) = ((uint)first[i] | ((ulong)(uint)second[i] << 32)) * odd;
+                }
+            }
         }
     }
 
@@ -695,12 +644,10 @@ internal sealed class PackedKeys<TKey> : GroupKeys
         }
 
         _account.Return(_keys);
-        _account.Return(_tags);
-        _account.Return(_hashed);
+        _account.Return(_words);
         _account.Return(_table);
         _keys = default;
-        _tags = default;
-        _hashed = default;
+        _words = default;
         _table = default;
         for (int p = 0; p < _ids.Length; p++)
         {
@@ -721,8 +668,8 @@ internal sealed class PackedKeys<TKey> : GroupKeys
     {
         get
         {
-            long bytes = ((long)_keys.Length * Unsafe.SizeOf<TKey>()) + _tags.Length
-                + ((long)(_hashed.Length + _table.Length + _slots.Length + _partIds.Length + _renumbered.Length + _held.Length + _placeOf.Length) * sizeof(int));
+            long bytes = ((long)_keys.Length * Unsafe.SizeOf<TKey>())
+                + ((long)(_words.Length + _table.Length + _slots.Length + _partIds.Length + _renumbered.Length + _held.Length + _placeOf.Length) * sizeof(int));
             foreach (GroupKeys part in _parts)
             {
                 bytes += part.Footprint;
@@ -792,7 +739,7 @@ internal sealed class PackedKeys<TKey> : GroupKeys
         }
 
         Count = groups.Length;
-        Rehash(_hashed.Length);
+        Rehash(_words.Length);
         if (!_table.IsDefault)
         {
             Rebuild();
@@ -1023,7 +970,7 @@ internal sealed class PackedKeys<TKey> : GroupKeys
     internal override long GrowthFor(int more)
     {
         long bytes = TableGrowth.Of(Count, more, _keys.Length, _keys.Length, Unsafe.SizeOf<TKey>())
-            + TableGrowth.Of(Count, more, _tags.Length, _tags.Length / 2, sizeof(byte) + sizeof(int));
+            + TableGrowth.Of(Count, more, _words.Length, _words.Length / 2, sizeof(uint));
         foreach (GroupKeys part in _parts)
         {
             bytes += part.GrowthFor(more);
@@ -1040,7 +987,7 @@ internal sealed class PackedKeys<TKey> : GroupKeys
         }
 
         int slots = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(32, groups * 2));
-        if (_hashed.Length < slots)
+        if (_words.Length < slots)
         {
             Rehash(slots);
         }
@@ -1055,7 +1002,7 @@ internal sealed class PackedKeys<TKey> : GroupKeys
         }
 
         int slots = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(32, groups * 2));
-        if (_hashed.Length < slots)
+        if (_words.Length < slots)
         {
             Rehash(slots);
         }
@@ -1163,6 +1110,30 @@ internal sealed class PackedKeys<TKey> : GroupKeys
     internal override int CompareKeys(int a, int b, int component) =>
         _parts[component].CompareKeys(Id(_keys[a], component), Id(_keys[b], component), 0);
 
+    /// <summary>The column's index's, a run of the groups' numbers there at a time.</summary>
+    internal override bool TryOrderKeys(ReadOnlySpan<int> groups, int component, Span<ulong> into, out bool nulls)
+    {
+        nulls = false;
+        Span<int> ids = stackalloc int[256];
+        for (int start = 0; start < groups.Length; start += ids.Length)
+        {
+            ReadOnlySpan<int> run = groups.Slice(start, Math.Min(ids.Length, groups.Length - start));
+            for (int i = 0; i < run.Length; i++)
+            {
+                ids[i] = Id(_keys[run[i]], component);
+            }
+
+            if (!_parts[component].TryOrderKeys(ids[..run.Length], 0, into.Slice(start, run.Length), out bool some))
+            {
+                return false;
+            }
+
+            nulls |= some;
+        }
+
+        return true;
+    }
+
     internal override bool Texts(int component) => _parts[component].Texts(0);
 
     internal override ReadOnlySpan<byte> TextOf(int group, int component, Span<byte> buffer) =>
@@ -1171,32 +1142,32 @@ internal sealed class PackedKeys<TKey> : GroupKeys
     /// <summary>The group of a word, added when it is new.</summary>
     private int Lookup(TKey key)
     {
-        // The tags first, as RawKeys: a new tuple finds its free slot without reading a group number
-        // or a word, where it read the word of each group its chain passed.
-        Block<byte> tags = _tags;
-        int mask = tags.Length - 1;
-        int shift = Shift(tags.Length);
-        ulong hash = Hash(key);
-        int slot = (int)(hash >> shift);
-        byte tag = Tag(hash, shift);
+        // A slot's hash bits first, as RawKeys: a new tuple finds its free slot without reading a word, where it read the
+        // word of each group its chain passed.
+        Block<uint> slots = _words;
+        int bits = BitOperations.Log2((uint)slots.Length);
+        uint mask = (uint)slots.Length - 1;
+        uint top = (uint)(Hash(key) >> 32);
+        uint at = top >> (32 - bits);
+        uint tagged = top << bits;
         while (true)
         {
-            byte seen = tags[slot];
+            uint seen = slots[at];
             if (seen == 0)
             {
                 break;
             }
 
-            if (seen == tag)
+            if ((seen & ~mask) == tagged)
             {
-                int group = _hashed[slot];
+                int group = (int)(seen & mask) - 1;
                 if (_keys[group].Equals(key))
                 {
                     return group;
                 }
             }
 
-            slot = (slot + 1) & mask;
+            at = (at + 1) & mask;
         }
 
         if (Count == _keys.Length)
@@ -1206,11 +1177,10 @@ internal sealed class PackedKeys<TKey> : GroupKeys
 
         int added = Count++;
         _keys[added] = key;
-        tags[slot] = tag;
-        _hashed[slot] = added;
-        if (Count * 2 > tags.Length)
+        slots[at] = tagged | (uint)Count;
+        if (Count * 2 > slots.Length)
         {
-            Rehash(Doubled(tags.Length));
+            Rehash(Doubled(slots.Length));
         }
 
         return added;
@@ -1219,37 +1189,32 @@ internal sealed class PackedKeys<TKey> : GroupKeys
     /// <summary>The slots at <paramref name="length"/>, every group placed again from its word.</summary>
     private void Rehash(int length)
     {
-        Block<byte> tags = _tags;
-        Block<int> hashed = _hashed;
-        if (tags.Length == length)
+        Block<uint> slots = _words;
+        if (slots.Length == length)
         {
-            tags.Clear();
+            slots.Clear();
         }
         else
         {
-            tags = _account.Rent<byte>(length, zeroed: true);
-            hashed = _account.Rent<int>(length, zeroed: false);
-            _account.Return(_tags);
-            _account.Return(_hashed);
+            slots = _account.Rent<uint>(length, zeroed: true);
+            _account.Return(_words);
         }
 
-        int mask = length - 1;
-        int shift = Shift(length);
+        int bits = BitOperations.Log2((uint)length);
+        uint mask = (uint)length - 1;
         for (int g = 0; g < Count; g++)
         {
-            ulong hash = Hash(_keys[g]);
-            int slot = (int)(hash >> shift);
-            while (tags[slot] != 0)
+            uint top = (uint)(Hash(_keys[g]) >> 32);
+            uint at = top >> (32 - bits);
+            while (slots[at] != 0)
             {
-                slot = (slot + 1) & mask;
+                at = (at + 1) & mask;
             }
 
-            tags[slot] = Tag(hash, shift);
-            hashed[slot] = g;
+            slots[at] = (top << bits) | (uint)(g + 1);
         }
 
-        _tags = tags;
-        _hashed = hashed;
+        _words = slots;
     }
 
     /// <summary>A word's hash, whose top bits are its home slot: the word itself, mixed already, or a wide one's halves mixed.</summary>
@@ -1274,13 +1239,12 @@ internal sealed class PackedKeys<TKey> : GroupKeys
         return (((ulong)wide * Odd) ^ (ulong)(wide >> 64)) * Odd;
     }
 
-    /// <summary>The shift that leaves a hash's home among <paramref name="length"/> slots, a power of two.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int Shift(int length) => 64 - BitOperations.Log2((uint)length);
-
-    /// <summary>A slot's tag: its top bit, so that none is zero, over the seven bits of the hash below the home's.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static byte Tag(ulong hash, int shift) => (byte)(0x80 | (hash >> (shift - 7)));
+    /// <summary><see cref="Hash"/>, as the windows of rows read it (<see cref="WordSlots"/>).</summary>
+    private readonly struct WordHash : IWordHash<TKey>
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static ulong Of(TKey word) => Hash(word);
+    }
 
     /// <summary>The inverse of an odd number modulo 2^64, by Newton's iteration: each step doubles the bits it holds.</summary>
     private static ulong Invert(ulong odd)

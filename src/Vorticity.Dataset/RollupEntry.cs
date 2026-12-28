@@ -184,6 +184,52 @@ internal sealed record RollupEntry
     internal bool Covers(ReadOnlySpan<byte> treeKey) =>
         treeKey.SequenceCompareTo(FirstKey.Span) >= 0 && treeKey.SequenceCompareTo(LastKey.Span) <= 0;
 
+    /// <summary>
+    /// Whether the rollup a tree entry carries covers one of <paramref name="keys"/>, tree keys of its level, ascending: read
+    /// out of the entry's key and its value's first field, and none of the rest parsed.
+    /// </summary>
+    /// <exception cref="CommitFormatException">The key or the value is no rollup's.</exception>
+    internal static bool CoversOne(in TreeEntry entry, ReadOnlySpan<byte[]> keys)
+    {
+        ReadOnlySpan<byte> last = default;
+        try
+        {
+            ProtoReader reader = new ProtoReader(entry.Value.Span);
+            while (last.IsEmpty && reader.TryReadTag(out int field, out ProtoWireType wire))
+            {
+                if (field == Field.LastKey && wire == ProtoWireType.LengthDelimited)
+                {
+                    last = reader.ReadLengthDelimited();
+                }
+                else
+                {
+                    reader.SkipField(wire);
+                }
+            }
+        }
+        catch (Exception cause) when (cause is VortexFormatException or OverflowException)
+        {
+            throw new CommitFormatException($"A rollup's entry does not decode: {cause.Message}", cause);
+        }
+
+        return entry.Key.Length < KeyPrefix
+            ? throw new CommitFormatException("A rollup's tree key is shorter than its level and rank.")
+            : CoversOne(entry.Key.Span[KeyPrefix..], last, keys);
+    }
+
+    /// <summary>Whether one of <paramref name="keys"/>, ascending, lies from <paramref name="first"/> to <paramref name="last"/>, both in.</summary>
+    internal static bool CoversOne(ReadOnlySpan<byte> first, ReadOnlySpan<byte> last, ReadOnlySpan<byte[]> keys)
+    {
+        (int from, int to) = (0, keys.Length);
+        while (from < to)
+        {
+            int middle = (from + to) >> 1;
+            (from, to) = keys[middle].AsSpan().SequenceCompareTo(first) < 0 ? (middle + 1, to) : (from, middle);
+        }
+
+        return from < keys.Length && keys[from].AsSpan().SequenceCompareTo(last) <= 0;
+    }
+
     /// <summary>The value its tree entry carries: everything but its tree key.</summary>
     internal byte[] ToBytes()
     {

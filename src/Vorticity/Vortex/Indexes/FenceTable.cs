@@ -71,6 +71,18 @@ internal interface IFenceProbe
     bool Below(ReadOnlySpan<byte> max);
 }
 
+/// <summary>Keys in order, which a table reads the pages of together (<see cref="FenceTable.PrepareAsync"/>).</summary>
+internal interface IFenceProbes
+{
+    /// <summary>The keys.</summary>
+    int Count { get; }
+
+    /// <summary>Whether every key up to <paramref name="max"/> comes before key <paramref name="index"/>.</summary>
+    /// <param name="index">The key.</param>
+    /// <param name="max">A fence's last key.</param>
+    bool Below(int index, ReadOnlySpan<byte> max);
+}
+
 /// <summary>
 /// A page of fences, decoded: a file region like any payload, holding a protobuf message small
 /// enough to be read whole, whose fences are either segments or the pages one level down.
@@ -779,6 +791,118 @@ internal sealed class FenceTable
         return low;
     }
 
+    /// <summary>
+    /// Reads together, a level after the other, the pages the lower bounds of the first of <paramref name="probes"/> descend
+    /// through, and keeps them for the descents, each of which read its own: a round trip a page.
+    /// </summary>
+    /// <param name="source">Where the run's regions are read.</param>
+    /// <param name="probes">The keys.</param>
+    /// <param name="cancellationToken">Cancels the page reads.</param>
+    /// <returns>How many of the keys, from the first, have their pages: those that half the pages the table keeps lead to.</returns>
+    internal async ValueTask<int> PrepareAsync<TProbes>(ISegmentReader source, TProbes probes, CancellationToken cancellationToken)
+        where TProbes : struct, IFenceProbes
+    {
+        int prepared = probes.Count;
+        if (_root is null)
+        {
+            return prepared;
+        }
+
+        // Room for the pages of a level, each kept until the descents.
+        if (_pages.Count > PageCache / 2)
+        {
+            _pages.Clear();
+        }
+
+        // The pages of a level, each with the first of the keys that fall in it.
+        List<(FencePage Page, int From)> level = [(_root, 0)];
+        for (int depth = _root.Level; depth > 0 && level.Count > 0; depth--)
+        {
+            List<(IndexSegment Region, long Segments, int From)> below = [];
+            int p = 0;
+            for (int key = level[0].From; key < prepared;)
+            {
+                while (p + 1 < level.Count && level[p + 1].From <= key)
+                {
+                    p++;
+                }
+
+                FencePage page = level[p].Page;
+                int i = LowerBound(page, new OneProbe<TProbes>(probes, key));
+                if (i == page.Count)
+                {
+                    // The key and those after it come past the run's last: they read nothing.
+                    break;
+                }
+
+                if (below.Count == PageCache / 2)
+                {
+                    prepared = key;
+                    break;
+                }
+
+                below.Add((page.FirstRegionOf(i), page.SegmentStarts[i + 1] - page.SegmentStarts[i], key));
+                int end = prepared;
+                key++;
+                while (key < end)
+                {
+                    int middle = (key + end) >>> 1;
+                    if (probes.Below(middle, page.MaxOf(i)))
+                    {
+                        end = middle;
+                    }
+                    else
+                    {
+                        key = middle + 1;
+                    }
+                }
+            }
+
+            await ReadPagesAsync(source, below, depth - 1, cancellationToken).ConfigureAwait(false);
+            level = below.ConvertAll(child => (_pages[child.Region.Offset], child.From));
+        }
+
+        return prepared;
+    }
+
+    /// <summary>Reads together those of <paramref name="named"/>, pages of one level, that the table does not hold.</summary>
+    private async ValueTask ReadPagesAsync(
+        ISegmentReader source, List<(IndexSegment Region, long Segments, int From)> named, int level, CancellationToken cancellationToken)
+    {
+        using SegmentRequestSet requests = new SegmentRequestSet(Math.Max(named.Count, 1));
+        List<(IndexSegment Region, long Segments)> missing = [];
+        foreach ((IndexSegment region, long segments, _) in named)
+        {
+            if (!_pages.ContainsKey(region.Offset) && requests.Add(new SegmentSpec(region.Offset, region.Length, region.AlignmentExponent, 0, 0)) == missing.Count)
+            {
+                missing.Add((region, segments));
+            }
+        }
+
+        if (missing.Count == 0)
+        {
+            return;
+        }
+
+        int asked = Scanning.ScanCounters.Unread(requests, source, out _);
+        await source.ReadRegionsAsync(requests, missing.ConvertAll(page => page.Region).ToArray(), cancellationToken).ConfigureAwait(false);
+        for (int slot = 0; slot < missing.Count; slot++)
+        {
+            (IndexSegment region, long segments) = missing[slot];
+            _pages[region.Offset] = Parsed(region, requests.GetBuffer(slot), level, segments);
+        }
+
+        PagesRead += asked;
+        Diagnostics.VortexEventSource.RunsRead(missing.Count);
+    }
+
+    /// <summary>One of several keys, as a descent compares it.</summary>
+    private readonly struct OneProbe<TProbes>(TProbes probes, int index) : IFenceProbe
+        where TProbes : struct, IFenceProbes
+    {
+        public bool Below(ReadOnlySpan<byte> max) => probes.Below(index, max);
+    }
+
     private async ValueTask<Fence> DescendAsync(ISegmentReader source, long target, bool bySegment, CancellationToken cancellationToken)
     {
         FencePage page = _root!;
@@ -851,18 +975,7 @@ internal sealed class FenceTable
             IndexSegment[] named = _named ??= new IndexSegment[1];
             named[0] = region;
             await source.ReadRegionsAsync(requests, named, cancellationToken).ConfigureAwait(false);
-            VortexBuffer bytes = requests.GetBuffer(slot);
-            if (!region.Holds(bytes.Span))
-            {
-                throw FencePage.Malformed("a page's bytes do not match its checksum");
-            }
-
-            page = FencePage.Read(bytes.Span, _stride, level, _layout);
-        }
-
-        if (page.SegmentStarts[^1] != segments)
-        {
-            throw FencePage.Malformed($"a page covers {page.SegmentStarts[^1]} segments where its parent says {segments}");
+            page = Parsed(region, requests.GetBuffer(slot), level, segments);
         }
 
         PagesRead += asked ? 1 : 0;
@@ -874,5 +987,19 @@ internal sealed class FenceTable
 
         _pages[region.Offset] = page;
         return page;
+    }
+
+    /// <summary>A page read, its bytes and its shape checked against what its parent says of it.</summary>
+    private FencePage Parsed(IndexSegment region, VortexBuffer bytes, int level, long segments)
+    {
+        if (!region.Holds(bytes.Span))
+        {
+            throw FencePage.Malformed("a page's bytes do not match its checksum");
+        }
+
+        FencePage page = FencePage.Read(bytes.Span, _stride, level, _layout);
+        return page.SegmentStarts[^1] == segments
+            ? page
+            : throw FencePage.Malformed($"a page covers {page.SegmentStarts[^1]} segments where its parent says {segments}");
     }
 }

@@ -139,14 +139,16 @@ internal sealed class KeyIntervals
     /// <summary>
     /// Adds to <paramref name="into"/>, ascending, the ranges <c>[first, end)</c> of <paramref name="keys"/>' granules that may
     /// hold a key of an interval, every page in hand; the keys compared added to <paramref name="compared"/>. Each interval's
-    /// search starts where the one before found its first granule.
+    /// search starts where the one before found its first granule, and those that end before the object's first key are passed
+    /// over at once: an object of a sorted dataset holds a narrow slice of the keys, and each interval before it took two
+    /// searches of its index to say so.
     /// </summary>
     internal void Ranges(GranuleKeys keys, List<(int First, int End)> into, ref int compared)
     {
         Coded bounds = In(keys.Coding);
         int granules = keys.Granules;
         int from = 0;
-        for (int interval = 0; interval < Count; interval++)
+        for (int interval = Count > FewIntervals ? FirstReaching(bounds, keys, ref compared) : 0; interval < Count; interval++)
         {
             ReadOnlySpan<byte> low = bounds.Low(interval);
             ReadOnlySpan<byte> high = bounds.High(interval);
@@ -174,6 +176,32 @@ internal sealed class KeyIntervals
                 into.Add((start, end));
             }
         }
+    }
+
+    /// <summary>The intervals asked one by one, whatever the object holds: a bisection of so few spares nothing.</summary>
+    private const int FewIntervals = 8;
+
+    /// <summary>The first interval whose high bound the object's first key, its first granule's, does not lie past.</summary>
+    private int FirstReaching(Coded bounds, GranuleKeys keys, ref int compared)
+    {
+        ReadOnlySpan<byte> first = keys.PageKey(0);
+        (int low, int high) = (0, Count);
+        while (low < high)
+        {
+            int middle = low + ((high - low) >> 1);
+            ReadOnlySpan<byte> bound = bounds.High(middle);
+            compared++;
+            if (!bound.IsEmpty && GranuleKeys.Reaches(first, bound, past: !HighStrict))
+            {
+                low = middle + 1;
+            }
+            else
+            {
+                high = middle;
+            }
+        }
+
+        return low;
     }
 
     /// <summary>

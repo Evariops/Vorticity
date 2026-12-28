@@ -97,10 +97,10 @@ public class TreeCommitBenchmarks
 
         public long Reads { get; set; }
 
-        public PageReference WritePage(ReadOnlySpan<byte> page)
+        public PageReference WritePage(byte[] page)
         {
             PageReference reference = new PageReference(1, _offset, page.Length, System.IO.Hashing.XxHash128.HashToUInt128(page));
-            _pages[reference] = page.ToArray();
+            _pages[reference] = page;
             _offset += page.Length;
             return reference;
         }
@@ -126,7 +126,7 @@ public class TreeCommitBenchmarks
     {
         private long _offset;
 
-        public PageReference WritePage(ReadOnlySpan<byte> page)
+        public PageReference WritePage(byte[] page)
         {
             PageReference reference = new PageReference(2, _offset, page.Length, System.IO.Hashing.XxHash128.HashToUInt128(page));
             _offset += page.Length;

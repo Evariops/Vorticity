@@ -209,7 +209,9 @@ public sealed class FastLanesTests
 
         // Sparse rows read one by one; dense rows read out of their block unpacked whole; a block
         // dense, one skipped, one sparse, one whole; the dense rows out of order; rows shifted by
-        // an offset into the first block.
+        // an offset into the first block; blocks a row under the share the vector kernels read whole,
+        // at it, a row over it, and four times it; blocks a row short of all of theirs, which the scalar
+        // loop does not read whole, and blocks wanted whole, which it does.
         int[] sparse = [3, 700, 1030, 2100, 4000];
         int[] dense = Rows(0, 4096, row => row % 3 != 0);
         int[] mixed = [.. Rows(0, 1024, row => row % 2 == 0), 2050, 2051, 2900, .. Rows(3072, 4096, _ => true)];
@@ -217,7 +219,13 @@ public sealed class FastLanesTests
         new Random(7).Shuffle(unordered);
         int[] shifted = Rows(0, 4096 - 100, row => row % 2 == 0);
 
-        foreach ((int[] wanted, int offset) in new[] { (sparse, 0), (dense, 0), (mixed, 0), (unordered, 0), (shifted, 100) })
+        int[] turning = [.. Rows(0, 4096, row => row % 7 == 0 && row % 1024 / 7 < (row / 1024) switch
+        {
+            0 => FastLanes.WholeBlockRows - 1, 1 => FastLanes.WholeBlockRows, 2 => FastLanes.WholeBlockRows + 1, _ => 4 * FastLanes.WholeBlockRows,
+        })];
+        int[] full = Rows(0, 4096, row => row is not (500 or 2047));
+
+        foreach ((int[] wanted, int offset) in new[] { (sparse, 0), (dense, 0), (mixed, 0), (unordered, 0), (shifted, 100), (turning, 0), (full, 0) })
         {
             T[] got = new T[wanted.Length];
             FastLanes.GatherRows<T>(packed, bitWidth, offset, wanted, got);

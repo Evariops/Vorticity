@@ -470,6 +470,53 @@ public sealed partial class GroupSpillTests
     }
 
     [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(4)]
+    public async Task TheLastLaneThatRunsReadsTheRangesLeft(int free)
+    {
+        // Fourteen lanes planned, of which the session has a few free, the others held by other work: under a budget no lane's
+        // table fits in, the lanes that run retire but for one, which reads what is left of the queue. Counted among the
+        // fourteen, all of them retired, and the answer lacked the rows of the ranges no lane took.
+        (string path, Row[] rows) = await Fixture.Async;
+        Dictionary<string, TextTotal> expected = rows.GroupBy(r => r.Text).ToDictionary(g => g.Key, g => new TextTotal(g.Key, g.Count(), g.Sum(r => r.Value)));
+        Func<VortexFile, Vorticity.Aggregation> query = file => file.Scan<Row>().GroupBy(r => r.Text).Select(g => (g.Key, g.Count(), g.Sum(x => x.Value)));
+        long result = await PeakAsync<TextTotal>(path, query);
+        string scratch = TestScratch.Create("vorticity-group-spill-");
+        try
+        {
+            foreach (int tenths in (int[])[5, 10, 20])
+            {
+                QueryMemoryBudget budget = new QueryMemoryBudget(result / 10 * tenths);
+                await using VortexSession session = Session(14, budget, scratch);
+                await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+                List<long> held = [];
+                while (session.Lanes.TryEnter(out long entered))
+                {
+                    held.Add(entered);
+                }
+
+                held.TakeLast(free).ToList().ForEach(session.Lanes.Exit);
+                Vorticity.Aggregation grouped = query(file);
+                Dictionary<string, TextTotal> read = [];
+                await foreach (TextTotal total in grouped.As<TextTotal>().ToRecordsAsync(Ct))
+                {
+                    read.Add(total.Text, total);
+                }
+
+                held.SkipLast(free).ToList().ForEach(session.Lanes.Exit);
+                Assert.Equal(rows.Length, read.Values.Sum(t => t.Count));
+                Assert.Equal(expected, read);
+                Assert.Equal(0, budget.ReservedBytes);
+            }
+        }
+        finally
+        {
+            Directory.Delete(scratch, recursive: true);
+        }
+    }
+
+    [Theory]
     [InlineData(200)]
     [InlineData(50)]
     [InlineData(10)]
@@ -509,6 +556,56 @@ public sealed partial class GroupSpillTests
             Directory.Delete(scratch, recursive: true);
         }
     }
+
+    /// <summary>
+    /// Fewer values than a run has sections, long enough to pass the budget: the sections no value falls in hold no byte of
+    /// the run, and each value is told once.
+    /// </summary>
+    [Theory]
+    [InlineData(100)]
+    [InlineData(1_000)]
+    public async Task ADistinctOfAFewLongTextsSpillsSectionsThatHoldNothing(int values)
+    {
+        Named[] rows = new Named[8_000];
+        for (int row = 0; row < rows.Length; row++)
+        {
+            int value = (int)((row * 7_919L) % Math.Min(values, 1 + (row / 4)));
+            rows[row] = new Named(value % 97 == 13 ? null : string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{value}:").PadRight(2_000_000 / values, (char)('a' + (value % 26))));
+        }
+
+        string scratch = TestScratch.Create("vorticity-group-spill-");
+        string path = Path.Combine(scratch, "..", $"few-{Environment.ProcessId}-{Guid.NewGuid():N}.vortex");
+        try
+        {
+            await using (VortexFileWriter writer = VortexSession.Default.CreateWriter<Named>(path))
+            {
+                await writer.WriteAsync<Named>(rows, Ct);
+                await writer.CompleteAsync(Ct);
+            }
+
+            QueryMemoryBudget budget = new QueryMemoryBudget(3L << 20);
+            await using VortexSession session = Session(1, budget, scratch);
+            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+            Aggregation<string?> names = file.Scan<Named>().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.Name).Distinct();
+            AggregationPartition[] watched = [];
+            ((DistinctQuery)names.Query).Plan.Watch = partitions => watched = partitions;
+            List<string?> read = await names.ToListAsync(Ct);
+            HashSet<string?> expected = [.. rows.Select(r => r.Name)];
+            Assert.Equal(expected.Count, read.Count);
+            Assert.True(expected.SetEquals(read));
+            Assert.True(Assert.Single(watched).Evicted, $"nothing spilled under {budget.CeilingBytes:N0} bytes of a peak of {budget.PeakBytes:N0}");
+            Assert.Equal(0, budget.ReservedBytes);
+            Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
+        }
+        finally
+        {
+            Directory.Delete(scratch, recursive: true);
+            System.IO.File.Delete(path);
+        }
+    }
+
+    [VortexRecord]
+    public partial record struct Named(string? Name);
 
     /// <summary>The catalogue's aggregates by a text key, each in a query of its own.</summary>
     public static TheoryData<string> Catalogue => new TheoryData<string>
