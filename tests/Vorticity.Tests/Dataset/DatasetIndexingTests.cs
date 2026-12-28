@@ -682,6 +682,90 @@ public sealed class DatasetIndexingTests
         return ids;
     }
 
+    /// <summary>
+    /// An object's fragments are read side by side as it opens: a store that answers the first commit read once another is
+    /// asked opens it. One whose bytes are torn is left out and named, and the other still answers, from its own rows.
+    /// </summary>
+    [Fact]
+    public async Task TheFragmentsOfAnObjectAreReadSideBySideAndATornOneIsLeftOutAlone()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Decoders.EnsureRegistered();
+        DTypeArena types = new DTypeArena();
+        DType schema = Schema(types);
+        await using MemoryObjectStore memory = new MemoryObjectStore();
+        ObjectEntry entry;
+        await using (VortexDataset written = await VortexDataset.CreateAsync(memory, schema, Clustered(), ct))
+        {
+            await written.AppendAsync(ObjectRows(types, schema, 0), ct);
+            foreach (RowRange half in (RowRange[])[new RowRange(0, PerObject / 2), new RowRange(PerObject / 2, PerObject)])
+            {
+                await DatasetIndexer.IndexAsync(written, Assert.Single(await ObjectsAsync(written)), Policy, half, Build, ct);
+            }
+
+            entry = Assert.Single(await ObjectsAsync(written)).Entry;
+            Assert.Equal(2, entry.Fragments.Count);
+        }
+
+        FragmentStore pairs = new FragmentStore(memory);
+        await using (VortexDataset dataset = await VortexDataset.OpenAsync(pairs, Clustered(), ct))
+        {
+            pairs.Holding = true;
+            await using ObjectLease lease = await dataset.RentAsync(entry, ct);
+            Assert.Empty(lease.FragmentRefusals);
+            Assert.NotNull(await lease.File.ReadIndexDirectoryAsync(ct));
+            Assert.Equal(2, lease.File.IndexFragmentRefusals.Count);
+            Assert.All(lease.File.IndexFragmentRefusals, Assert.Null);
+        }
+
+        foreach (PageReference torn in entry.Fragments)
+        {
+            await using VortexDataset dataset = await VortexDataset.OpenAsync(new FragmentStore(memory) { Torn = torn }, Clustered(), ct);
+            await using ObjectLease lease = await dataset.RentAsync(entry, ct);
+            Assert.Contains($"version {torn.Version}", Assert.Single(lease.FragmentRefusals), StringComparison.Ordinal);
+            Assert.NotNull(await lease.File.ReadIndexDirectoryAsync(ct));
+            Assert.Null(Assert.Single(lease.File.IndexFragmentRefusals));
+            Assert.Equal(PerObject, await CountRowsAsync(dataset.ScanBuilder()));
+        }
+    }
+
+    /// <summary>
+    /// A store that holds the first read of a commit, while <see cref="Holding"/>, until another is asked, and fails after ten
+    /// seconds when none is; and that turns a bit of the fragment <see cref="Torn"/> names.
+    /// </summary>
+    private sealed class FragmentStore(IObjectStore inner) : ForwardingStore(inner)
+    {
+        private readonly TaskCompletionSource _second = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _held;
+
+        internal bool Holding { get; set; }
+
+        internal PageReference? Torn { get; init; }
+
+        public override async ValueTask<ObjectRead> ReadAsync(string key, long offset, Memory<byte> destination, string? ifToken, CancellationToken cancellationToken)
+        {
+            if (Holding && key.StartsWith("commit/", StringComparison.Ordinal))
+            {
+                if (Interlocked.Increment(ref _held) == 1)
+                {
+                    await _second.Task.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
+                }
+                else
+                {
+                    _second.TrySetResult();
+                }
+            }
+
+            ObjectRead read = await base.ReadAsync(key, offset, destination, ifToken, cancellationToken);
+            if (Torn is { } torn && key == CommitKey.For(torn.Version) && destination.Length == torn.Length)
+            {
+                destination.Span[destination.Length / 2] ^= 1;
+            }
+
+            return read;
+        }
+    }
+
     private static async Task<long> CountRowsAsync(DatasetScanBuilder scan)
     {
         long rows = 0;

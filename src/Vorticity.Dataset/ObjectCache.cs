@@ -352,24 +352,47 @@ internal sealed class ObjectCache : IAsyncDisposable
         // A fragment whose bytes are not what its reference says is left out rather than fatal: an
         // index claims nothing it cannot prove, and the object answers exactly without it. A missing
         // commit object is not that -- the version is gone, and the read says so.
+        // They are read side by side, within the reads the session holds in flight, and kept in the entry's order: a column
+        // indexed after the object was written is a fragment of its own, and each was a round trip before the open.
         List<ReadOnlyMemory<byte>> fragments = [];
         List<string> refused = [];
-        foreach (PageReference reference in entry.Fragments)
+        if (entry.Fragments.Count > 0)
         {
-            ReadOnlyMemory<byte> fragment;
-            try
+            (ReadOnlyMemory<byte> Bytes, string? Refused)[] read = new (ReadOnlyMemory<byte>, string?)[entry.Fragments.Count];
+            await Execution.Waits.ForAsync(
+                read.Length,
+                ReadsAtOnce,
+                async (i, token) =>
+                {
+                    PageReference reference = entry.Fragments[i];
+                    await _session.ReadGate.WaitAsync(token).ConfigureAwait(false);
+                    try
+                    {
+                        read[i].Bytes = await pages.ReadFragmentAsync(reference, token).ConfigureAwait(false);
+                    }
+                    catch (CommitFormatException torn)
+                    {
+                        read[i].Refused = string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"the fragment in version {reference.Version} at {reference.Offset}+{reference.Length}: {torn.Message}");
+                    }
+                    finally
+                    {
+                        _session.ReadGate.Release();
+                    }
+                },
+                cancellationToken).ConfigureAwait(false);
+            foreach ((ReadOnlyMemory<byte> bytes, string? torn) in read)
             {
-                fragment = await pages.ReadFragmentAsync(reference, cancellationToken).ConfigureAwait(false);
+                if (torn is null)
+                {
+                    fragments.AddRange(FragmentBundle.Unpack(bytes));
+                }
+                else
+                {
+                    refused.Add(torn);
+                }
             }
-            catch (CommitFormatException torn)
-            {
-                refused.Add(string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"the fragment in version {reference.Version} at {reference.Offset}+{reference.Length}: {torn.Message}"));
-                continue;
-            }
-
-            fragments.AddRange(FragmentBundle.Unpack(fragment));
         }
 
         // Through the session, so the store sees at most its reads in flight and a segment read once
