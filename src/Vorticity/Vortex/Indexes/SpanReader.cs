@@ -442,19 +442,19 @@ internal sealed class SpanReader : IDisposable
         List<ChunkRead> reads = [];
         foreach (int field in fields)
         {
-            int width = GranulePlans.WidthOf(_schema.GetField(field));
+            ValueShape shape = ValueShape.Of(_schema.GetField(field));
             if (DictionaryOf(field) is { } dictionary)
             {
                 ChunkSpan values = new ChunkSpan(dictionary.Offset, dictionary.Length, dictionary.AlignmentExponent, 0, dictionary.Values, -1);
                 reads.Add(new ChunkRead(values) { Whole = requests.Add(new SegmentSpec(values.Offset, values.Length, values.AlignmentExponent, 0, 0)) });
-                width = dictionary.Codes.ByteWidth();
+                shape = new ValueShape(dictionary.Codes.ByteWidth());
             }
 
             ColumnMarks? marks = System.Threading.Volatile.Read(ref _marks[field]);
             foreach (ChunkSpan chunk in Overlapping(field, span.Start, span.Length))
             {
                 if (marks is not null && !(several?.Contains(chunk.Offset) ?? false)
-                    && Granules(requests, context, chunk, span, marks, width, granules) is { } ranged)
+                    && Granules(requests, context, chunk, span, marks, shape, granules) is { } ranged)
                 {
                     reads.Add(ranged);
                     continue;
@@ -506,7 +506,7 @@ internal sealed class SpanReader : IDisposable
     /// null when the span covers the chunk whole, its geometry is not known, or its granules hold most of its bytes.
     /// </summary>
     private static ChunkRead? Granules(
-        SegmentRequestSet requests, ScanContext context, ChunkSpan chunk, RowRange span, ColumnMarks marks, int width,
+        SegmentRequestSet requests, ScanContext context, ChunkSpan chunk, RowRange span, ColumnMarks marks, ValueShape shape,
         GranuleBytes granules)
     {
         long from = Math.Max(span.Start, chunk.FirstRow);
@@ -530,7 +530,7 @@ internal sealed class SpanReader : IDisposable
         int start = (int)(from - chunk.FirstRow);
         int count = (int)(to - from);
         if (!context.Decode.DecodesRange(in root)
-            || !granules.TryPlan(in root, width, RowsOf(chunk), start, count, layout, geometry, marks.GranuleRows)
+            || !granules.TryPlan(in root, shape, RowsOf(chunk), start, count, layout, geometry, marks.GranuleRows)
             || granules.Bytes > WholeShare * chunk.Length)
         {
             return null;

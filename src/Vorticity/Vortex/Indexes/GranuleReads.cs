@@ -196,7 +196,7 @@ internal sealed class GranuleGeometry
 /// <paramref name="scanned"/>), or, of a chunk it reads all of, when the blocks <paramref name="live"/> leaves dead within it
 /// spare more than the requests its live granules cost read apart (spec D, 4.4). Under a take, the part is the rows it wants
 /// of the split's (<paramref name="take"/>, spec C, 3), each cluster of them as the reader decodes it
-/// (<see cref="FlatLayoutReader.ClusterGap"/>). A chunk the split wants whole, whose geometry is not known, or whose granules
+/// (<see cref="FlatLayoutReader.GapOf"/>). A chunk the split wants whole, whose geometry is not known, or whose granules
 /// hold most of its bytes is read whole, as before, and once.
 /// </summary>
 internal sealed class GranulePlans(
@@ -257,9 +257,9 @@ internal sealed class GranulePlans(
         ArrayNode root = _nodes.Root;
         int start = checked((int)part.Start);
         int count = checked((int)part.Length);
-        if (!(selected ? Selected(in root, WidthOf(dtype), rows, inFile, start, wanted, layout, chunk, granuleRows)
-                : _planner.TryPlan(in root, WidthOf(dtype), rows, start, count, layout, chunk, granuleRows))
-            || _planner.Bytes > WholeShare * spec.Length)
+        if (!(selected ? Selected(in root, dtype, rows, inFile, start, wanted, layout, chunk, granuleRows)
+                : _planner.TryPlan(in root, ValueShape.Of(dtype), rows, start, count, layout, chunk, granuleRows))
+            || (selected ? _planner.Weight(geometry.RequestBytes) : _planner.Bytes) > WholeShare * spec.Length)
         {
             return false;
         }
@@ -323,7 +323,7 @@ internal sealed class GranulePlans(
         ArrayNode root = _nodes.Root;
         int start = checked((int)rows.Start);
         int count = checked((int)Math.Min(rows.Length, chunkRows - rows.Start));
-        if (!_planner.TryPlan(in root, WidthOf(dtype), chunkRows, start, count, layout, KeyGeometry(part, layout.AsSpan(0, buffers), chunk), checked((int)live.BlockRows))
+        if (!_planner.TryPlan(in root, ValueShape.Of(dtype), chunkRows, start, count, layout, KeyGeometry(part, layout.AsSpan(0, buffers), chunk), checked((int)live.BlockRows))
             || _planner.Bytes > WholeShare * part.Length)
         {
             return false;
@@ -408,7 +408,7 @@ internal sealed class GranulePlans(
     /// from its row <paramref name="start"/>: their places in the chunk, each cluster of them read as the reader decodes it.
     /// </summary>
     private bool Selected(
-        in ArrayNode root, int width, int rows, RowRange inFile, int start, int wanted, (long Start, long Length)[] layout,
+        in ArrayNode root, DType dtype, int rows, RowRange inFile, int start, int wanted, (long Start, long Length)[] layout,
         ChunkGeometry chunk, int granuleRows)
     {
         Buffers.Block<int> places = Buffers.Blocks.Rent<int>(wanted);
@@ -420,7 +420,7 @@ internal sealed class GranulePlans(
                 local[i] += start;
             }
 
-            return _planner.TryPlan(in root, width, rows, local, FlatLayoutReader.ClusterGap, layout, chunk, granuleRows);
+            return _planner.TryPlan(in root, ValueShape.Of(dtype), rows, local, FlatLayoutReader.GapOf(dtype), layout, chunk, granuleRows);
         }
         finally
         {
@@ -482,14 +482,6 @@ internal sealed class GranulePlans(
 
         return null;
     }
-
-    /// <summary>The bytes of a value of <paramref name="type"/>, a number or the storage of one; 0 for another type.</summary>
-    internal static int WidthOf(DType type) => type.Kind switch
-    {
-        DTypeKind.Primitive => type.PType.ByteWidth(),
-        DTypeKind.Extension => WidthOf(type.StorageType),
-        _ => 0,
-    };
 }
 
 /// <summary>

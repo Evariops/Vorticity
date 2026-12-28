@@ -292,6 +292,8 @@ The encodings say where those bytes are:
 |---|---|---|
 | bit-packing, frame of reference, zigzag, dictionary codes | `1 024 × w` bytes for a width of `w` bits (`128 × w` per block of 1 024) | the patches, which are small |
 | ALP | those of its integers | its exceptions |
+| booleans | a bit a row | their validity |
+| list of a fixed size | those of its rows' elements, side by side in the encoding of the elements | its validity |
 | run-end | the runs that overlap the granule | the run ends, about 2 bytes a run |
 | sequence, constant | nothing | nothing |
 | FSST, binary, string views | the bytes of the granule's rows | the granule's offsets, stored in the chunk directory |
@@ -303,6 +305,11 @@ marks (`vorticity.marks.v1`), together with the start of each granule in the chu
 offsets that cannot be computed; where each chunk lies is in the paged chunk directory. A reader plans the byte ranges of
 the granules it keeps, joins ranges closer than a request is worth (256 KiB on an object store, a few KiB on a local
 disk), reads a chunk whole past three quarters of its bytes, and decodes the ranges in place.
+
+A take of a few rows plans the ranges of those rows alone: rows that lie within 2,048 values of one another are one range,
+the values of a list of a fixed size being its elements, so that vectors of 768 numbers four rows apart are read apart. The
+bytes between two ranges count too, up to what a request is worth, since the store reads across them or answers one request
+more: a chunk whose ranges weigh three quarters of it that way is read whole.
 
 What a read of a part reads once per chunk, a dictionary's values above all, which every row may name, is not a share
 of the chunk. The object's table of contents says, column by column, how many of its bytes each part read of a chunk

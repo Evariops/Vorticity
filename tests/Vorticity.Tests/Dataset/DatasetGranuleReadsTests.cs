@@ -256,7 +256,7 @@ public sealed partial class DatasetGranuleReadsTests
         // reaches the floor, those granules, then the rows at the places kept.
         Projection<long> asked = cold.Scan<Row>().OrderByDescending(r => r.Sequence).Select(r => r.Sequence).Take(10);
         store.Reset();
-        List<long> top = await rounds.RoundsAsync(async () => await asked.ToListAsync(Ct), [7, 4, 9, 4], Ct);
+        List<long> top = await rounds.RoundsAsync(async () => await asked.ToListAsync(Ct), [7, 4, 9, 3], Ct);
 
         long granules = rows.Length / 8192;
         Console.WriteLine($"TOP OVER {objects} OBJECTS: {store.CountOf(ObjectOperation.Read)} reads, {store.BytesRead} bytes, {asked.Metrics.BlocksDecoded} blocks decoded of {granules} granules");
