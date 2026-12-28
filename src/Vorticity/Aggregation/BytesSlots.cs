@@ -254,6 +254,139 @@ internal static class BytesWalk
 }
 
 /// <summary>
+/// The ranks of a dictionary's values, the best the lowest, and for each group the best rank among the rows it was offered:
+/// a row whose rank does not beat its group's is passed over without its text read.
+/// </summary>
+/// <remarks>
+/// The ranks last as long as the dictionary, as a rule a chunk's, which every batch of its rows views. They are sorted once
+/// the rows read under it have paid for them, so that a dictionary of many values over few rows is not ranked at all.
+/// </remarks>
+internal struct RankedCodes
+{
+    /// <summary>The rows a dictionary's value is read by, on average, before the ranks are worth their sort.</summary>
+    private const int RowsForAValue = 4;
+
+    /// <summary>The most groups whose best ranks are held, a mebibyte of them, which no budget counts.</summary>
+    private const int MostGroups = 1 << 18;
+
+    /// <summary>The rank of a null, which beats no group's.</summary>
+    private const int Never = int.MaxValue;
+
+    private ScratchBlock<int> _ranks;
+    private ScratchBlock<int> _bests;
+    private int _entries;
+    private int _groups;
+
+    // The dictionary the ranks are of, or the batch and the column when the arena does not name it, and the rows read under it.
+    private CanonicalOrigin _origin;
+    private long _batch;
+    private int _node;
+    private long _rows;
+
+    /// <summary>
+    /// Whether the rows of <paramref name="input"/>'s window are to be read by their ranks: those of <paramref name="dictionary"/>,
+    /// sorted by the first window that finds them paid for, and room for the best of each of <paramref name="groups"/> groups.
+    /// </summary>
+    internal bool Ready(in BatchInput input, int values, BytesBlock dictionary, ReadOnlySpan<ulong> valid, int groups, bool max)
+    {
+        CanonicalOrigin origin = input.Arena.OriginOf(values);
+        if (origin.IsKnown ? origin != _origin : _origin.IsKnown || input.Batch == 0 || _batch != input.Batch || _node != input.Node)
+        {
+            _origin = origin;
+            _batch = input.Batch;
+            _node = input.Node;
+            _rows = 0;
+            _entries = 0;
+            _groups = 0;
+        }
+
+        _rows += input.End - input.Start;
+        if (groups > MostGroups)
+        {
+            return false;
+        }
+
+        if (_entries == 0)
+        {
+            if (((long)RowsForAValue * dictionary.Length) + groups > _rows || !Rank(dictionary, valid, max))
+            {
+                return false;
+            }
+
+            _entries = dictionary.Length;
+        }
+
+        if (groups > _groups)
+        {
+            Scratch.GrowKeeping(ref _bests, groups);
+            _bests.AsSpan(_groups, groups - _groups).Fill(Never);
+            _groups = groups;
+        }
+
+        return true;
+    }
+
+    /// <summary>The rank of each code, and the best rank of each group, once the window is <see cref="Ready"/>.</summary>
+    internal readonly ReadOnlySpan<int> Ranks => _ranks.AsSpan(0, _entries);
+
+    internal readonly Span<int> Bests => _bests.AsSpan(0, _groups);
+
+    /// <summary>Forgets which dictionary it was, once the groups are numbered again: the next window starts over.</summary>
+    internal void Forget()
+    {
+        _origin = default;
+        _batch = 0;
+    }
+
+    /// <summary>Gives the blocks back to the pool.</summary>
+    internal void Release()
+    {
+        Scratch.Return(ref _ranks);
+        Scratch.Return(ref _bests);
+        this = default;
+    }
+
+    private bool Rank(BytesBlock dictionary, ReadOnlySpan<ulong> valid, bool max)
+    {
+        int count = dictionary.Length;
+        ScratchBlock<ulong> sorted = default;
+        try
+        {
+            Scratch.Grow(ref sorted, count);
+            Span<ulong> ranks = sorted.AsSpan(0, count);
+            if (count == 0 || !TextRanks.TryRank(new Values(dictionary, valid), ranks, descending: max, memory: null, CancellationToken.None))
+            {
+                return false;
+            }
+
+            Scratch.Grow(ref _ranks, count);
+            Span<int> into = _ranks.AsSpan(0, count);
+            for (int code = 0; code < into.Length; code++)
+            {
+                into[code] = StorageValues.IsValid(valid, code) ? (int)ranks[code] : Never;
+            }
+
+            return true;
+        }
+        finally
+        {
+            Scratch.Return(ref sorted);
+        }
+    }
+
+    /// <summary>The values of a dictionary, by code.</summary>
+    private readonly ref struct Values(BytesBlock dictionary, ReadOnlySpan<ulong> valid) : ITexts
+    {
+        private readonly BytesBlock _dictionary = dictionary;
+        private readonly ReadOnlySpan<ulong> _valid = valid;
+
+        public bool Present(int position) => StorageValues.IsValid(_valid, position);
+
+        public ReadOnlySpan<byte> Text(int position, Span<byte> buffer) => _dictionary[position];
+    }
+}
+
+/// <summary>
 /// A slot whose answers are bytes, a text's or a binary's: written into a result's column as they lie,
 /// where a string a group decoded, then encoded again, made a million objects for the collector at a
 /// million groups.
@@ -312,6 +445,7 @@ internal sealed class BytesExtremeSlot<TResult> : AggregateSlot<TResult>, IBytes
 
     private MaskCache _rows;
     private SeenPairs _seen;
+    private RankedCodes _ranked;
     private CodeSet _distinct;
 
     // The account the slot's blocks and pages are rented under, the query's memory's.
@@ -342,6 +476,7 @@ internal sealed class BytesExtremeSlot<TResult> : AggregateSlot<TResult>, IBytes
         _groups = 0;
         _rows.Release();
         _seen.Release();
+        _ranked.Release();
         _distinct.Release();
     }
 
@@ -359,6 +494,9 @@ internal sealed class BytesExtremeSlot<TResult> : AggregateSlot<TResult>, IBytes
 
     /// <summary>The bytes of its pages, counted as it takes them.</summary>
     internal long PagedBytes => _paged;
+
+    /// <summary>The values of the dictionary last read that are ranked, none when it is not: what a test reads.</summary>
+    internal int RankedValues => _ranked.Ranks.Length;
 
     /// <summary>Its pages, counted as it takes them, and where each group's value lies.</summary>
     internal override long Footprint =>
@@ -387,7 +525,18 @@ internal sealed class BytesExtremeSlot<TResult> : AggregateSlot<TResult>, IBytes
     {
         CanonicalArena arena = input.Arena;
         int node = input.Node;
-        if (EncodedForms.EncodingOf(arena, node) is not (ColumnEncoding.Constant or ColumnEncoding.Dictionary))
+        ColumnEncoding encoding = EncodedForms.EncodingOf(arena, node);
+        if (encoding == ColumnEncoding.Dictionary)
+        {
+            int entries = EncodedForms.Dictionary(arena, node, out ReadOnlySpan<uint> codes);
+            BytesBlock dictionary = BytesBlock.Canonical(arena, entries, out ReadOnlySpan<ulong> valid);
+            if (_ranked.Ready(input, entries, dictionary, valid, _groups, _max))
+            {
+                Ranked(dictionary, codes, _rows.And(input, input.Selection, ArenaWords.Validity(arena, node)), groups, input.Start, input.End);
+                return;
+            }
+        }
+        else if (encoding != ColumnEncoding.Constant)
         {
             BytesBlock values = BytesBlock.Canonical(arena, node, out ReadOnlySpan<ulong> valid);
             if (_rows.And(input, input.Selection, valid).IsEmpty)
@@ -399,6 +548,43 @@ internal sealed class BytesExtremeSlot<TResult> : AggregateSlot<TResult>, IBytes
 
         Sink sink = new Sink(this);
         BytesWalk.Rows(ref sink, input, groups, ref _rows, ref _seen);
+    }
+
+    /// <summary>The rows of a dictionary block whose values are ranked: a row whose rank beats its group's best is offered.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void Ranked(BytesBlock dictionary, ReadOnlySpan<uint> codes, ReadOnlySpan<ulong> rows, ReadOnlySpan<int> groups, int start, int end)
+    {
+        ReadOnlySpan<int> ranks = _ranked.Ranks;
+        Span<int> bests = _ranked.Bests;
+        if (rows.IsEmpty)
+        {
+            codes = codes[start..end];
+            groups = groups.Slice(start, codes.Length);
+            for (int i = 0; i < codes.Length; i++)
+            {
+                int rank = ranks[(int)codes[i]];
+                ref int best = ref bests[groups[i]];
+                if (rank < best)
+                {
+                    best = rank;
+                    Offer(groups[i], dictionary[(int)codes[i]]);
+                }
+            }
+
+            return;
+        }
+
+        RowCursor picked = new RowCursor(rows, start, end);
+        while (picked.Next(out int row))
+        {
+            int rank = ranks[(int)codes[row]];
+            ref int best = ref bests[groups[row]];
+            if (rank < best)
+            {
+                best = rank;
+                Offer(groups[row], dictionary[(int)codes[row]]);
+            }
+        }
     }
 
     /// <summary>The rows <see cref="Chunked"/> takes at a time: where their groups' values lie, on the stack.</summary>
@@ -464,6 +650,7 @@ internal sealed class BytesExtremeSlot<TResult> : AggregateSlot<TResult>, IBytes
     internal override void Keep(ReadOnlySpan<int> groups)
     {
         // The values of the groups left out stay in the pages until the next compaction.
+        _ranked.Forget();
         long held = 0;
         for (int i = 0; i < groups.Length; i++)
         {

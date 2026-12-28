@@ -1046,9 +1046,12 @@ rows in flight behind each cache miss. The count then folds first, alone, its sh
 records into cache for the heavy one. An integer's minimum or maximum stores its choice as a select
 while the groups have seen fewer than 32 rows each on average, when a new extreme is as likely as not,
 and branches after that, when the branch predicts well. A text's minimum or maximum compares a chunk
-of rows against their groups' values before it offers any, and writes its values' bytes into the
-result's column as they lie, in pages of 128 KiB, and the answers of a batch of groups are read under
-one view of the records.
+of rows against their groups' values before it offers any. The rows of a dictionary of texts are read
+by their codes: once four rows for each of its values and one for each group were read under it, the
+values are ranked, and a row whose rank does not beat the best its group was offered is passed over
+without its text read. Past 262 144 groups, whose best ranks would take more than 1 MiB, those rows
+are read like any others. The values' bytes are kept in pages of 128 KiB and written into the result's
+column as they lie, and the answers of a batch of groups are read under one view of the records.
 
 ### 9.3 Statistics and zone maps
 

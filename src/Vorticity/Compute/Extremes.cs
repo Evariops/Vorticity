@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using Vorticity.Arrays;
 using Vorticity.Aggregating;
 using Vorticity.Arrays.Decoders.Canonical;
+using Vorticity.Buffers;
 using Vorticity.Types;
 using Vorticity.Types.Numerics;
 
@@ -36,16 +37,27 @@ internal static class Extremes
     internal static bool TryFind(
         CanonicalArena arena, int nodeIndex, ReadOnlySpan<int> rows, bool listed, bool wantMin, out int bestRow)
     {
-        // An encoded column is decoded: the row that holds the extreme is what is asked for, and a
-        // dictionary may hold entries no row names.
-        int index = arena.Decoded(ComparisonKernels.Unwrap(arena, nodeIndex));
+        // An encoded column is decoded, except a dictionary of texts, whose codes tell which rows hold a text already read.
+        int index = ComparisonKernels.Unwrap(arena, nodeIndex);
         CanonicalNode node = arena.GetNode(index);
+        bool coded = node.Kind == CanonicalKind.Dictionary && arena.GetNode(node.EncodedValuesIndex).Kind == CanonicalKind.VarBinView;
+        if (!coded)
+        {
+            node = arena.GetNode(arena.Decoded(index));
+        }
+
         ValidityMask mask = ValidityMask.From(arena, node.Validity);
         int count = listed ? rows.Length : node.Length;
         bestRow = -1;
         if (count == 0 || mask.AllInvalid)
         {
             return false;
+        }
+
+        if (coded)
+        {
+            ReadOnlySpan<uint> codes = MemoryMarshal.Cast<byte, uint>(node.Codes.Span);
+            return Coded(arena.GetNode(node.EncodedValuesIndex), codes, mask, rows, listed, count, wantMin, out bestRow);
         }
 
         switch (node.Kind)
@@ -315,6 +327,57 @@ internal static class Extremes
         }
 
         return best;
+    }
+
+    /// <summary>
+    /// <see cref="Bytes"/> over a dictionary's rows, a value read by the first of the rows that hold it alone: only the values
+    /// the rows name count, a dictionary holding others too.
+    /// </summary>
+    private static bool Coded(
+        CanonicalNode values, ReadOnlySpan<uint> codes, ValidityMask mask, ReadOnlySpan<int> rows, bool listed, int count, bool wantMin, out int bestRow)
+    {
+        bool allValid = mask.AllValid;
+        int unread = values.Length;
+        Block<ulong> marks = Blocks.Rent<ulong>(((unread - 1) >> 6) + 1);
+        try
+        {
+            Span<ulong> read = marks.AsSpan(0, ((unread - 1) >> 6) + 1);
+            read.Clear();
+            bestRow = -1;
+            ReadOnlySpan<byte> best = default;
+            for (int i = 0; i < count && unread != 0; i++)
+            {
+                int row = listed ? rows[i] : i;
+                if (!allValid && !mask.IsValid(row))
+                {
+                    continue;
+                }
+
+                uint code = codes[row];
+                ref ulong word = ref read[(int)(code >> 6)];
+                ulong bit = 1UL << (int)code;
+                if ((word & bit) != 0)
+                {
+                    continue;
+                }
+
+                word |= bit;
+                unread--;
+                ReadOnlySpan<byte> value = LiteralReader.ViewAt(values, (int)code);
+                int order = bestRow < 0 ? 0 : value.SequenceCompareTo(best);
+                if (bestRow < 0 || (wantMin ? order < 0 : order > 0))
+                {
+                    best = value;
+                    bestRow = row;
+                }
+            }
+
+            return bestRow >= 0;
+        }
+        finally
+        {
+            Blocks.Return(marks);
+        }
     }
 
     private static bool Bytes(
