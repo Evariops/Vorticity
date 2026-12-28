@@ -579,14 +579,15 @@ internal sealed partial class SortedRunsSource : KeySource
         }
 
         Forget();
-        List<(int Origin, SegmentRequestSet Read)> sets = [];
         long most = Math.Min(Interlocked.Read(ref _walked), AheadBytes);
-        long bytes = Register(run, in fence, sets);
-        if (bytes >= most)
+        if ((long)fence.Regions[0].Length + fence.Regions[1].Length >= most)
         {
+            // Read alone, by its own load.
             return;
         }
 
+        List<(int Origin, SegmentRequestSet Read)> sets = [];
+        long bytes = Register(run, in fence, sets);
         bool up = _direction > 0;
         PriorityQueue<Run, (byte[] Key, long Row)> coming = new PriorityQueue<Run, (byte[] Key, long Row)>(_heapSize, new WalkOrder(_layout, _direction));
         for (int slot = 0; slot < _heapSize; slot++)

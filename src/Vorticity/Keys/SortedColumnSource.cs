@@ -43,9 +43,11 @@ internal sealed class SortedColumnSource : ISortedEntries
     private RetainedChunks? _retained;
     private bool _ownsHeld = true;
 
-    // The walk under way (ReadAheadAsync): the way its last load went, 0 for one that was no step, and the bytes read for it.
+    // The walk under way (ReadAheadAsync): the way its last load went, 0 for one that was no step, the bytes read for it, and
+    // the set it reads ahead with, kept from one load to the next.
     private int _way;
     private long _walked;
+    private SegmentRequestSet? _coming;
     private long _loadedStart = -1;
     private long _loadedEnd = -1;
     private int _column = -1;
@@ -354,33 +356,48 @@ internal sealed class SortedColumnSource : ISortedEntries
         }
 
         int way = previous < 0 ? 0 : zone - previous;
-        if (way is not (1 or -1) || (_way != 0 && way != _way))
+        if (way is not (1 or -1))
         {
-            _walked = 0;
-        }
-
-        _way = way is 1 or -1 ? way : 0;
-        using SegmentRequestSet requests = new SegmentRequestSet();
-        long bytes = Register(zone, requests);
-        if (_held?.Holds(requests) == true)
-        {
+            _way = 0;
             return;
         }
 
-        int zones = 1;
-        long most = Math.Min(_walked, KeySource.AheadBytes);
-        int first = ZoneOf(_firstRow);
-        int last = ZoneOf(_rowCount - 1);
-        for (int next = zone + way; way != 0 && bytes < most && next >= first && next <= last; next += way)
+        SegmentRequestSet requests = _coming ??= new SegmentRequestSet();
+        try
         {
-            bytes += Register(next, requests);
-            zones++;
-        }
+            if (way != _way)
+            {
+                // From a seek, the zone it loaded; from a turn, nothing yet.
+                _walked = _way == 0 ? Register(previous, requests) : 0;
+                _way = way;
+                requests.Release();
+            }
 
-        _walked += bytes;
-        if (zones > 1)
+            long bytes = Register(zone, requests);
+            if (_held?.Holds(requests) == true)
+            {
+                return;
+            }
+
+            int zones = 1;
+            long most = Math.Min(_walked, KeySource.AheadBytes);
+            int first = ZoneOf(_firstRow);
+            int last = ZoneOf(_rowCount - 1);
+            for (int next = zone + way; bytes < most && next >= first && next <= last; next += way)
+            {
+                bytes += Register(next, requests);
+                zones++;
+            }
+
+            _walked += bytes;
+            if (zones > 1)
+            {
+                await ReadTogetherAsync(requests, zones, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        finally
         {
-            await ReadTogetherAsync(requests, zones, cancellationToken).ConfigureAwait(false);
+            requests.Release();
         }
     }
 
@@ -617,6 +634,8 @@ internal sealed class SortedColumnSource : ISortedEntries
         }
 
         _held = null;
+        _coming?.Dispose();
+        _coming = null;
         _column = -1;
         _loadedStart = -1;
         _loadedEnd = -1;
