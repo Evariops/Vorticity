@@ -162,7 +162,13 @@ public sealed class DictionaryGroupKeysTests
                     assigned.Assign(batch, [slice], count, selection, Blocks.Allocate<int>(count), new GroupRanges());
                     Assert.Equal(assigned.Count, met.Count);
                     Assert.Equal(assigned.NullNumber, met.NullNumber);
+
+                    // The groups are read from the arenas' blocks by address: an arena no one holds gives its blocks back
+                    // when it is finalized, and another test's values take their place.
+                    GC.KeepAlive(batch);
                 }
+
+                GC.KeepAlive(chunk);
             }
 
             // Texts past a word turn the words into bytes in the first block they come in, which is assigned.
