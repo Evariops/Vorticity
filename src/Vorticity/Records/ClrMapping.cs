@@ -498,9 +498,12 @@ internal static class TemporalUnits
     }
 
     /// <summary>UTC ticks seen in <paramref name="zone"/>; false when the local time falls outside <see cref="DateTime"/>'s range.</summary>
-    internal static bool TryZoned(long utcTicks, TimeZoneInfo zone, out DateTimeOffset value)
+    internal static bool TryZoned(long utcTicks, TimeZoneInfo zone, out DateTimeOffset value) =>
+        TryZoned(utcTicks, zone.GetUtcOffset(new DateTime(utcTicks, DateTimeKind.Utc)), out value);
+
+    /// <summary>UTC ticks seen at <paramref name="offset"/>; false when the local time falls outside <see cref="DateTime"/>'s range.</summary>
+    internal static bool TryZoned(long utcTicks, TimeSpan offset, out DateTimeOffset value)
     {
-        TimeSpan offset = zone.GetUtcOffset(new DateTime(utcTicks, DateTimeKind.Utc));
         long local = utcTicks + offset.Ticks;
         if (local < 0 || local > DateTime.MaxValue.Ticks)
         {

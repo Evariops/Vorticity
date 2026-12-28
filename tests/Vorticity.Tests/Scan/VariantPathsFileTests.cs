@@ -200,6 +200,50 @@ public sealed partial class VariantPathsFileTests
         }
     }
 
+    /// <summary>
+    /// A directory whose groups are cut across the file's blocks: a block that lies in two groups, some of its rows kept, says
+    /// neither's count, and the one row the next block keeps of the second makes it no group of which none is kept.
+    /// </summary>
+    [Fact]
+    public async Task AGroupABlockStraddlesIsNotCountedByItsOtherBlocks()
+    {
+        const int GroupRows = 384;
+        const int Straddled = 300;
+        const int Alone = 600;
+        Tagged[] rows = [.. Enumerable.Range(0, 4 * GroupRows).Select(i => new Tagged(
+            i is Straddled or Alone ? 1 : 2 * (i % 2),
+            Variant.Object(($"group{i / GroupRows}", Variant.From(i)), (i == Alone ? "alone" : "others", Variant.From(i))),
+            Variant.Object(("tenant", Variant.From("t")))))];
+        VortexWriteOptions options = new VortexWriteOptions { RowBlockSize = GranuleRows };
+        PathCensus census = new PathCensus(options.StringBoundBytes, GroupRows);
+        foreach (Tagged row in rows)
+        {
+            census.Add(row.Attributes.Metadata.Span, row.Attributes.Value.Span);
+        }
+
+        options = options with { VariantDirectories = new Dictionary<string, VariantDirectory> { [nameof(Tagged.Attributes)] = VariantDirectory.From(census, null, GroupRows) } };
+        census.Release();
+        string path = Path.Combine(AppContext.BaseDirectory, $"variant-paths-{Environment.ProcessId}-{Guid.NewGuid():N}.vortex");
+        await using (VortexFileWriter writer = VortexSession.Default.CreateWriter<Tagged>(path, options))
+        {
+            await writer.WriteAsync<Tagged>(rows, Ct);
+            await writer.CompleteAsync(Ct);
+        }
+
+        try
+        {
+            await using VortexFile file = await VortexFile.OpenAsync(path, Ct);
+            VariantPaths found = await file.Scan<Tagged>().Where(r => r.Id == 1).PathsAsync(r => r.Attributes, cancellationToken: Ct);
+            Assert.Equal(1, found.Reading.Directories);
+            Assert.True(found.Complete);
+            Assert.Equal(["#Object", "/alone#Integer", "/group0#Integer", "/group1#Integer", "/others#Integer"], found.Select(Key).Order(StringComparer.Ordinal));
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
     private static Item[] Items()
     {
         Random random = new Random(5);

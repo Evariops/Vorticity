@@ -48,4 +48,85 @@ public sealed class StorageAndZonesTests
         Assert.Same(first, ZoneOffsets.For(two));
         Assert.NotSame(first, ZoneOffsets.For(five));
     }
+    /// <summary>
+    /// The instants of a column read with their zone's offset kept from one to the next are those the zone gives each: every
+    /// zone of the system, from 1900 to 2100, in order and in none, and a tick either side of its changes.
+    /// </summary>
+    [Fact]
+    public void AColumnsInstantsAreEachAtTheirZonesOffset()
+    {
+        Random random = new Random(45);
+        long first = new DateTime(1900, 1, 1, 0, 0, 0, DateTimeKind.Utc).Ticks;
+        long last = new DateTime(2100, 1, 1, 0, 0, 0, DateTimeKind.Utc).Ticks;
+        foreach (TimeZoneInfo zone in TimeZoneInfo.GetSystemTimeZones())
+        {
+            VortexType type = VortexType.Timestamp(TimeUnit.Nanoseconds, zone.Id);
+            if (type.ZoneInfo.BaseUtcOffset != zone.BaseUtcOffset)
+            {
+                continue;
+            }
+
+            Temporal.Zoneds column = Temporal.Zoneds.Of(type);
+            long at = random.NextInt64(first, last);
+            for (int i = 0; i < 400; i++)
+            {
+                at = i % 8 == 0 ? random.NextInt64(first, last) : Math.Min(at + random.NextInt64(TimeSpan.TicksPerDay * 40), last);
+                long change = Change(type.ZoneInfo, at, at + (TimeSpan.TicksPerDay * 30));
+                foreach (long ticks in (long[])[at, change - 1, change])
+                {
+                    long stored = (ticks - DateTime.UnixEpoch.Ticks) * 100;
+                    DateTimeOffset expected = Temporal.Zoneds.One(type, stored, 0);
+                    DateTimeOffset read = column.Convert(stored, 0);
+                    Assert.True(expected.EqualsExact(read), $"{zone.Id}: {read:O} for {expected:O}");
+                }
+            }
+        }
+    }
+
+    // .NET gives Sydney its winter offset for the last eleven hours of 2037, which end at midnight: the midnights around them
+    // have one offset. Every zone, the hours around each new year.
+    [Fact]
+    public void AnOffsetThatLastsLessThanADayIsTheZonesToo()
+    {
+        foreach (TimeZoneInfo zone in TimeZoneInfo.GetSystemTimeZones())
+        {
+            VortexType type = VortexType.Timestamp(TimeUnit.Microseconds, zone.Id);
+            Temporal.Zoneds column = Temporal.Zoneds.Of(type);
+            ZoneCursor cursor = default;
+            for (int year = 1950; year < 2060; year++)
+            {
+                DateTime start = new DateTime(year, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+                for (int hour = -36; hour <= 36; hour += 3)
+                {
+                    long stored = (start.AddHours(hour).Ticks - DateTime.UnixEpoch.Ticks) / TimeSpan.TicksPerMicrosecond;
+                    foreach (long at in (long[])[stored - 1, stored])
+                    {
+                        DateTimeOffset expected = Temporal.Zoneds.One(type, at, 0);
+                        Assert.True(expected.EqualsExact(column.Convert(at, 0)), $"{zone.Id}: {expected:O}");
+                        Assert.Equal(expected.Offset.TotalMicroseconds, ZoneOffsets.For(type.ZoneInfo).OffsetAt(at, 1_000_000, ref cursor));
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>The first tick in (<paramref name="from"/>, <paramref name="to"/>] whose offset is that of <paramref name="to"/>.</summary>
+    private static long Change(TimeZoneInfo zone, long from, long to)
+    {
+        TimeSpan after = zone.GetUtcOffset(new DateTime(to, DateTimeKind.Utc));
+        while (to - from > 1)
+        {
+            long middle = from + ((to - from) / 2);
+            if (zone.GetUtcOffset(new DateTime(middle, DateTimeKind.Utc)) == after)
+            {
+                to = middle;
+            }
+            else
+            {
+                from = middle;
+            }
+        }
+
+        return to;
+    }
 }

@@ -107,6 +107,7 @@ internal sealed class ScanBuilder
 
     private bool _keepEncodings;
     private bool _sinkDecodes;
+    private ApartVariants _variantsApart;
 
     /// <summary>
     /// Decodes nothing ahead and reads the next <paramref name="splits"/> splits of a scan of one lane
@@ -720,27 +721,40 @@ internal sealed class ScanBuilder
     /// <summary>
     /// The rows of the scan with its shredded variant columns handed back as their shredding holds them, and of their keys
     /// those <paramref name="keys"/> names alone decoded, every key for null (<see cref="Arrays.ScanContext.ApartKeys"/>): a
-    /// census's read of a part of the rows, whose directory says which keys they hold.
+    /// census's read of a part of the rows, whose directory says which keys they hold. Its typed columns' values, or which
+    /// rows hold one alone, as <paramref name="read"/> says.
     /// </summary>
-    internal IAsyncEnumerable<RecordBatch> ApartAsync(Types.Variants.ApartKeys? keys)
+    internal IAsyncEnumerable<RecordBatch> ApartAsync(Types.Variants.ApartKeys? keys, ApartVariants read = ApartVariants.Values)
     {
         IAsyncEnumerable<RecordBatch> scan = WholeAsync(excluded: null, out BatchAsyncEnumerable batches);
         batches.Granules = _granules;
 
-        // A census's own read of a part of the rows, no filter of its own: its enumerator told, where a flag on every scan's
-        // enumerable made each scan's allocation 8 bytes more.
-        return ReferenceEquals(scan, batches) && _variantKeys is null
-            ? new ApartBatches(batches, keys)
+        // A census's own read of a part of the rows, its blocks named by a mask at most and no filter of its own: its
+        // enumerator told, where a flag on every scan's enumerable made each scan's allocation 8 bytes more.
+        return (ReferenceEquals(scan, batches) || scan is LiveBatches) && _variantKeys is null
+            ? new ApartBatches(batches, (scan as LiveBatches)?.Live, keys, read)
             : throw new InvalidOperationException("A read of variants as their shredding holds them takes no filter, take or keys of its own.");
     }
 
+    /// <summary>
+    /// Hands the scan's shredded variant columns to its consumer as their shredding holds them, for a census of their paths
+    /// (<see cref="Types.Variants.ApartCensus"/>), when its filter reads no variant column, which it reads put back together.
+    /// </summary>
+    /// <returns>This builder.</returns>
+    internal ScanBuilder ForCensus()
+    {
+        _variantsApart = (_filterPaths ?? []).TrueForAll(path => !ReadsVariant(path)) ? ApartVariants.Presence : ApartVariants.None;
+        return this;
+    }
+
     /// <summary>The batches of a scan whose shredded variants are handed back as their shredding holds them (<see cref="Arrays.ScanContext.VariantsApart"/>).</summary>
-    private sealed class ApartBatches(BatchAsyncEnumerable batches, Types.Variants.ApartKeys? keys) : IAsyncEnumerable<RecordBatch>
+    private sealed class ApartBatches(BatchAsyncEnumerable batches, BlockMask? live, Types.Variants.ApartKeys? keys, ApartVariants read) : IAsyncEnumerable<RecordBatch>
     {
         public IAsyncEnumerator<RecordBatch> GetAsyncEnumerator(CancellationToken cancellationToken = default)
         {
-            BatchAsyncEnumerator enumerator = (BatchAsyncEnumerator)batches.GetAsyncEnumerator(cancellationToken);
-            enumerator.VariantsApart = true;
+            BatchAsyncEnumerator enumerator = (BatchAsyncEnumerator)(
+                live is null ? batches.GetAsyncEnumerator(cancellationToken) : batches.ScanAsync(live, cancellationToken));
+            enumerator.VariantsApart = read;
             enumerator.FewRowsOfChunks = true;
             if (keys is not null)
             {
@@ -853,6 +867,7 @@ internal sealed class ScanBuilder
             Compact = _compact,
             KeepEncodings = _keepEncodings,
             SinkDecodes = _sinkDecodes,
+            VariantsApart = _variantsApart,
             WidenRows = _orderPath is null && !_reverse ? (int)Capped(WindowBatch(natural)) : 0,
         };
 
@@ -907,6 +922,8 @@ internal sealed class ScanBuilder
     /// <summary>The batches of an unfiltered scan that reads only the splits a mask keeps.</summary>
     private sealed class LiveBatches(BatchAsyncEnumerable batches, BlockMask live) : IAsyncEnumerable<RecordBatch>
     {
+        internal BlockMask Live => live;
+
         public IAsyncEnumerator<RecordBatch> GetAsyncEnumerator(CancellationToken cancellationToken = default) =>
             batches.ScanAsync(live, cancellationToken);
     }
@@ -1847,7 +1864,7 @@ internal sealed class ScanBuilder
         long held = 0;
         try
         {
-            await foreach (PartRows part in PartRowsAsync(verdicts, judge, columns, keys, cancellationToken).ConfigureAwait(false))
+            await foreach (PartRows part in PartRowsAsync(verdicts, judge, columns, keys, question.Memory, cancellationToken).ConfigureAwait(false))
             {
                 RecordBatch batch = part.Batch;
                 long heldKeys = 0;
@@ -1937,10 +1954,12 @@ internal sealed class ScanBuilder
     /// and the filter's, each batch's rows told kept or left: kept when the filter keeps them, inside the scan's rows, and
     /// not left out by <paramref name="judge"/>; a row of a group not kept in part, which a split wider than a group brings,
     /// neither. A shredded variant column is read as its shredding holds it, of its keys those <paramref name="keys"/> names
-    /// alone, when the filter reads no variant column, which it evaluates put back.
+    /// alone, when the filter reads no variant column, which it evaluates put back. The groups are the live blocks of one scan,
+    /// which reads each chunk once and, over a store whose read is a round trip, reads ahead under <paramref name="memory"/>:
+    /// a scan a run of groups asked for a chunk eight runs lie in eight times, one round trip after the other.
     /// </summary>
     private async IAsyncEnumerable<PartRows> PartRowsAsync(
-        Types.Variants.GroupVerdicts verdicts, KeptRows judge, List<FieldExpr> columns, Types.Variants.ApartKeys keys,
+        Types.Variants.GroupVerdicts verdicts, KeptRows judge, List<FieldExpr> columns, Types.Variants.ApartKeys keys, QueryMemory? memory,
         [System.Runtime.CompilerServices.EnumeratorCancellation] System.Threading.CancellationToken cancellationToken)
     {
         bool apart = columns.Count > 0 && (_filterPaths ?? []).TrueForAll(path => !ReadsVariant(path));
@@ -1950,109 +1969,115 @@ internal sealed class ScanBuilder
         byte[] states = [];
         PartRows rows = new PartRows();
 
-        // Each run of groups kept in part read by its rows, which a mask of its blocks read a split at a time: a split wider
-        // than a group read the groups beside an edge too, four times the rows.
-        for (int first = 0; first < verdicts.Groups; first++)
+        BlockMask groups = new BlockMask(verdicts.Rows, verdicts.GroupRows);
+        int first = verdicts.Groups;
+        int last = 0;
+        for (int g = 0; g < verdicts.Groups; g++)
         {
-            if (!verdicts.IsPart(first))
+            if (verdicts.IsPart(g))
+            {
+                first = Math.Min(first, g);
+                last = g;
+            }
+            else
+            {
+                groups.Kill(g);
+            }
+        }
+
+        if (first > last)
+        {
+            yield break;
+        }
+
+        ScanBuilder read = new ScanBuilder(_file)
+            .Rows(new RowRange(first * verdicts.GroupRows, Math.Min((last + 1) * verdicts.GroupRows, verdicts.Rows)))
+            .WithGranules(_granules).WithPruned(groups).WithMaxBatchRows((int)Math.Min(verdicts.GroupRows, int.MaxValue));
+        read._metrics = _metrics;
+        read._indexes = _indexes;
+        FieldMaskBuilder fields = read.Fields();
+        foreach (FieldExpr column in columns)
+        {
+            ScanProjection.IncludeField(_file.DType, column, fields, nameof(columns));
+        }
+
+        foreach (FieldExpr path in _filterPaths ?? [])
+        {
+            ScanProjection.IncludeField(_file.DType, path, fields, nameof(columns));
+        }
+
+        using QueryMemory.Reservation ahead = read.ReserveReadsAhead(memory);
+        await foreach (RecordBatch batch in (apart ? read.ApartAsync(keys, ApartVariants.Presence) : read.ExecuteAsync()).WithCancellation(cancellationToken).ConfigureAwait(false))
+        {
+            int count = batch.RowCount;
+            int words = (count + 63) >> 6;
+            if (count == 0)
             {
                 continue;
             }
 
-            int last = first;
-            while (last + 1 < verdicts.Groups && verdicts.IsPart(last + 1))
+            if (rows.Keep.Length < words)
             {
-                last++;
+                rows.Keep = new ulong[words];
+                rows.Other = new ulong[words];
             }
 
-            RowRange groups = new RowRange(first * verdicts.GroupRows, Math.Min((last + 1) * verdicts.GroupRows, verdicts.Rows));
-            first = last;
-            ScanBuilder read = new ScanBuilder(_file).Rows(groups).WithGranules(_granules);
-            read._metrics = _metrics;
-            read._indexes = _indexes;
-            FieldMaskBuilder fields = read.Fields();
-            foreach (FieldExpr column in columns)
+            Span<ulong> keep = rows.Keep.AsSpan(0, words);
+            keep.Clear();
+            if (evaluator is not null)
             {
-                ScanProjection.IncludeField(_file.DType, column, fields, nameof(columns));
+                if (states.Length < count)
+                {
+                    states = new byte[count];
+                }
+
+                evaluator.Evaluate(batch.Arena, batch.RootIndex, count, states.AsSpan(0, count));
+                Trilean.ToWords(states.AsSpan(0, count), Trilean.True, equal: true, keep);
+            }
+            else
+            {
+                keep.Fill(ulong.MaxValue);
             }
 
-            foreach (FieldExpr path in _filterPaths ?? [])
+            // The rows outside the scan's, and those left out, are not kept.
+            long start = batch.StartRow;
+            long end = start + count;
+            Clear(keep, start, start, Math.Min(end, range.Start));
+            Clear(keep, start, Math.Max(start, range.End), end);
+            if (excluded is not null)
             {
-                ScanProjection.IncludeField(_file.DType, path, fields, nameof(columns));
+                for (int run = excluded.FirstEndingAfter(start); run < excluded.Runs && excluded.StartOf(run) < end; run++)
+                {
+                    Clear(keep, start, Math.Max(start, excluded.StartOf(run)), Math.Min(end, excluded.EndOf(run)));
+                }
             }
 
-            await foreach (RecordBatch batch in (apart ? read.ApartAsync(keys) : read.ExecuteAsync()).WithCancellation(cancellationToken).ConfigureAwait(false))
+            Span<ulong> other = rows.Other.AsSpan(0, words);
+            for (int w = 0; w < words; w++)
             {
-                int count = batch.RowCount;
-                int words = (count + 63) >> 6;
-                if (count == 0)
-                {
-                    continue;
-                }
-
-                if (rows.Keep.Length < words)
-                {
-                    rows.Keep = new ulong[words];
-                    rows.Other = new ulong[words];
-                }
-
-                Span<ulong> keep = rows.Keep.AsSpan(0, words);
-                keep.Clear();
-                if (evaluator is not null)
-                {
-                    if (states.Length < count)
-                    {
-                        states = new byte[count];
-                    }
-
-                    evaluator.Evaluate(batch.Arena, batch.RootIndex, count, states.AsSpan(0, count));
-                    Trilean.ToWords(states.AsSpan(0, count), Trilean.True, equal: true, keep);
-                }
-                else
-                {
-                    keep.Fill(ulong.MaxValue);
-                }
-
-                // The rows outside the scan's, and those left out, are not kept.
-                long start = batch.StartRow;
-                long end = start + count;
-                Clear(keep, start, start, Math.Min(end, range.Start));
-                Clear(keep, start, Math.Max(start, range.End), end);
-                if (excluded is not null)
-                {
-                    for (int run = excluded.FirstEndingAfter(start); run < excluded.Runs && excluded.StartOf(run) < end; run++)
-                    {
-                        Clear(keep, start, Math.Max(start, excluded.StartOf(run)), Math.Min(end, excluded.EndOf(run)));
-                    }
-                }
-
-                Span<ulong> other = rows.Other.AsSpan(0, words);
-                for (int w = 0; w < words; w++)
-                {
-                    other[w] = ~keep[w];
-                }
-
-                if ((count & 63) != 0)
-                {
-                    keep[^1] &= (1UL << (count & 63)) - 1;
-                    other[^1] &= (1UL << (count & 63)) - 1;
-                }
-
-                for (long g = start / verdicts.GroupRows; g * verdicts.GroupRows < end; g++)
-                {
-                    if (!verdicts.IsPart((int)g))
-                    {
-                        long from = Math.Max(start, g * verdicts.GroupRows);
-                        long to = Math.Min(end, (g + 1) * verdicts.GroupRows);
-                        Clear(keep, start, from, to);
-                        Clear(other, start, from, to);
-                    }
-                }
-
-                rows.Batch = batch;
-                rows.Words = words;
-                yield return rows;
+                other[w] = ~keep[w];
             }
+
+            if ((count & 63) != 0)
+            {
+                keep[^1] &= (1UL << (count & 63)) - 1;
+                other[^1] &= (1UL << (count & 63)) - 1;
+            }
+
+            for (long g = start / verdicts.GroupRows; g * verdicts.GroupRows < end; g++)
+            {
+                if (!verdicts.IsPart((int)g))
+                {
+                    long from = Math.Max(start, g * verdicts.GroupRows);
+                    long to = Math.Min(end, (g + 1) * verdicts.GroupRows);
+                    Clear(keep, start, from, to);
+                    Clear(other, start, from, to);
+                }
+            }
+
+            rows.Batch = batch;
+            rows.Words = words;
+            yield return rows;
         }
 
         static void Clear(Span<ulong> words, long first, long from, long to) => ClearRows(words, first, from, to);

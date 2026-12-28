@@ -3,9 +3,11 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO.Hashing;
 using System.Text;
 using System.Text.Json;
 using System.Text.Unicode;
+using System.Threading;
 using Vorticity.Buffers;
 
 namespace Vorticity.Types.Variants;
@@ -990,6 +992,11 @@ internal static class VariantEncoding
     /// front of them once their count and sizes are known, an object's values put in its keys' order then. A tree of nodes
     /// took a list a container, an array a key and a scalar, a set of the keys and a copy of each level into the next:
     /// 7.86 KB and 4.08 us for an object of fifteen members in 400 bytes of JSON.
+    /// <para>
+    /// The documents of a column mostly name the same keys in the same order. Those of the last two that did are kept with
+    /// their dictionary (<see cref="JsonKeys"/>), and a document is first written in the second pass alone, each key held
+    /// against the one in its place; at the first that differs, or any fault, it is read again in two.
+    /// </para>
     /// </remarks>
     /// <exception cref="ArgumentException">The text is not one JSON document of UTF-8, or an object repeats a key.</exception>
     internal static (byte[] Metadata, byte[] Value) FromJson(ReadOnlySpan<byte> utf8)
@@ -999,10 +1006,23 @@ internal static class VariantEncoding
         try
         {
             Utf8JsonReader reader = new(utf8, options);
+            if (JsonKeys.Last is { } keys)
+            {
+                bool same = writing.TryWrite(ref reader, keys);
+                JsonKeys.Met(keys, same);
+                if (same)
+                {
+                    return (keys.Metadata, writing.Written.ToArray());
+                }
+
+                reader = new Utf8JsonReader(utf8, options);
+            }
+
             byte[] metadata = writing.Dictionary(ref reader);
             reader = new Utf8JsonReader(utf8, options);
             _ = reader.Read();
-            writing.Value(ref reader);
+            _ = writing.Value(ref reader);
+            writing.Keep();
             return (metadata, writing.Written.ToArray());
         }
         finally
@@ -1039,15 +1059,62 @@ internal static class VariantEncoding
         /// <summary>The dictionary, which names a key an object repeats.</summary>
         private byte[]? _metadata;
 
+        /// <summary>The keys the text is held against, in the pass that makes no dictionary; null in the two others.</summary>
+        private JsonKeys? _known;
+
+        /// <summary>The keys the first pass met and their bytes.</summary>
+        private int _count;
+        private int _keyBytes;
+
+        private readonly int _textBytes;
+
         internal JsonWriting(int textBytes)
         {
+            _textBytes = textBytes;
             _value = Whole<byte>(Math.Max(256, textBytes + 64));
-            _keys = Whole<byte>(Math.Max(16, textBytes));
-            _occurrences = Whole<Occurrence>(32);
             _members = Whole<Member>(32);
         }
 
         internal readonly ReadOnlySpan<byte> Written => _value.AsSpan(0, _length);
+
+        /// <summary>
+        /// The value written in one pass, the text naming <paramref name="keys"/> and no other; false when it does not, or is
+        /// not one document that can be written, which the two passes then tell: nothing is kept of this one.
+        /// </summary>
+        internal bool TryWrite(ref Utf8JsonReader reader, JsonKeys keys)
+        {
+            bool written;
+            _known = keys;
+            _metadata = keys.Metadata;
+            try
+            {
+                written = reader.Read() && Value(ref reader) && _next == keys.Count && !reader.Read();
+            }
+            catch (Exception fault) when (fault is JsonException or ArgumentException)
+            {
+                written = false;
+            }
+
+            _known = null;
+            if (!written)
+            {
+                _metadata = null;
+                _length = 0;
+                _next = 0;
+                _open = 0;
+            }
+
+            return written;
+        }
+
+        /// <summary>Keeps the keys of the two passes for the documents to come.</summary>
+        internal readonly void Keep()
+        {
+            if (_count > 0)
+            {
+                JsonKeys.Keep(_keys.AsSpan(0, _keyBytes), _occurrences.AsSpan(0, _count), _ids.AsSpan(0, _count), _metadata!);
+            }
+        }
 
         /// <summary>
         /// The first pass: the text checked to be one document, its keys gathered, sorted and made unique, each
@@ -1057,6 +1124,8 @@ internal static class VariantEncoding
         {
             int count = 0;
             int bytes = 0;
+            _keys = Whole<byte>(Math.Max(16, _textBytes));
+            _occurrences = Whole<Occurrence>(32);
             try
             {
                 if (!reader.Read())
@@ -1098,6 +1167,8 @@ internal static class VariantEncoding
                 throw new ArgumentException($"The text is not JSON: {malformed.Message}", "utf8", malformed);
             }
 
+            _count = count;
+            _keyBytes = bytes;
             if (count == 0)
             {
                 return _metadata = EmptyMetadata;
@@ -1161,17 +1232,18 @@ internal static class VariantEncoding
             return _metadata = metadata;
         }
 
-        /// <summary>The second pass: the value at <paramref name="reader"/>'s token written, and every value it holds.</summary>
-        internal void Value(ref Utf8JsonReader reader)
+        /// <summary>
+        /// The second pass: the value at <paramref name="reader"/>'s token written, and every value it holds; false once a key
+        /// is not the one known in its place.
+        /// </summary>
+        internal bool Value(ref Utf8JsonReader reader)
         {
             switch (reader.TokenType)
             {
                 case JsonTokenType.StartObject:
-                    Object(ref reader);
-                    break;
+                    return Object(ref reader);
                 case JsonTokenType.StartArray:
-                    Array(ref reader);
-                    break;
+                    return Array(ref reader);
                 case JsonTokenType.String:
                     String(ref reader);
                     break;
@@ -1188,6 +1260,8 @@ internal static class VariantEncoding
                     };
                     break;
             }
+
+            return true;
         }
 
         internal readonly void Return()
@@ -1203,16 +1277,26 @@ internal static class VariantEncoding
         private readonly ReadOnlySpan<byte> Key(Occurrence occurrence) => _keys.AsSpan(occurrence.Start, occurrence.Length);
 
         /// <summary>An object: its values written in the text's order, then moved behind its header in its keys' order.</summary>
-        private void Object(ref Utf8JsonReader reader)
+        private bool Object(ref Utf8JsonReader reader)
         {
             int start = _length;
             int first = _open;
             while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
             {
-                int id = _ids[_next++];
+                int id = _known is null ? _ids[_next] : _known.IdAt(_next, ref reader);
+                if (id < 0)
+                {
+                    return false;
+                }
+
+                _next++;
                 _ = reader.Read();
                 int at = _length;
-                Value(ref reader);
+                if (!Value(ref reader))
+                {
+                    return false;
+                }
+
                 Open(new Member(id, at, _length - at));
             }
 
@@ -1287,17 +1371,22 @@ internal static class VariantEncoding
             ParquetVariant.Put(value, ref put, (uint)offset, offsetWidth);
             _length += header;
             _open = first;
+            return true;
         }
 
         /// <summary>An array: its elements written in order, then moved behind its header.</summary>
-        private void Array(ref Utf8JsonReader reader)
+        private bool Array(ref Utf8JsonReader reader)
         {
             int start = _length;
             int first = _open;
             while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
             {
                 int at = _length;
-                Value(ref reader);
+                if (!Value(ref reader))
+                {
+                    return false;
+                }
+
                 Open(new Member(0, at, _length - at));
             }
 
@@ -1320,6 +1409,7 @@ internal static class VariantEncoding
             ParquetVariant.Put(value, ref put, (uint)size, offsetWidth);
             _length += header;
             _open = first;
+            return true;
         }
 
         /// <summary>A string, in the short form when it fits in the header's six bits.</summary>
@@ -1442,6 +1532,107 @@ internal static class VariantEncoding
 
     /// <summary>A key as the text names it: its bytes' place among the keys gathered, and which occurrence it is.</summary>
     private readonly record struct Occurrence(int Start, int Length, int Index);
+
+    /// <summary>
+    /// The keys of a JSON document in the order its text names them, with their dictionary and the id of each: those of the
+    /// last two documents that named the same, for the next ones, which mostly do. It is never written once made, and any
+    /// thread reads it.
+    /// </summary>
+    private sealed class JsonKeys
+    {
+        /// <summary>The keys kept at most, and their bytes: a document of more is written in two passes, whatever came before it.</summary>
+        private const int MostKeys = 256;
+        private const int MostBytes = 4 * 1024;
+
+        /// <summary>The documents in a row that name other keys before these are let go, so that none is read a third time for nothing.</summary>
+        private const int MostMisses = 8;
+
+        private static JsonKeys? s_last;
+
+        // The hash of the keys of the last document written in two passes.
+        private static ulong s_seen;
+
+        private readonly byte[] _bytes;
+        private readonly int[] _ends;
+        private readonly int[] _ids;
+        private int _misses;
+
+        private JsonKeys(byte[] bytes, int[] ends, int[] ids, byte[] metadata)
+        {
+            _bytes = bytes;
+            _ends = ends;
+            _ids = ids;
+            Metadata = metadata;
+        }
+
+        /// <summary>The keys kept; null for none.</summary>
+        internal static JsonKeys? Last => Volatile.Read(ref s_last);
+
+        internal byte[] Metadata { get; }
+
+        internal int Count => _ids.Length;
+
+        /// <summary>The id of key <paramref name="index"/>, which <paramref name="reader"/> is at; -1 when it is another.</summary>
+        internal int IdAt(int index, ref Utf8JsonReader reader)
+        {
+            if (index >= _ids.Length || reader.ValueIsEscaped)
+            {
+                return -1;
+            }
+
+            int start = index == 0 ? 0 : _ends[index - 1];
+            return reader.ValueSpan.SequenceEqual(_bytes.AsSpan(start, _ends[index] - start)) ? _ids[index] : -1;
+        }
+
+        /// <summary>Tells whether a document named <paramref name="keys"/>.</summary>
+        internal static void Met(JsonKeys keys, bool same)
+        {
+            if (!same)
+            {
+                if (++keys._misses >= MostMisses)
+                {
+                    Interlocked.CompareExchange(ref s_last, null, keys);
+                }
+
+                return;
+            }
+
+            // The document before the next one names these: another's keys, met between two of them, take their place only
+            // when two in a row name them. Each is written once it has something to change, for the threads that read them.
+            if (keys._misses != 0)
+            {
+                keys._misses = 0;
+                Volatile.Write(ref s_seen, 0);
+            }
+        }
+
+        /// <summary>
+        /// Keeps the keys of a document, their <paramref name="bytes"/> one after another, when the one before it named the
+        /// same.
+        /// </summary>
+        internal static void Keep(ReadOnlySpan<byte> bytes, ReadOnlySpan<Occurrence> occurrences, ReadOnlySpan<int> ids, byte[] metadata)
+        {
+            if (occurrences.Length > MostKeys || bytes.Length > MostBytes)
+            {
+                return;
+            }
+
+            ulong hash = XxHash3.HashToUInt64(bytes, occurrences.Length);
+            if (Volatile.Read(ref s_seen) != hash)
+            {
+                Volatile.Write(ref s_seen, hash);
+                return;
+            }
+
+            int[] ends = new int[occurrences.Length];
+            foreach (Occurrence key in occurrences)
+            {
+                ends[key.Index] = key.Start + key.Length;
+            }
+
+            Volatile.Write(ref s_last, new JsonKeys(bytes.ToArray(), ends, ids.ToArray(), metadata));
+        }
+    }
 
     /// <summary>A member of a container being written: its key's id, and where its value's bytes lie.</summary>
     private readonly record struct Member(int Id, int Start, int Length);

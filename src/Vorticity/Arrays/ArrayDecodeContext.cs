@@ -23,10 +23,10 @@ internal sealed class ArrayDecodeContext
     private readonly ScanContext _scan;
     private int _depth;
 
-    // A one-shot grant for the next node dispatched, taken at dispatch into `_keepHere` and cleared,
-    // so no child inherits it unless a wrapper passes it on explicitly.
-    private bool _keepNext;
-    private bool _keepHere;
+    // One-shot grants for the next node dispatched, taken at dispatch into `_here` and cleared,
+    // so no child inherits them unless a wrapper passes them on explicitly.
+    private Grants _next;
+    private Grants _here;
 
     // Whether the variant of the chunk a flat layout decodes now may give its residual alone; taken by that variant's
     // decoder, so that none below it does, and cleared by the reader after the decode.
@@ -128,7 +128,7 @@ internal sealed class ArrayDecodeContext
     internal int DecodeRoot(in ArrayNode node, DType dtype, int length, bool keepEncoding)
     {
         _depth = 0;
-        _keepNext = keepEncoding;
+        _next = keepEncoding ? Grants.Encoding : Grants.None;
         return DecodeNode(in node, dtype, length);
     }
 
@@ -137,19 +137,111 @@ internal sealed class ArrayDecodeContext
     /// canonical form. Valid only at the decoder's entry: every child it decodes takes the grant
     /// over, so a decoder reads it before decoding anything.
     /// </summary>
-    internal bool KeepsEncoding => _keepHere;
+    internal bool KeepsEncoding => (_here & Grants.Encoding) != 0;
 
     /// <summary>
     /// Passes this decoder's grant to the next node it decodes, for a wrapper whose one child is
     /// the column itself -- an extension's storage.
     /// </summary>
-    internal void KeepEncodingInChild() => _keepNext = _keepHere;
+    internal void KeepEncodingInChild() => _next = _here;
 
     /// <summary>
     /// Grants the next node decoded the encoding, for a struct whose field its consumer reads encoded
     /// (<see cref="ScanContext.EncodedFields"/>).
     /// </summary>
-    internal void KeepEncodingInNext() => _keepNext = true;
+    internal void KeepEncodingInNext() => _next = Grants.Encoding;
+
+    /// <summary>
+    /// Whether the decoder now running may publish, in place of its values, a constant that wears their validity
+    /// (<see cref="Presence"/>): its consumer reads which rows hold a value and no value. Valid only at the
+    /// decoder's entry, as <see cref="KeepsEncoding"/>.
+    /// </summary>
+    internal bool ReadsPresence => (_here & Grants.Presence) != 0;
+
+    /// <summary>
+    /// Asks of the next node decoded which of its rows hold a value alone: of a struct's fields, each as it is asked of the
+    /// struct; of a node that does not take the grant, its values, whose validity says as much.
+    /// </summary>
+    internal void ReadPresenceInNext() => _next = Grants.Presence;
+
+    /// <summary>
+    /// Which of the rows <c>[start, start + count)</c> of <paramref name="node"/> hold a value, from its validity child alone,
+    /// as a constant wearing it: -1 for a node whose encoding keeps its validity elsewhere, or whose dtype no constant holds.
+    /// </summary>
+    private int PresenceOf(ArrayDecoder decoder, in ArrayNode node, DType dtype, int length, int start, int count)
+    {
+        if (count == 0 || !TakesPresence(dtype) || decoder.ValidityChildOf(in node, dtype, length) is not (>= 0 and int child))
+        {
+            return -1;
+        }
+
+        Validity validity = start == 0 && count == length
+            ? DecodeValidity(in node, child, dtype.Nullability, length)
+            : DecodeValidityRange(in node, child, dtype.Nullability, length, start, count);
+        return Presence(dtype, count, validity);
+    }
+
+    /// <summary>Whether a constant holds a value of <paramref name="dtype"/>, whose presence a node of it is then read as.</summary>
+    internal static bool TakesPresence(DType dtype) =>
+        dtype.Kind is DTypeKind.Bool or DTypeKind.Primitive or DTypeKind.Utf8 or DTypeKind.Binary;
+
+    /// <summary>
+    /// What a decoder asked which rows hold a value hands back (<see cref="ReadsPresence"/>): a constant of
+    /// <paramref name="dtype"/>, its one value of no meaning, wearing <paramref name="validity"/>.
+    /// </summary>
+    internal int Presence(DType dtype, int count, Validity validity)
+    {
+        Span<byte> element = stackalloc byte[16];
+        element.Clear();
+        int width = dtype.Kind switch
+        {
+            DTypeKind.Bool => 1,
+            DTypeKind.Primitive => dtype.PType.ByteWidth(),
+            _ => 0,
+        };
+        return Canonical.AddConstant(dtype, count, validity, element[..width]);
+    }
+
+    /// <summary>
+    /// Decodes which rows of child <paramref name="childIndex"/> hold a value, every row of it: from its validity where its
+    /// encoding says it so, again for each range of the parent, a bitmap being less than the block that would keep it; its
+    /// values otherwise, once for all of them (<see cref="DecodeWholeChild"/>).
+    /// </summary>
+    internal Validity DecodeWholePresence(in ArrayNode node, int childIndex, DType childDType, int childLength)
+    {
+        ArrayNode child = node.GetChild(childIndex);
+        int decoded;
+        if (TakesPresence(childDType) && ArrayDecoderTable.Require(_scan, child.Encoding, child.EncodingSpecIndex).ReadsPresence(in child, childDType, childLength))
+        {
+            ReadPresenceInNext();
+            decoded = DecodeChild(in node, childIndex, childDType, childLength);
+        }
+        else
+        {
+            decoded = DecodeWholeChild(in node, childIndex, childDType, childLength);
+        }
+
+        CanonicalNode held = Canonical.GetNode(decoded);
+        if (held.Length != childLength)
+        {
+            ArraysThrow.Format($"A child of {held.Length} rows was decoded where {childLength} were declared.");
+        }
+
+        return held.Validity;
+    }
+
+    /// <summary>What a parent lets the next node it decodes hand back in place of its canonical form.</summary>
+    [Flags]
+    private enum Grants : byte
+    {
+        None = 0,
+
+        /// <summary>The encoded form, of a dictionary or of runs.</summary>
+        Encoding = 1,
+
+        /// <summary>Which rows hold a value, and no value.</summary>
+        Presence = 2,
+    }
 
     /// <summary>
     /// Decodes only <paramref name="wanted"/> rows of a root node. Resets the depth budget.
@@ -177,7 +269,7 @@ internal sealed class ArrayDecodeContext
         in ArrayNode node, DType dtype, int length, ReadOnlySpan<int> wanted, bool keepEncoding)
     {
         _depth = 0;
-        _keepNext = keepEncoding;
+        _next = keepEncoding ? Grants.Encoding : Grants.None;
         return DecodeNodeSelected(in node, dtype, length, wanted);
     }
 
@@ -414,8 +506,8 @@ internal sealed class ArrayDecodeContext
             return -1;
         }
 
-        _keepHere = _keepNext;
-        _keepNext = false;
+        _here = _next;
+        _next = Grants.None;
         VortexLimits.CheckDepth(++_depth, VortexLimits.MaxArrayDepth, "Array");
         if (childLength < 0 || start < 0 || count <= 0 || (long)start + count > childLength)
         {
@@ -433,7 +525,7 @@ internal sealed class ArrayDecodeContext
         in ArrayNode node, DType dtype, int length, int start, int count, bool keepEncoding)
     {
         _depth = 0;
-        _keepNext = keepEncoding;
+        _next = keepEncoding ? Grants.Encoding : Grants.None;
         return DecodeNodeRange(in node, dtype, length, start, count);
     }
 
@@ -577,6 +669,19 @@ internal sealed class ArrayDecodeContext
     /// one alone: inside a reader's scope over the node, which says the node outlives the batch.
     /// </summary>
     internal bool SharesWholeChildren => _scan.NodeCheckScope is not null;
+
+    /// <summary>
+    /// Whether a range or a take of a node is better off decoding, of a child every range of the node reads whole, the part
+    /// it reads: when the scan reads a few rows of the chunk, and outside a reader's scope over the node, where a child
+    /// decoded whole serves this batch alone, a chunk read by its granules among them.
+    /// </summary>
+    internal bool ReadsPartsOfChildren => _scan.Share != ChunkShare.Whole || ReadsNodeOnce;
+
+    /// <summary>
+    /// Whether what a decode of a node reads again for each batch, the frame its rows lie in, is read for this batch alone,
+    /// or for few enough that keeping it whole costs more.
+    /// </summary>
+    internal bool ReadsNodeOnce => _scan.FewRowsOfChunks || _scan.NodeCheckScope is null || _scan.Share == ChunkShare.Once;
 
     /// <summary>
     /// Whether this scan holds child <paramref name="childIndex"/> of <paramref name="node"/> decoded whole already
@@ -1144,8 +1249,8 @@ internal sealed class ArrayDecodeContext
     internal void ResetBatch()
     {
         _depth = 0;
-        _keepNext = false;
-        _keepHere = false;
+        _next = Grants.None;
+        _here = Grants.None;
         _residualNext = false;
     }
 
@@ -1169,8 +1274,8 @@ internal sealed class ArrayDecodeContext
 
     private int DecodeNode(in ArrayNode node, DType dtype, int length)
     {
-        _keepHere = _keepNext;
-        _keepNext = false;
+        _here = _next;
+        _next = Grants.None;
 
         // Semantic array depth. The FlatBuffers table budget charged at load counts tables, which
         // is a different quantity: only this one bounds how deep a decode recurses.
@@ -1192,6 +1297,12 @@ internal sealed class ArrayDecodeContext
         ArrayDecoder decoder = ArrayDecoderTable.Require(
             _scan, node.Encoding, node.EncodingSpecIndex);
 
+        if (ReadsPresence && PresenceOf(decoder, in node, dtype, length, 0, length) is >= 0 and int presence)
+        {
+            _depth--;
+            return presence;
+        }
+
         int result = decoder.Decode(this, in node, dtype, length);
         _depth--;
         return result;
@@ -1200,8 +1311,8 @@ internal sealed class ArrayDecodeContext
     private int DecodeNodeSelected(
         in ArrayNode node, DType dtype, int length, ReadOnlySpan<int> wanted)
     {
-        _keepHere = _keepNext;
-        _keepNext = false;
+        _here = _next;
+        _next = Grants.None;
         VortexLimits.CheckDepth(++_depth, VortexLimits.MaxArrayDepth, "Array");
 
         if (length < 0)
@@ -1224,8 +1335,8 @@ internal sealed class ArrayDecodeContext
 
     private int DecodeNodeRange(in ArrayNode node, DType dtype, int length, int start, int count)
     {
-        _keepHere = _keepNext;
-        _keepNext = false;
+        _here = _next;
+        _next = Grants.None;
         VortexLimits.CheckDepth(++_depth, VortexLimits.MaxArrayDepth, "Array");
 
         if (length < 0)
@@ -1246,6 +1357,12 @@ internal sealed class ArrayDecodeContext
 
         ArrayDecoder decoder = ArrayDecoderTable.Require(
             _scan, node.Encoding, node.EncodingSpecIndex);
+
+        if (ReadsPresence && PresenceOf(decoder, in node, dtype, length, start, count) is >= 0 and int presence)
+        {
+            _depth--;
+            return presence;
+        }
 
         int result = decoder.DecodeRange(this, in node, dtype, length, start, count);
         _depth--;

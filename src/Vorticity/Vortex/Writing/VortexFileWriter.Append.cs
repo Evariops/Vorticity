@@ -428,6 +428,7 @@ public sealed partial class VortexFileWriter
         // Bounds: the old statistics cover every old row, and every old row is in the file.
         FilterLiteral? min = old.Min;
         FilterLiteral? max = old.Max;
+        bool freshHasValues = fresh.IsPresent && fresh.NullCount < fresh.Rows;
         if (fresh.HasBounds)
         {
             min = min is { } m ? Lesser(m, fresh.Min) : fresh.Min;
@@ -435,11 +436,14 @@ public sealed partial class VortexFileWriter
         }
 
         bool oldHasValues = old.NonNull != 0;
-        if (column.Kind == DTypeKind.Primitive && min is { } low && max is { } high
-            && (old.BoundsExact || !oldHasValues))
+
+        // A decimal past 64 bits among the new rows leaves them no bound, and the old rows' would not hold them.
+        bool freshBounded = column.Kind == DTypeKind.Primitive
+            || (column.Kind == DTypeKind.Decimal && (fresh.HasBounds || !freshHasValues));
+        if (freshBounded && min is { } low && max is { } high && (old.BoundsExact || !oldHasValues))
         {
-            values.Min = ScalarProtobuf.SerializeValue(Bound(append.Scalars, column.PType, low));
-            values.Max = ScalarProtobuf.SerializeValue(Bound(append.Scalars, column.PType, high));
+            values.Min = ScalarProtobuf.SerializeValue(Bound(append.Scalars, column, low));
+            values.Max = ScalarProtobuf.SerializeValue(Bound(append.Scalars, column, high));
         }
 
         (values.IsSorted, values.IsStrictSorted) = Order(old, fresh);
@@ -672,7 +676,7 @@ public sealed partial class VortexFileWriter
                     : null;
 
                 // An extension over a number is bounded as its storage is.
-                bool bounded = Stored(dtype).Kind == DTypeKind.Primitive;
+                bool bounded = Stored(dtype).Kind is DTypeKind.Primitive or DTypeKind.Decimal;
                 for (int z = 0; z < boundary; z++)
                 {
                     long zoneRows = Math.Min(blockRows, rows - ((long)z * blockRows));
@@ -701,7 +705,7 @@ public sealed partial class VortexFileWriter
                     }
                 }
 
-                columns[field] = OldColumn.From(statistics, field, rows, hasZones, blocks, chunks[field], keptChunks);
+                columns[field] = OldColumn.From(statistics, field, Stored(dtype).Kind == DTypeKind.Decimal, rows, hasZones, blocks, chunks[field], keptChunks);
                 columns[field].Strings = hasZones ? strings : null;
             }
 
@@ -1141,7 +1145,7 @@ public sealed partial class VortexFileWriter
         internal bool? Strict { get; init; }
 
         internal static OldColumn From(
-            FileStatistics? statistics, int field, long rows, bool hasZones, BlockStats[] blocks,
+            FileStatistics? statistics, int field, bool isDecimal, long rows, bool hasZones, BlockStats[] blocks,
             List<(LayoutNode Flat, long Start)> chunks, int keptChunks)
         {
             List<int> segments = new List<int>(keptChunks);
@@ -1171,9 +1175,10 @@ public sealed partial class VortexFileWriter
                 }
 
                 if (stats.HasMin && stats.HasMax
-                    && FileStatisticsPruner.TryLiteral(stats.Min, out FilterLiteral low)
-                    && FileStatisticsPruner.TryLiteral(stats.Max, out FilterLiteral high)
-                    && low.Kind is FilterLiteralKind.Signed or FilterLiteralKind.Unsigned or FilterLiteralKind.Float)
+                    && FileStatisticsPruner.TryLiteral(stats.Min, isDecimal, out FilterLiteral low)
+                    && FileStatisticsPruner.TryLiteral(stats.Max, isDecimal, out FilterLiteral high)
+                    && low.Kind is FilterLiteralKind.Signed or FilterLiteralKind.Unsigned or FilterLiteralKind.Float
+                    && high.Kind == low.Kind)
                 {
                     min = low;
                     max = high;

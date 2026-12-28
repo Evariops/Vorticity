@@ -134,10 +134,17 @@ internal sealed class StructDecoder : ArrayDecoder
         return Core(context, in node, dtype, length, 0, wanted.Length, wanted, ChildRows.Selected);
     }
 
-    /// <summary>Lets field <paramref name="field"/>'s node stay encoded when <paramref name="encoded"/> names it.</summary>
-    private static void Grant(ArrayDecodeContext context, ulong encoded, int field)
+    /// <summary>
+    /// Asks which rows of field <paramref name="field"/> hold a value alone when the struct's reader reads its
+    /// <paramref name="presence"/>, or lets its node stay encoded when <paramref name="encoded"/> names it.
+    /// </summary>
+    private static void Grant(ArrayDecodeContext context, ulong encoded, bool presence, int field)
     {
-        if (field < 64 && ((encoded >> field) & 1) != 0)
+        if (presence)
+        {
+            context.ReadPresenceInNext();
+        }
+        else if (field < 64 && ((encoded >> field) & 1) != 0)
         {
             context.KeepEncodingInNext();
         }
@@ -161,6 +168,8 @@ internal sealed class StructDecoder : ArrayDecoder
         ArrayDecodeContext context, in ArrayNode node, DType dtype, int length, int start, int count,
         ReadOnlySpan<int> wanted, ChildRows rows)
     {
+        // Read before a child is decoded, which takes the grant over.
+        bool presence = context.ReadsPresence && rows != ChildRows.Selected;
         EncodingMetadata.RequireEmpty(node.Metadata, Id);
         ArrayDecodeContext.RequireBufferCount(node.BufferCount, 0, Id);
         CanonicalSupport.RequireKind(dtype, DTypeKind.Struct, Id);
@@ -209,7 +218,7 @@ internal sealed class StructDecoder : ArrayDecoder
 
         if (Narrows(in projection, fieldCount))
         {
-            return Project(context, in node, dtype, length, validity, fieldBase, in projection, start, count, wanted, rows, encoded);
+            return Project(context, in node, dtype, length, validity, fieldBase, in projection, start, count, wanted, rows, encoded, presence);
         }
 
         Span<int> stack = stackalloc int[StackFields];
@@ -219,7 +228,7 @@ internal sealed class StructDecoder : ArrayDecoder
             Span<int> indices = fields.Span;
             for (int i = 0; i < fieldCount; i++)
             {
-                Grant(context, encoded, i);
+                Grant(context, encoded, presence, i);
                 indices[i] = Field(context, in node, fieldBase + i, dtype.GetField(i), length, start, count, wanted, rows);
             }
 
@@ -274,10 +283,11 @@ internal sealed class StructDecoder : ArrayDecoder
     /// <param name="wanted">The rows a selection names, when <paramref name="rows"/> asks for them.</param>
     /// <param name="rows">Which rows of the fields are decoded.</param>
     /// <param name="encoded">The fields whose nodes may stay encoded, a bit each (<see cref="ScanContext.EncodedFields"/>).</param>
+    /// <param name="presence">Whether the struct's reader reads which rows its fields hold a value in alone.</param>
     /// <returns>The canonical struct, holding only those fields.</returns>
     private static int Project(
         ArrayDecodeContext context, in ArrayNode node, DType dtype, int length, Validity validity,
-        int fieldBase, in Layouts.FieldMask projection, int start, int count, ReadOnlySpan<int> wanted, ChildRows rows, ulong encoded)
+        int fieldBase, in Layouts.FieldMask projection, int start, int count, ReadOnlySpan<int> wanted, ChildRows rows, ulong encoded, bool presence)
     {
         int selected = projection.SelectedCount(dtype.FieldCount);
         Scratch<int> children = new Scratch<int>(selected, default);
@@ -294,7 +304,7 @@ internal sealed class StructDecoder : ArrayDecoder
             for (int s = 0; s < selected; s++)
             {
                 int i = projection.SelectedField(s);
-                Grant(context, encoded, i);
+                Grant(context, encoded, presence, i);
                 int child = Field(context, in node, fieldBase + i, dtype.GetField(i), length, start, count, wanted, rows);
                 childSpan[s] = child;
                 nameSpan[s] = context.Types.InternName(dtype.GetFieldNameUtf8(i));

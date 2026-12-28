@@ -69,6 +69,36 @@ public sealed partial class AllocationContractTests
             string.Create(CultureInfo.InvariantCulture, $"reading instants allocated {allocated} B over {batches - 1} batches after the first"));
     }
 
+    /// <summary>
+    /// JSON documents that name the same keys allocate their value alone, sharing one dictionary; those of two sets of keys in
+    /// turn share it for one in two.
+    /// </summary>
+    [Fact]
+    public void JsonOfTheSameKeysAllocatesItsValueAlone()
+    {
+        byte[] one = """{"status":200,"route":"/orders","user":{"id":7,"tier":"gold"}}"""u8.ToArray();
+        byte[] other = """{"status":500,"route":"/orders","error":"timeout"}"""u8.ToArray();
+        Variant last = default;
+        for (int i = 0; i < 4; i++)
+        {
+            last = Variant.FromJson(one);
+        }
+
+        long each = 24 + ((last.Value.Length + 7) & ~7);
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 100; i++)
+        {
+            last = Variant.FromJson(one);
+        }
+
+        Assert.Equal(100 * each, GC.GetAllocatedBytesForCurrentThread() - before);
+        for (int i = 0; i < 100; i++)
+        {
+            Variant next = Variant.FromJson(i % 2 == 0 ? other : one);
+            Assert.Equal(i % 2 != 0, last.Metadata.Equals(next.Metadata));
+        }
+    }
+
     /// <summary>Every batch's two columns of instants copied out as <see cref="DateTime"/>s.</summary>
     /// <returns>The batches, and the bytes allocated after the first one was delivered.</returns>
     private static async Task<(long Batches, long Allocated)> InstantsAsync(VortexFile file, DateTime[] into)

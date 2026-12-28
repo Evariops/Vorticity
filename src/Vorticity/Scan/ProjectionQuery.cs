@@ -302,6 +302,9 @@ internal sealed class ProjectedBatches : IAsyncEnumerator<RecordBatch>
     private bool _begun;
     private bool _ended;
 
+    // Whether the rows arrive as the projection's columns already, which a sort of them computes.
+    private bool _projected;
+
     internal ProjectedBatches(
         ProjectionQuery query, CancellationToken cancellationToken, Aggregating.QueryMemory? memory = null, BatchHandover? handover = null)
     {
@@ -327,8 +330,9 @@ internal sealed class ProjectedBatches : IAsyncEnumerator<RecordBatch>
             ScanSource source = _query.Host.Source;
 
             // A window of an order the source reads cheaper late: the places of its rows first, then those rows (spec G, 2).
-            _inner = _spec.OrderPath is { } order && _end != long.MaxValue && source.Rows.ReadsTopLate(new ColumnFieldExpr(order), _spec.Descending, _end)
-                ? TopRows.BatchesAsync(source, _spec, _end, _query.Counters, _cancellationToken).GetAsyncEnumerator(_cancellationToken)
+            _projected = _spec.OrderPath is { } order && _end != long.MaxValue && source.Rows.ReadsTopLate(new ColumnFieldExpr(order), _spec.Descending, _end);
+            _inner = _projected
+                ? TopRows.BatchesAsync(source, _spec, _query.Columns, _end, _query.Counters, _cancellationToken).GetAsyncEnumerator(_cancellationToken)
                 : source.Rows.BatchesAsync(_spec, _query.Counters).GetAsyncEnumerator(_cancellationToken);
         }
 
@@ -399,7 +403,7 @@ internal sealed class ProjectedBatches : IAsyncEnumerator<RecordBatch>
         Scratch.Grow(ref _children, columns.Length);
         for (int c = 0; c < columns.Length; c++)
         {
-            _children[c] = columns[c].Node(arena, root, rows, _query.Session);
+            _children[c] = _projected ? arena.GetNode(root).GetFieldIndex(c) : columns[c].Node(arena, root, rows, _query.Session);
         }
 
         int result = arena.AddStruct(_dtype, rows, Validity.NonNullable, _children.AsSpan(0, columns.Length));

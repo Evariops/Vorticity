@@ -18,6 +18,7 @@ using Vorticity.Indexes;
 using Vorticity.Serialization.FlatBuffers;
 using Vorticity.Serialization.Schemas;
 using Vorticity.Types;
+using Vorticity.Types.Numerics;
 using Vorticity.Types.Serialization;
 using Vorticity.Types.Variants;
 using Vorticity.Writing;
@@ -6120,10 +6121,10 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
                     values.NullCount = (ulong)merged.NullCount;
                     values.IsSorted = merged.IsSorted;
                     values.IsStrictSorted = merged.IsStrictSorted;
-                    if (merged.HasBounds && stored.Kind == DTypeKind.Primitive)
+                    if (merged.HasBounds && stored.Kind is DTypeKind.Primitive or DTypeKind.Decimal)
                     {
-                        values.Min = ScalarProtobuf.SerializeValue(Bound(scalars, stored.PType, merged.Min));
-                        values.Max = ScalarProtobuf.SerializeValue(Bound(scalars, stored.PType, merged.Max));
+                        values.Min = ScalarProtobuf.SerializeValue(Bound(scalars, stored, merged.Min));
+                        values.Max = ScalarProtobuf.SerializeValue(Bound(scalars, stored, merged.Max));
                     }
 
                     if (stored.Kind == DTypeKind.Primitive && stored.PType.IsFloat() && !merged.NansUnknown)
@@ -6161,10 +6162,20 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
 
     /// <summary>
     /// A block summary's bound as the scalar the reference writes for the column's type: the
-    /// widened integer domain, and the float at its own width.
+    /// widened integer domain, the float at its own width, and a decimal's unscaled value as its bytes.
     /// </summary>
-    private static ScalarValue Bound(ScalarStore scalars, PType ptype, FilterLiteral bound)
+    private static ScalarValue Bound(ScalarStore scalars, DType type, FilterLiteral bound)
     {
+        if (type.Kind == DTypeKind.Decimal)
+        {
+            Span<byte> unscaled = stackalloc byte[Int256.ByteCount];
+            long value = bound.SignedValue;
+            unscaled = unscaled[..DecimalStorage.ByteWidth(DecimalStorage.ForBounds(type.Precision, value, value))];
+            DecimalStorage.WriteLittleEndian(unscaled, value);
+            return scalars.Bytes(unscaled);
+        }
+
+        PType ptype = type.PType;
         if (ptype.IsSignedInteger())
         {
             return scalars.Int64(bound.SignedValue);

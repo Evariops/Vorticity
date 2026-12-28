@@ -195,22 +195,27 @@ internal sealed partial class TerminalScan
             return false;
         }
 
-        /// <summary>The <paramref name="rows"/> kept of <paramref name="split"/> put to its group, or its groups when it keeps all or none.</summary>
+        /// <summary>
+        /// The <paramref name="rows"/> kept of <paramref name="split"/> put to its group, or its groups when it keeps all or
+        /// none; a group marked -1 stays so. The lanes of a count call it side by side.
+        /// </summary>
         internal void Counted(RowRange split, long rows)
         {
             long first = split.Start / groupRows;
             long last = (split.End - 1) / groupRows;
-            if (first == last)
+            long all = first == last ? 0 : split.Length - scan.ExcludedIn(split);
+            lock (kept)
             {
-                kept[first] += rows;
-                return;
-            }
+                for (long g = first; g <= last; g++)
+                {
+                    if (rows == 0 || kept[g] < 0)
+                    {
+                        continue;
+                    }
 
-            long all = split.Length - scan.ExcludedIn(split);
-            for (long g = first; g <= last; g++)
-            {
-                RowRange overlap = split.Intersect(new RowRange(g * groupRows, (g + 1) * groupRows));
-                kept[g] = rows == 0 || kept[g] < 0 ? kept[g] : rows == all ? kept[g] + overlap.Length - scan.ExcludedIn(overlap) : -1;
+                    RowRange overlap = split.Intersect(new RowRange(g * groupRows, (g + 1) * groupRows));
+                    kept[g] = first == last ? kept[g] + rows : rows == all ? kept[g] + overlap.Length - scan.ExcludedIn(overlap) : -1;
+                }
             }
         }
     }
@@ -247,9 +252,9 @@ internal sealed partial class TerminalScan
 
         long total = 0;
         long blockRows = Math.Max(live?.BlockRows ?? SplitPlan.NaturalBatchRows(_tree), 1);
-        if (groups is null && (_degree > 1 || !_file.Source.CostsNoRoundTrip))
+        if (_degree > 1 || !_file.Source.CostsNoRoundTrip)
         {
-            return await LanesAsync(plan, live, zones, blockRows, stopAtFirst, cancellationToken).ConfigureAwait(false);
+            return await LanesAsync(plan, live, zones, blockRows, stopAtFirst, groups, cancellationToken).ConfigureAwait(false);
         }
 
         using LentContext lent = new LentContext(Rent(live));
@@ -326,7 +331,7 @@ internal sealed partial class TerminalScan
     /// file one after the other, whatever the scan's degree.
     /// </summary>
     private async ValueTask<long> LanesAsync(
-        SplitPlan plan, BlockMask? live, ZonePruner? zones, long blockRows, bool stopAtFirst, CancellationToken cancellationToken)
+        SplitPlan plan, BlockMask? live, ZonePruner? zones, long blockRows, bool stopAtFirst, GroupCounts? groups, CancellationToken cancellationToken)
     {
         long total = 0;
         using ScanSegments held = new ScanSegments(Math.Max(_degree, 2));
@@ -344,7 +349,7 @@ internal sealed partial class TerminalScan
             SplitCursor cursor = plan.CreateCursor();
             while (cursor.TryNext(out RowRange split))
             {
-                if (_take is not null && !_take.Touches(split))
+                if ((_take is not null && !_take.Touches(split)) || groups?.Wants(split) == false)
                 {
                     continue;
                 }
@@ -360,6 +365,7 @@ internal sealed partial class TerminalScan
                 {
                     Diagnostics.VortexEventSource.Counted(blocks, 0);
                     total += proven;
+                    groups?.Counted(split, proven);
                     if (stopAtFirst && total > 0)
                     {
                         return total;
@@ -439,6 +445,7 @@ internal sealed partial class TerminalScan
                             lane.Start(i);
                             ahead?.Begun(i);
                             long rows = await DecodeAndCountAsync(context, decodes, undecided[i], states, stop.Token, lane).ConfigureAwait(false);
+                            groups?.Counted(undecided[i], rows);
 
                             // The segments no split from the last one counted before the first still uncounted asked for,
                             // dropped: the splits finish out of order, so the floor is there, never this one, whose own may
@@ -838,6 +845,7 @@ internal sealed partial class TerminalScan
     {
         long batch = lane is null ? decodes.Next++ : lane.NextBatch();
         SplitExecution.Window(context, decodes.Plan, split);
+        context.Reads(decodes.Plan.Rows, _take, alone: false);
         SplitExecution.Register(context, _tree, in mask, split, _take);
         VortexFile.FillFromTail(_file.Segments, context.Segments);
         try
@@ -994,7 +1002,7 @@ internal sealed partial class TerminalScan
         bool numeric = IsDecimal(_file.DType, path);
 
         if (_filter is null && _wholeFile && (_tiers & TerminalTiers.FileStatistic) != 0 &&
-            TryFileStatistic(path, wantMin, out FilterLiteral statistic))
+            TryFileStatistic(path, numeric, wantMin, out FilterLiteral statistic))
         {
             return statistic;
         }
@@ -1047,13 +1055,6 @@ internal sealed partial class TerminalScan
                 .PlanAsync(_file, _tree, Expr.IsNotNull(field), cancellationToken, steps: null, _metrics)
                 .ConfigureAwait(false);
             column = own.Zones?.Column(path);
-
-            // A decimal's bounds order as numbers, and the literal order that keeps the best
-            // bound below does not know it.
-            if (column is { IsDecimal: true })
-            {
-                column = null;
-            }
         }
 
         // Pass 1, no read: what the bounds decide, what they only bound, what they say nothing of.
@@ -1163,7 +1164,7 @@ internal sealed partial class TerminalScan
                 this, held, plan, splits, count, grows: true, live: null, keys: null, cancellationToken).ConfigureAwait(false);
             for (int i = 0; i < count; i++)
             {
-                if (i >= unbounded && best.Kind != FilterLiteralKind.Null && !Beats(candidates![i - unbounded].Bound, best, wantMin))
+                if (i >= unbounded && best.Kind != FilterLiteralKind.Null && !Beats(candidates![i - unbounded].Bound, best, wantMin, numeric))
                 {
                     break;
                 }
@@ -1199,7 +1200,7 @@ internal sealed partial class TerminalScan
     }
 
     /// <summary>The cheapest resolution: the file's own statistic, when it is the true value.</summary>
-    private bool TryFileStatistic(string path, bool wantMin, out FilterLiteral literal)
+    private bool TryFileStatistic(string path, bool numeric, bool wantMin, out FilterLiteral literal)
     {
         literal = FilterLiteral.Null;
         if (!_file.HasFileStatistics || _file.RowCount <= 0)
@@ -1225,11 +1226,11 @@ internal sealed partial class TerminalScan
         if (wantMin)
         {
             return field.HasMin && field.MinPrecision == StatPrecision.Exact &&
-                   FileStatisticsPruner.TryLiteral(field.Min, out literal);
+                   FileStatisticsPruner.TryLiteral(field.Min, numeric, out literal);
         }
 
         return field.HasMax && field.MaxPrecision == StatPrecision.Exact &&
-               FileStatisticsPruner.TryLiteral(field.Max, out literal);
+               FileStatisticsPruner.TryLiteral(field.Max, numeric, out literal);
     }
 
     /// <summary>
@@ -1276,6 +1277,12 @@ internal sealed partial class TerminalScan
             }
 
             FilterLiteral value = wantMin ? bounds.Min : bounds.Max;
+            if (column.IsDecimal && value.Kind != FilterLiteralKind.Signed)
+            {
+                // The bytes of a decimal past 64 bits, which order as a number: the bounds below are ordered as integers.
+                return false;
+            }
+
             exact &= bounds.IsExact;
             Keep(ref bound, value, wantMin);
         }
@@ -1368,8 +1375,7 @@ internal sealed partial class TerminalScan
             return;
         }
 
-        if (best.Kind == FilterLiteralKind.Null
-            || (numeric ? ExtremeOrder.Beats(candidate, best, wantMin, decimals: true) : Beats(candidate, best, wantMin)))
+        if (best.Kind == FilterLiteralKind.Null || Beats(candidate, best, wantMin, numeric))
         {
             best = candidate;
         }
@@ -1424,8 +1430,13 @@ internal sealed partial class TerminalScan
     /// zeros of both signs, which compare equal there, in IEEE 754's minimum and maximum: -0.0 the least, +0.0 the
     /// greatest, as the aggregates take them, whatever the order of the zones.
     /// </summary>
-    private static bool Beats(FilterLiteral candidate, FilterLiteral best, bool wantMin)
+    private static bool Beats(FilterLiteral candidate, FilterLiteral best, bool wantMin, bool numeric)
     {
+        if (numeric)
+        {
+            return ExtremeOrder.Beats(candidate, best, wantMin, decimals: true);
+        }
+
         if (!ZonePruner.TryCompare(candidate, best, out int order))
         {
             return false;

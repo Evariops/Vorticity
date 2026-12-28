@@ -86,6 +86,9 @@ internal sealed class SplitPlan
     /// <param name="index">0-based, below <see cref="BoundaryCount"/>.</param>
     internal long BoundaryAt(int index) => _boundaries[index];
 
+    /// <summary>The rows the plan's splits cover, from its first boundary to its last.</summary>
+    internal RowRange Rows => _count == 0 ? default : new RowRange(_boundaries[0], _boundaries[_count - 1]);
+
     /// <summary>
     /// The batch size the file's own shape implies: the first zone map's zone length, or
     /// <see cref="DefaultBatchRows"/> when the file has none.

@@ -110,8 +110,12 @@ internal sealed class VariantDecoder : ArrayDecoder
 
         // A census of the paths takes the shredding as it lies, the standard's group of the storage and its typed columns: putting
         // a log's four hundred keys back, row by row, cost what reading an edge granule again cost (Types.Variants.ApartCensus).
-        if (context.Scan.VariantsApart)
+        // A census of whole columns reads which rows a typed column holds alone, and none of its values; a job that takes the
+        // columns into its own shredding reads them.
+        ApartVariants asked = context.Scan.VariantsApart;
+        if (asked != ApartVariants.None)
         {
+            bool presence = asked == ApartVariants.Presence;
             // The column's own shredding alone: a key's values of several forms, a variant of its own below, put back as they are.
             // Of its keys, those the read names alone, a projection the struct of them takes: no row read holds the others.
             Layouts.FieldMask keys = context.Scan.ApartKeys is { } named && shreddedType.Kind == DTypeKind.Struct
@@ -121,14 +125,19 @@ internal sealed class VariantDecoder : ArrayDecoder
             Layouts.FieldMask pushed = keys.IsAll ? keys : context.Scan.ExchangePushedFields(keys);
             bool honoured = !keys.IsAll && context.Scan.FieldsHonoured;
             int apart;
-            context.Scan.VariantsApart = false;
+            context.Scan.VariantsApart = ApartVariants.None;
             try
             {
+                if (presence)
+                {
+                    context.ReadPresenceInNext();
+                }
+
                 apart = context.DecodeChildRows(in node, 1, shreddedType, length, start, count, wanted, rows);
             }
             finally
             {
-                context.Scan.VariantsApart = true;
+                context.Scan.VariantsApart = asked;
                 if (!keys.IsAll)
                 {
                     context.Scan.ExchangePushedFields(pushed);
@@ -136,7 +145,7 @@ internal sealed class VariantDecoder : ArrayDecoder
                 }
             }
 
-            return ShreddedTree.Group(context, dtype, core, apart, out _);
+            return ShreddedTree.Group(context, dtype, core, apart, out _, presence);
         }
 
         if (residual && context.Scan.VariantKeys is { } reads && reads.LeavesUnshredded(shreddedType))
@@ -581,7 +590,7 @@ internal static class ShreddedTree
 
     /// <summary>
     /// The variant node of the rows of <paramref name="node"/>, the group of <paramref name="group"/> they are shredded into
-    /// (<see cref="Group(ArrayDecodeContext, DType, int, int, out DType)"/>).
+    /// (<see cref="Group(ArrayDecodeContext, DType, int, int, out DType, bool)"/>).
     /// </summary>
     /// <exception cref="VortexFormatException">The tree is not one a shredding builds.</exception>
     internal static int Assemble(ArrayDecodeContext context, DType variant, int node, DType group)
@@ -660,8 +669,9 @@ internal static class ShreddedTree
     /// <param name="core">The core storage, <c>Struct{metadata, value}</c>.</param>
     /// <param name="shredded">The shredded tree, of the same rows.</param>
     /// <param name="group">The group's type, which the plan rebuilding its rows is compiled from.</param>
+    /// <param name="presence">Whether the group's reader reads which rows its typed columns hold a value in alone, a constant then left as it is.</param>
     /// <returns>The group node.</returns>
-    internal static int Group(ArrayDecodeContext context, DType variant, int core, int shredded, out DType group)
+    internal static int Group(ArrayDecodeContext context, DType variant, int core, int shredded, out DType group, bool presence = false)
     {
         CanonicalArena arena = context.Canonical;
         DTypeArena types = context.Types;
@@ -673,38 +683,38 @@ internal static class ShreddedTree
 
         int metadata = storage.GetFieldIndex(0);
         int value = storage.GetFieldIndex(1);
-        int typed = Typed(arena, types, shredded, depth: 1, out DType typedType);
+        int typed = Typed(arena, types, shredded, depth: 1, presence, out DType typedType);
         group = types.Struct(
             ["metadata", "value", "typed_value"],
-            [arena.GetNode(metadata).DType, arena.GetNode(value).DType, typedType],
+            [DTypeImport.Into(types, arena.GetNode(metadata).DType), DTypeImport.Into(types, arena.GetNode(value).DType), typedType],
             variant.Nullability);
         Span<int> fields = [metadata, value, typed];
         return arena.AddStruct(group, storage.Length, storage.Validity, fields);
     }
 
     /// <summary>The group a node of the tree stands for: of its value alone when it is a nested variant, of it as the typed value otherwise.</summary>
-    private static int Group(CanonicalArena arena, DTypeArena types, int node, int depth, out DType group)
+    private static int Group(CanonicalArena arena, DTypeArena types, int node, int depth, bool presence, out DType group)
     {
-        node = Plain(arena, node);
+        node = Plain(arena, node, presence);
         CanonicalNode n = arena.GetNode(node);
         if (n.DType.Kind == DTypeKind.Variant)
         {
             VariantStorage.Require(n, n.Length, Id);
             int value = n.GetFieldIndex(1);
-            group = types.Struct(["value"], [arena.GetNode(value).DType], Nullability.Nullable);
+            group = types.Struct(["value"], [DTypeImport.Into(types, arena.GetNode(value).DType)], Nullability.Nullable);
             return arena.AddStruct(group, n.Length, n.Validity, [value]);
         }
 
-        int typed = Typed(arena, types, node, depth, out DType typedType);
+        int typed = Typed(arena, types, node, depth, presence, out DType typedType);
         group = types.Struct(["typed_value"], [typedType], Nullability.Nullable);
         return arena.AddStruct(group, n.Length, Validity.FromNullability(Nullability.Nullable), [typed]);
     }
 
     /// <summary>The typed value a node of the tree is: an object's fields and an array's elements each made a group, a primitive as it is.</summary>
-    private static int Typed(CanonicalArena arena, DTypeArena types, int node, int depth, out DType typed)
+    private static int Typed(CanonicalArena arena, DTypeArena types, int node, int depth, bool presence, out DType typed)
     {
         VortexLimits.CheckDepth(depth, VortexLimits.MaxArrayDepth, "Shredded variant");
-        node = Plain(arena, node);
+        node = Plain(arena, node, presence);
         CanonicalNode n = arena.GetNode(node);
         switch (n.DType.Kind)
         {
@@ -722,7 +732,7 @@ internal static class ShreddedTree
                 {
                     for (int i = 0; i < count; i++)
                     {
-                        fields.Span[i] = Group(arena, types, n.GetFieldIndex(i), depth + 1, out DType group);
+                        fields.Span[i] = Group(arena, types, n.GetFieldIndex(i), depth + 1, presence, out DType group);
                         groups[i] = group.NodeIndex;
                         names.Span[i] = types.InternName(n.DType.GetFieldNameUtf8(i));
                     }
@@ -739,7 +749,7 @@ internal static class ShreddedTree
 
             case DTypeKind.List when n.Kind == CanonicalKind.ListView:
             {
-                int elements = Group(arena, types, n.ElementsIndex, depth + 1, out DType element);
+                int elements = Group(arena, types, n.ElementsIndex, depth + 1, presence, out DType element);
                 typed = types.List(element, n.DType.Nullability);
                 VortexBuffer offsets = Int32s(arena, n.Offsets, n.OffsetPType, n.Length);
                 VortexBuffer sizes = Int32s(arena, n.Sizes, n.SizePType, n.Length);
@@ -747,7 +757,8 @@ internal static class ShreddedTree
             }
 
             default:
-                typed = n.DType;
+                // Imported, not taken as it is: a child decoded once for every lane of a scan wears the type of the lane that did.
+                typed = DTypeImport.Into(types, n.DType);
                 return node;
         }
     }
@@ -790,11 +801,14 @@ internal static class ShreddedTree
         return buffer;
     }
 
-    /// <summary>The node in a form whose rows a plan reads in place: a dictionary, a run-end or a constant expanded.</summary>
-    private static int Plain(CanonicalArena arena, int node)
+    /// <summary>
+    /// The node in a form whose rows a plan reads in place: a dictionary, a run-end or a constant expanded, the constant left
+    /// as it is for a reader of its <paramref name="presence"/> alone.
+    /// </summary>
+    private static int Plain(CanonicalArena arena, int node, bool presence)
     {
         node = arena.Decoded(node);
-        return arena.GetNode(node).Kind == CanonicalKind.Constant ? arena.MaterializeConstant(node) : node;
+        return !presence && arena.GetNode(node).Kind == CanonicalKind.Constant ? arena.MaterializeConstant(node) : node;
     }
 }
 

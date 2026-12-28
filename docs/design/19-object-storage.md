@@ -646,7 +646,11 @@ in the memory budget ([admission](16-queries.md)), a scan of rows within a quart
 has left. It decodes no more splits at once than its lanes, the others waiting as they were read, and
 it starts with as many reads as lanes, two at least, then twice as many at each batch its consumer
 takes, so that one that stops early reads little it does not use. Sixteen in flight, the session's
-bound until then, left a store 5 ms away to bound a scan of rows by its latency.
+bound until then, left a store 5 ms away to bound a scan of rows by its latency. A store that answers
+at once, on a local disk or from a cache, has no latency to hide: its reads cost a core, the copy and
+the opening of sealed frames, so a scan of one lane makes them on a thread of the pool beside its
+consumer's decode, two splits in flight at most. A read of under 100 µs stays on the consumer's flow,
+the trip through the pool costing more than it overlaps.
 
 A filtered count reads ahead the same way, the splits its zone maps leave undecided, beside its lanes
 and under the same bounds: every one of them at once, since it needs them all. A question that may

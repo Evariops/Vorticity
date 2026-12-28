@@ -253,6 +253,121 @@ public sealed class StringMatchTests
         arena.Reset();
     }
 
+    /// <summary>
+    /// A search over values that lie end to end answers each row as one of its own does: an occurrence over the end of a
+    /// value, or in the bytes between two, is none, whatever the buffers, the order the values lie in, the nulls and the
+    /// values held in their views.
+    /// </summary>
+    [Fact]
+    public void ASearchOverSeveralValuesAnswersEachRow()
+    {
+        Random random = new Random(9);
+        byte[][] needles = [.. Array.ConvertAll<string, byte[]>(["a", "ab", "ba", "aaaa", "abab", "aab aab", "aaaaaaaaaaaaaaaa", "b a", "c"], Encoding.UTF8.GetBytes)];
+        byte[] states = new byte[600];
+        for (int round = 0; round < 400; round++)
+        {
+            CanonicalArena arena = new CanonicalArena();
+            DTypeArena types = new DTypeArena();
+            int rows = random.Next(1, states.Length + 1);
+            byte[]?[] values = new byte[]?[rows];
+            string letters = round % 3 == 0 ? "a" : round % 3 == 1 ? "ab" : "ab ";
+            for (int row = 0; row < rows; row++)
+            {
+                byte[] value = new byte[random.Next(4) == 0 ? random.Next(13) : random.Next(13, round % 5 == 0 ? 2_000 : 40)];
+                foreach (ref byte letter in value.AsSpan())
+                {
+                    letter = (byte)letters[random.Next(letters.Length)];
+                }
+
+                values[row] = round % 2 == 0 && random.Next(4) == 0 ? null : value;
+            }
+
+            int column = Laid(arena, types, values, random, buffers: 1 + (round % 3), shuffled: round % 7 == 0);
+            foreach (byte[] needle in needles)
+            {
+                foreach (StringMatchOp op in (StringMatchOp[])[StringMatchOp.Contains, StringMatchOp.Token])
+                {
+                    ComparisonKernels.StringMatch(arena, column, op, FilterLiteral.From(needle), (byte)'\\', states.AsSpan(0, rows));
+                    for (int row = 0; row < rows; row++)
+                    {
+                        byte expected = values[row] is not { } value ? Trilean.Unknown
+                            : (op == StringMatchOp.Token ? BytePattern.HasToken(value, needle) : BytePattern.Contains(value, needle)) ? Trilean.True
+                            : Trilean.False;
+                        Assert.True(expected == states[row], $"round {round}, {op} '{Encoding.UTF8.GetString(needle)}', row {row}: {states[row]} for {expected}");
+                    }
+                }
+            }
+
+            arena.Reset();
+        }
+    }
+
+    /// <summary>
+    /// A varbinview column of <paramref name="values"/>, null for a null, their bytes in <paramref name="buffers"/> buffers at
+    /// a few bytes from one another, those between two made of the letters of the values, and a null's view of anything.
+    /// </summary>
+    private static int Laid(CanonicalArena arena, DTypeArena types, byte[]?[] values, Random random, int buffers, bool shuffled)
+    {
+        VortexBuffer[] heaps = new VortexBuffer[buffers];
+        VortexBuffer views = arena.Allocate(values.Length * 16, 16, out Span<byte> viewBytes);
+        VortexBuffer bits = arena.Allocate((values.Length + 7) / 8, 1, out Span<byte> valid);
+        random.NextBytes(viewBytes);
+        valid.Clear();
+        int[] order = new int[values.Length];
+        for (int i = 0; i < order.Length; i++)
+        {
+            order[i] = i;
+        }
+
+        if (shuffled)
+        {
+            random.Shuffle(order);
+        }
+
+        int each = (order.Length + buffers - 1) / buffers;
+        for (int b = 0; b < buffers; b++)
+        {
+            ReadOnlySpan<int> held = order.AsSpan(Math.Min(b * each, order.Length), Math.Clamp(order.Length - (b * each), 0, each));
+            int total = 1;
+            foreach (int row in held)
+            {
+                total += (values[row]?.Length ?? 0) + 24;
+            }
+
+            heaps[b] = arena.Allocate(total, 1, out Span<byte> heap);
+            heap.Fill((byte)'a');
+            int offset = 0;
+            foreach (int row in held)
+            {
+                if (values[row] is not { } value)
+                {
+                    continue;
+                }
+
+                valid[row >> 3] |= (byte)(1 << (row & 7));
+                Span<byte> view = viewBytes.Slice(row * 16, 16);
+                BinaryPrimitives.WriteInt32LittleEndian(view, value.Length);
+                if (value.Length <= 12)
+                {
+                    value.CopyTo(view[4..]);
+                    continue;
+                }
+
+                offset += random.Next(3) == 0 ? random.Next(24) : 0;
+                value.AsSpan(0, 4).CopyTo(view.Slice(4, 4));
+                BinaryPrimitives.WriteInt32LittleEndian(view[8..], b);
+                BinaryPrimitives.WriteInt32LittleEndian(view[12..], offset);
+                value.CopyTo(heap[offset..]);
+                offset += value.Length;
+            }
+        }
+
+        Validity validity = Array.Exists(values, value => value is null)
+            ? Validity.Bitmap(arena.AddBool(types.Bool(Nullability.NonNullable), values.Length, Validity.NonNullable, bits, 0))
+            : Validity.NonNullable;
+        return arena.AddVarBinView(types.Binary(Nullability.Nullable), values.Length, validity, views, heaps);
+    }
+
     /// <summary>A varbinview column of <paramref name="values"/>, every row valid.</summary>
     private static int Views(CanonicalArena arena, DType dtype, string[] values)
     {

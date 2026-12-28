@@ -47,6 +47,9 @@ internal sealed class ZstdDecoder : ArrayDecoder
     public override ArrayEncodingId EncodingId => ArrayEncodingId.Zstd;
 
     /// <inheritdoc/>
+    public override int ValidityChildOf(in ArrayNode node, DType dtype, int length) => 0;
+
+    /// <inheritdoc/>
     public override int Decode(ArrayDecodeContext context, in ArrayNode node, DType dtype, int length)
     {
         ArgumentNullException.ThrowIfNull(context);

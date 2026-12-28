@@ -30,6 +30,9 @@ internal sealed class DictDecoder : ArrayDecoder
     public override ArrayEncodingId EncodingId => ArrayEncodingId.Dict;
 
     /// <inheritdoc/>
+    public override bool ReadsPresence(in ArrayNode node, DType dtype, int length) => true;
+
+    /// <inheritdoc/>
     public override bool SelectsWithoutFullDecode => true;
 
     /// <inheritdoc/>
@@ -233,6 +236,7 @@ internal sealed class DictDecoder : ArrayDecoder
     {
         // Read before the children are decoded, which take the grant over.
         bool keep = context.KeepsEncoding;
+        bool presence = context.ReadsPresence && !selective && ArrayDecodeContext.TakesPresence(dtype);
 
         ArrayDecodeContext.RequireBufferCount(node.BufferCount, 0, Id);
         ArrayDecodeContext.RequireChildCount(node.ChildCount, 2, Id);
@@ -256,12 +260,27 @@ internal sealed class DictDecoder : ArrayDecoder
 
         bool whole = !selective && start == 0 && count == length;
         DType codesType = context.Types.Primitive(metadata.CodesPType, codesNullability);
+        Validity entriesHeld = Validity.AllValid;
+        if (presence && count > 0)
+        {
+            // Every entry a value: a row holds one where it holds a code. Otherwise the codes say which.
+            entriesHeld = valuesLength == 0 ? Validity.AllValid : context.DecodeWholePresence(in node, 1, dtype, valuesLength);
+            if (entriesHeld.IsAllValid)
+            {
+                context.ReadPresenceInNext();
+            }
+        }
+
         int codesIndex = selective
             ? context.DecodeChildSelected(in node, 0, codesType, length, wanted)
             : whole
                 ? context.DecodeChild(in node, 0, codesType, length)
                 : context.DecodeChildRange(in node, 0, codesType, length, start, count);
         int produced = count;
+        if (presence && count > 0)
+        {
+            return context.Presence(dtype, count, PresentRows(context, dtype, codesIndex, entriesHeld, valuesLength, count));
+        }
 
         codesIndex = CanonicalSupport.ExpandIfConstant(context, codesIndex);
         CanonicalNode codesNode = context.Canonical.GetNode(codesIndex);
@@ -297,11 +316,12 @@ internal sealed class DictDecoder : ArrayDecoder
         int entries = valuesLength;
         Block<int> narrowed = default;
         int valuesIndex;
-        // A scan that reads a few rows of each chunk narrows a range's codes as well, its values reaching an entry through the
-        // frame that holds it: the whole values, decoded once for every range of the chunk, are the chunk's for a range's few.
-        bool fewOfChunk = !selective && !whole && !keep && context.Scan.FewRowsOfChunks && produced * NarrowedValues < valuesLength
-            && !context.ChildRetained(in node, 1) && context.ChildSelectsWithoutFullDecode(in node, 1, dtype);
-        if (fewOfChunk || (selective && !keep && produced * NarrowedValues < valuesLength && context.ChildSelectsByRow(in node, 1, dtype)))
+        // Where the values decoded whole would serve this batch alone, a range's codes are narrowed as well, and the values
+        // reach an entry through the frame that holds it: decoded once for every range of the chunk, they are the chunk's for
+        // a range's few.
+        if (!whole && !keep && produced * NarrowedValues < valuesLength
+            && (((selective || (context.ReadsPartsOfChildren && !context.ChildRetained(in node, 1))) && context.ChildSelectsByRow(in node, 1, dtype))
+                || (context.ReadsNodeOnce && !context.ChildRetained(in node, 1) && context.ChildSelectsWithoutFullDecode(in node, 1, dtype))))
         {
             narrowed = Blocks.Rent<int>(2 * produced);
             entries = Narrow(codes, codesPType, in codesValidity, produced, valuesLength, narrowed);
@@ -337,6 +357,51 @@ internal sealed class DictDecoder : ArrayDecoder
         {
             Blocks.Return(narrowed);
         }
+    }
+
+    /// <summary>
+    /// Which rows hold a value: those whose code the codes' validity holds and names an entry <paramref name="entries"/> does,
+    /// the entries' validity, the codes read only where some entry is null.
+    /// </summary>
+    private static Validity PresentRows(ArrayDecodeContext context, DType dtype, int codesIndex, Validity entries, int valuesLength, int count)
+    {
+        CanonicalNode codes = context.Canonical.GetNode(codesIndex);
+        if (codes.Length != count)
+        {
+            CompressedThrow.ChildLength(Id, "codes", codes.Length, count);
+        }
+
+        Validity coded = codes.Validity;
+        if (entries.IsAllValid || coded.Kind == ValidityKind.AllInvalid)
+        {
+            return coded.IsAllValid ? Validity.FromNullability(dtype.Nullability) : coded;
+        }
+
+        codes = context.Canonical.GetNode(CanonicalSupport.ExpandIfConstant(context, codesIndex));
+        ReadOnlySpan<byte> values = codes.Values.Span;
+        ValidityReader held = ValidityReader.Of(context.Canonical, entries);
+        ValidityReader present = ValidityReader.Of(context.Canonical, coded);
+        ValidityWriter rows = ValidityWriter.Create(context, count, tracked: true, Id);
+        for (int row = 0; row < count; row++)
+        {
+            if (!present.IsValid(row))
+            {
+                continue;
+            }
+
+            uint code = RowKernels.CodeAt(values, codes.PType, row);
+            if (code >= (uint)valuesLength)
+            {
+                ThrowCode(values, codes.PType, row, valuesLength);
+            }
+
+            if (held.IsValid((int)code))
+            {
+                rows.SetValid(row);
+            }
+        }
+
+        return rows.Complete(context, dtype, Id);
     }
 
     /// <summary>

@@ -78,6 +78,7 @@ internal sealed class ChunkedLayoutReader : LayoutReader
         // is decoded whole and retained.
         Compute.BlockMask? live = context.LiveBlocks;
         context.LiveBlocks = null;
+        ScanReach? reach = context.Reach;
         try
         {
             Span<int> chunks = scratch.Span;
@@ -92,6 +93,12 @@ internal sealed class ChunkedLayoutReader : LayoutReader
                 }
 
                 LayoutNode chunk = node.GetChild(i);
+                if (reach is not null)
+                {
+                    RowRange batch = new RowRange(offsets[i] + local.Start, offsets[i] + local.End);
+                    context.EnterChunk(reach.Of(new RowRange(offsets[i], offsets[i + 1]), batch, live));
+                }
+
                 if (context.HasSelection)
                 {
                     chunks[count++] = ExecuteChunkSelected(in chunk, local, in fields, context, ref taken, offsets[i], offsets[i + 1]);
@@ -130,6 +137,11 @@ internal sealed class ChunkedLayoutReader : LayoutReader
         finally
         {
             context.LiveBlocks = live;
+            if (reach is not null)
+            {
+                context.LeaveChunk();
+            }
+
             scratch.Dispose();
         }
     }

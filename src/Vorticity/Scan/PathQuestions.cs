@@ -139,12 +139,15 @@ internal static class PathQuestions
     /// <summary>
     /// Counts into the tallies of <paramref name="columns"/>, each a column of <paramref name="question"/>, the paths of the rows of
     /// <paramref name="batches"/> their selections keep, each column found in a batch by its field; its counts held under the
-    /// question's memory while they grow.
+    /// question's memory while they grow. A shredded column handed over as its shredding holds it
+    /// (<see cref="ScanBuilder.ForCensus"/>) is counted so (<see cref="ApartCensus"/>), a column of values whole row by row.
     /// </summary>
     internal static async ValueTask CountAsync(
         IAsyncEnumerable<RecordBatch> batches, PathsQuestion question, IReadOnlyList<PathColumn> columns, CancellationToken cancellationToken)
     {
         PathCensus[] census = new PathCensus[columns.Count];
+        EdgeCounts?[] shredded = new EdgeCounts?[columns.Count];
+        ulong[] words = [];
         for (int c = 0; c < census.Length; c++)
         {
             census[c] = new PathCensus();
@@ -161,8 +164,17 @@ internal static class PathQuestions
                 for (int c = 0; c < census.Length; c++)
                 {
                     int node = FilterEvaluator.Resolve(batch.Arena, batch.RootIndex, columns[c].Field, batch.RowCount);
-                    census[c].Add(PathCensus.Prepare(batch.Arena, node, batch.RowCount), batch.SelectionWords);
-                    keys += census[c].HeldKeys;
+                    if (ApartCensus.IsGroup(batch.Arena, node))
+                    {
+                        EdgeCounts counts = shredded[c] ??= new EdgeCounts(PathCensus.MaxKeys * 2);
+                        ApartCensus.Add(batch.Arena, node, batch.RowCount, Kept(batch, ref words, out ReadOnlySpan<ulong> none), none, counts);
+                    }
+                    else
+                    {
+                        census[c].Add(PathCensus.Prepare(batch.Arena, node, batch.RowCount), batch.SelectionWords);
+                    }
+
+                    keys += census[c].HeldKeys + (shredded[c]?.Count ?? 0);
                 }
 
                 held = Hold(question, keys, held);
@@ -171,6 +183,10 @@ internal static class PathQuestions
             for (int c = 0; c < census.Length; c++)
             {
                 columns[c].Tally.AddCensus(census[c]);
+                if (shredded[c] is { } counts)
+                {
+                    columns[c].Tally.AddCounted(counts);
+                }
             }
         }
         finally
@@ -181,5 +197,39 @@ internal static class PathQuestions
                 counted.Release();
             }
         }
+    }
+
+    /// <summary>
+    /// The rows of <paramref name="batch"/> its selection keeps, a bit each, the bits past them clear, in
+    /// <paramref name="words"/>, grown as it must; and as many clear words after them, the rows of no census.
+    /// </summary>
+    private static ReadOnlySpan<ulong> Kept(RecordBatch batch, ref ulong[] words, out ReadOnlySpan<ulong> none)
+    {
+        int count = (batch.RowCount + 63) >> 6;
+        if (words.Length < 2 * count)
+        {
+            words = new ulong[2 * count];
+        }
+
+        Span<ulong> kept = words.AsSpan(0, count);
+        ReadOnlySpan<ulong> selection = batch.SelectionWords;
+        if (selection.IsEmpty)
+        {
+            kept.Fill(ulong.MaxValue);
+        }
+        else
+        {
+            selection[..count].CopyTo(kept);
+        }
+
+        if ((batch.RowCount & 63) != 0)
+        {
+            kept[^1] &= (1UL << (batch.RowCount & 63)) - 1;
+        }
+
+        Span<ulong> clear = words.AsSpan(count, count);
+        clear.Clear();
+        none = clear;
+        return kept;
     }
 }

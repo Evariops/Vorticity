@@ -621,7 +621,7 @@ public sealed class QueryMemoryBudget
     private static long s_collectionsFutile;
     private static long s_refusals;
 
-    /// <summary>The full collections the process's budget asked for since the process started.</summary>
+    /// <summary>The full collections the process's budget asked for since the process started, for the work's room or at rest.</summary>
     internal static long CollectionsAsked => Interlocked.Read(ref s_collectionsAsked);
 
     /// <summary>Of <see cref="CollectionsAsked"/>, those after which the collector still kept a sixteenth of the ceiling it could give back.</summary>
@@ -723,8 +723,7 @@ public sealed class QueryMemoryBudget
                 return true;
             }
 
-            Observe();
-            long available = Available();
+            long available = AvailableFor(bytes);
             if (TryAdd(ref _reserved, bytes, available))
             {
                 GiveBackNear(available);
@@ -891,8 +890,7 @@ public sealed class QueryMemoryBudget
                 return true;
             }
 
-            Observe();
-            if (!TryAdd(ref _reserved, bytes, Available() + (Ceiling / 16)))
+            if (!TryAdd(ref _reserved, bytes, AvailableFor(bytes) + (Ceiling / 16)))
             {
                 return false;
             }
@@ -961,8 +959,7 @@ public sealed class QueryMemoryBudget
     {
         if (_process is null)
         {
-            Observe();
-            long available = Available();
+            long available = AvailableFor(bytes);
             return ReservedBytes + bytes <= available && Fair(bytes, held, available);
         }
 
@@ -1177,6 +1174,9 @@ public sealed class QueryMemoryBudget
             return;
         }
 
+        // A full collection done and not read yet drops what was let go before it: read now, it keeps these bytes.
+        Observe();
+
         // Out of what the rest read in the heap, as it lived at the last full collection and as it grew since: taken from the
         // first alone, the bytes the uncertain part held stayed counted there as well as let go, and the budget read 1.2 GB
         // let go beside 726 MB uncertain in a heap of 1.5 GiB, and refused a job everything (2026-11-16).
@@ -1228,10 +1228,14 @@ public sealed class QueryMemoryBudget
     /// tells apart. Before the first full collection, it is all the process knows. It counts with the
     /// rest, and as what a collection may give back (<see cref="Collect"/>).
     /// </remarks>
-    private void Observe()
+    /// <param name="ended">
+    /// Whether a background collection ended that a reading made while it ran could not tell, and that no count tells: read
+    /// then whatever the counts say.
+    /// </param>
+    private void Observe(bool ended = false)
     {
         Rest seen = Volatile.Read(ref _rest);
-        if (GC.CollectionCount(2) == seen.Collections && GC.CollectionCount(0) == seen.Ephemeral)
+        if (!ended && GC.CollectionCount(2) == seen.Collections && GC.CollectionCount(0) == seen.Ephemeral)
         {
             return;
         }
@@ -1241,7 +1245,7 @@ public sealed class QueryMemoryBudget
             Rest rest = Volatile.Read(ref _rest);
             int full = GC.CollectionCount(2);
             int any = GC.CollectionCount(0);
-            if (full == rest.Collections && any == rest.Ephemeral)
+            if (!ended && full == rest.Collections && any == rest.Ephemeral)
             {
                 return;
             }
@@ -1309,19 +1313,56 @@ public sealed class QueryMemoryBudget
             {
                 long inHeap = ephemeral.HeapSizeBytes - ephemeral.FragmentedBytes - at;
                 long live = LiveOf(rest);
-                long most = Math.Max(0, inHeap - live);
-                long pending = Volatile.Read(ref _pending);
-                if (pending > most)
-                {
-                    Interlocked.Add(ref _pending, most - pending);
-                    pending = most;
-                }
-
-                rest = rest with { Read = ephemeral.Index, Uncertain = Math.Max(0, inHeap - pending - live) };
+                rest = rest with { Read = ephemeral.Index, Uncertain = Math.Max(0, inHeap - BoundPending(inHeap - live) - live) };
             }
 
             Volatile.Write(ref _rest, rest with { Collections = full, Ephemeral = any });
         }
+    }
+
+    /// <summary>
+    /// What the limit leaves the queries, read for <paramref name="bytes"/> more. Short of room for them, what was let go is
+    /// first held to what the heap can hold of it now, past the measured work and the rest.
+    /// </summary>
+    /// <remarks>
+    /// Between two collections, and for as long as a background one runs, whose memory the collector tells once it ends, what
+    /// is let go adds up with nothing to bound it: 128 GiB of it under a heap of 430 MB left the queries nothing (2026-12-27).
+    /// Read when room lacks alone: the collector adds its heaps up to tell it.
+    /// </remarks>
+    private long AvailableFor(long bytes)
+    {
+        Observe();
+        long available = Available();
+        if (ReservedBytes + bytes <= available || Volatile.Read(ref _pending) <= 0)
+        {
+            return available;
+        }
+
+        lock (_restGate)
+        {
+            // The fewer measured of before and after the heap is read: what moved meanwhile is let go, and still in the heap.
+            long measured = Volatile.Read(ref _measured);
+            long inHeap = GC.GetTotalMemory(forceFullCollection: false);
+            measured = Math.Min(measured, Volatile.Read(ref _measured));
+            Rest rest = Volatile.Read(ref _rest);
+            BoundPending(inHeap - measured - LiveOf(rest) - rest.Uncertain);
+        }
+
+        return Available();
+    }
+
+    /// <summary>What the queries let go and no collection took yet, no more of it than <paramref name="most"/> from now on.</summary>
+    private long BoundPending(long most)
+    {
+        most = Math.Max(0, most);
+        long pending = Volatile.Read(ref _pending);
+        if (pending <= most)
+        {
+            return pending;
+        }
+
+        Interlocked.Add(ref _pending, most - pending);
+        return most;
     }
 
     /// <summary>
@@ -1386,6 +1427,49 @@ public sealed class QueryMemoryBudget
         }
 
         return Available();
+    }
+
+    /// <summary>
+    /// The process's own: what lives in the heap now as far as it knows, what the queries and the memory kept let go since the
+    /// last full collection left out, and what the collector holds committed past that, but for the holes of the pinned heap.
+    /// </summary>
+    internal (long Live, long Spare) HeapNow()
+    {
+        Observe(ended: GC.GetGCMemoryInfo(GCKind.Background).Index > Volatile.Read(ref _rest).FullIndex);
+        GCMemoryInfo info = GC.GetGCMemoryInfo();
+        long live = Math.Max(0, GC.GetTotalMemory(forceFullCollection: false) - Volatile.Read(ref _pending));
+        return (live, Math.Max(0, info.TotalCommittedBytes - live - PinnedFree(info)));
+    }
+
+    /// <summary>
+    /// The full collection that hands back what the heap of a process at rest holds for nothing (<see cref="HeapAtRest"/>);
+    /// none when one is under way for a reservation, which does the same.
+    /// </summary>
+    internal void CollectAtRest() => CollectUnlessUnderWay(GCCollectionMode.Aggressive, blocking: true);
+
+    /// <summary>
+    /// The full collection in the background that tells what lives in the heap of a process that came to rest
+    /// (<see cref="HeapAtRest"/>), read once it is done; none when one is under way for a reservation, which tells it too.
+    /// </summary>
+    internal void CollectToKnow() => CollectUnlessUnderWay(GCCollectionMode.Forced, blocking: false);
+
+    private void CollectUnlessUnderWay(GCCollectionMode mode, bool blocking)
+    {
+        if (!_collecting.TryEnter())
+        {
+            return;
+        }
+
+        try
+        {
+            Interlocked.Increment(ref s_collectionsAsked);
+            GC.Collect(GC.MaxGeneration, mode, blocking, compacting: blocking);
+            Observe();
+        }
+        finally
+        {
+            _collecting.Exit();
+        }
     }
 
     private bool TryAdd(ref long reserved, long bytes, long ceiling, bool raise = true)

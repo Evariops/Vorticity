@@ -220,9 +220,16 @@ internal static class CanonicalFill
         }
     }
 
-    /// <summary>Zeroed bytes of the arena, charged against the decode's ceiling when there is a decode.</summary>
-    private static VortexBuffer Allocate(CanonicalArena arena, ArrayDecodeContext? context, int byteLength, int alignment) =>
-        context is null ? arena.Allocate(byteLength, alignment) : CanonicalSupport.Allocate(context, byteLength, alignment);
+    /// <summary>The arena's zero bytes (<see cref="CanonicalArena.Zeros"/>), charged against the decode's ceiling when there is a decode.</summary>
+    private static VortexBuffer Allocate(CanonicalArena arena, ArrayDecodeContext? context, int byteLength, int alignment)
+    {
+        if (context is not null)
+        {
+            CanonicalSupport.RequireStandsForWithinBudget(context, byteLength);
+        }
+
+        return arena.Zeros(byteLength, alignment);
+    }
 
     private static int BuildZeroedStruct(
         CanonicalArena arena, ArrayDecodeContext? context, DType dtype, int length, Validity validity, int depth)

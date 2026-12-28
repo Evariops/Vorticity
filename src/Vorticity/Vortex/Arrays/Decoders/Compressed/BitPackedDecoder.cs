@@ -35,6 +35,9 @@ internal sealed class BitPackedDecoder : ArrayDecoder
     public override ArrayEncodingId EncodingId => ArrayEncodingId.FastLanesBitPacked;
 
     /// <inheritdoc/>
+    public override int ValidityChildOf(in ArrayNode node, DType dtype, int length) => Packing.Of(in node, dtype, length).ValidityChild;
+
+    /// <inheritdoc/>
     public override bool SelectsWithoutFullDecode => true;
 
     /// <summary>
