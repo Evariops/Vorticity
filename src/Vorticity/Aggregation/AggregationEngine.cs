@@ -4916,6 +4916,14 @@ internal static class AggregationEngine
                 return Counted(new AggregationOutcome(plan, noSlots, none, default) { Parts = runs }, memory, All);
             }
 
+            // A key in the order of the rows, read out of a stream, has no core to turn to: tables whose merge in parts
+            // would not fit twice over go to the scratch, and their parts come back from it one at a time.
+            if (pressure is null && core is null && spill is not null && builder is not null && tables.Length > 1
+                && Array.TrueForAll(tables, static table => table.Keys is not null) && !memory.CanGrow(2 * MergeAhead(tables)))
+            {
+                return await SpilledAsync(partitions, tables, plan, settled, inputs, lanes, source, memory, spill, builder, pass, merging, cancellationToken).ConfigureAwait(false);
+            }
+
             AggregationPartition[] merged = await MergeSpansAsync(tables, lanes, source, pressure, cancellationToken).ConfigureAwait(false);
 
             // A lane wrote its table to the scratch, the core unable to hold the groups: every lane's goes
