@@ -643,7 +643,7 @@ public sealed class PathAllocationTests
     private static async ValueTask<long> FirstBatch(string path)
     {
         await using VortexFile file = await VortexFile.OpenAsync(path, CancellationToken.None);
-        await foreach (RecordBatch batch in file.ScanBuilder().ExecuteAsync()
+        await foreach (RecordBatch batch in file.ScanBuilder().WithDegreeOfParallelism(1).ExecuteAsync()
             .WithCancellation(CancellationToken.None))
         {
             return batch.RowCount;
@@ -657,7 +657,7 @@ public sealed class PathAllocationTests
     {
         await using VortexFile file = await VortexFile.OpenAsync(path, CancellationToken.None);
         long rows = 0;
-        await foreach (RecordBatch batch in file.ScanBuilder().ExecuteAsync()
+        await foreach (RecordBatch batch in file.ScanBuilder().WithDegreeOfParallelism(1).ExecuteAsync()
             .WithCancellation(CancellationToken.None))
         {
             rows += batch.RowCount;
@@ -671,7 +671,7 @@ public sealed class PathAllocationTests
     {
         await using VortexFile file = await VortexFile.OpenAsync(path, CancellationToken.None);
         long rows = 0;
-        await foreach (RecordBatch batch in file.ScanBuilder().Project("monotone").ExecuteAsync()
+        await foreach (RecordBatch batch in file.ScanBuilder().WithDegreeOfParallelism(1).Project("monotone").ExecuteAsync()
             .WithCancellation(CancellationToken.None))
         {
             rows += batch.RowCount;
@@ -692,7 +692,7 @@ public sealed class PathAllocationTests
 
         await using VortexFile file = await VortexFile.OpenAsync(path, CancellationToken.None);
         long rows = 0;
-        await foreach (RecordBatch batch in file.ScanBuilder().Take(indices).ExecuteAsync()
+        await foreach (RecordBatch batch in file.ScanBuilder().WithDegreeOfParallelism(1).Take(indices).ExecuteAsync()
             .WithCancellation(CancellationToken.None))
         {
             rows += batch.RowCount;
