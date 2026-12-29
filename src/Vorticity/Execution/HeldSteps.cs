@@ -57,7 +57,7 @@ internal sealed class HeldSteps<T> : IAsyncEnumerable<T>
 
     public IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default)
     {
-        using ContextScope scope = new ContextScope(_context);
+        using ContextScope scope = ContextScope.Enter(_context);
         return new Enumerator(_items.GetAsyncEnumerator(cancellationToken), _lane, _context, cancellationToken);
     }
 
@@ -89,7 +89,7 @@ internal sealed class HeldSteps<T> : IAsyncEnumerable<T>
             ValueTask disposed;
             try
             {
-                using ContextScope scope = new ContextScope(context);
+                using ContextScope scope = ContextScope.Enter(context);
                 disposed = inner.DisposeAsync();
             }
             catch
@@ -112,7 +112,7 @@ internal sealed class HeldSteps<T> : IAsyncEnumerable<T>
         {
             try
             {
-                using ContextScope scope = new ContextScope(context);
+                using ContextScope scope = ContextScope.Enter(context);
                 return inner.MoveNextAsync();
             }
             catch

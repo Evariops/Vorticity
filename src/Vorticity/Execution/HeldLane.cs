@@ -89,7 +89,7 @@ internal sealed class HeldLane
     /// <summary><paramref name="context"/>, or the caller's without one, with <paramref name="lane"/> current, or none.</summary>
     internal static ExecutionContext Within(ExecutionContext? context, HeldLane? lane)
     {
-        using ContextScope scope = new ContextScope(context);
+        using ContextScope scope = ContextScope.Enter(context);
         if (!ReferenceEquals(s_current.Value, lane))
         {
             s_current.Value = lane;

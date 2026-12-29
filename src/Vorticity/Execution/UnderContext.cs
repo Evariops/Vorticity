@@ -18,7 +18,7 @@ internal sealed class UnderContext<T>(IAsyncEnumerable<T> items, ExecutionContex
 {
     public IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default)
     {
-        using ContextScope scope = new ContextScope(context);
+        using ContextScope scope = ContextScope.Enter(context);
         return new Enumerator(items.GetAsyncEnumerator(cancellationToken), context);
     }
 
@@ -28,13 +28,13 @@ internal sealed class UnderContext<T>(IAsyncEnumerable<T> items, ExecutionContex
 
         public ValueTask<bool> MoveNextAsync()
         {
-            using ContextScope scope = new ContextScope(context);
+            using ContextScope scope = ContextScope.Enter(context);
             return inner.MoveNextAsync();
         }
 
         public ValueTask DisposeAsync()
         {
-            using ContextScope scope = new ContextScope(context);
+            using ContextScope scope = ContextScope.Enter(context);
             return inner.DisposeAsync();
         }
     }

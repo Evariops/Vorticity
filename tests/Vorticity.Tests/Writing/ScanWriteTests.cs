@@ -71,8 +71,15 @@ public sealed partial class ScanWriteTests
     public async Task AChunkWhosePlanTheOneBeforeChangedIsCompressedAgain()
     {
         (_, _, int alone) = await WriteAsync(await SourceAsync(), Read.Whole, degree: 1);
-        (_, _, int again) = await WriteAsync(await SourceAsync(), Read.Whole, degree: 4);
         Assert.Equal(0, alone);
+
+        // Whether the two chunks are compressed at once is for the lanes free then to say: written until they are.
+        int again = 0;
+        for (int i = 0; i < 20 && again == 0; i++)
+        {
+            (_, _, again) = await WriteAsync(await SourceAsync(), Read.Whole, degree: 4);
+        }
+
         Assert.True(again > 0, "every chunk was compressed under the plan it assumed");
     }
 

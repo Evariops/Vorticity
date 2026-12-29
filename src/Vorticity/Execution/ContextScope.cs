@@ -15,20 +15,28 @@ internal readonly ref struct ContextScope
     private readonly ExecutionContext _caller;
     private readonly bool _suppressed;
 
-    /// <param name="context">The context to set; null for the caller's.</param>
-    internal ContextScope(ExecutionContext? context)
+    private ContextScope(ExecutionContext caller, bool suppressed)
     {
-        _suppressed = ExecutionContext.IsFlowSuppressed();
-        if (_suppressed)
+        _caller = caller;
+        _suppressed = suppressed;
+    }
+
+    /// <summary>Sets <paramref name="context"/>, or keeps the caller's without one, until the scope is disposed.</summary>
+    internal static ContextScope Enter(ExecutionContext? context)
+    {
+        bool suppressed = ExecutionContext.IsFlowSuppressed();
+        if (suppressed)
         {
             ExecutionContext.RestoreFlow();
         }
 
-        _caller = ExecutionContext.Capture()!;
+        ContextScope scope = new ContextScope(ExecutionContext.Capture()!, suppressed);
         if (context is not null)
         {
             ExecutionContext.Restore(context);
         }
+
+        return scope;
     }
 
     public void Dispose()
