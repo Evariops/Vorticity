@@ -105,22 +105,27 @@ internal sealed class QueryMemory : IDisposable
     private QuestionAccount? _account;
 
     /// <summary>
-    /// The account the query's blocks are counted in, its scans' reads and batches, its result's batches and what its sorts
-    /// and tops build: under its budget, given back whole with the rest of the query's memory, whatever a caller still holds
-    /// of its result.
+    /// The account the query's blocks are counted in, its scans' reads and batches, its result's batches and what its tops
+    /// build: under its budget, given back whole with the rest of the query's memory, whatever a caller still holds of its
+    /// result. It refuses none: a batch refused in the middle would fail the query, which waits for room between two.
     /// </summary>
-    internal MemoryAccount Account
-    {
-        get
-        {
-            if (Volatile.Read(ref _account) is { } account)
-            {
-                return account;
-            }
+    internal MemoryAccount Account => OwnAccount();
 
-            QuestionAccount made = new QuestionAccount(this);
-            return Interlocked.CompareExchange(ref _account, made, null) ?? made;
+    /// <summary>
+    /// <see cref="Account"/> for work that can let go of its blocks and start again once there is room, a sort's: a block the
+    /// process has no room for is refused while it <see cref="AttemptAccount.Tries"/>, with <paramref name="tries"/> all along.
+    /// </summary>
+    internal AttemptAccount Attempts(bool tries = false) => new AttemptAccount(OwnAccount(), tries);
+
+    private QuestionAccount OwnAccount()
+    {
+        if (Volatile.Read(ref _account) is { } account)
+        {
+            return account;
         }
+
+        QuestionAccount made = new QuestionAccount(this);
+        return Interlocked.CompareExchange(ref _account, made, null) ?? made;
     }
 
     /// <summary>
@@ -131,7 +136,7 @@ internal sealed class QueryMemory : IDisposable
     /// would run out at half its budget. A host's budget governs its questions through their models, which give way, spill
     /// or turn to the core when it refuses them: their blocks past the models, which cannot, would leave those no room.
     /// </summary>
-    private sealed class QuestionAccount(QueryMemory memory) : MemoryAccount
+    internal sealed class QuestionAccount(QueryMemory memory) : MemoryAccount
     {
         // What the question's blocks hold now, -1 once its memory is given back; and what they reserved past its own.
         private long _held;
@@ -143,10 +148,16 @@ internal sealed class QueryMemory : IDisposable
         /// <summary>What the question's blocks reserved past what the question reserved itself.</summary>
         internal long ReservedPast => Volatile.Read(ref _reserved);
 
-        internal override bool TryTake(long bytes) => TryTake(bytes, 0, kept: false);
+        internal override bool TryTake(long bytes) => TryTake(bytes, kept: false, refuses: false);
 
         /// <inheritdoc/>
-        internal override bool TryTake(long bytes, long reserved, bool kept)
+        internal override bool TryTake(long bytes, long reserved, bool kept) => TryTake(bytes, kept, refuses: false);
+
+        /// <summary>
+        /// Counts <paramref name="bytes"/> of a block, <paramref name="kept"/> when the pool kept it; false, and nothing counted,
+        /// when the process has no room for them and <paramref name="refuses"/> says to refuse it.
+        /// </summary>
+        internal bool TryTake(long bytes, bool kept, bool refuses)
         {
             long held = Interlocked.Add(ref _held, bytes);
             if (held < bytes)
@@ -166,7 +177,7 @@ internal sealed class QueryMemory : IDisposable
             QueryMemoryBudget budget = memory._budget.Root;
             if (InjectedRefusals.Refuse() || (!budget.TryReserve(extra, kept) && !budget.Force(extra, kept, first: memory.GoesFirst)))
             {
-                if (Volatile.Read(ref memory._delivering) == 0)
+                if (refuses)
                 {
                     Interlocked.Add(ref _held, -bytes);
                     return false;
@@ -221,6 +232,42 @@ internal sealed class QueryMemory : IDisposable
     }
 
     /// <summary>
+    /// The question's account for a piece of its work that can start again: it refuses a block the process has no room for
+    /// while the piece tries, and counts it otherwise, once nothing else goes on that would make the room, or for the batches
+    /// the piece handed on, which are filtered or cut by what reads them.
+    /// </summary>
+    internal sealed class AttemptAccount(QuestionAccount blocks, bool tries) : MemoryAccount
+    {
+        private bool _tries = tries;
+
+        /// <summary>The piece tries until disposed; <paramref name="refuses"/> false for one that goes on whatever it takes.</summary>
+        internal Attempt Tries(bool refuses) => new Attempt(this, refuses);
+
+        internal override bool TryTake(long bytes) => blocks.TryTake(bytes, kept: false, _tries);
+
+        /// <inheritdoc/>
+        internal override bool TryTake(long bytes, long reserved, bool kept) => blocks.TryTake(bytes, kept, _tries);
+
+        internal override void Give(long bytes) => blocks.Give(bytes);
+
+        internal override VortexMemoryException Refused(long bytes) => blocks.Refused(bytes);
+
+        /// <summary>A stretch the piece can start again (<see cref="Tries"/>), ended once disposed.</summary>
+        internal readonly struct Attempt : IDisposable
+        {
+            private readonly AttemptAccount _account;
+
+            internal Attempt(AttemptAccount account, bool refuses)
+            {
+                _account = account;
+                account._tries = refuses;
+            }
+
+            public void Dispose() => _account._tries = false;
+        }
+    }
+
+    /// <summary>
     /// The account the blocks of the work <paramref name="memory"/> counts are rented under; for work of no question, an
     /// estimate's sample folded, the caller's, counted nowhere: what it builds may reach a caller, whom no account outlives.
     /// </summary>
@@ -240,36 +287,6 @@ internal sealed class QueryMemory : IDisposable
 
     /// <summary>One more of the query's steps is the first of the line (<see cref="GoesFirst"/>), or one fewer.</summary>
     internal void First(int change) => Interlocked.Add(ref _first, change);
-
-    // The stretches under way that build the result's batches (Delivers).
-    private int _delivering;
-
-    /// <summary>
-    /// A stretch that builds batches of the result from the groups the query holds, until disposed: its blocks are counted
-    /// whatever the budget has left (<see cref="Count"/>). The groups go back once their batches are read, a part's table as
-    /// soon as they are built: a batch refused for want of room failed the query with a part merged and about to be let go.
-    /// </summary>
-    internal Delivery Delivers() => new Delivery(this);
-
-    /// <summary>A stretch that builds the result's batches (<see cref="Delivers"/>), ended once disposed.</summary>
-    internal readonly struct Delivery : IDisposable
-    {
-        private readonly QueryMemory? _memory;
-
-        internal Delivery(QueryMemory memory)
-        {
-            _memory = memory;
-            Interlocked.Increment(ref memory._delivering);
-        }
-
-        public void Dispose()
-        {
-            if (_memory is { } memory)
-            {
-                Interlocked.Decrement(ref memory._delivering);
-            }
-        }
-    }
 
     /// <summary>The most bytes the query held of its budget at once.</summary>
     internal long Peak => Volatile.Read(ref _peak);

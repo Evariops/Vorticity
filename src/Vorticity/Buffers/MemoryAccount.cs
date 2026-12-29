@@ -100,12 +100,18 @@ internal abstract class MemoryAccount
 internal class BudgetAccount : MemoryAccount
 {
     private readonly string _work;
+    private readonly bool _refuses;
 
-    /// <summary>The account of <paramref name="work"/>, which reserves in <paramref name="budget"/>.</summary>
-    internal BudgetAccount(QueryMemoryBudget budget, string work)
+    /// <summary>
+    /// The account of <paramref name="work"/>, which reserves in <paramref name="budget"/>. With <paramref name="refuses"/>, a
+    /// block the process has no room for is refused, for work that lets go of what it holds and starts again; counted all the
+    /// same otherwise, for work whose blocks are no more than a batch and what it reads ahead, which would fail without one.
+    /// </summary>
+    internal BudgetAccount(QueryMemoryBudget budget, string work, bool refuses)
     {
         Budget = budget;
         _work = work;
+        _refuses = refuses;
     }
 
     /// <summary>The budget the account reserves in.</summary>
@@ -114,7 +120,8 @@ internal class BudgetAccount : MemoryAccount
     /// <summary>
     /// Reserves and measures <paramref name="bytes"/>; past the budget's ceiling, counted all the same, as a lane's growth in
     /// the middle of a batch is (<see cref="QueryMemoryBudget.Force"/>): a block is what the work needs to go on, and the work
-    /// beside it that can wait, spill or turn to the core sees the room it took. Only the process past its limit refuses it.
+    /// beside it that can wait, spill or turn to the core sees the room it took. Only the process past its limit refuses it,
+    /// and only work that starts again.
     /// </summary>
     internal override bool TryTake(long bytes) => TryTake(bytes, 0, kept: false);
 
@@ -124,7 +131,12 @@ internal class BudgetAccount : MemoryAccount
         long rest = bytes - reserved;
         if (rest > 0 && (InjectedRefusals.Refuse() || (!Budget.TryReserve(rest, kept) && !Budget.Force(rest, kept, first: true))))
         {
-            return false;
+            if (_refuses || Budget.Hard)
+            {
+                return false;
+            }
+
+            Budget.Count(rest);
         }
 
         Budget.Measure(bytes);
@@ -190,9 +202,9 @@ internal class WorkAccount : BudgetAccount, IDisposable
     // What the work's blocks hold now; -1 once the account has given back everything.
     private long _held;
 
-    /// <summary>The account of <paramref name="work"/>, which reserves in <paramref name="budget"/>.</summary>
-    internal WorkAccount(QueryMemoryBudget budget, string work)
-        : base(budget, work)
+    /// <summary>The account of <paramref name="work"/>, which reserves in <paramref name="budget"/>, and <paramref name="refuses"/> the blocks it has no room for.</summary>
+    internal WorkAccount(QueryMemoryBudget budget, string work, bool refuses = true)
+        : base(budget, work, refuses)
     {
     }
 

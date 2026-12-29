@@ -5294,44 +5294,8 @@ internal static class AggregationEngine
     internal const long LaneTables = LaneBytes / 4;
 
     /// <summary>
-    /// The lanes a query starts on: each lane's working memory reserved, <paramref name="lanes"/> of
-    /// them if its budget grants it, else half as many, down to one, before it fails.
-    /// A lane's working memory follows its batches: <paramref name="batchRows"/> rows of scratch, when
-    /// the scan sets them, between a sixteenth of a megabyte and a megabyte; a megabyte when the scan
-    /// decides.
-    /// </summary>
-    internal static int Admit(QueryMemory memory, int lanes, int batchRows = 0, int spilledRow = 0) =>
-        Admit(memory, lanes, batchRows, spilledRow, splitBytes: 0, roundTrips: false, out _);
-
-    /// <summary>
-    /// <see cref="Admit(QueryMemory, int, int, int)"/>, each lane reading <paramref name="ahead"/> splits
-    /// ahead of <paramref name="splitBytes"/> bytes at most, over a source that copies its reads: its share of
-    /// <see cref="ReadAheadTotal"/>, two at least, reserved with its working memory; under a budget short of
-    /// them, one fewer at a time down to none, before the lanes are halved, the lanes left reading their share
-    /// again as far as they fit. A lane without reads ahead waits on each of its reads. Nothing is reserved
-    /// for a source that reads in place, whose lanes read their share ahead.
-    /// </summary>
-    internal static int Admit(QueryMemory memory, int lanes, int batchRows, int spilledRow, long splitBytes, out int ahead) =>
-        Admit(memory, lanes, batchRows, spilledRow, splitBytes, roundTrips: false, out ahead);
-
-    /// <summary>
-    /// <see cref="Admit(QueryMemory, int, int, int, long, out int)"/>, over a store whose read is a round trip when
-    /// <paramref name="roundTrips"/> says so: the lanes then read ahead together as many splits as hold
-    /// <see cref="ReadAheadTarget"/> bytes (<see cref="TotalAhead"/>), rather than <see cref="ReadAheadTotal"/>.
-    /// </summary>
-    internal static int Admit(QueryMemory memory, int lanes, int batchRows, int spilledRow, long splitBytes, bool roundTrips, out int ahead)
-    {
-        if (!TryAdmit(memory, ref lanes, batchRows, spilledRow, splitBytes, roundTrips, out ahead, out long laneBytes))
-        {
-            throw memory.Exceeded("group by", 0, laneBytes);
-        }
-
-        return lanes;
-    }
-
-    /// <summary>
-    /// <see cref="Admit(QueryMemory, int, int, int)"/> for a query that waits rather than fail when its budget has no room
-    /// for one lane: holding nothing yet, it takes its turn for the lane's working memory behind the reservations that wait
+    /// The lanes a query starts on, as <see cref="TryAdmit(QueryMemory, ref int, int, int, long, bool, out int, out long)"/>
+    /// admits them. When its budget has no room for one lane, it waits: holding nothing yet, it takes its turn for the lane's working memory behind the reservations that wait
     /// already, and starts once the work that holds the room gives it back, or once no other work goes on that would.
     /// </summary>
     /// <exception cref="OperationCanceledException">The wait was cancelled.</exception>
@@ -5342,9 +5306,8 @@ internal static class AggregationEngine
     }
 
     /// <summary>
-    /// <see cref="AdmitAsync(QueryMemory, int, int, CancellationToken)"/> with the splits each lane reads ahead, as
-    /// <see cref="Admit(QueryMemory, int, int, int, long, bool, out int)"/> admits them: the lanes, and the splits each reads
-    /// ahead; none for the one lane a wait admits.
+    /// <see cref="AdmitAsync(QueryMemory, int, int, CancellationToken)"/> with the splits each lane reads ahead: none for the
+    /// one lane a wait admits.
     /// </summary>
     internal static async ValueTask<(int Lanes, int Ahead)> AdmitAsync(
         QueryMemory memory, int lanes, int batchRows, int spilledRow, long splitBytes, bool roundTrips, CancellationToken cancellationToken)
@@ -5368,11 +5331,20 @@ internal static class AggregationEngine
         TryAdmit(memory, ref lanes, batchRows, spilledRow: 0, splitBytes: 0, roundTrips: false, out _, out _);
 
     /// <summary>
-    /// The admission <see cref="Admit(QueryMemory, int, int, int, long, bool, out int)"/> makes: the lanes and their splits
-    /// ahead reserved and measured, true; false, nothing reserved, when the budget does not grant one lane with no split
-    /// ahead, <paramref name="laneBytes"/> then that lane's working memory.
+    /// Each lane's working memory reserved and measured, <paramref name="lanes"/> of them if the budget grants it, else half
+    /// as many, down to one; false, nothing reserved, when it does not grant one, <paramref name="laneBytes"/> then that
+    /// lane's working memory. It follows the batches: <paramref name="batchRows"/> rows of scratch, when the scan sets them,
+    /// between a sixteenth of a megabyte and a megabyte; a megabyte when the scan decides.
     /// </summary>
-    private static bool TryAdmit(QueryMemory memory, ref int lanes, int batchRows, int spilledRow, long splitBytes, bool roundTrips, out int ahead, out long laneBytes)
+    /// <remarks>
+    /// With it, over a source that copies its reads, <paramref name="ahead"/> splits of <paramref name="splitBytes"/> bytes at
+    /// most: the lane's share of <see cref="ReadAheadTotal"/>, two at least; under a budget short of them, one fewer at a time
+    /// down to none, before the lanes are halved, the lanes left reading their share again as far as they fit. A lane without
+    /// reads ahead waits on each of its reads. Nothing is reserved for a source that reads in place, whose lanes read their
+    /// share ahead. Over a store whose read is a round trip, <paramref name="roundTrips"/>, the lanes read ahead together as
+    /// many splits as hold <see cref="ReadAheadTarget"/> bytes (<see cref="TotalAhead"/>).
+    /// </remarks>
+    internal static bool TryAdmit(QueryMemory memory, ref int lanes, int batchRows, int spilledRow, long splitBytes, bool roundTrips, out int ahead, out long laneBytes)
     {
         long working = Working(batchRows);
         int total = roundTrips ? TotalAhead(splitBytes) : ReadAheadTotal;
@@ -5464,7 +5436,7 @@ internal static class AggregationEngine
     /// <summary>The splits each of <paramref name="lanes"/> lanes reads ahead: its share of <paramref name="total"/>, two at least.</summary>
     private static int AheadOf(int lanes, int total) => Math.Max(BatchAsyncEnumerator.ReadAheadSplits, total / Math.Max(lanes, 1));
 
-    /// <summary>Gives back the working memory of <paramref name="lanes"/> lanes <see cref="Admit(QueryMemory, int, int, int)"/> admitted, their batches of <paramref name="batchRows"/> rows.</summary>
+    /// <summary>Gives back the working memory of <paramref name="lanes"/> lanes <see cref="TryAdmit(QueryMemory, ref int, int)"/> admitted, their batches of <paramref name="batchRows"/> rows.</summary>
     internal static void Dismiss(QueryMemory memory, int lanes, int batchRows) => memory.LetGo(lanes * Working(batchRows));
 
     /// <summary>The working memory a lane is admitted with, its batches of <paramref name="batchRows"/> rows, or the scan's.</summary>

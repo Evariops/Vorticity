@@ -763,7 +763,6 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
 
         int count = Math.Min(_batchRows, _closedCount - _closedNext);
         ReadOnlySpan<int> groups = _closed.AsSpan(_closedNext, count);
-        using QueryMemory.Delivery delivering = _memory!.Delivers();
         StructStore store = Store();
         store.Truncate(0);
         ResultColumn[] columns = _query.Columns;
@@ -922,7 +921,6 @@ internal sealed class StreamMark
         }
 
         // The one value of the open groups, copied: the partition forgets it as soon as the next closes.
-        using QueryMemory.Delivery delivering = memory.Delivers();
         _value ??= (StructStore)ColumnStores.Create(
             VortexTypes.ToDType(VortexSchema.Create([new VortexField("value", _key.Type)]), new DTypeArena()), QueryMemory.AccountOf(memory), _extensions);
         _value.Truncate(0);

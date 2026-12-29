@@ -579,22 +579,17 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
             Met(0, end);
         }
 
+        bool admitted = false;
         if (lanes > 1)
         {
+            // Not admitted, the budget is another query's meanwhile: this thread goes on with the lane it holds.
             spec = await AnalyzedAsync(source, spec).ConfigureAwait(false);
-            try
-            {
-                _admitted = AggregationEngine.Admit(_memory!, lanes, spec.Options.BatchRows);
-            }
-            catch (VortexMemoryException)
-            {
-                // The budget is another query's meanwhile: this thread goes on with the lane it holds.
-                lanes = 1;
-            }
+            admitted = AggregationEngine.TryAdmit(_memory!, ref lanes, spec.Options.BatchRows);
         }
 
-        if (lanes > 1)
+        if (admitted)
         {
+            _admitted = lanes;
             _lanes = new DistinctLanes(source, spec, projection.Counters, _memory!, _index!, rest, _admitted, _cancellationToken);
             _query.LastLanes = _admitted;
             return;
@@ -818,47 +813,45 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
     {
         using MemoryStep step = _memory!.Step();
         _ = await step.HoldAsync(SpillBuffer.PageOf(_memory, 1), _cancellationToken).ConfigureAwait(false);
-        SpillBuffer buffer = new SpillBuffer(_memory, step);
         if (_span.Doubles && _memory.CanGrow(3 * _held))
         {
             _span = _span.Double;
         }
 
         bool past = false;
-        try
+        while (true)
         {
-            while (true)
+            SpillBuffer? buffer = null;
+            try
             {
-                try
-                {
-                    await ReadPartAsync(_span, buffer, step, past).ConfigureAwait(false);
-                    _setAccount!.Step = null;
-                    _held = _setAccount.Reserved;
-                    _span = _span.Next;
-                    return;
-                }
-                catch (VortexMemoryException refused) when (refused.Asked > 0)
-                {
-                    long held = _setAccount!.Reserved;
-                    LetPartGo();
-                    step.Refused(held, refused.Asked);
-                }
-
-                (int first, int end) = _span.Sections;
-                if (end - first == 1)
-                {
-                    past = !await step.HoldAsync(step.Asked, _cancellationToken).ConfigureAwait(false);
-                }
-                else if (!await step.RoomAsync(step.Asked, _cancellationToken).ConfigureAwait(false))
-                {
-                    _span = _span.Half;
-                    step.Smaller();
-                }
+                buffer = past ? SpillBuffer.Reading(_memory, lanes: 1) : new SpillBuffer(_memory, step);
+                await ReadPartAsync(_span, buffer, step, past).ConfigureAwait(false);
+                _setAccount!.Step = null;
+                _held = _setAccount.Reserved;
+                _span = _span.Next;
+                return;
             }
-        }
-        finally
-        {
-            buffer.Release();
+            catch (VortexMemoryException refused) when (refused.Asked > 0)
+            {
+                long held = _setAccount?.Reserved ?? 0;
+                LetPartGo();
+                step.Refused(held, refused.Asked);
+            }
+            finally
+            {
+                buffer?.Release();
+            }
+
+            (int first, int end) = _span.Sections;
+            if (end - first == 1)
+            {
+                past = !await step.HoldAsync(step.Asked, _cancellationToken).ConfigureAwait(false);
+            }
+            else if (!await step.RoomAsync(step.Asked, _cancellationToken).ConfigureAwait(false))
+            {
+                _span = _span.Half;
+                step.Smaller();
+            }
         }
     }
 

@@ -379,12 +379,8 @@ internal abstract class MemoryKeySource : KeySource
                 _store.Truncate(0);
                 _arena.ResetKeepingBlocks();
 
-                // What gives the memory of the entries back is not refused it.
-                using (_memory.Delivers())
-                {
-                    next = source.Write(from, _store.Children[0].Leaf, (FixedStore)_store.Children[1].Leaf);
-                    root = _store.Build(_arena, next - from);
-                }
+                next = source.Write(from, _store.Children[0].Leaf, (FixedStore)_store.Children[1].Leaf);
+                root = _store.Build(_arena, next - from);
 
                 await _sort.AddAsync(_arena, root, cancellationToken).ConfigureAwait(false);
             }

@@ -451,18 +451,15 @@ internal sealed class PartRows : IAsyncDisposable
                     .ConfigureAwait(false);
                 _current?.Dispose();
                 _store.Truncate(0);
-                using (_rows._memory?.Delivers() ?? default)
+                for (int c = 0; c < _written.Length; c++)
                 {
-                    for (int c = 0; c < _written.Length; c++)
+                    if (_written[c].Read is { } read)
                     {
-                        if (_written[c].Read is { } read)
-                        {
-                            read.Append(_outcome, _store.Children[c], groups.AsSpan(0, count));
-                        }
-                        else
-                        {
-                            StoreRows.Append(_store.Children[c], batch.Arena, FilterEvaluator.Resolve(batch.Arena, batch.RootIndex, _written[c].Held!, count), validated: true);
-                        }
+                        read.Append(_outcome, _store.Children[c], groups.AsSpan(0, count));
+                    }
+                    else
+                    {
+                        StoreRows.Append(_store.Children[c], batch.Arena, FilterEvaluator.Resolve(batch.Arena, batch.RootIndex, _written[c].Held!, count), validated: true);
                     }
                 }
             }

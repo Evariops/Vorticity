@@ -476,14 +476,18 @@ public sealed partial class QueryMemoryTests
         QueryMemoryBudget budget = new QueryMemoryBudget((long)mebibytes << 20);
         using (QueryMemory memory = new QueryMemory(budget))
         {
-            Assert.Equal(lanes, AggregationEngine.Admit(memory, 4, 0, 0, Split, out int admitted));
+            int admittedLanes = 4;
+            Assert.True(AggregationEngine.TryAdmit(memory, ref admittedLanes, 0, 0, Split, roundTrips: false, out int admitted, out _));
+            Assert.Equal(lanes, admittedLanes);
             Assert.Equal(ahead, admitted);
             Assert.Equal(lanes * ((1L << 20) + (ahead * Split)), memory.Held);
         }
 
         using (QueryMemory memory = new QueryMemory(new QueryMemoryBudget(64L << 20)))
         {
-            Assert.Equal(4, AggregationEngine.Admit(memory, 4, 0, 0, splitBytes: 0, out int inPlace));
+            int admittedLanes = 4;
+            Assert.True(AggregationEngine.TryAdmit(memory, ref admittedLanes, 0, 0, splitBytes: 0, roundTrips: false, out int inPlace, out _));
+            Assert.Equal(4, admittedLanes);
             Assert.Equal(4, inPlace);
             Assert.Equal(4L << 20, memory.Held);
         }

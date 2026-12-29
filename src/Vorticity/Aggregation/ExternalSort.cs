@@ -129,12 +129,22 @@ internal sealed class ExternalSort : IAsyncDisposable
 
         _deliveredType = VortexTypes.ToDType(VortexSchema.Create(fields), new DTypeArena());
         _memory = memory;
+        _attempts = memory?.Attempts();
         _runBytes = memory is null ? long.MaxValue : Math.Max(64 * 1024, memory.Ceiling / 4);
         _batchRows = batchRows;
     }
 
     /// <summary>Whom the sort's rows and the batches it delivers are counted for: its query, until the query's memory is given back.</summary>
-    private MemoryAccount Account => QueryMemory.AccountOf(_memory);
+    private MemoryAccount Account => (MemoryAccount?)_attempts ?? MemoryAccount.Caller;
+
+    // Its account under a query's memory: what it gathers, merges and delivers is refused while it can be started again.
+    private readonly QueryMemory.AttemptAccount? _attempts;
+
+    /// <summary>What the sort does until disposed can be started again, unless <paramref name="alone"/>: nothing else goes on then that would make room.</summary>
+    private QueryMemory.AttemptAccount.Attempt? Tries(bool alone) => _attempts?.Tries(refuses: !alone);
+
+    /// <summary>The account of a run written, which starts again when refused, unless <paramref name="alone"/>.</summary>
+    private RunAccount AccountOfRun(QueryMemory memory, bool alone) => new RunAccount(QueryMemoryBudget.JobsOf(_session), memory.Attempts(tries: !alone));
 
     /// <summary>
     /// The rows of a batch the merge builds: what a quarter of the ceiling holds at the store's widest rows, each held twice,
@@ -236,6 +246,7 @@ internal sealed class ExternalSort : IAsyncDisposable
                 int before = store.Rows;
                 try
                 {
+                    using QueryMemory.AttemptAccount.Attempt? trying = Tries(alone);
                     StoreRows.Append(store, arena, root, validated: true);
                     store.Commit();
                     return;
@@ -482,7 +493,7 @@ internal sealed class ExternalSort : IAsyncDisposable
         bool alone = false;
         while (true)
         {
-            using RunAccount account = new RunAccount(QueryMemoryBudget.JobsOf(_session), Account);
+            using RunAccount account = AccountOfRun(memory, alone);
             long asked;
             try
             {
@@ -704,7 +715,7 @@ internal sealed class ExternalSort : IAsyncDisposable
         {
             while (true)
             {
-                using RunAccount? account = _memory is null ? null : new RunAccount(QueryMemoryBudget.JobsOf(_session), Account);
+                using RunAccount? account = _memory is null ? null : AccountOfRun(_memory, again.Alone);
                 long held;
                 long asked;
                 try
@@ -933,6 +944,7 @@ internal sealed class ExternalSort : IAsyncDisposable
             {
                 try
                 {
+                    using QueryMemory.AttemptAccount.Attempt? trying = sort.Tries(_again.Alone);
                     bool any = Next();
                     _again.Built();
                     return any;
@@ -1010,6 +1022,9 @@ internal sealed class ExternalSort : IAsyncDisposable
         private long _reserved;
         private long _asked;
         private bool _alone;
+
+        /// <summary>Whether nothing else goes on that would make the room refused: what is built again is refused nothing.</summary>
+        internal bool Alone => _alone;
 
         /// <summary>What the query's blocks hold.</summary>
         internal long Held => memory?.BlocksHeld ?? 0;
@@ -1167,6 +1182,7 @@ internal sealed class ExternalSort : IAsyncDisposable
             {
                 try
                 {
+                    using QueryMemory.AttemptAccount.Attempt? trying = sort.Tries(_again.Alone);
                     if (_away)
                     {
                         await SeatAsync().ConfigureAwait(false);

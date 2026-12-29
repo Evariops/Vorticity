@@ -825,12 +825,19 @@ internal sealed class SpillBuffer
         }
         else
         {
-            if (_step?.TryGrow(more) != true && _memory?.TryForce(more) == false)
+            if (_step is null)
             {
-                throw _memory.Exceeded("group by", -1, more);
+                _memory?.HoldOn(more);
             }
-
-            _memory?.Measure(more);
+            else if (_step.TryGrow(more))
+            {
+                _memory?.Measure(more);
+            }
+            else
+            {
+                // Its step starts again, once what it reads into is let go.
+                throw _memory!.Exceeded("group by", -1, more);
+            }
         }
 
         Array.Resize(ref _bytes, grown);

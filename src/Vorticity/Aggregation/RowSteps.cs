@@ -167,7 +167,6 @@ internal sealed class SteppedRows : IAsyncEnumerator<RecordBatch>
         int first = 0;
         int count = batch.RowCount;
         bool listed = false;
-        using QueryMemory.Delivery delivering = _memory?.Delivers() ?? default;
         for (int s = 0; s < _steps.Length && count > 0; s++)
         {
             if (_filters[s] is { } filter)

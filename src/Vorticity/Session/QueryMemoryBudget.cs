@@ -179,7 +179,7 @@ public sealed class QueryMemoryBudget
         _share = share;
         _granted = granted;
         _grantLeft = granted;
-        Account = new BudgetAccount(this, process is null ? "library's own work" : "work");
+        Account = new BudgetAccount(this, process is null ? "library's own work" : "work", refuses: share > 0);
         if (process is null && Volatile.Read(ref s_reading) is not null)
         {
             Watch();
@@ -1224,6 +1224,11 @@ public sealed class QueryMemoryBudget
     /// </remarks>
     internal bool Force(long bytes, bool kept = false, bool first = false)
     {
+        if (!kept && InjectedRefusals.RefusePast())
+        {
+            return false;
+        }
+
         if (_process is null)
         {
             if (kept)
