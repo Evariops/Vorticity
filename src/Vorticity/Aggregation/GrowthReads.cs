@@ -26,8 +26,8 @@ namespace Vorticity.Aggregating;
 /// <para>
 /// The ranges read again are the runs' rows: a group whose late point fell in another object reads that object's rows
 /// around the point and its own object's rows around its run, not the rows between them. The points are held under the
-/// query's memory; where they do not fit, the groups are read again in halves, each half its own rows, down to a group
-/// alone, which fails when its own points do not fit.
+/// query's memory, and written to its scratch in sorted runs past it (<see cref="OrderedSpill{T, TOrder}"/>): the rows are
+/// read again once, whatever their number.
 /// </para>
 /// </remarks>
 internal static class GrowthReads
@@ -104,22 +104,13 @@ internal static class GrowthReads
             }
 
             AggregateSlot slot = outcome.SlotOf(aggregate);
-            List<(AggregateSlot Slot, int Group, long First)> found = [];
-            List<(long First, long Last)> spans = [];
+            List<(AggregateSlot Slot, int Group)> found = [];
             foreach (int g in groups.Span)
             {
                 AggregateSlot part = slot.PartOf(g, out int local);
                 if (!((IGrowthRuns)part).TrySettle(local))
                 {
-                    spans.Clear();
-                    ((IGrowthRuns)part).Spans(local, spans);
-                    long first = long.MaxValue;
-                    foreach ((long start, _) in spans)
-                    {
-                        first = Math.Min(first, start);
-                    }
-
-                    found.Add((part, local, first));
+                    found.Add((part, local));
                 }
             }
 
@@ -128,52 +119,22 @@ internal static class GrowthReads
                 continue;
             }
 
-            // In the order of their first rows, so that a share of them reads a stretch of the source; in as many shares as
-            // their points need to fit the query's memory, each read on its own, as a read that ran out of it tells.
             plan.ReadAgain(found.Count, 0);
             long started = System.Diagnostics.Stopwatch.GetTimestamp();
-            found.Sort(static (a, b) => a.First.CompareTo(b.First));
-            List<(AggregateSlot Slot, int Group)> crossed = found.ConvertAll(static f => (f.Slot, f.Group));
-            Stack<(int Start, int End)> shares = new Stack<(int Start, int End)>([(0, crossed.Count)]);
-            while (shares.TryPop(out (int Start, int End) share))
-            {
-                (bool read, double done) = await TryReadAgainAsync(
-                    plan, a, crossed.GetRange(share.Start, share.End - share.Start), outcome.Memory, source, spec, metrics, cancellationToken).ConfigureAwait(false);
-                if (read)
-                {
-                    continue;
-                }
-
-                int count = share.End - share.Start;
-                if (count == 1)
-                {
-                    throw outcome.Memory!.Exceeded("points of a group a growth reads again", 1, 0);
-                }
-
-                // The read held a share of the rows' points when it ran out: the shares a fourth smaller, two at least.
-                int parts = (int)Math.Clamp(Math.Ceiling(1.25 / Math.Max(done, 1.0 / count)), 2, count);
-                for (int p = parts - 1; p >= 0; p--)
-                {
-                    shares.Push((share.Start + (int)((long)count * p / parts), share.Start + (int)((long)count * (p + 1) / parts)));
-                }
-            }
-
+            await ReadAgainAsync(plan, a, [.. found], outcome.Memory, source, spec, metrics, cancellationToken).ConfigureAwait(false);
             plan.ReadAgain(0, 0, System.Diagnostics.Stopwatch.GetTimestamp() - started);
         }
     }
 
-    /// <summary>
-    /// Reads the points of <paramref name="crossed"/> again and settles each from them: false, nothing settled, when the
-    /// query's memory does not hold them, with the share of the rows read by then.
-    /// </summary>
-    private static async ValueTask<(bool Read, double Done)> TryReadAgainAsync(
-        AggregationPlan plan, int aggregate, List<(AggregateSlot Slot, int Group)> crossed, QueryMemory? memory, ScanSource source, ScanSpec spec, ScanCounters metrics,
+    /// <summary>Reads the points of <paramref name="crossed"/> again and settles each from them.</summary>
+    private static async ValueTask ReadAgainAsync(
+        AggregationPlan plan, int aggregate, (AggregateSlot Slot, int Group)[] crossed, QueryMemory? memory, ScanSource source, ScanSpec spec, ScanCounters metrics,
         CancellationToken cancellationToken)
     {
         // The rows each group's runs lie between, and the first row of each run, which tells its group in the read.
         List<(long First, long Last)> spans = [];
         List<(long Row, int Target)> firsts = [];
-        for (int t = 0; t < crossed.Count; t++)
+        for (int t = 0; t < crossed.Length; t++)
         {
             int before = spans.Count;
             ((IGrowthRuns)crossed[t].Slot).Spans(crossed[t].Group, spans);
@@ -194,17 +155,17 @@ internal static class GrowthReads
         List<RowRange> ranges = Merged(spans);
         IAggregateNode node = plan.Aggregates[aggregate];
         (ColumnShape[] columns, _) = AggregationEngine.Columns(plan, new AggregateSlot?[plan.Aggregates.Length]);
-        Reading reading = new Reading(
-            plan, columns, Array.FindIndex(columns, known => known.Is(node.Input!)), Array.FindIndex(columns, known => known.Is(node.Order!)),
-            plan.Filters.FilterOf[aggregate], anchors, owners, source, spec, metrics,
-
-            // A lane reads its ranges in order: a key's first point is told by the row it lies at.
-            Under(memory, AggregationEngine.PassSpec(spec, columns, plan, source.Schema) with { Answering = null, Options = spec.Options with { DegreeOfParallelism = 1 } }));
 
         // The ranges side by side, a stretch of them a lane, each lane with a table of keys of its own: a key's first point
-        // in a range names its group whatever the other ranges hold.
+        // in a range names its group whatever the other ranges hold. A lane reads its ranges in order: a key's first point is
+        // told by the row it lies at.
         int degree = spec.Options.DegreeOfParallelism > 0 ? spec.Options.DegreeOfParallelism : source.Session.Options.MaxDegreeOfParallelism;
-        using Rereading rereading = await Rereading.BeginAsync(memory, Math.Clamp(degree, 1, ranges.Count), spec.Options.BatchRows, cancellationToken).ConfigureAwait(false);
+        ScanSpec pass = AggregationEngine.PassSpec(spec, columns, plan, source.Schema) with { Answering = null };
+        using Rereading rereading = await Rereading.BeginAsync(memory, Math.Clamp(degree, 1, ranges.Count), pass, cancellationToken).ConfigureAwait(false);
+        Reading reading = new Reading(
+            plan, columns, Array.FindIndex(columns, known => known.Is(node.Input!)), Array.FindIndex(columns, known => known.Is(node.Order!)),
+            plan.Filters.FilterOf[aggregate], anchors, owners, source, spec.Rows, metrics,
+            rereading.Pass with { Options = rereading.Pass.Options with { DegreeOfParallelism = 1 } });
         int lanes = rereading.Lanes;
         long total = 0;
         foreach (RowRange range in ranges)
@@ -212,6 +173,9 @@ internal static class GrowthReads
             total += range.Length;
         }
 
+        // The points of the lanes together take half of the budget, what reads them and writes them aside the rest.
+        using SpillScope? scope = memory is null ? null : new SpillScope(source.Session.Options, memory);
+        long most = memory is null ? long.MaxValue : memory.Ceiling / 2 / lanes;
         Lane[] read = new Lane[lanes];
         int first = 0;
         long given = 0;
@@ -226,7 +190,7 @@ internal static class GrowthReads
                 last++;
             }
 
-            read[l] = new Lane(reading, ((IGrowthRuns)crossed[0].Slot).Points(memory), ranges.GetRange(first, last - first));
+            read[l] = new Lane(reading, ((IGrowthRuns)crossed[0].Slot).Points(memory, scope, most), ranges.GetRange(first, last - first));
             first = last;
         }
 
@@ -244,29 +208,7 @@ internal static class GrowthReads
 
             tasks[0] = ReadLeftAsync(read, entered.Length, cancellationToken);
             await Task.WhenAll(tasks).ConfigureAwait(false);
-            long done = 0;
-            bool all = true;
-            foreach (Lane lane in read)
-            {
-                done += lane.Done;
-                all &= lane.Held;
-            }
-
-            if (!all)
-            {
-                return (false, total == 0 ? 1 : (double)done / total);
-            }
-
-            // Every lane's points in the first's, then sorted and folded.
-            for (int l = 1; l < lanes; l++)
-            {
-                if (!read[0].Points.Absorb(read[l].Points))
-                {
-                    return (false, 1);
-                }
-            }
-
-            return (read[0].Points.Settle(crossed.ToArray()), 1);
+            await read[0].Points.SettleAsync(Array.ConvertAll(read, static lane => lane.Points), crossed, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -277,15 +219,11 @@ internal static class GrowthReads
         }
     }
 
-    /// <summary><paramref name="spec"/>, its blocks counted with the question's.</summary>
-    private static ScanSpec Under(QueryMemory? memory, ScanSpec spec) => memory is null ? spec : spec.Under(memory);
-
     /// <summary>What every lane of a read again shares: the columns, the runs' first rows and the groups they name, the scan.</summary>
     private sealed record Reading(
-        AggregationPlan Plan, ColumnShape[] Columns, int Value, int Order, int Filter, long[] Anchors, int[] Owners, ScanSource Source, ScanSpec Spec,
+        AggregationPlan Plan, ColumnShape[] Columns, int Value, int Order, int Filter, long[] Anchors, int[] Owners, ScanSource Source, RowRange? Rows,
         ScanCounters Metrics, ScanSpec Pass);
 
-    /// <summary>A lane of a read again: a stretch of the ranges, read in order, its keys numbered in a table of its own.</summary>
     /// <summary>Reads lane 0 on the caller's flow, then each lane past <paramref name="started"/> that found no lane of the session's free, one after another.</summary>
     private static async Task ReadLeftAsync(Lane[] read, int started, CancellationToken cancellationToken)
     {
@@ -296,6 +234,7 @@ internal static class GrowthReads
         }
     }
 
+    /// <summary>A lane of a read again: a stretch of the ranges, read in order, its keys numbered in a table of its own.</summary>
     private sealed class Lane(Reading reading, GrowthPoints points, List<RowRange> ranges)
     {
         private readonly FilterMasks? _masks = reading.Filter >= 0 ? new FilterMasks(reading.Plan.Filters) : null;
@@ -311,17 +250,11 @@ internal static class GrowthReads
         /// <summary>The points the lane gathered.</summary>
         internal GrowthPoints Points => points;
 
-        /// <summary>The rows the lane read.</summary>
-        internal long Done { get; private set; }
-
-        /// <summary>Whether the query's memory held every point the lane met.</summary>
-        internal bool Held { get; private set; } = true;
-
-        internal async ValueTask<bool> ReadAsync(CancellationToken cancellationToken)
+        internal async ValueTask ReadAsync(CancellationToken cancellationToken)
         {
             foreach (RowRange range in ranges)
             {
-                RowRange rows = reading.Spec.Rows is { } asked ? asked.Intersect(range) : range;
+                RowRange rows = reading.Rows is { } asked ? asked.Intersect(range) : range;
                 if (rows.IsEmpty)
                 {
                     continue;
@@ -338,20 +271,26 @@ internal static class GrowthReads
                     }
 
                     next = batch.StartRow + batch.RowCount;
-                    Done += batch.RowCount;
-                    if (batch.RowCount > 0 && batch.SelectedRows > 0 && !Take(batch))
+                    if (batch.RowCount > 0 && batch.SelectedRows > 0 && Take(batch) is var held and > 0 && !Add(batch, held))
                     {
-                        Held = false;
-                        return false;
+                        await points.WriteAsync(held, cancellationToken).ConfigureAwait(false);
+                        if (!Add(batch, held))
+                        {
+                            throw new InvalidOperationException($"The points written aside left no room for {held} more.");
+                        }
                     }
                 }
             }
 
-            return true;
+            points.Sort();
         }
 
-        /// <summary>The points of a batch whose keys a run's first point named; false when the query's memory refuses them.</summary>
-        private bool Take(RecordBatch batch)
+        /// <summary>Adds the first <paramref name="held"/> points taken of a batch; false when the query's memory has no room for them.</summary>
+        private bool Add(RecordBatch batch, int held) =>
+            points.Add(batch.Arena, _number, _nodes[reading.Value], _nodes[reading.Order], _taken.AsSpan(0, held), _targets.AsSpan(0, held));
+
+        /// <summary>The points of a batch whose keys a run's first point named, their rows and their groups: how many.</summary>
+        private int Take(RecordBatch batch)
         {
             int count = batch.RowCount;
             CanonicalArena arena = batch.Arena;
@@ -373,7 +312,7 @@ internal static class GrowthReads
                 _masks.Evaluate(arena, root, count, selection);
                 if (_masks.KeepsNone(reading.Filter))
                 {
-                    return true;
+                    return 0;
                 }
 
                 selection = _masks.Selection(reading.Filter);
@@ -429,7 +368,7 @@ internal static class GrowthReads
                 }
             }
 
-            return held == 0 || points.Add(arena, _number, _nodes[reading.Value], _nodes[reading.Order], _taken.AsSpan(0, held), _targets.AsSpan(0, held));
+            return held;
         }
 
         internal void Release()

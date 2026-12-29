@@ -71,9 +71,6 @@ internal sealed class PathsReads
 /// <summary>The paths of variant columns among the rows a scan keeps: the question asked of a source, and the census any source answers it by.</summary>
 internal static class PathQuestions
 {
-    /// <summary>The bytes a census holds for each key it counts, its counts and its name, reserved under the question's memory.</summary>
-    private const long KeyBytes = 512;
-
     /// <summary>
     /// The paths of each of <paramref name="columns"/> among the rows <paramref name="query"/> keeps, asked of
     /// <paramref name="source"/>, in the order of the columns.
@@ -123,29 +120,9 @@ internal static class PathQuestions
     }
 
     /// <summary>
-    /// The bytes censuses that count <paramref name="keys"/> keys hold, reserved under the question's memory past the
-    /// <paramref name="held"/> already reserved: the bytes now held.
-    /// </summary>
-    internal static async ValueTask<long> HoldAsync(PathsQuestion question, long keys, long held, CancellationToken cancellationToken)
-    {
-        long more = (keys * KeyBytes) - held;
-        if (more <= 0)
-        {
-            return held;
-        }
-
-        if (question.Memory is { } memory)
-        {
-            await memory.HoldInTurnAsync(more, "census of a variant's paths", cancellationToken).ConfigureAwait(false);
-        }
-
-        return held + more;
-    }
-
-    /// <summary>
     /// Counts into the tallies of <paramref name="columns"/>, each a column of <paramref name="question"/>, the paths of the rows of
     /// <paramref name="batches"/> their selections keep, each column found in a batch by its field; its counts held under the
-    /// question's memory while they grow. A shredded column handed over as its shredding holds it
+    /// question's memory while they grow, and added to the tallies, which hold the answer, once it has no room for more. A shredded column handed over as its shredding holds it
     /// (<see cref="ScanBuilder.ForCensus"/>) is counted so (<see cref="ApartCensus"/>), a column of values whole row by row.
     /// </summary>
     internal static async ValueTask CountAsync(
@@ -160,7 +137,7 @@ internal static class PathQuestions
         }
 
         question.Reads.Censuses++;
-        long held = 0;
+        using CensusMemory memory = new CensusMemory(question.Memory);
         try
         {
             await foreach (RecordBatch batch in batches.WithCancellation(cancellationToken).ConfigureAwait(false))
@@ -183,24 +160,36 @@ internal static class PathQuestions
                     keys += census[c].HeldKeys + (shredded[c]?.Count ?? 0);
                 }
 
-                held = await HoldAsync(question, keys, held, cancellationToken).ConfigureAwait(false);
-            }
-
-            for (int c = 0; c < census.Length; c++)
-            {
-                columns[c].Tally.AddCensus(census[c]);
-                if (shredded[c] is { } counts)
+                if (!await memory.TryHoldAsync(keys, cancellationToken).ConfigureAwait(false))
                 {
-                    columns[c].Tally.AddCounted(counts);
+                    Tally();
+                    memory.LetGo();
                 }
             }
+
+            Tally();
         }
         finally
         {
-            question.Memory?.LetGo(held);
             foreach (PathCensus counted in census)
             {
                 counted.Release();
+            }
+        }
+
+        // What the censuses counted goes to the answer, and they start again from nothing.
+        void Tally()
+        {
+            for (int c = 0; c < census.Length; c++)
+            {
+                columns[c].Tally.AddCensus(census[c]);
+                census[c].Release();
+                census[c] = new PathCensus();
+                if (shredded[c] is { } counts)
+                {
+                    columns[c].Tally.AddCounted(counts);
+                    shredded[c] = null;
+                }
             }
         }
     }
@@ -238,4 +227,54 @@ internal static class PathQuestions
         none = clear;
         return kept;
     }
+}
+
+/// <summary>What the censuses of a question hold of its memory, by the keys they count, given back once disposed.</summary>
+internal sealed class CensusMemory(QueryMemory? memory) : IDisposable
+{
+    /// <summary>The bytes a census holds for each key it counts, its counts and its name.</summary>
+    private const long KeyBytes = 512;
+
+    private long _held;
+
+    /// <summary>
+    /// Holds what censuses of <paramref name="keys"/> keys do, in turn when others hold the memory: false, and nothing more
+    /// held, once nothing else goes on that would give some back. What they counted then goes where it takes less.
+    /// </summary>
+    internal async ValueTask<bool> TryHoldAsync(long keys, CancellationToken cancellationToken)
+    {
+        long more = (keys * KeyBytes) - _held;
+        if (more <= 0 || memory is null)
+        {
+            return true;
+        }
+
+        using MemoryStep step = memory.Step();
+        if (!await step.RoomAsync(more, cancellationToken, gives: true).ConfigureAwait(false))
+        {
+            return false;
+        }
+
+        step.Keep();
+        memory.Measure(more);
+        _held += more;
+        return true;
+    }
+
+    /// <summary>Holds what censuses of <paramref name="keys"/> keys do, and no more, whatever the budget has left: counts the question goes on with to its end.</summary>
+    internal void Hold(long keys)
+    {
+        LetGo();
+        _held = memory is null ? 0 : keys * KeyBytes;
+        memory?.HoldOn(_held);
+    }
+
+    /// <summary>Gives back what the censuses held.</summary>
+    internal void LetGo()
+    {
+        memory?.LetGo(_held);
+        _held = 0;
+    }
+
+    public void Dispose() => LetGo();
 }

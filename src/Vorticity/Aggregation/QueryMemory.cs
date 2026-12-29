@@ -607,24 +607,6 @@ internal sealed class QueryMemory : IDisposable
         }
     }
 
-    /// <summary>
-    /// Reserves and measures <paramref name="bytes"/> the question holds to its end, for <paramref name="what"/>, which has no
-    /// form on the scratch: in turn when the others leave no room for them, and refused once the question would hold by itself
-    /// more than its host gave it.
-    /// </summary>
-    /// <exception cref="VortexMemoryException">The question does not fit its budget, or the process cannot hold the bytes.</exception>
-    internal async ValueTask HoldInTurnAsync(long bytes, string what, CancellationToken cancellationToken)
-    {
-        using MemoryStep step = Step();
-        if (!_budget.Fits(Held + bytes) || !await step.HoldAsync(bytes, cancellationToken).ConfigureAwait(false))
-        {
-            throw Exceeded(what, -1, bytes);
-        }
-
-        step.Keep();
-        Measure(bytes);
-    }
-
     /// <summary>Gives back <paramref name="bytes"/> <see cref="HoldOn"/> took for scratch the query let go: in the heap until a collection takes it.</summary>
     internal void LetGo(long bytes)
     {

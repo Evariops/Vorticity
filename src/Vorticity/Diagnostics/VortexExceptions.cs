@@ -165,6 +165,9 @@ public sealed class VortexMemoryException : VortexException
     /// </summary>
     internal long ShortOfRoom { get; set; }
 
+    /// <summary>Whether the budget did not hold the first groups of an order, kept alone as the rows come: the question is asked again of every group, which go to the scratch.</summary>
+    internal bool OfTop { get; set; }
+
     /// <summary>
     /// The bytes a question asked and was not granted, for the piece of its work that asked them to wait for and start again
     /// (<see cref="Vorticity.Aggregating.MemoryStep"/>); 0 for a refusal no wait would change, a scratch out of space.
