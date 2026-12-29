@@ -111,7 +111,7 @@ public sealed partial class VortexFileWriter
     /// <summary>Ends the writer's group of rows for want of memory: what its columns gather, and what waits for its chunk, is written.</summary>
     private async ValueTask EndShortAsync(CancellationToken cancellationToken)
     {
-        _ = await EndGroupAsync(cancellationToken).ConfigureAwait(false);
+        _ = await EndRowsAsync(cancellationToken).ConfigureAwait(false);
         GroupsCutShort++;
     }
 

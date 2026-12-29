@@ -71,6 +71,57 @@ public sealed partial class WriterWallTests
         Assert.Equal(budget.CeilingBytes, budget.ReservedBytes);
     }
 
+    /// <summary>
+    /// A budget taken whole by another after the last write, before the file ends: the end ends the writer's chunks shorter, as
+    /// a write would, whatever its columns gather by then, and the file holds every row.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task ABudgetTakenBeforeTheEndFailsNoWriter(int degree)
+    {
+        string directory = TestScratch.Create("vorticity-writes-");
+        try
+        {
+            int cut = 0;
+            for (int calls = 1; calls <= 16; calls++)
+            {
+                string path = Path.Combine(directory, $"{calls}.vortex");
+                QueryMemoryBudget budget = new QueryMemoryBudget(8L << 20);
+                using QueryMemory other = new QueryMemory(budget);
+                await using VortexSession session = VortexSession.Create(o =>
+                {
+                    o.JobMemoryBudget = budget;
+                    o.MaxDegreeOfParallelism = degree;
+                });
+                await using (VortexFileWriter writer = session.CreateWriter<Line>(path))
+                {
+                    for (int call = 0; call < calls; call++)
+                    {
+                        await writer.WriteAsync<Line>([.. Enumerable.Range(call * CallRows, CallRows).Select(static i => Of(i))], Ct);
+                    }
+
+                    int before = writer.GroupsCutShort;
+                    other.HoldOn(budget.CeilingBytes);
+                    await writer.CompleteAsync(Ct);
+                    cut += writer.GroupsCutShort - before;
+                }
+
+                Assert.Equal(budget.CeilingBytes, budget.ReservedBytes);
+                await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+                Assert.Equal(
+                    (calls * CallRows, Enumerable.Range(0, calls * CallRows).Sum(static i => Of(i).Number)),
+                    (await file.Scan<Line>().CountAsync(Ct), await file.Scan<Line>().SumAsync(l => l.Number, Ct)));
+            }
+
+            Assert.True(cut > 0, "no file's end ended a group for want of memory");
+        }
+        finally
+        {
+            Refusals.DeleteDirectory(directory);
+        }
+    }
+
     /// <summary>A Parquet writer ends its row groups sooner, short of memory: the same rows, in more of them.</summary>
     [Theory]
     [InlineData(1, false)]

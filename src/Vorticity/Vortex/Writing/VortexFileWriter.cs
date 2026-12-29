@@ -2612,9 +2612,15 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     /// file's own chunks are.
     /// </para>
     /// </remarks>
-    internal async ValueTask<GroupEnd> EndGroupAsync(CancellationToken cancellationToken)
+    internal ValueTask<GroupEnd> EndGroupAsync(CancellationToken cancellationToken)
     {
         ThrowIfDone();
+        return EndRowsAsync(cancellationToken);
+    }
+
+    /// <summary>As <see cref="EndGroupAsync"/>, for the writer itself, which ends its rows for want of memory while it completes its file too.</summary>
+    private async ValueTask<GroupEnd> EndRowsAsync(CancellationToken cancellationToken)
+    {
         await LandAsync().ConfigureAwait(false);
         if (_rowBlock > 0 && _pendingRows >= _rowBlock)
         {
