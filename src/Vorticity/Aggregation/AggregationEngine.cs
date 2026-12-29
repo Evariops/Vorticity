@@ -2178,9 +2178,16 @@ internal sealed class AggregationPartition
         get
         {
             long least = Math.Min(Memory!.Ceiling / 16, MostKeptPast);
-            return _core is { } lane ? lane.Core.HeldBytes < least : (_arrays?.Out ?? 0) < least / Math.Max(1, Pressure?.Running ?? Lanes);
+            return _core is { } lane ? lane.Core.HeldBytes < least : TableBytes < least / Math.Max(1, Pressure?.Running ?? Lanes);
         }
     }
+
+    /// <summary>
+    /// What the lane's table holds: the blocks of its account, and what lies apart from them, a sketch's own arrays, as last
+    /// read. By the blocks alone, a lane whose hundred sketches weighed a megabyte and a half was never worth a run, and grew
+    /// past the budget by all of them.
+    /// </summary>
+    private long TableBytes => (_arrays?.Out ?? 0) + Measured;
 
     /// <summary>
     /// Holds what <paramref name="rows"/> rows may take (<see cref="MostFor"/>), in the budget's line. The groups the lane can
@@ -2216,7 +2223,7 @@ internal sealed class AggregationPartition
             // past the budget each array is counted as it comes. The first groups of an order that weigh on the budget by
             // themselves go no further: the question is asked again of every group, which go to the scratch.
             if (!await step.RoomAsync(most, cancellationToken).ConfigureAwait(false) && Top is not null && (_plan.LanesSpill || _plan.CoreSpills)
-                && _arrays!.Out > Memory!.Ceiling / 16)
+                && TableBytes > Memory!.Ceiling / 16)
             {
                 throw TopRefused(most);
             }
