@@ -1308,9 +1308,25 @@ internal sealed class AggregationPartition
         }
         try
         {
-            SpillRun run = await SpillRun.WriteAsync(file, count, sections => keys.Sections(sections), WriteSection, memory, Lanes, cancellationToken).ConfigureAwait(false);
-            (_runs ??= []).Add(run);
-            _spill.Ran(run.Bytes);
+            // A section is written and read back whole: a group whose distinct pairs alone would make a large one goes in
+            // shares of its values, a run each, an eighth of them at the least.
+            long most = 4L * SpillBuffer.PageOf(memory, Lanes);
+            (int[] heavy, int shares) = HeavyGroups(count, ref most);
+            for (int share = 0; share < shares; share++)
+            {
+                PairPass of = new PairPass(share, shares);
+                SpillRun run = share == 0
+                    ? await SpillRun.WriteAsync(
+                        file, count, sections => keys.Sections(sections), (placed, start, held, buffer) => WriteSection(placed.AsSpan(start, held), buffer, of, most),
+                        memory, Lanes, cancellationToken).ConfigureAwait(false)
+                    : await SpillRun.WriteAsync(
+                        file, heavy.Length, sections => SectionsOf(keys, heavy, sections),
+                        (placed, start, held, buffer) => WriteSection(Array.ConvertAll(placed[start..(start + held)], at => heavy[at]), buffer, of, most),
+                        memory, Lanes, cancellationToken).ConfigureAwait(false);
+                (_runs ??= []).Add(run);
+                _spill.Ran(run.Bytes);
+            }
+
             _evictedGroups += count;
             _evictedBytes += Footprint;
             Emptied();
@@ -1341,23 +1357,95 @@ internal sealed class AggregationPartition
         return MemoryPressed();
     }
 
-    /// <summary>A section's groups: their keys, then their records, then the states each slot keeps apart, slot after slot.</summary>
-    private void WriteSection(int[] placed, int start, int count, SpillBuffer buffer)
+    /// <summary>The most shares a table's heavy groups go to the scratch in, each a walk of their pairs.</summary>
+    private const int MostShares = 8;
+
+    /// <summary>
+    /// The groups whose distinct pairs take more than <paramref name="most"/> bytes in a slot, and the shares of
+    /// <paramref name="most"/> the heaviest goes to the scratch in, <see cref="MostShares"/> at most, which raise it.
+    /// </summary>
+    private (int[] Groups, int Shares) HeavyGroups(int count, ref long most)
     {
-        if (count == 0)
+        long heaviest = 0;
+        foreach (AggregateSlot slot in Slots)
+        {
+            for (int group = 0; slot.CountsPairs && group < count; group++)
+            {
+                heaviest = Math.Max(heaviest, slot.PairBytes(group));
+            }
+        }
+
+        if (heaviest <= most)
+        {
+            return ([], 1);
+        }
+
+        most = Math.Max(most, heaviest / MostShares);
+        List<int> heavy = [];
+        for (int group = 0; group < count; group++)
+        {
+            foreach (AggregateSlot slot in Slots)
+            {
+                if (slot.CountsPairs && slot.PairBytes(group) > most)
+                {
+                    heavy.Add(group);
+                    break;
+                }
+            }
+        }
+
+        return ([.. heavy], (int)((heaviest + most - 1) / most));
+    }
+
+    /// <summary>The sections of <paramref name="groups"/> alone, of those of every group.</summary>
+    private static void SectionsOf(GroupKeys keys, int[] groups, Span<byte> sections)
+    {
+        byte[] every = new byte[keys.Count];
+        keys.Sections(every);
+        for (int i = 0; i < groups.Length; i++)
+        {
+            sections[i] = every[groups[i]];
+        }
+    }
+
+    /// <summary>
+    /// A section's groups: their keys, then their records, then the states each slot keeps apart, slot after slot. In a share
+    /// past the first, the distinct pairs of the groups it is made for, beside states of no row, which merge nothing.
+    /// </summary>
+    private void WriteSection(ReadOnlySpan<int> groups, SpillBuffer buffer, PairPass share, long most)
+    {
+        if (groups.IsEmpty)
         {
             return;
         }
 
-        ReadOnlySpan<int> groups = placed.AsSpan(start, count);
         Keys!.WriteKeys(groups, buffer);
-        Records?.Write(groups, buffer);
+        AggregateSlot[]? none = null;
+        GroupRecords? records = Records;
+        ReadOnlySpan<int> written = groups;
+        if (share.Pass > 0)
+        {
+            none = NewSlots(_plan, _settledSlots, _source, out records);
+            written = Numbers.Upto(groups.Length);
+            records?.EnsureGroups(groups.Length);
+        }
+
+        records?.Write(written, buffer);
         for (int i = 0; i < Slots.Length; i++)
         {
-            if (_inputs[i] != Settled && Slots[i].StateBytes == 0)
+            if (_inputs[i] == Settled || Slots[i].StateBytes != 0)
             {
-                Slots[i].WriteStates(groups, buffer);
+                continue;
             }
+
+            if (none is null || Slots[i].CountsPairs)
+            {
+                Slots[i].WriteStates(groups, buffer, share, most);
+                continue;
+            }
+
+            none[i].EnsureGroups(groups.Length);
+            none[i].WriteStates(written, buffer);
         }
     }
 
@@ -1973,6 +2061,12 @@ internal sealed class AggregationPartition
                 Stock(count);
                 if (Stuck || !step.Holds(MostFor(count)))
                 {
+                    if (Keys?.LeavePages(count) == true)
+                    {
+                        // Numbered by value, its rows might each ask for a page: hashed, they ask for their own room alone.
+                        continue;
+                    }
+
                     if (count > least)
                     {
                         // A multiple of 64: a word of the batch's selection.

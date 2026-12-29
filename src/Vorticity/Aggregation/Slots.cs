@@ -288,7 +288,7 @@ internal abstract class AggregateSlot
 
     /// <summary>
     /// Whether the slot's states go to a lane's spill with its keys and come back: in the records, as
-    /// their bytes, or written apart (<see cref="WriteStates"/>). Not a state with references, a caller's
+    /// their bytes, or written apart (<see cref="WriteStates(ReadOnlySpan{int}, SpillBuffer)"/>). Not a state with references, a caller's
     /// aggregator's, which no byte holds.
     /// </summary>
     internal virtual bool SpillsStates => StateBytes > 0;
@@ -302,7 +302,7 @@ internal abstract class AggregateSlot
     }
 
     /// <summary>
-    /// Reads <paramref name="count"/> states written by <see cref="WriteStates"/> into groups 0 to
+    /// Reads <paramref name="count"/> states written by <see cref="WriteStates(ReadOnlySpan{int}, SpillBuffer)"/> into groups 0 to
     /// <paramref name="count"/> − 1 of the slot, a new one, which then merges them into a part's slot as
     /// a lane's would. Nothing for a slot whose states lie in records, which its partition reads.
     /// </summary>
@@ -315,6 +315,16 @@ internal abstract class AggregateSlot
     /// (<see cref="PairPass"/>): a group's pairs need not fit its budget at once, its count the sum of the passes'.
     /// </summary>
     internal virtual bool CountsPairs => false;
+
+    /// <summary>The bytes <paramref name="group"/>'s distinct pairs take written to the scratch, or nearly; nothing for a slot that counts none.</summary>
+    internal virtual long PairBytes(int group) => 0;
+
+    /// <summary>
+    /// <see cref="WriteStates(ReadOnlySpan{int}, SpillBuffer)"/> for one of the shares a table goes to the scratch in: a group
+    /// whose pairs take more than <paramref name="most"/> bytes writes the values of <paramref name="share"/> alone, and any
+    /// other goes whole with the first.
+    /// </summary>
+    internal virtual void WriteStates(ReadOnlySpan<int> groups, SpillBuffer buffer, PairPass share, long most) => WriteStates(groups, buffer);
 
     /// <summary>
     /// <see cref="ReadStates(ref SpillReader, int)"/>, a slot that counts pairs keeping the values of <paramref name="pass"/>

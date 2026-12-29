@@ -1037,7 +1037,12 @@ internal sealed class RunMerge(
                         }
 
                         int length = checked((int)(stream.Starts[end] - stream.Starts[section]));
-                        if (length > 0)
+                        if (length > readBytes && stream.Runs.Length > 1)
+                        {
+                            // A section past a read, one of every run of the stream: a run's at a time.
+                            await MergeSectionAsync(stream, section, span, buffer, keys, slots, which, reading, cancellationToken).ConfigureAwait(false);
+                        }
+                        else if (length > 0)
                         {
                             ReadOnlyMemory<byte> bytes = ahead is null
                                 ? default
@@ -1096,6 +1101,24 @@ internal sealed class RunMerge(
             reading.LetGo();
             account.LetGo();
             throw;
+        }
+    }
+
+    /// <summary>Section <paramref name="section"/> of a stream, read through <paramref name="buffer"/> and merged a run after the other.</summary>
+    private async ValueTask MergeSectionAsync(
+        RunStream stream, int section, HashSpan span, SpillBuffer buffer, GroupKeys keys, AggregateSlot[] slots, PairPass pass, TableArrays reading, CancellationToken cancellationToken)
+    {
+        long at = stream.Starts[section];
+        foreach (SpillRun run in stream.Runs)
+        {
+            int length = checked((int)(run.Starts[section + 1] - run.Starts[section]));
+            if (length > 0)
+            {
+                Memory<byte> into = buffer.Ensure(length);
+                await stream.File.ReadAsync(at, into, cancellationToken).ConfigureAwait(false);
+                MergeSections(run, section, section + 1, span, into.Span, keys, slots, pass, reading);
+                at += length;
+            }
         }
     }
 

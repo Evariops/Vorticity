@@ -531,19 +531,30 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
         + (_one ? 0 : _pairs.GrowthFor(groups, pairs, 0, (long)_values.Count + values) + TableGrowth.Of(_groups, groups, _counts.Length, _counts.Length, sizeof(long)));
 
     /// <summary>Each group's values, their number first, each after its length.</summary>
-    internal override void WriteStates(ReadOnlySpan<int> groups, SpillBuffer buffer)
+    internal override void WriteStates(ReadOnlySpan<int> groups, SpillBuffer buffer) => WriteStates(groups, buffer, PairPass.All, long.MaxValue);
+
+    /// <summary>A group's values, each of the length of them all on average.</summary>
+    internal override long PairBytes(int group) => _values.Count == 0 ? 0 : _counts[group] * (_values.Footprint / _values.Count);
+
+    internal override void WriteStates(ReadOnlySpan<int> groups, SpillBuffer buffer, PairPass share, long most)
     {
         _pairs.Order();
         foreach (int group in groups)
         {
             int at = buffer.Length;
             buffer.Write(0);
+            PairPass of = PairBytes(group) > most ? share : PairPass.All;
+            if (of.Whole && share.Pass > 0)
+            {
+                continue;
+            }
+
             int written = 0;
             if (_one)
             {
-                for (; written < _values.Count; written++)
+                for (int number = 0; number < _values.Count; number++)
                 {
-                    buffer.WriteBytes(_values.KeyOf(written));
+                    written += Write(_values.KeyOf(number), of, buffer);
                 }
             }
             else
@@ -551,13 +562,24 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
                 DistinctPairs<int>.Walk walk = _pairs.Of(group);
                 while (walk.Next(out _, out int number))
                 {
-                    buffer.WriteBytes(_values.KeyOf(number));
-                    written++;
+                    written += Write(_values.KeyOf(number), of, buffer);
                 }
             }
 
             buffer.Patch(at, written);
         }
+    }
+
+    /// <summary>Writes <paramref name="value"/> when <paramref name="share"/> keeps it: 1, or 0.</summary>
+    private static int Write(ReadOnlySpan<byte> value, PairPass share, SpillBuffer buffer)
+    {
+        if (!share.Whole && !share.Keeps(PairPass.Of(value)))
+        {
+            return 0;
+        }
+
+        buffer.WriteBytes(value);
+        return 1;
     }
 
     internal override void ReadStates(ref SpillReader reader, int count) => ReadStates(ref reader, count, PairPass.All);
