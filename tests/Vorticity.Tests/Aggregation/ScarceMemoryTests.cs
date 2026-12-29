@@ -18,7 +18,16 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
     private const int ManyRows = 400_000;
     private const int Together = 8;
 
-    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+    // Long past what the slowest takes on the slowest runner; one that takes longer says what it spent, and is stopped.
+    private static readonly TimeSpan s_longest = TimeSpan.FromMinutes(3);
+
+    // One that takes longer than that tells what it spent though it ends.
+    private static readonly TimeSpan s_long = TimeSpan.FromSeconds(5);
+
+    // What stops the questions of the test that runs: left to run past its end, they would slow every test after it.
+    private static readonly AsyncLocal<CancellationToken?> s_stop = new AsyncLocal<CancellationToken?>();
+
+    private static CancellationToken Ct => s_stop.Value ?? TestContext.Current.CancellationToken;
 
     private static readonly Dictionary<string, Func<VortexFile, Task<long>>> s_questions = new Dictionary<string, Func<VortexFile, Task<long>>>
     {
@@ -215,7 +224,7 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
             }))
             {
                 await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
-                long[] answers = await Task.WhenAll(Enumerable.Range(0, together).Select(_ => Task.Run(() => ask(file), Ct))).WaitAsync(TimeSpan.FromMinutes(3), Ct);
+                long[] answers = await TogetherAsync(() => ask(file), together, $"{question} at {degree} under {(budget.CeilingBytes < 1L << 40 ? $"{budget.CeilingBytes >> 10} KiB" : "a limit it shares")}");
                 Assert.All(answers, answer => Assert.Equal(expected, answer));
             }
 
@@ -224,7 +233,33 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
         }
         finally
         {
-            Directory.Delete(scratch, recursive: true);
+            Refusals.DeleteDirectory(scratch);
+        }
+    }
+
+    /// <summary>The answers of a question asked <paramref name="together"/> times at once; past <see cref="s_longest"/>, what they spent, once they are stopped.</summary>
+    private static async Task<long[]> TogetherAsync(Func<Task<long>> ask, int together, string named)
+    {
+        using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        s_stop.Value = stop.Token;
+        Spent spent = new Spent();
+        Task<long[]> asked = Task.WhenAll(Enumerable.Range(0, together).Select(_ => Task.Run(ask, stop.Token)));
+        try
+        {
+            long[] answers = await asked.WaitAsync(s_longest, TestContext.Current.CancellationToken);
+            if (spent.Elapsed > s_long)
+            {
+                Console.Out.Write($"SCARCE {named}: {spent}\n");
+            }
+
+            return answers;
+        }
+        catch (TimeoutException)
+        {
+            string told = spent.ToString();
+            await stop.CancelAsync();
+            Exception? ended = await Record.ExceptionAsync(() => asked.WaitAsync(s_longest / 6, TestContext.Current.CancellationToken));
+            throw new TimeoutException($"{named}: {told}; {(ended is TimeoutException ? "still going on once stopped" : "ended once stopped")}.");
         }
     }
 

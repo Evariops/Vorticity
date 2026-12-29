@@ -758,8 +758,8 @@ public sealed class QueryMemoryBudget
     /// <summary>
     /// Tells the youngest of the questions that wait holding memory they can give back (<see cref="Waiter.Gives"/>) to do so,
     /// for <paramref name="head"/>, the first of the line, which finds no room though nothing goes on: what they hold is in its
-    /// way. Those of every line when the process's budget is what is short, those of this one otherwise. False when none holds
-    /// any: the head is the one that gives back then, or goes past the ceiling.
+    /// way. Those of every line under the budget that is short, the process's or one between, those of this one otherwise. False
+    /// when none holds any: the head is the one that gives back then, or goes past the ceiling.
     /// </summary>
     /// <remarks>
     /// Asked for once it is needed, not before each wait: most waits end with nothing written. And asked by the order of the
@@ -771,13 +771,12 @@ public sealed class QueryMemoryBudget
         while (true)
         {
             Waiter? youngest = Younger(head, null);
-            if (_process is not null && !_process.HasRoom(head.Bytes))
+            if (ShortAbove(head.Bytes) is { } tight)
             {
-                QueryMemoryBudget root = Root;
-                youngest = root.Younger(head, youngest);
-                foreach (QueryMemoryBudget budget in Volatile.Read(ref root._told))
+                youngest = tight.Younger(head, youngest);
+                foreach (QueryMemoryBudget budget in Volatile.Read(ref Root._told))
                 {
-                    youngest = budget == this ? youngest : budget.Younger(head, youngest);
+                    youngest = budget == this || !budget.LiesUnder(tight) ? youngest : budget.Younger(head, youngest);
                 }
             }
 
@@ -794,6 +793,33 @@ public sealed class QueryMemoryBudget
                 return true;
             }
         }
+    }
+
+    /// <summary>The outermost budget above this one whose own ceiling does not hold <paramref name="bytes"/> more; null when each does.</summary>
+    private QueryMemoryBudget? ShortAbove(long bytes)
+    {
+        QueryMemoryBudget? tight = null;
+        for (QueryMemoryBudget? budget = _process; budget is not null; budget = budget._process)
+        {
+            if (budget.ReservedBytes + bytes > (budget._process is null ? budget.AvailableFor(bytes) : budget.OwnCeiling))
+            {
+                tight = budget;
+            }
+        }
+
+        return tight;
+    }
+
+    /// <summary>Whether what is reserved under this budget is reserved under <paramref name="above"/> too.</summary>
+    private bool LiesUnder(QueryMemoryBudget above)
+    {
+        QueryMemoryBudget? budget = _process;
+        while (budget is not null && budget != above)
+        {
+            budget = budget._process;
+        }
+
+        return budget is not null;
     }
 
     /// <summary>The youngest of <paramref name="other"/> and of the reservations of this line, <paramref name="head"/> aside, that give memory back once told no.</summary>

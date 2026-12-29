@@ -76,6 +76,9 @@ internal static class Blocks
     /// <summary>The byte a block given back is filled with when <see cref="PoisonsGiven"/>.</summary>
     private const byte Poison = 0xDB;
 
+    /// <summary>The first byte of a poisoned block the pool keeps, until it lends it again: one given back with it may be kept already.</summary>
+    private const byte Keeping = 0xDC;
+
     /// <summary>A block of <paramref name="length"/> elements, holding whatever its last renter left.</summary>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="length"/> is negative, or its bytes would pass the longest array.</exception>
     internal static Block<T> Rent<T>(int length)
@@ -150,14 +153,16 @@ internal static class Blocks
 
         if (PoisonsGiven)
         {
-            // Bytes that are poison throughout were given back before and not written since: the pool may keep them still,
-            // and kept twice they would be lent to two renters at once. Only those are looked for in the class's stacks.
-            if (bytes.AsSpan().IndexOfAnyExcept(Poison) < 0 && s_classes[index].Keeps(bytes))
+            // Kept twice, it would be lent to two renters at once. Looked for in its class's stacks when it is marked alone, as
+            // an array the collector made where a kept one lay may be too: a small budget gives thousands of small blocks
+            // back unwritten, and looking for each of them took most of a question's time.
+            if (bytes[0] == Keeping && bytes.AsSpan(1).IndexOfAnyExcept(Poison) < 0 && s_classes[index].Keeps(bytes))
             {
                 throw new InvalidOperationException($"A block of {length} bytes was given back twice: the pool keeps it already.");
             }
 
             bytes.AsSpan().Fill(Poison);
+            bytes[0] = Keeping;
         }
 
         s_classes[index].Give(bytes);
@@ -698,8 +703,13 @@ internal static class Blocks
                     return null;
                 }
 
-                byte[]? bytes = _items[--_count];
+                byte[] bytes = _items[--_count]!;
                 _items[_count] = null;
+                if (PoisonsGiven)
+                {
+                    bytes[0] = Poison;
+                }
+
                 if (_count < _fewest)
                 {
                     _fewest = _count;
