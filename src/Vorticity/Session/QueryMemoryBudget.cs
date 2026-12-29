@@ -756,6 +756,66 @@ public sealed class QueryMemoryBudget
         }
     }
 
+    // The process's own: the results under it whose reader may stop reading, each held by its reader alone.
+    private readonly Lock _unreadGate = new Lock();
+    private WeakReference<Aggregating.UnreadRows>[] _unread = [];
+
+    /// <summary>A result held under the budget has a reader (<see cref="AsksUnread"/>).</summary>
+    internal void Read(WeakReference<Aggregating.UnreadRows> result)
+    {
+        QueryMemoryBudget root = Root;
+        lock (root._unreadGate)
+        {
+            // Those whose reader left without a word go with the next.
+            Volatile.Write(ref root._unread, [.. Array.FindAll(root._unread, static known => known.TryGetTarget(out _)), result]);
+        }
+    }
+
+    /// <summary>A result's reader is done with it.</summary>
+    internal void Unread(WeakReference<Aggregating.UnreadRows> result)
+    {
+        QueryMemoryBudget root = Root;
+        lock (root._unreadGate)
+        {
+            Volatile.Write(ref root._unread, Array.FindAll(root._unread, known => known != result));
+        }
+    }
+
+    /// <summary>
+    /// Has the result that holds the most, of those in the way of <paramref name="bytes"/> whose reader has a batch in hand, go
+    /// on without its reader (<see cref="Aggregating.UnreadRows.TryGoOn"/>); false when none holds enough to be worth writing.
+    /// </summary>
+    private bool AsksUnread(long bytes)
+    {
+        if (Volatile.Read(ref Root._unread).Length == 0)
+        {
+            return false;
+        }
+
+        while (true)
+        {
+            QueryMemoryBudget? tight = ShortAbove(bytes);
+            Aggregating.UnreadRows? largest = null;
+            long most = Math.Max(LeastUnread, Ceiling / 256);
+            foreach (WeakReference<Aggregating.UnreadRows> known in Volatile.Read(ref Root._unread))
+            {
+                if (known.TryGetTarget(out Aggregating.UnreadRows? result) && result.Waiting is long held && held > most
+                    && (result.Budget == this || (tight is not null && (result.Budget == tight || result.Budget.LiesUnder(tight)))))
+                {
+                    (largest, most) = (result, held);
+                }
+            }
+
+            if (largest is null || largest.TryGoOn())
+            {
+                return largest is not null;
+            }
+        }
+    }
+
+    /// <summary>The fewest bytes a result holds for its rows to be written aside.</summary>
+    private const long LeastUnread = 64L << 10;
+
     /// <summary>
     /// Tells the youngest of the questions that wait holding memory they can give back (<see cref="Waiter.Gives"/>) to do so,
     /// for <paramref name="head"/>, the first of the line, which finds no room though nothing goes on: what they hold is in its
@@ -769,6 +829,12 @@ public sealed class QueryMemoryBudget
     /// </remarks>
     private bool AsksToGive(Waiter head)
     {
+        // A result no one reads first: what the questions that wait hold, they would build again.
+        if (AsksUnread(head.Bytes))
+        {
+            return true;
+        }
+
         while (true)
         {
             Waiter? youngest = Younger(head, null);

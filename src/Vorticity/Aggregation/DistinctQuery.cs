@@ -178,7 +178,7 @@ internal sealed class DistinctQuery : ResultQuery
 /// The batches of a <c>Distinct</c>: for each batch of the scan, the values it is the first to
 /// hold, numbered by the key index and written as the index holds them.
 /// </summary>
-internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
+internal sealed class DistinctBatches : ResultBatches
 {
     private readonly DistinctQuery _query;
     private readonly CancellationToken _cancellationToken;
@@ -252,11 +252,41 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
         _cancellationToken = cancellationToken;
     }
 
-    public RecordBatch Current => _current ?? throw new InvalidOperationException("The stream has no current batch.");
+    private protected override QueryMemory? Memory => _ended ? null : _memory;
+
+    internal override QueryMemory? Holder => _ended ? null : _emitter?.Pass ?? _memory;
+
+    internal override bool GoesOnByItself => _emitter is not null;
+
+    internal override RecordBatch Built => _current!;
+
+    internal override VortexSession Session => _query.Session;
+
+    internal override VortexSchema Schema => _query.Schema;
+
+    internal override int BatchRows => GroupBatches.Rows;
+
+    internal override CancellationToken CancellationToken => _cancellationToken;
+
+    internal override IDisposable? Leave()
+    {
+        LeftBatch left = new LeftBatch(_current, _store, _arena, new LeftBatch(null, _given?.Store, _given?.Arena, new LeftBatch(null, null, _cut)));
+        _current = null;
+        _store = null;
+        _arena = null;
+        _given = null;
+        _cut = null;
+        return left;
+    }
 
     [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
-    public async ValueTask<bool> MoveNextAsync()
+    internal override async ValueTask<bool> BuildAsync()
     {
+        if (_ended)
+        {
+            return false;
+        }
+
         long end = _query.Take == long.MaxValue ? long.MaxValue : _query.Skip + _query.Take;
         if (!_begun)
         {
@@ -763,7 +793,7 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
             }
 
             // The part's values new to it, a batch at a time, numbered as they entered: a run of numbers.
-            int count = Math.Min(set.Count - _next, GroupBatches.BatchRows);
+            int count = Math.Min(set.Count - _next, GroupBatches.Rows);
             long first = _met;
             _met += count;
             long low = Math.Max(_query.Skip, first);
@@ -926,7 +956,7 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
         _next = 0;
     }
 
-    public async ValueTask DisposeAsync()
+    private protected override async ValueTask LetGoAsync()
     {
         await StopCoreAsync().ConfigureAwait(false);
         if (_lanes is not null)
@@ -970,7 +1000,7 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
         // The reader counts in the degree: its continuation goes through the pool's queue, which lanes
         // as many as its threads would hold until the pass is over.
         spec = spec with { Options = spec.Options with { DegreeOfParallelism = degree - 1 } };
-        int batchRows = spec.Options.BatchRows > 0 ? spec.Options.BatchRows : GroupBatches.BatchRows;
+        int batchRows = spec.Options.BatchRows > 0 ? spec.Options.BatchRows : GroupBatches.Rows;
 
         // The batches handed to the reader are held under the session's budget until it gives them back, the appliers
         // awaiting it past their bound (DistinctEmitter).
@@ -1040,7 +1070,7 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
                 }
                 else if (plan.LastRun?.Core is null && outcome.Keys is { Count: > 0 } keys)
                 {
-                    await emitter.EmitAloneAsync(keys, 0, keys.Count, cancellationToken).ConfigureAwait(false);
+                    await emitter.EmitAloneAsync(keys, 0, keys.Count, outcome.Memory, cancellationToken).ConfigureAwait(false);
                 }
 
                 _query.PeakValues = Math.Max(_query.PeakValues, plan.LastGroups);
@@ -1168,7 +1198,7 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
     /// <summary>The next of the values to tell, a batch of them at most, as the current batch.</summary>
     private void Tell()
     {
-        int count = Math.Min(_tellEnd - _tellNext, Math.Max(_spec!.Options.BatchRows, GroupBatches.BatchRows));
+        int count = Math.Min(_tellEnd - _tellNext, Math.Max(_spec!.Options.BatchRows, GroupBatches.Rows));
         Scratch.Grow(ref _groups, count);
         for (int i = 0; i < count; i++)
         {
@@ -1346,10 +1376,10 @@ internal sealed class DistinctEmitter : CoreEmitter
     }
 
     /// <summary>
-    /// The groups [<paramref name="from"/>, <paramref name="to"/>) of <paramref name="keys"/> handed on a batch at a time,
-    /// the reader waited for between two when they pass what may wait: a lane's whole table, where the pass took no core.
+    /// The groups [<paramref name="from"/>, <paramref name="to"/>) of <paramref name="keys"/>, held under <paramref name="memory"/>,
+    /// handed on a batch at a time, the reader waited for between two when they pass what may wait: a lane's whole table, where the pass took no core.
     /// </summary>
-    internal async ValueTask EmitAloneAsync(GroupKeys keys, int from, int to, CancellationToken cancellationToken)
+    internal async ValueTask EmitAloneAsync(GroupKeys keys, int from, int to, QueryMemory? memory, CancellationToken cancellationToken)
     {
         Emission emission = new Emission(_query.NewColumns());
         while (from < to)
@@ -1358,7 +1388,7 @@ internal sealed class DistinctEmitter : CoreEmitter
             Copy(emission, keys, from, end);
             Publish(emission);
             from = end;
-            await RoomAsync(cancellationToken).ConfigureAwait(false);
+            await ReaderAsync(memory, cancellationToken).ConfigureAwait(false);
         }
 
         Scratch.Return(ref emission.Groups);

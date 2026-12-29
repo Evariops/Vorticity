@@ -37,11 +37,22 @@ internal sealed class QueryMemory : IDisposable
 
     /// <summary>A query's memory under <paramref name="budget"/>, one more query to share its ceiling with until it is given back.</summary>
     internal QueryMemory(QueryMemoryBudget budget)
+        : this(budget, QueryMemoryBudget.Begins())
+    {
+    }
+
+    private QueryMemory(QueryMemoryBudget budget, long began)
     {
         _budget = budget;
-        Began = QueryMemoryBudget.Begins();
+        Began = began;
         budget.Enter();
     }
+
+    /// <summary>The budget the query's memory is held under.</summary>
+    internal QueryMemoryBudget Budget => _budget;
+
+    /// <summary>A memory of the same query under the same budget, which outlives this one: that of the rows it sets aside for its reader.</summary>
+    internal QueryMemory Beside() => new QueryMemory(_budget, Began);
 
     /// <summary>When the query began, among those of the process: its place in the line of its budget (<see cref="QueryMemoryBudget.Begins"/>).</summary>
     internal long Began { get; }
@@ -276,6 +287,9 @@ internal sealed class QueryMemory : IDisposable
     /// <summary>The bytes the query holds of its budget.</summary>
     internal long Held => Volatile.Read(ref _held);
 
+    /// <summary>The bytes the query holds of its budget, and its blocks past them of the process's.</summary>
+    internal long HeldWhole => Held + (Volatile.Read(ref _account)?.ReservedPast ?? 0);
+
     /// <summary>The bytes of the blocks its account counts, drawn on what the query reserved or past it.</summary>
     internal long BlocksHeld => Volatile.Read(ref _account)?.Held ?? 0;
 
@@ -349,6 +363,12 @@ internal sealed class QueryMemory : IDisposable
 
     /// <summary>The ceiling of the query's budget, as it stands, or the process's when that is less.</summary>
     internal long Ceiling => _budget.LeastCeiling;
+
+    /// <summary>
+    /// What a batch of the query's result weighs at most: a sixteenth of the ceiling, 64 KiB at the least. Its reader may keep it
+    /// as long as it likes, and nothing then gives it back.
+    /// </summary>
+    internal long BatchBytes => Math.Max(1L << 16, Ceiling / 16);
 
     /// <summary>The bytes its tables hold, as last measured: at most what it holds of its budget, which keeps room for their growth.</summary>
     internal long Measured => Volatile.Read(ref _measured);

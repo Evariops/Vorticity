@@ -230,6 +230,7 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
         await foreach (T row in rows)
         {
             sum += value(row);
+            await ReadAsync();
         }
 
         return sum;
@@ -241,6 +242,7 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
         await foreach (T row in rows)
         {
             sum = unchecked((sum * 31) + value(row));
+            await ReadAsync();
         }
 
         return sum;

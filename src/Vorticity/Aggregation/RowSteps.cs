@@ -94,7 +94,7 @@ internal sealed class GroupSteps
 /// rows from one batch to the next, a filter reads the columns of its results. The rows a batch keeps next to one another
 /// are given without a copy.
 /// </summary>
-internal sealed class SteppedRows : IAsyncEnumerator<RecordBatch>
+internal sealed class SteppedRows : IAsyncEnumerator<RecordBatch>, ILeavesBatches
 {
     private readonly IAsyncEnumerator<RecordBatch> _rows;
     private readonly GroupOperator[] _steps;
@@ -107,7 +107,7 @@ internal sealed class SteppedRows : IAsyncEnumerator<RecordBatch>
     // The columns given, the last ones of the rows: those before them serve the operators alone. The rows' own when null.
     private readonly DType? _delivered;
     private readonly int _hidden;
-    private readonly CanonicalArena _cut;
+    private CanonicalArena _cut;
     private ScratchBlock<int> _kept;
     private ScratchBlock<byte> _states;
     private RecordBatch? _current;
@@ -135,6 +135,14 @@ internal sealed class SteppedRows : IAsyncEnumerator<RecordBatch>
     }
 
     public RecordBatch Current => _current!;
+
+    public IDisposable? Leave()
+    {
+        LeftBatch left = new LeftBatch(_current, null, _cut, (_rows as ILeavesBatches)?.Leave());
+        _current = null;
+        _cut = new CanonicalArena(64, QueryMemory.AccountOf(_memory));
+        return left;
+    }
 
     public async ValueTask<bool> MoveNextAsync()
     {

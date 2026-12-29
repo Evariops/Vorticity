@@ -620,9 +620,9 @@ internal sealed class EstimateRun
         int[] place = new int[groups];
         try
         {
-            for (int start = 0; start < groups; start += GroupBatches.BatchRows)
+            for (int start = 0; start < groups; start += GroupBatches.Rows)
             {
-                int count = Math.Min(GroupBatches.BatchRows, groups - start);
+                int count = Math.Min(GroupBatches.Rows, groups - start);
                 ReadOnlySpan<int> some = order.AsSpan(start, count);
                 store.Truncate(0);
                 for (int c = 0; c < columns.Length; c++)
@@ -1055,7 +1055,7 @@ internal sealed class EstimateQuery : ResultQuery
                 return new ValueTask<bool>(false);
             }
 
-            int count = (int)Math.Min(GroupBatches.BatchRows, end - _next);
+            int count = (int)Math.Min(GroupBatches.Rows, end - _next);
             ReadOnlySpan<int> some = _order.AsSpan((int)_next, count);
             StructStore store = _store!;
             store.Truncate(0);

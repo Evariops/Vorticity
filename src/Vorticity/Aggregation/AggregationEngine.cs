@@ -4795,7 +4795,7 @@ internal static class AggregationEngine
             // new groups, on every lane at once, a sixteenth of the ceiling at most, which is what a lane
             // takes past the budget before it writes its table. Asked only of a budget that would cut them.
             int spilledRow = spill is not null && plan.Grouped && !sorted && top is null
-                && memory.Ceiling / 16 / asked / LaneRowBytes < GroupBatches.BatchRows && !GroupCore.Holds(plan, settled, source, facts) ? LaneRowBytes : 0;
+                && memory.Ceiling / 16 / asked / LaneRowBytes < GroupBatches.Rows && !GroupCore.Holds(plan, settled, source, facts) ? LaneRowBytes : 0;
             pass = Batched(pass, memory, asked, spilledRow);
             if (top is { Closed: true, Kept: > KeyTop.MostClosedAlone } && asked == 1)
             {
@@ -5494,7 +5494,7 @@ internal static class AggregationEngine
             pass = pass.Under(memory);
         }
 
-        int asked = pass.Options.BatchRows > 0 ? pass.Options.BatchRows : GroupBatches.BatchRows;
+        int asked = pass.Options.BatchRows > 0 ? pass.Options.BatchRows : GroupBatches.Rows;
         long room = spilledRow > 0 ? memory.Ceiling / 16 / Math.Max(1, lanes) / spilledRow : memory.Ceiling / 4 / Math.Max(1, lanes) / CoreRowBytes;
         if (room >= asked)
         {

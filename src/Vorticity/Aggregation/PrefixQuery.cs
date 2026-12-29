@@ -150,7 +150,7 @@ internal sealed class PrefixQuery : ResultQuery
         return new PrefixQuery(_host, _lists, _end, _nodes, _filter, _filterFields, _order, _schema, from, count);
     }
 
-    internal override IAsyncEnumerator<RecordBatch> BatchesAsync(CancellationToken cancellationToken) => RunAsync(cancellationToken).GetAsyncEnumerator(cancellationToken);
+    internal override IAsyncEnumerator<RecordBatch> BatchesAsync(CancellationToken cancellationToken) => new PrefixBatches(this, cancellationToken);
 
     /// <summary>The scan's spec, reading the key's lists and the measures, nothing else.</summary>
     private ScanSpec Spec()
@@ -259,46 +259,137 @@ internal sealed class PrefixQuery : ResultQuery
             : throw new OverflowException($"A prefix group's sum of {sum} passes a 64-bit integer.");
     }
 
-    private async IAsyncEnumerable<RecordBatch> RunAsync([EnumeratorCancellation] CancellationToken cancellationToken)
+    /// <summary>
+    /// The batches of the query's result: the pass runs when the first is asked for, then the groups are built from its table,
+    /// or from the pieces of the runs it wrote to the scratch.
+    /// </summary>
+    private sealed class PrefixBatches(PrefixQuery query, CancellationToken cancellationToken) : ResultBatches
     {
-        using QueryMemory memory = QueryMemory.Start(_host.Source.Session);
-        using PrefixRuns runs = new PrefixRuns(_host.Source.Session.Options, memory, _measures.Length, _lists.Length, Degree(_host.Spec()));
-        PrefixTable? table;
-        _host.Begin();
-        try
-        {
-            using QueryMemory.Doing running = memory.Runs();
-            table = await FoldAsync(memory, runs, cancellationToken).ConfigureAwait(false);
-            LastRuns = runs.Written;
-        }
-        finally
-        {
-            _host.End();
-        }
+        private readonly Delivery _delivery = new Delivery();
+        private QueryMemory? _memory;
+        private PrefixRuns? _runs;
+        private PrefixPieces? _pieces;
+        private IAsyncEnumerator<RecordBatch>? _rows;
+        private bool _done;
 
-        using PrefixPieces pieces = table is null ? new PrefixPieces(runs, _measures.Length, memory) : new PrefixPieces(table, memory);
-        bool sorts = _order is not null && !pieces.Whole;
-        IAsyncEnumerator<RecordBatch> rows = (sorts ? SortedAsync(pieces, memory, cancellationToken) : RowsAsync(pieces, memory, sorts: false, cancellationToken))
-            .GetAsyncEnumerator(cancellationToken);
-        try
+        private protected override QueryMemory? Memory => _done ? null : _memory;
+
+        internal override RecordBatch Built => _rows!.Current;
+
+        internal override VortexSession Session => query.Session;
+
+        internal override VortexSchema Schema => query.Schema;
+
+        internal override int BatchRows => PrefixQuery.BatchGroups;
+
+        internal override CancellationToken CancellationToken => cancellationToken;
+
+        internal override IDisposable? Leave() => _delivery.Rows?.Leave();
+
+        internal override async ValueTask<bool> BuildAsync()
         {
-            while (true)
+            if (_done)
             {
-                using (memory.Runs())
-                {
-                    if (!await rows.MoveNextAsync().ConfigureAwait(false))
-                    {
-                        break;
-                    }
-                }
-
-                yield return rows.Current;
+                return false;
             }
+
+            if (_rows is null)
+            {
+                await RunAsync().ConfigureAwait(false);
+            }
+
+            using (_memory!.Runs())
+            {
+                if (await _rows!.MoveNextAsync().ConfigureAwait(false))
+                {
+                    return true;
+                }
+            }
+
+            await LetGoAsync().ConfigureAwait(false);
+            return false;
         }
-        finally
+
+        private async ValueTask RunAsync()
         {
-            await rows.DisposeAsync().ConfigureAwait(false);
+            AggregationHost host = query._host;
+            QueryMemory memory = _memory = QueryMemory.Start(host.Source.Session);
+            int measures = query._measures.Length;
+            PrefixRuns runs = _runs = new PrefixRuns(host.Source.Session.Options, memory, measures, query._lists.Length, query.Degree(host.Spec()));
+            PrefixTable? table;
+            host.Begin();
+            try
+            {
+                using QueryMemory.Doing running = memory.Runs();
+                table = await query.FoldAsync(memory, runs, cancellationToken).ConfigureAwait(false);
+                query.LastRuns = runs.Written;
+            }
+            finally
+            {
+                host.End();
+            }
+
+            PrefixPieces pieces = _pieces = table is null ? new PrefixPieces(runs, measures, memory) : new PrefixPieces(table, memory);
+            _rows = (query._order is not null && !pieces.Whole
+                ? query.SortedAsync(pieces, memory, _delivery, cancellationToken)
+                : query.RowsAsync(pieces, memory, _delivery, sorts: false, cancellationToken)).GetAsyncEnumerator(cancellationToken);
         }
+
+        private protected override async ValueTask LetGoAsync()
+        {
+            _done = true;
+            if (_rows is { } rows)
+            {
+                await rows.DisposeAsync().ConfigureAwait(false);
+            }
+
+            _pieces?.Dispose();
+            _runs?.Dispose();
+            _memory?.Dispose();
+        }
+    }
+
+    /// <summary>What gives the batches of a result, for a reader to be left the last of them.</summary>
+    private sealed class Delivery
+    {
+        internal ILeavesBatches? Rows { get; set; }
+    }
+
+    /// <summary>The store the batches of <paramref name="schema"/> are built in under <paramref name="account"/>, one after the other, and the last of them.</summary>
+    private sealed class BatchStore(VortexSchema schema, MemoryAccount account, VortexSessionOptions options) : ILeavesBatches, IDisposable
+    {
+        private CanonicalArena _arena = new CanonicalArena(GroupBatches.ResultNodes(schema.Count), account);
+        private RecordBatch? _batch;
+
+        /// <summary>The columns the next batch is written in.</summary>
+        internal StructStore Columns { get; private set; } = NewColumns(schema, account, options);
+
+        /// <summary>The <paramref name="rows"/> rows written as the batch whose first is row <paramref name="start"/>, in place of the last.</summary>
+        internal RecordBatch Batch(int rows, long start)
+        {
+            _batch?.Dispose();
+            _arena.ResetKeepingBlocks();
+            return _batch = RecordBatch.Over(_arena, Columns.Build(_arena, rows), start, _batch);
+        }
+
+        public IDisposable? Leave()
+        {
+            LeftBatch left = new LeftBatch(_batch, Columns, _arena);
+            _batch = null;
+            Columns = NewColumns(schema, account, options);
+            _arena = new CanonicalArena(GroupBatches.ResultNodes(schema.Count), account);
+            return left;
+        }
+
+        public void Dispose()
+        {
+            _batch?.Dispose();
+            Columns.Release();
+            _arena.Reset();
+        }
+
+        private static StructStore NewColumns(VortexSchema schema, MemoryAccount account, VortexSessionOptions options) =>
+            (StructStore)ColumnStores.Create(VortexTypes.ToDType(schema, new DTypeArena()), account, options.Extensions);
     }
 
     /// <summary>
@@ -307,21 +398,19 @@ internal sealed class PrefixQuery : ResultQuery
     /// (<see cref="Sorted"/>).
     /// </summary>
     private async IAsyncEnumerable<RecordBatch> RowsAsync(
-        PrefixPieces pieces, QueryMemory memory, bool sorts, [EnumeratorCancellation] CancellationToken cancellationToken)
+        PrefixPieces pieces, QueryMemory memory, Delivery delivery, bool sorts, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         MemoryAccount account = QueryMemory.AccountOf(memory);
-        CanonicalArena arena = new CanonicalArena(GroupBatches.ResultNodes(_nodes.Length) + 8, account);
-        StructStore store = (StructStore)ColumnStores.Create(
-            VortexTypes.ToDType(sorts ? Sorted() : _schema, new DTypeArena()), account, _host.Source.Session.Options.Extensions);
+        using BatchStore store = new BatchStore(sorts ? Sorted() : _schema, account, _host.Source.Session.Options);
+        delivery.Rows = sorts ? null : store;
         Block<int> kept = default;
-        RecordBatch? current = null;
         PrefixTable table = pieces.Table;
         long reach = _order is null || _take > long.MaxValue - _skip ? long.MaxValue : _skip + _take;
         long skip = sorts ? 0 : _skip;
         long take = sorts ? long.MaxValue : _take;
 
-        // The paths of a batch weigh what they are long: a sixteenth of the budget at most, however few rows that is.
-        long most = Math.Max(LeastBatchBytes, memory.Ceiling / 16);
+        // The paths of a batch weigh what they are long, however few rows that is.
+        long most = memory.BatchBytes;
         long given = 0;
         try
         {
@@ -346,14 +435,12 @@ internal sealed class PrefixQuery : ResultQuery
                 while (first < until)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    store.Truncate(0);
-                    int rows = Build(table, store, kept.AsSpan(first, Math.Min(BatchGroups, until - first)), most, sorts);
-                    current?.Dispose();
-                    arena.ResetKeepingBlocks();
-                    current = RecordBatch.Over(arena, store.Build(arena, rows), given, current);
+                    store.Columns.Truncate(0);
+                    int rows = Build(table, store.Columns, kept.AsSpan(first, Math.Min(BatchGroups, until - first)), most, sorts);
+                    RecordBatch batch = store.Batch(rows, given);
                     first += rows;
                     given += rows;
-                    yield return current;
+                    yield return batch;
                 }
 
                 Blocks.Return(memory, kept);
@@ -362,15 +449,9 @@ internal sealed class PrefixQuery : ResultQuery
         }
         finally
         {
-            current?.Dispose();
             Blocks.Return(memory, kept);
-            store.Release();
-            arena.Reset();
         }
     }
-
-    /// <summary>The bytes of paths a batch is cut at the least.</summary>
-    private const long LeastBatchBytes = 1 << 16;
 
     /// <summary>The result's columns, then what an order sorts by past one table: the aggregate, the prefix's depth, and its hash.</summary>
     private VortexSchema Sorted()
@@ -392,7 +473,8 @@ internal sealed class PrefixQuery : ResultQuery
     /// The groups of <paramref name="pieces"/> in the order asked, sorted on the scratch: ties by depth, then by the hash of the
     /// path, then as the pieces give them, in the order of their paths, which <see cref="Order"/> ends its ties by.
     /// </summary>
-    private async IAsyncEnumerable<RecordBatch> SortedAsync(PrefixPieces pieces, QueryMemory memory, [EnumeratorCancellation] CancellationToken cancellationToken)
+    private async IAsyncEnumerable<RecordBatch> SortedAsync(
+        PrefixPieces pieces, QueryMemory memory, Delivery delivery, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         VortexSchema schema = Sorted();
         int columns = _schema.Count;
@@ -409,13 +491,13 @@ internal sealed class PrefixQuery : ResultQuery
             delivered[c] = c;
         }
 
-        ExternalSort sort = new ExternalSort(_host.Source.Session, schema, keys, delivered, memory, GroupBatches.BatchRows);
+        ExternalSort sort = new ExternalSort(_host.Source.Session, schema, keys, delivered, memory, GroupBatches.Rows);
         await using (sort.ConfigureAwait(false))
         {
             memory.GivesWay = sort.GiveWayAsync;
             try
             {
-                await foreach (RecordBatch batch in RowsAsync(pieces, memory, sorts: true, cancellationToken).ConfigureAwait(false))
+                await foreach (RecordBatch batch in RowsAsync(pieces, memory, delivery, sorts: true, cancellationToken).ConfigureAwait(false))
                 {
                     await sort.AddAsync(batch, cancellationToken).ConfigureAwait(false);
                 }
@@ -432,6 +514,7 @@ internal sealed class PrefixQuery : ResultQuery
                 SteppedRows windowed = new SteppedRows(sorted, [new GroupWindow(_skip, _take)], hidden: 0, delivered: null, memory, cancellationToken);
                 await using (windowed.ConfigureAwait(false))
                 {
+                    delivery.Rows = windowed;
                     while (await windowed.MoveNextAsync().ConfigureAwait(false))
                     {
                         yield return windowed.Current;

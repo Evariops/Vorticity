@@ -34,7 +34,7 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
 {
     private readonly AggregationQuery _query;
     private readonly CancellationToken _cancellationToken;
-    private readonly int _batchRows;
+    private int _batchRows;
     private readonly long[] _skips;
     private readonly long[] _takes;
     private long _resultSkip;
@@ -106,7 +106,7 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
         _cancellationToken = cancellationToken;
         _zones = zones;
         int asked = query.Host.Spec().Options.BatchRows;
-        _batchRows = asked > 0 ? asked : GroupBatches.BatchRows;
+        _batchRows = asked > 0 ? asked : GroupBatches.Rows;
         (_skips, _takes) = StreamMark.Counts(query);
         _resultSkip = query.Skip;
         _resultTake = query.Take;
@@ -231,12 +231,18 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
                     Release();
                     return false;
                 }
+
+                await ReadGivenAsync().ConfigureAwait(false);
             }
             catch (VortexMemoryException) when (_spec is not null && _mark.Resumes)
             {
                 await GiveOverAsync().ConfigureAwait(false);
                 return await RestAsync().ConfigureAwait(false);
             }
+        }
+        else
+        {
+            await ReadGivenAsync().ConfigureAwait(false);
         }
 
         Emit();
@@ -466,7 +472,13 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
         (ColumnShape[] columns, int[] inputs) = AggregationEngine.Columns(plan, new AggregateSlot?[plan.Aggregates.Length]);
         ScanSpec spec = await host.AlignedSpecAsync(plan, _query.RowFilter, _cancellationToken, _query.Operators).ConfigureAwait(false);
         _spec = spec;
-        ScanSpec pass = AggregationEngine.PassSpec(spec, columns, plan, host.Source.Schema);
+        if (plan.Chosen.Length > 0)
+        {
+            _batchRows = ChosenFetch.Batched(spec, _memory, _batchRows);
+        }
+
+        // A batch's groups stay in the partition while their reader has them in hand: a sixteenth of the budget's at most.
+        ScanSpec pass = AggregationEngine.Batched(AggregationEngine.PassSpec(spec, columns, plan, host.Source.Schema), _memory, 1, AggregationEngine.LaneRowBytes);
         int streaming = _mark.Component;
 
         // A source that brings the rows in the component's order when asked is asked, backwards
@@ -646,8 +658,8 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
     }
 
     /// <summary>
-    /// Closes the groups now final and passes them through the operators, reading their chosen rows
-    /// before the first operator that reads one, for the groups left, or else for those delivered.
+    /// Closes the groups now final and passes them through the operators, reading the chosen rows of the groups left before
+    /// the first operator that reads one, or else those of each batch as it is given (<see cref="ReadGivenAsync"/>).
     /// </summary>
     private async ValueTask CloseAsync(bool all)
     {
@@ -659,16 +671,28 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
         }
 
         int operators = _query.Operators.Length;
-        bool chosen = _query.Plan.Chosen.Length > 0;
-        int reader = chosen ? _query.ChosenReader : operators;
+        int reader = _query.Plan.Chosen.Length > 0 ? _query.ChosenReader : operators;
         int count = Through(0, reader, _closedCount);
-        if (chosen && count > 0)
+        if (reader < operators && count > 0)
         {
-            await ChosenFetch.FetchAsync(_outcome!, _query.Host.Source, _pass!, _query.Host.Counters, new BlockSlice<int>(_closed, 0, count), _cancellationToken)
-                .ConfigureAwait(false);
+            await ReadChosenAsync(new BlockSlice<int>(_closed, 0, count)).ConfigureAwait(false);
         }
 
         _closedCount = reader < operators ? Through(reader, operators, count) : count;
+    }
+
+    /// <summary>
+    /// The chosen rows of the next groups given, which no operator reads: read for every group closed at once, those of a
+    /// range on four lanes took a quarter of the budget to be read by, before the first was given.
+    /// </summary>
+    private ValueTask ReadGivenAsync() => _query.Plan.Chosen.Length > 0 && _query.ChosenReader == _query.Operators.Length
+        ? ReadChosenAsync(new BlockSlice<int>(_closed, _closedNext, Math.Min(_batchRows, _closedCount - _closedNext)))
+        : default;
+
+    private async ValueTask ReadChosenAsync(BlockSlice<int> groups)
+    {
+        using QueryMemory.Doing running = _memory!.Runs();
+        await ChosenFetch.FetchAsync(_outcome!, _query.Host.Source, _pass!, _query.Host.Counters, groups, _cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -761,16 +785,10 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
             _query.Plan.LastFirstBatchTicks = Stopwatch.GetTimestamp() - _started;
         }
 
-        int count = Math.Min(_batchRows, _closedCount - _closedNext);
-        ReadOnlySpan<int> groups = _closed.AsSpan(_closedNext, count);
         StructStore store = Store();
         store.Truncate(0);
-        ResultColumn[] columns = _query.Columns;
-        for (int c = 0; c < columns.Length; c++)
-        {
-            columns[c].Append(_outcome!, store.Children[c], groups);
-        }
-
+        ReadOnlySpan<int> groups = _closed.AsSpan(_closedNext, Math.Min(_batchRows, _closedCount - _closedNext));
+        int count = ResultColumn.AppendWithin(_query.Columns, _outcome!, store, groups, _memory?.BatchBytes ?? long.MaxValue);
         _current?.Dispose();
         CanonicalArena arena = _arena!;
         arena.ResetKeepingBlocks();

@@ -353,7 +353,7 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
                     delivered[c] = c;
                 }
 
-                _sort = new ExternalSort(session, schema, [new SortKey(new ColumnFieldExpr(_spec.OrderPath!), type, _spec.Descending)], delivered, _memory, GroupBatches.BatchRows);
+                _sort = new ExternalSort(session, schema, [new SortKey(new ColumnFieldExpr(_spec.OrderPath!), type, _spec.Descending)], delivered, _memory, GroupBatches.Rows);
                 while (await _kept.MoveNextAsync().ConfigureAwait(false))
                 {
                     await _sort.AddAsync(_kept.Current, _cancellationToken).ConfigureAwait(false);

@@ -2018,12 +2018,22 @@ internal abstract class CoreEmitter
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled while it waited.</exception>
     internal virtual ValueTask RoomAsync(CancellationToken cancellationToken) => ValueTask.CompletedTask;
 
+    /// <summary>What the pass that waits on its reader holds its values under; null before it waited.</summary>
+    internal QueryMemory? Pass
+    {
+        get => Volatile.Read(ref _pass);
+        private set => Volatile.Write(ref _pass, value);
+    }
+
+    private QueryMemory? _pass;
+
     /// <summary>
     /// <see cref="RoomAsync"/>, the query of <paramref name="memory"/> waiting on its reader meanwhile: no work of it goes on
     /// that another question's memory could come from.
     /// </summary>
     internal async ValueTask ReaderAsync(QueryMemory? memory, CancellationToken cancellationToken)
     {
+        Pass = memory;
         using QueryMemory.Doing waiting = memory?.Outside() ?? default;
         await RoomAsync(cancellationToken).ConfigureAwait(false);
     }
