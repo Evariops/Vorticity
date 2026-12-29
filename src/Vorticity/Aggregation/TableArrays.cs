@@ -291,6 +291,32 @@ internal sealed class TableArrays
     }
 
     /// <summary>
+    /// Counts what a table of the core's, of a part's or of a step's holds apart from the account's blocks,
+    /// <paramref name="held"/> bytes now, by whole pages as its blocks are: <paramref name="told"/> is what was counted of
+    /// it. Nothing on a lane's account, whose partition reads what its tables hold apart once a batch.
+    /// </summary>
+    /// <exception cref="VortexMemoryException">The query's budget does not grant them.</exception>
+    internal void Weigh(ref long told, long held)
+    {
+        if (_lane || _memory is null)
+        {
+            return;
+        }
+
+        long pages = held - (held % LeastCounted);
+        if (pages > told)
+        {
+            Count(pages - told, overdraw: false);
+        }
+        else if (pages < told)
+        {
+            Uncount(told - pages);
+        }
+
+        told = pages;
+    }
+
+    /// <summary>
     /// A block this account handed out that <paramref name="to"/>'s tables hold from now on, never counted twice: between
     /// two lanes' accounts of one query, its bytes move from one count to the other and the budget is not asked; else out
     /// of a lane's count first, then into the other's (<see cref="Adopt{T}"/>). Adopted alone, a set a stream took from a

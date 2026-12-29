@@ -1,5 +1,8 @@
 using System;
 using System.Buffers;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using Vorticity.Buffers;
 
 namespace Vorticity.Aggregating;
 
@@ -8,8 +11,17 @@ namespace Vorticity.Aggregating;
 internal interface IGroupSketch<TSelf>
     where TSelf : class, IGroupSketch<TSelf>
 {
-    /// <summary>The bytes the sketch holds.</summary>
+    /// <summary>The bytes of the sketch itself, its arrays apart.</summary>
+    static abstract int ObjectBytes { get; }
+
+    /// <summary>The bytes the sketch's arrays hold.</summary>
     long Bytes { get; }
+
+    /// <summary>The bytes of the arrays no account counts that it held when it was last asked (<see cref="Untold"/>).</summary>
+    long Told { get; }
+
+    /// <summary>The bytes of the arrays no account counts that it holds more, or less, than <see cref="Told"/>, which counts them from now on.</summary>
+    long Untold();
 
     /// <summary>Merges <paramref name="other"/> into this sketch.</summary>
     void Merge(TSelf other);
@@ -25,25 +37,61 @@ internal interface IGroupSketch<TSelf>
 }
 
 /// <summary>
-/// An aggregate whose state is a sketch per group, made at a group's first value: the sketches are counted by the query's
-/// memory as they grow, merged from a table of sketches' rows and from other lanes, kept and released with their groups,
-/// and spilled as their words.
+/// An aggregate whose state is a sketch per group: a group's first values are kept in line, in blocks the query's memory
+/// counts, and its sketch is made once it holds more of them. The sketches are counted as they grow, merged from a table of
+/// sketches' rows and from other lanes, kept and released with their groups, and spilled as their words.
 /// </summary>
+/// <remarks>
+/// A million groups of a few values each made a sketch and its arrays each, reached through an array of a million references:
+/// three cache misses in a chain a row, and a million objects aged to the oldest generation, 645 ms and 146 MB a question
+/// for a distinct count. Eight questions of a quantile over 1.6 million groups spent their time collecting them.
+/// </remarks>
 /// <typeparam name="TSketch">The sketch.</typeparam>
+/// <typeparam name="TFirst">What the slot keeps of a value in line: its hash, its bucket.</typeparam>
 /// <typeparam name="TResult">The answer.</typeparam>
-internal abstract class SketchSlot<TSketch, TResult> : AggregateSlot<TResult>
+internal abstract class SketchSlot<TSketch, TFirst, TResult> : AggregateSlot<TResult>
     where TSketch : class, IGroupSketch<TSketch>
+    where TFirst : unmanaged
 {
+    /// <summary>What <see cref="Counts"/> says of a group whose sketch holds its values.</summary>
+    private protected const byte InSketch = byte.MaxValue;
+
+    // The first values each group may keep in line.
+    private readonly int _most;
+    private Block<TFirst> _firsts;
+    private Block<byte> _counts;
+
+    // The sketches of the groups past their first values; empty until one is.
     private TSketch?[] _sketches = [];
     private int _groups;
+
+    // What the sketches hold, themselves and their arrays; of it, what no account counts as it is taken, the sketches and
+    // their small arrays; and what the slot's account was told of that.
     private long _bytes;
+    private long _small;
+    private long _told;
     private TableArrays _account = TableArrays.Uncounted;
+
+    /// <param name="most">The first values a group keeps in line, below <see cref="InSketch"/>.</param>
+    private protected SketchSlot(int most) => _most = most;
 
     /// <summary>A sketch of no value.</summary>
     private protected abstract TSketch New();
 
     /// <summary>A sketch a spill keeps as the words <see cref="IGroupSketch{TSelf}.Write"/> wrote, read back.</summary>
     private protected abstract TSketch Read(ref SpillReader reader);
+
+    /// <summary>Adds the first values a group kept in line to its sketch, made for them.</summary>
+    private protected abstract void AddFirsts(TSketch sketch, ReadOnlySpan<TFirst> firsts);
+
+    /// <summary>Adds one value another table kept in line to <paramref name="group"/>.</summary>
+    private protected abstract void AddFirst(int group, TFirst first);
+
+    /// <summary>
+    /// Writes a group's first values as the sketch of them writes itself (<see cref="IGroupSketch{TSelf}.Encode"/>), through
+    /// <paramref name="scratch"/>, a sketch made for the first group and used again for the next, when it takes one.
+    /// </summary>
+    private protected abstract void EncodeFirsts(ReadOnlySpan<TFirst> firsts, ref TSketch? scratch, IBufferWriter<byte> into);
 
     /// <summary>What a value adds at least to the growth the slot asks for.</summary>
     private protected abstract long ValueBytes { get; }
@@ -56,22 +104,62 @@ internal abstract class SketchSlot<TSketch, TResult> : AggregateSlot<TResult>
     /// <summary>The account of the slot's query, which its sketches may take their blocks under; the uncounted one outside a query's memory.</summary>
     private protected TableArrays Account => _account;
 
-    /// <summary>
-    /// A sketch the slot lets go of, its group released or left out: a slot whose sketches took their arrays from its
-    /// account gives them back here; one whose answers hold their sketches keeps them.
-    /// </summary>
+    /// <summary>A sketch the slot lets go of, its group released or left out: one that took its arrays from the slot's account gives them back here.</summary>
     private protected virtual void Released(TSketch sketch)
     {
     }
 
-    /// <summary>A group's sketch, made at its first value.</summary>
-    internal TSketch Sketch(int group) => _sketches[group] ??= New();
+    /// <summary>The values each group keeps in line, or <see cref="InSketch"/>: read by the loops that fold rows, until the groups grow.</summary>
+    private protected Span<byte> Counts => _counts.AsSpan();
 
-    /// <summary>A group's sketch; null before its first value.</summary>
-    internal TSketch? Held(int group) => group < _groups ? _sketches[group] : null;
+    /// <summary>The values in line, as many places a group as the slot keeps: read by the loops that fold rows, until the groups grow.</summary>
+    private protected Span<TFirst> Firsts => _firsts.AsSpan();
 
-    /// <summary>Counts <paramref name="bytes"/> more that the sketches hold.</summary>
-    private protected void Grew(long bytes) => _bytes += bytes;
+    /// <summary>The first values <paramref name="group"/> keeps in line; none for one whose sketch holds them.</summary>
+    private protected ReadOnlySpan<TFirst> FirstsOf(int group) =>
+        group < _counts.Length && _counts[group] is var held and < InSketch ? _firsts.AsSpan(group * _most, held) : default;
+
+    /// <summary>A group's sketch, made of the first values it kept in line when it has none.</summary>
+    internal TSketch Sketch(int group) => _counts[group] == InSketch ? _sketches[group]! : Sketched(group);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private TSketch Sketched(int group)
+    {
+        TSketch sketch = New();
+        Hold(group, sketch);
+        return sketch;
+    }
+
+    /// <summary>
+    /// Makes <paramref name="sketch"/> the group's, what it holds already counted with it, and the first values the group kept
+    /// in line added to it.
+    /// </summary>
+    private void Hold(int group, TSketch sketch)
+    {
+        if (group >= _sketches.Length)
+        {
+            // References, which no block holds: the slot's own array, counted as a block would be.
+            TableArrays.ResizeOwned(_account, ref _sketches, _counts.Length);
+        }
+
+        AddFirsts(sketch, FirstsOf(group));
+        _sketches[group] = sketch;
+        _counts[group] = InSketch;
+        _bytes += TSketch.ObjectBytes;
+        _small += TSketch.ObjectBytes + sketch.Told;
+        Grew(sketch, sketch.Bytes);
+    }
+
+    /// <summary>A group's sketch; null for one that keeps its values in line, or holds none.</summary>
+    internal TSketch? Held(int group) => group < _sketches.Length ? _sketches[group] : null;
+
+    /// <summary>Counts <paramref name="bytes"/> more that the arrays of <paramref name="sketch"/>, one of the slot's, hold.</summary>
+    private protected void Grew(TSketch sketch, long bytes)
+    {
+        _bytes += bytes;
+        _small += sketch.Untold();
+        _account.Weigh(ref _told, _small);
+    }
 
     /// <summary>The groups the slot holds.</summary>
     private protected int Groups => _groups;
@@ -80,14 +168,18 @@ internal abstract class SketchSlot<TSketch, TResult> : AggregateSlot<TResult>
 
     internal override void EnsureGroups(int groups)
     {
-        if (groups > _sketches.Length)
+        if (groups > _counts.Length)
         {
-            // References, which no block holds: the slot's own array, counted as a block would be.
-            TableArrays.ResizeOwned(_account, ref _sketches, Scratch.Capacity(groups, _sketches.Length));
+            int capacity = Capacity(groups);
+            TableArrays.Resize(_account, ref _counts, capacity);
+            TableArrays.Resize(_account, ref _firsts, capacity * _most);
         }
 
         _groups = Math.Max(_groups, groups);
     }
+
+    /// <summary>The groups the arrays make room for once they hold <paramref name="groups"/>: twice those they did, or as many.</summary>
+    private int Capacity(long groups) => (int)Math.Max(groups, Math.Min(2L * _counts.Length, int.MaxValue / _most));
 
     /// <summary>
     /// A row of states merges the sketch of the values it stands for, a table of sketches', into its group's, so that the
@@ -118,21 +210,8 @@ internal abstract class SketchSlot<TSketch, TResult> : AggregateSlot<TResult>
             }
         }
 
-        _bytes += grown;
         Stepped(grown, groups.Length);
         return true;
-    }
-
-    /// <summary>Each group's sketch as a table of sketches holds it; an empty one for a group of no value, which merges nothing.</summary>
-    internal override void ExportStates(ReadOnlySpan<int> groups, in StateExport into)
-    {
-        ArrayBufferWriter<byte> written = new ArrayBufferWriter<byte>();
-        for (int i = 0; i < groups.Length; i++)
-        {
-            written.ResetWrittenCount();
-            (Held(groups[i]) ?? New()).Encode(written);
-            into.Sketches[i] = written.WrittenSpan.ToArray();
-        }
     }
 
     /// <summary>Merges an encoded sketch into a group's: what it grew by.</summary>
@@ -141,52 +220,91 @@ internal abstract class SketchSlot<TSketch, TResult> : AggregateSlot<TResult>
         TSketch sketch = Sketch(group);
         long before = sketch.Bytes;
         sketch.MergeEncoded(encoded);
-        return sketch.Bytes - before;
+        long grown = sketch.Bytes - before;
+        if (grown != 0)
+        {
+            Grew(sketch, grown);
+        }
+
+        return grown;
+    }
+
+    /// <summary>
+    /// Each group's sketch as a table of sketches holds it, a group that keeps its values in line, or none, written as the
+    /// sketch of them would be, the same bytes.
+    /// </summary>
+    internal override void ExportStates(ReadOnlySpan<int> groups, in StateExport into)
+    {
+        ArrayBufferWriter<byte> written = new ArrayBufferWriter<byte>();
+        TSketch? scratch = null;
+        for (int i = 0; i < groups.Length; i++)
+        {
+            written.ResetWrittenCount();
+            if (Held(groups[i]) is { } sketch)
+            {
+                sketch.Encode(written);
+            }
+            else
+            {
+                EncodeFirsts(FirstsOf(groups[i]), ref scratch, written);
+            }
+
+            into.Sketches[i] = written.WrittenSpan.ToArray();
+        }
     }
 
     internal override void MergeFrom(AggregateSlot other, ReadOnlySpan<int> from, ReadOnlySpan<int> into)
     {
-        TSketch?[] theirs = ((SketchSlot<TSketch, TResult>)other)._sketches;
+        SketchSlot<TSketch, TFirst, TResult> theirs = (SketchSlot<TSketch, TFirst, TResult>)other;
         for (int i = 0; i < from.Length; i++)
         {
-            if (theirs[from[i]] is { } sketch)
+            MergeOne(theirs, from[i], into[i]);
+        }
+    }
+
+    /// <summary>Another table's group merged into one of this: its first values added, or its sketch merged.</summary>
+    private void MergeOne(SketchSlot<TSketch, TFirst, TResult> theirs, int from, int into)
+    {
+        if (theirs.Held(from) is not { } sketch)
+        {
+            foreach (TFirst first in theirs.FirstsOf(from))
             {
-                TSketch mine = Sketch(into[i]);
-                long before = mine.Bytes;
-                mine.Merge(sketch);
-                _bytes += mine.Bytes - before;
+                AddFirst(into, first);
             }
+
+            return;
+        }
+
+        TSketch mine = Sketch(into);
+        long before = mine.Bytes;
+        mine.Merge(sketch);
+        if (mine.Bytes != before)
+        {
+            Grew(mine, mine.Bytes - before);
         }
     }
 
     /// <summary>
-    /// A group new to this table takes the other's sketch as it is, where the slot can hold it (<see cref="Adopts"/>), and
-    /// the other forgets it; the others merge. A part of a merge at 32 lanes made each group's sketch anew and merged the
+    /// A group with no sketch in this table takes the other's as it is, where the slot can hold it (<see cref="Adopts"/>),
+    /// and the other forgets it; the others merge. A part of a merge at 32 lanes made each group's sketch anew and merged the
     /// lane's into it: a quantile per service and hour over a week (T6) made 100 800 sketches and their arrays an ask
     /// beside the lanes' own.
     /// </summary>
     internal override void MoveFrom(AggregateSlot other, ReadOnlySpan<int> from, ReadOnlySpan<int> into)
     {
-        TSketch?[] theirs = ((SketchSlot<TSketch, TResult>)other)._sketches;
+        SketchSlot<TSketch, TFirst, TResult> theirs = (SketchSlot<TSketch, TFirst, TResult>)other;
         for (int i = 0; i < from.Length; i++)
         {
-            if (theirs[from[i]] is not { } sketch)
+            if (_counts[into[i]] != InSketch && theirs.Held(from[i]) is { } sketch && Adopts(sketch))
             {
+                // The other's account counts it until that table is let go: the parts of a merge take from one side by side.
+                theirs._sketches[from[i]] = null;
+                theirs._counts[from[i]] = 0;
+                Hold(into[i], sketch);
                 continue;
             }
 
-            if (_sketches[into[i]] is null && Adopts(sketch))
-            {
-                _sketches[into[i]] = sketch;
-                theirs[from[i]] = null;
-                _bytes += sketch.Bytes;
-                continue;
-            }
-
-            TSketch mine = Sketch(into[i]);
-            long before = mine.Bytes;
-            mine.Merge(sketch);
-            _bytes += mine.Bytes - before;
+            MergeOne(theirs, from[i], into[i]);
         }
     }
 
@@ -198,36 +316,55 @@ internal abstract class SketchSlot<TSketch, TResult> : AggregateSlot<TResult>
 
     internal override void Keep(ReadOnlySpan<int> groups)
     {
-        // In place, the groups ascending: a kept sketch moves down to its place, which its own group's or one before it
-        // emptied already, and one left is let go. No array aside: a sketch is a reference, which no block holds.
+        // In place, the groups ascending: a kept group's values move down to its place, which its own group's or one before
+        // it emptied already, and a sketch left is let go. No array aside: a sketch is a reference, which no block holds.
         long bytes = 0;
+        long small = 0;
         int next = 0;
         for (int group = 0; group < _groups; group++)
         {
-            TSketch? sketch = _sketches[group];
-            _sketches[group] = null;
-            if (next < groups.Length && groups[next] == group)
+            bool kept = next < groups.Length && groups[next] == group;
+            if (group < _sketches.Length && _sketches[group] is { } sketch)
             {
-                _sketches[next++] = sketch;
-                bytes += sketch?.Bytes ?? 0;
+                _sketches[group] = null;
+                if (kept)
+                {
+                    _sketches[next] = sketch;
+                    bytes += sketch.Bytes + TSketch.ObjectBytes;
+                    small += sketch.Told + TSketch.ObjectBytes;
+                }
+                else
+                {
+                    Released(sketch);
+                }
             }
-            else if (sketch is not null)
+
+            if (kept)
             {
-                Released(sketch);
+                if (next != group)
+                {
+                    _firsts.AsSpan(group * _most, _most).CopyTo(_firsts.AsSpan(next * _most));
+                    _counts[next] = _counts[group];
+                }
+
+                next++;
             }
         }
 
+        _counts.AsSpan(groups.Length, _groups - groups.Length).Clear();
         _groups = groups.Length;
         _bytes = bytes;
+        _small = small;
+        _account.Weigh(ref _told, _small);
     }
 
     internal override void Release()
     {
         if (_sketches.Length > 0)
         {
-            for (int group = 0; group < _groups; group++)
+            foreach (TSketch? sketch in _sketches.AsSpan(0, Math.Min(_groups, _sketches.Length)))
             {
-                if (_sketches[group] is { } sketch)
+                if (sketch is not null)
                 {
                     Released(sketch);
                 }
@@ -237,38 +374,65 @@ internal abstract class SketchSlot<TSketch, TResult> : AggregateSlot<TResult>
             _sketches = [];
         }
 
+        if (_counts.Length > 0)
+        {
+            _account.Return(_counts);
+            _account.Return(_firsts);
+            (_counts, _firsts) = (default, default);
+        }
+
         _groups = 0;
         _bytes = 0;
+        _small = 0;
+        _account.Weigh(ref _told, 0);
     }
 
-    internal override long Footprint => ((long)_sketches.Length * IntPtr.Size) + _bytes;
+    internal override long Footprint =>
+        ((long)_sketches.Length * IntPtr.Size) + ((long)_firsts.Length * Unsafe.SizeOf<TFirst>()) + _counts.Length + _bytes;
 
-    internal override long GrowthFor(int more) =>
-        (_groups + (long)more > _sketches.Length ? (long)Scratch.Capacity(_groups + more, _sketches.Length) * IntPtr.Size : 0)
-        + (more * ValueBytes);
+    /// <remarks>
+    /// The arrays of first values grow by doubling, which takes their whole new length from the account: asked as such. Asked
+    /// as a few bytes a group more, a doubling of a lane's arrays went past the budget by a megabyte, overdrawn at a
+    /// tenth of the peak.
+    /// </remarks>
+    internal override long GrowthFor(int more)
+    {
+        long groups = _groups + (long)more;
+        return (groups <= _counts.Length ? 0 : (long)Capacity(groups) * ((_most * (long)Unsafe.SizeOf<TFirst>()) + 1 + (_sketches.Length > 0 ? IntPtr.Size : 0)))
+            + (more * ValueBytes);
+    }
 
     /// <summary>Merging another lane's sketches grows those of the groups both hold too: by what the other's hold at most.</summary>
-    internal override long GrowthFor(AggregateSlot from, int groups) => GrowthFor(groups) + ((SketchSlot<TSketch, TResult>)from)._bytes;
+    internal override long GrowthFor(AggregateSlot from, int groups) => GrowthFor(groups) + ((SketchSlot<TSketch, TFirst, TResult>)from)._bytes;
 
     internal override bool SpillsStates => true;
 
     internal override bool HoldsSketches => true;
 
+    // What a spill writes ahead of a group's state: nothing after it, its sketch's words, or its first values, as many as it says past this.
+    private const int NoState = 0;
+    private const int SketchState = 1;
+
+    /// <summary>
+    /// Each group's state: its sketch's words, or the values it keeps in line, as they lie. No sketch is made for them, here
+    /// nor as they are read back: a spill is where memory runs short.
+    /// </summary>
     internal override void WriteStates(ReadOnlySpan<int> groups, SpillBuffer buffer)
     {
         // One delegate for the groups written, where each sketch was handed a new one: 64 bytes a group spilled.
-        Action<long> write = buffer.Write;
+        Action<long>? write = null;
         foreach (int group in groups)
         {
-            if (_sketches[group] is { } sketch)
+            if (Held(group) is { } sketch)
             {
-                buffer.Write(1);
-                sketch.Write(write);
+                buffer.Write(SketchState);
+                sketch.Write(write ??= buffer.Write);
+                continue;
             }
-            else
-            {
-                buffer.Write(0);
-            }
+
+            ReadOnlySpan<byte> firsts = MemoryMarshal.AsBytes(FirstsOf(group));
+            buffer.Write(firsts.IsEmpty ? NoState : SketchState + (firsts.Length / Unsafe.SizeOf<TFirst>()));
+            firsts.CopyTo(buffer.Take(firsts.Length));
         }
     }
 
@@ -277,14 +441,17 @@ internal abstract class SketchSlot<TSketch, TResult> : AggregateSlot<TResult>
         EnsureGroups(count);
         for (int group = 0; group < count; group++)
         {
-            if (reader.Read<int>() == 0)
+            int state = reader.Read<int>();
+            if (state == SketchState)
             {
-                continue;
+                Hold(group, Read(ref reader));
             }
-
-            TSketch sketch = Read(ref reader);
-            _sketches[group] = sketch;
-            _bytes += sketch.Bytes;
+            else if (state != NoState)
+            {
+                int firsts = state - SketchState;
+                reader.Read(_firsts.AsSpan(group * _most, firsts));
+                _counts[group] = (byte)firsts;
+            }
         }
     }
 }

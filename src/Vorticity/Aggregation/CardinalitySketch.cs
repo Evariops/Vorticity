@@ -57,8 +57,22 @@ internal sealed class CardinalitySketch : IGroupSketch<CardinalitySketch>
     // The bytes of the three arrays, kept as each changes: a slot reads them before and after every value it adds.
     private long _held;
 
-    /// <summary>The bytes the sketch holds.</summary>
+    /// <inheritdoc/>
+    public static int ObjectBytes => IntPtr.Size == 8 ? 64 : 44;
+
+    /// <summary>The bytes the sketch holds in its arrays.</summary>
     public long Bytes => _held;
+
+    /// <inheritdoc/>
+    public long Told { get; private set; }
+
+    /// <summary>Every array of the sketch is its own, which no account counts.</summary>
+    public long Untold()
+    {
+        long more = _held - Told;
+        Told = _held;
+        return more;
+    }
 
     /// <summary>The bytes the sketch holds, counted from its arrays: what <see cref="Bytes"/> keeps.</summary>
     internal long CountedBytes =>
@@ -345,17 +359,6 @@ internal sealed class CardinalitySketch : IGroupSketch<CardinalitySketch>
         }
 
         return at;
-    }
-
-    /// <summary>What <see cref="Write"/> hands out of an exact sketch of <paramref name="hashes"/>, distinct and ascending, with no sketch made.</summary>
-    internal static void WriteExact(ReadOnlySpan<ulong> hashes, SpillBuffer into)
-    {
-        into.Write(0L);
-        into.Write((long)hashes.Length);
-        foreach (ulong hash in hashes)
-        {
-            into.Write(unchecked((long)hash));
-        }
     }
 
     private void EncodeRegisters(IBufferWriter<byte> into)
