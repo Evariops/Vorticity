@@ -10,10 +10,15 @@ using Xunit;
 
 namespace Vorticity.Tests.Aggregation;
 
+/// <summary>It reads the whole heap of the process: nothing else runs beside it.</summary>
+[CollectionDefinition(nameof(CountedMemoryCollection), DisableParallelization = true)]
+public sealed class CountedMemoryCollection;
+
 /// <summary>
 /// What a question holds of the heap, whether a budget counts it or not: a budget holds only what is counted under it, and a
 /// sort's cursors, its writer's buffers and the texts of chosen rows were not, ten times a small budget of them.
 /// </summary>
+[Collection(nameof(CountedMemoryCollection))]
 [Trait("Category", "RunsAlone")]
 public sealed class CountedMemoryTests(MemoryWallTests.Files files) : IClassFixture<MemoryWallTests.Files>
 {

@@ -1541,26 +1541,17 @@ internal sealed class ExternalSort : IAsyncDisposable
                 return;
             }
 
-            await CloseAsync().ConfigureAwait(false);
-            _file = await sort._session.OpenAsync(run.Files[number].Path, RunOpening, cancellationToken).ConfigureAwait(false);
-            _number = number;
-            _start = 0;
-        }
-
-        private async ValueTask CloseAsync()
-        {
+            await LeaveAsync().ConfigureAwait(false);
             _number = -1;
-            if (_batches is { } batches)
-            {
-                _batches = null;
-                await batches.DisposeAsync().ConfigureAwait(false);
-            }
-
             if (_file is { } file)
             {
                 _file = null;
                 await file.DisposeAsync().ConfigureAwait(false);
             }
+
+            _file = await sort._session.OpenAsync(run.Files[number].Path, RunOpening, cancellationToken).ConfigureAwait(false);
+            _number = number;
+            _start = 0;
         }
 
         /// <summary>The batches' stream let go, and the batch the cursor stands in with it.</summary>
@@ -1640,7 +1631,16 @@ internal sealed class ExternalSort : IAsyncDisposable
 
         public async ValueTask DisposeAsync()
         {
-            await CloseAsync().ConfigureAwait(false);
+            if (_batches is not null)
+            {
+                await _batches.DisposeAsync().ConfigureAwait(false);
+            }
+
+            if (_file is not null)
+            {
+                await _file.DisposeAsync().ConfigureAwait(false);
+            }
+
             Blocks.Return(Leads);
             Leads = default;
         }
