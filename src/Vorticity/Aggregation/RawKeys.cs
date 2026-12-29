@@ -299,11 +299,11 @@ internal sealed class RawKeys<TWord> : GroupKeys
     internal override long GrowthFor(int more) =>
         TableGrowth.Of(Count, more, _keys.Length, _keys.Length, Unsafe.SizeOf<TWord>()) + TableGrowth.Of(Count, more, _slots.Length, _slots.Length / 2, sizeof(uint));
 
-    internal override void Hashes(Span<ulong> hashes)
+    internal override void Hashes(ReadOnlySpan<int> groups, Span<ulong> hashes)
     {
-        for (int g = 0; g < Count; g++)
+        for (int i = 0; i < groups.Length; i++)
         {
-            hashes[g] = EntryKeys.Hash(_keys[g], MergeHash.Seed);
+            hashes[i] = EntryKeys.Hash(_keys[groups[i]], MergeHash.Seed);
         }
     }
 

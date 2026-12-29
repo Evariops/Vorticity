@@ -239,11 +239,11 @@ internal sealed class ListKeys : GroupKeys
 
     internal override long GrowthFor(int more) => _table.GrowthFor(more) + ((long)more * sizeof(ulong));
 
-    internal override void Hashes(Span<ulong> hashes)
+    internal override void Hashes(ReadOnlySpan<int> groups, Span<ulong> hashes)
     {
-        for (int g = 0; g < Count; g++)
+        for (int i = 0; i < groups.Length; i++)
         {
-            hashes[g] = g == _null ? 0 : _groupHashes[g];
+            hashes[i] = groups[i] == _null ? 0 : _groupHashes[groups[i]];
         }
     }
 

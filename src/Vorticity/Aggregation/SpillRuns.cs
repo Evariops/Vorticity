@@ -310,32 +310,18 @@ internal sealed class KeySketch
     }
 
     /// <summary>
-    /// The sketch of <paramref name="keys"/>, their hashes taken past the budget a moment, as the table they come from is about
-    /// to be let go; null when the process has no room for them, the table then written to the scratch, which needs none.
+    /// The sketch of <paramref name="keys"/>, hashed a few at a time: a lane makes one when its memory runs out, and the hashes
+    /// of all its keys at once, a tenth of its table, went past the budget, a lane beside another.
     /// </summary>
-    internal static KeySketch? Of(GroupKeys keys, QueryMemory? memory)
+    internal static KeySketch Of(GroupKeys keys)
     {
         KeySketch sketch = new KeySketch();
-        long bytes = (long)keys.Count * sizeof(ulong);
-        if (memory?.TryForce(bytes) == false)
+        Span<int> groups = stackalloc int[GroupKeys.HashedAtOnce];
+        Span<ulong> hashes = stackalloc ulong[GroupKeys.HashedAtOnce];
+        for (int first = 0; first < keys.Count; first += groups.Length)
         {
-            return null;
-        }
-
-        memory?.Measure(bytes);
-
-        // A block of the pool for the hashes, given back at once: an array the table's size was a large object a lane.
-        Block<ulong> hashes = Blocks.Rent<ulong>(keys.Count);
-        try
-        {
-            Span<ulong> held = hashes.AsSpan(0, keys.Count);
-            keys.Hashes(held);
-            sketch.Add(held);
-        }
-        finally
-        {
-            Blocks.Return(hashes);
-            memory?.LetGo(bytes);
+            int count = keys.HashesFrom(first, groups, hashes);
+            sketch.Add(hashes[..count]);
         }
 
         return sketch;
@@ -410,12 +396,7 @@ internal sealed class LaneRetirement
                     return (false, false);
                 }
 
-                if (KeySketch.Of(lane.Keys, lane.Memory) is not { } first)
-                {
-                    return (false, false);
-                }
-
-                _sketch = first;
+                _sketch = KeySketch.Of(lane.Keys);
                 Retired = lane.Sibling();
                 lane.HandTo(Retired);
             }
@@ -424,11 +405,7 @@ internal sealed class LaneRetirement
                 // The keys the shared table lacks, as the sketches tell, a tenth more for their error: what
                 // it grows by. All of the lane's would ask for a doubling where the lanes meet the same keys.
                 AggregationPartition retired = Retired;
-                if (KeySketch.Of(lane.Keys, lane.Memory) is not { } sketch)
-                {
-                    return (false, false);
-                }
-
+                KeySketch sketch = KeySketch.Of(lane.Keys);
                 double lacks = Math.Max(0, sketch.Estimate(_sketch) - _sketch!.Estimate());
                 int grows = (int)Math.Min(count, (1.1 * lacks) + 1_024);
 
@@ -1288,13 +1265,13 @@ internal sealed class RunMerge(
         try
         {
             section.ReadKeys(ref reader, into);
-            hashes = Blocks.Rent<ulong>(section.Count);
+            hashes = Blocks.Rent<ulong>(into.Length);
             groups = Blocks.Rent<int>(into.Length);
-            section.Hashes(hashes.AsSpan(0, section.Count));
+            section.Hashes(into, hashes.AsSpan(0, into.Length));
             int held = 0;
             for (int i = 0; i < into.Length; i++)
             {
-                if (span.Holds(hashes[into[i]]))
+                if (span.Holds(hashes[i]))
                 {
                     groups[held] = into[i];
                     places[held++] = i;

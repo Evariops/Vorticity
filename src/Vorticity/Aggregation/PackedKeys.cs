@@ -868,56 +868,46 @@ internal sealed class PackedKeys<TKey> : GroupKeys
     /// </summary>
     internal override void Sections(Span<byte> sections)
     {
-        // A block of the pool, as the merge's maps are: a lane spills when its memory runs out, and an array of its groups
-        // made then was the heap's, past the query's count.
-        Block<ulong> hashes = Buffers.Blocks.Rent<ulong>(Math.Max(Count, 1));
-        try
+        Span<int> groups = stackalloc int[HashedAtOnce];
+        Span<ulong> hashes = stackalloc ulong[HashedAtOnce];
+        for (int first = 0; first < Count; first += groups.Length)
         {
-            Hashes(hashes.AsSpan(0, Count));
-            for (int g = 0; g < Count; g++)
+            int count = HashesFrom(first, groups, hashes);
+            for (int i = 0; i < count; i++)
             {
-                sections[g] = (byte)(hashes[g] >> (64 - SpillRun.SectionBits));
+                sections[first + i] = (byte)(hashes[i] >> (64 - SpillRun.SectionBits));
             }
-        }
-        finally
-        {
-            Buffers.Blocks.Return(hashes);
         }
     }
 
     /// <summary>Each column's hash of the group's value, 0 for its null, folded into the next's: the same for one tuple in every lane, whatever its numbers.</summary>
-    internal override void Hashes(Span<ulong> hashes)
+    internal override void Hashes(ReadOnlySpan<int> groups, Span<ulong> hashes)
     {
-        // Every column's hashes in one block of the pool, a column after the other.
-        using Scratch<int> startScratch = new(_parts.Length + 1, stackalloc int[StackParts + 1]);
-        Span<int> starts = startScratch.Span;
-        for (int p = 0; p < _parts.Length; p++)
+        Span<int> ids = stackalloc int[HashedAtOnce];
+        Span<ulong> values = stackalloc ulong[HashedAtOnce];
+        for (int first = 0; first < groups.Length; first += HashedAtOnce)
         {
-            starts[p + 1] = starts[p] + _parts[p].Count;
-        }
-
-        Block<ulong> parts = Buffers.Blocks.Rent<ulong>(Math.Max(starts[^1], 1));
-        try
-        {
+            ReadOnlySpan<int> some = groups.Slice(first, Math.Min(HashedAtOnce, groups.Length - first));
+            Span<ulong> into = hashes.Slice(first, some.Length);
             for (int p = 0; p < _parts.Length; p++)
             {
-                _parts[p].Hashes(parts.AsSpan(starts[p], _parts[p].Count));
-            }
-
-            for (int g = 0; g < Count; g++)
-            {
-                ulong hash = parts[starts[0] + Id(_keys[g], 0)];
-                for (int p = 1; p < _parts.Length; p++)
+                for (int i = 0; i < some.Length; i++)
                 {
-                    hash = MergeHash.Of(hash, parts[starts[p] + Id(_keys[g], p)], MergeHash.Seed);
+                    ids[i] = Id(_keys[some[i]], p);
                 }
 
-                hashes[g] = hash;
+                if (p == 0)
+                {
+                    _parts[p].Hashes(ids[..some.Length], into);
+                    continue;
+                }
+
+                _parts[p].Hashes(ids[..some.Length], values);
+                for (int i = 0; i < some.Length; i++)
+                {
+                    into[i] = MergeHash.Of(into[i], values[i], MergeHash.Seed);
+                }
             }
-        }
-        finally
-        {
-            Buffers.Blocks.Return(parts);
         }
     }
 

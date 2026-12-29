@@ -194,11 +194,11 @@ internal sealed class CompositeKeys : GroupKeys
 
     internal override long GrowthFor(int more) => _table.GrowthFor(more);
 
-    internal override void Hashes(Span<ulong> hashes)
+    internal override void Hashes(ReadOnlySpan<int> groups, Span<ulong> hashes)
     {
-        for (int g = 0; g < Count; g++)
+        for (int i = 0; i < groups.Length; i++)
         {
-            hashes[g] = HashOf(g);
+            hashes[i] = HashOf(groups[i]);
         }
     }
 
