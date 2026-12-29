@@ -249,7 +249,7 @@ internal sealed class UnreadRows
     {
         if (_going is not null)
         {
-            await _stopped!.WaitAsync().ConfigureAwait(false);
+            await Execution.HeldLane.AwaitAsync(_stopped!.WaitAsync()).ConfigureAwait(false);
             _going = null;
         }
 

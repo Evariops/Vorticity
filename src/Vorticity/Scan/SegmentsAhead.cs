@@ -814,7 +814,7 @@ internal sealed class SegmentsAhead : IAsyncDisposable
             {
                 while (landing is not null)
                 {
-                    await landing.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    await Execution.HeldLane.AwaitAsync(new ValueTask(landing.Task.WaitAsync(cancellationToken))).ConfigureAwait(false);
                     landing = _pass.Take(this, requests, out missing);
                 }
             }

@@ -416,7 +416,7 @@ internal sealed partial class TerminalScan
             // lane throws: each keeps its failure in the work's state, the first of them thrown here.
             Task[] running = Execution.Lanes.Start(_file.Session.Lanes, Math.Min(_degree, runCount) - 1, _ => new ValueTask(LaneAsync()));
             await LaneAsync().ConfigureAwait(false);
-            await Task.WhenAll(running).ConfigureAwait(false);
+            await Execution.HeldLane.AwaitAsync(new ValueTask(Task.WhenAll(running))).ConfigureAwait(false);
             await ReadsAhead.EndAsync(ahead).ConfigureAwait(false);
             if (work.Failure is { } failed && !work.Found)
             {
@@ -853,14 +853,14 @@ internal sealed partial class TerminalScan
             // A lane that needs a segment another lane is reading reads what it claimed itself, then waits for the rest.
             while (decodes.Held.Claim(context.Segments, batch, lane))
             {
-                await decodes.Held.ReadOwnAsync(context.Segments, batch, _file.Segments, context.OwnSegments(), _metrics, cancellationToken)
+                await Execution.HeldLane.AwaitAsync(decodes.Held.ReadOwnAsync(context.Segments, batch, _file.Segments, context.OwnSegments(), _metrics, cancellationToken))
                     .ConfigureAwait(false);
-                await lane!.ReadByOthersAsync().ConfigureAwait(false);
+                await Execution.HeldLane.AwaitAsync(lane!.ReadByOthersAsync()).ConfigureAwait(false);
             }
 
             if (ScanCounters.Note(_metrics, context.Segments))
             {
-                await _file.Segments.ReadManyAsync(context.Segments, cancellationToken).ConfigureAwait(false);
+                await Execution.HeldLane.AwaitAsync(_file.Segments.ReadManyAsync(context.Segments, cancellationToken)).ConfigureAwait(false);
             }
             else
             {

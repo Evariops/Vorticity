@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 
 namespace Vorticity.Writing;
 
@@ -187,7 +188,7 @@ internal sealed class RunScratch : IDisposable
             _length += take;
             if (at + take == _pageBytes)
             {
-                await RandomAccess.WriteAsync(_file!, tail.AsMemory(0, _pageBytes), _flushed, cancellationToken).ConfigureAwait(false);
+                await HeldLane.AwaitAsync(RandomAccess.WriteAsync(_file!, tail.AsMemory(0, _pageBytes), _flushed, cancellationToken)).ConfigureAwait(false);
 
                 // The page is on disk before a reader is sent there, and refilled only once no reader can still be
                 // copying it out.
@@ -260,7 +261,7 @@ internal sealed class RunScratch : IDisposable
     {
         while (!destination.IsEmpty)
         {
-            int read = await RandomAccess.ReadAsync(_file!, destination, offset, cancellationToken).ConfigureAwait(false);
+            int read = await HeldLane.AwaitAsync(RandomAccess.ReadAsync(_file!, destination, offset, cancellationToken)).ConfigureAwait(false);
             if (read <= 0)
             {
                 throw new IOException($"the scratch file ended at {offset}");

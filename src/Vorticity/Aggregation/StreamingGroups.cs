@@ -1136,12 +1136,19 @@ internal sealed class StreamingRanges<T> : IAsyncDisposable
 
         int at = _next % _flight.Length;
         Task<T> working;
+        T worked;
         using (_flight[at]!.IsCompleted ? default : _memory.Pauses())
+        using (Execution.HeldLane.While(_flight[at]!))
         {
+            // Its lane may be the one the reader's flow gave back.
             working = await _flight[at]!.ConfigureAwait(false);
         }
 
-        T worked = await working.ConfigureAwait(false);
+        using (Execution.HeldLane.While(working))
+        {
+            worked = await working.ConfigureAwait(false);
+        }
+
         _flight[at] = null;
         _next++;
         Start();
@@ -1165,7 +1172,11 @@ internal sealed class StreamingRanges<T> : IAsyncDisposable
             }
         }
 
-        await Task.WhenAll(running).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        Task left = Task.WhenAll(running);
+        using (Execution.HeldLane.While(left))
+        {
+            await left.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
 
         // A range done and never gone out gives back what it held, the stream going on without it or
         // ending; one that failed gave it back as it failed.

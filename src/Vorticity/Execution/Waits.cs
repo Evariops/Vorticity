@@ -53,6 +53,7 @@ internal static class Waits
     /// <summary>Starts <paramref name="work"/>, which waits on a request, beside the caller: its task.</summary>
     internal static async Task StartAsync(Func<ValueTask> work)
     {
+        HeldLane.MakeCurrent(null);
         await Lanes.LeaveFromTask();
         await work().ConfigureAwait(false);
     }
@@ -60,6 +61,7 @@ internal static class Waits
     /// <summary>Starts <paramref name="work"/>, which waits on a request, beside the caller: its task.</summary>
     internal static async Task<T> StartAsync<T>(Func<ValueTask<T>> work)
     {
+        HeldLane.MakeCurrent(null);
         await Lanes.LeaveFromTask();
         return await work().ConfigureAwait(false);
     }

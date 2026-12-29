@@ -29,19 +29,20 @@ internal sealed class UnderContext<T>(IAsyncEnumerable<T> items, ExecutionContex
         }
     }
 
-    /// <summary>Sets <paramref name="context"/> on the thread: the caller's, to put back, or null where it does not flow.</summary>
-    private static ExecutionContext? Enter(ExecutionContext context)
+    /// <summary>Sets <paramref name="context"/> on the thread: the caller's, to put back, or null without a context or where it does not flow.</summary>
+    internal static ExecutionContext? Enter(ExecutionContext? context)
     {
-        ExecutionContext? caller = ExecutionContext.Capture();
+        ExecutionContext? caller = context is null ? null : ExecutionContext.Capture();
         if (caller is not null)
         {
-            ExecutionContext.Restore(context);
+            ExecutionContext.Restore(context!);
         }
 
         return caller;
     }
 
-    private static void Leave(ExecutionContext? caller)
+    /// <summary>Puts the caller's context back on the thread (<see cref="Enter"/>).</summary>
+    internal static void Leave(ExecutionContext? caller)
     {
         if (caller is not null)
         {

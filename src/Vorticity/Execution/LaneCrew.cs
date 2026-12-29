@@ -25,7 +25,7 @@ namespace Vorticity.Execution;
 /// </para>
 /// <para>
 /// The loops run under the execution context the owner had when it made the crew, whichever flow wakes them: the activity
-/// current then is current in every piece of work they run.
+/// current then is current in every piece of work they run, but not the owner's lane, which is none of theirs.
 /// </para>
 /// <para>
 /// The queue is one lock, taken once per claim, never per row.
@@ -70,7 +70,7 @@ internal sealed class LaneCrew
         Lanes = lanes;
         _idle = new Helper?[helpers];
         _idleCount = helpers;
-        _context = context ?? ExecutionContext.Capture();
+        _context = HeldLane.Within(context, null);
     }
 
     /// <summary>The lanes the loops compute on.</summary>

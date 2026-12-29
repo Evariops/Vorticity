@@ -183,8 +183,12 @@ internal static class Lanes
             return;
         }
 
-        // Each worker's own failure is read from its task below.
-        await Task.WhenAll(others).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        // Each worker's own failure is read from its task below. The caller's share is done: its lane goes to others meanwhile.
+        Task ended = Task.WhenAll(others);
+        using (HeldLane.While(ended))
+        {
+            await ended.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
 
         foreach (Task other in others)
         {
@@ -243,51 +247,62 @@ internal static class Lanes
     /// </remarks>
     internal static async Task<T> RunOnAsync<T>(LaneBudget lanes, long entered, Func<ValueTask<T>> worker)
     {
+        HeldLane lane = new HeldLane(lanes, entered);
         try
         {
+            HeldLane.MakeCurrent(lane);
             await LeaveFromTask();
             return await worker().ConfigureAwait(false);
         }
         finally
         {
-            lanes.Exit(entered);
+            lane.Exit();
         }
     }
 
     /// <summary>
-    /// Runs <paramref name="worker"/> on <paramref name="state"/> beside the caller on the lane of <paramref name="lanes"/> the
-    /// caller took as <paramref name="entered"/>, which the worker gives back as it ends, whatever becomes of it.
+    /// Runs <paramref name="worker"/> on <paramref name="state"/> beside the caller on <paramref name="lane"/>, which the caller
+    /// took for it (<see cref="HeldLane.TryEnter"/>) and which goes back as the worker ends, whatever becomes of it.
     /// </summary>
     /// <remarks>
     /// For a caller that hands lanes over round after round, such as a key-ordered read once a window: the state goes in
     /// rather than captured, so that a static worker costs no closure or delegate, and the frame is one the process keeps,
-    /// so that a round costs no task, on whatever thread it ends. Awaited once, as every value task is.
+    /// so that a round costs no task, on whatever thread it ends. The lane is kept from one round to the next, and
+    /// <paramref name="under"/>, the context it is current in (<see cref="HeldLane.Within"/>), with it. Awaited once, as every
+    /// value task is.
     /// </remarks>
     [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
-    internal static async ValueTask<T> RunOnAsync<TState, T>(LaneBudget lanes, long entered, TState state, Func<TState, ValueTask<T>> worker)
+    internal static async ValueTask<T> RunOnAsync<TState, T>(HeldLane lane, ExecutionContext? under, TState state, Func<TState, ValueTask<T>> worker)
     {
         try
         {
+            if (under is not null)
+            {
+                ExecutionContext.Restore(under);
+            }
+
             await Leave();
             return await worker(state).ConfigureAwait(false);
         }
         finally
         {
-            lanes.Exit(entered);
+            lane.Exit();
         }
     }
 
     /// <inheritdoc cref="RunOnAsync{T}(LaneBudget, long, Func{ValueTask{T}})"/>
     internal static async Task RunOnAsync(LaneBudget lanes, long entered, Func<ValueTask> worker)
     {
+        HeldLane lane = new HeldLane(lanes, entered);
         try
         {
+            HeldLane.MakeCurrent(lane);
             await LeaveFromTask();
             await worker().ConfigureAwait(false);
         }
         finally
         {
-            lanes.Exit(entered);
+            lane.Exit();
         }
     }
 
@@ -299,14 +314,15 @@ internal static class Lanes
     internal static async Task RunHeldAsync(LaneBudget lanes, Func<ValueTask> work, CancellationToken cancellationToken)
     {
         await LeaveFromTask();
-        long entered = await lanes.EnterAsync(cancellationToken).ConfigureAwait(false);
+        HeldLane lane = new HeldLane(lanes, await lanes.EnterAsync(cancellationToken).ConfigureAwait(false));
+        HeldLane.MakeCurrent(lane);
         try
         {
             await work().ConfigureAwait(false);
         }
         finally
         {
-            lanes.Exit(entered);
+            lane.Exit();
         }
     }
 
@@ -319,23 +335,13 @@ internal static class Lanes
     internal static long[] Take(LaneBudget lanes, int wanted)
     {
         Span<long> entries = wanted <= 64 ? stackalloc long[64] : new long[wanted];
-        int taken = TakeInto(lanes, entries[..Math.Max(wanted, 0)]);
-        return taken == 0 ? [] : entries[..taken].ToArray();
-    }
-
-    /// <summary>
-    /// Takes as many lanes of <paramref name="lanes"/> free now as <paramref name="into"/> holds, or fewer, writing each
-    /// lane's entry there, for a caller that keeps the array from one round of workers to the next: how many it took.
-    /// </summary>
-    internal static int TakeInto(LaneBudget lanes, Span<long> into)
-    {
         int taken = 0;
-        while (taken < into.Length && lanes.TryEnter(out long entered))
+        while (taken < wanted && lanes.TryEnter(out long entered))
         {
-            into[taken++] = entered;
+            entries[taken++] = entered;
         }
 
-        return taken;
+        return taken == 0 ? [] : entries[..taken].ToArray();
     }
 
     /// <summary>Takes a lane of <paramref name="lanes"/> if one is free now: whether one was, its entry in <paramref name="entered"/>.</summary>
@@ -357,9 +363,12 @@ internal static class Lanes
         }
 
         fork.Work();
-        for (int h = 0; h < fork.Helpers; h++)
+        using (HeldLane.While(fork.Ended))
         {
-            await fork.HelperAsync(h).ConfigureAwait(false);
+            for (int h = 0; h < fork.Helpers; h++)
+            {
+                await fork.HelperAsync(h).ConfigureAwait(false);
+            }
         }
 
         fork.End();
@@ -377,7 +386,7 @@ internal static class Lanes
 
         try
         {
-            fork.Work();
+            fork.Work(new HeldLane(lanes, entered));
         }
         finally
         {
@@ -409,10 +418,11 @@ internal static class Lanes
         await RunAsync(
             lanes,
             workers,
-            async _ =>
+            async worker =>
             {
+                // A helper leaves its share to the others where other work waits for its lane, or more are held than there are.
                 int item;
-                while ((item = Interlocked.Increment(ref next)) < count)
+                while (!(worker > 0 && HeldLane.Current is { MustStandAside: true }) && (item = Interlocked.Increment(ref next)) < count)
                 {
                     token.ThrowIfCancellationRequested();
                     await body(item, token).ConfigureAwait(false);
@@ -427,6 +437,7 @@ internal static class Lanes
         await LeaveFromTask();
         if (lanes is null)
         {
+            HeldLane.MakeCurrent(null);
             await worker(number).ConfigureAwait(false);
             return;
         }
@@ -436,13 +447,15 @@ internal static class Lanes
             return;
         }
 
+        HeldLane lane = new HeldLane(lanes, entered);
+        HeldLane.MakeCurrent(lane);
         try
         {
             await worker(number).ConfigureAwait(false);
         }
         finally
         {
-            lanes.Exit(entered);
+            lane.Exit();
         }
     }
 
@@ -478,14 +491,17 @@ internal static class Lanes
         /// <summary>Helper <paramref name="number"/>'s task.</summary>
         internal ValueTask HelperAsync(int number) => _helpers[number];
 
+        /// <summary>Whether every helper ended.</summary>
+        internal bool Ended => Array.TrueForAll(_helpers, static helper => helper.IsCompleted);
+
         /// <summary>
-        /// Runs the items left, one claim at a time, until none is. The first failure is kept and stops the claims, and a
-        /// cancellation stops them too; neither throws here.
+        /// Runs the items left, one claim at a time, until none is, or, on a helper's <paramref name="lane"/>, until other work
+        /// is to have it. The first failure is kept and stops the claims, and a cancellation stops them too; neither throws here.
         /// </summary>
-        internal void Work()
+        internal void Work(HeldLane? lane = null)
         {
             int item;
-            while ((item = Interlocked.Increment(ref _next)) < count)
+            while (lane is not { MustStandAside: true } && (item = Interlocked.Increment(ref _next)) < count)
             {
                 if (cancellationToken.IsCancellationRequested)
                 {

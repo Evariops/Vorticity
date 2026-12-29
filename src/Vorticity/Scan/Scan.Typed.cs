@@ -383,7 +383,10 @@ public sealed partial class Scan<TRecord>
         VortexTelemetry.MakeCurrent(_activity);
         try
         {
-            return (await _source.Rows.AnswerAsync(Query(LogicalShape.Count).Spec().Reading([]), LogicalShape.Count, _counters, cancellationToken).ConfigureAwait(false)).Rows;
+            return (await Execution.HeldLane.StepAsync(
+                _source.Session.Lanes,
+                () => _source.Rows.AnswerAsync(Query(LogicalShape.Count).Spec().Reading([]), LogicalShape.Count, _counters, cancellationToken),
+                cancellationToken).ConfigureAwait(false)).Rows;
         }
         finally
         {
@@ -400,7 +403,10 @@ public sealed partial class Scan<TRecord>
         VortexTelemetry.MakeCurrent(_activity);
         try
         {
-            return (await _source.Rows.AnswerAsync(Query(LogicalShape.Any).Spec().Reading([]), LogicalShape.Any, _counters, cancellationToken).ConfigureAwait(false)).Rows > 0;
+            return (await Execution.HeldLane.StepAsync(
+                _source.Session.Lanes,
+                () => _source.Rows.AnswerAsync(Query(LogicalShape.Any).Spec().Reading([]), LogicalShape.Any, _counters, cancellationToken),
+                cancellationToken).ConfigureAwait(false)).Rows > 0;
         }
         finally
         {
@@ -434,7 +440,8 @@ public sealed partial class Scan<TRecord>
         VortexTelemetry.MakeCurrent(_activity);
         try
         {
-            return _filter.IsNone ? 0 : await _source.Rows.WarmAsync(Spec(), _counters, cancellationToken).ConfigureAwait(false);
+            return _filter.IsNone ? 0 : await Execution.HeldLane.StepAsync(
+                _source.Session.Lanes, () => _source.Rows.WarmAsync(Spec(), _counters, cancellationToken), cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -526,7 +533,7 @@ public sealed partial class Scan<TRecord>
     }
 
     /// <summary>The scan's batches, enumerated under its activity: its reads, its lanes and its helpers are the activity's children.</summary>
-    private IAsyncEnumerable<RecordBatch> TracedAsync(IAsyncEnumerable<RecordBatch> batches) => VortexTelemetry.UnderAsync(batches, _within);
+    private IAsyncEnumerable<RecordBatch> TracedAsync(IAsyncEnumerable<RecordBatch> batches) => Execution.HeldSteps<RecordBatch>.OverAsync(batches, _source.Session.Lanes, _within);
 
     private System.Diagnostics.Activity? _activity;
 
@@ -544,7 +551,10 @@ public sealed partial class Scan<TRecord>
         try
         {
             ExtremeShape extreme = new ExtremeShape(target.Field, min);
-            value = (await _source.Rows.AnswerAsync(Query(extreme).Spec().Reading([target.Field]), extreme, _counters, cancellationToken).ConfigureAwait(false)).Value;
+            value = (await Execution.HeldLane.StepAsync(
+                _source.Session.Lanes,
+                () => _source.Rows.AnswerAsync(Query(extreme).Spec().Reading([target.Field]), extreme, _counters, cancellationToken),
+                cancellationToken).ConfigureAwait(false)).Value;
         }
         finally
         {

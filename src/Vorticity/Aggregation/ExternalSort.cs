@@ -160,7 +160,7 @@ internal sealed class ExternalSort : IAsyncDisposable
     /// <summary>As <see cref="AddAsync(RecordBatch, CancellationToken)"/>, of the rows of node <paramref name="root"/>.</summary>
     internal async ValueTask AddAsync(CanonicalArena arena, int root, CancellationToken cancellationToken)
     {
-        await _gathering.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await Execution.HeldLane.AwaitAsync(new ValueTask(_gathering.WaitAsync(cancellationToken))).ConfigureAwait(false);
         try
         {
             await GatherAsync(arena, root, cancellationToken).ConfigureAwait(false);
@@ -185,7 +185,7 @@ internal sealed class ExternalSort : IAsyncDisposable
             return;
         }
 
-        await _gathering.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await Execution.HeldLane.AwaitAsync(new ValueTask(_gathering.WaitAsync(cancellationToken))).ConfigureAwait(false);
         try
         {
             if (_disposed || _sorting || _store is null)

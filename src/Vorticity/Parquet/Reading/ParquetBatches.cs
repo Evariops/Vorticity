@@ -356,7 +356,7 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>, IFilteredB
             if (_piped >= 0 && _judges)
             {
                 // The next batch the filter keeps a row of, judged and decoded ahead; the group ends when it keeps no more.
-                int kept = await _pipeline!.WaitAsync(_piped, _cancellationToken).ConfigureAwait(false);
+                int kept = await Execution.HeldLane.AwaitAsync(_pipeline!.WaitAsync(_piped, _cancellationToken)).ConfigureAwait(false);
                 if (!_pipeline.TryBatch(_piped, out BatchStep step))
                 {
                     Passed(_groupRows);
@@ -425,7 +425,7 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>, IFilteredB
             {
                 // Decoded ahead, a field at a time: the batch's arena references their nodes where they lie.
                 long asked = Stopwatch.GetTimestamp();
-                Reference(await _pipeline!.WaitAsync(_piped++, _cancellationToken).ConfigureAwait(false));
+                Reference(await Execution.HeldLane.AwaitAsync(_pipeline!.WaitAsync(_piped++, _cancellationToken)).ConfigureAwait(false));
                 Took(asked);
                 Deliver(rows);
                 return true;
@@ -794,7 +794,7 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>, IFilteredB
                     _file.Counters.AddAwaited();
                 }
 
-                await page.JoinAsync().ConfigureAwait(false);
+                await Execution.HeldLane.AwaitAsync(page.JoinAsync()).ConfigureAwait(false);
             }
         }
     }
@@ -877,7 +877,7 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>, IFilteredB
         _live = read.Live;
         Task reading = read.Reading!;
         read.Reading = null;
-        await reading.ConfigureAwait(false);
+        await Execution.HeldLane.AwaitAsync(new ValueTask(reading)).ConfigureAwait(false);
         _judges = Judges();
         _owed = 0;
         if (_first is not null)

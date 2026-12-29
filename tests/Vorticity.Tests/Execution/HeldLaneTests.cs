@@ -90,7 +90,7 @@ public sealed class HeldLaneTests
         LaneBudget budget = new LaneBudget(1);
         HeldLane held = new HeldLane(budget, await budget.EnterAsync(Ct));
         Task<long> waiting = budget.EnterAsync(Ct).AsTask();
-        SpinWait.SpinUntil(() => held.MustStandAside);
+        await Eventually.HoldsAsync(() => held.MustStandAside, Ct);
 
         ValueTask aside = held.StandAsideAsync(Ct);
         long entered = await waiting.WaitAsync(TimeSpan.FromSeconds(30), Ct);
@@ -137,7 +137,7 @@ public sealed class HeldLaneTests
                     for (int i = 0; i < 2_000; i++)
                     {
                         held.Leave();
-                        await Task.Yield();
+                        await Lanes.YieldBehind();
                         held.Retake();
                         if (held.MustStandAside)
                         {

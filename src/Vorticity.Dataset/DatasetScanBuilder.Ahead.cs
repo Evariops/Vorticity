@@ -118,7 +118,7 @@ internal sealed partial class DatasetScanBuilder
             }
 
             Begin();
-            await _ready.WaitAsync(_stopped.Token).ConfigureAwait(false);
+            await Execution.HeldLane.AwaitAsync(new ValueTask(_ready.WaitAsync(_stopped.Token))).ConfigureAwait(false);
             Unit? next;
             bool taken;
             lock (_gate)
@@ -382,8 +382,8 @@ internal sealed partial class DatasetScanBuilder
             /// <summary>Whether the read a worker took the object for has ended.</summary>
             internal bool IsRead => _read.IsClosed;
 
-            /// <summary>What the read a worker or the walk took the object for gave, awaited once.</summary>
-            internal ValueTask<ObjectBatches> ResultAsync() => _begun.IsHeld ? _begun.TakeAsync() : _read.ResultAsync();
+            /// <summary>What the read a worker or the walk took the object for gave, awaited once, without the lane of the flow that awaits it.</summary>
+            internal ValueTask<ObjectBatches> ResultAsync() => Execution.HeldLane.AwaitAsync(_begun.IsHeld ? _begun.TakeAsync() : _read.ResultAsync());
 
             /// <summary>Has the object's read end as <paramref name="reading"/> ends, its failure for whoever reaches the object.</summary>
             internal async ValueTask ReadAsync(ValueTask<ObjectBatches> reading)

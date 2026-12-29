@@ -310,7 +310,7 @@ internal sealed class UnionScanSource : ScanSource, IRowsCapability, IStatistics
             _first.Keep(new ValueTask<bool>(Execution.Lanes.RunOnAsync(lanes, entered, batches.MoveNextAsync)));
 
         /// <summary>Whether the member has a first batch, looked for now unless it was begun.</summary>
-        internal ValueTask<bool> FirstAsync() => _first.IsHeld ? _first.TakeAsync() : batches.MoveNextAsync();
+        internal ValueTask<bool> FirstAsync() => _first.IsHeld ? Execution.HeldLane.AwaitAsync(_first.TakeAsync()) : batches.MoveNextAsync();
 
         /// <summary>Awaits the look for a first batch nobody took, called off, its failure counted unless it is the stop, and gives the batches back.</summary>
         internal async ValueTask CallOffAsync()
@@ -553,7 +553,7 @@ internal sealed class UnionScanSource : ScanSource, IRowsCapability, IStatistics
         {
             try
             {
-                answers[m] = await asked[m].ConfigureAwait(false);
+                answers[m] = await Execution.HeldLane.AwaitAsync(new ValueTask<T>(asked[m])).ConfigureAwait(false);
             }
             catch (Exception exception)
             {

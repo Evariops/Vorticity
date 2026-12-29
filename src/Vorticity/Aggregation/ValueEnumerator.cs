@@ -34,7 +34,7 @@ public sealed class ValueEnumerator<T> : IAsyncDisposable
 
     private ValueEnumerator(ResultQuery query, CancellationTokenSource? linked, CancellationToken cancellationToken)
     {
-        _batches = query.BatchesAsync(cancellationToken);
+        _batches = Execution.HeldSteps<RecordBatch>.OverAsync(query.BatchesAsync(cancellationToken), query.Session.Lanes, cancellationToken);
         _type = query.Schema[0].Type;
         _record = query.RecordOf(0);
         _extensions = query.Session.Options.Extensions;

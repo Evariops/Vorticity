@@ -75,7 +75,10 @@ public sealed partial class Scan<TRecord>
         VortexTelemetry.MakeCurrent(_activity);
         try
         {
-            return await PathQuestions.AskAsync(_source, Query(RowsShape.All), columns, options, _counters, cancellationToken).ConfigureAwait(false);
+            return await Execution.HeldLane.StepAsync(
+                _source.Session.Lanes,
+                () => PathQuestions.AskAsync(_source, Query(RowsShape.All), columns, options, _counters, cancellationToken),
+                cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -120,7 +123,10 @@ public sealed partial class Scan
         VortexTelemetry.MakeCurrent(_activity);
         try
         {
-            return await PathQuestions.AskAsync(_source, Query(RowsShape.All), asked, options, _counters, cancellationToken).ConfigureAwait(false);
+            return await Execution.HeldLane.StepAsync(
+                _source.Session.Lanes,
+                () => PathQuestions.AskAsync(_source, Query(RowsShape.All), asked, options, _counters, cancellationToken),
+                cancellationToken).ConfigureAwait(false);
         }
         finally
         {

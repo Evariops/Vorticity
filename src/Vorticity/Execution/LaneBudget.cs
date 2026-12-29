@@ -7,9 +7,9 @@ using System.Threading.Tasks;
 namespace Vorticity.Execution;
 
 /// <summary>
-/// The threads a session computes on beside its callers' own, shared by everything of the session: at most
+/// The threads a session computes on, shared by everything of the session, its callers' questions included: at most
 /// <see cref="Lanes"/> of them at once, the session's <see cref="VortexSessionOptions.MaxDegreeOfParallelism"/>, however
-/// many writes, scans and jobs there are.
+/// many writes, scans and jobs there are, but for a flow back from a wait (<see cref="Retake"/>).
 /// </summary>
 /// <remarks>
 /// <para>

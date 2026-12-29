@@ -163,7 +163,7 @@ public sealed class Projection
         Elements(2);
         T1[] first = [];
         T2[] second = [];
-        IAsyncEnumerator<RecordBatch> batches = _query.BatchesAsync(cancellationToken);
+        IAsyncEnumerator<RecordBatch> batches = Execution.HeldSteps<RecordBatch>.OverAsync(_query.BatchesAsync(cancellationToken), _query.Session.Lanes, cancellationToken);
         await using (batches.ConfigureAwait(false))
         {
             while (await batches.MoveNextAsync().ConfigureAwait(false))
@@ -187,7 +187,7 @@ public sealed class Projection
         T1[] first = [];
         T2[] second = [];
         T3[] third = [];
-        IAsyncEnumerator<RecordBatch> batches = _query.BatchesAsync(cancellationToken);
+        IAsyncEnumerator<RecordBatch> batches = Execution.HeldSteps<RecordBatch>.OverAsync(_query.BatchesAsync(cancellationToken), _query.Session.Lanes, cancellationToken);
         await using (batches.ConfigureAwait(false))
         {
             while (await batches.MoveNextAsync().ConfigureAwait(false))
@@ -213,7 +213,7 @@ public sealed class Projection
         T2[] second = [];
         T3[] third = [];
         T4[] fourth = [];
-        IAsyncEnumerator<RecordBatch> batches = _query.BatchesAsync(cancellationToken);
+        IAsyncEnumerator<RecordBatch> batches = Execution.HeldSteps<RecordBatch>.OverAsync(_query.BatchesAsync(cancellationToken), _query.Session.Lanes, cancellationToken);
         await using (batches.ConfigureAwait(false))
         {
             while (await batches.MoveNextAsync().ConfigureAwait(false))

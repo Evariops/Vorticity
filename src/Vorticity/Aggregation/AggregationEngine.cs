@@ -4568,52 +4568,57 @@ internal abstract class AggregationHost
         Begin();
         try
         {
-            ScanSpec spec = await AlignedSpecAsync(plan, rows, cancellationToken).ConfigureAwait(false);
-            AggregationOutcome outcome = await AggregationEngine.RunAsync(Source, spec, Counters, plan, cancellationToken).ConfigureAwait(false);
-            if (plan.Ordered)
-            {
-                try
-                {
-                    await GrowthReads.SettleAsync(outcome, Source, spec, Counters, cancellationToken).ConfigureAwait(false);
-                }
-                catch
-                {
-                    outcome.Delivered();
-                    throw;
-                }
-            }
-
-            if (plan.Chosen.Length > 0)
-            {
-                // The columns of the chosen rows, read once every group's row is known.
-                int count = outcome.Keys?.Count ?? 1;
-                Block<int> groups = Blocks.Rent<int>(count);
-                try
-                {
-                    for (int g = 0; g < count; g++)
-                    {
-                        groups[g] = g;
-                    }
-
-                    await ChosenFetch.FetchAsync(outcome, Source, spec, Counters, new BlockSlice<int>(groups, 0, count), cancellationToken).ConfigureAwait(false);
-                }
-                catch
-                {
-                    outcome.Delivered();
-                    throw;
-                }
-                finally
-                {
-                    Blocks.Return(groups);
-                }
-            }
-
-            return outcome;
+            return await Execution.HeldLane.StepAsync(Source.Session.Lanes, () => AnswerAsync(plan, rows, cancellationToken), cancellationToken).ConfigureAwait(false);
         }
         finally
         {
             End();
         }
+    }
+
+    private async ValueTask<AggregationOutcome> AnswerAsync(AggregationPlan plan, VortexExpr? rows, CancellationToken cancellationToken)
+    {
+        ScanSpec spec = await AlignedSpecAsync(plan, rows, cancellationToken).ConfigureAwait(false);
+        AggregationOutcome outcome = await AggregationEngine.RunAsync(Source, spec, Counters, plan, cancellationToken).ConfigureAwait(false);
+        if (plan.Ordered)
+        {
+            try
+            {
+                await GrowthReads.SettleAsync(outcome, Source, spec, Counters, cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                outcome.Delivered();
+                throw;
+            }
+        }
+
+        if (plan.Chosen.Length > 0)
+        {
+            // The columns of the chosen rows, read once every group's row is known.
+            int count = outcome.Keys?.Count ?? 1;
+            Block<int> groups = Blocks.Rent<int>(count);
+            try
+            {
+                for (int g = 0; g < count; g++)
+                {
+                    groups[g] = g;
+                }
+
+                await ChosenFetch.FetchAsync(outcome, Source, spec, Counters, new BlockSlice<int>(groups, 0, count), cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                outcome.Delivered();
+                throw;
+            }
+            finally
+            {
+                Blocks.Return(groups);
+            }
+        }
+
+        return outcome;
     }
 
     /// <summary>
@@ -6550,6 +6555,11 @@ internal static class AggregationEngine
             {
                 await partition.CatchUpAsync(cancellationToken).ConfigureAwait(false);
             }
+
+            if (partition.Step is { MustStandAside: true } step)
+            {
+                await step.StandAsideAsync(cancellationToken).ConfigureAwait(false);
+            }
         }
 
         partition.RangeEnded(start);
@@ -6704,8 +6714,10 @@ internal static class AggregationEngine
             lanes[p] = Execution.Lanes.RunOnAsync(source.Session.Lanes, entered[p - 1], () => new ValueTask(ReadAsync(partition)));
         }
 
+        // The caller's lane first, then the others': what it held goes to other work while it waits for them.
         lanes[0] = ReadAsync(0);
-        await Task.WhenAll(lanes).ConfigureAwait(false);
+        await lanes[0].ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        await Execution.HeldLane.AwaitAsync(new ValueTask(Task.WhenAll(lanes))).ConfigureAwait(false);
     }
 
     /// <summary>

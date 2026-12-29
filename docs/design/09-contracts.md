@@ -40,11 +40,23 @@ and not a number each scan takes for itself:
 - A single call may override it: `ScanOptions.DegreeOfParallelism` for one scan and
   `VortexWriteOptions.DegreeOfParallelism` for one file, where 0 takes the session's.
 - The degree counts cores at work, not threads asked for, and all of the session's work together:
-  its lanes, as many as the degree, are taken by the writers' helpers, by the scans' decodes ahead of
-  their consumers and by the compaction jobs, each of which holds one for its own flow. A caller's
-  thread is one of a scan's degree, so that a scan at 1 decodes on the caller's thread alone. What
-  holds a lane takes another only when one is free now, or does the work itself: it never waits for
-  one, which would wait on itself. Only a job about to start, which holds none, waits for a lane.
+  its lanes, as many as the degree, are taken by the callers' questions, by the writers' helpers, by
+  the scans' decodes ahead of their consumers and by the compaction jobs. Fifty questions at once in
+  a session of four compute on four cores.
+- A question computes on a lane from the moment a caller awaits a step of it, the next batch of a
+  scan or the answer of a count, to the end of that step. The step waits for a lane when none is
+  free, behind those that wait already, and holds none while the caller has the batch in hand. A
+  scan at 1 decodes on the lane of its caller's step alone. A writer's calls still compute on the
+  caller's thread without one.
+- A lane is held to compute and never to wait. A flow gives its own back while it waits for the
+  store, the scratch, memory, or another flow, and takes it again as the wait ends, whether one is
+  free or not: it may hold a gate that another flow with a lane waits for, so it cannot queue there.
+  The lanes held may pass the degree by that, for as long as it takes one of them to come back: none
+  goes to a new step meanwhile. What holds a lane takes another only when one is free now, or does
+  the work itself.
+- Between two batches, where a question holds nothing another waits for, it gives its lane to the
+  steps that wait for one once it has had it for 10 ms, and queues behind them. A long group by
+  leaves a short count its turn, and a helper leaves the rest of its work to the others.
 - A scan decodes its splits side by side, each on a context and arenas of its own with nothing
   shared, and still delivers its batches in row order. A split's reads go out on no lane, since they
   wait for the store and not for a core; its decode takes a lane of the session's, or is left to the

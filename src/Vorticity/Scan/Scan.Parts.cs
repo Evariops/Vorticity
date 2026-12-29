@@ -69,7 +69,11 @@ public sealed partial class Scan<TRecord>
     /// <typeparam name="TState">The aggregator's state.</typeparam>
     /// <param name="cancellationToken">Cancels the reads.</param>
     /// <returns>The state.</returns>
-    public async ValueTask<TState> AggregateAsync<TAggregator, TState>(CancellationToken cancellationToken = default)
+    public ValueTask<TState> AggregateAsync<TAggregator, TState>(CancellationToken cancellationToken = default)
+        where TAggregator : IBatchAggregator<TRecord, TState> =>
+        Execution.HeldLane.StepAsync(_source.Session.Lanes, () => FoldAsync<TAggregator, TState>(cancellationToken), cancellationToken);
+
+    private async ValueTask<TState> FoldAsync<TAggregator, TState>(CancellationToken cancellationToken)
         where TAggregator : IBatchAggregator<TRecord, TState>
     {
         IReadOnlyList<Scan<TRecord>> parts = _orderPath is null && _take is null

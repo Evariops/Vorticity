@@ -207,7 +207,8 @@ internal static class GrowthReads
             }
 
             tasks[0] = ReadLeftAsync(read, entered.Length, cancellationToken);
-            await Task.WhenAll(tasks).ConfigureAwait(false);
+            await tasks[0].ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await Execution.HeldLane.AwaitAsync(new ValueTask(Task.WhenAll(tasks))).ConfigureAwait(false);
             await read[0].Points.SettleAsync(Array.ConvertAll(read, static lane => lane.Points), crossed, cancellationToken).ConfigureAwait(false);
         }
         finally
