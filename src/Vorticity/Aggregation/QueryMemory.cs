@@ -52,6 +52,9 @@ internal sealed class QueryMemory : IDisposable
     /// <summary>The budget the query's memory is held under.</summary>
     internal QueryMemoryBudget Budget => _budget;
 
+    /// <summary>Whether its budget, or the process's, has no room left for a piece of memory worth giving back (<see cref="QueryMemoryBudget.WorthWriting"/>).</summary>
+    internal bool IsShort => !_budget.HasRoom(_budget.WorthWriting);
+
     /// <summary>A memory of the same query under the same budget, which outlives this one: that of the rows it sets aside for its reader.</summary>
     internal QueryMemory Beside() => new QueryMemory(_budget, Began);
 

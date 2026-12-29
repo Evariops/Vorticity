@@ -35,6 +35,9 @@ internal sealed class StreamingGroupBatches : ResultBatches
     private readonly AggregationQuery _query;
     private readonly CancellationToken _cancellationToken;
     private int _batchRows;
+
+    // The groups whose chosen rows were read for the batch to come (ReadGivenAsync); 0 when none are read a batch at a time.
+    private int _givenAtOnce;
     private readonly long[] _skips;
     private readonly long[] _takes;
     private long _resultSkip;
@@ -270,6 +273,11 @@ internal sealed class StreamingGroupBatches : ResultBatches
         }
 
         Emit();
+        if (_closedNext >= _closedCount || _query.ChosenReader == _query.Operators.Length)
+        {
+            _outcome!.LetBuiltChosen();
+        }
+
         return true;
     }
 
@@ -727,7 +735,7 @@ internal sealed class StreamingGroupBatches : ResultBatches
     /// range on four lanes took a quarter of the budget to be read by, before the first was given.
     /// </summary>
     private ValueTask ReadGivenAsync() => _query.Plan.Chosen.Length > 0 && _query.ChosenReader == _query.Operators.Length
-        ? ReadChosenAsync(new BlockSlice<int>(_closed, _closedNext, Math.Min(_batchRows, _closedCount - _closedNext)))
+        ? ReadChosenAsync(new BlockSlice<int>(_closed, _closedNext, _givenAtOnce = ChosenFetch.AtOnce(_memory, Math.Min(_batchRows, _closedCount - _closedNext))))
         : default;
 
     private async ValueTask ReadChosenAsync(BlockSlice<int> groups)
@@ -828,7 +836,7 @@ internal sealed class StreamingGroupBatches : ResultBatches
 
         StructStore store = Store();
         store.Truncate(0);
-        ReadOnlySpan<int> groups = _closed.AsSpan(_closedNext, Math.Min(_batchRows, _closedCount - _closedNext));
+        ReadOnlySpan<int> groups = _closed.AsSpan(_closedNext, Math.Min(_givenAtOnce > 0 ? _givenAtOnce : _batchRows, _closedCount - _closedNext));
         int count = ResultColumn.AppendWithin(_query.Columns, _outcome!, store, groups, _memory?.BatchBytes ?? long.MaxValue);
         _current?.Dispose();
         CanonicalArena arena = _arena!;

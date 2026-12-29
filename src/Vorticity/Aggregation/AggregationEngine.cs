@@ -911,6 +911,18 @@ internal sealed class AggregationOutcome
         }
     }
 
+    /// <summary>
+    /// The values of the chosen rows let go (<see cref="LetChosen"/>) once a batch is built of them, when memory is short: the
+    /// next batch reads others, and a reader that stops there would hold both until it comes back.
+    /// </summary>
+    internal void LetBuiltChosen()
+    {
+        if (Memory is { IsShort: true })
+        {
+            LetChosen();
+        }
+    }
+
     /// <summary>The values of a column of chosen rows, as the last fetch left them.</summary>
     internal ChosenValues ChosenOf(IChosenColumn column)
     {

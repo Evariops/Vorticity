@@ -338,12 +338,21 @@ internal sealed class ChosenRowsColumn(string name, VortexType type, IChosenColu
 /// </summary>
 internal static class ChosenFetch
 {
+    /// <summary>The groups whose chosen rows are read at once when memory is short.</summary>
+    private const int LeastAtOnce = 1_024;
+
     /// <summary>The rows of a batch of <paramref name="batchRows"/> at most whose chosen rows are read alone: as many as the budget leaves the take that reads them.</summary>
     internal static int Batched(ScanSpec spec, QueryMemory? memory, int batchRows)
     {
         int rows = memory is null ? 0 : AggregationEngine.Batched(spec, memory, lanes: 1).Options.BatchRows;
         return rows > 0 ? Math.Min(rows, batchRows) : batchRows;
     }
+
+    /// <summary>
+    /// How many of the <paramref name="rows"/> left of a batch have their chosen rows read at once: all of them, or a few when
+    /// memory is short, whose texts and lists weigh what no one knows before they are read.
+    /// </summary>
+    internal static int AtOnce(QueryMemory? memory, int rows) => memory is { IsShort: true } ? Math.Min(rows, LeastAtOnce) : rows;
 
     /// <summary>Fetches the columns of the chosen rows of <paramref name="groups"/> into <paramref name="outcome"/>.</summary>
     /// <param name="outcome">The aggregation whose slots hold the positions, and where the values go.</param>

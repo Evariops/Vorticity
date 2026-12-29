@@ -390,6 +390,9 @@ internal sealed class PartRows : IAsyncDisposable
         private RecordBatch? _current;
         private long _given;
 
+        // The rows of the sorted batch in hand that are written out already.
+        private int _done;
+
         internal Taken(PartRows rows, int choice, IAsyncEnumerator<RecordBatch> sorted, CancellationToken cancellationToken)
         {
             _rows = rows;
@@ -443,20 +446,26 @@ internal sealed class PartRows : IAsyncDisposable
 
         public async ValueTask<bool> MoveNextAsync()
         {
-            if (!await _sorted.MoveNextAsync().ConfigureAwait(false))
+            if (_done == 0)
             {
-                return false;
+                if (!await _sorted.MoveNextAsync().ConfigureAwait(false))
+                {
+                    return false;
+                }
+
+                RecordBatch next = _sorted.Current;
+                _positions.Read(next.Arena, FilterEvaluator.Resolve(next.Arena, next.RootIndex, _position, next.RowCount), next.RowCount);
             }
 
             RecordBatch batch = _sorted.Current;
-            int count = batch.RowCount;
-            _positions.Read(batch.Arena, FilterEvaluator.Resolve(batch.Arena, batch.RootIndex, _position, count), count);
+            int first = _done;
+            int count = ChosenFetch.AtOnce(_outcome.Memory, batch.RowCount - first);
             Block<int> groups = Blocks.Rent<int>(count);
             try
             {
                 for (int g = 0; g < count; g++)
                 {
-                    groups[g] = g;
+                    groups[g] = first + g;
                 }
 
                 await ChosenFetch.FetchAsync(
@@ -472,7 +481,9 @@ internal sealed class PartRows : IAsyncDisposable
                     }
                     else
                     {
-                        StoreRows.Append(_store.Children[c], batch.Arena, FilterEvaluator.Resolve(batch.Arena, batch.RootIndex, _written[c].Held!, count), validated: true);
+                        int held = FilterEvaluator.Resolve(batch.Arena, batch.RootIndex, _written[c].Held!, batch.RowCount);
+                        StoreRows.Append(
+                            _store.Children[c], batch.Arena, count == batch.RowCount ? held : CanonicalFilter.Apply(batch.Arena, held, groups.AsSpan(0, count)), validated: true);
                     }
                 }
             }
@@ -481,6 +492,8 @@ internal sealed class PartRows : IAsyncDisposable
                 Blocks.Return(groups);
             }
 
+            _done = first + count < batch.RowCount ? first + count : 0;
+            _outcome.LetBuiltChosen();
             _arena.ResetKeepingBlocks();
             _current = RecordBatch.Over(_arena, _store.Build(_arena, count), _given, _current);
             _given += count;
