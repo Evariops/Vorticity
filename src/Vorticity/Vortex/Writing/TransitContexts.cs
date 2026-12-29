@@ -35,6 +35,10 @@ internal static class TransitContexts
     internal static void Return(ScanContext context)
     {
         context.ResetBatch();
+
+        // A batch's reset keeps its blocks for the next batch, and a block stays counted for whom it was rented under: kept
+        // here, they were counted for a writer that no longer had them, and the next one filled them without a count.
+        context.Canonical.Reset();
         context.Types.Clear();
         context.Account = Buffers.MemoryAccount.Kept;
         if (!Contexts.Give(context))
