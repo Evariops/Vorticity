@@ -150,6 +150,24 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
     }
 
     /// <summary>
+    /// The same over a file read by copy, as a store's objects are, whose segments the session's cache keeps: they are the
+    /// process's to let go of, and no part of what the question holds.
+    /// </summary>
+    [Theory]
+    [InlineData("numbers", 1)]
+    [InlineData("numbers", 4)]
+    [InlineData("as they stream", 1)]
+    [InlineData("as they stream", 4)]
+    [InlineData("first rows", 4)]
+    [InlineData("first rows as they stream", 1)]
+    [InlineData("texts of the greatest", 4)]
+    public async Task AFileReadByCopyHoldsNoMore(string question, int degree)
+    {
+        long held = await PeakAsync(question, degree, 1, Budget, files.ManyPath, maps: false);
+        Assert.True(held <= Budget + Floor(degree), $"{question} at {degree}: {held >> 10} KiB held at its peak under {Budget >> 10}");
+    }
+
+    /// <summary>
     /// A part of the groups weighs several times the budget: it comes back from the scratch in halves, then in halves of
     /// those. A group's points weigh as much: they are sorted in runs on the scratch.
     /// </summary>
@@ -175,22 +193,23 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
         Assert.True(held <= Little + Floor(1), $"{question}: {held >> 10} KiB held at its peak under {Little >> 10}");
     }
 
-    private static async Task<long> PeakAsync(string question, int degree, int together, long bytes, string path)
+    private static async Task<long> PeakAsync(string question, int degree, int together, long bytes, string path, bool maps = true)
     {
         Func<VortexFile, Task<long>> ask = s_questions[question];
         long expected = (await AskAsync(ask, 4, 1, new QueryMemoryBudget(2L << 30), path))[0];
         QueryMemoryBudget budget = new QueryMemoryBudget(bytes);
-        Assert.All(await AskAsync(ask, degree, together, budget, path), answer => Assert.Equal(expected, answer));
+        Assert.All(await AskAsync(ask, degree, together, budget, path, maps), answer => Assert.Equal(expected, answer));
         Assert.Equal(0, budget.ReservedBytes);
         return budget.PeakBytes;
     }
 
-    private static async Task<long[]> AskAsync(Func<VortexFile, Task<long>> ask, int degree, int together, QueryMemoryBudget budget, string path)
+    private static async Task<long[]> AskAsync(Func<VortexFile, Task<long>> ask, int degree, int together, QueryMemoryBudget budget, string path, bool maps = true)
     {
         await using VortexSession session = VortexSession.Create(options =>
         {
             options.MaxDegreeOfParallelism = degree;
             options.MemoryBudget = budget;
+            options.MapFiles = maps;
         });
         await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
         return await Task.WhenAll(Enumerable.Range(0, together).Select(_ => Task.Run(() => ask(file), Ct)));

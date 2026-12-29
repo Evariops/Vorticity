@@ -202,6 +202,12 @@ internal sealed class BlockOwner : SegmentOwner
     /// <summary>Counts the block's capacity in <paramref name="account"/>, which took it, until the block returns.</summary>
     internal void Charge(MemoryAccount account) => _account = account;
 
+    /// <summary>
+    /// Counts the block with the memory the process keeps from now on (<see cref="MemoryAccount.Kept"/>), for a cache that
+    /// holds a reference to it past the work that read it: that work gives its bytes back now, not when the cache lets go.
+    /// </summary>
+    internal void ChargeKept() => Interlocked.Exchange(ref _account, MemoryAccount.Kept)?.Give(_capacity, kept: true);
+
     /// <inheritdoc/>
     protected override void FreeCore()
     {
