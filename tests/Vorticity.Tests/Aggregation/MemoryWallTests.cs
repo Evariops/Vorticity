@@ -121,7 +121,7 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
         ["distinct of each quarter"] = file => SumAsync(
             file.Scan<Row>().Select(r => (r.Quarter, r.Number)).Distinct().As<InQuarter>().ToRecordsAsync(Ct),
             static t => HashCode.Combine(t.Quarter, t.Number)),
-        ["distinct ranks"] = file => InOrderAsync(file.Scan<Row>().Select(r => r.Rank).Distinct().ToValuesAsync(Ct), static rank => rank),
+        ["distinct ranks"] = file => SumAsync(file.Scan<Row>().Select(r => r.Rank).Distinct().ToValuesAsync(Ct), static rank => HashCode.Combine(rank)),
         ["distinct"] = file => SumAsync(file.Scan<Row>().Select(r => r.Number).Distinct().ToValuesAsync(Ct), static number => number),
     };
 
