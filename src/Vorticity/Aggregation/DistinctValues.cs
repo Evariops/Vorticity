@@ -262,6 +262,19 @@ internal sealed class DistinctValues<TValue>
         return added;
     }
 
+    /// <summary>Adds those of <paramref name="values"/>, as a set held them, whose hash <paramref name="span"/> holds.</summary>
+    internal void AddOf(ReadOnlySpan<TValue> values, HashSpan span)
+    {
+        foreach (TValue value in values)
+        {
+            ulong hash = HashOf(value);
+            if (span.Holds(hash))
+            {
+                _ = Insert(value, hash);
+            }
+        }
+    }
+
     /// <summary>
     /// Adds the values of <paramref name="lane"/> of part <paramref name="part"/> of
     /// <c>2^<paramref name="bits"/></c>, the top bits of their hash, <paramref name="bits"/> at least one:

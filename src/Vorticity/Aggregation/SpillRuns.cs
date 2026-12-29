@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -563,6 +564,96 @@ internal sealed class SpillRun(SpillFile file)
 
     /// <summary>The sections of part <paramref name="part"/> of 2^<paramref name="bits"/>: [first, past).</summary>
     internal static (int First, int Past) Of(int part, int bits) => (part << (SectionBits - bits), (part + 1) << (SectionBits - bits));
+
+    /// <summary>
+    /// <paramref name="count"/> entries written to <paramref name="file"/> as a run, a section after the other: a byte an entry
+    /// for its section, then the entries placed section by section, as many sections at a time as there is room for the places
+    /// of, one at least.
+    /// </summary>
+    /// <param name="file">The file the run goes to.</param>
+    /// <param name="count">The entries.</param>
+    /// <param name="sectionsOf">Gives each entry its section.</param>
+    /// <param name="write">Writes a section's entries: those of the places given, from a first, so many of them.</param>
+    /// <param name="memory">The memory of the query, which what writing takes never waits for (<see cref="QueryMemory.Tool"/>).</param>
+    /// <param name="lanes">The lanes that write.</param>
+    /// <param name="cancellationToken">Stops the writes.</param>
+    internal static async ValueTask<SpillRun> WriteAsync(
+        SpillFile file, int count, Action<byte[]> sectionsOf, Action<int[], int, int, SpillBuffer> write, QueryMemory memory, int lanes, CancellationToken cancellationToken)
+    {
+        SpillRun run = new SpillRun(file);
+        SpillBuffer buffer = SpillBuffer.Writing(memory, lanes);
+        long scratch = memory.Tool(count, count);
+        try
+        {
+            byte[] sections = new byte[count];
+            sectionsOf(sections);
+            foreach (byte section in sections)
+            {
+                run.Counts[section]++;
+            }
+
+            long places = memory.Tool((long)count * sizeof(int), (long)run.Counts.Max() * sizeof(int));
+            scratch += places;
+            int[] placed = new int[places / sizeof(int)];
+            int past;
+            for (int first = 0; first < Sections; first = past)
+            {
+                past = Place(sections, run.Counts, first, placed);
+                int at = 0;
+                for (int section = first; section < past; section++)
+                {
+                    run.Starts[section] = file.Length + buffer.Length;
+                    write(placed, at, run.Counts[section], buffer);
+                    at += run.Counts[section];
+                    if (buffer.Full)
+                    {
+                        await file.AppendAsync(buffer.Written, cancellationToken).ConfigureAwait(false);
+                        buffer.Clear();
+                    }
+                }
+            }
+
+            run.Starts[Sections] = file.Length + buffer.Length;
+            if (buffer.Length > 0)
+            {
+                await file.AppendAsync(buffer.Written, cancellationToken).ConfigureAwait(false);
+                buffer.Clear();
+            }
+
+            return run;
+        }
+        finally
+        {
+            memory.LetGo(scratch);
+            buffer.Release();
+        }
+    }
+
+    /// <summary>
+    /// The entries of the sections from <paramref name="first"/> on, as many whole sections as <paramref name="placed"/> holds,
+    /// placed there section by section in their order: the first section not placed.
+    /// </summary>
+    private static int Place(ReadOnlySpan<byte> sections, ReadOnlySpan<int> counts, int first, Span<int> placed)
+    {
+        Span<int> next = stackalloc int[Sections];
+        int past = first;
+        for (int held = 0; past < counts.Length && counts[past] <= placed.Length - held; past++)
+        {
+            next[past] = held;
+            held += counts[past];
+        }
+
+        for (int entry = 0; entry < sections.Length; entry++)
+        {
+            int section = sections[entry];
+            if (section >= first && section < past)
+            {
+                placed[next[section]++] = entry;
+            }
+        }
+
+        return past;
+    }
 
     /// <summary>The entries of sections [<paramref name="first"/>, <paramref name="past"/>).</summary>
     internal long Entries(int first, int past)

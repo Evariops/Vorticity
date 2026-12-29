@@ -1173,12 +1173,18 @@ internal sealed class AggregationPartition
         }
 
         long ahead = 0;
+        long held = 0;
         foreach (AggregateSlot slot in Slots)
         {
-            ahead += slot.SpillsAlone ? slot.GrowthAhead(rows) : 0;
+            if (slot.SpillsAlone)
+            {
+                ahead += slot.GrowthAhead(rows);
+                held += slot.Footprint;
+            }
         }
 
-        return ahead > 0 && !memory.CanGrow(ahead * Lanes);
+        // A set that weighs less than the batch could make it take is kept: written, it would give back no room worth a run.
+        return ahead > 0 && 2 * held >= ahead && !memory.CanGrow(ahead * Lanes);
     }
 
     /// <summary>The slots that spill alone write their sets to the lane's scratch, each emptied, its arrays given back.</summary>
@@ -1302,7 +1308,7 @@ internal sealed class AggregationPartition
         }
         try
         {
-            SpillRun run = await WriteRunAsync(file, keys, memory, cancellationToken).ConfigureAwait(false);
+            SpillRun run = await SpillRun.WriteAsync(file, count, sections => keys.Sections(sections), WriteSection, memory, Lanes, cancellationToken).ConfigureAwait(false);
             (_runs ??= []).Add(run);
             _spill.Ran(run.Bytes);
             _evictedGroups += count;
@@ -1312,61 +1318,6 @@ internal sealed class AggregationPartition
         finally
         {
             gate.Release();
-        }
-    }
-
-    /// <summary>
-    /// The lane's groups written to <paramref name="file"/> as a run, a section after the other: a byte a group for its section,
-    /// then the groups placed section by section, as many sections at a time as there is room for the places of, one at least.
-    /// </summary>
-    private async ValueTask<SpillRun> WriteRunAsync(SpillFile file, GroupKeys keys, QueryMemory memory, CancellationToken cancellationToken)
-    {
-        SpillRun run = new SpillRun(file);
-        SpillBuffer buffer = SpillBuffer.Writing(memory, Lanes);
-        long scratch = memory.Tool(keys.Count, keys.Count);
-        try
-        {
-            byte[] sections = new byte[keys.Count];
-            keys.Sections(sections);
-            foreach (byte section in sections)
-            {
-                run.Counts[section]++;
-            }
-
-            long places = memory.Tool((long)keys.Count * sizeof(int), (long)run.Counts.Max() * sizeof(int));
-            scratch += places;
-            int[] placed = new int[places / sizeof(int)];
-            int past;
-            for (int first = 0; first < SpillRun.Sections; first = past)
-            {
-                past = Placed(sections, run.Counts, first, placed);
-                int at = 0;
-                for (int section = first; section < past; section++)
-                {
-                    run.Starts[section] = file.Length + buffer.Length;
-                    WriteSection(placed, at, run.Counts[section], buffer);
-                    at += run.Counts[section];
-                    if (buffer.Full)
-                    {
-                        await file.AppendAsync(buffer.Written, cancellationToken).ConfigureAwait(false);
-                        buffer.Clear();
-                    }
-                }
-            }
-
-            run.Starts[SpillRun.Sections] = file.Length + buffer.Length;
-            if (buffer.Length > 0)
-            {
-                await file.AppendAsync(buffer.Written, cancellationToken).ConfigureAwait(false);
-                buffer.Clear();
-            }
-
-            return run;
-        }
-        finally
-        {
-            memory.LetGo(scratch);
-            buffer.Release();
         }
     }
 
@@ -1388,32 +1339,6 @@ internal sealed class AggregationPartition
         _spilling = true;
         _coming = rows;
         return MemoryPressed();
-    }
-
-    /// <summary>
-    /// The groups of the sections from <paramref name="first"/> on, as many whole sections as <paramref name="placed"/> holds,
-    /// placed there section by section in their order: the first section not placed.
-    /// </summary>
-    private static int Placed(ReadOnlySpan<byte> sections, ReadOnlySpan<int> counts, int first, Span<int> placed)
-    {
-        Span<int> next = stackalloc int[SpillRun.Sections];
-        int past = first;
-        for (int held = 0; past < counts.Length && counts[past] <= placed.Length - held; past++)
-        {
-            next[past] = held;
-            held += counts[past];
-        }
-
-        for (int g = 0; g < sections.Length; g++)
-        {
-            int section = sections[g];
-            if (section >= first && section < past)
-            {
-                placed[next[section]++] = g;
-            }
-        }
-
-        return past;
     }
 
     /// <summary>A section's groups: their keys, then their records, then the states each slot keeps apart, slot after slot.</summary>
@@ -5667,19 +5592,22 @@ internal static class AggregationEngine
 
         if (partitions.Length == 1 || biggest.Keys is null || !inParts)
         {
-            // Over the whole scan, a slot one lane spilled merges every lane's runs and values apart,
-            // part by part, its answer in the largest's slot and the others' emptied: the merge in
-            // series adds nothing more.
-            if (biggest.Keys is null && Array.Exists(partitions, partition => Array.Exists(partition.Slots, slot => slot.Spilled)))
+            // Over the whole scan, a slot one lane spilled merges every lane's runs and values apart, part by part, its answer
+            // in the largest's slot and the others' emptied: the merge in series adds nothing more. One no lane spilled does
+            // too, when the budget holds no table of the lanes' values beside theirs.
+            for (int s = 0; biggest.Keys is null && s < biggest.Slots.Length; s++)
             {
-                biggest.Trim();
-                for (int s = 0; s < biggest.Slots.Length; s++)
+                if (inputs[s] == AggregationPartition.Settled)
                 {
-                    if (inputs[s] != AggregationPartition.Settled && Array.Exists(partitions, partition => partition.Slots[s].Spilled))
-                    {
-                        AggregateSlot[] lanes = Array.ConvertAll(partitions, partition => partition.Slots[s]);
-                        await biggest.Slots[s].MergeSpilledAsync(lanes, spill!, new Execution.Spread(source.Session.Lanes, degree), memory, cancellationToken).ConfigureAwait(false);
-                    }
+                    continue;
+                }
+
+                AggregateSlot[] lanes = Array.ConvertAll(partitions, partition => partition.Slots[s]);
+                if (Array.Exists(lanes, static lane => lane.Spilled)
+                    || (spill is not null && lanes.Length > 1 && lanes[largest].SpillsAlone && !memory.CanGrow(AggregateSlot.FootprintOf(lanes))))
+                {
+                    biggest.Trim();
+                    await biggest.Slots[s].MergeSpilledAsync(lanes, spill!, new Execution.Spread(source.Session.Lanes, degree), memory, cancellationToken).ConfigureAwait(false);
                 }
             }
 

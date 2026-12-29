@@ -205,13 +205,13 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
     // What the index wrote to the scratch when the budget held it no more, the core unable to take a key
     // of its kind. The values of the first run were told as they were met; from it on, the stream tells
     // none until the scan is done, when the runs come back part by part and each value no told run holds
-    // is told: the part to read next, -1 before, of 2^_bits; the part's values, those of the told run
-    // first, and the next of them to tell.
+    // is told: the runs, null before; the sections to read next, and what the last read held; their
+    // values, those of the told run first, and the next of them to tell.
     private SpillScope? _spill;
     private bool _silent;
-    private SpillRun[] _runs = [];
-    private int _part = -1;
-    private int _bits;
+    private SpillRun[]? _runs;
+    private HashSpan _span;
+    private long _held;
 
     // The most bytes of a run's sections a part's read takes at once (NextToldAsync).
     private int _readBytes;
@@ -274,7 +274,7 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
             }
 
             // Once the values asked for are met the scan is asked for nothing more.
-            if (_part >= 0 || _met >= end)
+            if (_runs is not null || _met >= end)
             {
                 break;
             }
@@ -720,7 +720,7 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
     private async ValueTask<bool> NextToldAsync(long end)
     {
         AggregationPartition partition = _partition!;
-        if (_part < 0)
+        if (_runs is null)
         {
             // The values met since the last run go to the scratch too, untold.
             await partition.EvictAsync(_cancellationToken).ConfigureAwait(false);
@@ -733,27 +733,29 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
 
             QueryMemory memory = _memory!;
             long room = Math.Max(memory.Ceiling / 16, memory.Ceiling - memory.Held);
-            while (_bits < SpillRun.SectionBits && 4 * (bytes >> _bits) > room)
+            int bits = 0;
+            while (bits < SpillRun.SectionBits && 4 * (bytes >> bits) > room)
             {
-                _bits++;
+                bits++;
             }
+
+            _span = HashSpan.Of(0, SpillRun.Sections >> bits);
 
             // A part's sections read a slice at a time, as a group by's spilled runs are: a part of several gigabytes, which
             // a large budget allows, read whole had its length past what one read takes.
             _readBytes = (int)Math.Clamp(room / 16, SpillBuffer.PageOf(memory, 1), 64L << 20);
-            _part = 0;
         }
 
         while (_met < end)
         {
             if (_set is null)
             {
-                if (_part == 1 << _bits)
+                if (_span.Sections.First == SpillRun.Sections)
                 {
                     return false;
                 }
 
-                await ReadPartAsync(_part++).ConfigureAwait(false);
+                await ReadPartAsync().ConfigureAwait(false);
             }
 
             GroupKeys set = _set!;
@@ -804,24 +806,35 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
     }
 
     /// <summary>
-    /// Part <paramref name="part"/> of the runs read into a set of its own, from an account under the query's
-    /// memory: the told run's values first, silently, then the others'; the values to tell, those past
-    /// the told run's, are the set's last numbers.
+    /// The next part of the runs read into a set of its own, from an account under the query's memory: the told run's values
+    /// first, silently, then the others'; the values to tell, those past the told run's, are the set's last numbers.
     /// </summary>
-    /// <remarks>Refused memory, it lets the set go, no value of it told yet, and reads the part again in its turn (<see cref="MemoryStep"/>).</remarks>
-    private async ValueTask ReadPartAsync(int part)
+    /// <remarks>
+    /// Refused memory, it lets the set go, no value of it told yet, and waits for what it held and the block. Once nothing
+    /// else goes on that would make the room, it reads half the part's sections, and one alone past the budget. As many again
+    /// at a time once the room is back.
+    /// </remarks>
+    private async ValueTask ReadPartAsync()
     {
         using MemoryStep step = _memory!.Step();
         _ = await step.HoldAsync(SpillBuffer.PageOf(_memory, 1), _cancellationToken).ConfigureAwait(false);
         SpillBuffer buffer = new SpillBuffer(_memory, step);
+        if (_span.Doubles && _memory.CanGrow(3 * _held))
+        {
+            _span = _span.Double;
+        }
+
+        bool past = false;
         try
         {
             while (true)
             {
                 try
                 {
-                    await ReadPartAsync(part, buffer, step).ConfigureAwait(false);
+                    await ReadPartAsync(_span, buffer, step, past).ConfigureAwait(false);
                     _setAccount!.Step = null;
+                    _held = _setAccount.Reserved;
+                    _span = _span.Next;
                     return;
                 }
                 catch (VortexMemoryException refused) when (refused.Asked > 0)
@@ -829,10 +842,17 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
                     long held = _setAccount!.Reserved;
                     LetPartGo();
                     step.Refused(held, refused.Asked);
-                    if (!await step.HoldAsync(step.Asked, _cancellationToken).ConfigureAwait(false))
-                    {
-                        throw;
-                    }
+                }
+
+                (int first, int end) = _span.Sections;
+                if (end - first == 1)
+                {
+                    past = !await step.HoldAsync(step.Asked, _cancellationToken).ConfigureAwait(false);
+                }
+                else if (!await step.RoomAsync(step.Asked, _cancellationToken).ConfigureAwait(false))
+                {
+                    _span = _span.Half;
+                    step.Smaller();
                 }
             }
         }
@@ -842,13 +862,14 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
         }
     }
 
-    private async ValueTask ReadPartAsync(int part, SpillBuffer buffer, MemoryStep step)
+    private async ValueTask ReadPartAsync(HashSpan span, SpillBuffer buffer, MemoryStep step, bool overdraws)
     {
-        (int first, int past) = SpillRun.Of(part, _bits);
-        _setAccount = new TableArrays(_memory!) { Exact = true, Step = step };
+        (int first, int past) = span.Sections;
+        _setAccount = new TableArrays(_memory!) { Exact = true, Step = step, Overdraws = overdraws };
         GroupKeys set = _partition!.Keys!.ForSpill(_setAccount);
         _set = set;
-        for (int r = 0; r < _runs.Length; r++)
+        SpillRun[] runs = _runs!;
+        for (int r = 0; r < runs.Length; r++)
         {
             if (r == 1)
             {
@@ -856,7 +877,7 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
             }
 
             // As many of the run's sections at a time as a read of _readBytes takes, one at least.
-            SpillRun run = _runs[r];
+            SpillRun run = runs[r];
             int section = first;
             while (section < past)
             {
@@ -877,7 +898,7 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
             }
         }
 
-        if (_runs.Length == 1)
+        if (runs.Length == 1)
         {
             _next = set.Count;
         }
