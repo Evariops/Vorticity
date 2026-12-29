@@ -8,6 +8,7 @@ using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.Compute;
 using Vorticity.Expressions;
+using Vorticity.Layouts;
 using Vorticity.Scanning;
 using Vorticity.Types;
 using Xunit;
@@ -142,7 +143,9 @@ public sealed class FilterOwnPassTests
     public async Task ASplitDeliveredWholeDecodesNothingMoreWhereTheFilterKeepsNothing(string filter, bool decodesColumn, int degree)
     {
         Decoders.EnsureRegistered();
-        string path = Write();
+
+        // A chunk a split: lanes that reach one chunk at once decode it once each.
+        string path = Write(chunkRows: 8_192);
         try
         {
             ScanCounters metrics = new ScanCounters();
@@ -402,7 +405,7 @@ public sealed class FilterOwnPassTests
         return (values, metrics.ValuesDecoded);
     }
 
-    private static string Write()
+    private static string Write(int chunkRows = Rows)
     {
         DTypeArena types = new DTypeArena();
         CanonicalArena arena = new CanonicalArena();
@@ -424,16 +427,18 @@ public sealed class FilterOwnPassTests
 
         string path = System.IO.Path.Combine(
             System.IO.Path.GetTempPath(), $"vorticity-ownpass-{Guid.NewGuid():N}.vortex");
-        WriteAsync(path, schema, arena, arena.AddStruct(schema, Rows, Validity.NonNullable, columns)).GetAwaiter().GetResult();
+        WriteAsync(path, schema, arena, arena.AddStruct(schema, Rows, Validity.NonNullable, columns), chunkRows).GetAwaiter().GetResult();
         return path;
     }
 
-    private static async Task WriteAsync(string path, DType schema, CanonicalArena arena, int root)
+    private static async Task WriteAsync(string path, DType schema, CanonicalArena arena, int root, int chunkRows)
     {
         await using VortexFileWriter writer = VortexFileWriter.Create(path, schema, new VortexWriteOptions());
-        using (RecordBatch batch = new RecordBatch(arena, root, 0))
+        for (int start = 0; start < Rows; start += chunkRows)
         {
+            using RecordBatch batch = new RecordBatch(arena, CanonicalSlice.Slice(arena, root, start, chunkRows), 0);
             await writer.WriteAsync(batch, CancellationToken.None);
+            await writer.FlushAsync(CancellationToken.None);
         }
 
         await writer.CompleteAsync(CancellationToken.None);
