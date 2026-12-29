@@ -45,11 +45,12 @@ public sealed class LanesTests
     }
 
     /// <summary>An item that throws fails the piece with its error, and every lane its helpers took comes back.</summary>
+    /// <remarks>A second's worth of items: an exception took longer to be caught than a thousand of them did to run.</remarks>
     [Fact]
     public async Task AnItemThatThrowsFailsThePieceAndGivesTheLanesBack()
     {
         LaneBudget budget = new LaneBudget(4);
-        int[] runs = new int[1_000];
+        int[] runs = new int[1_000_000];
         InvalidOperationException thrown = await Assert.ThrowsAsync<InvalidOperationException>(async () => await Lanes.ForAsync(
             budget,
             runs.Length,
