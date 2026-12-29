@@ -39,8 +39,10 @@ public sealed partial class RecordTakeTests
                 places.Select(p => rows[p]).Where(r => r.Level > 20_000),
                 await file.Scan<Reading>().Rows(places).Where(r => r.Level > 20_000).ToRecordsAsync(Ct).ToListAsync(Ct));
 
-            // Every row, a dictionary's texts copied from its codes.
-            Assert.Equal(rows, await file.Scan<Reading>().ToRecordsAsync(Ct).ToListAsync(Ct));
+            // Every row, a dictionary's texts copied from its codes, made once for all the rows of a batch.
+            List<Reading> all = await file.Scan<Reading>().ToRecordsAsync(Ct).ToListAsync(Ct);
+            Assert.Equal(rows, all);
+            Assert.Same(all[10].City, all[10 + (60 * 20)].City);
         }
         finally
         {

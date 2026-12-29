@@ -361,10 +361,15 @@ public sealed partial class Scan<TRecord>
         {
             await foreach (RecordBatch batch in TracedAsync(_source.Rows.BatchesAsync(spec, _counters)).WithCancellation(cancellationToken).ConfigureAwait(false))
             {
-                int count = SelectedRecords.Fill(batch, binding, ref rows, projected: true, scratch);
-                for (int i = 0; i < count; i++)
+                (int root, int count) = SelectedRecords.Gather(batch);
+                for (int start = 0; start < count; start += SelectedRecords.Window)
                 {
-                    yield return rows[i];
+                    int window = Math.Min(SelectedRecords.Window, count - start);
+                    SelectedRecords.Fill(batch, root, start, window, binding, ref rows, projected: true, scratch);
+                    for (int i = 0; i < window; i++)
+                    {
+                        yield return rows[i];
+                    }
                 }
             }
         }
