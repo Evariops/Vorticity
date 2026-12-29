@@ -567,7 +567,7 @@ internal sealed partial class GroupCore
                 }
 
                 step.Refused(held, refused);
-                if (!Halves(part, groups, held))
+                if (!Halves(part, groups, held + account.Refused))
                 {
                     past = !await step.HoldAsync(step.Asked, cancellationToken).ConfigureAwait(false);
                 }
@@ -589,8 +589,8 @@ internal sealed partial class GroupCore
     private long _broughtBack;
 
     /// <summary>
-    /// Whether a part, or its share, whose <paramref name="groups"/> held <paramref name="held"/> bytes is brought back in halves once
-    /// refused more: not a page's, numbered whole; not one group's; nor one a sixteenth of the budget holds.
+    /// Whether a part, or its share, whose <paramref name="groups"/> held <paramref name="held"/> bytes, the block they were refused
+    /// among them, is brought back in halves: not a page's, numbered whole; not one group's; nor one a sixteenth of the budget holds.
     /// </summary>
     private bool Halves(CorePart part, int groups, long held) => !Paged && groups > 1 && part.Shared < MostShared && held > _memory!.Ceiling / 16;
 

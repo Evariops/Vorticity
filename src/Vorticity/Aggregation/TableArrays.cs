@@ -512,6 +512,7 @@ internal sealed class TableArrays
         {
             if (!overdraw && !Overdraws && Pressure is not { Owed: true })
             {
+                Refused = bytes;
                 throw memory.Exceeded("group by", -1, bytes);
             }
 
@@ -610,6 +611,12 @@ internal sealed class TableArrays
         }
     }
 
+    /// <summary>
+    /// The block the account was refused, 0 for none: with it, its tables weigh what they would have a moment later, which says
+    /// whether they are small. A table that doubles asks for twice what it holds.
+    /// </summary>
+    internal long Refused { get; private set; }
+
     /// <summary>The bytes of a block a lane's account hands out, reserved from what it holds ahead, or else <see cref="_ahead"/> more.</summary>
     private void Reserve(QueryMemory memory, long bytes)
     {
@@ -625,6 +632,7 @@ internal sealed class TableArrays
                 {
                     if (!Overdraws)
                     {
+                        Refused = more;
                         throw memory.Exceeded("group by", -1, more);
                     }
 
