@@ -60,6 +60,48 @@ public sealed partial class StreamingGroupTests
     }
 
     /// <summary>
+    /// One value of the sorted key open over more groups than a batch makes, between smaller ones and after rows of none:
+    /// its groups stay open until it ends, and go out together, before those of the next value.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task AValueOfManyBatchesOfGroupsGoesOutInItsPlace(int degree)
+    {
+        string directory = Path.Combine(AppContext.BaseDirectory, "streaming-groups");
+        Directory.CreateDirectory(directory);
+        string path = Path.Combine(directory, $"wide-{Environment.ProcessId}-{Guid.NewGuid():N}.vortex");
+        Edge[] rows = new Edge[Rows];
+        for (int row = 0; row < Rows; row++)
+        {
+            int? key = row < Nulls ? null : row < 5_000 ? row / 50 : row < Rows - 5_000 ? 100 : 101 + ((row - (Rows - 5_000)) / 50);
+            rows[row] = new Edge(key, "", row * 48_271L % Rows, 0, 0);
+        }
+
+        try
+        {
+            await using (VortexFileWriter writer = VortexSession.Default.CreateWriter<Edge>(path))
+            {
+                await writer.WriteAsync<Edge>(rows, Ct);
+                await writer.CompleteAsync(Ct);
+            }
+
+            await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = degree);
+            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+            Vorticity.Aggregation query = file.Scan<Edge>().GroupBy(r => (r.Key, r.Value))
+                .OrderBy(g => g.Key.Key).ThenBy(g => g.Key.Value).Take(Rows / 2).Select(g => (g.Key.Key, g.Key.Value));
+            Assert.Equal(0, StreamingGroupBatches.Streaming((AggregationQuery)query.Query));
+            Assert.Equal(
+                rows.OrderBy(r => r.Key ?? int.MaxValue).ThenBy(r => r.Value).Take(Rows / 2).Select(r => new EdgeValue(r.Key, r.Value)),
+                await ListAsync(query.As<EdgeValue>()));
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
+    /// <summary>
     /// The groups of rows read a range a lane, against the same rows read by one: a key that changes where a range ends and
     /// one that runs on past it, a number with nulls and a text, every row or a few of them, a range then holding fewer
     /// groups than are open before it, or none.
@@ -381,6 +423,9 @@ public sealed partial class StreamingGroupTests
 
     [VortexRecord]
     public partial record struct Edge(int? Key, string Text, long Value, double Price, int Turn);
+
+    [VortexRecord]
+    public partial record struct EdgeValue(int? Key, long Value);
 
     [VortexRecord]
     public partial record struct EdgeNumbers(int? Key, long Count, long Sum, double Prices, long First, long Last, long Distinct);
