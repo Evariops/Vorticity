@@ -364,7 +364,7 @@ internal static class DatasetRowChanges
         try
         {
             opener?.Plan(order);
-            int most = Math.Min(Math.Max(1, dataset.Session.Options.MaxDegreeOfParallelism), read.Count);
+            int most = Math.Min(dataset.Session.Degree, read.Count);
             int admitted = 1;
             while (admitted < most && memory.TryGrow(perLane))
             {

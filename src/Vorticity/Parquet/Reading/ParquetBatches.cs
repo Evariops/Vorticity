@@ -275,7 +275,7 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>, IFilteredB
 
         // A scan given lanes decompresses each column's next pages on them while the pages before are
         // read: as many at once as its degree, shared by the columns.
-        int degree = spec.Options.DegreeOfParallelism > 0 ? spec.Options.DegreeOfParallelism : file.Session.Options.MaxDegreeOfParallelism;
+        int degree = file.Session.DegreeOf(spec.Options.DegreeOfParallelism);
         _crew = degree > 1 ? new LaneCrew(file.Session.Lanes, degree - 1) : null;
         PageLanes? lanes = _crew is { } crew ? new PageLanes(degree, crew) : null;
         _lanes = lanes;

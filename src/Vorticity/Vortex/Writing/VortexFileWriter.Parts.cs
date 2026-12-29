@@ -51,7 +51,7 @@ public sealed partial class VortexFileWriter
         SemaphoreSlim slots;
         lock (_partsGate)
         {
-            slots = _partSlots ??= new SemaphoreSlim(Math.Max(2, 2 * Session.Options.MaxDegreeOfParallelism));
+            slots = _partSlots ??= new SemaphoreSlim(Math.Max(2, 2 * Session.Degree));
             _partTurn ??= new SemaphoreSlim(1, 1);
         }
 
@@ -96,7 +96,7 @@ public sealed partial class VortexFileWriter
         where TRecord : IVortexRecord<TRecord>
     {
         ThrowIfDone();
-        int degree = Math.Clamp(_lanes, 1, Math.Max(1, Session.Options.MaxDegreeOfParallelism));
+        int degree = Math.Clamp(_lanes, 1, Session.Degree);
         int block = _blockRows > 0 ? _blockRows : VortexWriteOptions.Default.BlockRows;
 
         // Whole blocks a part, and two parts a lane at most, the parts a writer holds open at once: a share rounded down left

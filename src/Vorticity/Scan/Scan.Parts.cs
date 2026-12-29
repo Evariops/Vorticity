@@ -76,7 +76,7 @@ public sealed partial class Scan<TRecord>
             ? await SplitAsync(FoldParts, cancellationToken).ConfigureAwait(false)
             : [this];
         TState[] states = new TState[parts.Count];
-        int degree = Math.Max(1, _options.DegreeOfParallelism > 0 ? _options.DegreeOfParallelism : _source.Session.Options.MaxDegreeOfParallelism);
+        int degree = _source.Session.DegreeOf(_options.DegreeOfParallelism);
         if (parts.Count == 1 || degree == 1)
         {
             for (int i = 0; i < parts.Count; i++)

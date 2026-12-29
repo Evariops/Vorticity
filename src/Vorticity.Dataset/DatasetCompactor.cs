@@ -2416,7 +2416,7 @@ internal static partial class DatasetCompactor
             perLane = Math.Max(perLane, Window(dataset, schema, input.Entry, censusRows) + File.VortexReadOptions.DefaultVariantSliceBytes);
         }
 
-        int most = Math.Min(Math.Max(1, dataset.Session.Options.MaxDegreeOfParallelism), parts.Count);
+        int most = Math.Min(dataset.Session.Degree, parts.Count);
         int admitted = (int)Math.Clamp(memory.Room / perLane, 1, most);
 
         // The job's own lane, and beside it the lanes of the session's that are free now (LaneBudget), as many as the room

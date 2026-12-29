@@ -186,7 +186,7 @@ internal sealed class UnionScanSource : ScanSource, IRowsCapability, IStatistics
     {
         bool ahead = ReadsRoundTrips && (spec.Filter is not null || spec.Take is not null)
             && spec is { ReadAhead: null, Handover: null, Answering: null, Options.Prefetch: > 0 };
-        int degree = spec.Options.DegreeOfParallelism > 0 ? spec.Options.DegreeOfParallelism : Session.Options.MaxDegreeOfParallelism;
+        int degree = Session.DegreeOf(spec.Options.DegreeOfParallelism);
         MembersInTurn members = new MembersInTurn(this, spec, metrics, ahead ? degree - 1 : 0, cancellationToken);
         await using (members.ConfigureAwait(false))
         {

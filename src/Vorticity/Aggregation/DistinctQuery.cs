@@ -580,7 +580,7 @@ internal sealed class DistinctBatches : ResultBatches
     }
 
     private static int Degree(ScanSource source, ScanSpec spec) =>
-        spec.Options.DegreeOfParallelism > 0 ? spec.Options.DegreeOfParallelism : source.Session.Options.MaxDegreeOfParallelism;
+        source.Session.DegreeOf(spec.Options.DegreeOfParallelism);
 
     /// <summary>
     /// The first rows read: the rest goes to lanes with an index each when the values met say that they spare this thread

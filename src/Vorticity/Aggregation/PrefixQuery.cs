@@ -601,7 +601,7 @@ internal sealed class PrefixQuery : ResultQuery
     }
 
     private int Degree(ScanSpec spec) =>
-        spec.Options.DegreeOfParallelism > 0 ? spec.Options.DegreeOfParallelism : _host.Source.Session.Options.MaxDegreeOfParallelism;
+        _host.Source.Session.DegreeOf(spec.Options.DegreeOfParallelism);
 
     /// <summary>
     /// The table of every part's rows: the parts folded side by side on the session's lanes, a table a lane, the tables

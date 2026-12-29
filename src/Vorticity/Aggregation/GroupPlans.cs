@@ -23,7 +23,7 @@ internal static class GroupPlans
         int streaming = plan.HoldsGroups ? -1 : StreamingGroupBatches.Streaming(query);
         (GroupOrdering order, long? kept) = Ordering(query, streaming);
         ScanSpec spec = query.Host.Spec();
-        int degree = spec.Options.DegreeOfParallelism > 0 ? spec.Options.DegreeOfParallelism : source.Session.Options.MaxDegreeOfParallelism;
+        int degree = source.Session.DegreeOf(spec.Options.DegreeOfParallelism);
         (int capacity, int alpha) = streaming < 0 ? Core(plan, source, facts, degree) : (0, 0);
         return new GroupPlan(
             components.MoveToImmutable(),

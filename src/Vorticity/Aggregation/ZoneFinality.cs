@@ -84,7 +84,7 @@ internal sealed class ZoneFinality
     private static int Degree(AggregationQuery query)
     {
         int degree = query.Host.Spec().Options.DegreeOfParallelism;
-        return degree > 0 ? degree : query.Host.Source.Session.Options.MaxDegreeOfParallelism;
+        return query.Host.Source.Session.DegreeOf(degree);
     }
 
     /// <summary>Whether the query's budget is short of what a blocking pass's tables may hold: <see cref="BlockingRowBytes"/> a row of the source.</summary>

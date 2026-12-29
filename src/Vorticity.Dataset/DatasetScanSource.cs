@@ -217,7 +217,7 @@ internal sealed partial class DatasetScanSource
 
         List<PlannedOpen> planned = [];
         HashSet<string> seen = new HashSet<string>(System.StringComparer.Ordinal);
-        int lanes = System.Math.Clamp(Session.Options.MaxDegreeOfParallelism, 1, System.Math.Max(order.Count, 1));
+        int lanes = System.Math.Clamp(Session.Degree, 1, System.Math.Max(order.Count, 1));
         List<PositionedObject>[] together = new List<PositionedObject>[lanes];
         for (int from = 0; from < order.Count; from += lanes)
         {

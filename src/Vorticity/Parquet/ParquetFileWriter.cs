@@ -149,7 +149,7 @@ public sealed class ParquetFileWriter : IAsyncDisposable
         _sink = sink;
         _filePipe = filePipe;
         _callerPipe = callerPipe;
-        _lanes = options.DegreeOfParallelism > 0 ? options.DegreeOfParallelism : session.Options.MaxDegreeOfParallelism;
+        _lanes = session.DegreeOf(options.DegreeOfParallelism);
 
         _columns = new ColumnChunkWriter[map.Columns.Length];
 

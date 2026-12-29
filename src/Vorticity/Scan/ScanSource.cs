@@ -465,7 +465,7 @@ internal sealed class FileScanSource : ScanSource, IRowsCapability, IStatisticsC
         }
 
         builder.WithPruning(options.UseStatistics).WithIndexes(options.UseIndexes);
-        int degree = options.DegreeOfParallelism > 0 ? options.DegreeOfParallelism : Session.Options.MaxDegreeOfParallelism;
+        int degree = Session.DegreeOf(options.DegreeOfParallelism);
         builder.WithDegreeOfParallelism(Math.Max(degree, 1));
         builder.WithPrefetch(options.Prefetch).WithCompaction(options.Compact).WithEncodings(spec.KeepEncodings, spec.SinkDecodes);
         if (spec.ReadAhead is > 0 and int ahead)

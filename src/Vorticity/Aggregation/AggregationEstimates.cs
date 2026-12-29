@@ -329,7 +329,7 @@ internal sealed class EstimateRun
     private async Task ReadAsync(List<(int Stratum, RowRange Range, int Ranges)> drawn, bool exact, CancellationToken cancellationToken)
     {
         ScanSource source = _question.Host.Source;
-        int degree = Math.Max(1, source.Session.Options.MaxDegreeOfParallelism);
+        int degree = source.Session.Degree;
         int most = source.Cost?.ReadsRoundTrips == true ? Math.Max(degree, RoundTripRanges) : degree;
         if (exact)
         {

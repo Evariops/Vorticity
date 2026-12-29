@@ -572,7 +572,7 @@ internal sealed class StreamingGroupBatches : ResultBatches
         }
 
         _outcome = new AggregationOutcome(plan, _partition.Slots, _partition.Keys, default) { Memory = _memory };
-        int degree = pass.Options.DegreeOfParallelism > 0 ? pass.Options.DegreeOfParallelism : host.Source.Session.Options.MaxDegreeOfParallelism;
+        int degree = host.Source.Session.DegreeOf(pass.Options.DegreeOfParallelism);
         RowRange[]? ranges = descending ? null : AggregationEngine.StreamingRanges(host.Source, pass, degree);
 
         // On the one lane a budget may admit, the rows stream through one partition, which lets each group

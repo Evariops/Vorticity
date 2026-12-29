@@ -1723,7 +1723,7 @@ internal sealed partial class DatasetScanBuilder
     }
 
     /// <summary>The scan's degree of parallelism: its options' when they set one, the session's otherwise.</summary>
-    private int ScanDegree => _options.DegreeOfParallelism > 0 ? _options.DegreeOfParallelism : _dataset.Session.Options.MaxDegreeOfParallelism;
+    private int ScanDegree => _dataset.Session.DegreeOf(_options.DegreeOfParallelism);
 
     /// <summary>
     /// Whether objects are answered side by side, a lane each (<see cref="FanOutAsync"/>): an object's scan then runs on its

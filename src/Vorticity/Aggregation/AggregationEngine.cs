@@ -6385,7 +6385,7 @@ internal static class AggregationEngine
 
     /// <summary>The lanes a pass may take: the scan's own degree, or its session's.</summary>
     private static int Degree(ScanSource source, ScanSpec spec) =>
-        spec.Options.DegreeOfParallelism > 0 ? spec.Options.DegreeOfParallelism : source.Session.Options.MaxDegreeOfParallelism;
+        source.Session.DegreeOf(spec.Options.DegreeOfParallelism);
 
     /// <summary>
     /// The ranges of rows a queue hands its lanes, the largest first: a quarter of a lane's share of

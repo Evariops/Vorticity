@@ -39,7 +39,7 @@ internal sealed partial class ParquetScanSource
         }
 
         using QueryMemory.Lease lease = QueryMemory.For(spec, Session);
-        int degree = Math.Max(1, spec.Options.DegreeOfParallelism > 0 ? spec.Options.DegreeOfParallelism : Session.Options.MaxDegreeOfParallelism);
+        int degree = Session.DegreeOf(spec.Options.DegreeOfParallelism);
 
         // One column a piece: the lanes are the pieces', none its pages'.
         spec = spec.Under(lease.Memory) with { Options = spec.Options with { DegreeOfParallelism = 1 } };

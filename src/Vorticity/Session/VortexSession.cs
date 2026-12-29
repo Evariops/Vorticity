@@ -390,6 +390,12 @@ public sealed class VortexSession : IAsyncDisposable
     /// </remarks>
     internal Execution.LaneBudget Lanes { get; }
 
+    /// <summary>The degree its scans, its writers and its jobs start with, unless one of them says its own (<see cref="DegreeOf"/>): its lanes.</summary>
+    internal int Degree => Lanes.Lanes;
+
+    /// <summary>The degree of a piece of work whose options ask for <paramref name="asked"/>, where 0 takes the session's.</summary>
+    internal int DegreeOf(int asked) => asked > 0 ? asked : Degree;
+
     /// <summary>The files kept mapped once closed, or null when the session keeps none.</summary>
     internal MappedFileCache? Mappings { get; }
 

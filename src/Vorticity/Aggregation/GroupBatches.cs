@@ -806,7 +806,7 @@ internal static class GroupSelection
         AggregationQuery query, AggregationOutcome outcome, ScanSpec spec, CancellationToken cancellationToken, bool windowed = true, int? until = null, bool late = false)
     {
         int operators = until ?? query.Operators.Length;
-        int degree = spec.Options.DegreeOfParallelism > 0 ? spec.Options.DegreeOfParallelism : query.Session.Options.MaxDegreeOfParallelism;
+        int degree = query.Session.DegreeOf(spec.Options.DegreeOfParallelism);
         (Block<int> groups, int count) = (outcome.Order, outcome.Count);
         int done = 0;
 

@@ -397,7 +397,7 @@ internal static partial class DatasetCompactor
     /// budget holds of them.
     /// </summary>
     private static int CensusRows(VortexDataset dataset, CompactionJob job) =>
-        InputBatchRows(1, BatchesHeld * RowBytesOf(dataset), JobBudget(dataset) / Math.Max(1, dataset.Session.Options.MaxDegreeOfParallelism));
+        InputBatchRows(1, BatchesHeld * RowBytesOf(dataset), JobBudget(dataset) / dataset.Session.Degree);
 
     /// <summary>
     /// The bytes of the jobs' memory budget of the handle's session: what the jobs may hold together, which a job's blocks

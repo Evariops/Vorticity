@@ -428,7 +428,7 @@ internal sealed class ExternalSort : IAsyncDisposable
 
         _scratch += budget is null ? 0 : reserved;
         _rowBytes = Math.Max(_rowBytes, (store.CommittedBytes / rows) + 1);
-        int parts = Math.Clamp(rows / LeastPartRows, 1, _session.Options.MaxDegreeOfParallelism);
+        int parts = Math.Clamp(rows / LeastPartRows, 1, _session.Degree);
         int run = _runs.Count;
         for (int p = 0; p < parts; p++)
         {
