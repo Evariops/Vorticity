@@ -66,7 +66,7 @@ internal abstract class MemoryKeySource : KeySource
                 CanonicalArena arena = batch.Arena;
                 int rows = batch.RowCount;
                 int node = ComparisonKernels.Unwrap(arena, FilterEvaluator.Resolve(arena, batch.RootIndex, column, rows));
-                await source.TakeAsync(source.GrowthFor(arena, node, rows), cancellationToken).ConfigureAwait(false);
+                await source.TakeAsync(source.GrowthFor(arena, node, rows), "keys of a result", cancellationToken).ConfigureAwait(false);
                 source.Add(arena, node, rows, batch.StartRow);
             }
         }
@@ -77,25 +77,16 @@ internal abstract class MemoryKeySource : KeySource
 
         if (!source.InOrder())
         {
-            await source.TakeAsync(source.OrderBytes, cancellationToken).ConfigureAwait(false);
+            await source.TakeAsync(source.OrderBytes, "order of a result's keys", cancellationToken).ConfigureAwait(false);
             source.Sort();
         }
 
         return source;
     }
 
-    /// <summary>
-    /// Reserves <paramref name="bytes"/> more for the entries, in turn when the budget has no room for them, and past its
-    /// ceiling once nothing else goes on: a cursor walks its keys either way, and holds them all.
-    /// </summary>
-    private async ValueTask TakeAsync(long bytes, CancellationToken cancellationToken)
-    {
-        if (bytes > 0 && _memory is { } memory)
-        {
-            await memory.TakeInTurnAsync(bytes, cancellationToken).ConfigureAwait(false);
-            memory.Measure(bytes);
-        }
-    }
+    /// <summary>Reserves <paramref name="bytes"/> more for the entries, which the source holds to its end (<see cref="QueryMemory.HoldInTurnAsync"/>).</summary>
+    private ValueTask TakeAsync(long bytes, string what, CancellationToken cancellationToken) =>
+        bytes > 0 && _memory is { } memory ? memory.HoldInTurnAsync(bytes, what, cancellationToken) : ValueTask.CompletedTask;
 
     internal sealed override ValueTask<bool> SeekAsync(FilterLiteral key, SeekMode op, CancellationToken cancellationToken)
     {

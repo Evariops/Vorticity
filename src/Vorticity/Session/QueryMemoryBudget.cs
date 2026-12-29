@@ -1267,6 +1267,20 @@ public sealed class QueryMemoryBudget
         return true;
     }
 
+    /// <summary>Whether a question that holds <paramref name="bytes"/> in all fits by itself under the ceilings its host set, whatever the others hold.</summary>
+    internal bool Fits(long bytes)
+    {
+        for (QueryMemoryBudget budget = this; budget._process is { } process; budget = process)
+        {
+            if (bytes > budget.OwnCeiling)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     /// <summary>What the process's ceiling may be passed by (<see cref="Force"/>).</summary>
     private long PastBy(bool first) => Ceiling / (first ? 16 : 32);
 
