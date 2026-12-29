@@ -64,11 +64,27 @@ internal sealed partial class GroupCore
     /// </summary>
     internal bool CanSpill => Spills && Array.Exists(_parts, static part => HeldBy(part) > 0);
 
+    /// <summary>What the parts hold, their groups and their entries pending, at the bytes of a group each.</summary>
+    internal long HeldBytes
+    {
+        get
+        {
+            long held = 0;
+            foreach (CorePart part in _parts)
+            {
+                held += HeldBy(part);
+            }
+
+            return held * _groupBytes;
+        }
+    }
+
     /// <summary>
     /// The parts that hold the most, their groups and their entries pending, written to the scratch, their
     /// sub-tables and batches given back, one after the other, until the query holds no more than
-    /// <see cref="QueryMemory.SpillsDownTo"/>, or every part once with <paramref name="whole"/>, for an older question that needs
-    /// their room: the lanes' deposits go on into the parts, empty again. One spill at a time.
+    /// <see cref="QueryMemory.SpillsDownTo"/>, or every part once with <paramref name="whole"/>: for an older question that needs
+    /// their room, or a budget that others fill, which one part after the other left short each time. The lanes' deposits go on
+    /// into the parts, empty again. One spill at a time.
     /// </summary>
     /// <param name="step">The lane that spills, behind another's spill meanwhile.</param>
     /// <param name="cancellationToken">Stops the spill.</param>

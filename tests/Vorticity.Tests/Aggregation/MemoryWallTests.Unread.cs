@@ -131,6 +131,33 @@ public sealed partial class MemoryWallTests
         Assert.Equal(0, budget.ReservedBytes);
     }
 
+    /// <summary>
+    /// A budget held whole by what gives nothing back: a question goes on past it by a little, and writes its groups to the
+    /// scratch once they weigh something. Written as each part of a batch was refused, 64 rows at a time, they take 20 s.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task ABudgetOthersHoldWholeDoesNotCutAQuestionToPieces(int degree)
+    {
+        QueryMemoryBudget budget = new QueryMemoryBudget(Budget);
+        await using VortexSession session = Session(budget, degree);
+        await using VortexFile file = await session.OpenAsync(files.FewPath, cancellationToken: Ct);
+        using QueryMemory holder = new QueryMemory(budget);
+        Assert.True(holder.TryGrow(Budget));
+        Vorticity.Aggregation numbers = file.Scan<Row>().GroupBy(r => r.Number).Select(g => (g.Key, g.Count(), g.Sum(r => r.Bytes)));
+        Assert.Equal(file.RowCount, await numbers.As<ByNumber>().ToRecordsAsync(Ct).Select(static row => row.Count).SumAsync(Ct));
+        Vorticity.Aggregation texts = file.Scan<Row>().GroupBy(r => r.Text).Select(g => (g.Key, g.Count()));
+        Assert.Equal(file.RowCount, await texts.As<ByText>().ToRecordsAsync(Ct).Select(static row => row.Count).SumAsync(Ct));
+
+        // The core's parts, and the lanes' tables: ten times 256 runs, and 26.
+        long parts = numbers.Plan.LastRun!.Core!.SpilledRuns;
+        Assert.True(parts < 10_000, $"{parts:N0} runs of the core's parts");
+        int tables = texts.Plan.LastRun!.SpilledRuns;
+        Assert.True(tables < 200, $"{tables:N0} runs of the lanes' tables");
+        Assert.True(budget.PeakBytes <= Budget + (2 * Floor(degree)), $"{(budget.PeakBytes - Budget) >> 10} KiB past the budget");
+    }
+
     /// <summary>A reader that leaves while its question goes on without it: the question stops, and nothing is left of it, in memory or on the scratch.</summary>
     [Theory]
     [InlineData(1)]

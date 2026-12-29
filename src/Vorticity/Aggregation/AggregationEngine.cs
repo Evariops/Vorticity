@@ -2163,9 +2163,29 @@ internal sealed class AggregationPartition
     internal bool Behind => Core is { Starved: true } || Emitter is { Overflowing: true };
 
     /// <summary>
+    /// The most bytes of a question's groups that go on past a budget others fill rather than to the scratch, a sixteenth of the
+    /// budget when that is less.
+    /// </summary>
+    private const long MostKeptPast = 1L << 20;
+
+    /// <summary>
+    /// Whether the groups the lane can write to the scratch, the core's, or its table's, weigh too little to be worth a run: the
+    /// lanes' together a sixteenth of the budget at most.
+    /// </summary>
+    private bool WeighsLittle
+    {
+        get
+        {
+            long least = Math.Min(Memory!.Ceiling / 16, MostKeptPast);
+            return _core is { } lane ? lane.Core.HeldBytes < least : (_arrays?.Out ?? 0) < least / Math.Max(1, Pressure?.Running ?? Lanes);
+        }
+    }
+
+    /// <summary>
     /// Holds what <paramref name="rows"/> rows may take (<see cref="MostFor"/>), in the budget's line. The groups the lane can
     /// write to the scratch meanwhile, its table or the core's, go there when an older question needs their room, and when
-    /// nothing else goes on that would make the lane's.
+    /// nothing else goes on that would make the lane's: once they weigh a sixteenth of the budget, and all of them. Written
+    /// at each refusal, under a budget others hold whole, the groups of a million rows go there 64 rows at a time, in 20 s.
     /// </summary>
     private async ValueTask HoldAsync(int rows, CancellationToken cancellationToken)
     {
@@ -2177,6 +2197,11 @@ internal sealed class AggregationPartition
             if (await step.RoomAsync(MostFor(rows), cancellationToken, gives: true).ConfigureAwait(false))
             {
                 return;
+            }
+
+            if (!step.ToldToGive && WeighsLittle)
+            {
+                break;
             }
 
             gave = await GiveAsync(step, cancellationToken).ConfigureAwait(false);
@@ -2248,7 +2273,7 @@ internal sealed class AggregationPartition
                 lane.GiveBatches();
             }
 
-            await lane.Core.SpillAsync(step, cancellationToken, whole: step.ToldToGive).ConfigureAwait(false);
+            await lane.Core.SpillAsync(step, cancellationToken, whole: step.ToldToGive || Memory!.Held <= Memory.SpillsDownTo).ConfigureAwait(false);
             lane.Core.LetIdleSlabs();
             return true;
         }
@@ -2867,10 +2892,16 @@ internal sealed class AggregationPartition
     /// grows one, that the budget would not grant. The lanes grow together, and each one's doubling past
     /// the budget would come at once. A lane whose table spills empties it into its scratch a page at a
     /// time instead, and asks only when its next batch may make its table grow: a table at its size for
-    /// good would otherwise go to the scratch under a budget that holds it twice.
+    /// good would otherwise go to the scratch under a budget that holds it twice. Never a table that weighs little
+    /// (<see cref="WeighsLittle"/>), under a budget others fill.
     /// </summary>
     private bool MemoryPressed()
     {
+        if (_spilling && Memory is not null && WeighsLittle)
+        {
+            return false;
+        }
+
         if (_arrays is { Overdrawn: true })
         {
             return true;
