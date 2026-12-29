@@ -41,7 +41,8 @@ internal sealed class QueryMemory : IDisposable
     {
     }
 
-    private QueryMemory(QueryMemoryBudget budget, long began)
+    /// <summary>The memory of work that <paramref name="began"/> before it (<see cref="QueryMemoryBudget.Begins"/>), whose place in the line it keeps.</summary>
+    internal QueryMemory(QueryMemoryBudget budget, long began)
     {
         _budget = budget;
         Began = began;

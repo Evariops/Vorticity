@@ -136,6 +136,9 @@ internal sealed class MemoryReserve
         }
     }
 
+    /// <summary>Takes over <paramref name="bytes"/> its budget reserved already: a turn granted in the budget's line.</summary>
+    internal void Adopt(long bytes) => Reserved(bytes);
+
     private void Reserved(long bytes)
     {
         Interlocked.Add(ref _pending, bytes);

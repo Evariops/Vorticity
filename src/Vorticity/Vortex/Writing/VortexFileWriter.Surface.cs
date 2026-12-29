@@ -375,7 +375,11 @@ public sealed partial class VortexFileWriter
     /// <summary>Seals every whole block accepted so far into a chunk and hands the encoded bytes to the sink.</summary>
     /// <param name="cancellationToken">Cancels the writes.</param>
     /// <returns>A task that completes when the sink has accepted the bytes.</returns>
-    /// <remarks>The only call that does I/O before <see cref="CompleteAsync"/>; a partial block stays pending.</remarks>
+    /// <remarks>
+    /// The only call that does I/O before <see cref="CompleteAsync"/> while the session's jobs' memory has room
+    /// (<see cref="VortexSessionOptions.JobMemoryBudget"/>): short of it, a writer over a path writes its chunks to its file by
+    /// itself. A partial block stays pending.
+    /// </remarks>
     public async ValueTask FlushAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfDone();
@@ -675,6 +679,11 @@ public sealed partial class VortexFileWriter
         _uploadAbandoned = null;
 
         // Last: what the writer's blocks still hold goes back to its budget, and a block a caller returns later is ignored.
+        if (_own is not null)
+        {
+            Account.Reserve!.End();
+        }
+
         Account.Dispose();
     }
 
@@ -707,12 +716,19 @@ public sealed partial class VortexFileWriter
             // A writer that takes its rows a block at a time takes the builder's whole blocks, a chunk's worth at least, not
             // sealed: they go through its line as any caller's rows, several blocks at once.
             long chunk = ChunkRows(root);
-            return committed >= chunk
-                ? HandOffAsync((int)(_blocksExactly ? committed / _rowBlock * _rowBlock : committed / chunk * chunk), seal: !_blocksExactly, cancellationToken)
+            if (committed >= chunk)
+            {
+                return HandOffAsync((int)(_blocksExactly ? committed / _rowBlock * _rowBlock : committed / chunk * chunk), seal: !_blocksExactly, cancellationToken);
+            }
+
+            // Short of memory, whole blocks go as they come: the file is the same where its chunks are cut block by block. The
+            // rows past them stay where they lie: staged, they would be copied, and their block again for its chunk.
+            return committed >= _rowBlock && _own?.Lacks(root.CommittedBytes) == true
+                ? HandOffAsync(committed / _rowBlock * _rowBlock, seal: !_blocksExactly, cancellationToken)
                 : ValueTask.CompletedTask;
         }
 
-        return committed >= _rowBlock && root.CommittedBytes >= _blockBytes
+        return committed >= _rowBlock && (root.CommittedBytes >= _blockBytes || _own?.Lacks(root.CommittedBytes) == true)
             ? HandOffAsync(committed / _rowBlock * _rowBlock, seal: true, cancellationToken)
             : ValueTask.CompletedTask;
     }
@@ -727,6 +743,7 @@ public sealed partial class VortexFileWriter
     private async ValueTask HandOffAsync(int rows, bool seal, CancellationToken cancellationToken)
     {
         StructStore root = _root!;
+        long held = root.CommittedBytes;
         CanonicalArena arena = BuilderArena();
         try
         {
@@ -745,6 +762,11 @@ public sealed partial class VortexFileWriter
         }
 
         root.Discard(rows);
+        if (root.Rows == 0 && _own?.Lacks(held) == true)
+        {
+            // The builder's buffers with its rows: its next ones grow others, as long as they are.
+            root.Release();
+        }
     }
 
     /// <summary>

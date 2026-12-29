@@ -41,7 +41,7 @@ A `VortexSession` holds what would otherwise be process-wide state, so a host de
 | `MappedFileCacheCount` | 64 | files opened from a path that stay mapped after they are closed, so the next open reuses the mapping |
 | `MapFiles` | true | whether a file opened from a path is mapped by its first scan. When false, it is read positionally, and a file truncated during a scan fails the read instead of the process. A 32-bit process always reads positionally |
 | `MemoryBudget` | the process's | the memory the session's queries share with every session given the same `QueryMemoryBudget`: their group tables, their merges and the batches of their results until they are delivered. Past it, a group by, by prefixes too, or a sort spills to `ScratchDirectory` and waits its turn for the memory the others hold, the question that began first served first; a result whose reader has stopped reading goes to `ScratchDirectory` too, and is read back from it when the reader goes on; once nothing else goes on, it goes past the budget, within the process's limit, rather than fail. What can neither spill nor wait fails with `VortexMemoryException` ([errors.md](errors.md)) |
-| `JobMemoryBudget` | the process's | the memory the session's writers and a dataset's jobs share with every session given the same `QueryMemoryBudget`: their builders, their pages and the bytes their pipes hold. Past it, a write fails with `VortexMemoryException` rather than the process being killed |
+| `JobMemoryBudget` | the process's | the memory the session's writers and a dataset's jobs share with every session given the same `QueryMemoryBudget`: their builders, their pages and the bytes their pipes hold. Without room under it, a writer writes what it holds, then waits ([below](#the-memory-a-writer-holds)) |
 | `ScratchDirectory` | the system's temporary directory, or the user's cache when that lies in memory | where a group by writes what its memory budget cannot hold, and where a sort and a writer write their runs. A file system in memory is refused: where `/tmp` is one, as on Ubuntu 26.04, the default is `$XDG_CACHE_HOME/vorticity`, or `~/.cache/vorticity`, which the `Vorticity` event source says once |
 | `ScratchBudget` | none, a tenth of the directory's free space is kept free | the scratch space the session's queries share with every session given the same `ScratchBudget`. Past it, `VortexMemoryException`, and no file is left behind |
 | `Extensions` | empty | extension types the session reads beyond the editions |
@@ -89,6 +89,16 @@ await using VortexSession session = VortexSession.Create(o =>
 ```
 
 What the pool keeps parked between rents is counted in no budget: it is the process's, kept above its floors only for as long as rents take it, and read by the budgets with the rest of the process.
+
+## The memory a writer holds
+
+A writer holds the rows it was given and did not encode yet, and the chunks it encoded and did not write. With room under `JobMemoryBudget`, it keeps both until you flush, and its file is the same at every degree. Short of room, it makes some before it takes the next block, by what each step costs the file:
+
+1. its blocks in flight land, and the chunks encoded go to the file, when it writes one over a path: the bytes are the same. The writer never flushes a `PipeWriter` you gave it.
+2. it takes the builder's whole blocks as they come, rather than a chunk's worth of them, and ends the chunks it gathers: the file has more of them, each shorter. A Parquet writer ends its row group, and an append writes its largest partition's object.
+3. it waits for its turn among the questions and the writers under the same budget, then for memory to be given back. Once nothing else goes on that would give any back, it goes on past the budget by the block it writes, one writer at a time.
+
+A write never fails for want of memory: it takes longer. A million rows of 65 bytes given in calls of 10,000, never flushed, held 22 MiB whatever the budget. Under 8 MiB they hold 7 to 8.5 MiB, for the same bytes in the same 0.1 s; under 2 MiB, 2 MiB, in 0.14 s and a file 0.4 % longer. Under a budget that other work holds whole, the writer goes on past it with 2 to 4.5 MiB: the rows of a call in the builder's buffers, a block and its encoding.
 
 ## The memory limit
 

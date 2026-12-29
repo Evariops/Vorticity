@@ -52,8 +52,9 @@ record can hold.
   [write-text.md](write-text.md) covers strings, formatted values and long values.
 * `WriteAsync(b)` takes the builder's rows and clears it for the next block, keeping its buffers. Once
   the rows it holds reach a chunk's worth of bytes, it encodes the whole blocks among them.
-* `FlushAsync` hands the encoded chunks to the file. It is the only I/O before completion, and
-  `UnflushedBytes` says how much is waiting for it.
+* `FlushAsync` hands the encoded chunks to the file. It is the only I/O before completion while the
+  writer's memory has room ([threads.md](threads.md#the-memory-a-writer-holds)), and `UnflushedBytes`
+  says how much is waiting for it.
 * `CompleteAsync` writes the pending rows as the last block, then the statistics, the zone maps and
   the footer, and returns the `WriteReport`.
 

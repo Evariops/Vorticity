@@ -1438,6 +1438,15 @@ public sealed class QueryMemoryBudget
         return ReservedBytes + all <= (_process is null ? AvailableFor(all) : OwnCeiling) && (_process is null || _process.HasRoom(bytes));
     }
 
+    /// <summary>The bytes from which rows, or chunks, that wait to be written are worth writing early (<see cref="Lacks"/>).</summary>
+    internal long WorthWriting => Math.Min(1L << 20, CeilingBytes / 16);
+
+    /// <summary>
+    /// Whether what holds <paramref name="bytes"/> of rows had better write them than gather more: they are worth it, and the
+    /// budgets have no room for as many again, which the buffers the rows lie in take as they grow, or the copy that writes them.
+    /// </summary>
+    internal bool Lacks(long bytes) => bytes >= WorthWriting && !HasRoom(bytes);
+
     // The room the questions' work goes on by and holds nothing of (TrySee).
     private long _seen;
 
