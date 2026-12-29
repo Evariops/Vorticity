@@ -74,13 +74,10 @@ public sealed class DatasetWriter
     private Type? _membersOf;
     private int[]? _members;
 
-    // What the stores hold of the session's memory budget.
-    private QueryMemory? _memory;
-
     // The account its partitions' stores and its arenas are counted in, under the session's jobs' budget, the process's
-    // without one; closed when the writer is released, and by the collector for one never completed nor abandoned.
+    // without one; closed when the writer is released, and by the collector for one never completed nor abandoned. It
+    // refuses nothing: short of room, the writer writes the rows it holds (HeldAsync).
     private readonly WorkAccount _account;
-    private long _reserved;
 
     private long _rows;
     private bool _done;
@@ -88,7 +85,7 @@ public sealed class DatasetWriter
     internal DatasetWriter(VortexDataset dataset, DatasetSchema schema, IReadOnlyDictionary<string, VariantShredding>? shredded)
     {
         _dataset = dataset;
-        _account = new WorkAccount(QueryMemoryBudget.JobsOf(dataset.Session), "dataset writer");
+        _account = new WorkAccount(QueryMemoryBudget.JobsOf(dataset.Session), "dataset writer", refuses: false);
         _schema = schema;
         _shredded = shredded;
         _bufferBytes = dataset.Options.AppendBufferBytes;
@@ -730,8 +727,9 @@ public sealed class DatasetWriter
     }
 
     /// <summary>
-    /// Reserves what the stores hold, twice their rows' bytes as stores grow by doubling, a megabyte ahead; past the bytes
-    /// an append holds, or refused by the budget, the largest partition's rows are written, then the next, until they fit.
+    /// Writes the largest partition's rows, then the next's, while the rows held pass the bytes an append holds, or they are
+    /// worth writing and the budget has no room for as much again as the writer holds: the buffers of every partition may
+    /// double in one call, whose rows go to all of them.
     /// </summary>
     private async ValueTask HeldAsync(CancellationToken cancellationToken)
     {
@@ -749,32 +747,19 @@ public sealed class DatasetWriter
                 }
             }
 
-            if (largest is null || (held < _bufferBytes && Reserve(2 * held)))
+            bool lacks = held >= _account.Budget.WorthWriting && !_account.Budget.HasRoom(_account.Held);
+            if (largest is null || (held < _bufferBytes && !lacks))
             {
                 return;
             }
 
             await WritePartAsync(largest, cancellationToken).ConfigureAwait(false);
+            if (lacks)
+            {
+                // Its buffers with its rows: the partition's next ones grow others, as long as they are.
+                largest.Store.Release();
+            }
         }
-    }
-
-    /// <summary>Whether the session's jobs' budget holds <paramref name="bytes"/> for the stores, reserved a megabyte ahead.</summary>
-    private bool Reserve(long bytes)
-    {
-        if (bytes <= _reserved)
-        {
-            return true;
-        }
-
-        _memory ??= new QueryMemory(QueryMemoryBudget.JobsOf(_dataset.Session));
-        long more = (bytes - _reserved + QueryMemory.Chunk - 1) / QueryMemory.Chunk * QueryMemory.Chunk;
-        if (!_memory.TryGrow(more))
-        {
-            return false;
-        }
-
-        _reserved += more;
-        return true;
     }
 
     /// <summary>Writes the rows a partition holds as one object, puts it, and empties the partition's store.</summary>
@@ -857,8 +842,14 @@ public sealed class DatasetWriter
             try
             {
                 // A batch a group of rows at most, so that the chunks of every column end together where the writer's groups
-                // do, and the object's lanes and ranges are cut there (DatasetOptions.GroupRows).
+                // do, and the object's lanes and ranges are cut there (DatasetOptions.GroupRows); a block at most without the
+                // room for as many rows again, which a batch is gathered in: the chunks are the writer's to cut either way.
                 int batchRows = writer.GroupRows is > 0 and < WrittenRows ? (int)writer.GroupRows : WrittenRows;
+                if (writer.BlockRows > 0 && !_account.Budget.HasRoom(store.CommittedBytes))
+                {
+                    batchRows = Math.Min(batchRows, writer.BlockRows);
+                }
+
                 for (int start = 0; start < rows; start += batchRows)
                 {
                     // The store's rows laid out again over an arena emptied for each batch, so that the gathered rows
@@ -1016,9 +1007,6 @@ public sealed class DatasetWriter
         _typedBuilder = null;
         _arena?.Reset();
         _scratch?.Reset();
-        _memory?.Dispose();
-        _memory = null;
-        _reserved = 0;
         _account.Dispose();
     }
 
