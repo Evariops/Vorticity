@@ -40,7 +40,7 @@ public sealed class VariantKeySharedChildrenTests
             .. calls.Where(static c => c.Service == "svc-3" && c.Code >= 500).GroupBy(static c => c.Service).Select(static g => $"{g.Key}:{g.Count()}"),
         ];
         await using VortexDataset dataset = await VortexDataset.OpenAsync(store, new DatasetOptions { ContentsObjectBytes = 0, SheetObjectBytes = 0 }, Ct);
-        Scan<DatasetVariantGranulesTests.Call> scan = dataset.Scan<DatasetVariantGranulesTests.Call>().With(new ScanOptions { UseSynopses = false });
+        Scan<DatasetVariantGranulesTests.Call> scan = dataset.Scan<DatasetVariantGranulesTests.Call>().With(new ScanOptions { DegreeOfParallelism = 1, UseSynopses = false });
         using CanonicalArena.Listening listening = ArrayDecodeContext.CountSharedChildren();
         long before = ArrayDecodeContext.SharedChildrenDecoded;
         List<DatasetVariantGranulesTests.ServiceCount> answers = await scan.Where(c => c.Service == "svc-3" && c.Attributes["code"].AsInt64() >= 500)

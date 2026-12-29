@@ -842,7 +842,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     private int _lanes = 1;
 
     /// <summary>The session's lanes its helpers compute on, shared with every writer of the session; null outside one.</summary>
-    private LaneBudget? _budget;
+    private LaneBudget _budget = LaneBudget.Process;
 
     /// <summary>
     /// The loops that run the writer's pieces and units beside its caller, made with the first work that uses them, and ended
@@ -1156,8 +1156,8 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
             _zstdLevel = options.ZstdLevel,
             _metadata = UserMetadata.Ordered(options.Metadata),
             _automaticChunks = options.AutomaticChunks,
-            _lanes = options.DegreeOfParallelism > 0 ? options.DegreeOfParallelism : session?.Options.MaxDegreeOfParallelism ?? 1,
-            _budget = session?.Lanes,
+            _lanes = (session?.Lanes ?? LaneBudget.Process).DegreeOf(options.DegreeOfParallelism),
+            _budget = session?.Lanes ?? LaneBudget.Process,
             _located = options.Located,
             _zones = options.Zones && !rootNullable,
             _zoneMapsOfOneZone = options.ZoneMapsOfOneZone,
@@ -4291,7 +4291,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     /// The writer's crew, made with the first work that uses it (<see cref="_crew"/>), its loops under the write's activity
     /// when something listens: what they run is the activity's.
     /// </summary>
-    private LaneCrew Crew => _crew ??= new LaneCrew(_budget ?? LaneBudget.Process, Math.Max(0, _lanes - 1), VortexTelemetry.Within(_activity));
+    private LaneCrew Crew => _crew ??= new LaneCrew(_budget, Math.Max(0, _lanes - 1), VortexTelemetry.Within(_activity));
 
     /// <summary>The arena the pending rows live in, created on first use.</summary>
     private CanonicalArena Transit()

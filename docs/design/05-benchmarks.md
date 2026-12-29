@@ -177,9 +177,9 @@ rows](../guide/benchmarks.md#taking-rows-per-encoding) and
 * Nothing is allocated per batch. A scan's arenas and pools are its own, its `RecordBatch` is bound
   again rather than rebuilt, and its column views are `ref struct`s the compiler keeps inside the
   loop body ([allocations](#5-allocations)).
-* Parallelism is opt-in, and shared objects are thread-safe. Parallelism is given, never taken: a
-  session's `MaxDegreeOfParallelism` (1 unless set), or a scan's or a writer's own
-  `DegreeOfParallelism`. A scan decodes its splits side by side, each on a context and arenas of its
+* Parallelism has one budget, and shared objects are thread-safe. The work of a session computes on its
+  `MaxDegreeOfParallelism` cores, the process's unless set, and a scan or a writer may ask for its own
+  `DegreeOfParallelism` of them. A scan decodes its splits side by side, each on a context and arenas of its
   own with nothing shared, and delivers its batches in row order. A writer summarizes its columns and
   compresses a column's zstd frames on its threads, and writes the same bytes whatever the degree. A
   `VortexSession` and a `VortexFile` are thread-safe and meant to be shared, including several scans

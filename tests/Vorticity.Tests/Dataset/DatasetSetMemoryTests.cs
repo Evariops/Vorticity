@@ -43,7 +43,7 @@ public sealed partial class DatasetSetTests
     }
 
     /// <summary>
-    /// A question over a set of three datasets holds what the same question over one dataset of the same rows holds: an
+    /// At one lane, a question over a set of three datasets holds what the same question over one dataset of the same rows holds: an
     /// aggregation within <see cref="SetPeakShare"/>, its tables being the set's one; a window of its best rows a top a
     /// member at most, each member finding its own best rows side by side, as the union reads them
     /// (23-query-architecture.md, 8.5): measured at 2.1 times one dataset's for three members.
@@ -66,7 +66,12 @@ public sealed partial class DatasetSetTests
         for (int q = 0; q < peaks.Length; q++)
         {
             QueryMemoryBudget budget = new QueryMemoryBudget(1L << 30);
-            await using VortexSession session = VortexSession.Create(o => o.MemoryBudget = budget);
+            await using VortexSession session = VortexSession.Create(o =>
+            {
+                o.MaxDegreeOfParallelism = 1;
+                o.MemoryBudget = budget;
+            });
+
             await using Members members = await Members.CreateAsync(session, parts);
             Scan<Request> scan = members.Set.Scan<Request>();
             if (q == 0)

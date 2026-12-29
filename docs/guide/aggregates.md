@@ -557,8 +557,10 @@ The scan is cut into at most 64 parts, a file's where every column it reads star
 ## On more cores
 
 ```csharp
-await using VortexSession parallel = VortexSession.Create(options => options.MaxDegreeOfParallelism = Environment.ProcessorCount);
-await using VortexFile shared = await parallel.OpenAsync(path);
+await using VortexFile shared = await VortexFile.OpenAsync(path);   // every core the process has
+
+await using VortexSession alone = VortexSession.Create(options => options.MaxDegreeOfParallelism = 1);
+await using VortexFile file = await alone.OpenAsync(path);          // one
 ```
 
 ```
@@ -567,8 +569,8 @@ GroupBy(City, Day), degree 14      6.3 ms  8000 groups, the widest spread Lille 
 Welford(Celsius), degree 14        1.5 ms  980000 values, mean 30.0000, variance 133.2501, 123 blocks decoded
 ```
 
-Parallelism comes from the session and is 1 by default, because a library should not take a host's
-cores without being asked. With it, chunks aggregate concurrently, one state per group per chunk,
+Parallelism comes from the session, whose work takes the cores the process has unless it is given a
+number of them. On more than one, chunks aggregate concurrently, one state per group per chunk,
 and `Merge` joins them. The answers are identical, 3 times faster for the composite group by on 14
 cores and 4.5 times for the Welford fold. A group by whose key streams keeps streaming on every lane:
 ranges of rows are grouped side by side, each following the one before it in row order, so the

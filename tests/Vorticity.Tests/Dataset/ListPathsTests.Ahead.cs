@@ -16,7 +16,7 @@ namespace Vorticity.Tests.Dataset;
 
 public sealed partial class ListPathsTests
 {
-    /// <summary>Twelve objects answer by their trees, read several at once on a cold handle: each read alone, one took 24 round trips in turn.</summary>
+    /// <summary>Twelve objects answer by their trees at one lane, read several at once on a cold handle: each read alone, one took 24 round trips in turn.</summary>
     [Fact]
     public async Task TheTreesOfTheObjectsAreReadSideBySide()
     {
@@ -25,7 +25,12 @@ public sealed partial class ListPathsTests
         await created.DisposeAsync();
 
         InFlightStore store = new InFlightStore(inner);
-        await using VortexSession session = VortexSession.Create(o => o.SegmentCache = new SegmentCache(0));
+        await using VortexSession session = VortexSession.Create(o =>
+        {
+            o.MaxDegreeOfParallelism = 1;
+            o.SegmentCache = new SegmentCache(0);
+        });
+
         await using VortexDataset dataset = await VortexDataset.OpenAsync(store, new DatasetOptions { Session = session }, Ct);
         long before = store.DataReads;
         Vorticity.Aggregation flame = dataset.Scan<Sample>()

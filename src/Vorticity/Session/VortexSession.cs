@@ -19,7 +19,7 @@ public sealed class VortexSessionOptions
     private SegmentCache? _segmentCache;
     private SynopsisCache? _synopsisCache;
     private int _maxConcurrentReads = 128;
-    private int _maxDegreeOfParallelism = 1;
+    private int _maxDegreeOfParallelism;
     private long _indexCacheBytes = 64L * 1024 * 1024;
     private int _mappedFileCacheCount = 64;
     private bool _mapFiles = true;
@@ -98,29 +98,44 @@ public sealed class VortexSessionOptions
     }
 
     /// <summary>
-    /// How many chunks a scan of the session decodes and aggregates at once, unless its
-    /// <see cref="ScanOptions.DegreeOfParallelism"/> says otherwise, and how many threads the session computes on at once
-    /// beside its callers' own, all of its work together: the lanes every writer, every scan's decode ahead of its consumer
-    /// and every compaction job of the session share, whose helpers join a piece of work only on a lane free. A writer
-    /// spreads its work over as many of them as its <see cref="VortexWriteOptions.DegreeOfParallelism"/> asks.
-    /// 1 by default: a library does not take a host's cores without being asked.
+    /// The cores the session computes on at once, all of its work together: the lanes every writer, every scan's decode ahead
+    /// of its consumer and every compaction job of the session share, whose helpers join a piece of work only on a lane free.
+    /// Also the degree each of them starts with, unless its <see cref="ScanOptions.DegreeOfParallelism"/> or its
+    /// <see cref="VortexWriteOptions.DegreeOfParallelism"/> says otherwise. 0, the default, for the cores the process has: the
+    /// machine's, or its container's.
     /// </summary>
     /// <remarks>
+    /// <para>
+    /// The sessions left at 0 share the same lanes, the process's, so that two of them take the machine once and not twice.
+    /// A session given a number has as many lanes of its own, beside any other session's.
+    /// </para>
+    /// <para>
+    /// The process's cores are what <see cref="Environment.ProcessorCount"/> says: a container's limit rounded up to a whole
+    /// core, and the cores the process may run on.
+    /// </para>
+    /// <para>
     /// A caller's thread is one of the degree. A scan at 1 decodes on the caller's thread alone, a batch when it asks for
     /// it, whatever its <see cref="ScanOptions.Prefetch"/>; at <c>N</c>, on <c>N − 1</c> threads of the pool at most
     /// beside it. A compaction job, which has no caller, holds a lane for its own flow: at a degree of 8, the jobs of a
     /// maintainer compute on 8 threads at most, their reads' decodes and their writers' helpers included.
+    /// </para>
     /// </remarks>
-    /// <exception cref="ArgumentOutOfRangeException">The value is not positive.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The value is negative.</exception>
     public int MaxDegreeOfParallelism
     {
         get => _maxDegreeOfParallelism;
         set
         {
-            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(value);
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
             _maxDegreeOfParallelism = Set(value);
         }
     }
+
+    /// <summary>The lanes a session of these options has.</summary>
+    internal int Degree => _maxDegreeOfParallelism > 0 ? _maxDegreeOfParallelism : Execution.LaneBudget.Process.Lanes;
+
+    /// <summary>The lanes of a session of these options: its own when it is given a number, the process's otherwise.</summary>
+    internal Execution.LaneBudget Lanes() => _maxDegreeOfParallelism > 0 ? new Execution.LaneBudget(_maxDegreeOfParallelism) : Execution.LaneBudget.Process;
 
     /// <summary>The bytes of decoded index runs a file of the session keeps.</summary>
     /// <exception cref="ArgumentOutOfRangeException">The value is negative.</exception>
@@ -352,7 +367,7 @@ public sealed class VortexSession : IAsyncDisposable
     {
         Options = options;
         ReadGate = new SemaphoreSlim(options.MaxConcurrentReads, options.MaxConcurrentReads);
-        Lanes = new Execution.LaneBudget(options.MaxDegreeOfParallelism);
+        Lanes = options.Lanes();
         Mappings = MapsFiles && options.MappedFileCacheCount > 0 && FileInode.IsSupported
             ? new MappedFileCache(options.MappedFileCacheCount)
             : null;
@@ -360,8 +375,8 @@ public sealed class VortexSession : IAsyncDisposable
     }
 
     /// <summary>
-    /// The process-wide session: the shared pool, no segment cache, 128 reads in flight, no
-    /// parallelism, no extensions, 64 closed files kept mapped.
+    /// The process-wide session: the shared pool, no segment cache, 128 reads in flight, the cores
+    /// the process has, no extensions, 64 closed files kept mapped.
     /// </summary>
     public static VortexSession Default { get; } = CreateDefault();
 
@@ -394,7 +409,7 @@ public sealed class VortexSession : IAsyncDisposable
     internal int Degree => Lanes.Lanes;
 
     /// <summary>The degree of a piece of work whose options ask for <paramref name="asked"/>, where 0 takes the session's.</summary>
-    internal int DegreeOf(int asked) => asked > 0 ? asked : Degree;
+    internal int DegreeOf(int asked) => Lanes.DegreeOf(asked);
 
     /// <summary>The files kept mapped once closed, or null when the session keeps none.</summary>
     internal MappedFileCache? Mappings { get; }

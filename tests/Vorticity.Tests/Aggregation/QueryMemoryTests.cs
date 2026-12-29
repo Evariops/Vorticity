@@ -833,7 +833,12 @@ public sealed partial class QueryMemoryTests
             // As a process too small for either query, the spill switched off: each fails apart, and the budget is
             // whole after both.
             QueryMemoryBudget small = new QueryMemoryBudget(1 << 20) { BoundsAsProcess = true };
-            await using VortexSession third = VortexSession.Create(options => options.MemoryBudget = small);
+            await using VortexSession third = VortexSession.Create(options =>
+            {
+                options.MaxDegreeOfParallelism = 1;
+                options.MemoryBudget = small;
+            });
+
             await using VortexFile c = await third.OpenAsync(path, cancellationToken: Ct);
             for (int query = 0; query < 2; query++)
             {

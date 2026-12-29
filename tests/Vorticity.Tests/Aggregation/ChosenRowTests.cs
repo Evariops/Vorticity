@@ -123,9 +123,9 @@ public sealed partial class ChosenRowTests
         string path = await WriteAsync(rows);
         try
         {
-            // In batches of a thousand rows, twenty minutes: the stream holds those, not the file's.
+            // On one lane, in batches of a thousand rows, twenty minutes: the stream holds those, not the file's.
             await using VortexFile file = await VortexFile.OpenAsync(path, Ct);
-            Vorticity.Aggregation byMinute = file.Scan<Trade>().With(new ScanOptions { BatchRows = 1_024 })
+            Vorticity.Aggregation byMinute = file.Scan<Trade>().With(new ScanOptions { DegreeOfParallelism = 1, BatchRows = 1_024 })
                 .GroupBy(r => r.Minute)
                 .Where(g => g.First().Size > 10)
                 .Select(g => (g.Key, g.First().Venue, g.Last().Symbol, g.MaxBy(x => x.Size).Size));

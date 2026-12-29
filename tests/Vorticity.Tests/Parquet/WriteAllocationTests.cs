@@ -69,8 +69,8 @@ public sealed class WriteAllocationTests : IDisposable
 
     private static bool Debug => typeof(ParquetFile).Assembly.GetCustomAttribute<DebuggableAttribute>() is { IsJITOptimizerDisabled: true };
 
-    /// <summary>A session of its own: its blocks come from the library's pool, which the class, run alone, shares with no other test.</summary>
-    private static VortexSession Isolated() => VortexSession.Create(static _ => { });
+    /// <summary>A session of its own, of one lane: its blocks come from the library's pool, which the class, run alone, shares with no other test.</summary>
+    private static VortexSession Isolated() => VortexSession.Create(static options => options.MaxDegreeOfParallelism = 1);
 
     /// <summary>A schema of every kind of column the writer stages: integers, floats, text, bytes, booleans, nulls and lists.</summary>
     private static VortexSchema Mixed =>

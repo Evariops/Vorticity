@@ -56,13 +56,17 @@ internal sealed class LaneBudget
     }
 
     /// <summary>
-    /// The lanes of work that has no session, a writer made without one: as many as the processor has, so that such work
-    /// spread over its own degree never runs on more threads than there are cores.
+    /// The process's lanes, one a core it may run on, its container's limit included: those every session shares that is given
+    /// no degree of its own, and work that has no session. The one place that reads how many cores there are to compute on. Set
+    /// by the benches alone, before any session is made: they compare one lane with one lane.
     /// </summary>
-    internal static LaneBudget Process { get; } = new LaneBudget(Environment.ProcessorCount);
+    internal static LaneBudget Process { get; set; } = new LaneBudget(Environment.ProcessorCount);
 
     /// <summary>The lanes there are.</summary>
     internal int Lanes { get; }
+
+    /// <summary>The degree of a piece of work whose options ask for <paramref name="asked"/>, where 0 takes the lanes there are.</summary>
+    internal int DegreeOf(int asked) => asked > 0 ? asked : Lanes;
 
     /// <summary>
     /// Whether the time the lanes are held is counted (<see cref="HeldTicks"/>), and the lanes taken

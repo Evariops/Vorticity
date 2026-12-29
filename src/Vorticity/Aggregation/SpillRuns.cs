@@ -199,7 +199,7 @@ internal sealed class SpillScope : IDisposable
                 _directory = directory;
             }
 
-            SpillFile file = new SpillFile(this, _directory, _options.ScratchBudget, _options.MaxDegreeOfParallelism);
+            SpillFile file = new SpillFile(this, _directory, _options.ScratchBudget, _options.Degree);
             _files.Add(file);
             return file;
         }

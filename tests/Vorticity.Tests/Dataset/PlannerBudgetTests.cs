@@ -101,7 +101,12 @@ public sealed class PlannerBudgetTests : IClassFixture<DatasetPlannerTests.Fixtu
         try
         {
             await using CountingObjectStore store = new CountingObjectStore(_fixture.Store);
-            await using VortexSession session = VortexSession.Create(options => options.SynopsisCache = new SynopsisCache(directory, 64L << 20));
+            await using VortexSession session = VortexSession.Create(options =>
+            {
+                options.MaxDegreeOfParallelism = 1;
+                options.SynopsisCache = new SynopsisCache(directory, 64L << 20);
+            });
+
             await using VortexDataset dataset = await VortexDataset.OpenAsync(store, DatasetPlannerTests.Options() with { Session = session }, Ct);
             store.Reset();
             List<string> cold = await DatasetPlannerTests.AskAsync(dataset, question, synopses: true);

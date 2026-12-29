@@ -129,7 +129,7 @@ public sealed class IndexAllocationTests
         long before = GC.GetAllocatedBytesForCurrentThread();
         await using (VortexFileWriter writer = VortexFileWriter.Create(
             new StreamSegmentSink(System.IO.Stream.Null), schema,
-            new VortexWriteOptions { WritePolicy = policy, IndexBudgetPerMille = 1_000_000, ChunkTargetBytes = 1 << 20 }))
+            new VortexWriteOptions { WritePolicy = policy, IndexBudgetPerMille = 1_000_000, ChunkTargetBytes = 1 << 20, DegreeOfParallelism = 1 }))
         {
             long offset = 0;
             foreach ((int root, int count) in batches)

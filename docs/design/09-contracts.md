@@ -24,15 +24,19 @@ that each one is not deduced differently at each call site.
 
 ## 2. Parallelism
 
-A ratio against Rust only means something at equal threading, and a library must not take over a
-host's thread pool without consent: a server running 200 concurrent requests does not want each scan
-fanning out. So:
+A question goes as fast as the cores it may use, and a server running 200 of them at once has no more
+cores than one question has. So the cores are a budget of the session, which all of its work shares,
+and not a number each scan takes for itself:
 
-- The default is sequential. `VortexSessionOptions.MaxDegreeOfParallelism` is 1 unless set, and
-  `VortexSession.Default` is immutable, so a caller who configures nothing gets one thread.
-- Consent is given once, on the session. Its degree is where every scan and every writer of the
-  session starts, which suits a host that decides its threading at start-up rather than at a hundred
-  call sites. Two sessions in one process keep two separate degrees.
+- `VortexSessionOptions.MaxDegreeOfParallelism` is that budget. Unset, or 0, it is the cores the
+  process has: the machine's, a container's limit rounded up to a whole core, or the ones the process
+  is bound to (`Environment.ProcessorCount`). `VortexSession.Default` has them too.
+- Every session left unset shares one budget, the process's, so that two of them take the machine once
+  and not twice. A session given a number has as many lanes of its own, beside the others'.
+- The degree is where every scan and every writer of the session starts, which suits a host that
+  decides its cores at start-up rather than at a hundred call sites.
+- A ratio against another reader only means something at equal threading: the benches ask for one lane,
+  or for the number they print.
 - A single call may override it: `ScanOptions.DegreeOfParallelism` for one scan and
   `VortexWriteOptions.DegreeOfParallelism` for one file, where 0 takes the session's.
 - The degree counts cores at work, not threads asked for, and all of the session's work together:

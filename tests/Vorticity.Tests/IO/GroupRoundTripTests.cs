@@ -80,7 +80,7 @@ public sealed partial class GroupRoundTripTests
         }
     }
 
-    // The first batch of a filtered scan over a store: the structures its filter consults are read
+    // The first batch of a filtered scan of one lane over a store: the structures its filter consults are read
     // before the rows they let through, each read a step the query waits on. A RATCHET set at the rounds: measured on
     // 2026-10-06, two requests in one step, neither waiting on the other. The requests are held in that round, which a busy
     // machine cannot part, where a latency made the step count a race.
@@ -100,7 +100,7 @@ public sealed partial class GroupRoundTripTests
                 Row first = await rounds.RoundsAsync(
                     async () =>
                     {
-                        await foreach (Row row in file.Scan<Row>().Where(r => r.Key < 10).ToRecordsAsync(Ct))
+                        await foreach (Row row in file.Scan<Row>().With(new ScanOptions { DegreeOfParallelism = 1 }).Where(r => r.Key < 10).ToRecordsAsync(Ct))
                         {
                             return row;
                         }

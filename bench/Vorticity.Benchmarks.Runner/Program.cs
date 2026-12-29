@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 
 using Vorticity.Bench.Scenarios;
+using Vorticity.Execution;
 
 namespace Vorticity.Bench.Runner;
 
@@ -32,6 +33,9 @@ internal static class Program
             Console.Error.WriteLine(error.Message);
             return 2;
         }
+
+        // Before any session: what the scenarios open and write without one has as many lanes too.
+        LaneBudget.Process = new LaneBudget(threads);
 
         int repeat = 1;
         if (args.Length < 4 || args[0] != "--scenario"
@@ -79,9 +83,9 @@ internal static class Program
         ScenarioSet.Session = VortexSession.Create(options =>
         {
             options.MappedFileCacheCount = warm ? 64 : 0;
+            options.MaxDegreeOfParallelism = threads;
             if (grouped)
             {
-                options.MaxDegreeOfParallelism = threads;
                 options.MemoryBudget = budget;
             }
         });

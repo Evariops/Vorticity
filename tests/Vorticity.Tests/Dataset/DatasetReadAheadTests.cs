@@ -44,7 +44,7 @@ public sealed partial class DatasetReadAheadTests
         await using VortexDataset dataset = await CreateAsync(store);
         DatasetScanCounters metrics = new DatasetScanCounters();
         List<long> keys = await KeysAsync(
-            dataset.ScanBuilder().WithOptions(new ScanOptions { Prefetch = prefetch }, keepEncodings: false).WithMetrics(metrics), int.MaxValue);
+            dataset.ScanBuilder().WithOptions(new ScanOptions { DegreeOfParallelism = 1, Prefetch = prefetch }, keepEncodings: false).WithMetrics(metrics), int.MaxValue);
 
         Assert.Equal(Enumerable.Range(0, Objects * ObjectRows).Select(k => (long)k), keys);
         Assert.Equal(Objects, metrics.ObjectsOpened);
@@ -60,7 +60,7 @@ public sealed partial class DatasetReadAheadTests
         DatasetScanCounters metrics = new DatasetScanCounters();
         long read = 0;
         int after = -1;
-        await foreach (RecordBatch batch in dataset.ScanBuilder().WithOptions(new ScanOptions { BatchRows = 100 }, keepEncodings: false).WithMetrics(metrics).ExecuteAsync(Ct))
+        await foreach (RecordBatch batch in dataset.ScanBuilder().WithOptions(new ScanOptions { DegreeOfParallelism = 1, BatchRows = 100 }, keepEncodings: false).WithMetrics(metrics).ExecuteAsync(Ct))
         {
             read += batch.RowCount;
             if (read == ObjectRows + 100)

@@ -249,15 +249,17 @@ public sealed partial class StreamingGroupTests
             await all.ToListAsync(Ct);
             long batches = all.Metrics.Batches;
 
-            // The first group closes with the first batch: the answer does not wait for the file.
-            Aggregation<long> first = file.Scan<Tick>().GroupBy(r => r.Hour).Select(g => g.Count());
+            // The first group closes with the first batch, on one lane, which reads no range ahead: the answer does not wait for
+            // the file.
+            ScanOptions alone = new ScanOptions { DegreeOfParallelism = 1 };
+            Aggregation<long> first = file.Scan<Tick>().With(alone).GroupBy(r => r.Hour).Select(g => g.Count());
             await using (ValueEnumerator<long> counts = first.GetAsyncEnumerator(Ct))
             {
                 Assert.True(await counts.MoveNextAsync());
                 Assert.True(batches >= 4 && first.Metrics.Batches <= 2, $"{first.Metrics.Batches} batches read for the first group of {batches}");
             }
 
-            Aggregation<long> three = file.Scan<Tick>().GroupBy(r => r.Hour).Take(3).Select(g => g.Count());
+            Aggregation<long> three = file.Scan<Tick>().With(alone).GroupBy(r => r.Hour).Take(3).Select(g => g.Count());
             Assert.Equal(rows.Where(r => r.Hour is not null).GroupBy(r => r.Hour).OrderBy(g => g.Key).Take(3).Select(g => (long)g.Count()), await three.ToListAsync(Ct));
             Assert.True(three.Metrics.Batches <= 2, $"{three.Metrics.Batches} batches read for three groups of {batches}");
 

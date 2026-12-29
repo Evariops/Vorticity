@@ -249,7 +249,7 @@ public sealed partial class WindowedChunkTests
             }
 
             await using VortexFile file = await VortexFile.OpenAsync(path, TestContext.Current.CancellationToken);
-            Scan<Note> scan = file.Scan<Note>().With(new ScanOptions { Prefetch = 0 });
+            Scan<Note> scan = file.Scan<Note>().With(new ScanOptions { DegreeOfParallelism = 1, Prefetch = 0 });
             long seen = 0;
             await foreach (RecordBatch batch in scan.ToBatchesAsync(TestContext.Current.CancellationToken))
             {
