@@ -133,8 +133,10 @@ public sealed partial class QueryMemoryTests
 
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
 
-            // The refusal the spill otherwise replaces (SpillTests): the spill switched off.
+            // The refusal the spill otherwise replaces (SpillTests): the spill switched off, and the core under pressure, which
+            // delivers its parts one at a time and may end without ever holding every group.
             Aggregation<long> sums = file.Scan<Row>().GroupBy(r => r.Key).Select(g => g.Sum(x => x.Value));
+            sums.Plan.CoreUnderPressure = false;
             sums.Plan.CoreSpills = false;
             sums.Plan.LanesSpill = false;
             VortexMemoryException failure = await Assert.ThrowsAsync<VortexMemoryException>(async () => await sums.ToListAsync(Ct));

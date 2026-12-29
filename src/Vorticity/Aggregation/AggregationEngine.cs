@@ -416,7 +416,7 @@ internal sealed class AggregationPlan
     internal Action<GroupCore>? CoreMade { get; set; }
 
     /// <summary>
-    /// Whether the core under the governor spills its largest part to the query's scratch when its
+    /// Whether the core under the governor spills parts to the query's scratch when its
     /// budget holds no more: on by default, off to test the refusal.
     /// </summary>
     internal bool CoreSpills { get; set; } = true;
@@ -729,6 +729,9 @@ internal sealed record AggregationRun(AggregationRun.Lane[] Lanes, long MergeTic
     /// <summary>The bytes read back from them.</summary>
     internal long SpillReadBytes { get; init; }
 
+    /// <summary>The reads of the scratch that took.</summary>
+    internal long SpillReads { get; init; }
+
     /// <summary>What the query held of its budget's ceiling when the first run was written; -1 without one.</summary>
     internal double FirstSpillShare { get; init; } = -1;
 
@@ -741,6 +744,7 @@ internal sealed record AggregationRun(AggregationRun.Lane[] Lanes, long MergeTic
         SpilledRuns = spill.Runs,
         SpilledBytes = spill.WrittenBytes,
         SpillReadBytes = spill.ReadBytes,
+        SpillReads = spill.Reads,
         FirstSpillShare = spill.FirstShare,
         MergePasses = spill.MergePasses,
     };
@@ -1097,7 +1101,7 @@ internal sealed class AggregationPartition
         init
         {
             // A lane on a core that spills takes past its budget in the middle of a batch, its cache
-            // growing: its next deposit finds no room, and the core spills its largest part before the
+            // growing: its next deposit finds no room, and the core spills parts before the
             // lane's next batch. Refused, the lane failed the query when it met the budget first.
             _core = value;
             if (_arrays is not null && value is not null && value.Core.Spills)
@@ -2559,7 +2563,7 @@ internal sealed class AggregationPartition
         LaneCore lane = _core!;
         lane.Starved = false;
 
-        // A table still to come back is waited for; with none left, the largest part goes to the
+        // A table still to come back is waited for; with none left, parts go to the
         // scratch. Otherwise the stack waits on its part, applied at a later burst or at the end.
         if (Pressure is { } pressure && pressure.Running > 0)
         {
@@ -5073,7 +5077,17 @@ internal static class AggregationEngine
         long part = Math.Max(1, 2 * (entries >> bits) * perEntry);
         int workers = (int)Math.Clamp(((room / 2 / part) - 1) / 2, 0, Math.Max(0, lanes - 1));
         int readBytes = (int)Math.Clamp(room / 16 / ((2 * workers) + 1), SpillBuffer.PageOf(memory, workers + 1), 64L << 20);
-        RunMerge merge = new RunMerge([.. runs], kind, plan, settled, inputs, source, memory, spill, bits, readBytes);
+
+        // With no worker, the reader merges the parts in order, and reads each stream a stretch after the other.
+        RunStream[] streams = RunStream.Of(runs);
+        RunsAhead? ahead = null;
+        if (workers == 0)
+        {
+            streams = await RunStream.GatheredAsync(streams, 1 << bits, memory, spill, room, cancellationToken).ConfigureAwait(false);
+            ahead = RunsAhead.TryMake(RunStream.SpansOf(streams), (long)streams.Length << bits, memory, room);
+        }
+
+        RunMerge merge = new RunMerge(streams, kind, plan, settled, inputs, source, memory, spill, bits, readBytes, ahead);
         plan.LastRun = (gathered with { MergeParts = merge.Parts }).Spilled(spill);
         MergedParts delivery = new MergedParts(merge, builder, Math.Min(workers, merge.Parts), source.Session.Lanes, plan, memory, 0, merging, cancellationToken);
         (GroupKeys none, AggregateSlot[] noSlots) = merge.Empty();

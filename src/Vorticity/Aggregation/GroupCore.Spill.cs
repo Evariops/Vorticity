@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -12,28 +13,35 @@ namespace Vorticity.Aggregating;
 
 /// <summary>
 /// The spill of the core: when the governor has nothing left to give back,
-/// the part holding the most groups is taken out under its lock, the part starting again empty, and its
-/// groups are written to the query's scratch as a run, a record and a key each, the entries of its
+/// the next of the parts that hold many groups is taken out under its lock, the part starting again empty,
+/// and its groups are written to the query's scratch as a run, a record and a key each, the entries of its
 /// batches. At the end a spilled part's batches pending go to the scratch as one more run, and the
 /// part's groups come back one part at a time as it is delivered: its runs applied into its sub-tables
 /// again, which merges the groups the runs share, then given back.
 /// </summary>
 /// <remarks>
 /// A part is a 256th of the key space: one held in memory again is that share of the groups, and a read
-/// page. The runs are not sorted: a part comes back whole, by its sub-tables, never merged as a stream.
+/// page. The runs are not sorted, but they lie in the order of their parts, a round of them after the
+/// other, and are gathered before the first part comes back when they are many and small
+/// (<see cref="RunGather"/>): a part comes back whole, by its sub-tables, never merged as a stream.
 /// </remarks>
 internal sealed partial class GroupCore
 {
     private readonly SemaphoreSlim _spilling = new SemaphoreSlim(1, 1);
-    private RunScratch? _scratch;
-    private string? _scratchDirectory;
+    private SpillScope? _spill;
+    private SpillFile? _scratch;
 
-    // The free space of the scratch's directory, read once a 64th of it is written, not at every page: the pages are appended one at a time.
-    private SpaceClaims _claims;
+    // Where the runs lie, once put in order for the parts to come back, and what is read of them ahead of the next parts.
+    private RunSpan[]? _ordered;
+    private RunsAhead? _ahead;
     private byte[]? _page;
     private Block<ulong> _words;
     private int _spilledParts;
+
+    // The part whose turn to be written it is.
+    private int _nextSpilled;
     private long _spilledBytes;
+    private long _spilledRuns;
 
     /// <summary>The parts the core wrote to its scratch.</summary>
     internal int SpilledParts => Volatile.Read(ref _spilledParts);
@@ -41,18 +49,24 @@ internal sealed partial class GroupCore
     /// <summary>The bytes it wrote there.</summary>
     internal long SpilledBytes => Interlocked.Read(ref _spilledBytes);
 
+    /// <summary>The runs it wrote there.</summary>
+    internal long SpilledRuns => Interlocked.Read(ref _spilledRuns);
+
+    /// <summary>The reads of its scratch so far.</summary>
+    internal long SpillReads => _spill?.Reads ?? 0;
+
     /// <summary>Whether the core spills when its budget holds no more: under the governor, the plan not forbidding it.</summary>
     internal bool Spills => _memory is not null && _plan.CoreSpills;
 
     /// <summary>
     /// Whether a part may go to the scratch: the core spills, and a part holds groups. A stack its
-    /// budget cannot take then waits, and its lane spills the largest part before its next batch.
+    /// budget cannot take then waits, and its lane spills parts before its next batch.
     /// </summary>
-    internal bool CanSpill => Spills && Largest() is not null;
+    internal bool CanSpill => Spills && Most() > 0;
 
     /// <summary>
-    /// The parts holding the most, their groups and their entries pending, written to the scratch, their
-    /// sub-tables and batches given back, the largest first, until the query holds no more than
+    /// The parts that hold the most, their groups and their entries pending, written to the scratch, their
+    /// sub-tables and batches given back, one after the other, until the query holds no more than
     /// <see cref="QueryMemory.SpillsDownTo"/>, or every part once with <paramref name="whole"/>, for an older question that needs
     /// their room: the lanes' deposits go on into the parts, empty again. One spill at a time.
     /// </summary>
@@ -75,7 +89,7 @@ internal sealed partial class GroupCore
                 // A query that failed leaves what it held, and a part a failed burst emptied counted still
                 // pending: the loop would take it again and again, nothing given back, the lane never done.
                 cancellationToken.ThrowIfCancellationRequested();
-                if (Largest() is not { } part)
+                if (NextToSpill() is not { } part)
                 {
                     break;
                 }
@@ -194,22 +208,40 @@ internal sealed partial class GroupCore
         _words = Blocks.Allocate<ulong>(page / sizeof(ulong));
     }
 
-    /// <summary>The part whose sub-tables and pending entries hold the most, as their last application and deposits left them; null when none holds any.</summary>
-    private CorePart? Largest()
+    /// <summary>What the part holds in its sub-tables and its pending entries, as its last application and deposits left them.</summary>
+    private static long HeldBy(CorePart part) => Volatile.Read(ref part.Groups) + Volatile.Read(ref part.Pending.Value);
+
+    /// <summary>What the part that holds the most does.</summary>
+    private long Most()
     {
-        CorePart? largest = null;
         long most = 0;
         foreach (CorePart part in _parts)
         {
-            long held = Volatile.Read(ref part.Groups) + Volatile.Read(ref part.Pending.Value);
-            if (held > most)
+            most = Math.Max(most, HeldBy(part));
+        }
+
+        return most;
+    }
+
+    /// <summary>
+    /// The next part after the last one written that holds half of what the largest does, or more; null when none holds any. The
+    /// parts take their turns, so that their runs lie in the order the parts come back in (<see cref="OrderRunsAsync"/>):
+    /// written the largest first, no two that followed each other did.
+    /// </summary>
+    private CorePart? NextToSpill()
+    {
+        long most = Most();
+        for (int i = 0; most > 0 && i < _parts.Length; i++)
+        {
+            int at = (_nextSpilled + i) % _parts.Length;
+            if (2 * HeldBy(_parts[at]) >= most)
             {
-                most = held;
-                largest = part;
+                _nextSpilled = at + 1;
+                return _parts[at];
             }
         }
 
-        return largest;
+        return null;
     }
 
     /// <summary>
@@ -358,6 +390,7 @@ internal sealed partial class GroupCore
         }
 
         (part.Runs ??= []).Add(new PartRun(start, entries, emitted));
+        Interlocked.Increment(ref _spilledRuns);
         if (part.Runs.Count == 1)
         {
             Interlocked.Increment(ref _spilledParts);
@@ -371,43 +404,13 @@ internal sealed partial class GroupCore
     /// <returns>Where they start in the scratch.</returns>
     private async ValueTask<long> AppendAsync(int entries, CancellationToken cancellationToken)
     {
-        RunScratch scratch = Scratch();
+        // In the session's scratch directory, never one in memory, under the host's scratch budget.
+        _spill ??= new SpillScope(_source?.Session.Options ?? new VortexSessionOptions(), _memory!);
+        _scratch ??= _spill.NewFile();
         int bytes = entries * Shape.Words * sizeof(ulong);
-        if (!_claims.TryClaim(_scratchDirectory!, bytes))
-        {
-            throw _memory!.Exceeded("spill of a group by", -1, bytes, scratch: true);
-        }
-
-        // Under the host's scratch budget, every byte written counted, and given back when the scratch closes.
-        if (_source?.Session.Options.ScratchBudget is { } budget && !budget.TryReserve(bytes))
-        {
-            _claims.Release(bytes);
-            throw ScratchExceeded(budget, "spill of a group by", bytes);
-        }
-
+        long at = await _scratch.AppendAsync(Page().AsMemory(0, bytes), cancellationToken).ConfigureAwait(false);
         Interlocked.Add(ref _spilledBytes, bytes);
-        return await scratch.AppendAsync(Page().AsMemory(0, bytes), cancellationToken).ConfigureAwait(false);
-    }
-
-    /// <summary>The scratch, made at the first spill in the session's directory, never one in memory.</summary>
-    private RunScratch Scratch()
-    {
-        if (_scratch is not null)
-        {
-            return _scratch;
-        }
-
-        string directory = ScratchDirectories.Of(_source?.Session.Options.ScratchDirectory);
-        if (InMemory(directory))
-        {
-            throw new VortexMemoryException(
-                $"The group by needs to spill, and its scratch directory {directory} lies on a file system in memory, which would take the memory spilling gives back. Give its session a ScratchDirectory on a disk.");
-        }
-
-        _scratchDirectory = directory;
-        _scratch = new RunScratch(
-            memoryBudget: 0, directory, sealFile: _source is { } source && SpillScope.SealsScratchOf(source.Session.Options));
-        return _scratch;
+        return at;
     }
 
     /// <summary>
@@ -454,6 +457,15 @@ internal sealed partial class GroupCore
             return;
         }
 
+        if (_ordered is null)
+        {
+            _ordered = await OrderRunsAsync(memory, cancellationToken).ConfigureAwait(false);
+        }
+        else if (!memory.LineIsEmpty)
+        {
+            _ahead?.Release();
+        }
+
         // What the part grouped in memory since it was first spilled is in no run: written as one more the first time the
         // part is refused memory, it is there to be read again.
         SubTable[] since = [];
@@ -478,6 +490,7 @@ internal sealed partial class GroupCore
             catch (VortexMemoryException refused) when (refused.Asked > 0 && Emitter is null)
             {
                 // The part's groups are in its runs still: read again once what they held and the block refused are there.
+                _ahead?.Release();
                 long held = account.Out;
                 _ = TakeTables(part);
                 account.LetGo();
@@ -502,6 +515,154 @@ internal sealed partial class GroupCore
     }
 
     /// <summary>
+    /// The runs of the parts spilled as their readers read them, a part after the other: gathered first when they are many and
+    /// small (<see cref="RunGather"/>), a lane's page holding a run of every part, and read ahead when the budget has the room.
+    /// </summary>
+    /// <returns>Where they lie, spans whose runs are in the order of their parts.</returns>
+    private async ValueTask<RunSpan[]> OrderRunsAsync(QueryMemory memory, CancellationToken cancellationToken)
+    {
+        CorePart[] parts = SpilledList();
+        RunSpan[] spans = SpansOf(parts, _scratch!);
+        long stretches = parts.Sum(static part => (long)part.Runs!.Count);
+        long room = Math.Max(memory.Ceiling / 16, memory.Ceiling - memory.Held);
+
+        // A Distinct's parts wait for their room holding what they told: nothing is held ahead of them.
+        long ahead = Emitter is null && memory.LineIsEmpty ? RunsAhead.BytesOf(room) : 0;
+        using (RunGather? gather = await RunGather.TryBeginAsync(spans, stretches, parts.Length, ahead, memory, _spill!, cancellationToken).ConfigureAwait(false))
+        {
+            if (gather is not null)
+            {
+                try
+                {
+                    (List<PartRun>[] runs, RunSpan[] gathered) = await GatherAsync(gather, parts, spans, cancellationToken).ConfigureAwait(false);
+                    for (int p = 0; p < parts.Length; p++)
+                    {
+                        parts[p].Runs = runs[p];
+                    }
+
+                    _scratch = gather.File;
+                    spans = gathered;
+                    stretches = runs.Sum(static part => (long)part.Count);
+                }
+                catch (VortexMemoryException)
+                {
+                    // The scratch does not hold the runs twice: they are read as they are.
+                    gather.File.Dispose();
+                }
+            }
+        }
+
+        _ahead = ahead > 0 ? RunsAhead.TryMake(spans, stretches, memory, room) : null;
+        return spans;
+    }
+
+    /// <summary>The runs of <paramref name="parts"/>, which lie in <paramref name="spans"/>, written by <paramref name="gather"/>: a part's of a group in one run, two when only some were told to the emitter.</summary>
+    private async ValueTask<(List<PartRun>[] Runs, RunSpan[] Spans)> GatherAsync(RunGather gather, CorePart[] parts, RunSpan[] spans, CancellationToken cancellationToken)
+    {
+        int entryBytes = Shape.Words * sizeof(ulong);
+        List<PartRun>[] runs = Array.ConvertAll(parts, static _ => new List<PartRun>());
+        RunSpan[] gathered = new RunSpan[gather.Groups];
+        int[] next = new int[parts.Length];
+        for (int g = 0; g < gathered.Length; g++)
+        {
+            (int first, int past) = gather.Open(g);
+            long start = gather.At;
+            for (int p = 0; p < parts.Length; p++)
+            {
+                List<PartRun> of = parts[p].Runs!;
+                int from = next[p];
+                while (next[p] < of.Count && of[next[p]].Offset < spans[past - 1].End)
+                {
+                    next[p]++;
+                }
+
+                foreach (bool emitted in (bool[])[true, false])
+                {
+                    long at = gather.At;
+                    long entries = 0;
+                    int span = first;
+                    for (int r = from; r < next[p]; r++)
+                    {
+                        if (of[r].Emitted == emitted)
+                        {
+                            span = SpanOf(spans, span, of[r].Offset);
+                            await gather.CopyAsync(span, of[r].Offset, of[r].Entries * entryBytes, cancellationToken).ConfigureAwait(false);
+                            entries += of[r].Entries;
+                        }
+                    }
+
+                    if (entries > 0)
+                    {
+                        runs[p].Add(new PartRun(at, entries, emitted));
+                    }
+                }
+            }
+
+            gathered[g] = new RunSpan(gather.File, start, gather.At);
+        }
+
+        await gather.EndAsync(cancellationToken).ConfigureAwait(false);
+        return (runs, gathered);
+    }
+
+    /// <summary>
+    /// The runs of <paramref name="parts"/> as they lie in <paramref name="file"/>, cut wherever one is followed by an earlier
+    /// part's: each span is read from its start to its end by the parts in order.
+    /// </summary>
+    private RunSpan[] SpansOf(CorePart[] parts, SpillFile file)
+    {
+        // Each part's runs lie in the order they were written: the first of each, the least offset first.
+        PriorityQueue<(int Part, int Run), long> next = new PriorityQueue<(int Part, int Run), long>(parts.Length);
+        for (int p = 0; p < parts.Length; p++)
+        {
+            next.Enqueue((p, 0), parts[p].Runs![0].Offset);
+        }
+
+        int entryBytes = Shape.Words * sizeof(ulong);
+        List<RunSpan> spans = [];
+        long start = -1;
+        long end = 0;
+        int last = 0;
+        while (next.TryDequeue(out (int Part, int Run) at, out long offset))
+        {
+            List<PartRun> runs = parts[at.Part].Runs!;
+            if (start < 0 || at.Part < last)
+            {
+                if (start >= 0)
+                {
+                    spans.Add(new RunSpan(file, start, end));
+                }
+
+                start = offset;
+            }
+
+            last = at.Part;
+            end = offset + (runs[at.Run].Entries * entryBytes);
+            if (at.Run + 1 < runs.Count)
+            {
+                next.Enqueue((at.Part, at.Run + 1), runs[at.Run + 1].Offset);
+            }
+        }
+
+        spans.Add(new RunSpan(file, start, end));
+        return [.. spans];
+    }
+
+    /// <summary>The span of <paramref name="spans"/> that holds <paramref name="offset"/>, from <paramref name="from"/> on; -1 past the last, for a run written since.</summary>
+    private static int SpanOf(RunSpan[]? spans, int from, long offset)
+    {
+        for (int s = Math.Max(0, from); s < spans?.Length; s++)
+        {
+            if (offset < spans[s].End)
+            {
+                return s;
+            }
+        }
+
+        return -1;
+    }
+
+    /// <summary>
     /// The part's runs read back once and applied, then the sub-tables it made <paramref name="since"/> it first spilled, for
     /// <paramref name="step"/>, which are let go once the part is whole. A <c>Distinct</c>'s part, whose keys are told
     /// as they enter its set, cannot start again: each of its pages waits for its room before it is applied (<see cref="Growth"/>).
@@ -518,6 +679,8 @@ internal sealed partial class GroupCore
         foreach (bool emitted in (bool[])[true, false])
         {
             part.Silent = emitted;
+            int held = 0;
+            int span = 0;
             foreach (PartRun run in runs)
             {
                 if (run.Emitted != emitted)
@@ -530,15 +693,38 @@ internal sealed partial class GroupCore
                 while (left > 0)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    int entries = (int)Math.Min(perPage, left);
+                    int entries = (int)Math.Min(perPage - held, left);
                     int bytes = entries * entryBytes;
 
-                    // Read into the words the batch is applied from, where they lie: no copy of the page.
-                    await _scratch!.ReadAsync(offset, _words.Bytes.AsMemory(0, bytes), cancellationToken).ConfigureAwait(false);
-                    await ApplyPageAsync(part, applier, entries, step, cancellationToken).ConfigureAwait(false);
+                    // Read into the words the batch is applied from, where they lie, small runs one after the other.
+                    Memory<byte> into = _words.Bytes.AsMemory(held * entryBytes, bytes);
+                    span = SpanOf(_ordered, span, offset);
+                    ReadOnlyMemory<byte> ahead = _ahead is null || span < 0
+                        ? default
+                        : await _ahead.ReadAsync(span, offset, bytes, cancellationToken).ConfigureAwait(false);
+                    if (ahead.IsEmpty)
+                    {
+                        await _scratch!.ReadAsync(offset, into, cancellationToken).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        ahead.CopyTo(into);
+                    }
+
+                    held += entries;
                     offset += bytes;
                     left -= entries;
+                    if (held == perPage)
+                    {
+                        await ApplyPageAsync(part, applier, held, step, cancellationToken).ConfigureAwait(false);
+                        held = 0;
+                    }
                 }
+            }
+
+            if (held > 0)
+            {
+                await ApplyPageAsync(part, applier, held, step, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -618,16 +804,11 @@ internal sealed partial class GroupCore
     /// <summary>The spill's scratch closed and its file gone, the account cleared: the query is done with its parts.</summary>
     internal void CloseSpill()
     {
-        if (_scratch is not null)
-        {
-            // What the claims counted, the bytes written: given back once, the claims emptied for a spill after this one,
-            // which reads the free space again (SpilledBytes is the count the run reports).
-            long claimed = _claims.ReleaseAll();
-            _source?.Session.Options.ScratchBudget?.Release(claimed);
-            _scratch.Dispose();
-            _scratch = null;
-        }
-
+        _ahead?.Release();
+        _ahead = null;
+        _ordered = null;
+        _spill?.Dispose();
+        _scratch = null;
         _account.Drops = false;
         _account.Clear();
     }

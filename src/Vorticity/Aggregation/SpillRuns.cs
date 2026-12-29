@@ -135,6 +135,7 @@ internal sealed class SpillScope : IDisposable
     private string? _directory;
     private long _written;
     private long _read;
+    private long _reads;
     private int _runs;
     private int _passes = 1;
     private long _firstHeld = -1;
@@ -169,6 +170,9 @@ internal sealed class SpillScope : IDisposable
     /// <summary>The bytes read back from them.</summary>
     internal long ReadBytes => Interlocked.Read(ref _read);
 
+    /// <summary>The reads that took.</summary>
+    internal long Reads => Interlocked.Read(ref _reads);
+
     /// <summary>
     /// What the query held of its budget when its first run was written, a share of the ceiling; -1 before.
     /// The lanes ask for a doubling of every table that still grows before each batch, and a run comes
@@ -200,6 +204,9 @@ internal sealed class SpillScope : IDisposable
         }
     }
 
+    /// <summary>Whether the host's scratch budget would keep as much again free, <paramref name="bytes"/> more written: what a query does without leaves the others' spills theirs.</summary>
+    internal bool HasRoomTwice(long bytes) => _options.ScratchBudget is not { } budget || (budget.CeilingBytes - budget.ReservedBytes) / 2 >= bytes;
+
     /// <summary>A run of <paramref name="bytes"/> written: the first notes what the query held then.</summary>
     internal void Ran(long bytes)
     {
@@ -211,7 +218,11 @@ internal sealed class SpillScope : IDisposable
     }
 
     /// <summary><paramref name="bytes"/> read back.</summary>
-    internal void Read(long bytes) => Interlocked.Add(ref _read, bytes);
+    internal void Read(long bytes)
+    {
+        Interlocked.Add(ref _read, bytes);
+        Interlocked.Increment(ref _reads);
+    }
 
     /// <summary>The most passes a part read back took (<see cref="RunMerge.MostPasses"/>); 1 when every part fit at once.</summary>
     internal int MergePasses => Volatile.Read(ref _passes);
@@ -768,8 +779,8 @@ internal ref struct SpillReader(ReadOnlySpan<byte> bytes) : IWordSource
 /// entries than the part holds groups. The files go once the last part is merged.
 /// </summary>
 internal sealed class RunMerge(
-    SpillRun[] runs, GroupKeys kind, AggregationPlan plan, AggregateSlot?[] settled, int[] inputs, ScanSource source, QueryMemory memory, SpillScope spill,
-    int bits, int readBytes) : PartSource
+    RunStream[] streams, GroupKeys kind, AggregationPlan plan, AggregateSlot?[] settled, int[] inputs, ScanSource source, QueryMemory memory, SpillScope spill,
+    int bits, int readBytes, RunsAhead? ahead) : PartSource
 {
     internal override int Parts => 1 << bits;
 
@@ -809,6 +820,7 @@ internal sealed class RunMerge(
             }
             catch (VortexMemoryException refused) when (refused.Asked > 0)
             {
+                ahead?.Release();
                 step.Refused(attempt.Held, refused.Asked);
                 if (await step.RoomAsync(step.Asked, cancellationToken).ConfigureAwait(false))
                 {
@@ -872,23 +884,33 @@ internal sealed class RunMerge(
             for (int pass = 0; pass < passes; pass++)
             {
                 PairPass which = new PairPass(pass, passes);
-                foreach (SpillRun run in runs)
+                for (int r = 0; r < streams.Length; r++)
                 {
-                    // As many of the run's sections at a time as a read of readBytes takes, one at least.
+                    // As many of the stream's sections at a time as a read of readBytes takes, one at least.
+                    RunStream stream = streams[r];
                     int section = first;
                     while (section < past)
                     {
                         int end = section + 1;
-                        while (end < past && run.Starts[end + 1] - run.Starts[section] <= readBytes)
+                        while (end < past && stream.Starts[end + 1] - stream.Starts[section] <= readBytes)
                         {
                             end++;
                         }
 
-                        int length = checked((int)(run.Starts[end] - run.Starts[section]));
+                        int length = checked((int)(stream.Starts[end] - stream.Starts[section]));
                         if (length > 0)
                         {
-                            await run.File.ReadAsync(run.Starts[section], buffer.Ensure(length), cancellationToken).ConfigureAwait(false);
-                            MergeSections(run, section, end, buffer.Span(length), keys, slots, which, reading);
+                            ReadOnlyMemory<byte> bytes = ahead is null
+                                ? default
+                                : await ahead.ReadAsync(r, stream.Starts[section], length, cancellationToken).ConfigureAwait(false);
+                            if (bytes.IsEmpty)
+                            {
+                                Memory<byte> into = buffer.Ensure(length);
+                                await stream.File.ReadAsync(stream.Starts[section], into, cancellationToken).ConfigureAwait(false);
+                                bytes = into;
+                            }
+
+                            MergeStretch(stream, section, end, bytes.Span, keys, slots, which, reading);
                         }
 
                         section = end;
@@ -911,6 +933,10 @@ internal sealed class RunMerge(
             buffer.Release();
             buffer = null;
             reading.LetGo();
+            if (!memory.LineIsEmpty)
+            {
+                ahead?.Release();
+            }
 
             // What the account holds goes to the part, which gives it back once its batches are done with, their own blocks
             // counted as they are rented: the account forgets it, and the part's arrays go back to the pool counted nowhere.
@@ -930,6 +956,29 @@ internal sealed class RunMerge(
             reading.LetGo();
             account.LetGo();
             throw;
+        }
+    }
+
+    /// <summary>Sections [<paramref name="first"/>, <paramref name="past"/>) of a stream, read back into <paramref name="bytes"/>, merged a run after the other, each section's in the runs' order.</summary>
+    private void MergeStretch(RunStream stream, int first, int past, ReadOnlySpan<byte> bytes, GroupKeys keys, AggregateSlot[] slots, PairPass pass, TableArrays reading)
+    {
+        if (stream.Runs is [SpillRun alone])
+        {
+            MergeSections(alone, first, past, bytes, keys, slots, pass, reading);
+            return;
+        }
+
+        for (int section = first; section < past; section++)
+        {
+            foreach (SpillRun run in stream.Runs)
+            {
+                int length = (int)(run.Starts[section + 1] - run.Starts[section]);
+                if (length > 0)
+                {
+                    MergeSections(run, section, section + 1, bytes[..length], keys, slots, pass, reading);
+                    bytes = bytes[length..];
+                }
+            }
         }
     }
 
@@ -1006,7 +1055,11 @@ internal sealed class RunMerge(
     }
 
     /// <summary>The runs' files closed and gone.</summary>
-    internal override void Release() => spill.Dispose();
+    internal override void Release()
+    {
+        ahead?.Release();
+        spill.Dispose();
+    }
 
     /// <summary>The part's keys and slots back to the pool, counted nowhere: what they held is the part's to give back.</summary>
     internal override void LetPartGo(GroupKeys keys, AggregateSlot[] slots)

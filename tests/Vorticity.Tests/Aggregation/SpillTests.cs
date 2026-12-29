@@ -69,6 +69,93 @@ public sealed partial class SpillTests
         }
     }
 
+    /// <summary>
+    /// A budget that writes the parts many small runs, a round of the parts after the other: they are read ahead, or gathered
+    /// first, in <paramref name="fewer"/> times fewer reads than one a run.
+    /// </summary>
+    [Theory]
+    [InlineData(1_024, 4)]
+    [InlineData(512, 3)]
+    [InlineData(256, 4)]
+    public async Task ManySmallRunsOfThePartsAreGatheredBeforeTheyComeBack(int kib, int fewer)
+    {
+        (string path, long[] expected) = await WriteAsync();
+        string scratch = TestScratch.Create("vorticity-spill-");
+        try
+        {
+            QueryMemoryBudget budget = new QueryMemoryBudget((long)kib << 10);
+            await using VortexSession session = VortexSession.Create(options =>
+            {
+                options.MaxDegreeOfParallelism = 1;
+                options.MemoryBudget = budget;
+                options.ScratchDirectory = scratch;
+            });
+
+            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+            Vorticity.Aggregation sums = Sums(file);
+            int read = 0;
+            await foreach (KeySum sum in sums.As<KeySum>().ToRecordsAsync(Ct))
+            {
+                Assert.Equal(expected[sum.Key], sum.Sum);
+                read++;
+            }
+
+            Assert.Equal(Keys, read);
+            CoreRun run = sums.Plan.LastRun!.Core!;
+            Assert.True(run.SpilledRuns > 16 * run.SpilledParts, $"{run.SpilledRuns} runs of {run.SpilledParts} parts");
+            Assert.True(fewer * run.SpillReads <= run.SpilledRuns, $"{run.SpillReads} reads for {run.SpilledRuns} runs of {run.SpilledParts} parts, {run.SpilledBytes} bytes");
+            Assert.Equal(0, budget.ReservedBytes);
+            Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
+        }
+        finally
+        {
+            Directory.Delete(scratch, recursive: true);
+            System.IO.File.Delete(path);
+        }
+    }
+
+    /// <summary>A scratch budget that holds the runs once, and not twice: nothing is gathered, and the query ends as it would.</summary>
+    [Fact]
+    public async Task RunsTheScratchDoesNotHoldTwiceComeBackAsTheyAre()
+    {
+        (string path, long[] expected) = await WriteAsync();
+        string scratch = TestScratch.Create("vorticity-spill-");
+        try
+        {
+            QueryMemoryBudget budget = new QueryMemoryBudget(256L << 10);
+            ScratchBudget disk = new ScratchBudget(24L << 20);
+            await using VortexSession session = VortexSession.Create(options =>
+            {
+                options.MaxDegreeOfParallelism = 1;
+                options.MemoryBudget = budget;
+                options.ScratchBudget = disk;
+                options.ScratchDirectory = scratch;
+            });
+
+            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+            Vorticity.Aggregation sums = Sums(file);
+            int read = 0;
+            await foreach (KeySum sum in sums.As<KeySum>().ToRecordsAsync(Ct))
+            {
+                Assert.Equal(expected[sum.Key], sum.Sum);
+                read++;
+            }
+
+            Assert.Equal(Keys, read);
+            CoreRun run = sums.Plan.LastRun!.Core!;
+            Assert.InRange(run.SpilledBytes, disk.CeilingBytes / 2, disk.CeilingBytes);
+            Assert.True(run.SpillReads >= run.SpilledRuns, $"{run.SpillReads} reads for {run.SpilledRuns} runs");
+            Assert.Equal(0, budget.ReservedBytes);
+            Assert.Equal(0, disk.ReservedBytes);
+            Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
+        }
+        finally
+        {
+            Directory.Delete(scratch, recursive: true);
+            System.IO.File.Delete(path);
+        }
+    }
+
     [Fact]
     public async Task APagedCoreSpillsTheValuesItMetAlone()
     {
