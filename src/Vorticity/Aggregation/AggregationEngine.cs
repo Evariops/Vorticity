@@ -1002,8 +1002,8 @@ internal sealed class AggregationPartition
     // The component of a composite key that streams, its own index, the component group of each
     // group and of each row of the batch: what tells a group a later row may still join from one
     // no row to come can.
-    private readonly int _streaming = -1;
-    private readonly GroupKeys? _componentKeys;
+    private int _streaming = -1;
+    private GroupKeys? _componentKeys;
     private readonly GroupRanges _componentRanges = new GroupRanges();
     private ScratchBlock<int> _componentOf;
     private ScratchBlock<int> _componentRows;
@@ -1254,11 +1254,13 @@ internal sealed class AggregationPartition
     }
 
     /// <summary>Whether the lane's table can go to a spill: a table that grows, its keys and every state of its slots in bytes.</summary>
-    internal bool CanEvict
+    internal bool CanEvict => _streaming < 0 && TableSpills;
+
+    private bool TableSpills
     {
         get
         {
-            if (_spill is null || !_plan.LanesSpill || Keys is not { Spills: true } || _streaming >= 0 || Top is not null || _core is not null)
+            if (_spill is null || !_plan.LanesSpill || Keys is not { Spills: true } || Top is not null || _core is not null)
             {
                 return false;
             }
@@ -1344,17 +1346,34 @@ internal sealed class AggregationPartition
     /// which the budget would not grant. From the first call on, its arrays take past the budget within a
     /// batch rather than fail.
     /// </summary>
+    /// <remarks>
+    /// Never on one sorted column, whose index forgets each batch's values as it goes. On several, one of them sorted, once
+    /// the values of one value of it are more than the budget holds: the index forgets no more, and goes as any other's.
+    /// </remarks>
     internal bool MustEvict(int rows)
     {
-        if (!CanEvict || Memory is null || _arrays is not { } arrays)
+        if (!TableSpills || Memory is null || _arrays is not { } arrays)
         {
             return false;
         }
 
         arrays.Overdraws = true;
+        if (_streaming >= 0 && _componentKeys is null)
+        {
+            arrays.Relieved();
+            return false;
+        }
+
         _spilling = true;
         _coming = rows;
-        return MemoryPressed();
+        if (!MemoryPressed())
+        {
+            return false;
+        }
+
+        _streaming = -1;
+        _componentKeys = null;
+        return true;
     }
 
     /// <summary>The most shares a table's heavy groups go to the scratch in, each a walk of their pairs.</summary>

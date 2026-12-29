@@ -310,7 +310,9 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
                     continue;
                 }
 
-                // Its values were told as they were met; those met from now on are told at the end.
+                // Its values were told as they were met; those met from now on are told at the end. Those of a sorted column's
+                // values before were forgotten, and no row to come holds one.
+                _streaming = -1;
                 await _partition.EvictAsync(_cancellationToken).ConfigureAwait(false);
                 _silent |= _partition.Evicted;
             }
@@ -387,7 +389,7 @@ internal sealed class DistinctBatches : IAsyncEnumerator<RecordBatch>
 
         // Under a budget that would cut them, batches of new values a sixteenth of its ceiling at most,
         // which the index takes past it before it goes to the scratch.
-        spec = AggregationEngine.Batched(spec, _memory, 1, plan.LanesSpill && _streaming < 0 ? AggregationEngine.LaneRowBytes : 0);
+        spec = AggregationEngine.Batched(spec, _memory, 1, plan.LanesSpill ? AggregationEngine.LaneRowBytes : 0);
         await AggregationEngine.AdmitAsync(_memory, 1, spec.Options.BatchRows, _cancellationToken).ConfigureAwait(false);
 
         // The statistics' bounds, as a group by takes them: an integer they bound is numbered by its
