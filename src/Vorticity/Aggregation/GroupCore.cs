@@ -337,7 +337,7 @@ internal sealed partial class GroupCore
             return NewPagedTable(part.Index);
         }
 
-        SubTable first = NewTable(0);
+        SubTable first = NewTable(part.Shared, part.Prefix);
         first.Reserve((int)Math.Min(QuarterStep(entries), _tableGroups));
         return first;
     }
@@ -939,7 +939,7 @@ internal sealed partial class GroupCore
             return;
         }
 
-        int depth = Math.Min(MostDepth, (int)Math.Ceiling(Math.Log2((double)expected / target)));
+        int depth = Math.Min(MostDepth, part.Shared + (int)Math.Ceiling(Math.Log2((double)expected / target)));
         for (int t = 0; t < part.Tables.Count; t++)
         {
             while (part.Tables[t].Depth < depth)
@@ -2064,6 +2064,15 @@ internal sealed class CorePart
     /// <summary>The bits of the hash past the part's the directory takes.</summary>
     internal int Depth;
 
+    /// <summary>The bits of the hash past the part's that the groups brought back share, a share of the part's at a time; 0 for the whole part.</summary>
+    internal int Shared { get; private set; }
+
+    /// <summary>Those bits.</summary>
+    internal int Prefix { get; private set; }
+
+    /// <summary>The hashes of the part to bring back next, a share of it brought back; null before.</summary>
+    internal HashSpan? Next;
+
     /// <summary>The groups of the sub-tables, as the last application left them.</summary>
     internal int Groups;
 
@@ -2113,6 +2122,21 @@ internal sealed class CorePart
 
         Depth = 0;
         Directory[0] = 0;
+        Shared = 0;
+        Prefix = 0;
+    }
+
+    /// <summary>The part, empty, takes the groups alone whose hash has <paramref name="prefix"/> in its <paramref name="shared"/> bits past the part's: every place of its directory is its first sub-table's.</summary>
+    internal void Share(int shared, int prefix)
+    {
+        Restart();
+        while (Depth < shared)
+        {
+            Grow();
+        }
+
+        Shared = shared;
+        Prefix = prefix;
     }
 
     /// <summary>The part's directory given back to the pool, the part read and its sub-tables let go.</summary>
@@ -3023,6 +3047,31 @@ internal sealed class CoreApplier
         _setEntries.AsSpan(0, set).CopyTo(_entryAt.AsSpan(clear));
         _setBatches.AsSpan(0, set).CopyTo(_batchAt.AsSpan(clear));
         return clear;
+    }
+
+    /// <summary>The entries of <paramref name="batch"/> whose keys are among those <paramref name="part"/> takes (<see cref="CorePart.Share"/>), side by side at its start: how many.</summary>
+    internal int Keep(CorePart part, PartBatch batch)
+    {
+        Scratch.Grow(ref _tableOf, batch.Count);
+        Span<int> bits = _tableOf.AsSpan(0, batch.Count);
+        _core.Kind.TablesOf(batch, _core.Shape, GroupCore.PartShift - part.Shared, (1 << part.Shared) - 1, bits);
+        int words = _core.Shape.Words;
+        Span<ulong> entries = batch.Words.AsSpan(batch.Start, batch.Count * words);
+        int kept = 0;
+        for (int e = 0; e < bits.Length; e++)
+        {
+            if (bits[e] == part.Prefix)
+            {
+                if (kept < e)
+                {
+                    entries.Slice(e * words, words).CopyTo(entries[(kept * words)..]);
+                }
+
+                kept++;
+            }
+        }
+
+        return kept;
     }
 
     /// <summary>The entries <paramref name="entries"/> of a batch into a sub-table: their keys found or added, their records merged.</summary>

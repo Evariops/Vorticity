@@ -873,7 +873,51 @@ internal sealed class RunMerge(
     RunStream[] streams, GroupKeys kind, AggregationPlan plan, AggregateSlot?[] settled, int[] inputs, ScanSource source, QueryMemory memory, SpillScope spill,
     int bits, int readBytes, RunsAhead? ahead) : PartSource
 {
-    internal override int Parts => 1 << bits;
+    // The hashes of each part: a stretch of the sections each at first, then the halves cut from a part refused, at the end.
+    private readonly List<HashSpan> _spans = SpansOf(bits);
+
+    internal override int Parts
+    {
+        get
+        {
+            lock (_spans)
+            {
+                return _spans.Count;
+            }
+        }
+    }
+
+    private static List<HashSpan> SpansOf(int bits)
+    {
+        List<HashSpan> spans = new List<HashSpan>(1 << bits);
+        for (int part = 0; part < 1 << bits; part++)
+        {
+            (int first, int past) = SpillRun.Of(part, bits);
+            spans.Add(HashSpan.Of(first, past));
+        }
+
+        return spans;
+    }
+
+    /// <summary>The hashes of part <paramref name="part"/>, those left once halved.</summary>
+    private HashSpan SpanOf(int part)
+    {
+        lock (_spans)
+        {
+            return _spans[part];
+        }
+    }
+
+    /// <summary>Part <paramref name="part"/> left the first half of its hashes, the others a part at the end, which whoever merges next takes.</summary>
+    private void Halve(int part)
+    {
+        lock (_spans)
+        {
+            HashSpan half = _spans[part].Half;
+            _spans[part] = half;
+            _spans.Add(half.Next);
+        }
+    }
 
     internal (GroupKeys Keys, AggregateSlot[] Slots) Empty() => (kind.ForSpill(null), AggregationPartition.NewSlots(plan, settled, source));
 
@@ -886,15 +930,16 @@ internal sealed class RunMerge(
     /// <summary>
     /// A part merged in one pass, as its runs hold it. Refused memory, it gives back what it took and waits for that much and
     /// the block it was refused, then reads its runs again (<see cref="MemoryStep"/>). Once no other work under the budget
-    /// would make the room, a plan that counts distinct pairs merges it in four times as many passes, and so on, each a read of
-    /// the part's runs that keeps a share of the values alone (<see cref="PairPass"/>): a group whose distinct values outweigh
-    /// the budget, one customer's of all, is counted a share at a time where its pairs, which go whole to its part, were
-    /// refused whatever the parts. Any other goes past the ceiling, the one work under the budget that does.
+    /// would make the room, it keeps half its hashes and leaves the others to a part of their own (<see cref="Halve"/>), a
+    /// part of a section's when a section's are too many, read with the section's others and kept apart from them. One group
+    /// that outweighs the budget by its distinct values is merged in four times as many passes, and so on, each a read of
+    /// the part's runs that keeps a share of the values alone (<see cref="PairPass"/>).
     /// </summary>
     /// <remarks>
-    /// More passes make the part's tables smaller, never the page its runs are read through nor a section's states: once the
-    /// tables weigh less than those, no more passes are made, and what is asked is counted whatever the process holds. A page
-    /// refused under a limit others held whole made 1024 passes of tables still empty, thirty seconds for a million rows.
+    /// Halves and passes make the part's tables smaller, never the page its runs are read through nor a section's states: once
+    /// the tables weigh less than those, or all of them a sixteenth of the budget, the part goes past it in its turn, the one
+    /// work under the budget that does. A page refused under a limit others held whole made 1024 passes of tables still
+    /// empty, thirty seconds for a million rows.
     /// </remarks>
     internal override async ValueTask<(GroupKeys Keys, AggregateSlot[] Slots, long Reserved, long Measured)> MergeAsync(int part, CancellationToken cancellationToken)
     {
@@ -907,7 +952,7 @@ internal sealed class RunMerge(
             Attempt attempt = new Attempt { GoesPast = past };
             try
             {
-                return await MergeAsync(part, passes, step, attempt, cancellationToken).ConfigureAwait(false);
+                return await MergeAsync(SpanOf(part), passes, step, attempt, cancellationToken).ConfigureAwait(false);
             }
             catch (VortexMemoryException refused) when (refused.Asked > 0)
             {
@@ -918,8 +963,13 @@ internal sealed class RunMerge(
                     continue;
                 }
 
-                bool least = attempt.Tables <= attempt.Held - attempt.Tables;
-                if (!least && passes < MostPasses && CountsPairs())
+                bool least = attempt.Tables <= attempt.Held - attempt.Tables || step.Asked <= memory.Ceiling / 16;
+                if (!least && attempt.Groups > 1 && SpanOf(part).Width > 1)
+                {
+                    Halve(part);
+                    step.Smaller();
+                }
+                else if (!least && passes < MostPasses && CountsPairs())
                 {
                     passes *= 4;
                     step.Smaller();
@@ -927,11 +977,6 @@ internal sealed class RunMerge(
                 }
                 else if (!await step.HoldAsync(step.Asked, cancellationToken).ConfigureAwait(false))
                 {
-                    if (!least)
-                    {
-                        throw;
-                    }
-
                     past = true;
                 }
             }
@@ -945,6 +990,9 @@ internal sealed class RunMerge(
 
         internal long Tables { get; set; }
 
+        /// <summary>The groups its tables held.</summary>
+        internal int Groups { get; set; }
+
         /// <summary>Whether it is refused nothing, what it takes counted past what the process may hold.</summary>
         internal bool GoesPast { get; init; }
     }
@@ -954,9 +1002,9 @@ internal sealed class RunMerge(
         _countsPairs ??= Array.Exists(AggregationPartition.NewSlots(plan, settled, source), static slot => slot.CountsPairs);
 
     private async ValueTask<(GroupKeys Keys, AggregateSlot[] Slots, long Reserved, long Measured)> MergeAsync(
-        int part, int passes, MemoryStep step, Attempt attempt, CancellationToken cancellationToken)
+        HashSpan span, int passes, MemoryStep step, Attempt attempt, CancellationToken cancellationToken)
     {
-        (int first, int past) = SpillRun.Of(part, bits);
+        (int first, int past) = span.Sections;
 
         // Each array reserved alone, nothing ahead: a quarter of a megabyte ahead a part outweighs the
         // small parts of a small budget.
@@ -1001,7 +1049,7 @@ internal sealed class RunMerge(
                                 bytes = into;
                             }
 
-                            MergeStretch(stream, section, end, bytes.Span, keys, slots, which, reading);
+                            MergeStretch(stream, section, end, span, bytes.Span, keys, slots, which, reading);
                         }
 
                         section = end;
@@ -1042,6 +1090,7 @@ internal sealed class RunMerge(
         catch
         {
             attempt.Tables = account.Reserved;
+            attempt.Groups = keys.Count;
             attempt.Held = account.Reserved + reading.Reserved + (buffer?.Held ?? 0);
             buffer?.Release();
             reading.LetGo();
@@ -1051,11 +1100,11 @@ internal sealed class RunMerge(
     }
 
     /// <summary>Sections [<paramref name="first"/>, <paramref name="past"/>) of a stream, read back into <paramref name="bytes"/>, merged a run after the other, each section's in the runs' order.</summary>
-    private void MergeStretch(RunStream stream, int first, int past, ReadOnlySpan<byte> bytes, GroupKeys keys, AggregateSlot[] slots, PairPass pass, TableArrays reading)
+    private void MergeStretch(RunStream stream, int first, int past, HashSpan span, ReadOnlySpan<byte> bytes, GroupKeys keys, AggregateSlot[] slots, PairPass pass, TableArrays reading)
     {
         if (stream.Runs is [SpillRun alone])
         {
-            MergeSections(alone, first, past, bytes, keys, slots, pass, reading);
+            MergeSections(alone, first, past, span, bytes, keys, slots, pass, reading);
             return;
         }
 
@@ -1066,7 +1115,7 @@ internal sealed class RunMerge(
                 int length = (int)(run.Starts[section + 1] - run.Starts[section]);
                 if (length > 0)
                 {
-                    MergeSections(run, section, section + 1, bytes[..length], keys, slots, pass, reading);
+                    MergeSections(run, section, section + 1, span, bytes[..length], keys, slots, pass, reading);
                     bytes = bytes[length..];
                 }
             }
@@ -1076,15 +1125,16 @@ internal sealed class RunMerge(
     /// <summary>
     /// The groups of sections [<paramref name="first"/>, <paramref name="past"/>) of a run, read back into
     /// <paramref name="bytes"/>, merged into the part's table: in a pass past the first (<paramref name="pass"/>), the
-    /// distinct pairs of its share alone, the other states merged once already.
+    /// distinct pairs of its share alone, the other states merged once already; of a part of a section
+    /// (<see cref="HashSpan.Partial"/>), the groups <paramref name="span"/> holds alone.
     /// </summary>
-    private void MergeSections(SpillRun run, int first, int past, ReadOnlySpan<byte> bytes, GroupKeys keys, AggregateSlot[] slots, PairPass pass, TableArrays reading)
+    private void MergeSections(SpillRun run, int first, int past, HashSpan span, ReadOnlySpan<byte> bytes, GroupKeys keys, AggregateSlot[] slots, PairPass pass, TableArrays reading)
     {
         SpillReader reader = new SpillReader(bytes);
         ScratchBlock<int> map = default;
         try
         {
-            MergeSections(run, first, past, ref reader, keys, slots, pass, ref map, reading);
+            MergeSections(run, first, past, span, ref reader, keys, slots, pass, ref map, reading);
         }
         finally
         {
@@ -1093,7 +1143,7 @@ internal sealed class RunMerge(
     }
 
     private void MergeSections(
-        SpillRun run, int first, int past, ref SpillReader reader, GroupKeys keys, AggregateSlot[] slots, PairPass pass, ref ScratchBlock<int> map, TableArrays reading)
+        SpillRun run, int first, int past, HashSpan span, ref SpillReader reader, GroupKeys keys, AggregateSlot[] slots, PairPass pass, ref ScratchBlock<int> map, TableArrays reading)
     {
         for (int section = first; section < past; section++)
         {
@@ -1105,9 +1155,21 @@ internal sealed class RunMerge(
 
             // The section's keys, each to its group in the part; then its states into slots of their own,
             // groups 0 on, records first, then what each slot keeps apart; then merged.
-            Scratch.Grow(ref map, count);
+            Scratch.Grow(ref map, span.Partial ? 2 * count : count);
             Span<int> into = map.AsSpan(0, count);
-            keys.ReadKeys(ref reader, into);
+            ReadOnlySpan<int> chosen = Numbers.Upto(count);
+            if (span.Partial)
+            {
+                Span<int> places = map.AsSpan(count, count);
+                int held = ReadChosen(ref reader, span, keys, into, places, reading);
+                into = into[..held];
+                chosen = places[..held];
+            }
+            else
+            {
+                keys.ReadKeys(ref reader, into);
+            }
+
             AggregateSlot[] read = AggregationPartition.NewSlots(plan, settled, source, out GroupRecords? records, reading);
             try
             {
@@ -1120,13 +1182,12 @@ internal sealed class RunMerge(
                     }
                 }
 
-                ReadOnlySpan<int> all = Numbers.Upto(count);
                 for (int i = 0; i < slots.Length; i++)
                 {
                     slots[i].EnsureGroups(keys.Count);
                     if (inputs[i] != AggregationPartition.Settled && (pass.Pass == 0 || slots[i].CountsPairs))
                     {
-                        slots[i].MergeFrom(read[i], all, into);
+                        slots[i].MergeFrom(read[i], chosen, into);
                     }
                 }
             }
@@ -1142,6 +1203,43 @@ internal sealed class RunMerge(
                     }
                 }
             }
+        }
+    }
+
+    /// <summary>
+    /// A section's keys, as many as <paramref name="into"/> holds, those whose hash <paramref name="span"/> holds added to
+    /// <paramref name="keys"/>: their places in the section into <paramref name="places"/>, and their groups in
+    /// <paramref name="keys"/> into <paramref name="into"/>, as many as it returns.
+    /// </summary>
+    private int ReadChosen(ref SpillReader reader, HashSpan span, GroupKeys keys, Span<int> into, Span<int> places, TableArrays reading)
+    {
+        GroupKeys section = kind.ForSpill(reading);
+        Block<ulong> hashes = default;
+        Block<int> groups = default;
+        try
+        {
+            section.ReadKeys(ref reader, into);
+            hashes = Blocks.Rent<ulong>(section.Count);
+            groups = Blocks.Rent<int>(into.Length);
+            section.Hashes(hashes.AsSpan(0, section.Count));
+            int held = 0;
+            for (int i = 0; i < into.Length; i++)
+            {
+                if (span.Holds(hashes[into[i]]))
+                {
+                    groups[held] = into[i];
+                    places[held++] = i;
+                }
+            }
+
+            section.MergeInto(keys, groups.AsSpan(0, held), into[..held]);
+            return held;
+        }
+        finally
+        {
+            Blocks.Return(hashes);
+            Blocks.Return(groups);
+            section.Release();
         }
     }
 

@@ -5716,8 +5716,7 @@ internal static class AggregationEngine
             source.Session.Lanes, parts, Math.Min(degree, parts),
             async (item, stop) =>
             {
-                int part = merge.Take();
-                if (part < parts)
+                if (merge.TryTake(out int part))
                 {
                     (partKeys[part], partSlots[part], _, _) = await merge.MergeAsync(part, stop).ConfigureAwait(false);
                 }

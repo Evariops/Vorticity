@@ -436,10 +436,19 @@ internal sealed partial class GroupCore
     /// <summary>The bytes of the scratch's page at least.</summary>
     private const int LeastPage = 64 * 1024;
 
+    /// <summary>The bits of the hash past the part's a share of a part brought back has of its own at most: 4096 shares, each a read of the part's runs.</summary>
+    private const int MostShared = 12;
+
     /// <summary>
     /// A spilled part's groups in memory again: every run read back a page at a time and applied into
     /// the part's sub-tables, which merges the groups the runs share; the runs dropped.
     /// </summary>
+    /// <remarks>
+    /// Refused memory once nothing else goes on that would make the room, half the part's groups, by the next bit of their
+    /// hashes, then half of those, each a read of the runs that keeps them alone: the runs stay with the part until its last
+    /// share is brought back (<see cref="CorePart.Next"/>), as many again at a time once the room is back. A share refused at
+    /// a sixteenth of the budget goes past it in its turn instead: others hold the rest.
+    /// </remarks>
     internal async ValueTask MaterializeAsync(CorePart part, CancellationToken cancellationToken)
     {
         if (part.Runs is null)
@@ -453,7 +462,8 @@ internal sealed partial class GroupCore
         TakePages();
         if (_memory is not { } memory)
         {
-            await ReadBackAsync(part, TakeTables(part), step: null, cancellationToken).ConfigureAwait(false);
+            _ = await ReadBackAsync(part, TakeTables(part), step: null, account: null, cancellationToken).ConfigureAwait(false);
+            part.Runs = null;
             return;
         }
 
@@ -470,12 +480,20 @@ internal sealed partial class GroupCore
         // part is refused memory, it is there to be read again.
         SubTable[] since = [];
         using MemoryStep step = memory.Step();
+        HashSpan whole = HashSpan.Of(part.Index, part.Index + 1);
+        HashSpan span = part.Next ?? whole;
+        if (part.Next is not null && span.Doubles && memory.CanGrow(3 * _broughtBack))
+        {
+            span = span.Double;
+        }
+
+        bool past = false;
         while (true)
         {
             // An account of the attempt's own, which tells what it held and gives it all back at once. A Distinct's part,
-            // which cannot start again, takes past the budget what a page asks beyond what it waited for.
+            // whose keys are told as they enter its set, is refused between two pages alone.
             TableArrays account = TableArrays.OfStep(memory, step);
-            account.Overdraws = Emitter is not null;
+            account.Overdraws = past || Emitter is not null;
             _readBack = account;
             try
             {
@@ -484,15 +502,41 @@ internal sealed partial class GroupCore
                     since = TakeTables(part);
                 }
 
-                await ReadBackAsync(part, since, step, cancellationToken).ConfigureAwait(false);
-                return;
-            }
-            catch (VortexMemoryException refused) when (refused.Asked > 0 && Emitter is null)
-            {
-                // The part's groups are in its runs still: read again once what they held and the block refused are there.
+                part.Share(span.Shared - SpillRun.SectionBits, (int)((span.First - whole.First) / span.Width));
+                long refused = 0;
+                try
+                {
+                    refused = await ReadBackAsync(part, since, step, account, cancellationToken).ConfigureAwait(false);
+                }
+                catch (VortexMemoryException error) when (error.Asked > 0 && Emitter is null)
+                {
+                    refused = error.Asked;
+                }
+
+                if (refused == 0)
+                {
+                    _broughtBack = account.Out;
+                    part.Next = span.Next;
+                    part.Runs = span.Past == whole.Past ? null : part.Runs;
+                    return;
+                }
+
+                // The groups are in the runs still, but those a Distinct told, written as told: read again once what they held
+                // and the block refused are there, or half of them.
                 _ahead?.Release();
                 long held = account.Out;
-                _ = TakeTables(part);
+                int groups = 0;
+                foreach (SubTable table in part.Tables)
+                {
+                    groups += table.Keys.Count;
+                }
+
+                SubTable[] met = TakeTables(part);
+                if (Emitter is not null)
+                {
+                    await WriteTablesAsync(part, met, emitted: true, cancellationToken).ConfigureAwait(false);
+                }
+
                 account.LetGo();
                 if (since.Length > 0)
                 {
@@ -500,10 +544,15 @@ internal sealed partial class GroupCore
                     since = [];
                 }
 
-                step.Refused(held, refused.Asked);
-                if (!await step.HoldAsync(step.Asked, cancellationToken).ConfigureAwait(false))
+                step.Refused(held, refused);
+                if (!Halves(part, groups, held))
                 {
-                    throw;
+                    past = !await step.HoldAsync(step.Asked, cancellationToken).ConfigureAwait(false);
+                }
+                else if (!await step.RoomAsync(step.Asked, cancellationToken).ConfigureAwait(false))
+                {
+                    span = span.Half;
+                    step.Smaller();
                 }
             }
             finally
@@ -513,6 +562,15 @@ internal sealed partial class GroupCore
             }
         }
     }
+
+    // What the last share of a part brought back held.
+    private long _broughtBack;
+
+    /// <summary>
+    /// Whether a part, or its share, whose <paramref name="groups"/> held <paramref name="held"/> bytes is brought back in halves once
+    /// refused more: not a page's, numbered whole; not one group's; nor one a sixteenth of the budget holds.
+    /// </summary>
+    private bool Halves(CorePart part, int groups, long held) => !Paged && groups > 1 && part.Shared < MostShared && held > _memory!.Ceiling / 16;
 
     /// <summary>
     /// The runs of the parts spilled as their readers read them, a part after the other: gathered first when they are many and
@@ -664,10 +722,11 @@ internal sealed partial class GroupCore
 
     /// <summary>
     /// The part's runs read back once and applied, then the sub-tables it made <paramref name="since"/> it first spilled, for
-    /// <paramref name="step"/>, which are let go once the part is whole. A <c>Distinct</c>'s part, whose keys are told
-    /// as they enter its set, cannot start again: each of its pages waits for its room before it is applied (<see cref="Growth"/>).
+    /// <paramref name="step"/>, which are let go once the part is whole; of a share of the part, the entries it takes alone
+    /// (<see cref="CorePart.Share"/>). A <c>Distinct</c>'s keys are told as they enter their set: each page waits for its
+    /// room before it is applied (<see cref="Growth"/>), and what was refused is returned, 0 once the part is whole.
     /// </summary>
-    private async ValueTask ReadBackAsync(CorePart part, SubTable[] since, MemoryStep? step, CancellationToken cancellationToken)
+    private async ValueTask<long> ReadBackAsync(CorePart part, SubTable[] since, MemoryStep? step, TableArrays? account, CancellationToken cancellationToken)
     {
         List<PartRun> runs = part.Runs!;
         CoreApplier applier = new CoreApplier(this, lane: null);
@@ -711,20 +770,24 @@ internal sealed partial class GroupCore
                         ahead.CopyTo(into);
                     }
 
-                    held += entries;
+                    held += part.Shared == 0 ? entries : applier.Keep(part, new PartBatch(_words, held * Shape.Words, entries) { Count = entries });
                     offset += bytes;
                     left -= entries;
                     if (held == perPage)
                     {
-                        await ApplyPageAsync(part, applier, held, step, cancellationToken).ConfigureAwait(false);
+                        if (await ApplyPageAsync(part, applier, held, step, account, cancellationToken).ConfigureAwait(false) is > 0 and long refused)
+                        {
+                            return refused;
+                        }
+
                         held = 0;
                     }
                 }
             }
 
-            if (held > 0)
+            if (held > 0 && await ApplyPageAsync(part, applier, held, step, account, cancellationToken).ConfigureAwait(false) is > 0 and long asked)
             {
-                await ApplyPageAsync(part, applier, held, step, cancellationToken).ConfigureAwait(false);
+                return asked;
             }
         }
 
@@ -736,9 +799,9 @@ internal sealed partial class GroupCore
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 from = table.CopyEntries(Shape, from, _words, out int copied);
-                if (copied > 0)
+                if (copied > 0 && await ApplyPageAsync(part, applier, copied, step, account, cancellationToken).ConfigureAwait(false) is > 0 and long refused)
                 {
-                    await ApplyPageAsync(part, applier, copied, step, cancellationToken).ConfigureAwait(false);
+                    return refused;
                 }
             }
         }
@@ -749,16 +812,31 @@ internal sealed partial class GroupCore
         }
 
         part.Silent = false;
-        part.Runs = null;
+        return 0;
     }
 
-    /// <summary>The first <paramref name="entries"/> entries of the words read applied to the part, its reader waited for when the values told it pass what may wait for it.</summary>
-    private async ValueTask ApplyPageAsync(CorePart part, CoreApplier applier, int entries, MemoryStep? step, CancellationToken cancellationToken)
+    /// <summary>
+    /// The first <paramref name="entries"/> entries of the words read applied to the part, its reader waited for when the
+    /// values told it pass what may wait for it: 0, or the bytes a <c>Distinct</c>'s page may take, once nothing else goes on
+    /// that would make the room and the part is brought back in halves (<see cref="Halves"/>).
+    /// </summary>
+    private async ValueTask<long> ApplyPageAsync(CorePart part, CoreApplier applier, int entries, MemoryStep? step, TableArrays? account, CancellationToken cancellationToken)
     {
         if (Emitter is not null && step is not null)
         {
-            // What the process cannot hold ahead is asked again a block at a time, as the page is applied.
-            _ = await step.HoldAsync(Growth(entries), cancellationToken).ConfigureAwait(false);
+            long growth = Growth(entries);
+            if (Halves(part, part.Groups, account!.Out))
+            {
+                if (!await step.RoomAsync(growth, cancellationToken).ConfigureAwait(false))
+                {
+                    return growth;
+                }
+            }
+            else
+            {
+                // What the process cannot hold ahead is asked again a block at a time, as the page is applied.
+                _ = await step.HoldAsync(growth, cancellationToken).ConfigureAwait(false);
+            }
         }
 
         PartBatch batch = new PartBatch(_words, 0, entries) { Count = entries };
@@ -777,6 +855,8 @@ internal sealed partial class GroupCore
         {
             await emitter.ReaderAsync(_memory, cancellationToken).ConfigureAwait(false);
         }
+
+        return 0;
     }
 
     /// <summary>

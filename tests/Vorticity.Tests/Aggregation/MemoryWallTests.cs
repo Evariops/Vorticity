@@ -12,12 +12,13 @@ namespace Vorticity.Tests.Aggregation;
 
 public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClassFixture<MemoryWallTests.Files>
 {
-    private const int Few = 200_000;
+    private const int Few = 100_000;
     private const int Many = 10 * Few;
     private const long Budget = 4L << 20;
 
-    // What no question goes on without: a batch decoded, the page its scratch is read and written by.
-    private const long Floor = 1L << 20;
+    // What goes on without asking: the pages the scratch is read and written by, and on each lane a page of values for a batch
+    // begun.
+    private static long Floor(int lanes) => (512L << 10) + (lanes * (128L << 10));
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
@@ -66,18 +67,34 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
     [MemberData(nameof(Cases))]
     public async Task TenTimesTheRowsHoldNoMore(string question, int degree, int together)
     {
-        long few = await PeakAsync(question, degree, together, files.FewPath);
-        long many = await PeakAsync(question, degree, together, files.ManyPath);
+        long few = await PeakAsync(question, degree, together, Budget, files.FewPath);
+        long many = await PeakAsync(question, degree, together, Budget, files.ManyPath);
+        long most = Budget + Floor(degree * together);
         Assert.True(
-            few <= Budget + Floor && many <= Budget + Floor,
+            few <= most && many <= most,
             $"{question} at {degree}, {together} together: {few >> 10} KiB held at its peak over {Few} rows, {many >> 10} over {Many}, under {Budget >> 10}");
     }
 
-    private static async Task<long> PeakAsync(string question, int degree, int together, string path)
+    /// <summary>A part of the groups weighs several times the budget: it comes back from the scratch in halves, then in halves of those.</summary>
+    [Theory]
+    [InlineData("numbers")]
+    [InlineData("texts")]
+    [InlineData("composite")]
+    [InlineData("greatest texts")]
+    [InlineData("distinct counts")]
+    [InlineData("distinct")]
+    public async Task APartLargerThanTheBudgetIsReadInHalves(string question)
+    {
+        const long Little = 256L << 10;
+        long held = await PeakAsync(question, 1, 1, Little, files.ManyPath);
+        Assert.True(held <= Little + Floor(1), $"{question}: {held >> 10} KiB held at its peak under {Little >> 10}");
+    }
+
+    private static async Task<long> PeakAsync(string question, int degree, int together, long bytes, string path)
     {
         Func<VortexFile, Task<long>> ask = s_questions[question];
         long expected = (await AskAsync(ask, 4, 1, new QueryMemoryBudget(2L << 30), path))[0];
-        QueryMemoryBudget budget = new QueryMemoryBudget(Budget);
+        QueryMemoryBudget budget = new QueryMemoryBudget(bytes);
         Assert.All(await AskAsync(ask, degree, together, budget, path), answer => Assert.Equal(expected, answer));
         Assert.Equal(0, budget.ReservedBytes);
         return budget.PeakBytes;

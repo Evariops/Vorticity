@@ -779,7 +779,7 @@ internal sealed class PackedKeys<TKey> : GroupKeys
         {
             for (int p = 0; p < _parts.Length; p++)
             {
-                _parts[p].MergeInto(into._parts[p], partMaps.AsSpan(starts[p], _parts[p].Count));
+                MergePartInto(into, p, groups, partMaps.AsSpan(starts[p], _parts[p].Count));
             }
 
             using Scratch<int> idScratch = new(_parts.Length, stackalloc int[StackParts]);
@@ -801,6 +801,47 @@ internal sealed class PackedKeys<TKey> : GroupKeys
         }
 
         MergeSeen(target);
+    }
+
+    /// <summary>
+    /// The numbers of column <paramref name="p"/>'s values in <paramref name="into"/>, by their numbers here: every value's
+    /// when every group is merged, those of <paramref name="groups"/> alone otherwise, a part of a table the target has no
+    /// room for the rest of.
+    /// </summary>
+    private void MergePartInto(PackedKeys<TKey> into, int p, ReadOnlySpan<int> groups, Span<int> map)
+    {
+        if (groups.Length == Count)
+        {
+            _parts[p].MergeInto(into._parts[p], map);
+            return;
+        }
+
+        Block<int> met = Buffers.Blocks.Rent<int>(Math.Max(2 * map.Length, 1));
+        try
+        {
+            map.Fill(-1);
+            int count = 0;
+            foreach (int group in groups)
+            {
+                int id = Id(_keys[group], p);
+                if (map[id] < 0)
+                {
+                    map[id] = count;
+                    met[count++] = id;
+                }
+            }
+
+            Span<int> numbers = met.AsSpan(map.Length, count);
+            _parts[p].MergeInto(into._parts[p], met.AsSpan(0, count), numbers);
+            for (int i = 0; i < count; i++)
+            {
+                map[met[i]] = numbers[i];
+            }
+        }
+        finally
+        {
+            Buffers.Blocks.Return(met);
+        }
     }
 
     /// <summary>By the word's hash, once the partitions are rebased on shared indexes of the columns: the same tuple, the same word everywhere.</summary>
