@@ -1037,7 +1037,7 @@ internal sealed class EstimateQuery : ResultQuery
                 _columns = query.NewColumns();
                 VortexSessionOptions options = query.Session.Options;
                 DType dtype = VortexTypes.ToDType(query.Schema, new DTypeArena());
-                _account = new WorkAccount(QueryMemoryBudget.Of(query.Session), "estimate");
+                _account = new WorkAccount(QueryMemoryBudget.Of(query.Session), "estimate", refuses: false);
                 _store = (StructStore)ColumnStores.Create(dtype, _account, options.Extensions);
                 _arena = new CanonicalArena(GroupBatches.ResultNodes(dtype.FieldCount), _account);
                 _order = new int[query._groups];

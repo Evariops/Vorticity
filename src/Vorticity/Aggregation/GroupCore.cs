@@ -428,14 +428,23 @@ internal sealed partial class GroupCore
 
     /// <summary>
     /// The core of a query, or null when it runs on its lanes' tables alone: the switch is off, the
-    /// lanes are fewer than <see cref="DefaultLanes"/>, or the core cannot hold its groups (<see cref="Holding"/>).
+    /// lanes are fewer than <see cref="DefaultLanes"/>, their caches and batches would take more than half the budget
+    /// (<see cref="Fits"/>), or the core cannot hold its groups (<see cref="Holding"/>).
     /// </summary>
     internal static GroupCore? Of(
         AggregationPlan plan, AggregateSlot?[] settled, ColumnShape[] columns, int[] inputs, ScanSource source, KeyFacts? facts, bool sorted, KeyTop? top, int lanes,
         QueryMemory? memory = null) =>
-        plan.Core && lanes >= (plan.CoreLanes ?? DefaultLanes)
+        plan.Core && lanes >= (plan.CoreLanes ?? DefaultLanes) && (memory is null || plan.CoreLean || plan.CoreLanes is not null || Fits(lanes, memory.Ceiling))
             ? Holding(plan, settled, columns, inputs, source, facts, sorted, top, lanes, memory, lean: plan.CoreLean)
             : null;
+
+    /// <summary>
+    /// Whether half a budget of <paramref name="ceiling"/> bytes holds the caches of <paramref name="lanes"/> lanes and the
+    /// batch each opens on every part, 5 MiB a lane whatever the groups. Under less, the lanes fold into tables of their own
+    /// and turn to a lean core once the budget holds them no more: eight lanes held 41 MiB under a budget of 4 otherwise,
+    /// and a group by of a million groups took 2.3 s, folding 64 rows at a time for want of room.
+    /// </summary>
+    internal static bool Fits(int lanes, long ceiling) => lanes * (LaneCacheBytes + ((long)PartCount * BatchBytes)) <= ceiling / 2;
 
     /// <summary>
     /// A core that holds the query's groups, or null when it cannot: the key does not travel in
@@ -2151,8 +2160,8 @@ internal sealed class CorePressure(Func<bool, GroupCore?> make, int lanes)
     private bool _turned;
 
     // Whether the first lane turned on what its rows showed rather than on its budget: the core is
-    // then the one a query takes for its speed, not the lean one that holds memory down. And what
-    // they showed.
+    // then the one a query takes for its speed, not the lean one that holds memory down, unless the
+    // budget does not hold the first. And what they showed.
     private bool _outgrown;
     private CoreReason _reason = CoreReason.Pressure;
 
@@ -2162,7 +2171,7 @@ internal sealed class CorePressure(Func<bool, GroupCore?> make, int lanes)
     /// <summary>
     /// A lane turns because its rows showed a key the lanes' tables cannot hold well, <paramref name="reason"/>,
     /// <paramref name="rows"/> of them folded: the core, if not made yet, is made for speed rather than
-    /// lean, and every lane turns. The first lane's judgment turns them all, not most lanes': measured at
+    /// lean, where the budget holds it (<see cref="GroupCore.Fits"/>), and every lane turns. The first lane's judgment turns them all, not most lanes': measured at
     /// fourteen lanes, a key of 10⁷ values on its first quarter of rows and 10³ on the rest
     /// was ×0.67 on the core, which a majority of lanes that met the 10³ values kept from it.
     /// </summary>

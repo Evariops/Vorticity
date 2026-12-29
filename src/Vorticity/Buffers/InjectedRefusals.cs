@@ -22,14 +22,16 @@ internal sealed class InjectedRefusals : IDisposable
 
     private readonly int _oneIn;
     private readonly ulong _seed;
+    private readonly bool _past;
     private readonly InjectedRefusals? _outer;
     private long _asked;
     private long _refused;
     private bool _disposed;
 
-    private InjectedRefusals(int oneIn, int seed)
+    private InjectedRefusals(int oneIn, int seed, bool past)
     {
         _oneIn = oneIn;
+        _past = past;
         _seed = (ulong)seed;
         _outer = s_current.Value;
     }
@@ -42,12 +44,13 @@ internal sealed class InjectedRefusals : IDisposable
 
     /// <summary>
     /// Refuses one take in <paramref name="oneIn"/> of the work this flow runs, until disposed: the draws follow
-    /// <paramref name="seed"/>.
+    /// <paramref name="seed"/>. With <paramref name="past"/>, the takes past a budget's ceiling are refused as often too, as in a
+    /// process that has no room left of its own (<see cref="RefusePast"/>).
     /// </summary>
-    internal static InjectedRefusals Arm(int oneIn, int seed)
+    internal static InjectedRefusals Arm(int oneIn, int seed, bool past = false)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(oneIn, 1);
-        InjectedRefusals armed = new InjectedRefusals(oneIn, seed);
+        InjectedRefusals armed = new InjectedRefusals(oneIn, seed, past);
         s_current.Value = armed;
         Interlocked.Increment(ref s_armed);
         return armed;
@@ -59,6 +62,10 @@ internal sealed class InjectedRefusals : IDisposable
     /// </summary>
     internal static bool Refuse() =>
         Volatile.Read(ref s_armed) > 0 && s_current.Value is { } armed && !Volatile.Read(ref armed._disposed) && armed.Draw();
+
+    /// <summary>Whether this take past a budget's ceiling is refused, as <see cref="Refuse"/> says of those within it.</summary>
+    internal static bool RefusePast() =>
+        Volatile.Read(ref s_armed) > 0 && s_current.Value is { _past: true } armed && !Volatile.Read(ref armed._disposed) && armed.Draw();
 
     public void Dispose()
     {

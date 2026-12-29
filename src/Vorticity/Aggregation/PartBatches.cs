@@ -92,7 +92,6 @@ internal sealed class PartBuilder
         try
         {
             columns ??= rows?.PartColumns() ?? _query.NewColumns();
-            using QueryMemory.Delivery delivering = outcome.Memory?.Delivers() ?? default;
             for (int from = 0; from < count; from += _batchRows)
             {
                 cancellationToken.ThrowIfCancellationRequested();

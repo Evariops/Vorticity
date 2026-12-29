@@ -282,7 +282,7 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
             }
             else
             {
-                _ownAccount = new Buffers.WorkAccount(QueryMemoryBudget.Of(_scan.File.Session), "scan");
+                _ownAccount = new Buffers.WorkAccount(QueryMemoryBudget.Of(_scan.File.Session), "scan", refuses: false);
                 _account = _ownAccount;
             }
 

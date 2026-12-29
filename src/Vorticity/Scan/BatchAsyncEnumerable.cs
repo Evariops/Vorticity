@@ -654,7 +654,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         int decoders = -1,
         BatchHandover? handover = null,
         SegmentsAhead.Range? windows = null)
-        : base(QueryMemoryBudget.Of(file.Session), "scan")
+        : base(QueryMemoryBudget.Of(file.Session), "scan", refuses: false)
     {
         // The question's account when the scan serves one, the scan holding nothing of its own to give back; else the scan
         // itself, an account no other object, closed once its lanes are given back.

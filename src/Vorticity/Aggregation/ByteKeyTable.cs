@@ -93,7 +93,7 @@ internal sealed class ByteKeyTable
     /// <summary>
     /// The bytes the table would take more were <paramref name="more"/> new keys to come: its slots, at most
     /// half full, its places and hashes, and the pages their bytes take, at the mean of the keys it holds,
-    /// past what its pages hold.
+    /// past what its pages hold: the first page doubles up to a page, and those after it come whole.
     /// </summary>
     internal long GrowthFor(int more)
     {
@@ -106,8 +106,16 @@ internal sealed class ByteKeyTable
         }
 
         long mean = Count > 0 ? (_used / Count) + 1 : 64;
-        long past = _used + (more * mean) - held;
-        return past <= 0 ? bytes : bytes + (((past + PageBytes - 1) >> PageBits) << PageBits);
+        long needed = _used + (more * mean);
+        if (needed <= held)
+        {
+            return bytes;
+        }
+
+        // Asked as a whole page, a table of a hundred names held to a megabyte was refused at each batch.
+        return held >= PageBytes
+            ? bytes + RoundToPage(needed - held)
+            : bytes + (needed <= PageBytes ? (long)BitOperations.RoundUpToPowerOf2((ulong)Math.Max(needed, 2 * held)) : RoundToPage(needed));
     }
 
     /// <summary>The bytes a table of <paramref name="keys"/> keys holds, of <paramref name="bytes"/> bytes with their lengths: its slots, half full, its places and hashes, and its pages.</summary>

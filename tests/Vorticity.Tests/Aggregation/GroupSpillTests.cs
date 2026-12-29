@@ -427,7 +427,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
 
     /// <summary>
     /// A budget that writes many small runs and merges them in many parts: the runs are gathered first, each byte read twice or
-    /// little more, in a tenth of the reads a stretch a part of every run takes, or fewer.
+    /// little more, a page of the budget at a time rather than the stretch a part of every run takes, many times smaller.
     /// </summary>
     [Fact]
     public async Task ManySmallRunsAreGatheredBeforeTheyAreMerged()
@@ -449,9 +449,11 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
 
             Assert.Equal(expected, read);
             AggregationRun run = grouped.Plan.LastRun!;
-            long stretches = (long)run.SpilledRuns * run.MergeParts;
+            long page = budget.CeilingBytes / 64;
+            long stretch = run.SpilledBytes / Math.Max(1, (long)run.SpilledRuns * run.MergeParts);
             Assert.True(run.SpilledRuns > 8 && run.MergeParts > 8, $"{run.SpilledRuns} runs in {run.MergeParts} parts");
-            Assert.True(10 * run.SpillReads <= stretches, $"{run.SpillReads} reads for {run.SpilledRuns} runs in {run.MergeParts} parts, {run.SpilledBytes} bytes");
+            Assert.True(8 * stretch < page, $"{run.SpilledBytes} bytes in {run.SpilledRuns} runs and {run.MergeParts} parts");
+            Assert.True(10 * run.SpillReads * page <= 11 * run.SpillReadBytes, $"{run.SpillReads} reads of {run.SpillReadBytes} bytes, {page} a page");
             Assert.InRange(run.SpillReadBytes, 2 * run.SpilledBytes, 2.2 * run.SpilledBytes);
             Assert.Equal(0, budget.ReservedBytes);
         }

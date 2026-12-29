@@ -1002,8 +1002,8 @@ internal sealed class AggregationPartition
     // The component of a composite key that streams, its own index, the component group of each
     // group and of each row of the batch: what tells a group a later row may still join from one
     // no row to come can.
-    private readonly int _streaming = -1;
-    private readonly GroupKeys? _componentKeys;
+    private int _streaming = -1;
+    private GroupKeys? _componentKeys;
     private readonly GroupRanges _componentRanges = new GroupRanges();
     private ScratchBlock<int> _componentOf;
     private ScratchBlock<int> _componentRows;
@@ -1254,11 +1254,13 @@ internal sealed class AggregationPartition
     }
 
     /// <summary>Whether the lane's table can go to a spill: a table that grows, its keys and every state of its slots in bytes.</summary>
-    internal bool CanEvict
+    internal bool CanEvict => _streaming < 0 && TableSpills;
+
+    private bool TableSpills
     {
         get
         {
-            if (_spill is null || !_plan.LanesSpill || Keys is not { Spills: true } || _streaming >= 0 || Top is not null || _core is not null)
+            if (_spill is null || !_plan.LanesSpill || Keys is not { Spills: true } || Top is not null || _core is not null)
             {
                 return false;
             }
@@ -1344,17 +1346,34 @@ internal sealed class AggregationPartition
     /// which the budget would not grant. From the first call on, its arrays take past the budget within a
     /// batch rather than fail.
     /// </summary>
+    /// <remarks>
+    /// Never on one sorted column, whose index forgets each batch's values as it goes. On several, one of them sorted, once
+    /// the values of one value of it are more than the budget holds: the index forgets no more, and goes as any other's.
+    /// </remarks>
     internal bool MustEvict(int rows)
     {
-        if (!CanEvict || Memory is null || _arrays is not { } arrays)
+        if (!TableSpills || Memory is null || _arrays is not { } arrays)
         {
             return false;
         }
 
         arrays.Overdraws = true;
+        if (_streaming >= 0 && _componentKeys is null)
+        {
+            arrays.Relieved();
+            return false;
+        }
+
         _spilling = true;
         _coming = rows;
-        return MemoryPressed();
+        if (!MemoryPressed())
+        {
+            return false;
+        }
+
+        _streaming = -1;
+        _componentKeys = null;
+        return true;
     }
 
     /// <summary>The most shares a table's heavy groups go to the scratch in, each a walk of their pairs.</summary>
@@ -1523,6 +1542,10 @@ internal sealed class AggregationPartition
             {
                 slot.Clear();
             }
+
+            // What it reserved for the sketches it let go of goes back too: kept, it left the next ones no room.
+            TrimOutside();
+            Recount();
         }
         else
         {
@@ -2034,12 +2057,17 @@ internal sealed class AggregationPartition
     /// <summary>The core's batches no lane fills taken for the lane, as many as <paramref name="rows"/> rows may need: what it then asks memory for is what they lack.</summary>
     private void Stock(int rows) => _core?.Stock((Keys?.Count ?? 0) + rows);
 
-    /// <summary>The fewest rows a batch is cut into for want of memory.</summary>
-    private const int LeastPartOfBatch = 4096;
+    /// <summary>
+    /// The fewest rows a batch is cut into for want of memory: a word of its selection. A part asks for the room of as many new
+    /// groups as it has rows, which most rows are not: a table at the size of its groups has that much room free, and folds the
+    /// rest of its rows for good without asking. Cut no lower than 4,096 rows, a group by of a hundred groups that weigh 30 KiB
+    /// wrote them to the scratch 977 times under a budget of a megabyte, 25 times as long as from memory.
+    /// </summary>
+    private const int LeastPartOfBatch = 64;
 
     /// <summary>
     /// Folds <paramref name="batch"/> in parts, for want of the memory it could take whole: each half as many rows as the one
-    /// refused, down to the fewest, whose memory alone is waited for. Between two parts the lane does what it does between two
+    /// refused, down to the fewest, whose memory alone is waited for, and twice as many as the one folded. Between two parts the lane does what it does between two
     /// batches: it turns to the core, spills, waits for its stacks to be applied.
     /// </summary>
     internal async ValueTask ProcessInPartsAsync(RecordBatch batch, CancellationToken cancellationToken)
@@ -2091,6 +2119,7 @@ internal sealed class AggregationPartition
 
                 step.GiveBackAhead();
                 from += count;
+                most = 2 * count;
                 if (from < rows)
                 {
                     await CatchUpAsync(cancellationToken).ConfigureAwait(false);
@@ -2515,11 +2544,11 @@ internal sealed class AggregationPartition
     /// </summary>
     internal bool MustTurn(int rows)
     {
-        _coming = rows;
+        _coming = Math.Min(rows, LeastPartOfBatch);
         return _core is null && Pressure is { } pressure && (pressure.Turned || Pressed());
     }
 
-    // The rows of the batch the lane folds next: as many new groups at most.
+    // The rows the lane folds next at the least, a part of its batch or all of it: as many new groups at most.
     private int _coming;
 
     /// <summary>
@@ -3690,19 +3719,24 @@ internal sealed class AggregationPartition
     /// <summary>Gives back what the partition reserved past what its groups hold: the room for a doubling, once its table grows no more.</summary>
     internal void Trim()
     {
+        TrimOutside();
+        _arrays?.GiveBackAhead();
+    }
+
+    /// <summary>Gives back what the partition reserved past what its groups hold outside the arrays its account hands out.</summary>
+    private void TrimOutside()
+    {
         long outside = Math.Max(0, OutsideAccount - AggregationEngine.LaneTables);
         if (Memory is { } memory && Accounted > outside)
         {
             memory.Shrink(Accounted - outside);
             Accounted = outside;
         }
-
-        _arrays?.GiveBackAhead();
     }
 
     /// <summary>
     /// Reserves twice what the partition's groups hold past the arrays its account hands out, a megabyte
-    /// ahead at least: a reading of their lengths, once a batch. Those the account hands out, it reserves
+    /// ahead at least, a lane's sixteenth of a smaller budget: a reading of their lengths, once a batch. Those the account hands out, it reserves
     /// as they come; the others are read here, until every
     /// table grows from an account. Twice, because a table doubles within a batch, before the next
     /// reading: its new arrays are reserved before they come, the old ones beside them only for the
@@ -3731,7 +3765,7 @@ internal sealed class AggregationPartition
             return;
         }
 
-        long grow = Math.Max(need, QueryMemory.Chunk);
+        long grow = Math.Max(need, Math.Min(QueryMemory.Chunk, memory.Ceiling / 16 / Math.Max(1, Lanes)));
         if (!memory.TryGrow(grow))
         {
             // The megabyte ahead may be what does not fit: the need alone, before failing.
@@ -4794,7 +4828,10 @@ internal static class AggregationEngine
             // which a lane's table cannot.
             KeyFacts? tableFacts = facts;
             pressure = core is null && plan.CoreUnderPressure && plan.Grouped && !sorted && top is null && (lanes > 1 || plan.CoreSpills || plan.CoreTurnAt is not null)
-                ? new CorePressure(lean => GroupCore.Holding(plan, settled, columns, inputs, source, tableFacts, sorted, top: null, lanes, memory, lean), lanes)
+                ? new CorePressure(
+                    lean => GroupCore.Holding(
+                        plan, settled, columns, inputs, source, tableFacts, sorted, top: null, lanes, memory, lean || (plan.CoreLanes is null && !GroupCore.Fits(lanes, memory.Ceiling))),
+                    lanes)
                 : null;
 
             if (ranges is null)
@@ -5279,44 +5316,8 @@ internal static class AggregationEngine
     internal const long LaneTables = LaneBytes / 4;
 
     /// <summary>
-    /// The lanes a query starts on: each lane's working memory reserved, <paramref name="lanes"/> of
-    /// them if its budget grants it, else half as many, down to one, before it fails.
-    /// A lane's working memory follows its batches: <paramref name="batchRows"/> rows of scratch, when
-    /// the scan sets them, between a sixteenth of a megabyte and a megabyte; a megabyte when the scan
-    /// decides.
-    /// </summary>
-    internal static int Admit(QueryMemory memory, int lanes, int batchRows = 0, int spilledRow = 0) =>
-        Admit(memory, lanes, batchRows, spilledRow, splitBytes: 0, roundTrips: false, out _);
-
-    /// <summary>
-    /// <see cref="Admit(QueryMemory, int, int, int)"/>, each lane reading <paramref name="ahead"/> splits
-    /// ahead of <paramref name="splitBytes"/> bytes at most, over a source that copies its reads: its share of
-    /// <see cref="ReadAheadTotal"/>, two at least, reserved with its working memory; under a budget short of
-    /// them, one fewer at a time down to none, before the lanes are halved, the lanes left reading their share
-    /// again as far as they fit. A lane without reads ahead waits on each of its reads. Nothing is reserved
-    /// for a source that reads in place, whose lanes read their share ahead.
-    /// </summary>
-    internal static int Admit(QueryMemory memory, int lanes, int batchRows, int spilledRow, long splitBytes, out int ahead) =>
-        Admit(memory, lanes, batchRows, spilledRow, splitBytes, roundTrips: false, out ahead);
-
-    /// <summary>
-    /// <see cref="Admit(QueryMemory, int, int, int, long, out int)"/>, over a store whose read is a round trip when
-    /// <paramref name="roundTrips"/> says so: the lanes then read ahead together as many splits as hold
-    /// <see cref="ReadAheadTarget"/> bytes (<see cref="TotalAhead"/>), rather than <see cref="ReadAheadTotal"/>.
-    /// </summary>
-    internal static int Admit(QueryMemory memory, int lanes, int batchRows, int spilledRow, long splitBytes, bool roundTrips, out int ahead)
-    {
-        if (!TryAdmit(memory, ref lanes, batchRows, spilledRow, splitBytes, roundTrips, out ahead, out long laneBytes))
-        {
-            throw memory.Exceeded("group by", 0, laneBytes);
-        }
-
-        return lanes;
-    }
-
-    /// <summary>
-    /// <see cref="Admit(QueryMemory, int, int, int)"/> for a query that waits rather than fail when its budget has no room
-    /// for one lane: holding nothing yet, it takes its turn for the lane's working memory behind the reservations that wait
+    /// The lanes a query starts on, as <see cref="TryAdmit(QueryMemory, ref int, int, int, long, bool, out int, out long)"/>
+    /// admits them. When its budget has no room for one lane, it waits: holding nothing yet, it takes its turn for the lane's working memory behind the reservations that wait
     /// already, and starts once the work that holds the room gives it back, or once no other work goes on that would.
     /// </summary>
     /// <exception cref="OperationCanceledException">The wait was cancelled.</exception>
@@ -5327,9 +5328,8 @@ internal static class AggregationEngine
     }
 
     /// <summary>
-    /// <see cref="AdmitAsync(QueryMemory, int, int, CancellationToken)"/> with the splits each lane reads ahead, as
-    /// <see cref="Admit(QueryMemory, int, int, int, long, bool, out int)"/> admits them: the lanes, and the splits each reads
-    /// ahead; none for the one lane a wait admits.
+    /// <see cref="AdmitAsync(QueryMemory, int, int, CancellationToken)"/> with the splits each lane reads ahead: none for the
+    /// one lane a wait admits.
     /// </summary>
     internal static async ValueTask<(int Lanes, int Ahead)> AdmitAsync(
         QueryMemory memory, int lanes, int batchRows, int spilledRow, long splitBytes, bool roundTrips, CancellationToken cancellationToken)
@@ -5353,11 +5353,20 @@ internal static class AggregationEngine
         TryAdmit(memory, ref lanes, batchRows, spilledRow: 0, splitBytes: 0, roundTrips: false, out _, out _);
 
     /// <summary>
-    /// The admission <see cref="Admit(QueryMemory, int, int, int, long, bool, out int)"/> makes: the lanes and their splits
-    /// ahead reserved and measured, true; false, nothing reserved, when the budget does not grant one lane with no split
-    /// ahead, <paramref name="laneBytes"/> then that lane's working memory.
+    /// Each lane's working memory reserved and measured, <paramref name="lanes"/> of them if the budget grants it, else half
+    /// as many, down to one; false, nothing reserved, when it does not grant one, <paramref name="laneBytes"/> then that
+    /// lane's working memory. It follows the batches: <paramref name="batchRows"/> rows of scratch, when the scan sets them,
+    /// between a sixteenth of a megabyte and a megabyte; a megabyte when the scan decides.
     /// </summary>
-    private static bool TryAdmit(QueryMemory memory, ref int lanes, int batchRows, int spilledRow, long splitBytes, bool roundTrips, out int ahead, out long laneBytes)
+    /// <remarks>
+    /// With it, over a source that copies its reads, <paramref name="ahead"/> splits of <paramref name="splitBytes"/> bytes at
+    /// most: the lane's share of <see cref="ReadAheadTotal"/>, two at least; under a budget short of them, one fewer at a time
+    /// down to none, before the lanes are halved, the lanes left reading their share again as far as they fit. A lane without
+    /// reads ahead waits on each of its reads. Nothing is reserved for a source that reads in place, whose lanes read their
+    /// share ahead. Over a store whose read is a round trip, <paramref name="roundTrips"/>, the lanes read ahead together as
+    /// many splits as hold <see cref="ReadAheadTarget"/> bytes (<see cref="TotalAhead"/>).
+    /// </remarks>
+    internal static bool TryAdmit(QueryMemory memory, ref int lanes, int batchRows, int spilledRow, long splitBytes, bool roundTrips, out int ahead, out long laneBytes)
     {
         long working = Working(batchRows);
         int total = roundTrips ? TotalAhead(splitBytes) : ReadAheadTotal;
@@ -5449,7 +5458,7 @@ internal static class AggregationEngine
     /// <summary>The splits each of <paramref name="lanes"/> lanes reads ahead: its share of <paramref name="total"/>, two at least.</summary>
     private static int AheadOf(int lanes, int total) => Math.Max(BatchAsyncEnumerator.ReadAheadSplits, total / Math.Max(lanes, 1));
 
-    /// <summary>Gives back the working memory of <paramref name="lanes"/> lanes <see cref="Admit(QueryMemory, int, int, int)"/> admitted, their batches of <paramref name="batchRows"/> rows.</summary>
+    /// <summary>Gives back the working memory of <paramref name="lanes"/> lanes <see cref="TryAdmit(QueryMemory, ref int, int)"/> admitted, their batches of <paramref name="batchRows"/> rows.</summary>
     internal static void Dismiss(QueryMemory memory, int lanes, int batchRows) => memory.LetGo(lanes * Working(batchRows));
 
     /// <summary>The working memory a lane is admitted with, its batches of <paramref name="batchRows"/> rows, or the scan's.</summary>

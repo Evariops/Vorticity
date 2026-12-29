@@ -604,7 +604,6 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
         _cancellationToken.ThrowIfCancellationRequested();
         int count = (int)Math.Min(_batchRows, end - _next);
         ReadOnlySpan<int> groups = order.AsSpan(_next, count);
-        using QueryMemory.Delivery delivering = outcome.Memory?.Delivers() ?? default;
         StructStore store = Store();
         store.Truncate(0);
         ResultColumn[] columns = _query.Columns;
@@ -1100,7 +1099,6 @@ internal static class GroupSelection
 
                 VortexSessionOptions options = query.Session.Options;
                 MemoryAccount account = QueryMemory.AccountOf(memory);
-                using QueryMemory.Delivery delivering = memory?.Delivers() ?? default;
                 store = (StructStore)ColumnStores.Create(VortexTypes.ToDType(VortexSchema.Create(fields), new DTypeArena()), account, options.Extensions);
                 arena = new CanonicalArena(GroupBatches.ResultNodes(built.Count), account);
                 for (int c = 0; c < built.Count; c++)
@@ -1217,7 +1215,6 @@ internal static class GroupSelection
         internal int Keep(AggregationOutcome outcome, Block<int> groups, int count, CancellationToken cancellationToken)
         {
             Scratch.Grow(ref _states, Math.Min(Window, Math.Max(count, 1)));
-            using QueryMemory.Delivery delivering = outcome.Memory?.Delivers() ?? default;
             int kept = 0;
             for (int first = 0; first < count; first += Window)
             {

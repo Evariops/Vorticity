@@ -118,6 +118,10 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
             file.Scan<Row>().GroupBy(r => (r.Few, r.Text)).Select(g => (g.Key.Few, g.Key.Text, g.Count())).As<ByBoth>()
                 .GroupBy(t => t.Text).Select(g => (g.Key, g.Sum(t => t.Count))).As<ByText>().ToRecordsAsync(Ct),
             static t => (t.Text.Length * 31L) + (t.Text[^1] * t.Count)),
+        ["distinct of each quarter"] = file => SumAsync(
+            file.Scan<Row>().Select(r => (r.Quarter, r.Number)).Distinct().As<InQuarter>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.Quarter, t.Number)),
+        ["distinct ranks"] = file => InOrderAsync(file.Scan<Row>().Select(r => r.Rank).Distinct().ToValuesAsync(Ct), static rank => rank),
         ["distinct"] = file => SumAsync(file.Scan<Row>().Select(r => r.Number).Distinct().ToValuesAsync(Ct), static number => number),
     };
 
@@ -131,6 +135,9 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
                 cases.Add(question, 1, 1);
                 cases.Add(question, 4, 1);
                 cases.Add(question, 4, 4);
+
+                // From eight lanes the core holds the groups for its speed.
+                cases.Add(question, 8, 1);
             }
 
             return cases;
@@ -185,6 +192,7 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
     [InlineData("passed over then filtered")]
     [InlineData("distinct counts")]
     [InlineData("distinct")]
+    [InlineData("distinct of each quarter")]
     [InlineData("growths")]
     [InlineData("growth")]
     public async Task APartLargerThanTheBudgetIsReadInHalves(string question)
@@ -306,6 +314,9 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
 
     [VortexRecord]
     public partial record struct Named(long Number, string? Text);
+
+    [VortexRecord]
+    public partial record struct InQuarter(int Quarter, long Number);
 
     [VortexRecord]
     public partial record struct Latest(long Place, long? Number);

@@ -1,7 +1,7 @@
 // Queries whose takes of memory are refused at random, at the paths a budget with no room refuses them on: each ends with
-// the answer it gives unrefused, spilled or turned to the core where it can, or with a VortexMemoryException, and either
-// way gives back every byte it reserved and every part it spilled, and no block twice (the pool refuses one given back
-// while it keeps it, in tests). A budget set just short of a peak refuses the same few takes run after run; drawn at
+// the answer it gives unrefused, spilled or turned to the core, and gives back every byte it reserved and every part it
+// spilled, and no block twice (the pool refuses one given back while it keeps it, in tests). A group by prefixes, which
+// keeps its prefixes in memory, may end with a VortexMemoryException. A budget set just short of a peak refuses the same few takes run after run; drawn at
 // random, a refusal lands on a table's growth, a lane's spill, a question's first block, a sort's second.
 using System;
 using System.Collections.Generic;
@@ -32,12 +32,12 @@ public sealed partial class InjectedRefusalTests
 
     [Theory]
     [MemberData(nameof(Draws))]
-    public async Task AGroupByRefusedAtRandomAnswersOrIsRefusedAndHoldsNothing(int degree, int oneIn)
+    public async Task AGroupByRefusedAtRandomAnswersAndHoldsNothing(int degree, int oneIn)
     {
         string path = await WriteAsync();
         try
         {
-            await DrawnAsync(degree, oneIn, path, async file =>
+            await DrawnAsync(degree, oneIn, path, mayBeRefused: false, query: async file =>
             {
                 Dictionary<string, (long, long)> answers = [];
                 await foreach (NameTotal total in file.Scan<Row>().GroupBy(r => r.Name).Select(g => (g.Key, g.Count(), g.Sum(r => r.Value)))
@@ -62,7 +62,7 @@ public sealed partial class InjectedRefusalTests
         string path = await WriteAsync();
         try
         {
-            await DrawnAsync(degree, oneIn, path, async file =>
+            await DrawnAsync(degree, oneIn, path, mayBeRefused: true, query: async file =>
             {
                 List<string> frames = [];
                 await foreach (Frame frame in file.Scan<Row>().GroupByPrefixes(r => r.Stack, ListEnd.Last)
@@ -84,9 +84,10 @@ public sealed partial class InjectedRefusalTests
 
     /// <summary>
     /// The query run unrefused, then under twenty seeds of refusals one take in <paramref name="oneIn"/>: each run gives the
-    /// same answer or a <see cref="VortexMemoryException"/>, reserves nothing once it ended, and leaves its scratch empty.
+    /// same answer, or a <see cref="VortexMemoryException"/> when it <paramref name="mayBeRefused"/>, reserves nothing once it
+    /// ended, and leaves its scratch empty.
     /// </summary>
-    private static async Task DrawnAsync(int degree, int oneIn, string path, Func<VortexFile, Task<string>> query)
+    private static async Task DrawnAsync(int degree, int oneIn, string path, bool mayBeRefused, Func<VortexFile, Task<string>> query)
     {
         string expected = await RunAsync(degree, path, query, refusals: null);
         List<string> wrong = [];
@@ -109,7 +110,7 @@ public sealed partial class InjectedRefusalTests
                         wrong.Add($"seed {seed}: an answer other than the unrefused one");
                     }
                 }
-                catch (VortexMemoryException)
+                catch (VortexMemoryException) when (mayBeRefused)
                 {
                     // A refusal the query could not turn: the answer a budget with no room gives.
                     refusedRuns++;
