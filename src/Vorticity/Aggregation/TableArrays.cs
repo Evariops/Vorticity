@@ -107,6 +107,9 @@ internal sealed class TableArrays
     /// </summary>
     internal static TableArrays OfParts(QueryMemory? memory) => memory is null ? Uncounted : new TableArrays(memory, lane: false) { Drops = true };
 
+    /// <summary>The account of the tables of one part of a merge, <paramref name="step"/>'s: from what it holds ahead first, and past the budget rather than refused in the middle.</summary>
+    internal static TableArrays OfPart(QueryMemory memory, MemoryStep step) => new TableArrays(memory, lane: false) { Drops = true, Step = step, Overdraws = true };
+
     /// <summary>
     /// The account of the tables of one part <paramref name="step"/> reads back into memory: each block reserved exactly, from
     /// what the step holds ahead first, and given back as it is let go; the whole of them given back at once when the step
