@@ -154,7 +154,8 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
 
     /// <summary>
     /// The keys of a column, read whole as the source streams and sorted in memory unless they arrive
-    /// in order, reserved under the session's memory budget until the cursor is disposed.
+    /// in order, reserved under the session's memory budget until the cursor is disposed; those it does
+    /// not hold are sorted on the scratch and walked there.
     /// </summary>
     public async ValueTask<IKeyWalker> OpenKeysAsync(string path, bool distinct, bool indexes, CancellationToken cancellationToken)
     {
@@ -167,7 +168,7 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
         try
         {
             IAsyncEnumerator<RecordBatch> batches = StreamAsync(new ScanSpec(), ReadsColumns ? [column] : null, new ScanCounters(), cancellationToken);
-            MemoryKeySource source = await MemoryKeySource.ReadAsync(batches, new ColumnFieldExpr(path), kind, cancellationToken, memory).ConfigureAwait(false);
+            KeySource source = await MemoryKeySource.ReadAsync(batches, new ColumnFieldExpr(path), kind, Session, memory, cancellationToken).ConfigureAwait(false);
             return new KeyCursor(source, distinct);
         }
         catch

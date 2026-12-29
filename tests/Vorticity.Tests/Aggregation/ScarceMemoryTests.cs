@@ -98,15 +98,12 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
         },
     };
 
-    // Those that hold their keys whole, which a budget smaller than they are refuses: they have no form on the scratch.
-    private static readonly string[] s_whole = ["keys of a result", "texts of a result"];
-
     public static TheoryData<string, int, int> Cases
     {
         get
         {
             TheoryData<string, int, int> cases = [];
-            foreach (string question in s_questions.Keys.Except(s_whole))
+            foreach (string question in s_questions.Keys)
             {
                 foreach (int degree in (int[])[1, 4])
                 {
