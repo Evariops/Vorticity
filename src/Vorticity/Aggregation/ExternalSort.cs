@@ -68,8 +68,10 @@ internal sealed class ExternalSort : IAsyncDisposable
     // The most bytes a row of the store held, which the merge builds its batches by.
     private long _rowBytes;
 
-    // What a cursor over a run holds that its account does not count, weighed over the largest of the runs' files.
+    // What a cursor over a run holds that its account does not count, weighed over the largest of the runs' files; and that
+    // of the cursors of the merges under way, held before the first is opened (HoldCursorsAsync).
     private long _cursorBytes;
+    private long _cursorsHeld;
 
     // What every text of the first key starts with in the runs written, null before the first that holds one.
     private byte[]? _shared;
@@ -290,7 +292,7 @@ internal sealed class ExternalSort : IAsyncDisposable
         Merge merge = new Merge(this, 0, _runs.Count, MergeRows, whole: false, cancellationToken);
         try
         {
-            await merge.OpenAsync().ConfigureAwait(false);
+            merge.Open();
         }
         catch
         {
@@ -311,6 +313,7 @@ internal sealed class ExternalSort : IAsyncDisposable
         _disposed = true;
         _gathering.Dispose();
         LetStoreGo();
+        LetCursorsGo();
 
         // A run the system keeps stays reserved: its bytes are on the disk until a sort's sweep takes them.
         long kept = _kept;
@@ -594,8 +597,8 @@ internal sealed class ExternalSort : IAsyncDisposable
         while (true)
         {
             await WeighAsync(cancellationToken).ConfigureAwait(false);
-            int fanIn = FanIn();
             int count = _runs.Count;
+            int fanIn = await HoldCursorsAsync(Math.Min(FanIn(), count), cancellationToken).ConfigureAwait(false);
             if (count <= fanIn)
             {
                 return;
@@ -635,6 +638,49 @@ internal sealed class ExternalSort : IAsyncDisposable
             }
 
             _runs.RemoveRange(0, count);
+            LetCursorsGo();
+        }
+    }
+
+    /// <summary>
+    /// Holds what <paramref name="most"/> cursors keep that no account counts, until <see cref="LetCursorsGo"/>, or half as many,
+    /// and half again, once nothing else goes on that would make their room: a merge of fewer runs writes their rows once
+    /// more, where the cursors of sixteen took a mebibyte and a half past a budget that others filled. Two go past it in turn.
+    /// </summary>
+    /// <returns>The runs a merge may read at once.</returns>
+    private async ValueTask<int> HoldCursorsAsync(int most, CancellationToken cancellationToken)
+    {
+        if (_memory is null)
+        {
+            return most;
+        }
+
+        using MemoryStep step = _memory.Step();
+        int cursors = most;
+        while (cursors > 2 && !await step.RoomAsync(cursors * _cursorBytes, cancellationToken).ConfigureAwait(false))
+        {
+            cursors = Math.Max(2, cursors / 2);
+        }
+
+        if (cursors <= 2)
+        {
+            _ = await step.HoldAsync(cursors * _cursorBytes, cancellationToken).ConfigureAwait(false);
+        }
+
+        _cursorsHeld = step.Ahead;
+        _memory.Measure(_cursorsHeld);
+        step.Keep();
+        return cursors;
+    }
+
+    /// <summary>The cursors of a level of the merge, or of the last, are closed: what they held goes back.</summary>
+    private void LetCursorsGo()
+    {
+        long held = _cursorsHeld;
+        _cursorsHeld = 0;
+        if (held > 0)
+        {
+            _memory!.LetGo(held);
         }
     }
 
@@ -759,7 +805,7 @@ internal sealed class ExternalSort : IAsyncDisposable
         Merge merge = new Merge(this, first, count, merged.BlockRows, whole: true, cancellationToken);
         try
         {
-            await merge.OpenAsync().ConfigureAwait(false);
+            merge.Open();
             for (bool more = await merge.MoveNextAsync().ConfigureAwait(false); more;)
             {
                 VortexFileWriter writer = RunWriter(merged.Add(0), merged.BlockRows, account);
@@ -1121,9 +1167,6 @@ internal sealed class ExternalSort : IAsyncDisposable
         private readonly Resumption _again = new Resumption(sort._memory);
         private bool _away = true;
 
-        // What the cursors hold that no account counts, from before the first is opened until the last is closed.
-        private readonly Resumption _open = new Resumption(sort._memory);
-
         // The batch being built: for each of its rows the number of the block it comes from, then its place in the store; where
         // the rows of each numbered block start in the store; and the rows in the store.
         private Block<int> _places;
@@ -1132,14 +1175,12 @@ internal sealed class ExternalSort : IAsyncDisposable
 
         public RecordBatch Current => _current ?? throw new InvalidOperationException("The stream has no current batch.");
 
-        /// <summary>A cursor made for each run, what they hold together waited for.</summary>
-        internal async ValueTask OpenAsync()
+        /// <summary>A cursor made for each run, whose room the sort holds (<see cref="HoldCursorsAsync"/>).</summary>
+        internal void Open()
         {
             _outArena = new CanonicalArena(64, sort.Account);
             _cut = new CanonicalArena(64, sort.Account);
             _places = Blocks.RentOn<int>(sort._memory, most);
-            await _open.HoldAsync(0, _cursors.Length * sort._cursorBytes, cancellationToken).ConfigureAwait(false);
-            _open.Built();
             for (int c = 0; c < _cursors.Length; c++)
             {
                 _cursors[c] = new Cursor(sort, sort._runs[first + c], first + c, cancellationToken);
@@ -1449,7 +1490,6 @@ internal sealed class ExternalSort : IAsyncDisposable
 
             Blocks.Return(sort._memory, _places);
             _places = default;
-            _open.Dispose();
             _again.Dispose();
         }
 
