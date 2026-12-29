@@ -43,6 +43,9 @@ namespace Vorticity.Tests.Writing;
 [Trait("Category", "RunsAlone")]
 public sealed class WriteAllocationTests
 {
+    // One lane, which the ceilings are of; made once, since the options themselves would count in every write.
+    private static readonly VortexWriteOptions s_alone = new VortexWriteOptions { DegreeOfParallelism = 1 };
+
     /// <summary>
     /// Runs discarded before measuring: JIT, statics, and the encoding registry.
     /// </summary>
@@ -410,7 +413,7 @@ public sealed class WriteAllocationTests
         long values = (long)Rows * (sizeof(long) + sizeof(double));
         using CanonicalArena.Listening listening = CanonicalArena.CountMaterialized();
         long before = CanonicalArena.BytesMaterialized;
-        _ = await WriteDense(schema, arena, root, new VortexWriteOptions { DegreeOfParallelism = 1 });
+        _ = await WriteDense(schema, arena, root, s_alone);
         long copied = CanonicalArena.BytesMaterialized - before;
         Console.Out.WriteLine(string.Create(
             CultureInfo.InvariantCulture, $"ONE CALL: {copied} bytes copied for {values} bytes of values"));
@@ -498,7 +501,7 @@ public sealed class WriteAllocationTests
         // The batch's arena gives its blocks back once written: kept by nothing, they would be the collector's, and the next
         // batch built would take from the pool the blocks the writer gave back, leaving the writer to allocate its own.
         using CanonicalArenaReset reset = new CanonicalArenaReset(arena);
-        await using VortexFileWriter writer = VortexFileWriter.Create(new NullSink(), schema, new VortexWriteOptions { DegreeOfParallelism = 1 });
+        await using VortexFileWriter writer = VortexFileWriter.Create(new NullSink(), schema, s_alone);
         using (RecordBatch batch = new RecordBatch(arena, root, 0))
         {
             await writer.WriteAsync(batch, CancellationToken.None);
@@ -585,7 +588,7 @@ public sealed class WriteAllocationTests
     {
         long rows = 0;
         await using VortexFile source = await VortexFile.OpenAsync(path, CancellationToken.None);
-        await using VortexFileWriter writer = VortexFileWriter.Create(new NullSink(), source.DType, new VortexWriteOptions { DegreeOfParallelism = 1 });
+        await using VortexFileWriter writer = VortexFileWriter.Create(new NullSink(), source.DType, s_alone);
 
         await foreach (RecordBatch batch in source.ScanBuilder().WithDegreeOfParallelism(1).ExecuteAsync()
             .WithCancellation(CancellationToken.None))
