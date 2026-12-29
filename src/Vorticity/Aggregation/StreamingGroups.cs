@@ -384,7 +384,7 @@ internal sealed class StreamingGroupBatches : ResultBatches
                 _nextRow = _rangeRows[_followed++].End;
                 (long arrays, long bytes, long copied) = range.Growth;
                 (_lanes ??= []).Add(new AggregationRun.Lane(range.ActiveTicks, range.Ranges, range.GroupsAtEnd, range.RowsFolded, arrays, bytes, copied));
-                _query.PeakGroups = Math.Max(_query.PeakGroups, _partition.Keys!.Count);
+                _query.Plan.Held(_partition.Keys!.Count);
                 if (overdrawn && _followed < _rangeRows.Length)
                 {
                     await NarrowAsync().ConfigureAwait(false);
@@ -405,7 +405,7 @@ internal sealed class StreamingGroupBatches : ResultBatches
             RecordBatch batch = _inner.Current;
             _partition!.Process(batch);
             _nextRow = Math.Max(_nextRow, batch.StartRow + batch.RowCount);
-            _query.PeakGroups = Math.Max(_query.PeakGroups, _partition.Keys!.Count);
+            _query.Plan.Held(_partition.Keys!.Count);
             await CloseAsync(all: false).ConfigureAwait(false);
         }
     }
@@ -458,7 +458,7 @@ internal sealed class StreamingGroupBatches : ResultBatches
         if (!any && !_ended)
         {
             plan.LastGroups += _mark.Groups;
-            plan.PeakGroups = Math.Max(plan.PeakGroups, _peakGroups);
+            plan.Held(_peakGroups);
             plan.LastPeakBytes = Math.Max(plan.LastPeakBytes, _peakBytes);
             End();
         }
@@ -515,7 +515,7 @@ internal sealed class StreamingGroupBatches : ResultBatches
         _begun = true;
         _memory = QueryMemory.Start(host.Source.Session);
         _started = Stopwatch.GetTimestamp();
-        _query.PeakGroups = 0;
+        _query.Plan.HoldsNoGroup();
         _query.Plan.LastGroups = 0;
         AggregationPlan plan = _query.Plan;
         (ColumnShape[] columns, int[] inputs) = AggregationEngine.Columns(plan, new AggregateSlot?[plan.Aggregates.Length]);
