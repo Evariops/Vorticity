@@ -70,7 +70,7 @@ internal sealed class LaneCrew
         Lanes = lanes;
         _idle = new Helper?[helpers];
         _idleCount = helpers;
-        _context = HeldLane.Within(context, null);
+        _context = context is null && ExecutionContext.IsFlowSuppressed() ? null : HeldLane.Within(context, null);
     }
 
     /// <summary>The lanes the loops compute on.</summary>

@@ -19,9 +19,9 @@ internal sealed class HeldSteps<T> : IAsyncEnumerable<T>
 {
     private readonly IAsyncEnumerable<T> _items;
     private readonly HeldLane _lane;
-    private readonly ExecutionContext? _context;
+    private readonly ExecutionContext _context;
 
-    private HeldSteps(IAsyncEnumerable<T> items, HeldLane lane, ExecutionContext? context)
+    private HeldSteps(IAsyncEnumerable<T> items, HeldLane lane, ExecutionContext context)
     {
         _items = items;
         _lane = lane;
@@ -57,18 +57,11 @@ internal sealed class HeldSteps<T> : IAsyncEnumerable<T>
 
     public IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default)
     {
-        ExecutionContext? caller = UnderContext<T>.Enter(_context);
-        try
-        {
-            return new Enumerator(_items.GetAsyncEnumerator(cancellationToken), _lane, _context, cancellationToken);
-        }
-        finally
-        {
-            UnderContext<T>.Leave(caller);
-        }
+        using ContextScope scope = new ContextScope(_context);
+        return new Enumerator(_items.GetAsyncEnumerator(cancellationToken), _lane, _context, cancellationToken);
     }
 
-    private sealed class Enumerator(IAsyncEnumerator<T> inner, HeldLane lane, ExecutionContext? context, CancellationToken cancellationToken) : IAsyncEnumerator<T>
+    private sealed class Enumerator(IAsyncEnumerator<T> inner, HeldLane lane, ExecutionContext context, CancellationToken cancellationToken) : IAsyncEnumerator<T>
     {
         public T Current => inner.Current;
 
@@ -94,19 +87,15 @@ internal sealed class HeldSteps<T> : IAsyncEnumerable<T>
             // What the enumeration began ends now: it waits for no lane, which others may hold for long.
             lane.EnterNow();
             ValueTask disposed;
-            ExecutionContext? caller = UnderContext<T>.Enter(context);
             try
             {
+                using ContextScope scope = new ContextScope(context);
                 disposed = inner.DisposeAsync();
             }
             catch
             {
                 lane.Exit();
                 throw;
-            }
-            finally
-            {
-                UnderContext<T>.Leave(caller);
             }
 
             if (!disposed.IsCompleted)
@@ -121,19 +110,15 @@ internal sealed class HeldSteps<T> : IAsyncEnumerable<T>
         /// <summary>The step begun on the lane held, given back when it throws at once.</summary>
         private ValueTask<bool> StepAsync()
         {
-            ExecutionContext? caller = UnderContext<T>.Enter(context);
             try
             {
+                using ContextScope scope = new ContextScope(context);
                 return inner.MoveNextAsync();
             }
             catch
             {
                 lane.Exit();
                 throw;
-            }
-            finally
-            {
-                UnderContext<T>.Leave(caller);
             }
         }
 

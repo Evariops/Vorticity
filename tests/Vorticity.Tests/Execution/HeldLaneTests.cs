@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -154,5 +155,45 @@ public sealed class HeldLaneTests
         await Task.WhenAll(flows).WaitAsync(TimeSpan.FromSeconds(60), Ct);
         Assert.Equal(0, budget.Waiting);
         Assert.Equal(0, budget.Held);
+    }
+
+    /// <summary>
+    /// A caller that suppresses the flow of its context around a call: the call's work holds its lane past its awaits all the
+    /// same, and the caller's flow is suppressed still as the call returns.
+    /// </summary>
+    [Fact]
+    public async Task AStepKeepsItsLaneWhereItsCallerSuppressesTheFlow()
+    {
+        LaneBudget budget = new LaneBudget(1);
+        TaskCompletionSource<int> store = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<bool> step;
+        Task<bool> steps;
+        using (ExecutionContext.SuppressFlow())
+        {
+            step = HeldLane.StepAsync(budget, StepAsync, Ct).AsTask();
+            Assert.True(ExecutionContext.IsFlowSuppressed());
+            steps = HeldSteps<int>.OverAsync(ItemsAsync(), budget, null).GetAsyncEnumerator(Ct).MoveNextAsync().AsTask();
+            Assert.True(ExecutionContext.IsFlowSuppressed());
+        }
+
+        // Both wait for the store, their lanes given back.
+        Assert.True(await Eventually.HoldsAsync(() => budget.Held == 0, Ct));
+        store.SetResult(1);
+        Assert.True(await step.WaitAsync(Eventually.Patience, Ct));
+        Assert.True(await steps.WaitAsync(Eventually.Patience, Ct));
+        Assert.Equal(0, budget.Held);
+
+        async ValueTask<bool> StepAsync()
+        {
+            await Lanes.YieldBehind();
+            _ = await HeldLane.AwaitAsync(new ValueTask<int>(store.Task));
+            return HeldLane.Has(budget);
+        }
+
+        async IAsyncEnumerable<int> ItemsAsync()
+        {
+            await Lanes.YieldBehind();
+            yield return await HeldLane.AwaitAsync(new ValueTask<int>(store.Task));
+        }
     }
 }

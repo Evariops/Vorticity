@@ -72,38 +72,30 @@ internal sealed class HeldLane
     /// </summary>
     internal static void MakeCurrent(HeldLane? lane)
     {
+        if (ReferenceEquals(s_current.Value, lane))
+        {
+            return;
+        }
+
+        // Where the caller suppressed the flow, for the rest of the method too: the lane would be lost at its first await.
+        if (ExecutionContext.IsFlowSuppressed())
+        {
+            ExecutionContext.RestoreFlow();
+        }
+
+        s_current.Value = lane;
+    }
+
+    /// <summary><paramref name="context"/>, or the caller's without one, with <paramref name="lane"/> current, or none.</summary>
+    internal static ExecutionContext Within(ExecutionContext? context, HeldLane? lane)
+    {
+        using ContextScope scope = new ContextScope(context);
         if (!ReferenceEquals(s_current.Value, lane))
         {
             s_current.Value = lane;
         }
-    }
 
-    /// <summary>
-    /// <paramref name="context"/>, or the caller's without one, with <paramref name="lane"/> current, or none; null where the caller's
-    /// context does not flow.
-    /// </summary>
-    internal static ExecutionContext? Within(ExecutionContext? context, HeldLane? lane)
-    {
-        if ((context ?? ExecutionContext.Capture()) is not { } under)
-        {
-            return null;
-        }
-
-        if (context is null && ReferenceEquals(Current, lane))
-        {
-            return under;
-        }
-
-        ExecutionContext? within = null;
-        ExecutionContext.Run(
-            under,
-            _ =>
-            {
-                s_current.Value = lane;
-                within = ExecutionContext.Capture();
-            },
-            null);
-        return within;
+        return ExecutionContext.Capture()!;
     }
 
     /// <summary>Whether the flow this runs on holds a lane of <paramref name="lanes"/>, for good or given back for a wait: what it calls takes no second one.</summary>

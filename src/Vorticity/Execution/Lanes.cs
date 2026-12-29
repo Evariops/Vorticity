@@ -272,15 +272,11 @@ internal static class Lanes
     /// value task is.
     /// </remarks>
     [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
-    internal static async ValueTask<T> RunOnAsync<TState, T>(HeldLane lane, ExecutionContext? under, TState state, Func<TState, ValueTask<T>> worker)
+    internal static async ValueTask<T> RunOnAsync<TState, T>(HeldLane lane, ExecutionContext under, TState state, Func<TState, ValueTask<T>> worker)
     {
         try
         {
-            if (under is not null)
-            {
-                ExecutionContext.Restore(under);
-            }
-
+            ExecutionContext.Restore(under);
             await Leave();
             return await worker(state).ConfigureAwait(false);
         }
