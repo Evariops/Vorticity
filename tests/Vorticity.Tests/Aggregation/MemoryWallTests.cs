@@ -135,6 +135,9 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
                 cases.Add(question, 1, 1);
                 cases.Add(question, 4, 1);
                 cases.Add(question, 4, 4);
+
+                // From eight lanes the core holds the groups for its speed.
+                cases.Add(question, 8, 1);
             }
 
             return cases;

@@ -114,6 +114,11 @@ internal static class GroupPlans
     /// <summary>The capacity of a lane's cache and α, when the plan has the core hold the groups at <paramref name="degree"/>; none otherwise.</summary>
     private static (int Capacity, int Alpha) Core(AggregationPlan plan, ScanSource source, KeyFacts facts, int degree)
     {
+        if (plan.CoreLanes is null && !GroupCore.Fits(degree, QueryMemoryBudget.Of(source.Session).LeastCeiling))
+        {
+            return (0, 0);
+        }
+
         AggregateSlot?[] settled = new AggregateSlot?[plan.Aggregates.Length];
         (ColumnShape[] columns, int[] inputs) = AggregationEngine.Columns(plan, settled);
         return GroupCore.Of(plan, settled, columns, inputs, source, facts, sorted: false, top: null, degree) is { } core ? (core.Capacity, core.Alpha) : (0, 0);

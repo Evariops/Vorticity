@@ -4828,7 +4828,10 @@ internal static class AggregationEngine
             // which a lane's table cannot.
             KeyFacts? tableFacts = facts;
             pressure = core is null && plan.CoreUnderPressure && plan.Grouped && !sorted && top is null && (lanes > 1 || plan.CoreSpills || plan.CoreTurnAt is not null)
-                ? new CorePressure(lean => GroupCore.Holding(plan, settled, columns, inputs, source, tableFacts, sorted, top: null, lanes, memory, lean), lanes)
+                ? new CorePressure(
+                    lean => GroupCore.Holding(
+                        plan, settled, columns, inputs, source, tableFacts, sorted, top: null, lanes, memory, lean || (plan.CoreLanes is null && !GroupCore.Fits(lanes, memory.Ceiling))),
+                    lanes)
                 : null;
 
             if (ranges is null)
