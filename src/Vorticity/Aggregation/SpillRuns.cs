@@ -452,8 +452,7 @@ internal sealed class LaneRetirement
                     int before = retired.Keys!.Count;
                     int[]? numbers = null;
                     retired.MergeFrom(lane, ref numbers);
-                    retired.GiveBackAhead();
-                    retired.Recount();
+                    retired.EndMerge();
                     _sketch.Merge(sketch);
                     _merged += count;
                     _grew += retired.Keys.Count - before;

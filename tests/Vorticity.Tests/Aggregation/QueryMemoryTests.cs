@@ -301,11 +301,20 @@ public sealed partial class QueryMemoryTests
             Assert.Equal(6 * MiB, memory.Held);
             Assert.False(memory.TryGrow(3 * MiB));
 
-            // The merge over, what it did not use is given back, and what its table holds stays.
-            shared.GiveBackAhead();
-            Assert.Equal(1 * MiB, memory.Held);
-            Assert.True(memory.TryGrow(3 * MiB));
+            // What the merge made apart from its blocks, its sketches, comes out of the reservation too: no more than is left.
+            Assert.Equal(2 * MiB, shared.TakeAhead(2 * MiB));
+            Assert.Equal(3 * MiB, shared.TakeAhead(9 * MiB));
+            Assert.Equal(6 * MiB, memory.Held);
+            Assert.False(memory.TryGrow(3 * MiB));
             memory.Shrink(3 * MiB);
+
+            // The merge over, what it did not use is given back, and what its table holds stays.
+            Assert.True(shared.ReserveAhead(2 * MiB));
+            shared.GiveBackAhead();
+            Assert.Equal(3 * MiB, memory.Held);
+            Assert.Equal(0, shared.TakeAhead(1));
+            Assert.True(memory.TryGrow(3 * MiB));
+            memory.Shrink(5 * MiB);
             shared.LetGo();
         }
 

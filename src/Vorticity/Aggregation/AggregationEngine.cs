@@ -3759,13 +3759,25 @@ internal sealed class AggregationPartition
 
     /// <summary>
     /// Reserves <paramref name="bytes"/>, what a merge into the partition grows its tables by, before the
-    /// merge starts: its arrays come out of them until <see cref="GiveBackAhead"/>. Whether the budget
+    /// merge starts: its arrays come out of them until <see cref="EndMerge"/>. Whether the budget
     /// granted them; true for a partition nothing counts.
     /// </summary>
     internal bool ReserveAhead(long bytes) => _arrays is null || _arrays.ReserveAhead(bytes);
 
-    /// <summary>What <see cref="ReserveAhead"/> reserved and the merge did not use, given back.</summary>
-    internal void GiveBackAhead() => _arrays?.GiveBackAhead();
+    /// <summary>
+    /// The merge <see cref="ReserveAhead"/> reserved for is done: what its groups grew to outside the arrays its account hands
+    /// out comes out of what was reserved, and the rest is given back. Given back whole and asked for again, that room went
+    /// to the lanes that fold meanwhile, and a merge of sketches passed a budget of 4 MiB by 1.2.
+    /// </summary>
+    internal void EndMerge()
+    {
+        if (Memory is { } memory)
+        {
+            Account(memory, reserved: true);
+        }
+
+        _arrays?.GiveBackAhead();
+    }
 
     /// <summary>Gives back what the partition reserved past what its groups hold: the room for a doubling, once its table grows no more.</summary>
     internal void Trim()
@@ -3795,7 +3807,12 @@ internal sealed class AggregationPartition
     /// replaced stay in the heap until a collection, as much as they grew by when they doubled. Past
     /// the budget, the query fails, its memory given back as it unwinds.
     /// </summary>
-    private void Account(QueryMemory memory)
+    /// <param name="memory">The query's memory.</param>
+    /// <param name="reserved">
+    /// Whether a merge that reserved ahead brought them (<see cref="EndMerge"/>): they come out of that first, and once, as no
+    /// batch grows the table before the next merge reserves what it grows it by.
+    /// </param>
+    private void Account(QueryMemory memory, bool reserved = false)
     {
         long footprint = OutsideAccount;
         if (footprint != Measured)
@@ -3810,7 +3827,14 @@ internal sealed class AggregationPartition
         }
 
         // The lane's first tables come out of the working memory it was admitted with.
-        long need = (2 * Math.Max(0, footprint - AggregationEngine.LaneTables)) - Accounted;
+        long need = ((reserved ? 1 : 2) * Math.Max(0, footprint - AggregationEngine.LaneTables)) - Accounted;
+        if (reserved && need > 0)
+        {
+            long taken = _arrays?.TakeAhead(need) ?? 0;
+            Accounted += taken;
+            need -= taken;
+        }
+
         if (need <= 0)
         {
             return;

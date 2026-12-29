@@ -470,6 +470,17 @@ internal sealed class TableArrays
         return true;
     }
 
+    /// <summary>
+    /// Up to <paramref name="bytes"/> of what a lane's account still holds reserved ahead of a merge (<see cref="ReserveAhead"/>),
+    /// counted from now on by the caller, for what the merge made apart from the account's blocks: how many.
+    /// </summary>
+    internal long TakeAhead(long bytes)
+    {
+        long taken = _keepsAhead ? Math.Min(bytes, _credit) : 0;
+        _credit -= taken;
+        return taken;
+    }
+
     /// <summary>The bytes of a block about to be handed out, counted under the query's memory: a lane's from what it reserved ahead, the core's exactly.</summary>
     private void Count(long bytes, bool overdraw, MemoryStep? lane = null)
     {
