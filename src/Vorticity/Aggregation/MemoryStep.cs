@@ -209,6 +209,28 @@ internal sealed class MemoryStep : IDisposable
         return false;
     }
 
+    /// <summary>
+    /// Holds <paramref name="each"/> bytes ahead for each of <paramref name="most"/> runs merged at once, or for half as many,
+    /// and half again, once nothing else goes on that would make their room: a merge of fewer runs writes their rows once
+    /// more, where the cursors of sixteen took a mebibyte and a half past a budget that others filled. Two go past it in turn.
+    /// </summary>
+    /// <returns>The runs a merge may read at once.</returns>
+    internal async ValueTask<int> HoldRunsAsync(int most, long each, CancellationToken cancellationToken)
+    {
+        int runs = most;
+        while (runs > 2 && !await RoomAsync(runs * each, cancellationToken).ConfigureAwait(false))
+        {
+            runs = Math.Max(2, runs / 2);
+        }
+
+        if (runs <= 2)
+        {
+            _ = await HoldAsync(runs * each, cancellationToken).ConfigureAwait(false);
+        }
+
+        return runs;
+    }
+
     /// <summary>Whether the last wait ended for the piece to give back what it holds, which an older question waits for.</summary>
     internal bool ToldToGive { get; private set; }
 

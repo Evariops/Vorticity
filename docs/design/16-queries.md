@@ -751,7 +751,7 @@ The scan is cut into parts at its chunks or objects, as an aggregation's ranges 
 session's lanes, a table a lane that takes the next part as it finishes one, and the tables merge into the first,
 each one's nodes in the order it made them, a parent before its children, each found by its parent's node in the
 merged table and its element. Every array is a block under the question's memory. The answer is the same at every
-degree: the sums are exact, and an order breaks its ties by depth, a prefix before what it starts, then by the
+degree and under every budget: the sums are exact, and an order breaks its ties by depth, a prefix before what it starts, then by the
 hash of the path, which depends on the path alone, then by the paths themselves for two of one hash. A tie is
 settled in constant time: broken by the paths alone, the order of a tree of a million nodes, whose leaves' totals
 often tie, walked each path to the root and took most of its question.
@@ -763,14 +763,26 @@ the query reads the rows of the other objects alone, cut around those. A tree fo
 found by its parent's and its element, its ending rows and sums where it ends, its total, its own, its others'
 and its descendants', where the rows pass through it.
 
+**The paths a budget does not hold go to the scratch.** A table asks for what a row's path may add before it folds
+it (`PrefixRoom`): a node an element of the list, were they all new, and their bytes. Where the budget has no room
+for it, the lane writes its table as a run and goes on in an empty one. A run holds the nodes a parent before its
+children, siblings in the order of their elements, each with its depth and its element and not its path, which is
+that of the nodes before it. The runs merge a node at a time (`PrefixMerge`): of the nodes they stand on, the
+deepest comes first, then the one of the least element, and the rows and sums of a prefix that several runs hold add
+up as it goes by. Past the runs whose pages the budget holds at once, 64 at most, they merge into fewer first. What
+comes out is laid in tables of a quarter of the budget at most (`PrefixPieces`), each one's first nodes the path that
+the one before it ended on, which are no group of its own; and each table gives its groups, filtered and built, before the
+next is read. An order over them goes through the external sort of every other query, by the aggregate, the depth and
+the hash of the path, the one order a table held whole gives. Over 200 000 rows of 134 to 155 MiB of paths, the
+questions of the tests hold 2.4 to 4.6 MiB under a budget of 4 (2026-12-29).
+
 What follows the group by is the query's own: `Where` over its aggregates, one `OrderBy` or `OrderByDescending`
 of an aggregate, then `Skip` and `Take`, in that order. The aggregates are counts and integer sums as a `long`; an
 `OverflowException` reports a sum past it. The result is delivered a batch of 65 536 groups at a time, a node's
 lists rebuilt by walking up its parents.
 
 Not in it yet, and said so: parts and estimates of it (`PartsAsync`, `PartialAsync`, `EstimateAsync` throw
-`NotSupportedException`), a spill of its nodes to disk, and an order by the key. The tree's memory follows the
-distinct prefixes, not the rows.
+`NotSupportedException`), and an order by the key.
 
 ## 6. After the group by
 

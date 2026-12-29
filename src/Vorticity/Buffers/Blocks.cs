@@ -267,6 +267,28 @@ internal static class Blocks
         return block;
     }
 
+    /// <summary><see cref="RentOn{T}(QueryMemory?, int)"/>, from what <paramref name="step"/> holds ahead first.</summary>
+    internal static Block<T> RentOn<T>(QueryMemory? memory, MemoryStep? step, int length)
+        where T : unmanaged
+    {
+        long bytes = BytesFor<T>(length);
+        if (memory is null || step is null || bytes < LeastCounted || !step.TryGrow(bytes))
+        {
+            return RentOn<T>(memory, length);
+        }
+
+        memory.Measure(bytes);
+        try
+        {
+            return Rent<T>(length);
+        }
+        catch
+        {
+            memory.LetGo(bytes);
+            throw;
+        }
+    }
+
     /// <summary>
     /// <see cref="Rent{T}(QueryMemory?, int, string)"/> for a caller that has a way of its own when the
     /// budget does not grant the block: false then, nothing reserved and <paramref name="block"/> empty.

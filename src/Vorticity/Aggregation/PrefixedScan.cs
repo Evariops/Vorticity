@@ -34,9 +34,10 @@ public enum ListEnd
 /// as an unsigned long, as a group by sums them. Without an order the groups come in no promised order.
 /// </para>
 /// <para>
-/// The memory is a node per distinct prefix met, its element's bytes and its states: the paths of a tree, held under the
-/// question's memory. A filter on groups keeps the groups it is true for, each judged on its own: a prefix whose total passes
-/// a threshold keeps its parents, whose totals are larger, whatever their own.
+/// The memory is a node per distinct prefix met, its element's bytes and its states: the paths of a tree. The paths the
+/// session's memory does not hold go to its scratch, and come back a part of the tree at a time: the answer is the same, and
+/// takes longer. A filter on groups keeps the groups it is true for, each judged on its own: a prefix whose total passes a
+/// threshold keeps its parents, whose totals are larger, whatever their own.
 /// </para>
 /// </remarks>
 public sealed class PrefixedScan<TRecord, TKey>
