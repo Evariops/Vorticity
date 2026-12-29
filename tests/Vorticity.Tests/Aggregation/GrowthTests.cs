@@ -238,9 +238,10 @@ public sealed partial class GrowthTests
     }
 
     [Fact]
-    public async Task UnderATightBudgetTheTablesSpillAndTheGroupsAreReadAgainInHalves()
+    public async Task UnderATightBudgetTheTablesAndThePointsReadAgainSpill()
     {
-        // Twenty thousand series of a dozen points in no order: every group read again, its points past the budget.
+        // Twenty thousand series of a dozen points in no order: every group read again, its points past the budget, which go to
+        // the scratch in sorted runs.
         Random random = new Random(37);
         Point[] rows = [.. Enumerable.Range(0, 20_000)
             .SelectMany(s => Enumerable.Range(0, 12).Select(i => new Point($"s{s:D5}", Start.AddSeconds(15 * i), i, random.Next(4) == 0 ? random.Next(10) : 1_000 + (i * 3.5))))
@@ -275,7 +276,8 @@ public sealed partial class GrowthTests
                     Check(await ListAsync(growths.As<Grown>()));
                     Assert.Equal(0, budget.ReservedBytes);
                     AggregationPlan plan = growths.Plan;
-                    Assert.True(plan.LastRun!.SpilledRuns > 0 || plan.LastRowsReadAgain > rows.Length, $"at {percent} %, nothing spilled nor read again in halves");
+                    Assert.True(plan.LastRun!.SpilledRuns > 0, $"at {percent} %, nothing spilled");
+                    Assert.True(plan.LastGroupsReadAgain > 0, $"at {percent} %, no group read again");
                 }
                 finally
                 {

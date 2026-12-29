@@ -4,6 +4,8 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Threading;
+using System.Threading.Tasks;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.Types;
@@ -391,8 +393,11 @@ internal interface IGrowthRuns
     /// <summary>The rows of the source each run of <paramref name="group"/> lies between, from its first to its last.</summary>
     void Spans(int group, List<(long First, long Last)> into);
 
-    /// <summary>What gathers the points of groups read again, and settles each from them.</summary>
-    GrowthPoints Points(QueryMemory? memory);
+    /// <summary>
+    /// What gathers the points of groups read again, and settles each from them, at most <paramref name="most"/> bytes of them
+    /// in <paramref name="memory"/> and the rest in <paramref name="scope"/>'s scratch.
+    /// </summary>
+    GrowthPoints Points(QueryMemory? memory, SpillScope? scope, long most);
 }
 
 /// <summary>
@@ -893,31 +898,26 @@ internal sealed class GrowthSlot<TWide, TSum, TGrowth, TResult>(PType values, PT
         }
     }
 
-    public GrowthPoints Points(QueryMemory? memory) => new GrowthPoints<TWide, TSum, TGrowth, TResult>(values, orders, memory);
+    public GrowthPoints Points(QueryMemory? memory, SpillScope? scope, long most) =>
+        new GrowthPoints<TWide, TSum, TGrowth, TResult>(values, orders, memory, scope, most);
 
-    /// <summary>A group's points read again, in order: the group's state made of them, its runs let go.</summary>
-    internal void Settle(int group, ReadOnlySpan<long> order, ReadOnlySpan<TWide> value)
+    /// <summary>
+    /// A group's points read again, in order: the group's state made of the first, the last, and the
+    /// <paramref name="sum"/> of the values the falls between them came from, its runs let go.
+    /// </summary>
+    internal void Settle(int group, in GrowthPoint<TWide> first, in GrowthPoint<TWide> last, TSum sum)
     {
         ref GrowthState<TWide, TSum> state = ref _states[group];
         Free(ref state);
-        TSum sum = default;
-        for (int i = 1; i < value.Length; i++)
-        {
-            if (value[i] < value[i - 1])
-            {
-                TGrowth.Add(ref sum, value[i - 1]);
-            }
-        }
-
         long firstRow = state.Open.FirstRow;
         long lastRow = state.Open.LastRow;
         state.Sum = sum;
         state.Open = new PointRun<TWide>
         {
-            FirstOrder = order[0],
-            FirstValue = value[0],
-            LastOrder = order[^1],
-            LastValue = value[^1],
+            FirstOrder = first.Order,
+            FirstValue = first.Value,
+            LastOrder = last.Order,
+            LastValue = last.Value,
             FirstRow = firstRow,
             LastRow = lastRow,
         };
@@ -1064,32 +1064,33 @@ internal abstract class GrowthPoints
 
     /// <summary>
     /// Adds the points of rows <paramref name="rows"/> of the batch <see cref="Rows"/> read, row <c>rows[i]</c> to target
-    /// <c>targets[i]</c>: false, the points let go, when the query's memory does not hold them.
+    /// <c>targets[i]</c>: false, none of them added, when the query's memory does not hold them beside those gathered,
+    /// which <see cref="WriteAsync"/> then writes aside.
     /// </summary>
     internal abstract bool Add(CanonicalArena arena, long batch, int valueNode, int orderNode, ReadOnlySpan<int> rows, ReadOnlySpan<int> targets);
 
-    /// <summary>Sorts the points by target, then in order, and settles each target's group from its own.</summary>
-    internal abstract bool Settle(ReadOnlySpan<(AggregateSlot Slot, int Group)> targets);
+    /// <summary>Writes the points gathered to the scratch, and makes room for <paramref name="count"/> more.</summary>
+    internal abstract ValueTask WriteAsync(int count, CancellationToken cancellationToken);
 
-    /// <summary>Takes <paramref name="other"/>'s points, another lane's of the same read, and lets it go; false when the query's memory refuses them.</summary>
-    internal abstract bool Absorb(GrowthPoints other);
+    /// <summary>Puts the points held in order, once the last is added.</summary>
+    internal abstract void Sort();
+
+    /// <summary>Settles each target's group from its points, those of every one of <paramref name="lanes"/>, this one among them.</summary>
+    internal abstract ValueTask SettleAsync(GrowthPoints[] lanes, (AggregateSlot Slot, int Group)[] targets, CancellationToken cancellationToken);
 
     /// <summary>Gives back what the points held.</summary>
     internal abstract void Release();
 }
 
-/// <summary>The points of groups read again, as (target, order, value), held under the query's memory.</summary>
-internal sealed class GrowthPoints<TWide, TSum, TGrowth, TResult>(PType values, PType orders, QueryMemory? memory) : GrowthPoints
+/// <summary>The points of groups read again, as (target, order, value), in order under the query's memory and past it in its scratch.</summary>
+internal sealed class GrowthPoints<TWide, TSum, TGrowth, TResult>(PType values, PType orders, QueryMemory? memory, SpillScope? scope, long most) : GrowthPoints
     where TWide : unmanaged, INumber<TWide>
     where TSum : unmanaged
     where TGrowth : IGrowth<TWide, TSum>
 {
-
+    private readonly OrderedSpill<GrowthPoint<TWide>, GrowthPointOrder<TWide>> _points = new(memory, scope, most);
     private WideColumn<TWide> _values;
     private WideColumn<long> _orders;
-
-    private Block<GrowthPoint<TWide>> _points;
-    private int _count;
     private ScratchBlock<ulong> _rows;
 
     internal override ReadOnlySpan<ulong> Rows(CanonicalArena arena, long batch, int valueNode, int orderNode, int rows, ReadOnlySpan<ulong> selection)
@@ -1143,108 +1144,82 @@ internal sealed class GrowthPoints<TWide, TSum, TGrowth, TResult>(PType values, 
     {
         ReadOnlySpan<TWide> value = _values.Of(arena, batch, valueNode, values, out _);
         ReadOnlySpan<long> order = _orders.Of(arena, batch, orderNode, orders, out _);
-        if (_count + rows.Length > _points.Length && !TryGrow(_count + rows.Length))
+        if (!_points.TryAdd(rows.Length, out Span<GrowthPoint<TWide>> into))
         {
             return false;
         }
 
-        Span<GrowthPoint<TWide>> into = _points.AsSpan(_count, rows.Length);
         for (int i = 0; i < rows.Length; i++)
         {
             int row = rows[i];
             into[i] = new GrowthPoint<TWide>(targets[i], order[row], TGrowth.Kept(value[row]));
         }
 
-        _count += rows.Length;
         return true;
     }
 
-    /// <summary>Room for <paramref name="length"/> points under the query's memory; false, the points let go, when it refuses it.</summary>
-    private bool TryGrow(int length)
+    internal override ValueTask WriteAsync(int count, CancellationToken cancellationToken) => _points.WriteAsync(count, cancellationToken);
+
+    internal override void Sort() => _points.Sort();
+
+    internal override async ValueTask SettleAsync(GrowthPoints[] lanes, (AggregateSlot Slot, int Group)[] targets, CancellationToken cancellationToken)
     {
-        if (!Blocks.TryRent(memory, Scratch.Capacity(length, _points.Length), out Block<GrowthPoint<TWide>> grown))
+        using OrderedEntries<GrowthPoint<TWide>, GrowthPointOrder<TWide>> points = await OrderedEntries<GrowthPoint<TWide>, GrowthPointOrder<TWide>>.OpenAsync(
+            Array.ConvertAll(lanes, static lane => ((GrowthPoints<TWide, TSum, TGrowth, TResult>)lane)._points), memory, scope, cancellationToken).ConfigureAwait(false);
+        Folding folding = new Folding(targets);
+        while (await points.NextAsync(cancellationToken).ConfigureAwait(false))
         {
-            Release();
-            return false;
+            folding.Take(points.Page);
         }
 
-        _points.AsSpan(0, _count).CopyTo(grown);
-        Give();
-        _points = grown;
-        return true;
-    }
-
-    internal override bool Absorb(GrowthPoints other)
-    {
-        GrowthPoints<TWide, TSum, TGrowth, TResult> theirs = (GrowthPoints<TWide, TSum, TGrowth, TResult>)other;
-        if (theirs._count > 0)
-        {
-            if (_count + theirs._count > _points.Length && !TryGrow(_count + theirs._count))
-            {
-                theirs.Release();
-                return false;
-            }
-
-            theirs._points.AsSpan(0, theirs._count).CopyTo(_points.AsSpan(_count));
-            _count += theirs._count;
-        }
-
-        theirs.Release();
-        return true;
-    }
-
-    internal override bool Settle(ReadOnlySpan<(AggregateSlot Slot, int Group)> targets)
-    {
-        // Sorted in place by target, then in order: each target's points then lie side by side.
-        Span<GrowthPoint<TWide>> points = _points.AsSpan(0, _count);
-        points.Sort(default(GrowthPointOrder<TWide>));
-        ScratchBlock<long> order = default;
-        ScratchBlock<TWide> value = default;
-        try
-        {
-            int start = 0;
-            while (start < points.Length)
-            {
-                int target = points[start].Target;
-                int end = start + 1;
-                while (end < points.Length && points[end].Target == target)
-                {
-                    end++;
-                }
-
-                Scratch.Grow(ref order, end - start);
-                Scratch.Grow(ref value, end - start);
-                for (int i = start; i < end; i++)
-                {
-                    order[i - start] = points[i].Order;
-                    value[i - start] = points[i].Value;
-                }
-
-                (AggregateSlot slot, int group) = targets[target];
-                ((GrowthSlot<TWide, TSum, TGrowth, TResult>)slot).Settle(group, order.AsSpan(0, end - start), value.AsSpan(0, end - start));
-                start = end;
-            }
-
-            return true;
-        }
-        finally
-        {
-            Scratch.Return(ref order);
-            Scratch.Return(ref value);
-        }
+        folding.End();
     }
 
     internal override void Release()
     {
-        Give();
-        _points = default;
-        _count = 0;
+        _points.Dispose();
         _values.Release();
         _orders.Release();
         Scratch.Return(ref _rows);
     }
 
-    private void Give() => Blocks.Return(memory, _points);
+    /// <summary>The fold of the points in order: each target's side by side, its group settled once the next one's come.</summary>
+    private struct Folding((AggregateSlot Slot, int Group)[] targets)
+    {
+        private GrowthPoint<TWide> _first;
+        private GrowthPoint<TWide> _last;
+        private TSum _sum;
+        private bool _has;
+
+        internal void Take(ReadOnlySpan<GrowthPoint<TWide>> points)
+        {
+            foreach (ref readonly GrowthPoint<TWide> point in points)
+            {
+                if (!_has || point.Target != _last.Target)
+                {
+                    End();
+                    _has = true;
+                    _first = point;
+                    _sum = default;
+                }
+                else if (point.Value < _last.Value)
+                {
+                    TGrowth.Add(ref _sum, _last.Value);
+                }
+
+                _last = point;
+            }
+        }
+
+        internal readonly void End()
+        {
+            if (_has)
+            {
+                (AggregateSlot slot, int group) = targets[_last.Target];
+                ((GrowthSlot<TWide, TSum, TGrowth, TResult>)slot).Settle(group, in _first, in _last, _sum);
+            }
+        }
+    }
 }
 
 /// <summary>A point read again, and the group it goes to among those read.</summary>

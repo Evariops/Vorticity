@@ -457,8 +457,8 @@ internal static class ChosenFetch
         }
 
         int degree = spec.Options.DegreeOfParallelism > 0 ? spec.Options.DegreeOfParallelism : source.Session.Options.MaxDegreeOfParallelism;
-        using Rereading rereading = await Rereading.BeginAsync(memory, degree, spec.Options.BatchRows, cancellationToken).ConfigureAwait(false);
-        ScanSpec take = (memory is null ? spec : spec.Under(memory)) with
+        using Rereading rereading = await Rereading.BeginAsync(memory, degree, spec, cancellationToken).ConfigureAwait(false);
+        ScanSpec take = rereading.Pass with
         {
             Filter = null,
             MatchesNothing = false,
@@ -472,7 +472,7 @@ internal static class ChosenFetch
             PositionsUnread = false,
             Analysis = null,
             Answering = null,
-            Options = spec.Options with { Compact = true, DegreeOfParallelism = rereading.Lanes < degree ? rereading.Lanes : spec.Options.DegreeOfParallelism },
+            Options = rereading.Pass.Options with { Compact = true, DegreeOfParallelism = rereading.Lanes < degree ? rereading.Lanes : spec.Options.DegreeOfParallelism },
         };
 
         // Each batch of the take: for each choice, its rows among the batch's, read into its columns.
