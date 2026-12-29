@@ -68,8 +68,8 @@ public sealed class WriteBlockReturnTests
     private static async Task Rewrite(string path)
     {
         await using VortexFile source = await VortexFile.OpenAsync(path, CancellationToken.None);
-        await using VortexFileWriter writer = VortexFileWriter.Create(new NullSink(), source.DType);
-        await foreach (RecordBatch batch in source.ScanBuilder().ExecuteAsync()
+        await using VortexFileWriter writer = VortexFileWriter.Create(new NullSink(), source.DType, new VortexWriteOptions { DegreeOfParallelism = 1 });
+        await foreach (RecordBatch batch in source.ScanBuilder().WithDegreeOfParallelism(1).ExecuteAsync()
             .WithCancellation(CancellationToken.None))
         {
             await writer.WriteAsync(batch, CancellationToken.None);

@@ -3762,10 +3762,11 @@ internal sealed class AggregationPartition
     /// merge starts: its arrays come out of them until <see cref="EndMerge"/>. Whether the budget
     /// granted them; true for a partition nothing counts.
     /// </summary>
-    internal bool ReserveAhead(long bytes) => _arrays is null || _arrays.ReserveAhead(bytes);
+    internal ValueTask<bool> ReserveAheadAsync(long bytes, MemoryStep? step, CancellationToken cancellationToken) =>
+        _arrays is null ? new ValueTask<bool>(true) : _arrays.ReserveAheadAsync(bytes, step, cancellationToken);
 
     /// <summary>
-    /// The merge <see cref="ReserveAhead"/> reserved for is done: what its groups grew to outside the arrays its account hands
+    /// The merge <see cref="ReserveAheadAsync"/> reserved for is done: what its groups grew to outside the arrays its account hands
     /// out comes out of what was reserved, and the rest is given back. Given back whole and asked for again, that room went
     /// to the lanes that fold meanwhile, and a merge of sketches passed a budget of 4 MiB by 1.2.
     /// </summary>

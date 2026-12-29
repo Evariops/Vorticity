@@ -259,6 +259,9 @@ internal sealed class MemoryStep : IDisposable
         Resume();
     }
 
+    /// <summary><paramref name="bytes"/> of what the piece holds ahead are another account's of its question from now on, which gives them back.</summary>
+    internal void HandOver(long bytes) => _ahead -= bytes;
+
     /// <summary>What the piece holds ahead stays the question's when it ends: a lane's working memory, which the pass gives back.</summary>
     internal void Keep() => _ahead = 0;
 
