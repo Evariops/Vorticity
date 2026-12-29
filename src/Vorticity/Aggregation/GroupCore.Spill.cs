@@ -62,7 +62,7 @@ internal sealed partial class GroupCore
     /// Whether a part may go to the scratch: the core spills, and a part holds groups. A stack its
     /// budget cannot take then waits, and its lane spills parts before its next batch.
     /// </summary>
-    internal bool CanSpill => Spills && Most() > 0;
+    internal bool CanSpill => Spills && Array.Exists(_parts, static part => HeldBy(part) > 0);
 
     /// <summary>
     /// The parts that hold the most, their groups and their entries pending, written to the scratch, their
@@ -84,12 +84,13 @@ internal sealed partial class GroupCore
         {
             QueryMemory memory = _memory!;
             int spilled = 0;
+            long most = 0;
             do
             {
                 // A query that failed leaves what it held, and a part a failed burst emptied counted still
                 // pending: the loop would take it again and again, nothing given back, the lane never done.
                 cancellationToken.ThrowIfCancellationRequested();
-                if (NextToSpill() is not { } part)
+                if (NextToSpill(ref most) is not { } part)
                 {
                     break;
                 }
@@ -209,7 +210,7 @@ internal sealed partial class GroupCore
     }
 
     /// <summary>What the part holds in its sub-tables and its pending entries, as its last application and deposits left them.</summary>
-    private static long HeldBy(CorePart part) => Volatile.Read(ref part.Groups) + Volatile.Read(ref part.Pending.Value);
+    private static long HeldBy(CorePart part) => (long)Volatile.Read(ref part.Groups) + Volatile.Read(ref part.Pending.Value);
 
     /// <summary>What the part that holds the most does.</summary>
     private long Most()
@@ -228,17 +229,22 @@ internal sealed partial class GroupCore
     /// parts take their turns, so that their runs lie in the order the parts come back in (<see cref="OrderRunsAsync"/>):
     /// written the largest first, no two that followed each other did.
     /// </summary>
-    private CorePart? NextToSpill()
+    /// <param name="most">What the largest held when it was last looked for, 0 at first: again once no part holds half of it, not at each part.</param>
+    private CorePart? NextToSpill(ref long most)
     {
-        long most = Most();
-        for (int i = 0; most > 0 && i < _parts.Length; i++)
+        for (int turn = 0; turn < 2; turn++)
         {
-            int at = (_nextSpilled + i) % _parts.Length;
-            if (2 * HeldBy(_parts[at]) >= most)
+            for (int i = 0; most > 0 && i < _parts.Length; i++)
             {
-                _nextSpilled = at + 1;
-                return _parts[at];
+                int at = (_nextSpilled + i) % _parts.Length;
+                if (2 * HeldBy(_parts[at]) >= most)
+                {
+                    _nextSpilled = at + 1;
+                    return _parts[at];
+                }
             }
+
+            most = Most();
         }
 
         return null;

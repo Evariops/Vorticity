@@ -2320,12 +2320,16 @@ internal struct HeadLine
     internal PartBatch? Value;
 }
 
-/// <summary>A part's count of pending entries, alone on its line.</summary>
+/// <summary>
+/// A part's count of pending entries, alone on its line. An int: a stack is applied by a count of one, and in a 32-bit process
+/// a long is read by a locked instruction, which holds every core's bus when it straddles two lines of the cache, as an
+/// object's may there. An Intel server took a question that spills eighty times longer than an AMD one.
+/// </summary>
 [StructLayout(LayoutKind.Explicit, Size = 128)]
 internal struct CountLine
 {
     [FieldOffset(0)]
-    internal long Value;
+    internal int Value;
 }
 
 /// <summary>
