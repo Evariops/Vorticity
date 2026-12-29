@@ -873,4 +873,26 @@ internal sealed class QueryMemory : IDisposable
             CultureInfo.InvariantCulture,
             $"The {what} {holds} and asks for {asking:N0} more, past its memory budget of {_budget.CeilingBytes:N0} bytes, {_budget.ReservedBytes:N0} of which every query under it holds{shared}; the process leaves its queries {process.CeilingBytes:N0} bytes, the rest of its memory holding {process.RestText()}. Give its session a larger QueryMemoryBudget, group by fewer keys at once, or lower the degree of parallelism: each lane holds a table of the groups it meets.")) { Asked = scratch ? 0 : asking };
     }
+
+    /// <summary>
+    /// The exception a query fails with when <paramref name="what"/> asks for <paramref name="asking"/> bytes its budget grants
+    /// and the heap has no room for, all that the process keeps given back (<see cref="QueryMemoryBudget.MakeRoom"/>).
+    /// </summary>
+    /// <param name="what">The operator.</param>
+    /// <param name="asking">The bytes it asks for.</param>
+    /// <param name="again">
+    /// Whether the piece of work may start again. It then asks for the whole budget, for no count of bytes tells what the heap
+    /// lacks: it goes on in smaller parts, or once nothing else goes on. Told the block's bytes, which the budget has, it would
+    /// ask for the same block at once.
+    /// </param>
+    /// <param name="failure">The collector's.</param>
+    internal VortexMemoryException HeapExceeded(string what, long asking, bool again, OutOfMemoryException failure)
+    {
+        QueryMemoryBudget.CountRefusal();
+        return new VortexMemoryException(
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"The {what} holds {Held:N0} bytes and asks for {asking:N0} more, which its memory budget of {_budget.CeilingBytes:N0} bytes grants and the process's heap has no room for: {QueryMemoryBudget.Process.ReservedBytes:N0} held by every query, the rest of its memory holding {QueryMemoryBudget.Process.RestText()}. Run it in a 64-bit process, give the heap a higher limit, or lower the degree of parallelism."),
+            failure) { Asked = again ? Ceiling : 0 };
+    }
 }

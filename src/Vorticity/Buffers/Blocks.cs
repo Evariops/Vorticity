@@ -96,7 +96,28 @@ internal static class Blocks
         }
 
         int index = ClassOf(bytes);
-        return new Block<T>(s_classes[index].Take() ?? GC.AllocateUninitializedArray<byte>((int)SizeOf(index)), length);
+        return new Block<T>(s_classes[index].Take() ?? Made((int)SizeOf(index)), length);
+    }
+
+    /// <summary>
+    /// A new array of <paramref name="bytes"/>. When the heap has no room for it, what the process keeps for its next work goes
+    /// first, and the array is asked for once more: the collector took all it could before it refused, and what the pools and
+    /// the caches keep is what it could not take. A 32-bit process meets this well before its budget: its addresses run out in
+    /// one piece while its heap holds a few hundred megabytes, which no count of bytes tells.
+    /// </summary>
+    /// <exception cref="OutOfMemoryException">Even then the heap has no room for it.</exception>
+    private static byte[] Made(int bytes)
+    {
+        try
+        {
+            return GC.AllocateUninitializedArray<byte>(bytes);
+        }
+        catch (OutOfMemoryException)
+        {
+            QueryMemoryBudget.Process.MakeRoom();
+        }
+
+        return GC.AllocateUninitializedArray<byte>(bytes);
     }
 
     /// <summary><see cref="Rent{T}(int)"/>, every element zeroed.</summary>
@@ -245,10 +266,19 @@ internal static class Blocks
     /// A block of <paramref name="length"/> elements for <paramref name="what"/>, reserved first under
     /// <paramref name="memory"/> at the bytes it holds, when they reach a page.
     /// </summary>
-    /// <exception cref="VortexMemoryException">The query's budget does not grant the block.</exception>
+    /// <exception cref="VortexMemoryException">The query's budget does not grant the block, or the heap has no room for it.</exception>
     internal static Block<T> Rent<T>(QueryMemory? memory, int length, string what)
-        where T : unmanaged =>
-        TryRent(memory, length, needed: true, out Block<T> block) ? block : throw memory!.Exceeded(what, -1, BytesFor<T>(length));
+        where T : unmanaged
+    {
+        try
+        {
+            return TryRent(memory, length, needed: true, out Block<T> block) ? block : throw memory!.Exceeded(what, -1, BytesFor<T>(length));
+        }
+        catch (OutOfMemoryException failure) when (memory is not null)
+        {
+            throw memory.HeapExceeded(what, BytesFor<T>(length), again: false, failure);
+        }
+    }
 
     /// <summary>
     /// <see cref="Rent{T}(QueryMemory?, int, string)"/> for the little a result is put in order with beside the groups it holds
@@ -318,6 +348,14 @@ internal static class Blocks
         try
         {
             block = Rent<T>(length);
+        }
+        catch (OutOfMemoryException) when (!needed)
+        {
+            // The heap refused what the budget granted: a refusal as the budget's own, for a caller that has a way of its own.
+            memory.Shrink(bytes);
+            memory.Measure(-bytes);
+            block = default;
+            return false;
         }
         catch
         {

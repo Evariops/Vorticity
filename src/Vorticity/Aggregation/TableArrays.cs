@@ -197,7 +197,7 @@ internal sealed class TableArrays
     /// the query's memory; past the budget when <paramref name="overdraw"/>, for a lane emptying its table into the core,
     /// whose table is given back right after.
     /// </summary>
-    /// <exception cref="VortexMemoryException">The query's budget does not grant the block.</exception>
+    /// <exception cref="VortexMemoryException">The query's budget does not grant the block, or the heap has no room for it.</exception>
     /// <param name="length">The block's elements.</param>
     /// <param name="zeroed">Whether they are zeroed.</param>
     /// <param name="overdraw">Whether it is taken past the budget rather than refused.</param>
@@ -207,9 +207,22 @@ internal sealed class TableArrays
     {
         long bytes = (long)length * Unsafe.SizeOf<T>();
         Count(bytes, overdraw, step);
-        Block<T> block = _lane && bytes > 0 && bytes < LeastCounted && TakeSpare(Blocks.BytesFor<T>(length)) is { } spare
-            ? new Block<T>(spare, length)
-            : Blocks.Rent<T>(length);
+        Block<T> block;
+        try
+        {
+            block = _lane && bytes > 0 && bytes < LeastCounted && TakeSpare(Blocks.BytesFor<T>(length)) is { } spare
+                ? new Block<T>(spare, length)
+                : Blocks.Rent<T>(length);
+        }
+        catch (OutOfMemoryException failure) when (_memory is not null)
+        {
+            // Counted nowhere, and refused as the budget refuses, which the work that holds the tables may start again from:
+            // not one that goes past its budget already, alone.
+            Uncount(bytes);
+            Refused = bytes;
+            throw _memory.HeapExceeded("group by", bytes, again: !overdraw && !Overdraws, failure);
+        }
+
         if (zeroed)
         {
             block.Clear();

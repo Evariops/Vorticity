@@ -1,4 +1,5 @@
 using System;
+using System.Runtime;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Buffers;
@@ -2032,6 +2033,22 @@ public sealed class QueryMemoryBudget
     /// (<see cref="HeapAtRest"/>), read once it is done; none when one is under way for a reservation, which tells it too.
     /// </summary>
     internal void CollectToKnow() => CollectUnlessUnderWay(GCCollectionMode.Forced, blocking: false);
+
+    /// <summary>
+    /// The process's own, once the heap refused an array: everything the memory kept holds above its floors let go, and the
+    /// collection that takes it and packs what lives. After the one under way, which began before this was let go.
+    /// </summary>
+    internal void MakeRoom()
+    {
+        LetGo(HeldMemory.GiveBack(long.MaxValue));
+        lock (_collecting)
+        {
+            Interlocked.Increment(ref s_collectionsAsked);
+            GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            Observe();
+        }
+    }
 
     private void CollectUnlessUnderWay(GCCollectionMode mode, bool blocking)
     {
