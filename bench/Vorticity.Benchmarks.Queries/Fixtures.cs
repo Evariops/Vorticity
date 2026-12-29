@@ -24,6 +24,8 @@ internal static class Fixtures
     /// <summary>The distinct users of the request log: a key that rarely repeats in a batch.</summary>
     internal const int Users = 1_000_000;
 
+    private static readonly string[] s_things = ["shoes", "a table", "garden chairs", "a red lamp", "tickets", "hotels", "a used bicycle"];
+
     private static readonly DateTime Start = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
 
     private static string Directory
@@ -295,6 +297,30 @@ internal static class Fixtures
     /// <summary>Visits of ten million users over 365 days, the days in order, a user drawn at random for each; stored canonical.</summary>
     internal static ValueTask<string> VisitsAsync(int rows) => WriteOnceAsync($"visits-{rows}.vortex", rows, canonical: true, row =>
         new Visit((int)(Mix((ulong)row) % 10_000_000), (int)((long)row * 365 / rows)));
+
+    /// <summary>
+    /// Hits of a hundred tenants, a second apart: a visitor in two rows, an item in four, a url in fourteen, some of them seen
+    /// far more than others; one hit in ten comes with a phrase searched. Written as a host writes them, compressed.
+    /// </summary>
+    internal static ValueTask<string> HitsAsync(int rows) => WriteOnceAsync($"hits-{rows}.vortex", rows, canonical: false, row =>
+    {
+        ulong a = Mix((ulong)row);
+        ulong b = Mix(a);
+        ulong c = Mix(b);
+        double skew = (a >> 11) * (1.0 / (1UL << 53));
+        long url = (long)(skew * skew * skew * (rows / 14));
+        long phrase = (long)(skew * skew * (rows / 100));
+        return new Hit(
+            (int)(b % 100),
+            string.Create(CultureInfo.InvariantCulture, $"https://shop-{url % 97}.example.com/{(url % 3 == 0 ? "search" : "catalog")}/{url}/{url % 13}"),
+            c % 10 != 0 ? string.Empty : string.Create(CultureInfo.InvariantCulture, $"{s_things[phrase % s_things.Length]} {(phrase % 7 == 0 ? "near" : "for")} {phrase}"),
+            string.Create(CultureInfo.InvariantCulture, $"v{Mix(b % (ulong)Math.Max(1, rows / 2)):x16}"),
+            (int)(c % (ulong)Math.Max(1, rows / 4)),
+            (int)(100 * -Math.Log(1 - ((c >> 11) * (1.0 / (1UL << 53))))),
+            row,
+            (b >> 32) % 50 == 0 ? 500 : (b >> 32) % 9 == 0 ? 404 : 200,
+            (long)(Mix(c) % 100_000));
+    });
 
     /// <summary>A text key of a million values, each as often as the others, in a scattered order, stored canonical.</summary>
     internal static ValueTask<string> NamesAsync(int rows) => WriteOnceAsync($"names-{rows}.vortex", rows, canonical: true, row =>

@@ -267,3 +267,11 @@ public partial record struct UrlSmallCount(string Url, int Small, long Count);
 /// <summary>A day's distinct users.</summary>
 [VortexRecord]
 public partial record struct DayUsers(int Day, long Users);
+
+/// <summary>A hit of the site the questions are asked of: who saw which page of which tenant, and what it cost.</summary>
+[VortexRecord]
+public partial record struct Hit(int Tenant, string Url, string Phrase, string Visitor, int Item, int Elapsed, long At, int Status, long Bytes);
+
+/// <summary>A tenant's quantile.</summary>
+[VortexRecord]
+public partial record struct TenantQuantile(int Tenant, double? Value);
