@@ -675,6 +675,14 @@ internal sealed class BytesExtremeSlot<TResult> : AggregateSlot<TResult>, IBytes
         long bytes = TableGrowth.Of(_groups, more, _at.Length, _at.Length, sizeof(long) + sizeof(int));
         long mean = _groups > 0 ? (_held / _groups) + 8 : 16;
         long past = (more * mean) - (_fill < 0 ? 0 : _fillBytes - _used);
+
+        // Each page twice the one before, up to a page (Place).
+        for (long page = _fillBytes; past > 0 && page < PageBytes; past -= page)
+        {
+            page = Math.Min(PageBytes, Math.Max(FirstPageBytes, 2 * page));
+            bytes += page;
+        }
+
         return past <= 0 ? bytes : bytes + (((past + PageBytes - 1) / PageBytes) * PageBytes);
     }
 

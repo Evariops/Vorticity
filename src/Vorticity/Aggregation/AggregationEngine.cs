@@ -1523,6 +1523,10 @@ internal sealed class AggregationPartition
             {
                 slot.Clear();
             }
+
+            // What it reserved for the sketches it let go of goes back too: kept, it left the next ones no room.
+            TrimOutside();
+            Recount();
         }
         else
         {
@@ -2034,12 +2038,17 @@ internal sealed class AggregationPartition
     /// <summary>The core's batches no lane fills taken for the lane, as many as <paramref name="rows"/> rows may need: what it then asks memory for is what they lack.</summary>
     private void Stock(int rows) => _core?.Stock((Keys?.Count ?? 0) + rows);
 
-    /// <summary>The fewest rows a batch is cut into for want of memory.</summary>
-    private const int LeastPartOfBatch = 4096;
+    /// <summary>
+    /// The fewest rows a batch is cut into for want of memory: a word of its selection. A part asks for the room of as many new
+    /// groups as it has rows, which most rows are not: a table at the size of its groups has that much room free, and folds the
+    /// rest of its rows for good without asking. Cut no lower than 4,096 rows, a group by of a hundred groups that weigh 30 KiB
+    /// wrote them to the scratch 977 times under a budget of a megabyte, 25 times as long as from memory.
+    /// </summary>
+    private const int LeastPartOfBatch = 64;
 
     /// <summary>
     /// Folds <paramref name="batch"/> in parts, for want of the memory it could take whole: each half as many rows as the one
-    /// refused, down to the fewest, whose memory alone is waited for. Between two parts the lane does what it does between two
+    /// refused, down to the fewest, whose memory alone is waited for, and twice as many as the one folded. Between two parts the lane does what it does between two
     /// batches: it turns to the core, spills, waits for its stacks to be applied.
     /// </summary>
     internal async ValueTask ProcessInPartsAsync(RecordBatch batch, CancellationToken cancellationToken)
@@ -2091,6 +2100,7 @@ internal sealed class AggregationPartition
 
                 step.GiveBackAhead();
                 from += count;
+                most = 2 * count;
                 if (from < rows)
                 {
                     await CatchUpAsync(cancellationToken).ConfigureAwait(false);
@@ -2515,11 +2525,11 @@ internal sealed class AggregationPartition
     /// </summary>
     internal bool MustTurn(int rows)
     {
-        _coming = rows;
+        _coming = Math.Min(rows, LeastPartOfBatch);
         return _core is null && Pressure is { } pressure && (pressure.Turned || Pressed());
     }
 
-    // The rows of the batch the lane folds next: as many new groups at most.
+    // The rows the lane folds next at the least, a part of its batch or all of it: as many new groups at most.
     private int _coming;
 
     /// <summary>
@@ -3690,19 +3700,24 @@ internal sealed class AggregationPartition
     /// <summary>Gives back what the partition reserved past what its groups hold: the room for a doubling, once its table grows no more.</summary>
     internal void Trim()
     {
+        TrimOutside();
+        _arrays?.GiveBackAhead();
+    }
+
+    /// <summary>Gives back what the partition reserved past what its groups hold outside the arrays its account hands out.</summary>
+    private void TrimOutside()
+    {
         long outside = Math.Max(0, OutsideAccount - AggregationEngine.LaneTables);
         if (Memory is { } memory && Accounted > outside)
         {
             memory.Shrink(Accounted - outside);
             Accounted = outside;
         }
-
-        _arrays?.GiveBackAhead();
     }
 
     /// <summary>
     /// Reserves twice what the partition's groups hold past the arrays its account hands out, a megabyte
-    /// ahead at least: a reading of their lengths, once a batch. Those the account hands out, it reserves
+    /// ahead at least, a lane's sixteenth of a smaller budget: a reading of their lengths, once a batch. Those the account hands out, it reserves
     /// as they come; the others are read here, until every
     /// table grows from an account. Twice, because a table doubles within a batch, before the next
     /// reading: its new arrays are reserved before they come, the old ones beside them only for the
@@ -3731,7 +3746,7 @@ internal sealed class AggregationPartition
             return;
         }
 
-        long grow = Math.Max(need, QueryMemory.Chunk);
+        long grow = Math.Max(need, Math.Min(QueryMemory.Chunk, memory.Ceiling / 16 / Math.Max(1, Lanes)));
         if (!memory.TryGrow(grow))
         {
             // The megabyte ahead may be what does not fit: the need alone, before failing.

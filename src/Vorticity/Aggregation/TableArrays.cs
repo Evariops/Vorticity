@@ -12,7 +12,7 @@ namespace Vorticity.Aggregating;
 /// </summary>
 /// <remarks>
 /// <para>
-/// A lane's account, which one lane uses at a time, reserves <see cref="Ahead"/> at a time, keeps up to twice that of what
+/// A lane's account, which one lane uses at a time, reserves <see cref="_ahead"/> at a time, keeps up to twice that of what
 /// its tables give back, and keeps a few small blocks for its tables' next ones, taken back with no lock: a quantile's
 /// stores take and give blocks of a few lengths as they grow, and at 32 clients they met every other lane on the pool's
 /// lock. A table that doubles reserves its new block while it still holds the old one: what the copy holds, no more.
@@ -36,11 +36,18 @@ internal sealed class TableArrays
     internal const long LeastCounted = 4096;
 
     /// <summary>
-    /// What a lane's account reserves ahead of its tables: a quarter of a megabyte, sixteen pages of a key numbered by
+    /// The most a lane's account reserves ahead of its tables: a quarter of a megabyte, sixteen pages of a key numbered by
     /// value, so that its pages meet the budget's count once in sixteen; a megabyte held ahead on every lane outweighed the
     /// small tables of a lane turned to the core.
     /// </summary>
-    private const long Ahead = 256 * 1024;
+    private const long MostAhead = 256 * 1024;
+
+    /// <summary>
+    /// The share of its budget, one in this many, a lane's account reserves ahead at the most: twice a quarter of a megabyte,
+    /// kept of what its tables gave back, was all of a budget of half a megabyte, whose lane wrote ten kilobytes of groups to
+    /// the scratch 15 000 times.
+    /// </summary>
+    private const int AheadShare = 64;
 
     /// <summary>The small blocks a lane keeps for its tables' next ones, and their bytes together at most.</summary>
     private const int Spares = 8;
@@ -49,6 +56,9 @@ internal sealed class TableArrays
 
     private readonly QueryMemory? _memory;
     private readonly bool _lane;
+
+    // What a lane's account reserves ahead of the blocks to come, unless it reserves each alone (Exact).
+    private readonly long _ahead;
 
     // The core's account is shared by the lanes that apply bursts: its credit moves under this lock.
     private readonly Lock? _gate;
@@ -81,6 +91,7 @@ internal sealed class TableArrays
     {
         _memory = memory;
         _lane = lane && memory is not null;
+        _ahead = _lane ? Math.Min(MostAhead, memory!.Ceiling / AheadShare) : 0;
         _gate = !lane && memory is not null ? new Lock() : null;
     }
 
@@ -573,12 +584,12 @@ internal sealed class TableArrays
         }
     }
 
-    /// <summary>The bytes of a block a lane's account hands out, reserved from what it holds ahead, or else <see cref="Ahead"/> more.</summary>
+    /// <summary>The bytes of a block a lane's account hands out, reserved from what it holds ahead, or else <see cref="_ahead"/> more.</summary>
     private void Reserve(QueryMemory memory, long bytes)
     {
         if (_credit < bytes)
         {
-            long more = Math.Max(bytes - _credit, Exact ? 0 : Ahead);
+            long more = Math.Max(bytes - _credit, Exact ? 0 : _ahead);
             if (!(Step is { } step ? step.TryGrow(more, needed: false) : memory.TryGrow(more)))
             {
                 // What it reserves ahead may be what does not fit: the block alone, before failing, or before taking it past
@@ -604,7 +615,7 @@ internal sealed class TableArrays
     }
 
     /// <summary>
-    /// The bytes of a block a lane's table let go: kept ahead up to twice <see cref="Ahead"/>, the rest given back, all of
+    /// The bytes of a block a lane's table let go: kept ahead up to twice <see cref="_ahead"/>, the rest given back, all of
     /// them while a merge runs on what it reserved (<see cref="ReserveAhead"/>).
     /// </summary>
     private void Unreserve(QueryMemory memory, long bytes)
@@ -612,7 +623,7 @@ internal sealed class TableArrays
         _out -= bytes;
         _credit += bytes;
         memory.Measure(-bytes);
-        long kept = Exact ? 0 : Ahead;
+        long kept = Exact ? 0 : _ahead;
         if (!_keepsAhead && _credit > 2 * kept)
         {
             GiveBack(memory, _credit - kept);
