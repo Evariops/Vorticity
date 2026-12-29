@@ -1370,16 +1370,13 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
 
         // Each part's table made empty, governed, then given its share: made at its share, its first slots were the
         // table's own, outside the account that would have given them back.
-        // A part begins in its query's turn, and is counted to its end whatever its table takes.
-        TableArrays tables = TableArrays.OfParts(memory);
-        tables.Overdraws = true;
         await PairedParts.InTurnAsync(
             parts,
-            static _ => QueryMemory.Chunk,
-            part =>
+            bytesOf: null,
+            (part, account) =>
             {
                 DistinctValues<TValue> distinct = new DistinctValues<TValue>(skip: bits);
-                distinct.Govern(tables);
+                distinct.Govern(account);
                 try
                 {
                     distinct.Reserve(share);

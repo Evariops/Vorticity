@@ -652,11 +652,11 @@ internal sealed class LaidPairs<TValue>
             await PairedParts.InTurnAsync(
                 Parts,
                 part => BytesOf(lanes, part),
-                part =>
+                (part, account) =>
                 {
                     if (degree.Degree <= 1)
                     {
-                        Distinct(lanes, maps, part, counts.AsSpan(0, groups), TableArrays.Uncounted);
+                        Distinct(lanes, maps, part, counts.AsSpan(0, groups), account);
                         return;
                     }
 
@@ -667,7 +667,7 @@ internal sealed class LaidPairs<TValue>
 
                     try
                     {
-                        Distinct(lanes, maps, part, count.AsSpan(0, groups), TableArrays.Uncounted);
+                        Distinct(lanes, maps, part, count.AsSpan(0, groups), account);
                     }
                     finally
                     {
