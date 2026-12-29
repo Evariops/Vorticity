@@ -387,7 +387,7 @@ public sealed partial class VortexFile : IAsyncDisposable
             // A file longer than the window is read first over what its source asks for, unless the
             // caller raised the window; the window holds any postscript a shorter read misses.
             int window = InitialReadSize(options.InitialReadBytes, fileLength);
-            int wanted = window < fileLength && options.InitialReadBytes <= VortexOpenOptions.DefaultInitialReadBytes
+            int wanted = (window < fileLength || options.LeastTail) && options.InitialReadBytes <= VortexOpenOptions.DefaultInitialReadBytes
                 ? Math.Min(window, source.TailReadSize)
                 : window;
             long tailOffset;
@@ -1227,6 +1227,21 @@ public sealed partial class VortexFile : IAsyncDisposable
 
     /// <summary>The bytes the open read from the file's end and keeps while the file is open: its footer, and what lay before it in the first read.</summary>
     internal int RetainedTailBytes => _tail.Length;
+
+    /// <summary>
+    /// The bytes the file holds while it is open, whole: its tail, and its layout with every column's parsed, as a scan of
+    /// them all leaves it.
+    /// </summary>
+    internal long WeighWhole()
+    {
+        Layouts.LayoutNode root = LayoutTree.Root;
+        for (int child = 0; child < root.ChildCount; child++)
+        {
+            _ = root.GetChild(child);
+        }
+
+        return RetainedTailBytes + _rootLayoutLength + LayoutTree.HeldBytes;
+    }
 
     /// <summary>
     /// The bytes of its structures the open parsed, from the first of them to the file's end: <see cref="TailBytes"/>, found

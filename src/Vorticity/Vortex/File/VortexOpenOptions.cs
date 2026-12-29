@@ -47,6 +47,12 @@ public sealed record VortexOpenOptions
     private readonly VortexReadOptions? _read;
     private readonly Switches _switches;
 
+    /// <summary>
+    /// Whether a file its first read would hold whole is read no further than its source's least tail
+    /// (<see cref="IO.ISegmentReader.TailReadSize"/>), which it keeps while it is open: a sort's runs, tens open at once.
+    /// </summary>
+    internal bool LeastTail { get; init; }
+
     /// <summary><see cref="InitialReadBytes"/> unless a caller raises it.</summary>
     internal const int DefaultInitialReadBytes = 65_536;
 

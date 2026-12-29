@@ -69,6 +69,22 @@ internal sealed class LayoutTree
         _columns = columns;
     }
 
+    /// <summary>The bytes of the arrays the tree holds beside the layout's own: its nodes', and those of the columns parsed so far.</summary>
+    internal long HeldBytes
+    {
+        get
+        {
+            long held = ((long)_records.Length * Unsafe.SizeOf<LayoutNodeRecord>()) + ((long)_childIndices.Length * sizeof(int))
+                + ((long)_zoneMaps.Length * Unsafe.SizeOf<ZoneMap>()) + ((long)_chunkOffsets.Length * sizeof(long));
+            foreach (LayoutTree? column in _columns?.Trees ?? [])
+            {
+                held += column?.HeldBytes ?? 0;
+            }
+
+            return held;
+        }
+    }
+
     /// <summary>
     /// Parses <see cref="VortexFile.RootLayoutBytes"/> against <see cref="VortexFile.DType"/>.
     /// </summary>

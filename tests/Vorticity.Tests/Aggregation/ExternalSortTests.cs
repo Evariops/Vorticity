@@ -92,14 +92,16 @@ public sealed partial class ExternalSortTests
             {
                 if (sorted.Count == 0)
                 {
-                    runs = Directory.EnumerateFileSystemEntries(scratch, "*", SearchOption.AllDirectories).Count();
+                    // A run's files are named by the run and their number.
+                    runs = Directory.EnumerateFileSystemEntries(scratch, "*", SearchOption.AllDirectories)
+                        .Select(static file => Path.GetFileName(file).Split('.')[0]).Distinct().Count();
                 }
 
                 sorted.Add(row);
             }
 
             // The sort writes seventeen runs here, and the budget holds the blocks of two: one merge read all seventeen, each
-            // its block and its open file; the levels leave the last merge two to read.
+            // its block and its open file; the levels leave the last merge two to read, a file of each open at a time.
             Assert.InRange(runs, 1, 4);
             Assert.Equal(Expected(rows, descending: false), sorted);
             Assert.True(budget.PeakBytes <= budget.CeilingBytes, $"{budget.PeakBytes:N0} bytes at most under {budget.CeilingBytes:N0}");
