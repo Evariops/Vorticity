@@ -215,7 +215,7 @@ internal sealed class ExternalSort : IAsyncDisposable
         }
 
         // Written as a run while other work waits for memory, too, once the query holds its share.
-        if (reserved <= _runBytes && (_memory is null || (_memory.CanGrow(reserved - _held) && _memory.TryGrow(reserved - _held))))
+        if (reserved <= _runBytes && (_memory is null || (_memory.CanGrow(reserved - _held) && _memory.TryGrowInRoom(reserved - _held))))
         {
             // Measured as it is let go: counted out alone, each run written had the process take the query's own rows for the
             // rest of its memory, and leave its questions that much less.

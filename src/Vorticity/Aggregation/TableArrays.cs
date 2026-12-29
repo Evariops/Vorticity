@@ -469,11 +469,12 @@ internal sealed class TableArrays
     /// them by, and keeps it with what they give back meanwhile until <see cref="GiveBackAhead"/>: the merge's blocks come
     /// out of it. A merge that only checked the room left it to the lanes that kept folding while it ran, and its doubling
     /// then went past the budget, 8 % past it at 4 lanes under a tenth of what one lane holds alone. False, and nothing
-    /// reserved, when the budget would not grant them now.
+    /// reserved, when the budget would not grant them now, or the room is what another lane folds a batch by
+    /// (<see cref="MemoryStep.Sees"/>): taken from under it, that lane's doubling went past the budget by a fifth.
     /// </summary>
     internal bool ReserveAhead(long bytes)
     {
-        if (!_lane || !_memory!.CanGrow(bytes) || !_memory.TryGrow(bytes))
+        if (!_lane || !_memory!.CanGrow(bytes) || !_memory.TryGrowInRoom(bytes))
         {
             return false;
         }
