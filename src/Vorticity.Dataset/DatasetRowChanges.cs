@@ -1038,7 +1038,8 @@ internal sealed class ChangedRecords<TRecord> : ChangedRows
 
     internal override async ValueTask TakeAsync(RecordBatch batch, CancellationToken cancellationToken)
     {
-        int count = SelectedRecords.Fill(batch, _binding, ref _rows, projected: false, scratch: null);
+        (int root, int count) = SelectedRecords.Gather(batch);
+        SelectedRecords.Fill(batch, root, 0, count, _binding, ref _rows, projected: false, scratch: null);
         for (int i = 0; i < count; i++)
         {
             _rows[i] = _update(_rows[i]);

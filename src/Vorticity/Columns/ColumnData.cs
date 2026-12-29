@@ -648,9 +648,8 @@ internal static class ColumnData
         ViewValues texts = new ViewValues(record);
         ReadOnlySpan<ulong> valid = ArenaWords.Validity(arena, node);
         Span<TText> into = Destination(destination, arena.RecordRef(node).Length);
-        // Each entry's string, made at its first row: strings are references no block holds, and the array is allocated
-        // as they are, an entry each.
-        string?[] made = new string?[record.Length];
+        // Each entry's string, made at its first row, and shared by the windows of the batch.
+        string?[] made = arena.TextsOf(entries);
         for (int i = 0; i < into.Length; i++)
         {
             // The rows' validity alone, as the dictionary's rows materialized take it: an entry's own is not read.
