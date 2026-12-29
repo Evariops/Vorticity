@@ -24,6 +24,11 @@ namespace Vorticity.Aggregating;
 /// The operators on groups run on each closed batch of groups in the order written: a filter on
 /// its results, a window by counting, and an order on the key ascending, which the stream already
 /// is. Once a window has delivered its last group the scan is asked for nothing more.
+/// <para>
+/// Open groups the budget does not hold, those of a component's one value past it, go to the pass that writes its groups
+/// to the scratch: the stream lets go of everything, and the rest of the result is that pass's, over the rows of the
+/// groups not delivered (<see cref="GiveOverAsync"/>).
+/// </para>
 /// </remarks>
 internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
 {
@@ -86,6 +91,15 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
     // memory admitted first; given back when the stream ends.
     private QueryMemory? _memory;
 
+    // The scan as the stream reads it, and where the groups delivered end: the least key a group left can hold, and what each
+    // window had left of its count then. And the rest of the result, once the stream gave it over.
+    private ScanSpec? _spec;
+    private readonly StreamMark _mark;
+    private GroupBatches? _rest;
+    private VortexExpr? _window;
+    private long _peakGroups;
+    private long _peakBytes;
+
     internal StreamingGroupBatches(AggregationQuery query, CancellationToken cancellationToken, ZoneFinality? zones = null)
     {
         _query = query;
@@ -93,19 +107,10 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
         _zones = zones;
         int asked = query.Host.Spec().Options.BatchRows;
         _batchRows = asked > 0 ? asked : GroupBatches.BatchRows;
-        _skips = new long[query.Operators.Length];
-        _takes = new long[query.Operators.Length];
-        for (int o = 0; o < query.Operators.Length; o++)
-        {
-            if (query.Operators[o] is GroupWindow window)
-            {
-                _skips[o] = window.Skip;
-                _takes[o] = window.Take;
-            }
-        }
-
+        (_skips, _takes) = StreamMark.Counts(query);
         _resultSkip = query.Skip;
         _resultTake = query.Take;
+        _mark = new StreamMark(query, zones is null ? Streaming(query) : 0);
     }
 
     /// <summary>
@@ -207,10 +212,40 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
         return false;
     }
 
-    public RecordBatch Current => _current ?? throw new InvalidOperationException("The stream has no current batch.");
+    public RecordBatch Current => _rest is { } rest ? rest.Current : _current ?? throw new InvalidOperationException("The stream has no current batch.");
 
     [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
     public async ValueTask<bool> MoveNextAsync()
+    {
+        if (_rest is not null)
+        {
+            return await RestAsync().ConfigureAwait(false);
+        }
+
+        if (_closedNext == _closedCount)
+        {
+            try
+            {
+                if (!await AdvanceAsync().ConfigureAwait(false))
+                {
+                    Release();
+                    return false;
+                }
+            }
+            catch (VortexMemoryException) when (_spec is not null && _mark.Resumes)
+            {
+                await GiveOverAsync().ConfigureAwait(false);
+                return await RestAsync().ConfigureAwait(false);
+            }
+        }
+
+        Emit();
+        return true;
+    }
+
+    /// <summary>Reads until groups close that the operators deliver; false at the end of the result.</summary>
+    [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
+    private async ValueTask<bool> AdvanceAsync()
     {
         if (_partition is null)
         {
@@ -222,12 +257,14 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
         {
             if (_closedNext < _closedCount)
             {
-                Emit();
                 return true;
             }
 
             if (_keepPending)
             {
+                // Every group before the open ones is delivered: a refusal from here on goes back to them.
+                _mark.Set(_partition!, _zones?.Floor(_nextRow), _query.Plan.LastGroups, _memory, (_skips, _takes), _resultSkip, _resultTake);
+
                 // Every closed group is out: the partition keeps the open ones, numbered again.
                 _partition!.Carry(_open.AsSpan(0, _openCount));
                 _keepPending = false;
@@ -235,7 +272,6 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
 
             if (_done || _drained || Served())
             {
-                Release();
                 return false;
             }
 
@@ -324,7 +360,7 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
     /// to follow one, each in flight with what it held, and the rows from the next range's first on
     /// streamed through the partition on one lane, which lets each group go as it closes where a range
     /// holds every group of its rows: under 16 to 192 MiB, fourteen lanes of the distinct users of each
-    /// day failed where one stream fit. A stream refused too fails.
+    /// day failed where one stream fit. A stream refused too gives the rest over (<see cref="GiveOverAsync"/>).
     /// </summary>
     private async ValueTask NarrowAsync()
     {
@@ -342,6 +378,39 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
         _inner = _query.Host.Source.Rows.BatchesAsync(pass with { Rows = rest }, _query.Host.Counters).GetAsyncEnumerator(_cancellationToken);
     }
 
+    /// <summary>
+    /// Gives the rest of the result over to the pass that writes its groups to the scratch: everything the stream holds goes
+    /// back, and the pass takes the rows of the groups not delivered, whose windows count on from where they stood. It puts
+    /// them in the stream's order when the query asks for none.
+    /// </summary>
+    private async ValueTask GiveOverAsync()
+    {
+        _peakGroups = _query.PeakGroups;
+        _peakBytes = _memory?.Peak ?? 0;
+        _window = _query.Host.Counters.Window;
+        AggregationQuery rest = _mark.Rest(_query, _spec!, Descends(_query));
+        LetGo();
+        await StopAsync().ConfigureAwait(false);
+        _rest = new GroupBatches(rest, _cancellationToken, _position);
+    }
+
+    /// <summary>The next batch of the rest given over; what the stream did before counted in the plan's metrics at its end.</summary>
+    private async ValueTask<bool> RestAsync()
+    {
+        AggregationPlan plan = _query.Plan;
+        bool any = await _rest!.MoveNextAsync().ConfigureAwait(false);
+        _query.Host.Counters.Window = _window;
+        if (!any && !_ended)
+        {
+            plan.LastGroups += _mark.Groups;
+            plan.PeakGroups = Math.Max(plan.PeakGroups, _peakGroups);
+            plan.LastPeakBytes = Math.Max(plan.LastPeakBytes, _peakBytes);
+            End();
+        }
+
+        return any;
+    }
+
     /// <summary>The end of the rows: every group closes, the null group last, and the plan keeps what the run did.</summary>
     private async ValueTask DrainAsync()
     {
@@ -357,18 +426,30 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
 
     public async ValueTask DisposeAsync()
     {
+        if (_rest is not null)
+        {
+            await _rest.DisposeAsync().ConfigureAwait(false);
+        }
+
         Release();
+        await StopAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>The reads stopped and awaited, then the query's memory given back: nothing reserves any more.</summary>
+    private async ValueTask StopAsync()
+    {
         if (_ranges is not null)
         {
             await _ranges.DisposeAsync().ConfigureAwait(false);
+            _ranges = null;
         }
 
         if (_inner is not null)
         {
             await _inner.DisposeAsync().ConfigureAwait(false);
+            _inner = null;
         }
 
-        // Every range awaited: none reserves any more.
         _memory?.Dispose();
     }
 
@@ -384,8 +465,9 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
         AggregationPlan plan = _query.Plan;
         (ColumnShape[] columns, int[] inputs) = AggregationEngine.Columns(plan, new AggregateSlot?[plan.Aggregates.Length]);
         ScanSpec spec = await host.AlignedSpecAsync(plan, _query.RowFilter, _cancellationToken, _query.Operators).ConfigureAwait(false);
+        _spec = spec;
         ScanSpec pass = AggregationEngine.PassSpec(spec, columns, plan, host.Source.Schema);
-        int streaming = _zones is null ? Streaming(_query) : 0;
+        int streaming = _mark.Component;
 
         // A source that brings the rows in the component's order when asked is asked, backwards
         // when descending: a dataset's key-ordered read. A sorted column read descending has its
@@ -681,6 +763,7 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
 
         int count = Math.Min(_batchRows, _closedCount - _closedNext);
         ReadOnlySpan<int> groups = _closed.AsSpan(_closedNext, count);
+        using QueryMemory.Delivery delivering = _memory!.Delivers();
         StructStore store = Store();
         store.Truncate(0);
         ResultColumn[] columns = _query.Columns;
@@ -714,6 +797,23 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
 
     private void Release()
     {
+        LetGo();
+        End();
+    }
+
+    /// <summary>The scan's claim given back, once.</summary>
+    private void End()
+    {
+        if (_begun && !_ended)
+        {
+            _ended = true;
+            _query.Host.End();
+        }
+    }
+
+    /// <summary>Everything the stream holds given back; its memory once the ranges in flight are awaited.</summary>
+    private void LetGo()
+    {
         _done = true;
         _ranges?.Stop();
         _current?.Dispose();
@@ -740,16 +840,178 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
         // collector, the next query grew its own again. Its account forgets them, the query's memory going back whole.
         _partition?.Delivered();
         _partition = null;
-        if (_begun && !_ended)
-        {
-            _ended = true;
-            _query.Host.End();
-        }
+        _mark.Release();
 
         // On one lane nothing runs beside the stream; ranges in flight are awaited when it is disposed.
         if (_ranges is null)
         {
             _memory?.Dispose();
+        }
+    }
+}
+
+/// <summary>
+/// Where the groups a stream has delivered end: the value of the component it streams on that its open groups hold, every
+/// value before it delivered, and what the windows had left to pass over and to take. The rest of the result is the query's
+/// over the rows from that value on, the null ones with them.
+/// </summary>
+internal sealed class StreamMark
+{
+    private readonly ColumnShape _key;
+    private readonly VortexExtensionRegistry _extensions;
+    private readonly long[] _skips;
+    private readonly long[] _takes;
+    private long _resultSkip;
+    private long _resultTake;
+
+    // The least value of the component a group left can hold: the one the open groups have, or the floor its zones raised.
+    private StructStore? _value;
+    private long? _floor;
+
+    internal StreamMark(AggregationQuery query, int component)
+    {
+        Component = component;
+        _key = query.Plan.Keys[component];
+        _extensions = query.Session.Options.Extensions;
+        _resultSkip = query.Skip;
+        _resultTake = query.Take;
+        (_skips, _takes) = Counts(query);
+    }
+
+    /// <summary>What each window of <paramref name="query"/> has to pass over and to take, by the operator's place.</summary>
+    internal static (long[] Skips, long[] Takes) Counts(AggregationQuery query)
+    {
+        long[] skips = new long[query.Operators.Length];
+        long[] takes = new long[query.Operators.Length];
+        for (int o = 0; o < query.Operators.Length; o++)
+        {
+            if (query.Operators[o] is GroupWindow window)
+            {
+                skips[o] = window.Skip;
+                takes[o] = window.Take;
+            }
+        }
+
+        return (skips, takes);
+    }
+
+    /// <summary>The component of the key the groups stream on.</summary>
+    internal int Component { get; }
+
+    /// <summary>The groups that closed before the mark.</summary>
+    internal long Groups { get; private set; }
+
+    /// <summary>Whether a filter tells the rows of the groups left: every row's, before any group is delivered.</summary>
+    internal bool Resumes => Groups == 0 || _key.Kind is not (StorageKind.Uuid or StorageKind.Unsupported);
+
+    /// <summary>
+    /// Every group closed is delivered, <paramref name="groups"/> of them: those left are the open ones of
+    /// <paramref name="partition"/> and those to come, at or past <paramref name="floor"/> on a key its zones prove final.
+    /// </summary>
+    internal void Set(AggregationPartition partition, long? floor, long groups, QueryMemory memory, (long[] Skips, long[] Takes) windows, long resultSkip, long resultTake)
+    {
+        Groups = groups;
+        _floor = floor;
+        windows.Skips.CopyTo(_skips, 0);
+        windows.Takes.CopyTo(_takes, 0);
+        _resultSkip = resultSkip;
+        _resultTake = resultTake;
+        if (floor is not null)
+        {
+            return;
+        }
+
+        // The one value of the open groups, copied: the partition forgets it as soon as the next closes.
+        using QueryMemory.Delivery delivering = memory.Delivers();
+        _value ??= (StructStore)ColumnStores.Create(
+            VortexTypes.ToDType(VortexSchema.Create([new VortexField("value", _key.Type)]), new DTypeArena()), QueryMemory.AccountOf(memory), _extensions);
+        _value.Truncate(0);
+        partition.AppendOpen(_value.Children[0]);
+    }
+
+    /// <summary>
+    /// The rest of <paramref name="query"/>'s result over the rows <paramref name="spec"/> reads: those of the groups left, in
+    /// the stream's order, each window taking up its count where the mark has it.
+    /// </summary>
+    internal AggregationQuery Rest(AggregationQuery query, ScanSpec spec, bool descending)
+    {
+        List<GroupOperator> operators = [];
+        bool ordered = query.Exports;
+        for (int o = 0; o < query.Operators.Length; o++)
+        {
+            GroupOperator op = query.Operators[o];
+            ordered |= op is GroupOrder;
+            if (op is GroupWindow)
+            {
+                Order(before: 0);
+                op = new GroupWindow(_skips[o], _takes[o]);
+            }
+
+            operators.Add(op);
+        }
+
+        Order(before: operators.Count);
+        if (Groups > 0)
+        {
+            // A row belongs to a group left when its value lies at the open ones' or past it, or is null.
+            LiteralExpr bound = Expr.Literal(_floor is { } floor ? FilterLiteral.From(floor) : Value());
+            VortexExpr left = descending ? Expr.Le(_key.Field, bound) : Expr.Ge(_key.Field, bound);
+            left = _key.Type.IsNullable ? Expr.Or(left, Expr.IsNull(_key.Field)) : left;
+            spec = spec with { Filter = spec.Filter is { } filter ? Expr.Logical(true, filter, left) : left };
+        }
+
+        // Its filter is the one the source applies already, and the question it answers no one else's.
+        spec = spec with { Query = null, Options = spec.Options with { AlignWindow = false } };
+        return query.Rest(new RestHost(query.Host, spec), [.. operators], _resultSkip, _resultTake);
+
+        // The order the groups stream in, put before the first window that counts on it, or after every operator.
+        void Order(int before)
+        {
+            if (!ordered)
+            {
+                ordered = true;
+                operators.Insert(before, new GroupOrder([new OrderKey(ResultFieldExpr.OfKey(Component), descending)]));
+            }
+        }
+    }
+
+    internal void Release()
+    {
+        _value?.Release();
+        _value = null;
+    }
+
+    private FilterLiteral Value()
+    {
+        CanonicalArena arena = new CanonicalArena(4, MemoryAccount.Caller);
+        try
+        {
+            int column = arena.GetNode(_value!.Build(arena, 1)).GetFieldIndex(0);
+            return LiteralReader.TryRead(arena, column, 0, out FilterLiteral value) || LiteralReader.TryReadDecimal(arena, column, 0, out value)
+                ? value
+                : throw new InvalidOperationException($"No filter compares a value of '{_key.Path}', which is {_key.Type}.");
+        }
+        finally
+        {
+            arena.Reset();
+        }
+    }
+
+    /// <summary>The query's scan over the rows of the groups left, which the stream claimed.</summary>
+    private sealed class RestHost(AggregationHost question, ScanSpec spec) : AggregationHost
+    {
+        internal override ScanSource Source => question.Source;
+
+        internal override ScanCounters Counters => question.Counters;
+
+        internal override ScanSpec Spec() => spec;
+
+        internal override void Begin()
+        {
+        }
+
+        internal override void End()
+        {
         }
     }
 }

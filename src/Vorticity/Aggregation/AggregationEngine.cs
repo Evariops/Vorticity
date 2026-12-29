@@ -2885,6 +2885,9 @@ internal sealed class AggregationPartition
     /// <summary>The value of the streaming component a group holds, as the number <see cref="LastValueGroup"/> is: the group itself on a key of one column.</summary>
     internal int ComponentOf(int group) => _componentKeys is null ? group : _componentOf[group];
 
+    /// <summary>Appends the value of the streaming component the open groups hold to <paramref name="store"/>.</summary>
+    internal void AppendOpen(Writing.ColumnStore store) => (_componentKeys ?? Keys!).Append(0, store, [LastValueGroup]);
+
     /// <summary>The number of the streaming component's null, or -1.</summary>
     internal int ComponentNull => (_componentKeys ?? Keys!).NullNumber;
 

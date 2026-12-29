@@ -18,6 +18,9 @@ internal sealed class ResultFieldExpr : FieldExpr
         Component = component;
     }
 
+    /// <summary>Component <paramref name="component"/> of the key, as an operator on groups reads it.</summary>
+    internal static ResultFieldExpr OfKey(int component) => new ResultFieldExpr($"$key{component}", null, component);
+
     /// <summary>The aggregate, or null for a component of the key.</summary>
     internal IResultNode? Result { get; }
 
