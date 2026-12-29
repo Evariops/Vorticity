@@ -643,9 +643,8 @@ internal sealed class ExternalSort : IAsyncDisposable
     }
 
     /// <summary>
-    /// Holds what <paramref name="most"/> cursors keep that no account counts, until <see cref="LetCursorsGo"/>, or half as many,
-    /// and half again, once nothing else goes on that would make their room: a merge of fewer runs writes their rows once
-    /// more, where the cursors of sixteen took a mebibyte and a half past a budget that others filled. Two go past it in turn.
+    /// Holds what <paramref name="most"/> cursors keep that no account counts, until <see cref="LetCursorsGo"/>, or fewer of
+    /// them for want of room (<see cref="MemoryStep.HoldRunsAsync"/>).
     /// </summary>
     /// <returns>The runs a merge may read at once.</returns>
     private async ValueTask<int> HoldCursorsAsync(int most, CancellationToken cancellationToken)
@@ -656,17 +655,7 @@ internal sealed class ExternalSort : IAsyncDisposable
         }
 
         using MemoryStep step = _memory.Step();
-        int cursors = most;
-        while (cursors > 2 && !await step.RoomAsync(cursors * _cursorBytes, cancellationToken).ConfigureAwait(false))
-        {
-            cursors = Math.Max(2, cursors / 2);
-        }
-
-        if (cursors <= 2)
-        {
-            _ = await step.HoldAsync(cursors * _cursorBytes, cancellationToken).ConfigureAwait(false);
-        }
-
+        int cursors = await step.HoldRunsAsync(most, _cursorBytes, cancellationToken).ConfigureAwait(false);
         _cursorsHeld = step.Ahead;
         _memory.Measure(_cursorsHeld);
         step.Keep();

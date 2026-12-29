@@ -9,6 +9,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Vorticity.Buffers;
 using Vorticity.Dataset;
 using Vorticity.IO;
 using Xunit;
@@ -101,6 +102,44 @@ public sealed partial class ListPathsTests
             AssertOracle(rows, "checkout", "cpu", 0, 12_000, frames);
             AssertOracle(rows, "checkout", "cpu", 0, 12_000, plainFrames);
             Assert.True(requests < plainRequests, $"The rollups took {requests} requests, the objects {plainRequests}.");
+        }
+    }
+
+    /// <summary>
+    /// Trees whose paths are refused every room they ask for go to the scratch in the middle of one, and the rest of it to
+    /// another table under the same path: the answer is the oracle's, beside an object read as rows or not.
+    /// </summary>
+    [Theory]
+    [InlineData(1_000)]
+    [InlineData(500)]
+    public async Task TreesWithNoRoomGoToTheScratch(long from)
+    {
+        await using MemoryObjectStore store = new MemoryObjectStore();
+        (VortexDataset created, Sample[] rows) = await CreateAsync(store, distinct: 4_000);
+        await created.DisposeAsync();
+        AssertOracle(rows, "checkout", "cpu", from, 4_000, await AskAsync(1L << 30));
+
+        // The same question with no scratch to write to: it did write.
+        await Assert.ThrowsAsync<VortexMemoryException>(() => AskAsync(scratch: 1));
+
+        async Task<List<Frame>> AskAsync(long scratch)
+        {
+            QueryMemoryBudget budget = new QueryMemoryBudget(1L << 20);
+            await using VortexSession session = VortexSession.Create(o =>
+            {
+                o.MemoryBudget = budget;
+                o.ScratchBudget = new ScratchBudget(scratch);
+            });
+            await using VortexDataset dataset = await VortexDataset.OpenAsync(store, new DatasetOptions { Session = session }, Ct);
+            using InjectedRefusals refusals = InjectedRefusals.Arm(1, seed: 1);
+            try
+            {
+                return (await FlameAsync(dataset, "checkout", "cpu", from, 4_000, synopses: true)).Frames;
+            }
+            finally
+            {
+                Assert.Equal(0, budget.ReservedBytes);
+            }
         }
     }
 
@@ -202,7 +241,7 @@ public sealed partial class ListPathsTests
     /// which keep the paths of the stacks by service and type.
     /// </summary>
     private static async Task<(VortexDataset Dataset, Sample[] Rows)> CreateAsync(
-        IObjectStore store, int mostNodes = 1 << 14, int seed = 47, int slices = 4, int rollupFanout = 64)
+        IObjectStore store, int mostNodes = 1 << 14, int seed = 47, int slices = 4, int rollupFanout = 64, int distinct = 48)
     {
         VortexDataset dataset = await VortexDataset.CreateAsync(store, Sample.Schema, new DatasetOptions
         {
@@ -231,7 +270,7 @@ public sealed partial class ListPathsTests
         Random random = new Random(seed);
 
         // The stacks a program runs, a few dozen, each met again and again, as a profile's are.
-        string[][] stacks = new string[48][];
+        string[][] stacks = new string[distinct][];
         for (int s = 0; s < stacks.Length; s++)
         {
             int depth = s == 0 ? 0 : 1 + random.Next(12);

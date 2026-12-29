@@ -57,12 +57,12 @@ public sealed partial class InjectedRefusalTests
 
     [Theory]
     [MemberData(nameof(Draws))]
-    public async Task AGroupByPrefixesRefusedAtRandomAnswersOrIsRefusedAndHoldsNothing(int degree, int oneIn)
+    public async Task AGroupByPrefixesRefusedAtRandomAnswersAndHoldsNothing(int degree, int oneIn)
     {
         string path = await WriteAsync();
         try
         {
-            await DrawnAsync(degree, oneIn, path, mayBeRefused: true, query: async file =>
+            await DrawnAsync(degree, oneIn, path, mayBeRefused: false, query: async file =>
             {
                 List<string> frames = [];
                 await foreach (Frame frame in file.Scan<Row>().GroupByPrefixes(r => r.Stack, ListEnd.Last)

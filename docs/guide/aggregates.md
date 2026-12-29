@@ -257,6 +257,9 @@ broken by depth, a prefix before what it starts, then by a hash of the path, so 
 lane or many and a window of the first holds the parents of what it holds. Without an order, the groups come in no
 promised order.
 
+The paths are held under the session's memory budget. Those it does not hold go to the scratch and are read back a
+part of the tree at a time: the answer is the same, and takes longer.
+
 A dataset can keep the paths of a list by emitter in its objects (`DatasetOptions.ListPaths`), and a group by
 prefixes that fixes the emitter then reads those trees in place of the rows, for every object its filter keeps
 whole:
