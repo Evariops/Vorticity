@@ -28,6 +28,9 @@ internal sealed record JobStopped(CompactionJob Job, long Held, long Budget, Exc
     /// </summary>
     internal bool Learned { get; init; }
 
+    /// <summary>Whether it ran past its budget in its turn already: what ended it is no want of room under it.</summary>
+    internal bool Past { get; init; }
+
     /// <summary>What the job came to, said once.</summary>
     internal string Summary => string.Create(
         CultureInfo.InvariantCulture,

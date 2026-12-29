@@ -32,13 +32,14 @@ namespace Vorticity.Dataset;
 /// (<see cref="IMergedRuns.Stopped"/>).
 /// </para>
 /// <para>
-/// The inputs' budget is never passed (<see cref="QueryMemoryBudget.Hard"/>), and an input reserves what it cannot go on
+/// The inputs' budget is never passed (<see cref="QueryMemoryBudget.Hard"/>), but by a job in its turn, and an input reserves what it cannot go on
 /// without within the inputs' share of the job's memory (<see cref="AdmitsInput"/>): it is then an input, on the job's
 /// flow, that finds no room first, where the merge can end at a key, and not a lane of the writer in the middle of a
 /// chunk. A block of theirs no reserve covers, a window the merge copies, is refused past the budget,
 /// and ends the merge where nothing says it ends on a whole key: the job commits the objects it had sealed, each ended
 /// where its key did, and gives up the one it was writing. A job so ended before it sealed an object commits nothing,
-/// and its handle plans again. Work started ahead is admitted by the process too, whose room the jobs' budget does not
+/// and its handle plans again, smaller, until nothing makes it smaller: it then runs in its turn, one such job at a time in
+/// the process, and goes past its budget by what it cannot go on without. Work started ahead is admitted by the process too, whose room the jobs' budget does not
 /// follow (<see cref="ProcessHolds"/>).
 /// </para>
 /// <para>
@@ -66,16 +67,18 @@ internal sealed class JobMemory : IAsyncDisposable
     /// <summary>
     /// The memory of a job of <paramref name="dataset"/>, under its session's jobs' budget: funded by <paramref name="grant"/>,
     /// what the job reserved before it started (<see cref="QueryMemoryBudget.ReserveAsync"/>), which its blocks take first.
+    /// With <paramref name="past"/>, a job that nothing makes smaller any more, in its turn: it gives back what it started
+    /// ahead as any job does, then goes past the budget by what it needs to go on, where another ends.
     /// </summary>
-    internal JobMemory(VortexDataset dataset, MemoryGrant? grant = null)
+    internal JobMemory(VortexDataset dataset, MemoryGrant? grant = null, bool past = false)
     {
         _dataset = dataset;
         Jobs = QueryMemoryBudget.JobsOf(dataset.Session);
-        // The inputs' budget is never passed. The writer's, and the job's for it, count past their ceiling what the writer
+        // The inputs' budget is never passed, but by a job in its turn. The writer's, and the job's for it, count past their ceiling what the writer
         // could not reserve (QueryMemoryBudget.CountsPast): a writer cannot wait in the middle of a chunk.
-        Job = grant is null ? Jobs.HardChild(countsPast: true) : Jobs.HardChild(grant, countsPast: true);
-        Inputs = Job.HardChild();
-        Writer = Job.HardChild(countsPast: true);
+        Job = grant is null ? Jobs.HardChild(countsPast: true, past: past) : Jobs.HardChild(grant, countsPast: true, past: past);
+        Inputs = Job.HardChild(past: past);
+        Writer = Job.HardChild(countsPast: true, past: past);
         _inputs = new WorkAccount(Inputs, "compaction's inputs");
         WriterReserve = new MemoryReserve(Writer);
         WriterRoom = new JobWriteRoom(this);
@@ -412,7 +415,6 @@ internal sealed class JobMemory : IAsyncDisposable
     /// (<see cref="JobInputs.FromBytes"/>), each copied once as the first pass asks for it; but those it reads a part of,
     /// <paramref name="partly"/>, from the store, a range of their rows each time.
     /// </summary>
-    /// <exception cref="VortexMemoryException">No scratch on a disk, or not room enough there for the job's inputs.</exception>
     internal void ReadThroughScratch(CompactionJob job, IReadOnlySet<string>? partly = null)
     {
         long whole = 0;

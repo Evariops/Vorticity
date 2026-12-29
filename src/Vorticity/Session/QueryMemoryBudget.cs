@@ -293,8 +293,11 @@ public sealed class QueryMemoryBudget
     /// A budget under this one that refuses a block past its own ceiling and past this one's (<see cref="Hard"/>): what a
     /// compaction job's inputs, or its writer, rent under, so that the job learns what each held at most.
     /// </summary>
-    internal QueryMemoryBudget HardChild(long ceilingBytes = long.MaxValue / 4, bool countsPast = false) =>
-        new QueryMemoryBudget(ceilingBytes, this) { Hard = true, CountsPast = countsPast };
+    /// <param name="ceilingBytes">Its own ceiling.</param>
+    /// <param name="countsPast"><see cref="CountsPast"/>.</param>
+    /// <param name="past"><see cref="Past"/>.</param>
+    internal QueryMemoryBudget HardChild(long ceilingBytes = long.MaxValue / 4, bool countsPast = false, bool past = false) =>
+        new QueryMemoryBudget(ceilingBytes, this) { Hard = true, CountsPast = countsPast || past, Past = past };
 
     /// <summary>
     /// Whether a hard budget counts past its ceiling a block its work could not reserve, the process bounding it
@@ -307,15 +310,21 @@ public sealed class QueryMemoryBudget
     internal bool CountsPast { get; init; }
 
     /// <summary>
-    /// <see cref="HardChild(long, bool)"/>, funded by <paramref name="grant"/>, a reservation this budget granted
+    /// Whether a hard budget counts every block its work takes, whatever this budget and the process's hold: a compaction
+    /// job's that nothing makes smaller any more, in its turn, one at a time in the process.
+    /// </summary>
+    internal bool Past { get; init; }
+
+    /// <summary>
+    /// <see cref="HardChild(long, bool, bool)"/>, funded by <paramref name="grant"/>, a reservation this budget granted
     /// (<see cref="ReserveAsync"/>), which the child takes over: its first reservations take the grant's bytes, which this
     /// budget counts already, and ask this one for what passes them; its releases go back to this one, as any child's do.
     /// What is left of the grant goes back when the child's work closes it (<see cref="CloseGrant"/>).
     /// </summary>
-    internal QueryMemoryBudget HardChild(MemoryGrant grant, bool countsPast = false) =>
-        new QueryMemoryBudget(long.MaxValue / 4, this, share: 0, granted: grant.TakeOver()) { Hard = true, CountsPast = countsPast };
+    internal QueryMemoryBudget HardChild(MemoryGrant grant, bool countsPast = false, bool past = false) =>
+        new QueryMemoryBudget(long.MaxValue / 4, this, share: 0, granted: grant.TakeOver()) { Hard = true, CountsPast = countsPast || past, Past = past };
 
-    /// <summary>What is left of the grant that funds the budget (<see cref="HardChild(MemoryGrant, bool)"/>): 0 for one no grant funds, or once closed.</summary>
+    /// <summary>What is left of the grant that funds the budget (<see cref="HardChild(MemoryGrant, bool, bool)"/>): 0 for one no grant funds, or once closed.</summary>
     internal long GrantLeft => Math.Max(0, Volatile.Read(ref _grantLeft));
 
     /// <summary>

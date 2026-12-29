@@ -105,6 +105,7 @@ internal static class CompactionLoop
         // due would otherwise all run before the caller got its task back.
         await Execution.Lanes.LeaveFromTask();
         JobStopped? stopped = null;
+        bool past = false;
 
         // The first vacuum within the first four idle turns, at random, so that loops started together spread: a period of
         // half the default window, 3.5 days, would never come for a maintainer restarted every day.
@@ -140,7 +141,7 @@ internal static class CompactionLoop
             long written = 0;
             try
             {
-                await DatasetCompactor.RunTogetherAsync(dataset, jobs, runs, cancellationToken).ConfigureAwait(false);
+                await DatasetCompactor.RunTogetherAsync(dataset, jobs, runs, cancellationToken, past).ConfigureAwait(false);
             }
             finally
             {
@@ -159,13 +160,14 @@ internal static class CompactionLoop
             if (now is not null)
             {
                 // Ended short of room with nothing it may commit: the next plan counts its inputs at what their files said,
-                // and a job that ends so again with nothing learned fails the loop.
-                dataset.StoppedShort(stopped, now);
+                // and a job that ends so again with nothing learned goes past its budget in its turn.
+                past = dataset.StoppedShort(stopped, now);
                 stopped = now;
                 continue;
             }
 
             stopped = null;
+            past = false;
             TimeSpan pause = schedule.PauseAfter(written, clock.GetElapsedTime(started));
             if (pause > TimeSpan.Zero)
             {

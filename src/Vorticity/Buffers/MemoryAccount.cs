@@ -131,7 +131,7 @@ internal class BudgetAccount : MemoryAccount
         long rest = bytes - reserved;
         if (rest > 0 && (InjectedRefusals.Refuse() || (!Budget.TryReserve(rest, kept) && !Budget.Force(rest, kept, first: true))))
         {
-            if (_refuses || Budget.Hard)
+            if ((_refuses || Budget.Hard) && !Budget.Past)
             {
                 return false;
             }

@@ -259,14 +259,15 @@ internal static partial class DatasetCompactor
     /// <returns>The job's result, or, for a job that ended short of room with nothing it may commit, how it stopped.</returns>
     public static ValueTask<JobRun> RunAsync(
         VortexDataset dataset, CompactionJob job, CancellationToken cancellationToken = default) =>
-        RunAsync(dataset, job, null, cancellationToken);
+        RunAsync(dataset, job, null, past: false, cancellationToken);
 
     /// <summary>
     /// As <see cref="RunAsync(VortexDataset, CompactionJob, CancellationToken)"/>, its replacement committed by
-    /// <paramref name="commits"/> with those of the jobs it runs beside (<see cref="RunTogetherAsync"/>); null for none.
+    /// <paramref name="commits"/> with those of the jobs it runs beside (<see cref="RunTogetherAsync"/>), null for none; and
+    /// with <paramref name="past"/>, past its budget in its turn (<see cref="VortexDataset.StoppedShort"/>).
     /// </summary>
-    private static async ValueTask<JobRun> RunAsync(
-        VortexDataset dataset, CompactionJob job, JobCommits? commits, CancellationToken cancellationToken)
+    internal static async ValueTask<JobRun> RunAsync(
+        VortexDataset dataset, CompactionJob job, JobCommits? commits, bool past, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(dataset);
         ArgumentNullException.ThrowIfNull(job);
@@ -290,7 +291,8 @@ internal static partial class DatasetCompactor
         {
             run = job.Trigger == CompactionTrigger.Fragments
                 ? new JobRun(await BundleAsync(dataset, job, cancellationToken).ConfigureAwait(false), null)
-                : await RewriteAsync(dataset, job, commits, cancellationToken).ConfigureAwait(false);
+                : past ? await RewriteInTurnAsync(dataset, job, commits, cancellationToken).ConfigureAwait(false)
+                : await RewriteAsync(dataset, job, commits, past: false, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception failure)
         {
@@ -310,6 +312,24 @@ internal static partial class DatasetCompactor
         return run;
     }
 
+    // The turn of the jobs that go past their budget, one at a time in the process: whatever they hold past it, one does.
+    private static readonly SemaphoreSlim s_past = new SemaphoreSlim(1, 1);
+
+    /// <summary><see cref="RewriteAsync"/> for a job that nothing makes smaller any more, past its budget in its turn: it holds nothing while it waits.</summary>
+    private static async ValueTask<JobRun> RewriteInTurnAsync(
+        VortexDataset dataset, CompactionJob job, JobCommits? commits, CancellationToken cancellationToken)
+    {
+        await s_past.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await RewriteAsync(dataset, job, commits, past: true, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            s_past.Release();
+        }
+    }
+
     /// <summary>
     /// The job's rows read, merged or concatenated, written, and its replacement committed, every block it rents under its
     /// own memory (<see cref="JobMemory"/>). A merge short of room it cannot go on without ends at the key it reached and
@@ -319,7 +339,7 @@ internal static partial class DatasetCompactor
     /// and its next plan counts them at that.
     /// </summary>
     private static async ValueTask<JobRun> RewriteAsync(
-        VortexDataset dataset, CompactionJob job, JobCommits? commits, CancellationToken cancellationToken)
+        VortexDataset dataset, CompactionJob job, JobCommits? commits, bool past, CancellationToken cancellationToken)
     {
         // What the job holds at least, reserved before it reads anything, while it holds nothing: when another job, a table's
         // of the same process, holds the memory, it waits for it, and runs at its width, where a block refused at its start
@@ -330,7 +350,7 @@ internal static partial class DatasetCompactor
         JobMemory memory;
         try
         {
-            memory = new JobMemory(dataset, grant);
+            memory = new JobMemory(dataset, grant, past);
         }
         catch
         {
@@ -374,6 +394,7 @@ internal static partial class DatasetCompactor
             return new JobRun(null, new JobStopped(job, memory.Peak, memory.Jobs.CeilingBytes, failure)
             {
                 Learned = learned,
+                Past = past,
                 Reason = string.Create(
                     System.Globalization.CultureInfo.InvariantCulture,
                     $"{(stop is { InnerException: null } ? $"a reservation of {stop.Bytes >> 10} KiB not granted" : $"a block no reservation covers refused [{refusal}]")}, inputs {memory.InputsPeak >> 20} MiB, writer {memory.WriterPeak >> 20} MiB, {heldBack} reservations held back, room made {madeRoom} times, {pastRoom} blocks of the pool taken past the process's room and {pastMargin} past its margin{(memory.Slices?.Invoke() is { } slices ? ", " + slices : "")}"),

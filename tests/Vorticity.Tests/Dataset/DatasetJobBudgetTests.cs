@@ -89,20 +89,24 @@ public sealed partial class DatasetJobBudgetTests
 
     /// <summary>
     /// Two days of documents consolidated on four lanes, under the process's jobs' share and under a budget of 24 MiB, which
-    /// holds a lane but not four: the census of their paths and the ranges on fewer lanes, every row the same. A budget
-    /// that holds nothing refuses a job's first block, which then fails, where it used to run past it.
+    /// holds a lane but not four: the census of their paths and the ranges on fewer lanes, every row the same. Under a budget
+    /// that holds nothing, no job is small enough: each goes past it in its turn.
     /// </summary>
     [Fact]
     public async Task AConsolidationOfVariantsTheJobsBudgetRefusesCountsAndWritesOnOneLaneAndHoldsTheSameRows()
     {
         List<Doc> wide = await ConsolidateAsync(jobs: null);
         List<Doc> narrow = await ConsolidateAsync(jobs: new QueryMemoryBudget(24L << 20));
-        await Assert.ThrowsAsync<VortexMemoryException>(async () => await ConsolidateAsync(jobs: new QueryMemoryBudget(1)));
+        QueryMemoryBudget nothing = new QueryMemoryBudget(1);
+        List<Doc> past = await ConsolidateAsync(nothing);
+        Assert.Equal(0, nothing.ReservedBytes);
         Assert.Equal(wide.Count, narrow.Count);
+        Assert.Equal(wide.Count, past.Count);
         for (int i = 0; i < wide.Count; i++)
         {
-            Assert.Equal(wide[i].Sequence, narrow[i].Sequence);
+            Assert.Equal((wide[i].Sequence, wide[i].Sequence), (narrow[i].Sequence, past[i].Sequence));
             Assert.True(wide[i].Attributes.Equals(narrow[i].Attributes), $"row {wide[i].Sequence}: {wide[i].Attributes.ToJson()} against {narrow[i].Attributes.ToJson()}");
+            Assert.True(wide[i].Attributes.Equals(past[i].Attributes), $"row {wide[i].Sequence}: {wide[i].Attributes.ToJson()} against {past[i].Attributes.ToJson()}");
         }
     }
 

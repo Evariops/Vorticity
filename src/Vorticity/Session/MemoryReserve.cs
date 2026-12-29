@@ -39,6 +39,10 @@ internal sealed class MemoryReserve
     // What the steps under way reserved, closed by none yet: the most the spare is kept at.
     private long _pending;
 
+    // Whether a step under way went past the budget in its job's turn (GoesPast): what it asks as it runs goes past too, or
+    // it would run again for good, refused each time what it reserves in the middle of a decode.
+    private volatile bool _past;
+
     private long _raised;
     private long _heldBack;
     private long _madeRoom;
@@ -74,7 +78,7 @@ internal sealed class MemoryReserve
     /// <summary>
     /// Reserves <paramref name="bytes"/> more when the budget holds them now; false, and nothing reserved, otherwise. What
     /// work that can wait asks: looked at first without the governor's last resorts, a collection among them, which a
-    /// window decoded ahead is not worth.
+    /// window decoded ahead is not worth. Past the budget while a step under way is.
     /// </summary>
     internal bool TryRaise(long bytes)
     {
@@ -86,7 +90,7 @@ internal sealed class MemoryReserve
         if (Admits?.Invoke(bytes) == false || !_budget.CanReserve(bytes) || !_budget.TryReserve(bytes))
         {
             Interlocked.Increment(ref _heldBack);
-            return false;
+            return _past && GoesPast(bytes);
         }
 
         Reserved(bytes);
@@ -98,8 +102,9 @@ internal sealed class MemoryReserve
 
     /// <summary>
     /// Reserves <paramref name="bytes"/> more, having the job give back what it started ahead while the budget does not
-    /// hold them (<see cref="MakeRoom"/>); false, and nothing reserved, once nothing of that is left. On the flow that
-    /// drives the job alone.
+    /// hold them (<see cref="MakeRoom"/>); false, and nothing reserved, once nothing of that is left, but for a budget its
+    /// job goes past in its turn (<see cref="QueryMemoryBudget.Past"/>), which counts them. On the flow that drives the job
+    /// alone.
     /// </summary>
     internal async ValueTask<bool> RaiseAsync(long bytes)
     {
@@ -117,14 +122,14 @@ internal sealed class MemoryReserve
         Interlocked.Increment(ref _heldBack);
         if (MakeRoom is not { } makeRoom)
         {
-            return false;
+            return GoesPast(bytes);
         }
 
         for (int level = 0; ; level++)
         {
             if (!await makeRoom(level).ConfigureAwait(false))
             {
-                return false;
+                return GoesPast(bytes);
             }
 
             Interlocked.Increment(ref _madeRoom);
@@ -134,6 +139,19 @@ internal sealed class MemoryReserve
                 return true;
             }
         }
+    }
+
+    private bool GoesPast(long bytes)
+    {
+        if (!_budget.Past)
+        {
+            return false;
+        }
+
+        _past = true;
+        _budget.Count(bytes);
+        Reserved(bytes);
+        return true;
     }
 
     /// <summary>Takes over <paramref name="bytes"/> its budget reserved already: a turn granted in the budget's line.</summary>
@@ -173,6 +191,7 @@ internal sealed class MemoryReserve
             return;
         }
 
+        _past = false;
         long pending = Math.Max(0, Interlocked.Add(ref _pending, -raised));
         long spare = Volatile.Read(ref _spare);
         while (spare > pending)
@@ -218,7 +237,7 @@ internal sealed class MemoryReserve
     /// Whether the budget holds <paramref name="bytes"/> more now, nothing reserved: what a block takes past what its part
     /// reserved for it, a size no file said, when the room is there.
     /// </summary>
-    internal bool Holds(long bytes) => Admits?.Invoke(bytes) != false && _budget.CanReserve(bytes);
+    internal bool Holds(long bytes) => _past || (Admits?.Invoke(bytes) != false && _budget.CanReserve(bytes));
 
     /// <summary>Puts back <paramref name="bytes"/> taken for a block its account then refused.</summary>
     internal void PutBack(long bytes)

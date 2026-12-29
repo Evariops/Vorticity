@@ -2309,7 +2309,6 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
     /// <param name="cancellationToken">Cancels the rewrite and the commit.</param>
     /// <returns>What the compaction did, or null when nothing was due.</returns>
     /// <exception cref="DatasetIntegrityException">A guard found that the compaction would lose rows; nothing was committed.</exception>
-    /// <exception cref="VortexMemoryException">A job of the fewest inputs it may take needs more than the jobs' budget holds.</exception>
     public async ValueTask<CompactionResult?> CompactAsync(
         CompactionOptions? options = null, CancellationToken cancellationToken = default)
     {
@@ -2327,24 +2326,24 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
     /// <summary>
     /// Runs <paramref name="job"/>; when it ends short of room with nothing it may commit, plans again by
     /// <paramref name="replan"/>, which counts its inputs at what their files said as it read them, and runs that job,
-    /// until one commits or one ends so having taught the handle nothing (<see cref="StoppedShort"/>). Null when the plan
-    /// after such an end has nothing due. A job that ends short of room having merged rows it may commit commits them and
+    /// until one commits; one that nothing makes smaller any more runs past its budget in its turn (<see cref="StoppedShort"/>).
+    /// Null when the plan after such an end has nothing due. A job that ends short of room having merged rows it may commit commits them and
     /// is returned, a piece of itself.
     /// </summary>
-    /// <exception cref="VortexMemoryException">A job ended short of room as the one before it had, nothing learned since: it needs more than the budget holds.</exception>
     internal async ValueTask<CompactionResult?> RunWithinBudgetAsync(
         CompactionJob job, Func<CancellationToken, ValueTask<CompactionJob?>> replan, CancellationToken cancellationToken)
     {
         JobStopped? stopped = null;
+        bool past = false;
         while (true)
         {
-            JobRun run = await DatasetCompactor.RunAsync(this, job, cancellationToken).ConfigureAwait(false);
+            JobRun run = await DatasetCompactor.RunAsync(this, job, null, past, cancellationToken).ConfigureAwait(false);
             if (run.Stopped is not { } now)
             {
                 return run.Compacted;
             }
 
-            StoppedShort(stopped, now);
+            past = StoppedShort(stopped, now);
             stopped = now;
             if (await replan(cancellationToken).ConfigureAwait(false) is not { } next)
             {
@@ -2356,27 +2355,31 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
     }
 
     /// <summary>
-    /// Whether the job that ended short of room with nothing it may commit, <paramref name="now"/>, is run again another
-    /// than the one of its kind that ended so <paramref name="before"/> it: the handle kept, of one of its inputs, that it
-    /// holds more open than it was counted at, which the next plan counts; or it took fewer inputs; or, with neither, its
-    /// writer gathers half as much from now on (<see cref="NarrowWriter"/>). A throw otherwise, which says what the job
-    /// held and what the budget holds: a job that ends so again, its inputs counted at what their files say and its
-    /// writer gathering a mebibyte, holds no less the next time.
+    /// Whether the job planned after one that ended short of room with nothing it may commit, <paramref name="now"/>, goes past
+    /// its budget in its turn: nothing makes it smaller than the one of its kind that ended so <paramref name="before"/> it.
+    /// Smaller, it runs within its budget: the handle kept, of one of its inputs, that it holds more open than it was counted
+    /// at, which the next plan counts; or it took fewer inputs; or, with neither, its writer gathers half as much from now on
+    /// (<see cref="NarrowWriter"/>). A job that ends so again, its inputs counted at what their files say and its writer
+    /// gathering a mebibyte, holds no less the next time.
     /// </summary>
-    /// <exception cref="VortexMemoryException">The job is the one that ended so before it, nothing learned of its inputs since and its writer gathering a mebibyte already.</exception>
-    internal void StoppedShort(JobStopped? before, JobStopped now)
+    /// <remarks>
+    /// Failed, it would fail at each plan after it, and its partition never be compacted again, for as long as the memory
+    /// lacks: another program of the machine holds it, or the host gave less than one job's least.
+    /// </remarks>
+    /// <exception cref="VortexMemoryException">The job ran past its budget already: what ended it is no want of room under it.</exception>
+    internal bool StoppedShort(JobStopped? before, JobStopped now)
     {
-        if (before is null || before.Job.Trigger != now.Job.Trigger || now.Learned || now.Job.Inputs.Count < before.Job.Inputs.Count
-            || NarrowWriter(now.Job.Inputs.Count))
+        if (now.Past)
         {
-            return;
+            throw new VortexMemoryException(
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"A compaction of {now.Job.Inputs.Count} objects, at its fewest inputs, its shortest batches and its writer's least, ended short of room past the jobs' budget of {now.Budget:N0} bytes: its blocks held {now.Held:N0} at most{(now.Reason is { } reason ? $", {reason}" : "")}. Give the process more memory."),
+                now.Refusal);
         }
 
-        throw new VortexMemoryException(
-            string.Create(
-                CultureInfo.InvariantCulture,
-                $"A compaction of {now.Job.Inputs.Count} objects, at its fewest inputs, its shortest batches and its writer's least, needs more than the jobs' budget of {now.Budget:N0} bytes: its blocks held {now.Held:N0} at most when it ended short of room{(now.Reason is { } reason ? $", {reason}" : "")}. Give the process more memory, or the session a larger JobMemoryBudget."),
-            now.Refusal);
+        return before is not null && before.Job.Trigger == now.Job.Trigger && !now.Learned && now.Job.Inputs.Count >= before.Job.Inputs.Count
+            && !NarrowWriter(now.Job.Inputs.Count);
     }
 
     /// <summary>
@@ -2388,11 +2391,11 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
     /// <param name="cancellationToken">Cancels the rewrites and the commits.</param>
     /// <returns>What each consolidation did, a partition each; empty when the dataset is not tiered with a key, or none is due.</returns>
     /// <exception cref="DatasetIntegrityException">A guard found that a consolidation would lose rows; nothing was committed for it.</exception>
-    /// <exception cref="VortexMemoryException">A job of the fewest inputs it may take needs more than the jobs' budget holds.</exception>
     public async ValueTask<IReadOnlyList<CompactionResult>> ConsolidateAsync(CancellationToken cancellationToken = default)
     {
         List<CompactionResult> results = [];
         JobStopped? stopped = null;
+        bool past = false;
         bool pieces = false;
         while (true)
         {
@@ -2461,9 +2464,13 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
             if (now is not null)
             {
                 // Ended short of room with nothing it may commit: planned again by what its inputs' files said; ended so
-                // again with nothing learned, the budget does not hold the least this job takes.
-                StoppedShort(stopped, now);
+                // again with nothing learned, the budget does not hold the least this job takes, which goes past it.
+                past = StoppedShort(stopped, now);
                 stopped = now;
+            }
+            else
+            {
+                past = false;
             }
         }
 
@@ -2473,7 +2480,7 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
             pieces = false;
             JobStopped? first = null;
             JobRun?[] runs = new JobRun?[jobs.Count];
-            await DatasetCompactor.RunTogetherAsync(this, jobs, runs, cancellationToken).ConfigureAwait(false);
+            await DatasetCompactor.RunTogetherAsync(this, jobs, runs, cancellationToken, past).ConfigureAwait(false);
             foreach (JobRun? run in runs)
             {
                 if (run is { Compacted: { } compacted })
