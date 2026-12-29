@@ -327,31 +327,48 @@ internal sealed class StreamingGroupBatches : ResultBatches
                 }
 
                 // A group open across two ranges merges their states, which may grow while the ranges in
-                // flight hold the rest of the budget: the merge takes past it rather than fail halfway, and
-                // the ranges go, the rest of the rows streaming on one lane.
+                // flight hold the rest of the budget. With no room for what they grow by at most, the range goes
+                // with them, and its rows stream on one lane with the rest. Taken past the budget instead, the
+                // values of one group brought a stream of four lanes to one and a half times its budget.
+                bool absorbs = (_zones is not null || _absorbs) && _partition!.Keys!.Count < range.Keys!.Count;
+                long most = absorbs ? range.GrowthFor(_partition!, _partition!.Keys!.Count) : _partition!.GrowthFor(range, range.Keys!.Count);
+                if (!_memory.TrySeePastLine(most))
+                {
+                    range.LetGo();
+                    await NarrowAsync().ConfigureAwait(false);
+                    continue;
+                }
+
                 long merging = Stopwatch.GetTimestamp();
                 bool overdrawn;
-                if ((_zones is not null || _absorbs) && _partition!.Keys!.Count < range.Keys!.Count)
+                try
                 {
-                    // On a key its zones prove final, most of a range's groups are closed by the floor its own
-                    // rows raise: the few groups left open go into the range, which becomes the partition,
-                    // rather than every group of the range into them. On 4M rows of a key late by 2 500 at
-                    // fourteen lanes, following put 31 ranges of 33 000 groups each into the open ones, in
-                    // series: 6.3 ms of 15.7. On a sorted key, every group of a range is closed but its last,
-                    // and one value is open before it.
-                    AggregationPartition open = _partition;
-                    overdrawn = _zones is not null ? range.AbsorbPast(open, ref _numbers) : range.AbsorbOpen(open, ref _numbers);
-                    _partition = range;
-                    _outcome?.LetChosen();
-                    _outcome = new AggregationOutcome(_query.Plan, range.Slots, range.Keys, default) { Memory = _memory };
-                    open.LetGo();
-                }
-                else
-                {
-                    overdrawn = _partition!.FollowPast(range, ref _numbers);
+                    if (absorbs)
+                    {
+                        // On a key its zones prove final, most of a range's groups are closed by the floor its own
+                        // rows raise: the few groups left open go into the range, which becomes the partition,
+                        // rather than every group of the range into them. On 4M rows of a key late by 2 500 at
+                        // fourteen lanes, following put 31 ranges of 33 000 groups each into the open ones, in
+                        // series: 6.3 ms of 15.7. On a sorted key, every group of a range is closed but its last,
+                        // and one value is open before it.
+                        AggregationPartition open = _partition;
+                        overdrawn = _zones is not null ? range.AbsorbPast(open, ref _numbers) : range.AbsorbOpen(open, ref _numbers);
+                        _partition = range;
+                        _outcome?.LetChosen();
+                        _outcome = new AggregationOutcome(_query.Plan, range.Slots, range.Keys, default) { Memory = _memory };
+                        open.LetGo();
+                    }
+                    else
+                    {
+                        overdrawn = _partition!.FollowPast(range, ref _numbers);
 
-                    // The range's groups live in the partition now: its tables go, and what it held.
-                    range.LetGo();
+                        // The range's groups live in the partition now: its tables go, and what it held.
+                        range.LetGo();
+                    }
+                }
+                finally
+                {
+                    _memory.Unsee(most);
                 }
 
                 _mergeTicks += Stopwatch.GetTimestamp() - merging;

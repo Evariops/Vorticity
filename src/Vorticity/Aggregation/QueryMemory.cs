@@ -440,6 +440,9 @@ internal sealed class QueryMemory : IDisposable
     /// </summary>
     internal bool TrySee(long bytes) => LineIsEmpty && _budget.TrySee(bytes);
 
+    /// <summary><see cref="TrySee"/>, whatever waits for memory: for work that gives back more than it takes once it is done, which waits for no one.</summary>
+    internal bool TrySeePastLine(long bytes) => _budget.TrySee(bytes);
+
     /// <summary>A piece of work is done with the room it went on by (<see cref="TrySee"/>).</summary>
     internal void Unsee(long bytes) => _budget.Unsee(bytes);
 

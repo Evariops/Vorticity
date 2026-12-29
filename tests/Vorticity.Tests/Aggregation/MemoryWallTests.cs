@@ -157,6 +157,21 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
     }
 
     /// <summary>
+    /// The ranges of a stream follow one another while those after them hold the rest of its budget: what following one takes
+    /// is asked first. Many streams at once, each under a budget of its own, for their lanes to fall behind one another.
+    /// </summary>
+    [Theory]
+    [InlineData("as they stream")]
+    [InlineData("distinct counts of each quarter")]
+    public async Task RangesThatFollowOneAnotherHoldNoMore(string question)
+    {
+        const int Streams = 24;
+        const int Degree = 4;
+        long[] held = await Task.WhenAll(Enumerable.Range(0, Streams).Select(_ => Task.Run(() => PeakAsync(question, Degree, 1, Budget, files.ManyPath), Ct)));
+        Assert.All(held, peak => Assert.True(peak <= Budget + Floor(Degree), $"{question}: {peak >> 10} KiB held at its peak under {Budget >> 10}"));
+    }
+
+    /// <summary>
     /// The same over a file read by copy, as a store's objects are, whose segments the session's cache keeps: they are the
     /// process's to let go of, and no part of what the question holds.
     /// </summary>
