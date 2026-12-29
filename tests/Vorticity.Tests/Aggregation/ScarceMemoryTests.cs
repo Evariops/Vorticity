@@ -47,6 +47,46 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
             file.Scan<Hit>().GroupBy(h => (h.Tenant, h.Url)).Select(g => (g.Key.Tenant, g.Key.Url, g.Count())).As<ByUrl>()
                 .GroupBy(t => t.Url).Select(g => (g.Key, g.Sum(t => t.Count))).As<Users>().ToRecordsAsync(Ct),
             static t => HashCode.Combine(t.Count, t.Tenant.Length)),
+        ["points in order"] = file => SumAsync(
+            file.Scan<Hit>().GroupBy(h => h.Url).Select(g => (g.Key, g.OrderedBy(h => h.Bytes).Increase(h => h.User))).As<LastUser>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.User, t.Url.Length)),
+        ["approximate counts"] = file => SumAsync(
+            file.Scan<Hit>().GroupBy(h => h.Url).Select(g => (g.Key, g.ApproximateCountDistinct(h => h.User))).As<Users>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.Count, t.Tenant.Length)),
+        ["greatest texts"] = file => SumAsync(
+            file.Scan<Hit>().GroupBy(h => h.User).Select(g => (g.Key, g.Max(h => h.Url))).As<UrlOf>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.User, t.Url.Length, t.Url[^1])),
+        ["first rows"] = file => SumAsync(
+            file.Scan<Hit>().GroupBy(h => h.User).Select(g => (g.Key, g.First().Url)).As<UrlOf>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.User, t.Url.Length, t.Url[^1])),
+        ["first keys"] = file => SumAsync(
+            file.Scan<Hit>().GroupBy(h => h.User).OrderBy(g => g.Key).Take(40_000).Select(g => (g.Key, g.Count(), g.Sum(h => h.Bytes))).As<ByUser>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.User, t.Count, t.Bytes)),
+        ["heaviest texts"] = file => SumAsync(
+            file.Scan<Hit>().GroupBy(h => h.Url).OrderByDescending(g => g.Sum(h => h.Bytes)).ThenBy(g => g.Key).Take(100).Select(g => (g.Key, g.Count())).As<Users>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.Count, t.Tenant.Length)),
+        ["keys of a result"] = async file =>
+        {
+            long sum = 0;
+            await using KeyCursor<long> cursor = await file.Scan<Hit>().GroupBy(h => h.User).Select(g => (g.Key, g.Count(), g.Sum(h => h.Bytes))).As<ByUser>().Keys(t => t.Bytes).OpenAsync(Ct);
+            for (bool at = await cursor.SeekFirstAsync(Ct); at; at = await cursor.NextAsync(Ct))
+            {
+                sum = (sum * 31) + cursor.Key;
+            }
+
+            return sum;
+        },
+        ["texts of a result"] = async file =>
+        {
+            long sum = 0;
+            await using KeyCursor<string> cursor = await file.Scan<Hit>().GroupBy(h => h.Url).Select(g => (g.Key, g.Count())).As<Users>().Keys(t => t.Tenant).OpenAsync(Ct);
+            for (bool at = await cursor.SeekFirstAsync(Ct); at; at = await cursor.NextAsync(Ct))
+            {
+                sum = (sum * 31) + cursor.Key[^1];
+            }
+
+            return sum;
+        },
     };
 
     public static TheoryData<string, int, int> Cases
@@ -286,6 +326,9 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
 
     [VortexRecord]
     public partial record struct LastUser(string Url, long? User);
+
+    [VortexRecord]
+    public partial record struct UrlOf(long User, string Url);
 
     [VortexRecord]
     public partial record struct Median(long User, double? Bytes);

@@ -65,7 +65,9 @@ internal abstract class MemoryKeySource : KeySource
                 RecordBatch batch = batches.Current;
                 CanonicalArena arena = batch.Arena;
                 int rows = batch.RowCount;
-                source.Add(arena, ComparisonKernels.Unwrap(arena, FilterEvaluator.Resolve(arena, batch.RootIndex, column, rows)), rows, batch.StartRow);
+                int node = ComparisonKernels.Unwrap(arena, FilterEvaluator.Resolve(arena, batch.RootIndex, column, rows));
+                await source.TakeAsync(source.GrowthFor(arena, node, rows), cancellationToken).ConfigureAwait(false);
+                source.Add(arena, node, rows, batch.StartRow);
             }
         }
         finally
@@ -73,8 +75,26 @@ internal abstract class MemoryKeySource : KeySource
             await batches.DisposeAsync().ConfigureAwait(false);
         }
 
-        source.Sort();
+        if (!source.InOrder())
+        {
+            await source.TakeAsync(source.OrderBytes, cancellationToken).ConfigureAwait(false);
+            source.Sort();
+        }
+
         return source;
+    }
+
+    /// <summary>
+    /// Reserves <paramref name="bytes"/> more for the entries, in turn when the budget has no room for them, and past its
+    /// ceiling once nothing else goes on: a cursor walks its keys either way, and holds them all.
+    /// </summary>
+    private async ValueTask TakeAsync(long bytes, CancellationToken cancellationToken)
+    {
+        if (bytes > 0 && _memory is { } memory)
+        {
+            await memory.TakeInTurnAsync(bytes, cancellationToken).ConfigureAwait(false);
+            memory.Measure(bytes);
+        }
     }
 
     internal sealed override ValueTask<bool> SeekAsync(FilterLiteral key, SeekMode op, CancellationToken cancellationToken)
@@ -165,10 +185,19 @@ internal abstract class MemoryKeySource : KeySource
         return ValueTask.CompletedTask;
     }
 
+    /// <summary>The bytes of the arrays <see cref="Add"/> replaces to hold the values of <paramref name="node"/>, reserved before it runs.</summary>
+    private protected abstract long GrowthFor(CanonicalArena arena, int node, int rows);
+
     /// <summary>Adds the non-null values of <paramref name="node"/>, its row 0 being row <paramref name="start"/>.</summary>
     private protected abstract void Add(CanonicalArena arena, int node, int rows, long start);
 
-    /// <summary>Puts the entries in key order, ties by row, unless they are in it already.</summary>
+    /// <summary>Whether the entries arrived in key order.</summary>
+    private protected abstract bool InOrder();
+
+    /// <summary>What <see cref="Sort"/> holds beside the entries, reserved before it runs.</summary>
+    private protected abstract long OrderBytes { get; }
+
+    /// <summary>Puts the entries in key order, ties by row.</summary>
     private protected abstract void Sort();
 
     /// <summary>Whether the entries at positions <paramref name="left"/> and <paramref name="right"/> hold one key.</summary>
@@ -181,10 +210,9 @@ internal abstract class MemoryKeySource : KeySource
     private protected abstract int BoundOf(KeySource other, bool upper);
 
     /// <summary>
-    /// Makes <paramref name="array"/> hold <paramref name="length"/> elements, its content kept; the new
-    /// array reserved under the query's memory first, the old one given back once replaced.
+    /// Makes <paramref name="array"/> hold <paramref name="length"/> elements, its content kept: the new
+    /// array was reserved (<see cref="GrowthOf"/>), the old one is given back once replaced.
     /// </summary>
-    /// <exception cref="VortexMemoryException">The budget does not grant the array.</exception>
     private protected void Grow<T>(ref T[] array, long length)
         where T : unmanaged
     {
@@ -193,17 +221,18 @@ internal abstract class MemoryKeySource : KeySource
             return;
         }
 
-        if (length > Array.MaxLength)
-        {
-            throw new InvalidOperationException("The keys of a result held in memory outgrow the largest array: walk a smaller result.");
-        }
-
-        int grown = (int)Math.Min(Math.Max(length, array.Length * 2L), Array.MaxLength);
-        _memory?.Hold((long)grown * Unsafe.SizeOf<T>(), "keys of a result");
         long old = (long)array.Length * Unsafe.SizeOf<T>();
-        Array.Resize(ref array, grown);
+        Array.Resize(ref array, Grown(array.Length, length));
         _memory?.LetGo(old);
     }
+
+    /// <summary>The bytes of the array that replaces <paramref name="array"/> once it holds <paramref name="length"/> elements; 0 when it holds them already.</summary>
+    private protected static long GrowthOf<T>(T[] array, long length)
+        where T : unmanaged => array.Length >= length ? 0 : (long)Grown(array.Length, length) * Unsafe.SizeOf<T>();
+
+    private static int Grown(int held, long length) => length > Array.MaxLength
+        ? throw new InvalidOperationException("The keys of a result held in memory outgrow the largest array: walk a smaller result.")
+        : (int)Math.Min(Math.Max(length, held * 2L), Array.MaxLength);
 
     private ValueTask<bool> PositionedAsync()
     {
@@ -249,6 +278,8 @@ internal abstract class MemoryKeySource : KeySource
         internal override ReadOnlySpan<byte> KeyBytes => default;
 
         internal override long Row => (long)(ulong)_entries[At];
+
+        private protected override long GrowthFor(CanonicalArena arena, int node, int rows) => GrowthOf(_entries, (long)Count + rows);
 
         private protected override void Add(CanonicalArena arena, int node, int rows, long start)
         {
@@ -307,18 +338,24 @@ internal abstract class MemoryKeySource : KeySource
             }
         }
 
-        private protected override void Sort()
+        // Sorted in place.
+        private protected override long OrderBytes => 0;
+
+        private protected override bool InOrder()
         {
-            Span<UInt128> entries = _entries.AsSpan(0, Count);
+            ReadOnlySpan<UInt128> entries = _entries.AsSpan(0, Count);
             for (int i = 1; i < entries.Length; i++)
             {
                 if (entries[i] < entries[i - 1])
                 {
-                    entries.Sort();
-                    return;
+                    return false;
                 }
             }
+
+            return true;
         }
+
+        private protected override void Sort() => _entries.AsSpan(0, Count).Sort();
 
         private protected override bool Same(int left, int right) => (ulong)(_entries[left] >> 64) == (ulong)(_entries[right] >> 64);
 
@@ -404,8 +441,36 @@ internal abstract class MemoryKeySource : KeySource
 
         internal override long Row => _rows[Entry(At)];
 
+        private protected override long GrowthFor(CanonicalArena arena, int node, int rows) =>
+            GrowthOf(_bytes, _starts[Count] + TextBytes(arena, node, rows)) + GrowthOf(_starts, Count + rows + 1L) + GrowthOf(_rows, (long)Count + rows);
+
+        /// <summary>The bytes of the values of <paramref name="node"/>, end to end.</summary>
+        private static long TextBytes(CanonicalArena arena, int node, int rows)
+        {
+            long bytes = 0;
+            CanonicalNode values = arena.GetNode(node);
+            bool views = values.Kind == CanonicalKind.VarBinView;
+            ValidityMask valid = ValidityMask.From(arena, values.Validity);
+            for (int row = 0; row < rows; row++)
+            {
+                if (!views)
+                {
+                    bytes += LiteralReader.TryRead(arena, node, row, out FilterLiteral key) ? key.BytesValue.Length : 0;
+                }
+                else if (valid.IsValid(row))
+                {
+                    bytes += LiteralReader.ViewAt(values, row).Length;
+                }
+            }
+
+            return bytes;
+        }
+
         private protected override void Add(CanonicalArena arena, int node, int rows, long start)
         {
+            Grow(ref _bytes, _starts[Count] + TextBytes(arena, node, rows));
+            Grow(ref _starts, Count + rows + 1L);
+            Grow(ref _rows, (long)Count + rows);
             CanonicalNode values = arena.GetNode(node);
             if (values.Kind != CanonicalKind.VarBinView)
             {
@@ -430,25 +495,32 @@ internal abstract class MemoryKeySource : KeySource
             }
         }
 
-        private protected override void Sort()
+        // The order is held as long as the keys are.
+        private protected override long OrderBytes => (long)Count * sizeof(int);
+
+        private protected override bool InOrder()
         {
             for (int entry = 1; entry < Count; entry++)
             {
                 if (Bytes(entry - 1).SequenceCompareTo(Bytes(entry)) > 0)
                 {
-                    // Counted as the keys are: the order is held as long as they are.
-                    _memory?.Hold((long)Count * sizeof(int), "order of a result's keys");
-                    int[] order = new int[Count];
-                    for (int i = 0; i < order.Length; i++)
-                    {
-                        order[i] = i;
-                    }
-
-                    order.AsSpan().Sort(new ByKey(this));
-                    _order = order;
-                    return;
+                    return false;
                 }
             }
+
+            return true;
+        }
+
+        private protected override void Sort()
+        {
+            int[] order = new int[Count];
+            for (int i = 0; i < order.Length; i++)
+            {
+                order[i] = i;
+            }
+
+            order.AsSpan().Sort(new ByKey(this));
+            _order = order;
         }
 
         private protected override bool Same(int left, int right) => Bytes(Entry(left)).SequenceEqual(Bytes(Entry(right)));
@@ -464,9 +536,6 @@ internal abstract class MemoryKeySource : KeySource
         private void Append(ReadOnlySpan<byte> key, long row)
         {
             int used = _starts[Count];
-            Grow(ref _bytes, (long)used + key.Length);
-            Grow(ref _starts, Count + 2L);
-            Grow(ref _rows, Count + 1L);
             key.CopyTo(_bytes.AsSpan(used));
             _starts[Count + 1] = used + key.Length;
             _rows[Count] = row;

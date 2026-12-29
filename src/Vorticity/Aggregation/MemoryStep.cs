@@ -60,6 +60,23 @@ internal sealed class MemoryStep : IDisposable
     }
 
     /// <summary>
+    /// Takes back <paramref name="bytes"/> of a block the piece replaced or let go. One that was refused before keeps them
+    /// ahead for its next blocks: given back to the budget, which others held whole, they were gone, and a table that
+    /// doubles its arrays went one block further each time it started again. A part was read from its scratch 160 times.
+    /// </summary>
+    internal void GiveBack(long bytes)
+    {
+        if (Asked > 0 && !_ended)
+        {
+            _ahead += bytes;
+        }
+        else
+        {
+            _memory.Shrink(bytes);
+        }
+    }
+
+    /// <summary>
     /// Whether the piece holds <paramref name="bytes"/> ahead, reserving now what it lacks of them while the room is there and
     /// no other work waits for it; false, and nothing more reserved, when it is to wait for them (<see cref="HoldAsync"/>).
     /// </summary>

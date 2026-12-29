@@ -578,19 +578,7 @@ internal sealed class QueryMemory : IDisposable
     /// </summary>
     internal bool CanGrow(long bytes) => _budget.CanReserve(bytes, Held, yields: true);
 
-    /// <summary>Reserves and measures <paramref name="bytes"/> the result holds until it is delivered, for <paramref name="what"/>; past the budget, the query fails.</summary>
-    /// <exception cref="VortexMemoryException">The query's budget does not grant them.</exception>
-    internal void Hold(long bytes, string what)
-    {
-        if (!TryGrowNeeded(bytes))
-        {
-            throw Exceeded(what, -1, bytes);
-        }
-
-        Measure(bytes);
-    }
-
-    /// <summary><see cref="Hold"/> for the little that work goes on with to its end beside what it holds: past the budget rather than fail (<see cref="Count"/>).</summary>
+    /// <summary>Reserves and measures the little that work goes on with to its end beside what it holds: past the budget rather than fail (<see cref="Count"/>).</summary>
     internal void HoldOn(long bytes)
     {
         if (!TryGrowNeeded(bytes) && !TryForce(bytes))
@@ -619,7 +607,7 @@ internal sealed class QueryMemory : IDisposable
         }
     }
 
-    /// <summary>Gives back <paramref name="bytes"/> <see cref="Hold"/> took for scratch the query let go: in the heap until a collection takes it.</summary>
+    /// <summary>Gives back <paramref name="bytes"/> <see cref="HoldOn"/> took for scratch the query let go: in the heap until a collection takes it.</summary>
     internal void LetGo(long bytes)
     {
         Shrink(bytes);

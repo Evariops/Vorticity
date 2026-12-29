@@ -1247,7 +1247,7 @@ public sealed class QueryMemoryBudget
     /// what others hold that leaves it no room: the results their readers have in hand, which come back once read, though
     /// nothing tells when. Refused, a question that fits would fail for the few milliseconds another's batch is read; made to
     /// wait, it would wait for good for the reader that asks it between two batches of the other. One at a time: false once
-    /// what is held passes the margin already, and false for a question that does not fit by itself.
+    /// what the others hold passes the margin already, and false for a question that does not fit by itself.
     /// </summary>
     /// <param name="bytes">The bytes to count.</param>
     /// <param name="held">What the question holds already.</param>
@@ -1257,7 +1257,7 @@ public sealed class QueryMemoryBudget
         {
             bool bounds = budget._process is null || budget.BoundsAsProcess;
             long ceiling = budget._process is null ? budget.AvailableFor(bytes) : budget.OwnCeiling;
-            if ((budget.Hard && !budget.CountsPast) || (bounds && (held + bytes > ceiling || budget.ReservedBytes > ceiling + budget.PastBy(first: true))))
+            if ((budget.Hard && !budget.CountsPast) || (bounds && (held + bytes > ceiling || budget.ReservedBytes - held > ceiling + budget.PastBy(first: true))))
             {
                 return false;
             }

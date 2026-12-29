@@ -126,15 +126,22 @@ internal static class PathQuestions
     /// The bytes censuses that count <paramref name="keys"/> keys hold, reserved under the question's memory past the
     /// <paramref name="held"/> already reserved: the bytes now held.
     /// </summary>
-    internal static long Hold(PathsQuestion question, long keys, long held)
+    /// <remarks>In turn when the budget has no room for them, and past its ceiling once nothing else goes on: a census keeps its paths to its end.</remarks>
+    internal static async ValueTask<long> HoldAsync(PathsQuestion question, long keys, long held, CancellationToken cancellationToken)
     {
-        if (keys * KeyBytes <= held)
+        long more = (keys * KeyBytes) - held;
+        if (more <= 0)
         {
             return held;
         }
 
-        question.Memory?.Hold((keys * KeyBytes) - held, "census of a variant's paths");
-        return keys * KeyBytes;
+        if (question.Memory is { } memory)
+        {
+            await memory.TakeInTurnAsync(more, cancellationToken).ConfigureAwait(false);
+            memory.Measure(more);
+        }
+
+        return held + more;
     }
 
     /// <summary>
@@ -178,7 +185,7 @@ internal static class PathQuestions
                     keys += census[c].HeldKeys + (shredded[c]?.Count ?? 0);
                 }
 
-                held = Hold(question, keys, held);
+                held = await HoldAsync(question, keys, held, cancellationToken).ConfigureAwait(false);
             }
 
             for (int c = 0; c < census.Length; c++)
