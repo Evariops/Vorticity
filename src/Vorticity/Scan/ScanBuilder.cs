@@ -1891,7 +1891,7 @@ internal sealed class ScanBuilder
             counts[c] = new Types.Variants.EdgeCounts();
         }
 
-        long held = 0;
+        using CensusMemory memory = new CensusMemory(question.Memory);
         try
         {
             await foreach (PartRows part in PartRowsAsync(verdicts, judge, columns, keys, question.Memory, cancellationToken).ConfigureAwait(false))
@@ -1917,23 +1917,41 @@ internal sealed class ScanBuilder
                     heldKeys += kept[c].HeldKeys + others[c].HeldKeys + counts[c].Count;
                 }
 
-                held = await PathQuestions.HoldAsync(question, heldKeys, held, cancellationToken).ConfigureAwait(false);
+                if (!await memory.TryHoldAsync(heldKeys, cancellationToken).ConfigureAwait(false))
+                {
+                    // Each path counted once for the rows kept and the others, which a directory's entries are set against whole.
+                    Sum();
+                    long summed = 0;
+                    foreach (Types.Variants.EdgeCounts counted in counts)
+                    {
+                        summed += counted.Count;
+                    }
+
+                    memory.Hold(summed);
+                }
             }
 
-            for (int c = 0; c < counts.Length; c++)
-            {
-                counts[c].Add(kept[c], others[c]);
-            }
-
+            Sum();
             return counts;
         }
         finally
         {
-            question.Memory?.LetGo(held);
             for (int c = 0; c < columns.Count; c++)
             {
                 kept[c].Release();
                 others[c].Release();
+            }
+        }
+
+        // What the censuses counted goes to the counts of their columns, and they start again from nothing.
+        void Sum()
+        {
+            for (int c = 0; c < counts.Length; c++)
+            {
+                counts[c].Add(kept[c], others[c]);
+                kept[c].Release();
+                others[c].Release();
+                (kept[c], others[c]) = (new Types.Variants.PathCensus(), new Types.Variants.PathCensus());
             }
         }
     }

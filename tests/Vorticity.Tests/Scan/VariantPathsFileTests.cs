@@ -94,23 +94,66 @@ public sealed partial class VariantPathsFileTests
     }
 
     /// <summary>
-    /// Twenty thousand rows, each with a key of its own: a census of them is held under the question's memory, which a small
-    /// budget refuses rather than exceed, and which a large one grants; past the census's keys, the answer says it is not
-    /// complete.
+    /// Ten thousand rows, each with a key of its own: a budget that lacks the room for a census of
+    /// them has it counted in parts, and the answer is the one a large budget gives.
     /// </summary>
     [Fact]
-    public async Task ACensusPastItsBudgetFailsByTheBudget()
+    public async Task ACensusPastItsBudgetIsCountedInParts()
+    {
+        Item[] rows = [.. Enumerable.Range(0, 10_000).Select(row => new Item(row / 60, row % 5, Variant.Object(($"id.{row}", Variant.From(row))), new Nested(row, Variant.Null)))];
+        string path = await WriteAsync(rows, directory: false);
+        try
+        {
+            QueryMemoryBudget budget = new QueryMemoryBudget(1 << 20);
+            await using VortexSession small = VortexSession.Create(options => options.MemoryBudget = budget);
+            await using VortexFile file = await small.OpenAsync(path, cancellationToken: Ct);
+            VariantPaths found = await file.Scan<Item>().PathsAsync(r => r.Attributes, cancellationToken: Ct);
+            Assert.True(found.Exact && found.Complete);
+            Assert.Equal(Sorted(Truth(rows, r => r.Attributes)), Sorted(Counts(found)));
+            Assert.True(budget.PeakBytes <= budget.CeilingBytes, $"{budget.PeakBytes >> 10} KiB held at most under {budget.CeilingBytes >> 10}");
+            Assert.Equal(0, budget.ReservedBytes);
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
+    /// <summary>
+    /// The granules a filter keeps in part, each of whose rows has a key of its own: counted under a budget that lacks the
+    /// room for a census of them, they are set against the directory as under a large one.
+    /// </summary>
+    [Fact]
+    public async Task TheEdgesOfADirectoryPastTheirBudgetAnswerTheSame()
+    {
+        Item[] rows = [.. Enumerable.Range(0, 10_000).Select(row => new Item(row / 60, row % 5, Variant.Object(($"id.{row}", Variant.From(row))), new Nested(row, Variant.Null)))];
+        string path = await WriteAsync(rows, directory: true);
+        try
+        {
+            QueryMemoryBudget budget = new QueryMemoryBudget(1 << 20);
+            await using VortexSession small = VortexSession.Create(options => options.MemoryBudget = budget);
+            await using VortexFile narrow = await small.OpenAsync(path, cancellationToken: Ct);
+            await using VortexFile wide = await VortexFile.OpenAsync(path, Ct);
+            VariantPaths expected = await wide.Scan<Item>().Where(r => r.Kind == 2).PathsAsync(r => r.Attributes, new PathsOptions { Exact = true }, Ct);
+            VariantPaths found = await narrow.Scan<Item>().Where(r => r.Kind == 2).PathsAsync(r => r.Attributes, new PathsOptions { Exact = true }, Ct);
+            Assert.Equal(Sorted(Counts(expected)), Sorted(Counts(found)));
+            Assert.Equal(expected.Reading, found.Reading);
+            Assert.Equal(0, budget.ReservedBytes);
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
+    /// <summary>Twenty thousand rows, each with a key of its own: past the census's keys, the answer says it is not complete.</summary>
+    [Fact]
+    public async Task ACensusPastItsKeysIsNotComplete()
     {
         Item[] rows = [.. Enumerable.Range(0, 20_000).Select(row => new Item(row / 60, row % 5, Variant.Object(($"id.{row}", Variant.From(row))), new Nested(row, Variant.Null)))];
         string path = await WriteAsync(rows, directory: false);
         try
         {
-            await using (VortexSession small = VortexSession.Create(options => options.MemoryBudget = new QueryMemoryBudget(1 << 20)))
-            {
-                await using VortexFile file = await small.OpenAsync(path, cancellationToken: Ct);
-                await Assert.ThrowsAsync<VortexMemoryException>(async () => await file.Scan<Item>().PathsAsync(r => r.Attributes, cancellationToken: Ct));
-            }
-
             await using VortexSession large = VortexSession.Create(options => options.MemoryBudget = new QueryMemoryBudget(256 << 20));
             await using VortexFile wide = await large.OpenAsync(path, cancellationToken: Ct);
             VariantPaths found = await wide.Scan<Item>().PathsAsync(r => r.Attributes, cancellationToken: Ct);
