@@ -43,8 +43,9 @@ public sealed record MemoryReport
     /// The parts of the rest, as last read: <c>live</c>, what the heap held past the work at the last full collection;
     /// <c>uncertain</c>, what it grew by since; <c>reclaimable</c>, what the collector keeps committed and free, which a
     /// collection gives back; <c>pinned_free</c>, the free space between the arrays of the pinned heap, which none does;
-    /// <c>pending</c>, what the work let go and no collection took yet; <c>container</c>, in a container, what it uses past
-    /// what the library knows, which the rest is when it is more than the other parts together.
+    /// <c>pending</c>, what the work let go and no collection took yet; <c>container</c>, what the container uses past
+    /// what the library knows, or the machine outside one, its other programs included: the rest is that when it is more
+    /// than the other parts together.
     /// </summary>
     public IReadOnlyDictionary<string, long> RestByPart { get; init; } = new Dictionary<string, long>();
 

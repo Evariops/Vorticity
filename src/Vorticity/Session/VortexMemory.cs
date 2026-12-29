@@ -14,12 +14,13 @@ namespace Vorticity;
 /// The collector's heap is held to three quarters of the limit, what the runtime gives itself in a container: past it, the
 /// collector runs full collections before it lets an allocation fail. The library's own work, the blocks of the questions
 /// and the jobs, is held below that by its budgets (<see cref="QueryMemoryBudget"/>), which read what the process uses
-/// every second, its resident memory outside a container, as they read a container's. The quarter left is for what the
+/// every second, its resident memory outside a container and what the machine has left, as they read a container's. The quarter left is for what the
 /// collector does not hold: the runtime, the stacks of the threads, the native allocator.
 /// </para>
 /// <para>
 /// Without a limit set, outside a container, the process is held to the collector's limit: the machine's memory, or the
-/// heap's hard limit the host configured.
+/// heap's hard limit the host configured. Either way, what the other programs of the machine hold is read every second and
+/// leaves the library's work that much less.
 /// </para>
 /// <para>
 /// A 32-bit process is held to 2 GiB at the most, whatever the machine's memory: what it addresses. Its collector takes no
@@ -257,7 +258,8 @@ public static class VortexMemory
 
     /// <summary>
     /// What the process uses against its limit now: the container's reading, under the limit set when that is less; outside a
-    /// container, the limit set and the process's resident memory. Null when nothing holds the process but the collector.
+    /// container, the limit set or the machine's memory (<see cref="Weigh"/>). Null when nothing tells the process's use but
+    /// the collector.
     /// </summary>
     /// <remarks>
     /// A variable that is no count of bytes leaves the process held by its container alone here: what fails is each need
@@ -266,19 +268,30 @@ public static class VortexMemory
     internal static ContainerMemory? Read()
     {
         _ = VariableError();
-        ContainerMemory? container = ContainerMemory.Read();
         long set = Volatile.Read(ref s_limit);
-        if (set <= 0)
+        if (ContainerMemory.Read() is { } container)
         {
-            return container;
+            return set <= 0 || container.Limit <= set ? container : container with { Limit = set };
         }
 
-        if (container is null)
+        return Weigh(set, set > 0 ? Environment.WorkingSet : 0, MachineMemory.Read());
+    }
+
+    /// <summary>
+    /// What holds a process outside a container: the limit <paramref name="set"/>, 0 for none, against which it holds
+    /// <paramref name="resident"/> bytes, on <paramref name="machine"/>. The limit is the least of the one set and the
+    /// machine's memory; what counts against it is what leaves the process no more room than the machine has left, whoever
+    /// took the rest. Null when neither is known.
+    /// </summary>
+    internal static ContainerMemory? Weigh(long set, long resident, MachineMemory? machine)
+    {
+        if (machine is null)
         {
-            return new ContainerMemory(set, Environment.WorkingSet);
+            return set > 0 ? new ContainerMemory(set, resident) : null;
         }
 
-        return container.Limit <= set ? container : container with { Limit = set };
+        long limit = set > 0 ? Math.Min(set, machine.Total) : machine.Total;
+        return new ContainerMemory(limit, Math.Max(resident, limit - Math.Min(limit, machine.Available)));
     }
 
     /// <summary>

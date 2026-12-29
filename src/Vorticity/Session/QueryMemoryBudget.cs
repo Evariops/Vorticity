@@ -51,8 +51,9 @@ public sealed class QueryMemoryBudget
     /// </summary>
     internal const int ContainerReadMilliseconds = 1_000;
 
-    // What the process used against its limit at the last reading: a container's, or the limit the host set and the
-    // process's resident memory (VortexMemory); null when nothing holds the process but the collector.
+    // What the process used against its limit at the last reading: a container's, or the limit the host set or the
+    // machine's memory, with what leaves the process no more room than the machine has (VortexMemory.Weigh); null when
+    // nothing tells it but the collector.
     private static ContainerMemory? s_reading = VortexMemory.Read();
 
     /// <summary>
@@ -138,7 +139,7 @@ public sealed class QueryMemoryBudget
     // The count of collections at which the reservations nearing the ceiling last had the memory kept let go of a share.
     private int _keptGivenAt = -1;
 
-    // The process's own, held to a container's limit or the host's: what the process used past what the registry knows, at
+    // The process's own: what its container used, or its machine outside one, past what the registry knows, at
     // its last reading; and the timer that reads it again, made once something holds the process.
     private long _containerRest;
     private Timer? _containerTimer;
@@ -924,9 +925,9 @@ public sealed class QueryMemoryBudget
     /// <summary>
     /// The rest of the process's memory: what its heap held past the queries' tables at the last full
     /// collection, what the collector kept committed past its heap, the free space between the pinned heap's
-    /// arrays, which the heap's limit counts, and what the queries let go since; in a container, what the
-    /// container uses past what the registry knows, when that is more, which the collector's model does not see
-    /// whole: what the native allocator and the runtime keep.
+    /// arrays, which the heap's limit counts, and what the queries let go since; or what the container uses past
+    /// what the registry knows, the machine outside one, when that is more, which the collector's model does not see
+    /// whole: what the native allocator and the runtime keep, and the machine's other programs.
     /// </summary>
     internal long RestBytes
     {
@@ -974,17 +975,17 @@ public sealed class QueryMemoryBudget
     /// </summary>
     internal string RestText()
     {
-        (long live, long uncertain, long reclaimable, long pinnedFree, long pending, _, _, _, _) = RestParts;
+        (long live, long uncertain, long reclaimable, long pinnedFree, long pending, long container, _, _, _) = RestParts;
         return string.Create(
             System.Globalization.CultureInfo.InvariantCulture,
-            $"{RestBytes:N0}: {live:N0} live, {uncertain:N0} grown since the last full collection, {reclaimable:N0} the collector keeps committed and free, {pinnedFree:N0} free between the arrays of the pinned heap, which no collection gives back, {pending:N0} let go and not yet collected");
+            $"{RestBytes:N0}: {live:N0} live, {uncertain:N0} grown since the last full collection, {reclaimable:N0} the collector keeps committed and free, {pinnedFree:N0} free between the arrays of the pinned heap, which no collection gives back, {pending:N0} let go and not yet collected; or {container:N0} its container or its machine uses past what the library knows, other programs included, when that is more");
     }
 
     /// <summary>The bytes the work under the budget may hold: the host's ceiling; for the process's own, its limit as last read.</summary>
     private long Ceiling => _process is null ? ProcessLimit() : OwnCeiling;
 
     /// <summary>
-    /// Reads the process's memory again, a container's or its resident memory under the host's limit, and what it uses past
+    /// Reads the process's memory again, a container's or what the machine has left outside one, and what is used past
     /// what the registry knows: the reservations, and the memory kept (<see cref="HeldMemory"/>). On the budget's timer, and
     /// after a collection the budget asked for.
     /// </summary>
