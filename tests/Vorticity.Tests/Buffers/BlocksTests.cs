@@ -290,7 +290,9 @@ public sealed class BlocksKeptTests
         byte[] bytes = block.Bytes!;
         Blocks.Return(block);
 
-        Assert.All(bytes, b => Assert.Equal(0xDB, b));
+        // The first byte tells that the pool keeps it.
+        Assert.Equal(0xDC, bytes[0]);
+        Assert.All(bytes[1..], b => Assert.Equal(0xDB, b));
     }
 
     /// <summary>

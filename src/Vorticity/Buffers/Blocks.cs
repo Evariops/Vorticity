@@ -76,7 +76,7 @@ internal static class Blocks
     /// <summary>The byte a block given back is filled with when <see cref="PoisonsGiven"/>.</summary>
     private const byte Poison = 0xDB;
 
-    /// <summary>The first byte of a poisoned block the pool keeps, until it lends it again: given back with it, the block was given back twice.</summary>
+    /// <summary>The first byte of a poisoned block the pool keeps, until it lends it again: one given back with it may be kept already.</summary>
     private const byte Keeping = 0xDC;
 
     /// <summary>A block of <paramref name="length"/> elements, holding whatever its last renter left.</summary>
@@ -153,9 +153,10 @@ internal static class Blocks
 
         if (PoisonsGiven)
         {
-            // Kept twice, it would be lent to two renters at once. Told by the block itself: a small budget gives thousands of
-            // small blocks back unwritten, and each was looked for in every stack of its class.
-            if (bytes[0] == Keeping && bytes.AsSpan(1).IndexOfAnyExcept(Poison) < 0)
+            // Kept twice, it would be lent to two renters at once. Looked for in its class's stacks when it is marked alone, as
+            // an array the collector made where a kept one lay may be too: a small budget gives thousands of small blocks
+            // back unwritten, and looking for each of them took most of a question's time.
+            if (bytes[0] == Keeping && bytes.AsSpan(1).IndexOfAnyExcept(Poison) < 0 && s_classes[index].Keeps(bytes))
             {
                 throw new InvalidOperationException($"A block of {length} bytes was given back twice: the pool keeps it already.");
             }
@@ -597,6 +598,20 @@ internal static class Blocks
             (Volatile.Read(ref _stripes) ?? Made())[home].Give(bytes);
         }
 
+        /// <summary>Whether one of the class's stacks keeps <paramref name="bytes"/>, looked for under each stack's lock.</summary>
+        internal bool Keeps(byte[] bytes)
+        {
+            foreach (Stripe stripe in Volatile.Read(ref _stripes) ?? [])
+            {
+                if (stripe.Keeps(bytes))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         private Stripe[] Made()
         {
             Stripe[] made = new Stripe[s_mask + 1];
@@ -714,6 +729,14 @@ internal static class Blocks
                 }
 
                 _items[_count++] = bytes;
+            }
+        }
+
+        internal bool Keeps(byte[] bytes)
+        {
+            lock (_gate)
+            {
+                return Array.IndexOf(_items, bytes, 0, _count) >= 0;
             }
         }
 
