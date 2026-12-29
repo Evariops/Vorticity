@@ -622,6 +622,7 @@ internal sealed class StreamingGroupBatches : ResultBatches
             ranges,
             lanes,
             host.Source.Session.Lanes,
+            memory,
             async (rows, token) =>
             {
                 AggregationPartition range = new AggregationPartition(
@@ -1087,6 +1088,11 @@ internal sealed class StreamMark
 /// is theirs and a range's groups go out once it and those before it are done. Every range started is a task
 /// awaited, here or when the stream is disposed, and cancelled when what is left is not wanted.
 /// </summary>
+/// <remarks>
+/// A range counts among the work that goes on (<see cref="QueryMemory.Runs"/>) once it has its lane, and the reader that
+/// waits for it no sooner: the lanes may all be held by pieces of other questions that wait for memory, each told to wait on
+/// while any work goes on. Four such questions at four lanes held one another up for good.
+/// </remarks>
 internal sealed class StreamingRanges<T> : IAsyncDisposable
     where T : class
 {
@@ -1094,8 +1100,11 @@ internal sealed class StreamingRanges<T> : IAsyncDisposable
 
     // What the ranges read, read ahead of them; ends with them.
     private readonly IAsyncDisposable? _reads;
+    private readonly QueryMemory _memory;
     private readonly Func<RowRange, CancellationToken, Task<T>> _group;
-    private readonly Task<T>?[] _flight;
+
+    // Each range's work, once it has its lane.
+    private readonly Task<Task<T>>?[] _flight;
     private readonly Action<T> _letGo;
     private readonly CancellationTokenSource _stop;
     private readonly Execution.LaneBudget _lanes;
@@ -1103,15 +1112,16 @@ internal sealed class StreamingRanges<T> : IAsyncDisposable
     private int _started;
 
     internal StreamingRanges(
-        RowRange[] ranges, int degree, Execution.LaneBudget lanes, Func<RowRange, CancellationToken, Task<T>> group,
+        RowRange[] ranges, int degree, Execution.LaneBudget lanes, QueryMemory memory, Func<RowRange, CancellationToken, Task<T>> group,
         Action<T> letGo, IAsyncDisposable? reads, CancellationToken cancellationToken)
     {
         _reads = reads;
         _ranges = ranges;
         _lanes = lanes;
+        _memory = memory;
         _group = group;
         _letGo = letGo;
-        _flight = new Task<T>?[Math.Max(1, Math.Min(degree, ranges.Length))];
+        _flight = new Task<Task<T>>?[Math.Max(1, Math.Min(degree, ranges.Length))];
         _stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
     }
 
@@ -1125,7 +1135,13 @@ internal sealed class StreamingRanges<T> : IAsyncDisposable
         }
 
         int at = _next % _flight.Length;
-        T worked = await _flight[at]!.ConfigureAwait(false);
+        Task<T> working;
+        using (_flight[at]!.IsCompleted ? default : _memory.Pauses())
+        {
+            working = await _flight[at]!.ConfigureAwait(false);
+        }
+
+        T worked = await working.ConfigureAwait(false);
         _flight[at] = null;
         _next++;
         Start();
@@ -1141,11 +1157,11 @@ internal sealed class StreamingRanges<T> : IAsyncDisposable
 
         // Their outcome is no one's now, a failure included: awaited, so that nothing is left running.
         List<Task> running = [];
-        foreach (Task<T>? grouping in _flight)
+        foreach (Task<Task<T>>? grouping in _flight)
         {
             if (grouping is not null)
             {
-                running.Add(grouping);
+                running.Add(grouping.Unwrap());
             }
         }
 
@@ -1168,18 +1184,24 @@ internal sealed class StreamingRanges<T> : IAsyncDisposable
         }
     }
 
-    /// <summary>Range <paramref name="rows"/> grouped on a lane of the session's, once one is free.</summary>
-    private async Task<T> GroupedAsync(RowRange rows, CancellationToken token)
+    /// <summary>Range <paramref name="rows"/> grouped on a lane of the session's, asked for at once: its work, given once it has the lane.</summary>
+    private async Task<Task<T>> GroupedAsync(RowRange rows, CancellationToken token)
     {
-        T? grouped = null;
-        await Execution.Lanes.RunHeldAsync(_lanes, async () => grouped = await _group(rows, token).ConfigureAwait(false), token).ConfigureAwait(false);
-        return grouped!;
+        long entered = await _lanes.EnterAsync(token).ConfigureAwait(false);
+        return Execution.Lanes.RunOnAsync(
+            _lanes,
+            entered,
+            async () =>
+            {
+                using QueryMemory.Doing running = _memory.Runs();
+                return await _group(rows, token).ConfigureAwait(false);
+            });
     }
 
     /// <summary>
-    /// Starts the ranges the window has room for, on the pool, in the order of the rows: the pool
-    /// takes them in that order, so the range waited for is never queued behind the others. The
-    /// first is a block, which answers as the first batch of one stream would.
+    /// Starts the ranges the window has room for, on the pool, in the order of the rows: each asks for its lane here, in
+    /// that order, so the range waited for is never behind the others. The first is a block, which answers as the first
+    /// batch of one stream would.
     /// </summary>
     private void Start()
     {

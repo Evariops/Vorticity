@@ -597,6 +597,12 @@ internal sealed class QueryMemory : IDisposable
     /// <summary>The query waits on something outside, its reader or another question, until disposed.</summary>
     internal Doing Outside() => new Doing(this, OutsideOne);
 
+    /// <summary>
+    /// The stretch under way (<see cref="Runs"/>) goes on no more until disposed: it waits for a lane of the session's, which
+    /// the pieces of other questions hold, and those may wait for memory.
+    /// </summary>
+    internal Doing Pauses() => new Doing(this, -RunOne);
+
     /// <summary>A piece of the query's work that may wait for memory (<see cref="MemoryStep"/>).</summary>
     internal MemoryStep Step() => new MemoryStep(this);
 
@@ -607,7 +613,7 @@ internal sealed class QueryMemory : IDisposable
     /// <summary>One more of the query's steps waits for memory, or one fewer.</summary>
     internal void StepWaits(int change) => Do(change * WaitOne);
 
-    /// <summary>What a query does until disposed (<see cref="Runs"/>, <see cref="Outside"/>); the default, nothing.</summary>
+    /// <summary>What a query does until disposed (<see cref="Runs"/>, <see cref="Outside"/>, <see cref="Pauses"/>); the default, nothing.</summary>
     internal readonly struct Doing : IDisposable
     {
         private readonly QueryMemory? _memory;

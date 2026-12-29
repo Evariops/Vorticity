@@ -111,7 +111,11 @@ internal sealed class LaneBudget
 
     private ValueTask<long> WaitAsync(CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return ValueTask.FromCanceled<long>(cancellationToken);
+        }
+
         Waiter waiter;
         lock (_waitGate)
         {
