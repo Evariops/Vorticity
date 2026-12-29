@@ -563,7 +563,7 @@ public sealed class QueryMemoryBudget
             return Volatile.Read(ref _goingOn) <= asking;
         }
 
-        return (Volatile.Read(ref _goingOn) <= asking || ReservedBytes + bytes <= OwnCeiling)
+        return (Volatile.Read(ref _goingOn) <= asking || ReservedBytes + Volatile.Read(ref _seen) + bytes <= OwnCeiling)
             && (_process.HasRoom(bytes) || _process.NoneGoesOn(bytes, asking));
     }
 
@@ -1428,18 +1428,51 @@ public sealed class QueryMemoryBudget
         return ReservedBytes + bytes <= ceiling && Fair(bytes, held, ceiling, yields) && (_share > 0 || _process.CanReserve(bytes, held, yields));
     }
 
-    /// <summary>Whether this budget and the process's hold <paramref name="bytes"/> more now, no question's share looked at: what the first of the line waits for.</summary>
-    internal bool HasRoom(long bytes) =>
-        ReservedBytes + bytes <= (_process is null ? AvailableFor(bytes) : OwnCeiling) && (_process is null || _process.HasRoom(bytes));
+    /// <summary>
+    /// Whether this budget and the process's hold <paramref name="bytes"/> more now beside the room other work goes on by
+    /// (<see cref="TrySee"/>), no question's share looked at: what the first of the line waits for.
+    /// </summary>
+    internal bool HasRoom(long bytes)
+    {
+        long all = bytes + Volatile.Read(ref _seen);
+        return ReservedBytes + all <= (_process is null ? AvailableFor(all) : OwnCeiling) && (_process is null || _process.HasRoom(bytes));
+    }
+
+    // The room the questions' work goes on by and holds nothing of (TrySee).
+    private long _seen;
 
     /// <summary>
-    /// Whether this budget and the process's hold <paramref name="bytes"/> more now for each piece of the questions' work that
-    /// goes on (<see cref="GoesOn"/>): none needs to hold its own ahead then, for another that finds the same room to take it.
+    /// Whether this budget and the process's hold <paramref name="bytes"/> more now beside the room other work goes on by: a
+    /// piece of work may then go on by it, holding nothing ahead, until it is done with it (<see cref="Unsee"/>).
     /// </summary>
-    internal bool HasRoomForEach(long bytes)
+    /// <remarks>
+    /// What waits in the line, or would hold memory ahead, finds that much less (<see cref="HasRoom"/>), until the work is done.
+    /// Looked at and told to no one, the room was taken by the lanes that fold in parts while four others folded their first
+    /// batches by it: a distinct count on fourteen lanes passed its budget by up to a quarter, one time in four.
+    /// </remarks>
+    internal bool TrySee(long bytes)
     {
-        long all = bytes * Math.Max(1, Volatile.Read(ref _goingOn));
-        return ReservedBytes + all <= (_process is null ? AvailableFor(all) : OwnCeiling) && (_process is null || _process.HasRoomForEach(bytes));
+        long seen = Interlocked.Add(ref _seen, bytes);
+        if (ReservedBytes + seen <= (_process is null ? AvailableFor(seen) : OwnCeiling) && (_process is null || _process.TrySee(bytes)))
+        {
+            return true;
+        }
+
+        // A reservation that looked meanwhile found that much less.
+        _ = Interlocked.Add(ref _seen, -bytes);
+        ServeLines();
+        return false;
+    }
+
+    /// <summary>
+    /// The work that went on by <paramref name="bytes"/> of room (<see cref="TrySee"/>) is done with it, what it took of them
+    /// reserved: the reservations that wait for room take their turn, as after a <see cref="Release"/>.
+    /// </summary>
+    internal void Unsee(long bytes)
+    {
+        _ = Interlocked.Add(ref _seen, -bytes);
+        _process?.Unsee(bytes);
+        ServeLines();
     }
 
     /// <summary>
@@ -1451,15 +1484,15 @@ public sealed class QueryMemoryBudget
     internal void Release(long bytes)
     {
         Interlocked.Add(ref _reserved, -bytes);
-        if (_process is { } process)
-        {
-            process.Release(bytes);
-            Serve();
-            return;
-        }
+        _process?.Release(bytes);
+        ServeLines();
+    }
 
+    /// <summary>The budget's line served, and those of the budgets under the process's own when it is that one.</summary>
+    private void ServeLines()
+    {
         Serve();
-        if (Volatile.Read(ref _told).Length > 0)
+        if (_process is null && Volatile.Read(ref _told).Length > 0)
         {
             ServeTold();
         }

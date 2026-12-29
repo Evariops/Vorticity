@@ -22,6 +22,9 @@ internal sealed class MemoryStep : IDisposable
     // Reserved in the question's memory, and drawn by no block yet.
     private long _ahead;
 
+    // The room the piece goes on by, of which it holds nothing.
+    private long _seen;
+
     private int _waiting;
     private bool _ended;
 
@@ -94,6 +97,21 @@ internal sealed class MemoryStep : IDisposable
         }
 
         _ahead += more;
+        return true;
+    }
+
+    /// <summary>
+    /// Whether nothing waits for memory, and there is room for <paramref name="bytes"/> that no other work goes on by: the piece
+    /// goes on by it, holding nothing ahead, until <see cref="GiveBackAhead"/>.
+    /// </summary>
+    internal bool Sees(long bytes)
+    {
+        if (!_memory.TrySee(bytes))
+        {
+            return false;
+        }
+
+        _seen += bytes;
         return true;
     }
 
@@ -179,7 +197,7 @@ internal sealed class MemoryStep : IDisposable
             return true;
         }
 
-        bool held = _memory.LineIsEmpty && _memory.TryGrow(more);
+        bool held = _memory.LineIsEmpty && _memory.TryGrowInRoom(more);
         Func<CancellationToken, ValueTask>? givesWay = writes ? null : _memory.GivesWay;
         while (!held)
         {
@@ -289,9 +307,15 @@ internal sealed class MemoryStep : IDisposable
         public void Dispose() => _step?.Resume();
     }
 
-    /// <summary>What the piece holds ahead, which its blocks did not draw, given back.</summary>
+    /// <summary>What the piece holds ahead, which its blocks did not draw, given back, and the room it went on by left to others.</summary>
     internal void GiveBackAhead()
     {
+        if (_seen > 0)
+        {
+            _memory.Unsee(_seen);
+            _seen = 0;
+        }
+
         long ahead = _ahead;
         _ahead = 0;
         if (_alone)

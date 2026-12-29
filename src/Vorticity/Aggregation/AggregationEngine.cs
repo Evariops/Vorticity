@@ -2024,8 +2024,9 @@ internal sealed class AggregationPartition
     private long MostFor(int rows) => GrowthFor(rows) + (_core?.FlushBytes((Keys?.Count ?? 0) + rows) ?? 0);
 
     /// <summary>
-    /// Whether the lane folds a batch of <paramref name="rows"/> rows whole: there is room for the most it may take on every
-    /// lane that goes on, which it then holds nothing of, or it holds that much ahead now (<see cref="MemoryStep.Holds"/>).
+    /// Whether the lane folds a batch of <paramref name="rows"/> rows whole: there is room for the most it may take, which no
+    /// other lane goes on by and it holds nothing of (<see cref="MemoryStep.Sees"/>), or it holds that much ahead now
+    /// (<see cref="MemoryStep.Holds"/>).
     /// Folded in parts otherwise (<see cref="ProcessInPartsAsync"/>).
     /// </summary>
     /// <remarks>
@@ -2045,7 +2046,7 @@ internal sealed class AggregationPartition
         }
 
         long most = MostFor(rows);
-        if (most <= 0 || Memory!.HasRoomForEach(most))
+        if (most <= 0 || step.Sees(most))
         {
             return true;
         }

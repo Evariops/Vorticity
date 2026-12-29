@@ -830,11 +830,7 @@ internal sealed partial class GroupCore
     /// a group an entry, twice over for a doubling, and a split's two halves at the sub-tables' bound.
     /// Its lane waits for the next table given back, or spills, before its next batch.
     /// </summary>
-    private bool Waits(long pending, out long held)
-    {
-        held = 0;
-        return !Affords(pending, ref held) && (Pressure is { Holding: true } || CanSpill);
-    }
+    private bool Waits(long pending, out Room room) => !Affords(pending, out room) && (Pressure is { Holding: true } || CanSpill);
 
     /// <summary>The most a part's application of <paramref name="pending"/> entries may take: a group an entry, twice over for a doubling, and a split's two halves.</summary>
     private long Growth(long pending) => (2 * pending * _groupBytes) + (2 * _tableBytes);
@@ -871,10 +867,10 @@ internal sealed partial class GroupCore
         CoreApplier applier = lane.Applier;
         while (part.Gate.TryEnter())
         {
-            long held = 0;
+            Room room = default;
             try
             {
-                if (Waits(Volatile.Read(ref part.Pending.Value), out held))
+                if (Waits(Volatile.Read(ref part.Pending.Value), out room))
                 {
                     lane.Starved = true;
                     return;
@@ -894,7 +890,7 @@ internal sealed partial class GroupCore
             finally
             {
                 part.Gate.Exit();
-                LetApplied(held);
+                LetApplied(room);
             }
 
             // A full fence: the release alone would let the read pass it.
@@ -1516,8 +1512,8 @@ internal sealed partial class GroupCore
     /// <summary>A part's whole stack applied; a part spilled, or one whose budget cannot take its stack's groups once it spills, writes the stack to the scratch instead.</summary>
     private async ValueTask ApplyPartAsync(CorePart part, CoreApplier applier, CancellationToken cancellationToken)
     {
-        long held = 0;
-        if (Spills && (part.Runs is not null || !Affords(Volatile.Read(ref part.Pending.Value), ref held)))
+        Room room = default;
+        if (Spills && (part.Runs is not null || !Affords(Volatile.Read(ref part.Pending.Value), out room)))
         {
             await _spilling.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
@@ -1544,17 +1540,21 @@ internal sealed partial class GroupCore
         }
         finally
         {
-            LetApplied(held);
+            LetApplied(room);
         }
     }
 
+    /// <summary>What a stack is applied by: the bytes held for it, and those of the room it goes on by, which no other work does.</summary>
+    private readonly record struct Room(long Held, long Seen);
+
     /// <summary>
     /// Whether the budget takes the groups of <paramref name="pending"/> entries applied at once (<see cref="Growth"/>): there is
-    /// room for as much on every piece of work that goes on, or it is held now, <paramref name="held"/> bytes to let go once
-    /// they are applied (<see cref="LetApplied"/>). Looked at alone, the same room was found by every lane that applied a part.
+    /// room for as much that no other work goes on by, or it is held now, <paramref name="room"/> to let go once they are applied
+    /// (<see cref="LetApplied"/>). Looked at alone, the same room was found by every lane that applied a part.
     /// </summary>
-    private bool Affords(long pending, ref long held)
+    private bool Affords(long pending, out Room room)
     {
+        room = default;
         if (_memory is not { } memory)
         {
             return true;
@@ -1566,25 +1566,32 @@ internal sealed partial class GroupCore
             return false;
         }
 
-        if (!memory.HasRoomForEach(most))
+        if (memory.TrySee(most))
         {
-            if (!_account.TryHold(most))
-            {
-                return false;
-            }
-
-            held = most;
+            room = new Room(Held: 0, Seen: most);
+            return true;
         }
 
+        if (!_account.TryHold(most))
+        {
+            return false;
+        }
+
+        room = new Room(Held: most, Seen: 0);
         return true;
     }
 
-    /// <summary>What was held for a stack (<see cref="Affords"/>) let go, the stack applied.</summary>
-    private void LetApplied(long held)
+    /// <summary>What a stack was applied by (<see cref="Affords"/>) let go, the stack applied.</summary>
+    private void LetApplied(Room room)
     {
-        if (held > 0)
+        if (room.Held > 0)
         {
-            _account.LetHeld(held);
+            _account.LetHeld(room.Held);
+        }
+
+        if (room.Seen > 0)
+        {
+            _memory!.Unsee(room.Seen);
         }
     }
 

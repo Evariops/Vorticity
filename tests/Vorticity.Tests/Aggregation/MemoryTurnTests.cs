@@ -48,6 +48,33 @@ public sealed class MemoryTurnTests
     }
 
     /// <summary>
+    /// The room a piece of work goes on by, holding nothing of it, is no one else's until it is done: reserved by the lanes that
+    /// waited while four others folded a batch by it, it took a budget past its ceiling by a quarter.
+    /// </summary>
+    [Fact]
+    public async Task TheRoomAPieceGoesOnByIsLeftToIt()
+    {
+        QueryMemoryBudget budget = Budget(Mib);
+        using QueryMemory question = new QueryMemory(budget);
+        using MemoryStep folds = question.Step();
+        using MemoryStep waits = question.Step();
+        Assert.True(folds.Sees(Mib * 3 / 4));
+        Assert.False(waits.Sees(Mib / 2));
+        Assert.False(waits.Holds(Mib / 2));
+        Task<bool> held = waits.HoldAsync(Mib / 2, Ct).AsTask();
+        Assert.False(held.IsCompleted);
+        Assert.Equal(0, budget.ReservedBytes);
+
+        // It took some of the room it saw, and leaves the rest to the line.
+        Assert.True(folds.TryGrow(Mib / 4));
+        folds.GiveBackAhead();
+        Assert.True(await held.WaitAsync(Soon, Ct));
+        Assert.Equal(Mib * 3 / 4, budget.ReservedBytes);
+        Assert.Equal(Mib * 3 / 4, budget.PeakBytes);
+        question.Shrink(Mib / 4);
+    }
+
+    /// <summary>
     /// The question that began first is served first, whenever it was refused: served in the order they were refused, the
     /// questions took turns a block at a time, each keeping what it held, and none ended.
     /// </summary>

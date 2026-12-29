@@ -410,14 +410,38 @@ internal sealed class QueryMemory : IDisposable
         return true;
     }
 
-    /// <summary><see cref="TryGrow"/>, but false at once when the room is not there: no memory kept let go, nor a collection, to make it.</summary>
-    internal bool TryGrowInRoom(long bytes) => _budget.HasRoom(bytes) && TryGrow(bytes);
+    /// <summary>
+    /// <see cref="TryGrow"/>, but false at once when the room is not there, or other work goes on by it (<see cref="TrySee"/>):
+    /// no memory kept let go, nor a collection, to make it.
+    /// </summary>
+    internal bool TryGrowInRoom(long bytes)
+    {
+        if (!_budget.TrySee(bytes))
+        {
+            return false;
+        }
+
+        try
+        {
+            return TryGrow(bytes);
+        }
+        finally
+        {
+            _budget.Unsee(bytes);
+        }
+    }
 
     /// <summary>Whether the budget and the process's hold <paramref name="bytes"/> more now, whoever waits for them.</summary>
     internal bool HasRoom(long bytes) => _budget.HasRoom(bytes);
 
-    /// <summary>Whether nothing waits for memory, and there is room for <paramref name="bytes"/> more for each piece of work that goes on (<see cref="QueryMemoryBudget.HasRoomForEach"/>).</summary>
-    internal bool HasRoomForEach(long bytes) => LineIsEmpty && _budget.HasRoomForEach(bytes);
+    /// <summary>
+    /// Whether nothing waits for memory, and there is room for <paramref name="bytes"/> more that no other work goes on by: a
+    /// piece of work goes on by it then, holding nothing ahead, until <see cref="Unsee"/> (<see cref="QueryMemoryBudget.TrySee"/>).
+    /// </summary>
+    internal bool TrySee(long bytes) => LineIsEmpty && _budget.TrySee(bytes);
+
+    /// <summary>A piece of work is done with the room it went on by (<see cref="TrySee"/>).</summary>
+    internal void Unsee(long bytes) => _budget.Unsee(bytes);
 
     /// <summary>
     /// What a query that writes its groups to the scratch goes down to: three quarters of its budget's ceiling; of its share
