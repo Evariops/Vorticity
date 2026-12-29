@@ -113,7 +113,8 @@ public sealed record ParquetWriteOptions
 
     /// <summary>
     /// The bytes a row group's pages may reach before it closes, at the block that reaches them:
-    /// 256 MiB by default. A writer holds the pages of the row group it writes, so this bounds it.
+    /// 256 MiB by default. A writer holds the pages of the row group it writes, so this bounds it; short of memory, a row
+    /// group closes sooner.
     /// </summary>
     public long RowGroupBytes { get; init; } = 256L << 20;
 

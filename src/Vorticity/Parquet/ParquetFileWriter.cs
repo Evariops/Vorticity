@@ -838,8 +838,9 @@ public sealed class ParquetFileWriter : IAsyncDisposable
                 continue;
             }
 
-            // The block is whole in every column, its pages closed.
-            if (_groupRows >= _options.RowGroupRows || await FilledAsync().ConfigureAwait(false))
+            // The block is whole in every column, its pages closed. A row group is what the writer holds: short of memory, it
+            // ends sooner (QueryMemoryBudget.Lacks), and the file has more of them.
+            if (_groupRows >= _options.RowGroupRows || await FilledAsync().ConfigureAwait(false) || Account.Budget.Lacks(BufferedBound()))
             {
                 await CloseRowGroupAsync(partial: false, cancellationToken).ConfigureAwait(false);
             }
@@ -1025,7 +1026,11 @@ public sealed class ParquetFileWriter : IAsyncDisposable
     /// the most their pages compressing ahead can store keeps them under it, and otherwise as they
     /// are once stored, so that a row group closes on the same block at every degree.
     /// </summary>
-    private ValueTask<bool> FilledAsync()
+    private ValueTask<bool> FilledAsync() =>
+        BufferedBound() < _options.RowGroupBytes ? new ValueTask<bool>(false) : StoredFilledAsync();
+
+    /// <summary>The bytes of the row group's pages, those compressing ahead at the most they can store.</summary>
+    private long BufferedBound()
     {
         long bound = 0;
         foreach (ColumnChunkWriter column in _columns)
@@ -1033,7 +1038,7 @@ public sealed class ParquetFileWriter : IAsyncDisposable
             bound += column.BufferedBound;
         }
 
-        return bound < _options.RowGroupBytes ? new ValueTask<bool>(false) : StoredFilledAsync();
+        return bound;
     }
 
     /// <summary>Whether the row group's pages reach the bound once those compressing ahead are stored, those a lane runs awaited.</summary>

@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Aggregating;
+using Vorticity.Parquet;
 using Vorticity.Writing;
 using Xunit;
 
@@ -68,6 +69,59 @@ public sealed partial class WriterWallTests
         long past = budget.PeakBytes - budget.CeilingBytes;
         Assert.True(past <= Floor(writers) + Encoding(degree), $"{writers} at {degree}: {past >> 10} KiB held past a budget another holds whole, under {(Floor(writers) + Encoding(degree)) >> 10}");
         Assert.Equal(budget.CeilingBytes, budget.ReservedBytes);
+    }
+
+    /// <summary>A Parquet writer ends its row groups sooner, short of memory: the same rows, in more of them.</summary>
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(8, false)]
+    [InlineData(1, true)]
+    [InlineData(8, true)]
+    public async Task AParquetWriterEndsItsRowGroupsSooner(int degree, bool held)
+    {
+        QueryMemoryBudget budget = new QueryMemoryBudget(8L << 20);
+        if (held)
+        {
+            Assert.True(budget.TryReserve(budget.CeilingBytes));
+        }
+
+        string directory = TestScratch.Create("vorticity-writes-");
+        try
+        {
+            string path = Path.Combine(directory, "written.parquet");
+            await using VortexSession session = VortexSession.Create(o =>
+            {
+                o.JobMemoryBudget = budget;
+                o.MaxDegreeOfParallelism = degree;
+            });
+            await using (ParquetFileWriter writer = session.CreateParquetWriter<Line>(path))
+            {
+                Line[] rows = new Line[CallRows];
+                for (int from = 0; from < Many; from += rows.Length)
+                {
+                    for (int i = 0; i < rows.Length; i++)
+                    {
+                        rows[i] = Of(from + i);
+                    }
+
+                    await writer.WriteAsync<Line>(rows, Ct);
+                }
+
+                await writer.CompleteAsync(Ct);
+            }
+
+            long past = budget.PeakBytes - budget.CeilingBytes;
+            Assert.Equal(held ? budget.CeilingBytes : 0, budget.ReservedBytes);
+            await using VortexSession reading = VortexSession.Create(static _ => { });
+            await using ParquetFile file = await reading.OpenParquetAsync(path, cancellationToken: Ct);
+            Assert.Equal((Many, Enumerable.Range(0, Many).Sum(static i => Of(i).Number)), (await file.Scan<Line>().CountAsync(Ct), await file.Scan<Line>().SumAsync(l => l.Number, Ct)));
+            long most = held ? Floor(1) + Encoding(degree) : Encoding(degree);
+            Assert.True(past <= most, $"{past >> 10} KiB held past a budget of {budget.CeilingBytes >> 10}, under {most >> 10}");
+        }
+        finally
+        {
+            Refusals.DeleteDirectory(directory);
+        }
     }
 
     /// <summary>With room, a writer writes what it wrote under no budget, byte for byte, and nothing before it ends.</summary>
