@@ -28,7 +28,6 @@ namespace Vorticity.Aggregating;
 internal sealed class PartRows : IAsyncDisposable
 {
     private readonly AggregationQuery _query;
-    private readonly QueryMemory? _memory;
     private readonly ScanSpec _spec;
     private readonly int _batchRows;
 
@@ -46,21 +45,22 @@ internal sealed class PartRows : IAsyncDisposable
     // The choices read late, those of the plan when its chosen rows are, none otherwise.
     private readonly int _late;
 
+    // What the rows are held under, once they are read; null for none.
+    private QueryMemory? _memory;
+
     // The sort that gathers rows, which writes them when the query waits for memory; and what the rows given come through.
     private ExternalSort? _gathering;
     private readonly List<IAsyncDisposable> _stages = [];
 
     /// <param name="query">The query the parts are of.</param>
-    /// <param name="steps">Its operators.</param>
     /// <param name="spec">The pass's scan, whose source the chosen rows are read from.</param>
-    /// <param name="memory">What the rows are held under; null for none.</param>
     /// <param name="batchRows">The rows of a batch at most.</param>
-    internal PartRows(AggregationQuery query, GroupSteps steps, ScanSpec spec, QueryMemory? memory, int batchRows)
+    internal PartRows(AggregationQuery query, ScanSpec spec, int batchRows)
     {
+        GroupSteps steps = new GroupSteps(query);
         _query = query;
         _steps = steps;
         _spec = spec;
-        _memory = memory;
         _batchRows = batchRows;
         _late = ReadsLate(query) ? query.Plan.ChosenRows.Length : 0;
 
@@ -143,6 +143,12 @@ internal sealed class PartRows : IAsyncDisposable
         return true;
     }
 
+    /// <summary>The first operators, filters, that each part applies to its own groups.</summary>
+    internal int InParts => _steps.InParts;
+
+    /// <summary>Whether the rows go through an order.</summary>
+    internal bool Orders => _orders.Length > 0;
+
     /// <summary>Whether the parts leave the chosen rows to be read here.</summary>
     internal bool Late => _late > 0;
 
@@ -181,10 +187,11 @@ internal sealed class PartRows : IAsyncDisposable
 
     /// <summary>
     /// The rows of the result, a batch of its columns at a time, from those of its parts, batches of <see cref="PartSchema"/>
-    /// this disposes: every column read, through the query's operators.
+    /// this disposes: every column read, through the query's operators. Held under <paramref name="memory"/>, null for none.
     /// </summary>
-    internal async ValueTask<IAsyncEnumerator<RecordBatch>> RowsAsync(IAsyncEnumerator<RecordBatch> parts, CancellationToken cancellationToken)
+    internal async ValueTask<IAsyncEnumerator<RecordBatch>> RowsAsync(IAsyncEnumerator<RecordBatch> parts, QueryMemory? memory, CancellationToken cancellationToken)
     {
+        _memory = memory;
         // Rows in no order go through the windows that come first before their chosen columns are read.
         _stages.Add(parts);
         int first = _late > 0 ? _steps.FirstWindows : _steps.Runs[0].Length;
