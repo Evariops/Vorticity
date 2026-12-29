@@ -131,6 +131,39 @@ public sealed class MemoryTurnTests
     }
 
     /// <summary>
+    /// What is short is a limit some budgets of the process lie under: the questions under it alone are told to give back what
+    /// they hold, for what one of another host's holds would make no room there.
+    /// </summary>
+    [Fact]
+    public async Task AQuestionUnderAnotherLimitIsNotToldToGiveBack()
+    {
+        QueryMemoryBudget limit = new QueryMemoryBudget(Mib) { BoundsAsProcess = true };
+        QueryMemoryBudget under = new QueryMemoryBudget(8 * Mib, limit);
+        QueryMemoryBudget beside = new QueryMemoryBudget(8 * Mib, limit);
+        QueryMemoryBudget apart = new QueryMemoryBudget(Mib);
+        using QueryMemory oldest = new QueryMemory(under);
+        using QueryMemory younger = new QueryMemory(beside);
+        using QueryMemory goingOn = new QueryMemory(apart);
+        using QueryMemory youngest = new QueryMemory(apart);
+        Assert.True(oldest.TryGrow(Mib / 2));
+        Assert.True(younger.TryGrow(Mib / 2));
+        Assert.True(youngest.TryGrow(Mib));
+        using QueryMemory.Doing running = goingOn.Runs();
+        using MemoryStep first = oldest.Step();
+        using MemoryStep second = younger.Step();
+        using MemoryStep third = youngest.Step();
+        Task<bool> unrelated = third.RoomAsync(Mib / 8, Ct, gives: true).AsTask();
+        Task<bool> last = second.RoomAsync(Mib / 8, Ct, gives: true).AsTask();
+        Task<bool> one = first.RoomAsync(Mib / 2, Ct, gives: true).AsTask();
+
+        Assert.False(await last.WaitAsync(Soon, Ct));
+        Assert.False(unrelated.IsCompleted);
+        younger.Shrink(Mib / 2);
+        Assert.True(await one.WaitAsync(Soon, Ct));
+        Assert.False(unrelated.IsCompleted);
+    }
+
+    /// <summary>
     /// What stands in the way of the one question that goes on is a batch another's reader has in hand: it goes past the margin rather
     /// than fail, one question at a time, and not for more than the limit by itself.
     /// </summary>
