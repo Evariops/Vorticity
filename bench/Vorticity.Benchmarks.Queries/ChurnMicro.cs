@@ -25,7 +25,7 @@ internal static class ChurnMicro
     internal static int Run(int threads, int holdMiB, int seconds, int largestMiB = 32)
     {
         int[] sizes = [.. Sizes.Where(s => s <= largestMiB << 20)];
-        BudgetAccount account = new BudgetAccount(QueryMemoryBudget.Process, "churn");
+        BudgetAccount account = new BudgetAccount(QueryMemoryBudget.Process, "churn", refuses: true);
         long slabs0 = Slabs.Slab.Made, asked0 = QueryMemoryBudget.CollectionsAsked;
         int gen20 = GC.CollectionCount(2);
         long questions = 0, refused = 0;
