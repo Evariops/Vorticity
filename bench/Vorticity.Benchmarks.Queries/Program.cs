@@ -73,6 +73,9 @@ Dictionary<string, (string Help, Func<Task<int>> Run)> micros = new Dictionary<s
         await PathsBench.EntriesAsync(Text(args, "--store") ?? throw new ArgumentException("--micro entries reads the dataset at --store."));
         return 0;
     }),
+    ["hits"] = ("nineteen questions of one file of hits, alone on one, four and sixteen lanes, then sixteen at once: times, cores used, memory (HitsBench.cs)", () => HitsBench.RunAsync(
+        (int)Option(args, "--rows", 20_000_000), rounds, HitsBench.Situations(Text(args, "--situations")),
+        Text(args, "--budget") is { } bound ? VortexMemory.ParseBytes(bound) ?? throw new ArgumentException($"--budget {bound} is not a size: 256m, 2g.") : 0, only)),
     ["jobs"] = ("what a dataset's jobs cost at the design's scale, job by job and pass by pass (JobsBench.cs)", () => JobsBench.Run(
         Text(args, "--store") ?? BenchStores.Of("jobs"),
         Option(args, "--minutes", 10),
