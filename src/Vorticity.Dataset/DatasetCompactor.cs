@@ -227,9 +227,6 @@ public sealed record CompactionResult
     /// </summary>
     internal long InputWindowsAhead { get; init; }
 
-    /// <summary>The waits for the store its objects made with the job's lane given back (<see cref="Execution.HeldLane"/>).</summary>
-    internal int StoreWaitsWithoutLane { get; init; }
-
     /// <summary>
     /// The units its flows did not start ahead for want of room in its memory (<see cref="JobMemory.HeldBack"/>): windows its
     /// inputs did not decode ahead, slices its merge did not merge ahead, blocks its writers did not send through at once.
@@ -359,9 +356,9 @@ internal static partial class DatasetCompactor
         }
 
         // The job's own flow computes, its merge first: it holds a lane of the session's for as long as it runs, taken once
-        // its memory is, so that a job waiting for memory holds no lane. Everything it starts beside it takes a lane free now
-        // or runs on this one, and never waits for one, which this lane, held by the waiter, would never free.
-        // Its objects' sinks give the lane back while they wait for the store, and take it again after (HeldLane).
+        // its memory is, so that a job waiting for memory holds no lane. It gives it back while it waits, for the store or
+        // for what it started, and to the questions that wait for one between two runs of its merge. What it starts beside it
+        // takes a lane free now or runs on this one.
         Execution.LaneBudget lanes = dataset.Session.Lanes;
         Execution.HeldLane lane;
         try
@@ -374,7 +371,7 @@ internal static partial class DatasetCompactor
             throw;
         }
 
-        memory.Lane = lane;
+        Execution.HeldLane.MakeCurrent(lane);
         try
         {
             return new JobRun(await RewriteUnderAsync(dataset, job, memory, commits, cancellationToken).ConfigureAwait(false), null);
@@ -402,7 +399,6 @@ internal static partial class DatasetCompactor
         }
         finally
         {
-            memory.Lane = null;
             lane.Exit();
             await memory.DisposeAsync().ConfigureAwait(false);
         }
@@ -502,8 +498,7 @@ internal static partial class DatasetCompactor
         }
 
         // Every input open before the passes, side by side, and held until the job ends: what computes meanwhile is the lanes'.
-        InputLeases opened = await memory.Lane!
-            .AsideAsync(InputLeases.OpenAsync(dataset, job, memory, cancellationToken)).ConfigureAwait(false);
+        InputLeases opened = await Execution.HeldLane.AwaitAsync(InputLeases.OpenAsync(dataset, job, memory, cancellationToken)).ConfigureAwait(false);
         await using System.Runtime.CompilerServices.ConfiguredAsyncDisposable openedScope = opened.ConfigureAwait(false);
 
         // The key the reads seek by, whose first column's summaries bound a level's ranges and the late rows.
@@ -549,13 +544,11 @@ internal static partial class DatasetCompactor
             : null;
 
         // Each object it streams is announced to the store as at most what the job reads, times what a job
-        // writes a byte at worst; one that runs past it starts the job again under a bound twice as large. The objects the
-        // job's own flow writes give its lane back while they wait for the store.
-        ObjectStream OutputsOf(CompactionJob ran, int doublings, Execution.HeldLane? lane) => new ObjectStream(
+        // writes a byte at worst; one that runs past it starts the job again under a bound twice as large.
+        ObjectStream OutputsOf(CompactionJob ran, int doublings) => new ObjectStream(
             dataset, schema, ran.TargetBytes, ran.FirstRow, inKeyOrder: merge, rowBound: ran.Rows,
             ran.ToLevel, ObjectBound.Of(ran.Bytes, doublings, dataset.Options.BoundOutPerIn), endsBySize: !ran.OneObject || doublings > 0)
         {
-            Lane = lane,
             FirstBytesPerRow = (double)ran.Bytes / Math.Max(ran.Rows, 1),
             RowsByValue = merge ? RowsByValueOf(schema.Cut, ran) : null,
             Room = memory.WriterRoom,
@@ -640,10 +633,9 @@ internal static partial class DatasetCompactor
                     Arrival = Latest(ran),
                     Budget = memory.Writer,
                     Reserve = memory.WriterReserve,
-                    Lane = memory.Lane,
                     Room = memory.WriterRoom,
                 };
-                ObjectStream outputs = OutputsOf(ran, doublings, memory.Lane);
+                ObjectStream outputs = OutputsOf(ran, doublings);
                 try
                 {
                     // A piece reads its first range alone, below its cut, and counts what it takes of each input.
@@ -850,8 +842,7 @@ internal static partial class DatasetCompactor
             firstPut ??= dataset.Options.TimeProvider.GetUtcNow();
             generation ??= dataset.KeyGeneration;
             using Activity? indexing = DatasetTelemetry.StartCompactionPass("index");
-            partitionIndex = await memory.Lane!
-                .AsideAsync(PartitionIndexAsync(dataset, schema, ran, streams, postings, cancellationToken)).ConfigureAwait(false);
+            partitionIndex = await PartitionIndexAsync(dataset, schema, ran, streams, postings, cancellationToken).ConfigureAwait(false);
         }
 
         DatasetOperation.ReplaceObjects replacement = new DatasetOperation.ReplaceObjects(consumed, produced)
@@ -869,10 +860,9 @@ internal static partial class DatasetCompactor
         // A commit lost throws away what the job wrote: it rebases for as long as the job took to write it, and leaves the
         // job abandoned rather than failed when every attempt lost, for the next plan to take its inputs up again.
         TimeSpan patience = dataset.Options.TimeProvider.GetUtcNow() - started;
-        CommitResult commit = await memory.Lane!
-            .AsideAsync(commits is null
-                ? dataset.CommitJobAsync([replacement], patience, cancellationToken)
-                : commits.CommitAsync(replacement, patience)).ConfigureAwait(false);
+        CommitResult commit = await Execution.HeldLane.AwaitAsync(commits is null
+            ? dataset.CommitJobAsync([replacement], patience, cancellationToken)
+            : commits.CommitAsync(replacement, patience)).ConfigureAwait(false);
 
         // Once the commit is made, and never before: the inputs it took out go when no retained version reads them, and
         // the outputs of a replacement it did not apply, which no version names, go now.
@@ -1064,7 +1054,6 @@ internal static partial class DatasetCompactor
             MergeSlices = slicesCut,
             MergeSlicesAhead = slicesAhead,
             InputWindowsAhead = windowsAhead,
-            StoreWaitsWithoutLane = memory.Lane?.GivenBack ?? 0,
             AdvancesHeldBack = memory.HeldBack,
             InputsToldByDirectories = memory.InputsToldByDirectories,
             CensusParts = memory.CensusParts,
@@ -1627,6 +1616,7 @@ internal static partial class DatasetCompactor
                 await foreach (RecordBatch batch in RowsOfAsync(lease, input.Entry, schema, cancellationToken, account: memory.InputsAccount)
                     .WithCancellation(cancellationToken).ConfigureAwait(false))
                 {
+                    await Execution.HeldLane.GiveWayAsync(cancellationToken).ConfigureAwait(false);
                     await outputs.RollIfFullAsync(cancellationToken).ConfigureAwait(false);
                     await outputs.WriteAsync(batch, cancellationToken).ConfigureAwait(false);
                     rows += batch.RowCount;
@@ -1942,6 +1932,7 @@ internal static partial class DatasetCompactor
         {
             while (await merge.MoveNextAsync().ConfigureAwait(false))
             {
+                await Execution.HeldLane.GiveWayAsync(cancellationToken).ConfigureAwait(false);
                 int count = merge.CurrentRows;
 
                 // What the flow hands of each input, for a merge that may end short of room and commit what it took.
@@ -2850,6 +2841,7 @@ internal static partial class DatasetCompactor
         {
             while (await merge.MoveNextAsync().ConfigureAwait(false))
             {
+                await Execution.HeldLane.GiveWayAsync(cancellationToken).ConfigureAwait(false);
                 RecordBatch run = merge.Current;
                 for (int at = 0, end; at < run.RowCount; at = end)
                 {
@@ -3589,12 +3581,6 @@ internal static partial class DatasetCompactor
         internal MemoryReserve? Reserve { get; init; }
 
         /// <summary>
-        /// The lane of the flow that writes the objects, the job's own, which each object's sink gives back while it waits for
-        /// the store (<see cref="PendingObject.Lane"/>); null for a flow that keeps its lane, a range's worker.
-        /// </summary>
-        internal Execution.HeldLane? Lane { get; init; }
-
-        /// <summary>
         /// What the job tells each object's writer of its memory (<see cref="JobMemory.WriterRoom"/>): whether it admits a
         /// block more in flight, a chunk more in emission, a leaf more laid out, and whether it holds what the writer
         /// holds; null for a writer on its own.
@@ -3811,7 +3797,7 @@ internal static partial class DatasetCompactor
             output = _dataset.StartObjectUnder(
                 _schema, _inKeyOrder, _rowBound, contents: Keys is not null, synopses: Keys is not null, shredded: shredding?.Shredded,
                 variantChunks: shredding?.VariantChunks, byteBound: _byteBound, countsPaths: shredding is not null, postings: Postings, budget: Budget,
-                lane: Lane, room: Room, reserve: Reserve);
+                room: Room, reserve: Reserve);
             _output = output;
             output.Writer.Ledger = Ledger;
             output.Writer.FlightDepth = FlightDepthOf(output.Writer.BlockRows);

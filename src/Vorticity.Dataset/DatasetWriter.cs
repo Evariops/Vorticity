@@ -787,7 +787,10 @@ public sealed class DatasetWriter
     /// as they lie when they came in it. The object is written and not put yet, its writer released; null when the partition
     /// holds no row.
     /// </summary>
-    private async ValueTask<ObjectOutput?> WriteObjectAsync(Part part, CancellationToken cancellationToken)
+    private ValueTask<ObjectOutput?> WriteObjectAsync(Part part, CancellationToken cancellationToken) =>
+        Execution.HeldLane.StepAsync(_dataset.Session.Lanes, () => WriteObjectOnLaneAsync(part, cancellationToken), cancellationToken);
+
+    private async ValueTask<ObjectOutput?> WriteObjectOnLaneAsync(Part part, CancellationToken cancellationToken)
     {
         StructStore store = part.Store;
         int rows = store.Committed;

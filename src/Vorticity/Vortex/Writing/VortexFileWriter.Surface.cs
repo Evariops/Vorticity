@@ -286,7 +286,7 @@ public sealed partial class VortexFileWriter
             {
                 if (lent is not null)
                 {
-                    await lent.EndAsync().ConfigureAwait(false);
+                    await Calls.RunAsync(static ending => ending.EndAsync(), lent, CancellationToken.None).ConfigureAwait(false);
                 }
             }
         }
@@ -324,7 +324,7 @@ public sealed partial class VortexFileWriter
             {
                 if (lent is not null)
                 {
-                    await lent.EndAsync().ConfigureAwait(false);
+                    await Calls.RunAsync(static ending => ending.EndAsync(), lent, CancellationToken.None).ConfigureAwait(false);
                 }
             }
         }
@@ -362,14 +362,11 @@ public sealed partial class VortexFileWriter
     }
 
     /// <summary>Takes an engine batch whose schema the caller vouches for: the dataset's objects, the tests.</summary>
-    internal async ValueTask WriteBatchAsync(RecordBatch batch, CancellationToken cancellationToken = default)
+    internal ValueTask WriteBatchAsync(RecordBatch batch, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(batch);
         ThrowIfDone();
-        Carry();
-        await DrainAsync(cancellationToken).ConfigureAwait(false);
-        _acceptedRows += batch.RowCount;
-        await WriteCoreAsync(batch.Arena, batch.RootIndex, seal: false, cancellationToken).ConfigureAwait(false);
+        return PassThroughAsync(batch.Arena, batch.RootIndex, cancellationToken);
     }
 
     /// <summary>Seals every whole block accepted so far into a chunk and hands the encoded bytes to the sink.</summary>
@@ -380,9 +377,15 @@ public sealed partial class VortexFileWriter
     /// (<see cref="VortexSessionOptions.JobMemoryBudget"/>): short of it, a writer over a path writes its chunks to its file by
     /// itself. A partial block stays pending.
     /// </remarks>
-    public async ValueTask FlushAsync(CancellationToken cancellationToken = default)
+    public ValueTask FlushAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfDone();
+        return Calls.RunAsync(
+            static call => call.Writer.FlushStepAsync(call.Cancellation), (Writer: this, Cancellation: cancellationToken), cancellationToken);
+    }
+
+    private async ValueTask FlushStepAsync(CancellationToken cancellationToken)
+    {
         Carry();
         if (_root is { Committed: > 0 } root)
         {
@@ -407,7 +410,7 @@ public sealed partial class VortexFileWriter
     /// <summary>Flushes the sink and adds the bytes it took since the last flush to the write meter.</summary>
     private async ValueTask FlushSinkAsync(CancellationToken cancellationToken)
     {
-        await _sink.FlushAsync(cancellationToken).ConfigureAwait(false);
+        await Execution.HeldLane.AwaitAsync(_sink.FlushAsync(cancellationToken)).ConfigureAwait(false);
         long position = _sink.Position;
         VortexTelemetry.Written(position - _meteredBytes);
         _meteredBytes = position;
@@ -427,7 +430,13 @@ public sealed partial class VortexFileWriter
     public async ValueTask<WriteReport> CompleteAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfDone();
+        await Calls.RunAsync(
+            static call => call.Writer.CompleteStepAsync(call.Cancellation), (Writer: this, Cancellation: cancellationToken), cancellationToken).ConfigureAwait(false);
+        return BuildReport();
+    }
 
+    private async ValueTask CompleteStepAsync(CancellationToken cancellationToken)
+    {
         // The parts settled since the last was taken, those after a part given up among them, written here, awaited, before
         // the queue is asked whether one is pending: a part given up once drained them in a task nobody awaited.
         if (_partTurn is not null)
@@ -472,12 +481,12 @@ public sealed partial class VortexFileWriter
         if (_filePipe is { } file)
         {
             _sinkClosed = true;
-            await file.CompleteAsync().ConfigureAwait(false);
+            await Execution.HeldLane.AwaitAsync(file.CompleteAsync()).ConfigureAwait(false);
         }
         else if (_callerPipe is { } pipe)
         {
             _sinkClosed = true;
-            await pipe.CompleteAsync().ConfigureAwait(false);
+            await Execution.HeldLane.AwaitAsync(pipe.CompleteAsync()).ConfigureAwait(false);
         }
 
         // A file written to a location is complete when the store holds it. The put's outcome is the
@@ -485,10 +494,8 @@ public sealed partial class VortexFileWriter
         if (_upload is { } upload)
         {
             _upload = null;
-            await upload.ConfigureAwait(false);
+            await Execution.HeldLane.AwaitAsync(new ValueTask(upload)).ConfigureAwait(false);
         }
-
-        return BuildReport();
     }
 
     /// <summary>
@@ -708,7 +715,7 @@ public sealed partial class VortexFileWriter
         int committed = root.Committed;
         if (_rowBlock == 0)
         {
-            return HandOffAsync(committed, seal: false, cancellationToken);
+            return HandOffOnLaneAsync(committed, seal: false, cancellationToken);
         }
 
         if (_automaticChunks)
@@ -718,18 +725,18 @@ public sealed partial class VortexFileWriter
             long chunk = ChunkRows(root);
             if (committed >= chunk)
             {
-                return HandOffAsync((int)(_blocksExactly ? committed / _rowBlock * _rowBlock : committed / chunk * chunk), seal: !_blocksExactly, cancellationToken);
+                return HandOffOnLaneAsync((int)(_blocksExactly ? committed / _rowBlock * _rowBlock : committed / chunk * chunk), seal: !_blocksExactly, cancellationToken);
             }
 
             // Short of memory, whole blocks go as they come: the file is the same where its chunks are cut block by block. The
             // rows past them stay where they lie: staged, they would be copied, and their block again for its chunk.
             return committed >= _rowBlock && _own?.Lacks(root.CommittedBytes) == true
-                ? HandOffAsync(committed / _rowBlock * _rowBlock, seal: !_blocksExactly, cancellationToken)
+                ? HandOffOnLaneAsync(committed / _rowBlock * _rowBlock, seal: !_blocksExactly, cancellationToken)
                 : ValueTask.CompletedTask;
         }
 
         return committed >= _rowBlock && (root.CommittedBytes >= _blockBytes || _own?.Lacks(root.CommittedBytes) == true)
-            ? HandOffAsync(committed / _rowBlock * _rowBlock, seal: true, cancellationToken)
+            ? HandOffOnLaneAsync(committed / _rowBlock * _rowBlock, seal: true, cancellationToken)
             : ValueTask.CompletedTask;
     }
 
@@ -807,7 +814,23 @@ public sealed partial class VortexFileWriter
         _carriedRows = 0;
     }
 
-    private async ValueTask PassThroughAsync(CanonicalArena arena, int root, CancellationToken cancellationToken)
+    /// <summary>
+    /// The rows a call took handed over on a lane of the session's (<see cref="Calls"/>): the ones a call only leaves in the
+    /// builder cost none. The wait for a lane is not cancelled, the rows being taken already.
+    /// </summary>
+    private ValueTask HandOffOnLaneAsync(int rows, bool seal, CancellationToken cancellationToken) =>
+        Calls.RunAsync(
+            static call => call.Writer.HandOffAsync(call.Rows, call.Seal, call.Cancellation),
+            (Writer: this, Rows: rows, Seal: seal, Cancellation: cancellationToken),
+            CancellationToken.None);
+
+    private ValueTask PassThroughAsync(CanonicalArena arena, int root, CancellationToken cancellationToken) =>
+        Calls.RunAsync(
+            static call => call.Writer.TakeBatchAsync(call.Arena, call.Root, call.Cancellation),
+            (Writer: this, Arena: arena, Root: root, Cancellation: cancellationToken),
+            cancellationToken);
+
+    private async ValueTask TakeBatchAsync(CanonicalArena arena, int root, CancellationToken cancellationToken)
     {
         Carry();
         await DrainAsync(cancellationToken).ConfigureAwait(false);

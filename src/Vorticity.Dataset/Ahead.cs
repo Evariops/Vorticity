@@ -91,7 +91,7 @@ internal sealed class Ahead<TTurn, T> : IAsyncDisposable
     {
         (TTurn turn, ValueTask<T> read) = Take();
         _width = Math.Min(_width + 1, _most);
-        return (turn, await read.ConfigureAwait(false));
+        return (turn, await Execution.HeldLane.AwaitAsync(read).ConfigureAwait(false));
     }
 
     /// <summary>Makes the ring, or one twice as long, never past the reads the window holds, its reads moved to its start in their order.</summary>

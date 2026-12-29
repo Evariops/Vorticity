@@ -486,116 +486,134 @@ internal static class DatasetRowChanges
         ObjectLease lease = await RentAsync(version, held, opener, cancellationToken).ConfigureAwait(false);
         await using (lease.ConfigureAwait(false))
         {
-            VortexFile file = lease.File;
-            (long matched, ObjectColumns? columns, Granules? granules) = await MatchedInAsync(version, held, file, filter, finds, known, cancellationToken).ConfigureAwait(false);
-            if (matched == 0 || (matched == held.Entry.Rows && changed is null))
+            return await Execution.HeldLane.StepAsync(
+                dataset.Session.Lanes,
+                () => RewriteOnLaneAsync(dataset, version, held, lease.File, filter, finds, changed, known, doublings, cancellationToken),
+                cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary><see cref="RewriteAsync"/> once the object is open, its count, its marks or its new object made on the flow's lane.</summary>
+    private static async ValueTask<Change> RewriteOnLaneAsync(
+        VortexDataset dataset,
+        DatasetSnapshot version,
+        PositionedObject held,
+        VortexFile file,
+        VortexExpr? filter,
+        DatasetScanBuilder? finds,
+        ChangedRows? changed,
+        long? known,
+        int doublings,
+        CancellationToken cancellationToken)
+    {
+        (long matched, ObjectColumns? columns, Granules? granules) = await MatchedInAsync(version, held, file, filter, finds, known, cancellationToken).ConfigureAwait(false);
+        if (matched == 0 || (matched == held.Entry.Rows && changed is null))
+        {
+            return new Change(matched, null, null);
+        }
+
+        if (matched < held.Entry.Rows && MayMark(dataset.Options, held.Entry, matched))
+        {
+            // Marked at once when the rows fit the vector's bound even as a run each; otherwise
+            // their positions are found first, since rows a range takes lie in a few runs, and
+            // only then handed to the sink, which a rewrite would hand them to instead.
+            // The rows marked are counted too, by the columns the object counts, for an object whose counts answer for
+            // the version's columns and whose rows deleted before are counted already: a question subtracts them.
+            bool fits = FitsAtWorst(dataset.Options, held.Entry, matched);
+            IReadOnlyList<(int Field, ColumnCounts Counts)>? counted = columns is null && (!held.Entry.HasDeletions || held.Entry.HasNegatives)
+                ? await dataset.ReadEveryCountsAsync(held.Entry, cancellationToken).ConfigureAwait(false)
+                : null;
+            (DeletionVector deletions, DeletedCounts? negatives) = await MarkAsync(
+                file, held, columns, filter, granules, fits ? changed : null, fits || changed is null ? counted : null, cancellationToken).ConfigureAwait(false);
+            if (fits || deletions.EncodedBytes <= dataset.Options.MarkedVectorBytesOf(held.Entry.Bytes))
+            {
+                if (!fits && changed is not null)
+                {
+                    (deletions, negatives) = await MarkAsync(file, held, columns, filter, granules, changed, counted, cancellationToken).ConfigureAwait(false);
+                }
+
+                if (deletions.Count - held.Entry.Deletions.Count != matched)
+                {
+                    throw new DatasetIntegrityException(
+                        $"'{held.Entry.Key}' marked {deletions.Count - held.Entry.Deletions.Count} rows where its count took {matched}: " +
+                        "a delete that loses or doubles rows is the one failure it must not have.");
+                }
+
+                // Under an erasure delay the entry says when its oldest mark was made, which the
+                // planner purges it by.
+                ObjectEntry marked = held.Entry.WithDeletions(deletions);
+                if (negatives is not null && held.Entry.HasNegatives)
+                {
+                    negatives = await held.Entry.NegativesAsync(version.Pages, cancellationToken).ConfigureAwait(false) is { } earlier
+                        ? DeletedCounts.Merge(earlier, negatives)
+                        : null;
+                }
+
+                if (negatives is not null)
+                {
+                    marked = marked.WithNegatives(negatives);
+                }
+
+                return new Change(
+                    matched,
+                    null,
+                    dataset.Options.ErasureDelay is null ? marked : marked.WithMarkedAt(dataset.Options.TimeProvider.GetUtcNow().ToUnixTimeSeconds()));
+            }
+        }
+
+        // Written in the version's schema, which an object of an earlier one is read as. The rows
+        // kept are the object's own in its own order, the key's, so that the object keeps a sparse
+        // index and blocks over them. They are some of its rows, which bound what the store sizes
+        // the parts of the object from.
+        DatasetSchema schema = version.Schema;
+        SortKey? key = schema.Keyed ? schema.Tree : null;
+        ObjectOutput? draft = matched < held.Entry.Rows
+            ? dataset.StartObjectUnder(
+                schema, inKeyOrder: true, contents: key is not null,
+                byteBound: ObjectBound.Of(held.Entry.Bytes, doublings, dataset.Options.BoundOutPerIn))
+            : null;
+        SortedRows? sorted = key is null || draft is null
+            ? null
+            : new SortedRows(key, Math.Min(schema.Layout!.Layout.Prefix, schema.Layout.Components.Count), skip: schema.Partitioned ? 1 : 0);
+        try
+        {
+            long kept = await SplitAsync(file, held.Entry, columns, filter, draft?.Writer, key, sorted, changed, cancellationToken).ConfigureAwait(false);
+            if (draft is null)
             {
                 return new Change(matched, null, null);
             }
 
-            if (matched < held.Entry.Rows && MayMark(dataset.Options, held.Entry, matched))
+            if (kept != held.Entry.Rows - matched)
             {
-                // Marked at once when the rows fit the vector's bound even as a run each; otherwise
-                // their positions are found first, since rows a range takes lie in a few runs, and
-                // only then handed to the sink, which a rewrite would hand them to instead.
-                // The rows marked are counted too, by the columns the object counts, for an object whose counts answer for
-                // the version's columns and whose rows deleted before are counted already: a question subtracts them.
-                bool fits = FitsAtWorst(dataset.Options, held.Entry, matched);
-                IReadOnlyList<(int Field, ColumnCounts Counts)>? counted = columns is null && (!held.Entry.HasDeletions || held.Entry.HasNegatives)
-                    ? await dataset.ReadEveryCountsAsync(held.Entry, cancellationToken).ConfigureAwait(false)
-                    : null;
-                (DeletionVector deletions, DeletedCounts? negatives) = await MarkAsync(
-                    file, held, columns, filter, granules, fits ? changed : null, fits || changed is null ? counted : null, cancellationToken).ConfigureAwait(false);
-                if (fits || deletions.EncodedBytes <= dataset.Options.MarkedVectorBytesOf(held.Entry.Bytes))
-                {
-                    if (!fits && changed is not null)
-                    {
-                        (deletions, negatives) = await MarkAsync(file, held, columns, filter, granules, changed, counted, cancellationToken).ConfigureAwait(false);
-                    }
-
-                    if (deletions.Count - held.Entry.Deletions.Count != matched)
-                    {
-                        throw new DatasetIntegrityException(
-                            $"'{held.Entry.Key}' marked {deletions.Count - held.Entry.Deletions.Count} rows where its count took {matched}: " +
-                            "a delete that loses or doubles rows is the one failure it must not have.");
-                    }
-
-                    // Under an erasure delay the entry says when its oldest mark was made, which the
-                    // planner purges it by.
-                    ObjectEntry marked = held.Entry.WithDeletions(deletions);
-                    if (negatives is not null && held.Entry.HasNegatives)
-                    {
-                        negatives = await held.Entry.NegativesAsync(version.Pages, cancellationToken).ConfigureAwait(false) is { } earlier
-                            ? DeletedCounts.Merge(earlier, negatives)
-                            : null;
-                    }
-
-                    if (negatives is not null)
-                    {
-                        marked = marked.WithNegatives(negatives);
-                    }
-
-                    return new Change(
-                        matched,
-                        null,
-                        dataset.Options.ErasureDelay is null ? marked : marked.WithMarkedAt(dataset.Options.TimeProvider.GetUtcNow().ToUnixTimeSeconds()));
-                }
+                throw new DatasetIntegrityException(
+                    $"'{held.Entry.Key}' kept {kept} of its {held.Entry.Rows} rows where its count took {matched}: " +
+                    "a rewrite that loses or doubles rows is the one failure it must not have.");
             }
 
-            // Written in the version's schema, which an object of an earlier one is read as. The rows
-            // kept are the object's own in its own order, the key's, so that the object keeps a sparse
-            // index and blocks over them. They are some of its rows, which bound what the store sizes
-            // the parts of the object from.
-            DatasetSchema schema = version.Schema;
-            SortKey? key = schema.Keyed ? schema.Tree : null;
-            ObjectOutput? draft = matched < held.Entry.Rows
-                ? dataset.StartObjectUnder(
-                    schema, inKeyOrder: true, contents: key is not null,
-                    byteBound: ObjectBound.Of(held.Entry.Bytes, doublings, dataset.Options.BoundOutPerIn))
-                : null;
-            SortedRows? sorted = key is null || draft is null
-                ? null
-                : new SortedRows(key, Math.Min(schema.Layout!.Layout.Prefix, schema.Layout.Components.Count), skip: schema.Partitioned ? 1 : 0);
-            try
+            // The object keeps the keys of its first and last kept rows, or, without a key, the old one's partition and
+            // position, so that it is read where the old one was; and when the old one's rows arrived.
+            ObjectOutput sealing = draft;
+            draft = null;
+            sealing.Keys = sorted?.Bounds;
+            sealing.Partition = !schema.Keyed && schema.Partitioned ? held.TreeKey.Span[..^(VortexDataset.UidBytes + sizeof(long))].ToArray() : null;
+            sealing.Arrival = held.Entry.Arrival;
+            await using (sealing.Writer.ConfigureAwait(false))
             {
-                long kept = await SplitAsync(file, held.Entry, columns, filter, draft?.Writer, key, sorted, changed, cancellationToken).ConfigureAwait(false);
-                if (draft is null)
-                {
-                    return new Change(matched, null, null);
-                }
-
-                if (kept != held.Entry.Rows - matched)
-                {
-                    throw new DatasetIntegrityException(
-                        $"'{held.Entry.Key}' kept {kept} of its {held.Entry.Rows} rows where its count took {matched}: " +
-                        "a rewrite that loses or doubles rows is the one failure it must not have.");
-                }
-
-                // The object keeps the keys of its first and last kept rows, or, without a key, the old one's partition and
-                // position, so that it is read where the old one was; and when the old one's rows arrived.
-                ObjectOutput sealing = draft;
-                draft = null;
-                sealing.Keys = sorted?.Bounds;
-                sealing.Partition = !schema.Keyed && schema.Partitioned ? held.TreeKey.Span[..^(VortexDataset.UidBytes + sizeof(long))].ToArray() : null;
-                sealing.Arrival = held.Entry.Arrival;
-                await using (sealing.Writer.ConfigureAwait(false))
-                {
-                    sorted?.Finish(sealing.Writer);
-                    await sealing.Writer.CompleteAsync(cancellationToken).ConfigureAwait(false);
-                }
-
-                long position = !schema.Keyed ? VortexDataset.PositionAt(held.TreeKey.Span) : held.FirstRow;
-                return new Change(matched, await dataset.SealAsync(sealing, kept, position, cancellationToken).ConfigureAwait(false), null);
+                sorted?.Finish(sealing.Writer);
+                await sealing.Writer.CompleteAsync(cancellationToken).ConfigureAwait(false);
             }
-            catch
+
+            long position = !schema.Keyed ? VortexDataset.PositionAt(held.TreeKey.Span) : held.FirstRow;
+            return new Change(matched, await dataset.SealAsync(sealing, kept, position, cancellationToken).ConfigureAwait(false), null);
+        }
+        catch
+        {
+            if (draft is not null)
             {
-                if (draft is not null)
-                {
-                    await draft.DisposeAsync().ConfigureAwait(false);
-                }
-
-                throw;
+                await draft.DisposeAsync().ConfigureAwait(false);
             }
+
+            throw;
         }
     }
 

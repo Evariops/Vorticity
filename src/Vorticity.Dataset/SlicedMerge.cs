@@ -198,7 +198,7 @@ internal sealed class SlicedMerge : IMergedRuns
 
         Task<bool> answer = ahead.AskAsync();
         ahead.Runs.Writer.TryWrite(Run.Asking(level));
-        if (!await answer.ConfigureAwait(false) || ahead.GivenUp)
+        if (!await Execution.HeldLane.AwaitAsync(new ValueTask<bool>(answer)).ConfigureAwait(false) || ahead.GivenUp)
         {
             return false;
         }
@@ -226,7 +226,7 @@ internal sealed class SlicedMerge : IMergedRuns
             }
 
             ahead.GiveUp();
-            await ahead.Done.WaitAsync().ConfigureAwait(false);
+            await Execution.HeldLane.AwaitAsync(new ValueTask(ahead.Done.WaitAsync())).ConfigureAwait(false);
             if (ahead.Merge is { } merge)
             {
                 await merge.DisposeAsync().ConfigureAwait(false);
@@ -355,7 +355,7 @@ internal sealed class SlicedMerge : IMergedRuns
             }
 
             // Its merge ended once its runs are read: what failed it, which completed its runs, is thrown here.
-            if (!await reader.WaitToReadAsync().ConfigureAwait(false))
+            if (!await Execution.HeldLane.AwaitAsync(reader.WaitToReadAsync()).ConfigureAwait(false))
             {
                 return false;
             }
@@ -432,8 +432,10 @@ internal sealed class SlicedMerge : IMergedRuns
                 int waiting = Interlocked.Increment(ref ahead.Waiting);
                 if (waiting >= MostWaiting || held > ahead.Admitted)
                 {
-                    await ahead.WaitForRoomAsync(waiting / 2, _stop.Token).ConfigureAwait(false);
+                    await Execution.HeldLane.AwaitAsync(new ValueTask(ahead.WaitForRoomAsync(waiting / 2, _stop.Token))).ConfigureAwait(false);
                 }
+
+                await Execution.HeldLane.GiveWayAsync(_stop.Token).ConfigureAwait(false);
             }
 
             writer.TryComplete();
@@ -530,7 +532,7 @@ internal sealed class SlicedMerge : IMergedRuns
             // Stopped, or failed: a failure that mattered failed the merge as its runs were taken. One waiting for room, or
             // for an answer to what it asked, goes on to its end.
             ahead.GiveUp();
-            await ahead.Done.WaitAsync().ConfigureAwait(false);
+            await Execution.HeldLane.AwaitAsync(new ValueTask(ahead.Done.WaitAsync())).ConfigureAwait(false);
             if (ahead.Merge is { } merge && ahead != _taking)
             {
                 bool drained = _draining.Exists(entry => ReferenceEquals(entry.Merge, merge));

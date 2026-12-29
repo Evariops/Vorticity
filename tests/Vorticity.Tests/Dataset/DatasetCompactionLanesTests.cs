@@ -601,12 +601,11 @@ public sealed partial class DatasetCompactionLanesTests
         foreach (bool late in new[] { false, true })
         {
             await using MemoryObjectStore memory = await CopyAsync(built);
-            await using LatePuts store = new LatePuts(memory, late);
             await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = 4);
+            await using LatePuts store = new LatePuts(memory, late ? session : null);
             await using VortexDataset dataset = await VortexDataset.OpenAsync(store, OptionsOf(session), Ct);
             IReadOnlyList<CompactionResult> results = await dataset.ConsolidateAsync(Ct);
-            int waits = results.Sum(static result => result.StoreWaitsWithoutLane);
-            Assert.True(late ? waits > 0 : waits == 0, $"{waits} waits for the store without the job's lane, its puts late: {late}");
+            Assert.NotEmpty(results);
             List<long> sizes = [];
             await foreach (PositionedObject positioned in dataset.ScanBuilder().ObjectsAsync(Ct))
             {
@@ -790,13 +789,14 @@ public sealed partial class DatasetCompactionLanesTests
     }
 
     /// <summary>A store whose puts, when <paramref name="late"/>, answer once a millisecond went by.</summary>
-    private sealed class LatePuts(IObjectStore inner, bool late) : ForwardingStore(inner)
+    /// <summary>A store that answers a put once no lane of <paramref name="session"/> is held, or at once without one: a job that held its own as it waits would never see it end.</summary>
+    private sealed class LatePuts(IObjectStore inner, VortexSession? session) : ForwardingStore(inner)
     {
         public override async ValueTask<PutOutcome> PutAsync(string key, System.IO.Pipelines.PipeReader content, long length, PutCondition condition, CancellationToken cancellationToken)
         {
-            if (late)
+            if (session is not null)
             {
-                await Task.Delay(1, cancellationToken).ConfigureAwait(false);
+                Assert.True(await Eventually.HoldsAsync(() => session.Lanes.Held == 0, cancellationToken), "a lane is held while the job waits for its put");
             }
 
             return await Inner.PutAsync(key, content, length, condition, cancellationToken).ConfigureAwait(false);

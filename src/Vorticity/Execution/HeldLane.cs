@@ -13,19 +13,17 @@ namespace Vorticity.Execution;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Only the flow that holds it gives it back and takes it again, in its own order. A job's flow takes it again in its turn
-/// (<see cref="WhileAsync{T}(ValueTask{T})"/>), holding none while it waits, which is what a work that holds no lane may do
-/// (<see cref="LaneBudget.EnterAsync"/>), and a lane given back goes to the works that wait for one before any work takes a
-/// free one: the flow is served by the next lane anyone gives back, a unit's end, a worker's, another flow waiting on its
-/// store, even while its slices merged ahead hold theirs waiting for it.
+/// Only the flow that holds it gives it back and takes it again, in its own order. It may hold a gate or a table as it waits,
+/// which another flow with a lane waits for: it takes its lane again at once, past the count if it must (<see cref="Leave"/>,
+/// <see cref="Retake"/>), and gives the lane up where it holds nothing of the kind, between two batches or two runs of a
+/// merge (<see cref="StandAsideAsync"/>).
 /// </para>
 /// <para>
-/// A question's flow may hold a gate or a table as it waits, which another flow with a lane waits for: it takes its lane
-/// again at once, past the count if it must (<see cref="Leave"/>, <see cref="Retake"/>), and gives the lane up where it holds
-/// nothing of the kind, between two batches (<see cref="StandAsideAsync"/>).
+/// A wait for a flow that takes a lane itself, the reader of a channel, a slice merged ahead, must give the lane back: held
+/// meanwhile, it may be the one that flow waits for. Any other wait that does not leaves a core idle, and no more.
 /// </para>
 /// <para>
-/// A question's flow finds its lane by <see cref="Current"/>, which its awaits carry: a piece of its work made far below what
+/// A flow finds its lane by <see cref="Current"/>, which its awaits carry: a piece of its work made far below what
 /// took the lane, a part read back from the scratch, gives it back as it waits. What starts beside the flow has a lane of its
 /// own, or none, and never its owner's.
 /// </para>
@@ -139,9 +137,6 @@ internal sealed class HeldLane
     /// <summary><see cref="While(Task)"/>, for a wait that is <paramref name="done"/> or not.</summary>
     internal static Wait While(bool done) => new Wait(done ? null : Current);
 
-    /// <summary>The waits for the store to take what the flow wrote that the lane was given back for (<see cref="WhileAsync{T}(ValueTask{T})"/>), which were not done when the flow came to them.</summary>
-    internal int GivenBack { get; private set; }
-
     /// <summary>Gives the lane back for good, or until the caller's next step: the flow, or its step, ends.</summary>
     internal void Exit()
     {
@@ -212,21 +207,6 @@ internal sealed class HeldLane
     internal static ValueTask GiveWayAsync(CancellationToken cancellationToken) =>
         Current is { MustStandAside: true } lane ? lane.StandAsideAsync(cancellationToken) : ValueTask.CompletedTask;
 
-    /// <summary>
-    /// Awaits <paramref name="wait"/>: at once when it is done, and otherwise with the lane given back meanwhile and taken
-    /// again after, whatever became of the wait.
-    /// </summary>
-    internal ValueTask<T> WhileAsync<T>(ValueTask<T> wait) => wait.IsCompleted ? wait : GiveBackAsync(wait);
-
-    /// <inheritdoc cref="WhileAsync{T}(ValueTask{T})"/>
-    internal ValueTask WhileAsync(ValueTask wait) => wait.IsCompleted ? wait : GiveBackAsync(wait);
-
-    /// <summary>
-    /// As <see cref="WhileAsync{T}(ValueTask{T})"/>, for a step of the flow that mostly waits without writing what the flow
-    /// made, its inputs' opens or its commit: not counted in <see cref="GivenBack"/>.
-    /// </summary>
-    internal ValueTask<T> AsideAsync<T>(ValueTask<T> step) => step.IsCompleted ? step : GiveBackAsync(step, counted: false);
-
     [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder))]
     private async ValueTask AsideForAsync(ValueTask wait)
     {
@@ -254,37 +234,6 @@ internal sealed class HeldLane
             Retake();
         }
     }
-
-    private async ValueTask<T> GiveBackAsync<T>(ValueTask<T> wait, bool counted = true)
-    {
-        GivenBack += counted ? 1 : 0;
-        Exit();
-        try
-        {
-            return await wait.ConfigureAwait(false);
-        }
-        finally
-        {
-            await AgainAsync().ConfigureAwait(false);
-        }
-    }
-
-    private async ValueTask GiveBackAsync(ValueTask wait)
-    {
-        GivenBack++;
-        Exit();
-        try
-        {
-            await wait.ConfigureAwait(false);
-        }
-        finally
-        {
-            await AgainAsync().ConfigureAwait(false);
-        }
-    }
-
-    /// <summary>The lane taken again in its turn, whatever was cancelled meanwhile.</summary>
-    private ValueTask AgainAsync() => EnterAsync(CancellationToken.None);
 
     private void Took(long entered)
     {

@@ -83,6 +83,9 @@ public sealed class ParquetFileWriter : IAsyncDisposable
     /// <summary>The threads the columns stage their rows and close their pages on, the writing one included.</summary>
     private readonly int _lanes;
 
+    // The lane of the session's each of the caller's calls computes on, past the copy of its rows into the builder.
+    private readonly HeldCalls _calls;
+
     /// <summary>The loops that run the writer's pages and pieces beside its caller, ended as it is disposed; none on one lane.</summary>
     private Execution.LaneCrew? _crew;
     private Execution.CrewPiece? _fan;
@@ -150,6 +153,7 @@ public sealed class ParquetFileWriter : IAsyncDisposable
         _filePipe = filePipe;
         _callerPipe = callerPipe;
         _lanes = session.DegreeOf(options.DegreeOfParallelism);
+        _calls = new HeldCalls(session.Lanes);
 
         _columns = new ColumnChunkWriter[map.Columns.Length];
 
@@ -377,7 +381,7 @@ public sealed class ParquetFileWriter : IAsyncDisposable
         BatchIntake.RequireFits(batch.DType, _dtype, "The batch");
         if (batch.SelectionWords.IsEmpty)
         {
-            return IngestAsync(batch.Arena, batch.RootIndex, cancellationToken);
+            return OnLaneAsync(batch.Arena, batch.RootIndex, cancellationToken, cancellationToken);
         }
 
         CanonicalArena scratch = _scratch ??= new CanonicalArena(64, Account);
@@ -399,9 +403,15 @@ public sealed class ParquetFileWriter : IAsyncDisposable
     /// </summary>
     /// <param name="cancellationToken">Cancels the writes.</param>
     /// <returns>A task that completes when the sink has accepted the row group.</returns>
-    public async ValueTask FlushAsync(CancellationToken cancellationToken = default)
+    public ValueTask FlushAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfDone();
+        return _calls.RunAsync(
+            static call => call.Writer.FlushStepAsync(call.Cancellation), (Writer: this, Cancellation: cancellationToken), cancellationToken);
+    }
+
+    private async ValueTask FlushStepAsync(CancellationToken cancellationToken)
+    {
         _broken = true;
         await CloseRowGroupAsync(partial: false, cancellationToken).ConfigureAwait(false);
         _broken = false;
@@ -418,6 +428,13 @@ public sealed class ParquetFileWriter : IAsyncDisposable
     public async ValueTask<ParquetWriteReport> CompleteAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfDone();
+        await _calls.RunAsync(
+            static call => call.Writer.CompleteStepAsync(call.Cancellation), (Writer: this, Cancellation: cancellationToken), cancellationToken).ConfigureAwait(false);
+        return new ParquetWriteReport(_rowCount, _rowGroups.Count, _sink.Position);
+    }
+
+    private async ValueTask CompleteStepAsync(CancellationToken cancellationToken)
+    {
         if (_root is { } builder && builder.Rows > builder.Committed)
         {
             await AcceptAsync(cancellationToken).ConfigureAwait(false);
@@ -428,18 +445,15 @@ public sealed class ParquetFileWriter : IAsyncDisposable
         await StartAsync(cancellationToken).ConfigureAwait(false);
         await WriteTailAsync(cancellationToken).ConfigureAwait(false);
         _finished = true;
-        long bytes = _sink.Position;
         Release();
         if (_filePipe is { } file)
         {
-            await file.CompleteAsync().ConfigureAwait(false);
+            await Execution.HeldLane.AwaitAsync(file.CompleteAsync()).ConfigureAwait(false);
         }
         else if (_callerPipe is { } pipe)
         {
-            await pipe.CompleteAsync().ConfigureAwait(false);
+            await Execution.HeldLane.AwaitAsync(pipe.CompleteAsync()).ConfigureAwait(false);
         }
-
-        return new ParquetWriteReport(_rowCount, _rowGroups.Count, bytes);
     }
 
     /// <summary>
@@ -753,7 +767,8 @@ public sealed class ParquetFileWriter : IAsyncDisposable
         CanonicalArena arena = _arena ??= new CanonicalArena(64, Account);
         try
         {
-            await IngestAsync(arena, root.BuildRoot(arena, root.Committed), cancellationToken).ConfigureAwait(false);
+            // The rows are taken: the wait for a lane is not cancelled.
+            await OnLaneAsync(arena, root.BuildRoot(arena, root.Committed), CancellationToken.None, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -767,13 +782,20 @@ public sealed class ParquetFileWriter : IAsyncDisposable
     {
         try
         {
-            await IngestAsync(scratch, root, cancellationToken).ConfigureAwait(false);
+            await OnLaneAsync(scratch, root, cancellationToken, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
             scratch.Reset();
         }
     }
+
+    /// <summary><see cref="IngestAsync"/> on a lane of the session's, whose wait <paramref name="waiting"/> cancels.</summary>
+    private ValueTask OnLaneAsync(CanonicalArena arena, int root, CancellationToken waiting, CancellationToken cancellationToken) =>
+        _calls.RunAsync(
+            static call => call.Writer.IngestAsync(call.Arena, call.Root, call.Cancellation),
+            (Writer: this, Arena: arena, Root: root, Cancellation: cancellationToken),
+            waiting);
 
     /// <summary>
     /// Stages the rows of <paramref name="root"/>, a struct of the file's columns or the one column of
@@ -890,7 +912,7 @@ public sealed class ParquetFileWriter : IAsyncDisposable
 
         // The chunks were lent where they lie: over a file, this flush writes them in one gathered write,
         // and only then do the columns take their buffers back.
-        await _sink.FlushAsync(cancellationToken).ConfigureAwait(false);
+        await Execution.HeldLane.AwaitAsync(_sink.FlushAsync(cancellationToken)).ConfigureAwait(false);
         foreach (ColumnChunkWriter column in _columns)
         {
             column.Reset();
@@ -922,8 +944,8 @@ public sealed class ParquetFileWriter : IAsyncDisposable
     {
         using BlockBytes tail = new();
         WriteTail(tail, _sink.Position);
-        await _sink.WriteAsync(tail.Written, cancellationToken).ConfigureAwait(false);
-        await _sink.FlushAsync(cancellationToken).ConfigureAwait(false);
+        await Execution.HeldLane.AwaitAsync(_sink.WriteAsync(tail.Written, cancellationToken)).ConfigureAwait(false);
+        await Execution.HeldLane.AwaitAsync(_sink.FlushAsync(cancellationToken)).ConfigureAwait(false);
     }
 
     /// <summary>

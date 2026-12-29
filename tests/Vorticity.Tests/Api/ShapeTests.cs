@@ -98,7 +98,6 @@ public sealed class ShapeTests
         (TestDelay, "tests/Vorticity.Tests/Dataset/DatasetCompactionLoopTests.cs", 3),
         (TestDelay, "tests/Vorticity.Tests/Dataset/DatasetJobBudgetTests.cs", 1),
         (TestDelay, "tests/Vorticity.Tests/Dataset/ObjectSegmentSourceFailureTests.cs", 1),
-        (TestDelay, "tests/Vorticity.Tests/Execution/HeldLaneTests.cs", 1),
         (TestDelay, "tests/Vorticity.Tests/Execution/LaneCrewTests.cs", 1),
         (TestDelay, "tests/Vorticity.Tests/Scan/DegreeOfParallelismTests.cs", 1),
         (TestDelay, "tests/Vorticity.Tests/Writing/HashedBucketsTests.cs", 1),
@@ -106,7 +105,6 @@ public sealed class ShapeTests
         // A double whose latency or work is the subject: a slow consumer, a slow put, a slow connection, a service that
         // answers late, a read held open so that lanes overlap.
         (TestDelay, "tests/Vorticity.Tests/Aggregation/DistinctCoreTests.cs", 1),
-        (TestDelay, "tests/Vorticity.Tests/Dataset/DatasetCompactionLanesTests.cs", 1),
         (TestDelay, "tests/Vorticity.Tests/Dataset/InFlightStore.cs", 1),
         (TestDelay, "tests/Vorticity.Tests/Dataset/DatasetVacuumTests.cs", 1),
         (TestDelay, "tests/Vorticity.Tests/Dataset/StoreLatency.cs", 1),
