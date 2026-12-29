@@ -18,7 +18,7 @@ namespace Vorticity.Execution;
 /// decoded ahead of its consumer, a job's own flow, each runs only on a lane <see cref="TryEnter"/> grants, and a piece of a
 /// thread that holds one runs on it. What holds a lane never waits for another, which a holder that waits for the waiter
 /// would never give back: it takes one that is free now, or does the work on its own. Only what holds none, a job about
-/// to start, waits for one (<see cref="EnterAsync"/>), and the loops give theirs to it at their claim's end.
+/// to start, a caller's step, waits for one (<see cref="EnterAsync"/>), and the loops give theirs to it at their claim's end.
 /// </para>
 /// <para>
 /// A lane is a count, not a thread: whichever thread holds it computes on it, a thread of the pool, or a caller's. A lane
@@ -100,7 +100,10 @@ internal sealed class LaneBudget
     /// <summary>The lanes held now.</summary>
     internal int Held => Volatile.Read(ref _taken.Held);
 
-    /// <summary>The most lanes held at once since the budget was made, or since <see cref="ResetPeak"/>, which never passes <see cref="Lanes"/>.</summary>
+    /// <summary>
+    /// The most lanes held at once since the budget was made, or since <see cref="ResetPeak"/>: <see cref="Lanes"/> at most, but
+    /// for those taken again after a wait (<see cref="Retake"/>).
+    /// </summary>
     internal int PeakHeld => Volatile.Read(ref _read.Peak);
 
     /// <summary>The works that hold no lane and wait for one (<see cref="EnterAsync"/>): the crews' loops give theirs at a claim's end.</summary>
@@ -184,8 +187,9 @@ internal sealed class LaneBudget
             Interlocked.Add(ref _counts.HeldTicks, Stopwatch.GetTimestamp() - entered);
         }
 
-        // Handed over held to the work that waits first, if one does.
-        if (Volatile.Read(ref _read.Waiting) > 0 && HandOver())
+        // Handed over held to the work that waits first, if one does, unless a flow back from a wait took one past the count
+        // (Retake), which this one makes up for.
+        if (Volatile.Read(ref _read.Waiting) > 0 && !Crowded && HandOver())
         {
             return;
         }
@@ -203,6 +207,25 @@ internal sealed class LaneBudget
             CallWanting();
         }
     }
+
+    /// <summary>
+    /// Takes a lane whether one is free or not, for a flow that gave its own back for a wait inside its work and goes on:
+    /// it may hold a gate or a table another work waits for, so it never waits here itself. The lanes held may pass
+    /// <see cref="Lanes"/> then, until a flow comes to a point where it holds nothing of the kind and stands aside
+    /// (<see cref="HeldLane.StandAsideAsync"/>).
+    /// </summary>
+    /// <remarks>
+    /// Had it waited its turn, one lane was enough to stop two questions for good: a flow back from a read of the scratch, a
+    /// merge's gate in hand, waited for the lane held by the one that waited for that gate.
+    /// </remarks>
+    internal long Retake()
+    {
+        NotePeak(Interlocked.Increment(ref _taken.Held));
+        return Entered();
+    }
+
+    /// <summary>Whether more lanes are held than there are, by flows back from a wait (<see cref="Retake"/>).</summary>
+    internal bool Crowded => Held > Lanes;
 
     /// <summary>
     /// Puts <paramref name="crew"/>, whose work waits while no lane is free, among those the next lanes given back call, once:

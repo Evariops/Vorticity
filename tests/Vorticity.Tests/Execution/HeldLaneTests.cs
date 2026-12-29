@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Execution;
@@ -49,5 +50,109 @@ public sealed class HeldLaneTests
         Assert.Equal(1, budget.Held);
         Assert.Equal(0, held.GivenBack);
         held.Exit();
+    }
+
+    /// <summary>
+    /// A flow back from a wait inside its work goes on at once, past the count when its lane went to another meanwhile: the
+    /// next lane given back makes up for it, and goes to no work that waits.
+    /// </summary>
+    [Fact]
+    public async Task AFlowBackFromAWaitGoesOnPastTheCountWhichTheNextLaneGivenBackMakesUpFor()
+    {
+        LaneBudget budget = new LaneBudget(1);
+        HeldLane held = new HeldLane(budget, await budget.EnterAsync(Ct));
+        held.Leave();
+        held.Leave();
+        Assert.Equal(0, budget.Held);
+        Assert.True(budget.TryEnter(out long other));
+
+        held.Retake();
+        held.Retake();
+        Assert.Equal(2, budget.Held);
+        Assert.True(budget.Crowded);
+        Assert.True(held.MustStandAside);
+
+        Task<long> waiting = budget.EnterAsync(Ct).AsTask();
+        budget.Exit(other);
+        Assert.False(waiting.IsCompleted);
+        Assert.Equal(1, budget.Held);
+        Assert.False(budget.Crowded);
+
+        held.Exit();
+        budget.Exit(await waiting.WaitAsync(TimeSpan.FromSeconds(30), Ct));
+        Assert.Equal(0, budget.Held);
+    }
+
+    /// <summary>A flow that had its slice stands aside for the work that waits, and goes on once that work gives the lane back.</summary>
+    [Fact]
+    public async Task AFlowThatHadItsSliceLetsTheWorkThatWaitsGoFirst()
+    {
+        LaneBudget budget = new LaneBudget(1);
+        HeldLane held = new HeldLane(budget, await budget.EnterAsync(Ct));
+        Task<long> waiting = budget.EnterAsync(Ct).AsTask();
+        SpinWait.SpinUntil(() => held.MustStandAside);
+
+        ValueTask aside = held.StandAsideAsync(Ct);
+        long entered = await waiting.WaitAsync(TimeSpan.FromSeconds(30), Ct);
+        Assert.False(aside.IsCompleted);
+        budget.Exit(entered);
+        await aside.AsTask().WaitAsync(TimeSpan.FromSeconds(30), Ct);
+        Assert.Equal(1, budget.Held);
+        held.Exit();
+        Assert.Equal(0, budget.Held);
+    }
+
+    /// <summary>A flow cancelled as it stands aside holds no lane, and gives none back twice as it ends.</summary>
+    [Fact]
+    public async Task AFlowCancelledAsItStandsAsideHoldsNoLane()
+    {
+        LaneBudget budget = new LaneBudget(1);
+        using CancellationTokenSource cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        HeldLane held = new HeldLane(budget, await budget.EnterAsync(Ct));
+        Task<long> first = budget.EnterAsync(Ct).AsTask();
+        Task aside = held.StandAsideAsync(cancel.Token).AsTask();
+        long entered = await first.WaitAsync(TimeSpan.FromSeconds(30), Ct);
+        await cancel.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => aside);
+        held.Exit();
+        Assert.Equal(1, budget.Held);
+        budget.Exit(entered);
+        Assert.Equal(0, budget.Held);
+    }
+
+    /// <summary>
+    /// Sixteen flows on three lanes wait, go on past the count and stand aside, two thousand times each: every one ends, and
+    /// every lane comes back.
+    /// </summary>
+    [Fact]
+    public async Task ManyFlowsThatWaitAndStandAsideLoseNoLane()
+    {
+        LaneBudget budget = new LaneBudget(3);
+        Task[] flows = [.. Enumerable.Range(0, 16).Select(_ => Task.Run(
+            async () =>
+            {
+                HeldLane held = new HeldLane(budget, await budget.EnterAsync(Ct));
+                try
+                {
+                    for (int i = 0; i < 2_000; i++)
+                    {
+                        held.Leave();
+                        await Task.Yield();
+                        held.Retake();
+                        if (held.MustStandAside)
+                        {
+                            await held.StandAsideAsync(Ct);
+                        }
+                    }
+                }
+                finally
+                {
+                    held.Exit();
+                }
+            },
+            Ct))];
+        await Task.WhenAll(flows).WaitAsync(TimeSpan.FromSeconds(60), Ct);
+        Assert.Equal(0, budget.Waiting);
+        Assert.Equal(0, budget.Held);
     }
 }
