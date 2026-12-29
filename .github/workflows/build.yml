@@ -324,8 +324,13 @@ jobs:
           PROJECTS: ${{ matrix.projects }}
           FILTERS: ${{ matrix.filters }}
           VORTICITY_PARQUET_DATA: ${{ runner.temp }}/parquet-testing
+          # A test stuck for ten minutes ends its process (tests/Vorticity.Tests/StuckTests.cs), whose heap says what it waits for.
+          DOTNET_DbgEnableMiniDump: 1
+          DOTNET_DbgMiniDumpType: 2
+          DOTNET_DbgMiniDumpName: ${{ runner.temp }}/reports/stuck-%p.dmp
         run: |
           set -f
+          mkdir -p "$RUNNER_TEMP/reports"
           status=0
           for project in $PROJECTS; do
             # shellcheck disable=SC2086
@@ -347,7 +352,12 @@ jobs:
           RUNTIME: ${{ matrix.runtime }}
           PROCESSES: ${{ matrix.processes }}
           VORTICITY_PARQUET_DATA: ${{ runner.temp }}/parquet-testing
-        run: bash tests/process32.sh "$RUNTIME" "$PROCESSES" --report-xunit-xml --results-directory "$RUNNER_TEMP/reports"
+          DOTNET_DbgEnableMiniDump: 1
+          DOTNET_DbgMiniDumpType: 2
+          DOTNET_DbgMiniDumpName: ${{ runner.temp }}/reports/stuck-%p.dmp
+        run: |
+          mkdir -p "$RUNNER_TEMP/reports"
+          bash tests/process32.sh "$RUNTIME" "$PROCESSES" --report-xunit-xml --results-directory "$RUNNER_TEMP/reports"
 
       - name: Test the scalar fallbacks
         if: ${{ matrix.scalar-pass }}
@@ -374,8 +384,8 @@ jobs:
           python=$(command -v python3 || command -v python)
           "$python" tests/skips-check.py "$RUNNER_TEMP/reports" tests/skips-allowed.txt
 
-      # Where the time goes, test by test, kept a fortnight: what the next split of the runners is
-      # decided on. Of a job cut short by its time too, which is where it is worth the most.
+      # Where the time goes, test by test, and the dump of a process a stuck test ended, kept a fortnight: what the next
+      # split of the runners is decided on. Of a job cut short by its time too, which is where it is worth the most.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() }}
         with:
