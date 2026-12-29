@@ -578,19 +578,7 @@ internal sealed class QueryMemory : IDisposable
     /// </summary>
     internal bool CanGrow(long bytes) => _budget.CanReserve(bytes, Held, yields: true);
 
-    /// <summary>Reserves and measures <paramref name="bytes"/> the result holds until it is delivered, for <paramref name="what"/>; past the budget, the query fails.</summary>
-    /// <exception cref="VortexMemoryException">The query's budget does not grant them.</exception>
-    internal void Hold(long bytes, string what)
-    {
-        if (!TryGrowNeeded(bytes))
-        {
-            throw Exceeded(what, -1, bytes);
-        }
-
-        Measure(bytes);
-    }
-
-    /// <summary><see cref="Hold"/> for the little that work goes on with to its end beside what it holds: past the budget rather than fail (<see cref="Count"/>).</summary>
+    /// <summary>Reserves and measures the little that work goes on with to its end beside what it holds: past the budget rather than fail (<see cref="Count"/>).</summary>
     internal void HoldOn(long bytes)
     {
         if (!TryGrowNeeded(bytes) && !TryForce(bytes))
@@ -619,7 +607,25 @@ internal sealed class QueryMemory : IDisposable
         }
     }
 
-    /// <summary>Gives back <paramref name="bytes"/> <see cref="Hold"/> took for scratch the query let go: in the heap until a collection takes it.</summary>
+    /// <summary>
+    /// Reserves and measures <paramref name="bytes"/> the question holds to its end, for <paramref name="what"/>, which has no
+    /// form on the scratch: in turn when the others leave no room for them, and refused once the question would hold by itself
+    /// more than its host gave it.
+    /// </summary>
+    /// <exception cref="VortexMemoryException">The question does not fit its budget, or the process cannot hold the bytes.</exception>
+    internal async ValueTask HoldInTurnAsync(long bytes, string what, CancellationToken cancellationToken)
+    {
+        using MemoryStep step = Step();
+        if (!_budget.Fits(Held + bytes) || !await step.HoldAsync(bytes, cancellationToken).ConfigureAwait(false))
+        {
+            throw Exceeded(what, -1, bytes);
+        }
+
+        step.Keep();
+        Measure(bytes);
+    }
+
+    /// <summary>Gives back <paramref name="bytes"/> <see cref="HoldOn"/> took for scratch the query let go: in the heap until a collection takes it.</summary>
     internal void LetGo(long bytes)
     {
         Shrink(bytes);

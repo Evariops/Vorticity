@@ -1917,7 +1917,7 @@ internal sealed class ScanBuilder
                     heldKeys += kept[c].HeldKeys + others[c].HeldKeys + counts[c].Count;
                 }
 
-                held = PathQuestions.Hold(question, heldKeys, held);
+                held = await PathQuestions.HoldAsync(question, heldKeys, held, cancellationToken).ConfigureAwait(false);
             }
 
             for (int c = 0; c < counts.Length; c++)

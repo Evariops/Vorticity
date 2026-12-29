@@ -2146,8 +2146,12 @@ internal sealed class AggregationPartition
 
         if (!await step.HoldAsync(Math.Max(1, most), cancellationToken).ConfigureAwait(false))
         {
-            // Nothing else goes on, and it holds nothing it can write aside: the process does not hold its groups.
-            throw Memory!.Exceeded("group by", Keys?.Count ?? 1, most);
+            // Nothing else goes on, and it holds nothing it can write aside: the process does not hold its groups. The first
+            // groups of an order, which are no more than a top keeps (KeyTop.MostKept), go to their end all the same.
+            if (Top is null)
+            {
+                throw Memory!.Exceeded("group by", Keys?.Count ?? 1, most);
+            }
         }
 
         _arrays!.Relieved();
@@ -5298,6 +5302,10 @@ internal static class AggregationEngine
         memory.Measure(laneBytes);
     }
 
+    /// <summary>As many of <paramref name="lanes"/> lanes that read nothing ahead as the budget has the room for now, their working memory reserved and measured; false, nothing reserved, when it has none for one.</summary>
+    internal static bool TryAdmit(QueryMemory memory, ref int lanes, int batchRows) =>
+        TryAdmit(memory, ref lanes, batchRows, spilledRow: 0, splitBytes: 0, roundTrips: false, out _, out _);
+
     /// <summary>
     /// The admission <see cref="Admit(QueryMemory, int, int, int, long, bool, out int)"/> makes: the lanes and their splits
     /// ahead reserved and measured, true; false, nothing reserved, when the budget does not grant one lane with no split
@@ -5399,7 +5407,7 @@ internal static class AggregationEngine
     internal static void Dismiss(QueryMemory memory, int lanes, int batchRows) => memory.LetGo(lanes * Working(batchRows));
 
     /// <summary>The working memory a lane is admitted with, its batches of <paramref name="batchRows"/> rows, or the scan's.</summary>
-    private static long Working(int batchRows) => batchRows > 0 ? Math.Clamp(batchRows * RowBytes, LeastLaneBytes, LaneBytes) : LaneBytes;
+    internal static long Working(int batchRows) => batchRows > 0 ? Math.Clamp(batchRows * RowBytes, LeastLaneBytes, LaneBytes) : LaneBytes;
 
     /// <summary>
     /// The bytes a row of a lane's batch may come to hold under the core, its budget short: its scratch,

@@ -199,12 +199,13 @@ internal static class GrowthReads
             plan.Filters.FilterOf[aggregate], anchors, owners, source, spec, metrics,
 
             // A lane reads its ranges in order: a key's first point is told by the row it lies at.
-            AggregationEngine.PassSpec(spec, columns, plan, source.Schema) with { Answering = null, Options = spec.Options with { DegreeOfParallelism = 1 } });
+            Under(memory, AggregationEngine.PassSpec(spec, columns, plan, source.Schema) with { Answering = null, Options = spec.Options with { DegreeOfParallelism = 1 } }));
 
         // The ranges side by side, a stretch of them a lane, each lane with a table of keys of its own: a key's first point
         // in a range names its group whatever the other ranges hold.
         int degree = spec.Options.DegreeOfParallelism > 0 ? spec.Options.DegreeOfParallelism : source.Session.Options.MaxDegreeOfParallelism;
-        int lanes = Math.Clamp(degree, 1, ranges.Count);
+        using Rereading rereading = await Rereading.BeginAsync(memory, Math.Clamp(degree, 1, ranges.Count), spec.Options.BatchRows, cancellationToken).ConfigureAwait(false);
+        int lanes = rereading.Lanes;
         long total = 0;
         foreach (RowRange range in ranges)
         {
@@ -275,6 +276,9 @@ internal static class GrowthReads
             }
         }
     }
+
+    /// <summary><paramref name="spec"/>, its blocks counted with the question's.</summary>
+    private static ScanSpec Under(QueryMemory? memory, ScanSpec spec) => memory is null ? spec : spec.Under(memory);
 
     /// <summary>What every lane of a read again shares: the columns, the runs' first rows and the groups they name, the scan.</summary>
     private sealed record Reading(

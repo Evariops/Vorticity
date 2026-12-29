@@ -256,12 +256,11 @@ public sealed partial class QueryMemoryTests
 
         // A step without one is granted, to the last byte of the part and no further.
         Block<byte> block = Blocks.Rent<byte>(small, MiB, "test");
-        small.Hold(MiB, "test");
+        Assert.True(small.TryGrowNeeded(MiB));
         Assert.True(small.TryGrowNeeded(2 * MiB));
         Assert.Equal(4 * MiB, small.Held);
         Assert.Equal(74 * MiB, budget.ReservedBytes);
         Assert.False(small.TryGrowNeeded(1));
-        Assert.Throws<VortexMemoryException>(() => small.Hold(1, "test"));
         Assert.Throws<VortexMemoryException>(() => Blocks.Rent<byte>(small, MiB, "test"));
 
         // The big one holds more than its part: nothing more past the ceiling.

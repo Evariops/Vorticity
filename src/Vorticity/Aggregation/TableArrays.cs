@@ -615,7 +615,7 @@ internal sealed class TableArrays
         long kept = Exact ? 0 : Ahead;
         if (!_keepsAhead && _credit > 2 * kept)
         {
-            memory.Shrink(_credit - kept);
+            GiveBack(memory, _credit - kept);
             _credit = kept;
         }
     }
@@ -625,8 +625,21 @@ internal sealed class TableArrays
     {
         if (_memory is { } memory && bytes > 0)
         {
-            memory.Shrink(bytes);
+            GiveBack(memory, bytes);
             memory.Measure(-bytes);
+        }
+    }
+
+    /// <summary>Gives back <paramref name="bytes"/> of blocks let go, to the step whose tables the account counts first (<see cref="MemoryStep.GiveBack"/>).</summary>
+    private void GiveBack(QueryMemory memory, long bytes)
+    {
+        if (Step is { } step)
+        {
+            step.GiveBack(bytes);
+        }
+        else
+        {
+            memory.Shrink(bytes);
         }
     }
 
