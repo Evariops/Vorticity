@@ -381,6 +381,7 @@ public sealed partial class GroupCoreTests
                 },
                 batchRows: 1_024);
             Assert.Equal(reference, ByKey(await ListAsync(slowed.As<KeyStats>())));
+            held.QueryEnded();
             Assert.True(held.Reached, $"the lanes deposited {held.Deposited} entries past the held parts");
             Assert.True(slowed.Plan.LastRun?.Core?.Bursts > 0);
         }
@@ -425,6 +426,7 @@ public sealed partial class GroupCoreTests
                 await foreach (KeyStats _ in slowed.As<KeyStats>().ToRecordsAsync(cancel.Token))
                 {
                     // The lanes outran a holder slow to wake: the query is cancelled as its groups are read.
+                    held.QueryEnded();
                     cancel.Token.WaitHandle.WaitOne();
                     cancel.Token.ThrowIfCancellationRequested();
                 }
@@ -446,13 +448,19 @@ public sealed partial class GroupCoreTests
     /// Holds half the parts of a core from a thread of its own, from the core's making until the lanes deposited
     /// <paramref name="entries"/> entries past it, then runs <paramref name="whileHeld"/>, if any, and lets go.
     /// </summary>
+    /// <remarks>
+    /// The end of a query applies what waits on the stacks and takes no lock: lanes that finish before the holder looks leave
+    /// it nothing to see, all they deposited having gone past it. The test then says the query ended (<see cref="QueryEnded"/>),
+    /// where the holder waited its patience out and saw none: a Windows thread sleeps 15 ms, as long as the query may take.
+    /// </remarks>
     private sealed class PartsHeld(long entries, Action? whileHeld = null) : IDisposable
     {
         private readonly ManualResetEventSlim _taken = new ManualResetEventSlim(false);
         private Thread? _holder;
         private CorePart[] _parts = [];
+        private volatile bool _ended;
 
-        /// <summary>Whether the lanes deposited the entries past the held parts before the patience ran out.</summary>
+        /// <summary>Whether the lanes deposited past the held parts, the entries asked for or all of a query's, before the patience ran out.</summary>
         internal bool Reached { get; private set; }
 
         /// <summary>The entries on the parts' stacks when the holder let go.</summary>
@@ -472,9 +480,16 @@ public sealed partial class GroupCoreTests
             _taken.Wait();
         }
 
+        /// <summary>The query deposits nothing more: the holder lets go, if it had not, and is waited for.</summary>
+        internal void QueryEnded()
+        {
+            _ended = true;
+            _holder?.Join();
+        }
+
         public void Dispose()
         {
-            _holder?.Join();
+            QueryEnded();
             _taken.Dispose();
         }
 
@@ -490,7 +505,7 @@ public sealed partial class GroupCoreTests
             {
                 // The lanes run on other threads, and the parts' locks are this thread's to let go: it spins on their
                 // stacks, which only a deposit grows while they are held.
-                Reached = SpinWait.SpinUntil(() => Pending() >= entries, Eventually.Patience);
+                Reached = SpinWait.SpinUntil(() => Pending() >= entries || _ended, Eventually.Patience);
                 Deposited = Pending();
                 whileHeld?.Invoke();
             }
