@@ -1377,9 +1377,17 @@ end or not. A result ten times its budget sorts exactly, its peak within the bud
 the sort waits for it in [the line](#the-line) and builds again what it was building: the rows of a
 batch appended to a store of their own once those before them are written, a run from the rows
 gathered, a merged batch from the row each run stood on as the batch began. A run's writer counts its
-blocks in the query's memory, which draws them from what the query waited for. A window without
-an order over groups that spilled, or a filter after the order, needs every group at once, and fails
-saying so.
+blocks in the query's memory, which draws them from what the query waited for.
+
+The operators on groups run over spilled groups in the order they are written. Each part applies the
+filters that come first to its own groups. The rows of every part then go through what follows, one
+batch at a time: a window counts them across the batches, a filter reads the results it names from
+columns of the rows, and each order after the first sorts what the one before it left. A window with
+no order before it takes the groups as the parts come, and once it is full no other part is built.
+
+The first groups of an order are kept alone as the rows come, a few of them, and are not written to
+the scratch. When the budget has no room for more of them and they hold more than a sixteenth of it,
+the question starts again with every group, which go to the scratch, and its order sorts them there.
 
 #### Part by part
 

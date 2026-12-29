@@ -13,15 +13,17 @@ using Vorticity.Writing;
 namespace Vorticity.Aggregating;
 
 /// <summary>
-/// The rows of a result delivered in parts that need more than their own part: sorted under the query's order, and given the
-/// columns of the rows their groups chose, read from the source once for every part.
+/// The rows of a result delivered in parts that need more than their own part: through the query's windows and orders and the
+/// filters after them (<see cref="GroupSteps"/>), and given the columns of the rows their groups chose, read from the source
+/// once for every part.
 /// </summary>
 /// <remarks>
 /// A part holds a share of the groups by the hash of their keys, whose chosen rows lie anywhere in the source: fetched a part
 /// at a time, 256 parts decoded the whole of it 256 times. The parts are built without those columns, a row a group with the
 /// position it chose; the rows are sorted by that position, and their columns taken a batch at a time, in the order of the
-/// source. As many sorts as the result has choices, a first row and a last one for two, then the query's order when it has
-/// one: each under the memory, and on the scratch past it (<see cref="ExternalSort"/>).
+/// source. As many sorts as the result has choices, a first row and a last one for two, then one for each of the query's
+/// orders: each under the memory, and on the scratch past it (<see cref="ExternalSort"/>). With neither, the rows go through
+/// as their parts come.
 /// </remarks>
 internal sealed class PartRows : IAsyncDisposable
 {
@@ -30,60 +32,125 @@ internal sealed class PartRows : IAsyncDisposable
     private readonly ScanSpec _spec;
     private readonly int _batchRows;
 
-    // The rows' columns once every one is read: the order's results, the key's components that break their ties, the
-    // result's own; the name of each, its type, and the choice it is a column of, -1 for one its part gives.
-    private readonly GroupOrder? _order;
+    // The rows' columns once every one is read: those of the operators, the results of each order, the key's components that
+    // break their ties and what the filters read, then the result's own; the name of each, its type, and the choice it is a
+    // column of, -1 for one its part gives.
+    private readonly GroupSteps _steps;
+    private readonly ResultFieldExpr[] _filtered;
+    private readonly int[] _orders;
+    private readonly int _hidden;
     private readonly ResultColumn[] _columns;
     private readonly string[] _names;
     private readonly int[] _choices;
-    private readonly int _delivered;
 
     // The choices read late, those of the plan when its chosen rows are, none otherwise.
     private readonly int _late;
 
-    // The sort that gathers rows, which writes them when the query waits for memory; and what a stage left to let go.
-    private ExternalSort _gathering;
+    // The sort that gathers rows, which writes them when the query waits for memory; and what the rows given come through.
+    private ExternalSort? _gathering;
     private readonly List<IAsyncDisposable> _stages = [];
 
     /// <param name="query">The query the parts are of.</param>
-    /// <param name="order">The order of its rows; null for none.</param>
+    /// <param name="steps">Its operators.</param>
     /// <param name="spec">The pass's scan, whose source the chosen rows are read from.</param>
     /// <param name="memory">What the rows are held under; null for none.</param>
     /// <param name="batchRows">The rows of a batch at most.</param>
-    internal PartRows(AggregationQuery query, GroupOrder? order, ScanSpec spec, QueryMemory? memory, int batchRows)
+    internal PartRows(AggregationQuery query, GroupSteps steps, ScanSpec spec, QueryMemory? memory, int batchRows)
     {
         _query = query;
-        _order = order;
+        _steps = steps;
         _spec = spec;
         _memory = memory;
         _batchRows = batchRows;
         _late = ReadsLate(query) ? query.Plan.ChosenRows.Length : 0;
-        _columns = Columns();
-        _names = new string[_columns.Length];
-        _choices = new int[_columns.Length];
-        int orders = order?.Keys.Length ?? 0;
-        int ties = order is null ? 0 : query.Keys.Length;
-        _delivered = orders + ties;
-        for (int c = 0; c < _columns.Length; c++)
+
+        // The fields the filters past the parts read, once each, by the name their predicates know them by.
+        Dictionary<string, ResultFieldExpr> filtered = [];
+        foreach (GroupOperator[] run in steps.Runs)
         {
-            _names[c] = c < orders ? $"$order{c}" : c < _delivered ? $"$tie{c - orders}" : _columns[c].Name;
-            object? result = c < orders ? order!.Keys[c].Field.Result : c < _delivered ? null : query.Nodes[c - _delivered];
-            _choices[c] = _late > 0 && result is IChosenColumn chosen ? ChoiceOf(chosen) : -1;
+            foreach (GroupOperator op in run)
+            {
+                foreach (ResultFieldExpr field in op is GroupFilter filter ? filter.Fields : [])
+                {
+                    _ = filtered.TryAdd(field.Path, field);
+                }
+            }
         }
 
-        _gathering = Sort(0);
+        _filtered = [.. filtered.Values];
+        List<string> names = [];
+        List<object?> results = [];
+        _orders = new int[steps.Orders.Length];
+        for (int o = 0; o < _orders.Length; o++)
+        {
+            _orders[o] = names.Count;
+            foreach (OrderKey key in steps.Orders[o].Keys)
+            {
+                names.Add($"$order{names.Count}");
+                results.Add(key.Field.Result);
+            }
+        }
+
+        Ties = names.Count;
+        for (int k = 0; _orders.Length > 0 && k < query.Keys.Length; k++)
+        {
+            names.Add($"$tie{k}");
+            results.Add(null);
+        }
+
+        foreach (ResultFieldExpr field in _filtered)
+        {
+            names.Add(field.Path);
+            results.Add(field.Result);
+        }
+
+        _hidden = names.Count;
+        _columns = Columns();
+        for (int c = _hidden; c < _columns.Length; c++)
+        {
+            names.Add(_columns[c].Name);
+            results.Add(query.Nodes[c - _hidden]);
+        }
+
+        _names = [.. names];
+        _choices = [.. results.ConvertAll(result => _late > 0 && result is IChosenColumn chosen ? ChoiceOf(chosen) : -1)];
     }
 
-    /// <summary>Whether the chosen rows of <paramref name="query"/>'s parts are read once the parts are gathered: it has some, and no filter on its groups reads them.</summary>
-    internal static bool ReadsLate(AggregationQuery query) =>
-        query.Plan.Chosen.Length > 0
-        && !Array.Exists(query.Operators, static op => op is GroupFilter filter && Array.Exists(filter.Fields, static field => field.Result is IChosenColumn));
+    /// <summary>Where the key's components lie among the columns, after the results of the orders.</summary>
+    private int Ties { get; }
+
+    /// <summary>Whether the chosen rows of <paramref name="query"/>'s parts are read once the parts are gathered: it has some, and no filter the parts apply reads them.</summary>
+    internal static bool ReadsLate(AggregationQuery query)
+    {
+        if (query.Plan.Chosen.Length == 0)
+        {
+            return false;
+        }
+
+        foreach (GroupOperator op in query.Operators)
+        {
+            if (op is not GroupFilter filter)
+            {
+                break;
+            }
+
+            if (Array.Exists(filter.Fields, static field => field.Result is IChosenColumn))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 
     /// <summary>Whether the parts leave the chosen rows to be read here.</summary>
     internal bool Late => _late > 0;
 
-    /// <summary>Whether the order is known of the groups of a part alone, none of its results read late.</summary>
-    internal bool RanksInParts => _order is not null && Array.TrueForAll(_choices[..(_delivered - _query.Keys.Length)], static choice => choice < 0);
+    /// <summary>The groups of a part that can be among the result's, the first in the first order: every one unless the part ranks its own, none of the order's results read late.</summary>
+    internal long Reach => _orders.Length > 0 && Array.TrueForAll(_choices[.._steps.Orders[0].Keys.Length], static choice => choice < 0) ? _steps.Reach : long.MaxValue;
+
+    /// <summary>The rows given to the first order's sort.</summary>
+    internal long Sorted { get; private set; }
 
     /// <summary>The columns the parts are built in.</summary>
     internal VortexSchema PartSchema => SchemaOf(0);
@@ -109,48 +176,85 @@ internal sealed class PartRows : IAsyncDisposable
         return [.. columns];
     }
 
-    /// <summary>The rows of <paramref name="batch"/>, of <see cref="PartSchema"/>, gathered.</summary>
-    internal ValueTask AddAsync(RecordBatch batch, CancellationToken cancellationToken) => _gathering.AddAsync(batch, cancellationToken);
-
     /// <summary>The rows gathered so far written to the scratch, for a step of the query about to wait for memory.</summary>
-    internal ValueTask GiveWayAsync(CancellationToken cancellationToken) => Volatile.Read(ref _gathering).GiveWayAsync(cancellationToken);
+    internal ValueTask GiveWayAsync(CancellationToken cancellationToken) => Volatile.Read(ref _gathering)?.GiveWayAsync(cancellationToken) ?? default;
 
-    /// <summary>The rows gathered, every column read, in the query's order when it has one: a batch of the result's columns at a time.</summary>
-    internal async ValueTask<IAsyncEnumerator<RecordBatch>> RowsAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// The rows of the result, a batch of its columns at a time, from those of its parts, batches of <see cref="PartSchema"/>
+    /// this disposes: every column read, through the query's operators.
+    /// </summary>
+    internal async ValueTask<IAsyncEnumerator<RecordBatch>> RowsAsync(IAsyncEnumerator<RecordBatch> parts, CancellationToken cancellationToken)
     {
-        for (int stage = 0; ; stage++)
+        // Rows in no order go through the windows that come first before their chosen columns are read.
+        _stages.Add(parts);
+        int first = _late > 0 ? _steps.FirstWindows : _steps.Runs[0].Length;
+        bool drops = _hidden > 0;
+        IAsyncEnumerator<RecordBatch> rows = ThroughAsync(parts, _steps.Runs[0].AsSpan(0, first), drops && _late == 0 && _orders.Length == 0, cancellationToken);
+        for (int choice = 0; choice < _late; choice++)
         {
-            ExternalSort sort = _gathering;
-            IAsyncEnumerator<RecordBatch> rows = await sort.SortedAsync(cancellationToken).ConfigureAwait(false);
+            rows = await SortedAsync(PositionSort(choice), rows, cancellationToken).ConfigureAwait(false);
+            rows = new Taken(this, choice, rows, cancellationToken);
             _stages.Add(rows);
-            if (stage == _late)
-            {
-                return rows;
-            }
-
-            Taken taken = new Taken(this, stage, rows, cancellationToken);
-            _stages.Add(taken);
-            if (stage + 1 == _late && _order is null)
-            {
-                return taken;
-            }
-
-            // The rows it gives go to the next sort, and what this one held goes once it has given its last.
-            Volatile.Write(ref _gathering, Sort(stage + 1));
-            _stages.Add(sort);
-            while (await taken.MoveNextAsync().ConfigureAwait(false))
-            {
-                await _gathering.AddAsync(taken.Current, cancellationToken).ConfigureAwait(false);
-            }
-
-            await LetStagesGoAsync().ConfigureAwait(false);
         }
+
+        if (_late > 0)
+        {
+            rows = ThroughAsync(rows, _steps.Runs[0].AsSpan(first), drops && _orders.Length == 0, cancellationToken);
+        }
+
+        for (int o = 0; o < _orders.Length; o++)
+        {
+            // The last order delivers the result's columns alone, unless a filter reads others after it.
+            bool last = o == _orders.Length - 1;
+            bool filters = _steps.FiltersAfter(o);
+            rows = await SortedAsync(OrderSort(o, whole: !last || filters), rows, cancellationToken).ConfigureAwait(false);
+            rows = ThroughAsync(rows, _steps.Runs[o + 1], last && filters, cancellationToken);
+        }
+
+        return rows;
+    }
+
+    /// <summary>The rows through a run of filters and windows, the operators' columns left out when <paramref name="drops"/>.</summary>
+    private IAsyncEnumerator<RecordBatch> ThroughAsync(IAsyncEnumerator<RecordBatch> rows, ReadOnlySpan<GroupOperator> steps, bool drops, CancellationToken cancellationToken)
+    {
+        if (steps.IsEmpty && !drops)
+        {
+            return rows;
+        }
+
+        DType? delivered = drops ? VortexTypes.ToDType(_query.Schema, new DTypeArena()) : null;
+        SteppedRows stepped = new SteppedRows(rows, steps, _hidden, delivered, _memory, cancellationToken);
+        _stages.Add(stepped);
+        return stepped;
+    }
+
+    /// <summary>The rows sorted: read to their last by <paramref name="sort"/>, then what gave them let go.</summary>
+    private async ValueTask<IAsyncEnumerator<RecordBatch>> SortedAsync(ExternalSort sort, IAsyncEnumerator<RecordBatch> rows, CancellationToken cancellationToken)
+    {
+        Volatile.Write(ref _gathering, sort);
+        long sorted = 0;
+        while (await rows.MoveNextAsync().ConfigureAwait(false))
+        {
+            sorted += rows.Current.RowCount;
+            await sort.AddAsync(rows.Current, cancellationToken).ConfigureAwait(false);
+        }
+
+        await LetStagesGoAsync().ConfigureAwait(false);
+        Sorted = sorted;
+        _stages.Add(sort);
+        IAsyncEnumerator<RecordBatch> inOrder = await sort.SortedAsync(cancellationToken).ConfigureAwait(false);
+        _stages.Add(inOrder);
+        return inOrder;
     }
 
     public async ValueTask DisposeAsync()
     {
         await LetStagesGoAsync().ConfigureAwait(false);
-        await _gathering.DisposeAsync().ConfigureAwait(false);
+        if (_gathering is { } gathering)
+        {
+            await gathering.DisposeAsync().ConfigureAwait(false);
+        }
+
         foreach (ResultColumn column in _columns)
         {
             column.Release();
@@ -173,17 +277,22 @@ internal sealed class PartRows : IAsyncDisposable
     {
         ColumnShape[] keys = _query.Keys;
         List<ResultColumn> columns = [];
-        if (_order is { } order)
+        foreach (GroupOrder order in _steps.Orders)
         {
             foreach (OrderKey key in order.Keys)
             {
                 columns.Add(key.Field.Column(keys));
             }
+        }
 
-            for (int k = 0; k < keys.Length; k++)
-            {
-                columns.Add(new KeyResultColumn($"$tie{k}", keys[k].Type, k));
-            }
+        for (int k = 0; _orders.Length > 0 && k < keys.Length; k++)
+        {
+            columns.Add(new KeyResultColumn($"$tie{k}", keys[k].Type, k));
+        }
+
+        foreach (ResultFieldExpr field in _filtered)
+        {
+            columns.Add(field.Column(keys));
         }
 
         columns.AddRange(_query.NewColumns());
@@ -198,40 +307,43 @@ internal sealed class PartRows : IAsyncDisposable
         return Array.FindIndex(_query.Plan.ChosenRows, choice => Array.IndexOf(choice.Columns, at) >= 0);
     }
 
-    /// <summary>The sort of stage <paramref name="stage"/>: by the position of the stage's choice, or by the query's order once every choice is read.</summary>
-    private ExternalSort Sort(int stage)
+    /// <summary>The sort of the rows by the position of choice <paramref name="choice"/>.</summary>
+    private ExternalSort PositionSort(int choice)
     {
-        VortexSchema schema = SchemaOf(stage);
-        if (stage < _late)
-        {
-            int[] every = new int[schema.Count];
-            for (int c = 0; c < every.Length; c++)
-            {
-                every[c] = c;
-            }
-
-            // As many rows as the budget leaves the take that reads them.
-            int rows = _memory is null ? _batchRows : AggregationEngine.Batched(_spec, _memory, lanes: 1).Options.BatchRows;
-            SortKey position = new SortKey(new ColumnFieldExpr($"$row{stage}"), VortexType.Int64, Descending: false);
-            return new ExternalSort(_query.Session, schema, [position], every, _memory, rows > 0 ? Math.Min(rows, _batchRows) : _batchRows);
-        }
-
-        SortKey[] chain = new SortKey[_delivered];
-        for (int c = 0; c < chain.Length; c++)
-        {
-            chain[c] = new SortKey(new ColumnFieldExpr(_names[c]), _columns[c].Type, c < _order!.Keys.Length && _order.Keys[c].Descending);
-        }
-
-        int[] delivered = new int[_columns.Length - _delivered];
-        for (int c = 0; c < delivered.Length; c++)
-        {
-            delivered[c] = _delivered + c;
-        }
-
-        return new ExternalSort(_query.Session, schema, chain, delivered, _memory, _batchRows);
+        // As many rows as the budget leaves the take that reads them.
+        VortexSchema schema = SchemaOf(choice);
+        int rows = _memory is null ? _batchRows : AggregationEngine.Batched(_spec, _memory, lanes: 1).Options.BatchRows;
+        SortKey position = new SortKey(new ColumnFieldExpr($"$row{choice}"), VortexType.Int64, Descending: false);
+        return new ExternalSort(_query.Session, schema, [position], Numbered(0, schema.Count), _memory, rows > 0 ? Math.Min(rows, _batchRows) : _batchRows);
     }
 
-    /// <summary>The columns of the rows of stage <paramref name="stage"/>: those read by then, and the positions of the choices left.</summary>
+    /// <summary>The sort of the rows by order <paramref name="order"/>, its ties by the key, which gives every column when <paramref name="whole"/>, the result's alone otherwise.</summary>
+    private ExternalSort OrderSort(int order, bool whole)
+    {
+        OrderKey[] keys = _steps.Orders[order].Keys;
+        SortKey[] chain = new SortKey[keys.Length + _query.Keys.Length];
+        for (int k = 0; k < chain.Length; k++)
+        {
+            int column = k < keys.Length ? _orders[order] + k : Ties + k - keys.Length;
+            chain[k] = new SortKey(new ColumnFieldExpr(_names[column]), _columns[column].Type, k < keys.Length && keys[k].Descending);
+        }
+
+        int[] delivered = whole ? Numbered(0, _columns.Length) : Numbered(_hidden, _columns.Length - _hidden);
+        return new ExternalSort(_query.Session, SchemaOf(_late), chain, delivered, _memory, _batchRows);
+    }
+
+    private static int[] Numbered(int first, int count)
+    {
+        int[] numbers = new int[count];
+        for (int n = 0; n < count; n++)
+        {
+            numbers[n] = first + n;
+        }
+
+        return numbers;
+    }
+
+    /// <summary>The columns of the rows once <paramref name="stage"/> choices are read: those read by then, and the positions of the choices left.</summary>
     private VortexSchema SchemaOf(int stage)
     {
         List<VortexField> fields = [];

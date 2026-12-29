@@ -35,8 +35,9 @@ internal sealed class PartBuilder
     private DType _dtype;
     private bool _released;
 
-    // A result whose rows are gathered: the operators before its order alone, the groups of that order its windows
-    // reach, and the rows' columns, which each part is built into, its chosen rows read by whoever gathers them or not.
+    // A result whose rows are gathered: the first operators, filters each part applies alone, the groups of the order after
+    // them its windows reach, and the rows' columns, which each part is built into, its chosen rows read by whoever gathers
+    // them or not.
     private int? _until;
     private long _reach;
     private Func<ResultColumn[]>? _rowColumns;
@@ -50,16 +51,16 @@ internal sealed class PartBuilder
     }
 
     /// <summary>
-    /// Each part built into <paramref name="rows"/>, after the operators before <paramref name="order"/>, the query's order,
-    /// alone, every one when it has none; of a part's groups, the first <paramref name="reach"/> in the order at most, the
-    /// ones its windows can keep, when a part ranks them alone. Asked before any part is built.
+    /// Each part built into <paramref name="rows"/>, after the filters <paramref name="steps"/> leave the parts; of a part's
+    /// groups, the first in the order that follows at most, those its windows can keep, when a part ranks them alone. Asked
+    /// before any part is built.
     /// </summary>
-    internal void Gather(PartRows rows, int? order, long reach)
+    internal void Gather(PartRows rows, GroupSteps steps)
     {
         lock (_gate)
         {
-            _until = order;
-            _reach = rows.RanksInParts ? reach : 0;
+            _until = steps.InParts;
+            _reach = rows.Reach;
             _rowColumns = rows.PartColumns;
             _late = rows.Late;
             _dtype = VortexTypes.ToDType(rows.PartSchema, new DTypeArena());
@@ -140,7 +141,7 @@ internal sealed class PartBuilder
     {
         top = default;
         kept = 0;
-        if (_until is not { } at || _reach <= 0 || _reach > count / 2)
+        if (_until is not { } at || _reach > count / 2)
         {
             return false;
         }

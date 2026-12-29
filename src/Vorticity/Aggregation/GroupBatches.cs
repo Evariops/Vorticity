@@ -137,6 +137,9 @@ internal sealed class AggregationQuery : ResultQuery
     /// <summary>The groups the result delivers at most; <see cref="long.MaxValue"/> for every one.</summary>
     internal long Take { get; }
 
+    /// <summary>Whether a result in parts is gathered before it is delivered (<see cref="PartRows"/>): an order or a window falls on the rows of every part, or the rows their groups chose are read once for all of them.</summary>
+    internal bool GathersParts => Array.Exists(Operators, static op => op is GroupOrder or GroupWindow) || PartRows.ReadsLate(this);
+
     /// <summary>The result's columns, by name and type.</summary>
     internal override VortexSchema Schema
     {
@@ -293,12 +296,10 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
     private long _position;
     private CanonicalArena? _cut;
 
-    // A result whose parts are gathered, for an order or for the rows their groups chose: the parts' rows, then the rows as
-    // they come, and the window over them, the windows after the order and the result's own.
+    // A result whose parts are gathered, for the operators past the filters or for the rows their groups chose: the parts'
+    // rows, then the rows as they come.
     private PartRows? _rows;
     private IAsyncEnumerator<RecordBatch>? _sorted;
-    private long _sortSkip;
-    private long _sortReach;
 
     internal GroupBatches(AggregationQuery query, CancellationToken cancellationToken)
     {
@@ -371,27 +372,16 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
         }
 
         bool first;
-        if (_parts is not null && Array.Exists(_query.Operators, op => op is GroupOrder or GroupWindow))
-        {
-            if (SortedWindow() is not { } sorted)
-            {
-                // The parts' merge workers started with them: stopped before their files and memory go, as a full window
-                // stops them, where a worker in flight would read closed files and reserve on memory given back.
-                int parts = _parts.Count;
-                await _parts.StopAsync().ConfigureAwait(false);
-                Release();
-                throw new VortexMemoryException(
-                    $"The group by spilled {parts} parts of its groups to its scratch, its memory budget holding no more: an order over them sorts in runs with filters alone before it and windows alone after it, and a window without an order needs every group at once. Give its session a larger QueryMemoryBudget, or filter the rows first.");
-            }
-
-            using QueryMemory.Doing running = _outcome.Memory?.Runs() ?? default;
-            first = await GatherPartsAsync(sorted.Order, sorted.Skip, sorted.Reach).ConfigureAwait(false);
-        }
-        else if (_parts is not null && PartRows.ReadsLate(_query))
+        if (_parts is not null && _query.GathersParts)
         {
             using QueryMemory.Doing running = _outcome.Memory?.Runs() ?? default;
-            (long skip, long reach) = KeyTop.Narrowed(0, long.MaxValue, _query.Skip, _query.Take);
-            first = await GatherPartsAsync(null, skip, reach).ConfigureAwait(false);
+            GroupSteps steps = new GroupSteps(_query);
+            _rows = new PartRows(_query, steps, _query.Host.Spec(_query.RowFilter), _outcome.Memory, _batchRows);
+            _builder.Gather(_rows, steps);
+            _position = 0;
+            _sorted = await _rows.RowsAsync(new PartsRead(_query, _builder, _outcome, _cancellationToken), _cancellationToken).ConfigureAwait(false);
+            _query.Plan.LastSortedGroups = steps.Orders.Length > 0 ? _rows.Sorted : 0;
+            first = await NextSortedAsync().ConfigureAwait(false);
         }
         else
         {
@@ -412,131 +402,93 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
         return _rows?.GiveWayAsync(cancellationToken) ?? default;
     }
 
-    /// <summary>
-    /// The order of the query's operators, with filters alone before it and windows alone after it, and
-    /// the groups of the order those windows and the result's own keep, from its <c>Skip</c>-th to its
-    /// reach; null for any other.
-    /// </summary>
-    private (int Order, long Skip, long Reach)? SortedWindow()
-    {
-        GroupOperator[] operators = _query.Operators;
-        int order = Array.FindIndex(operators, op => op is GroupOrder);
-        if (order < 0 || Array.FindIndex(operators, 0, order, op => op is not GroupFilter) >= 0)
-        {
-            return null;
-        }
-
-        long start = 0;
-        long reach = long.MaxValue;
-        for (int o = order + 1; o < operators.Length; o++)
-        {
-            if (operators[o] is not GroupWindow window)
-            {
-                return null;
-            }
-
-            (start, reach) = KeyTop.Narrowed(start, reach, window.Skip, window.Take);
-        }
-
-        (start, reach) = KeyTop.Narrowed(start, reach, _query.Skip, _query.Take);
-        return (order, start, reach);
-    }
-
-    /// <summary>
-    /// The rows of a result in parts gathered (<see cref="PartRows"/>): the groups held in memory, then each part, through the
-    /// operators before <paramref name="order"/>, every one when there is none, and the first batch of the rows, in that order
-    /// and their chosen rows read. Of each part, an order is given the groups the windows after it can reach alone; without
-    /// one, the parts past those the window is full with are not built.
-    /// </summary>
-    private async ValueTask<bool> GatherPartsAsync(int? order, long skip, long reach)
-    {
-        QueryMemory? memory = _outcome!.Memory;
-        GroupOrder? ordered = order is { } at ? (GroupOrder)_query.Operators[at] : null;
-        PartRows rows = _rows = new PartRows(_query, ordered, _query.Host.Spec(_query.RowFilter), memory, _batchRows);
-        _builder!.Gather(rows, order, reach);
-        _query.Plan.LastSortedGroups = 0;
-        _sortSkip = skip;
-        _sortReach = reach;
-        _position = 0;
-        long gathered = await GatherAsync(await _builder.BuildAsync(_outcome, _cancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
-        while (ordered is not null || gathered < reach)
-        {
-            if (await _parts!.NextAsync(_cancellationToken).ConfigureAwait(false) is not { } part)
-            {
-                break;
-            }
-
-            _query.Plan.LastGroups += part.Groups;
-            gathered += await GatherAsync(part).ConfigureAwait(false);
-        }
-
-        if (ordered is null && gathered >= reach)
-        {
-            // The window is full: the workers left are stopped, what they hold given back to the rows.
-            await _parts!.StopAsync().ConfigureAwait(false);
-        }
-
-        _query.Plan.LastSortedGroups = ordered is null ? 0 : gathered;
-        _sorted = await rows.RowsAsync(_cancellationToken).ConfigureAwait(false);
-        return await NextSortedAsync().ConfigureAwait(false);
-    }
-
-    /// <summary>A part's rows gathered, the stores they were built in given back: how many.</summary>
-    private async ValueTask<long> GatherAsync(PartResult result)
-    {
-        long gathered = 0;
-        RecordBatch? batch = null;
-        try
-        {
-            foreach (PartSlate slate in result.Slates)
-            {
-                batch?.Dispose();
-                batch = RecordBatch.Over(slate.Arena, slate.Root, 0, batch);
-                gathered += batch.RowCount;
-                await _rows!.AddAsync(batch, _cancellationToken).ConfigureAwait(false);
-            }
-
-            return gathered;
-        }
-        finally
-        {
-            batch?.Dispose();
-            _builder!.Give(result);
-        }
-    }
-
-    /// <summary>The next batch of the sorted rows within the window, cut where the window cuts it.</summary>
+    /// <summary>The next batch of the gathered rows.</summary>
     [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
     private async ValueTask<bool> NextSortedAsync()
     {
         using QueryMemory.Doing running = _outcome?.Memory?.Runs() ?? default;
-        while (true)
+        if (!await _sorted!.MoveNextAsync().ConfigureAwait(false))
         {
-            if (_position >= _sortReach || !await _sorted!.MoveNextAsync().ConfigureAwait(false))
-            {
-                _sorted = null;
-                await _rows!.DisposeAsync().ConfigureAwait(false);
-                _rows = null;
-                return End();
-            }
+            _sorted = null;
+            await _rows!.DisposeAsync().ConfigureAwait(false);
+            _rows = null;
+            return End();
+        }
 
-            RecordBatch batch = _sorted.Current;
-            long first = _position;
-            _position += batch.RowCount;
-            int from = (int)Math.Clamp(_sortSkip - first, 0, batch.RowCount);
-            int until = (int)Math.Clamp(_sortReach - first, from, batch.RowCount);
-            if (from == until)
-            {
-                continue;
-            }
+        _cancellationToken.ThrowIfCancellationRequested();
+        RecordBatch batch = _sorted.Current;
+        _current?.Dispose();
+        CanonicalArena cut = _cut ??= new CanonicalArena(64, QueryMemory.AccountOf(_outcome?.Memory));
+        cut.ResetKeepingBlocks();
+        _current = RecordBatch.Over(cut, CanonicalSlice.SliceAcross(batch.Arena, cut, batch.RootIndex, 0, batch.RowCount), _position, _current);
+        _position += batch.RowCount;
+        return true;
+    }
 
-            _cancellationToken.ThrowIfCancellationRequested();
+    /// <summary>
+    /// The batches of the parts of a result gathered: the groups its first outcome holds, then each part as it comes, the
+    /// stores of a part back in the pool once its last batch is read. Disposed, it stops the workers that build them.
+    /// </summary>
+    private sealed class PartsRead(AggregationQuery query, PartBuilder builder, AggregationOutcome outcome, CancellationToken cancellationToken) : IAsyncEnumerator<RecordBatch>
+    {
+        private PartResult? _part;
+        private RecordBatch? _current;
+        private int _slate;
+        private long _read;
+        private bool _begun;
+
+        public RecordBatch Current => _current!;
+
+        public async ValueTask<bool> MoveNextAsync()
+        {
+            while (true)
+            {
+                _current?.Dispose();
+                if (_part is { } part)
+                {
+                    if (_slate < part.Slates.Count)
+                    {
+                        PartSlate slate = part.Slates[_slate++];
+                        _current = RecordBatch.Over(slate.Arena, slate.Root, _read, _current);
+                        _read += slate.Rows;
+                        return true;
+                    }
+
+                    _part = null;
+                    builder.Give(part);
+                }
+
+                if (!_begun)
+                {
+                    _begun = true;
+                    _part = await builder.BuildAsync(outcome, cancellationToken).ConfigureAwait(false);
+                }
+                else if (await outcome.Parts!.NextAsync(cancellationToken).ConfigureAwait(false) is { } next)
+                {
+                    _part = next;
+                    query.Plan.LastGroups += next.Groups;
+                }
+                else
+                {
+                    return false;
+                }
+
+                _slate = 0;
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
             _current?.Dispose();
-            CanonicalArena cut = _cut ??= new CanonicalArena(64, QueryMemory.AccountOf(_outcome?.Memory));
-            cut.ResetKeepingBlocks();
-            int root = CanonicalSlice.SliceAcross(batch.Arena, cut, batch.RootIndex, from, until - from);
-            _current = RecordBatch.Over(cut, root, first + from - _sortSkip, _current);
-            return true;
+            _current = null;
+            if (_part is { } part)
+            {
+                _part = null;
+                builder.Give(part);
+            }
+
+            // A window may be full before the last part: the workers left are stopped, what they hold given back to the rows.
+            await outcome.Parts!.StopAsync().ConfigureAwait(false);
         }
     }
 

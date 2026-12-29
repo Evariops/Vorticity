@@ -2064,8 +2064,14 @@ internal sealed class AggregationPartition
         if (!Stuck)
         {
             // Told no, it goes on with nothing ahead: were every row a new group is a bound, not what the rows will take, and
-            // past the budget each array is counted as it comes.
-            _ = await step.RoomAsync(most, cancellationToken).ConfigureAwait(false);
+            // past the budget each array is counted as it comes. The first groups of an order that weigh on the budget by
+            // themselves go no further: the question is asked again of every group, which go to the scratch.
+            if (!await step.RoomAsync(most, cancellationToken).ConfigureAwait(false) && Top is not null && (_plan.LanesSpill || _plan.CoreSpills)
+                && _arrays!.Out > Memory!.Ceiling / 16)
+            {
+                throw TopRefused(most);
+            }
+
             return;
         }
 
@@ -2077,9 +2083,22 @@ internal sealed class AggregationPartition
             {
                 throw Memory!.Exceeded("group by", Keys?.Count ?? 1, most);
             }
+
+            if (_plan.LanesSpill || _plan.CoreSpills)
+            {
+                throw TopRefused(most);
+            }
         }
 
         _arrays!.Relieved();
+    }
+
+    /// <summary>The refusal of the first groups of an order, which has the question asked again without them.</summary>
+    private VortexMemoryException TopRefused(long asked)
+    {
+        VortexMemoryException refused = Memory!.Exceeded("group by", Keys?.Count ?? 1, asked);
+        refused.OfTop = true;
+        return refused;
     }
 
     /// <summary>
@@ -4413,12 +4432,23 @@ internal abstract class AggregationHost
 
             // With no order nor window over the groups, a core delivers them part by part.
             bool parted = query.Plan.CoreParted && top is null && !Array.Exists(query.Operators, op => op is GroupOrder or GroupWindow);
-            AggregationOutcome outcome = await AggregationEngine.RunAsync(Source, spec, Counters, query.Plan, cancellationToken, top, parted, builder, query.Exports).ConfigureAwait(false);
-            query.PeakGroups = Math.Max(top?.Peak ?? 0, outcome.Keys?.Count ?? 1);
-            if (outcome.Parts is not null && Array.Exists(query.Operators, op => op is GroupOrder))
+            AggregationOutcome outcome;
+            try
             {
-                // Groups spilled under an order: the reader sorts them in runs, each part through the
-                // operators before the order as it comes.
+                outcome = await AggregationEngine.RunAsync(Source, spec, Counters, query.Plan, cancellationToken, top, parted, builder, query.Exports).ConfigureAwait(false);
+            }
+            catch (VortexMemoryException refused) when (refused.OfTop)
+            {
+                // The budget does not hold the first groups of the order: every group goes through the scratch instead.
+                top = null;
+                outcome = await AggregationEngine.RunAsync(Source, spec, Counters, query.Plan, cancellationToken, top, parted, builder, query.Exports).ConfigureAwait(false);
+            }
+
+            query.PeakGroups = Math.Max(top?.Peak ?? 0, outcome.Keys?.Count ?? 1);
+            if (outcome.Parts is not null && query.GathersParts)
+            {
+                // Groups spilled under an order or a window: the reader takes the rows of every part through them, each part
+                // through the filters before them as it comes.
                 return (outcome, default, 0);
             }
 

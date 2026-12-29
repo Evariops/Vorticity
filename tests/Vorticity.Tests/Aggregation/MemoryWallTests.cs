@@ -39,6 +39,21 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
         ["first rows"] = file => SumAsync(
             file.Scan<Row>().GroupBy(r => r.Number).Select(g => (g.Key, g.First().Text)).As<Greatest>().ToRecordsAsync(Ct),
             static t => HashCode.Combine(t.Number, t.Text.Length, t.Text[^1])),
+        ["first keys"] = file => InOrderAsync(
+            file.Scan<Row>().GroupBy(r => r.Number).OrderBy(g => g.Key).Take(50_000).Select(g => (g.Key, g.Count(), g.Sum(r => r.Bytes))).As<ByNumber>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.Number, t.Count, t.Bytes)),
+        ["ordered twice"] = file => InOrderAsync(
+            file.Scan<Row>().GroupBy(r => r.Number).OrderByDescending(g => g.Sum(r => r.Bytes)).Take(60_000).OrderBy(g => g.Key).Select(g => (g.Key, g.Count(), g.Sum(r => r.Bytes))).As<ByNumber>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.Number, t.Count, t.Bytes)),
+        ["filtered once taken"] = file => InOrderAsync(
+            file.Scan<Row>().GroupBy(r => r.Text).OrderBy(g => g.Key).Skip(500).Take(60_000).Where(g => g.Sum(r => r.Bytes) > 50_000).Skip(10).Select(g => (g.Key, g.Count())).As<ByText>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.Text.Length, t.Text[^1], t.Count)),
+        ["passed over"] = file => InOrderAsync(
+            file.Scan<Row>().GroupBy(r => r.Number).Skip(1_000).Select(g => (g.Key, g.Count(), g.Sum(r => r.Bytes))).As<ByNumber>().ToRecordsAsync(Ct),
+            static t => 1),
+        ["passed over then filtered"] = file => InOrderAsync(
+            file.Scan<Row>().GroupBy(r => r.Number).Skip(1_000).Where(g => g.Count() > 0).Skip(1_000).Select(g => (g.Key, g.Count(), g.Sum(r => r.Bytes))).As<ByNumber>().ToRecordsAsync(Ct),
+            static t => 1),
         ["distinct count"] = async file => await file.Scan<Row>().CountDistinctAsync(r => r.Number, Ct),
         ["distinct texts"] = async file => await file.Scan<Row>().CountDistinctAsync(r => r.Text, Ct),
         ["distinct counts"] = file => SumAsync(
@@ -92,6 +107,11 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
     [InlineData("composite")]
     [InlineData("greatest texts")]
     [InlineData("first rows")]
+    [InlineData("first keys")]
+    [InlineData("ordered twice")]
+    [InlineData("filtered once taken")]
+    [InlineData("passed over")]
+    [InlineData("passed over then filtered")]
     [InlineData("distinct counts")]
     [InlineData("distinct")]
     [InlineData("growths")]
@@ -130,6 +150,17 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
         await foreach (T row in rows)
         {
             sum += value(row);
+        }
+
+        return sum;
+    }
+
+    private static async Task<long> InOrderAsync<T>(IAsyncEnumerable<T> rows, Func<T, long> value)
+    {
+        long sum = 0;
+        await foreach (T row in rows)
+        {
+            sum = unchecked((sum * 31) + value(row));
         }
 
         return sum;
