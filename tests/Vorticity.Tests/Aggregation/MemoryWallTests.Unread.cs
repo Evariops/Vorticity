@@ -69,6 +69,13 @@ public sealed partial class MemoryWallTests
             _ = await Task.WhenAny(stop.Reached, stopped[^1]).WaitAsync(s_patience, Ct);
         }
 
+        // What the four read ahead of their readers has come to its end too: it holds the most then, and gives nothing back.
+        while (!budget.NoneGoesOn(Budget))
+        {
+            Ct.ThrowIfCancellationRequested();
+            await Task.Yield();
+        }
+
         Assert.Equal(other, await Task.Run(() => s_questions["numbers"](file), Ct).WaitAsync(s_patience, Ct));
         long most = Budget + Floor((Stopped + 1) * degree);
         Assert.True(budget.PeakBytes <= most, $"{question} at {degree}: {budget.PeakBytes >> 10} KiB held at its peak under {Budget >> 10}");
@@ -188,7 +195,7 @@ public sealed partial class MemoryWallTests
         Assert.Equal(expected, rows);
     }
 
-    private static readonly TimeSpan s_patience = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan s_patience = TimeSpan.FromSeconds(10);
 
     private static VortexSession Session(QueryMemoryBudget budget, int degree, ScratchBudget? scratch = null) => VortexSession.Create(options =>
     {

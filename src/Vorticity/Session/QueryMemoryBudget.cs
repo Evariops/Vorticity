@@ -796,7 +796,7 @@ public sealed class QueryMemoryBudget
         {
             QueryMemoryBudget? tight = ShortAbove(bytes);
             Aggregating.UnreadRows? largest = null;
-            long most = Math.Max(LeastUnread, Ceiling / 256);
+            long most = Math.Max(LeastUnread, Math.Max(Math.Min(MostUnread, Ceiling / 16), Ceiling / 256));
             foreach (WeakReference<Aggregating.UnreadRows> known in Volatile.Read(ref Root._unread))
             {
                 if (known.TryGetTarget(out Aggregating.UnreadRows? result) && result.Waiting is long held && held > most
@@ -813,8 +813,15 @@ public sealed class QueryMemoryBudget
         }
     }
 
-    /// <summary>The fewest bytes a result holds for its rows to be written aside.</summary>
+    /// <summary>
+    /// The fewest bytes a result holds for its rows to be written aside, a sixteenth of the budget from there to
+    /// <see cref="MostUnread"/>: a batch's (<see cref="Aggregating.QueryMemory.BatchBytes"/>), which stays in its reader's hands. Four that
+    /// held 128 KiB each took 500 more to go on, and gave nothing back.
+    /// </summary>
     private const long LeastUnread = 64L << 10;
+
+    /// <summary>The sixteenth of a budget of 16 MiB: past it, a 256th of the budget when that is more.</summary>
+    private const long MostUnread = 1L << 20;
 
     /// <summary>
     /// Tells the youngest of the questions that wait holding memory they can give back (<see cref="Waiter.Gives"/>) to do so,

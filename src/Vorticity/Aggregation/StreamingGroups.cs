@@ -30,7 +30,7 @@ namespace Vorticity.Aggregating;
 /// groups not delivered (<see cref="GiveOverAsync"/>).
 /// </para>
 /// </remarks>
-internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
+internal sealed class StreamingGroupBatches : ResultBatches
 {
     private readonly AggregationQuery _query;
     private readonly CancellationToken _cancellationToken;
@@ -212,10 +212,34 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
         return false;
     }
 
-    public RecordBatch Current => _rest is { } rest ? rest.Current : _current ?? throw new InvalidOperationException("The stream has no current batch.");
+    private protected override QueryMemory? Memory => _rest is { } rest ? rest.Holder : _done ? null : _memory;
+
+    internal override RecordBatch Built => _rest?.Built ?? _current!;
+
+    internal override VortexSession Session => _query.Session;
+
+    internal override VortexSchema Schema => _query.Schema;
+
+    internal override int BatchRows => _batchRows;
+
+    internal override CancellationToken CancellationToken => _cancellationToken;
+
+    internal override IDisposable? Leave()
+    {
+        if (_rest is { } rest)
+        {
+            return rest.Leave();
+        }
+
+        LeftBatch left = new LeftBatch(_current, _store, _arena);
+        _current = null;
+        _store = null;
+        _arena = null;
+        return left;
+    }
 
     [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
-    public async ValueTask<bool> MoveNextAsync()
+    internal override async ValueTask<bool> BuildAsync()
     {
         if (_rest is not null)
         {
@@ -395,7 +419,7 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
         _peakBytes = _memory?.Peak ?? 0;
         _window = _query.Host.Counters.Window;
         AggregationQuery rest = _mark.Rest(_query, _spec!, Descends(_query));
-        LetGo();
+        LetTables();
         await StopAsync().ConfigureAwait(false);
         _rest = new GroupBatches(rest, _cancellationToken, _position);
     }
@@ -404,7 +428,7 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
     private async ValueTask<bool> RestAsync()
     {
         AggregationPlan plan = _query.Plan;
-        bool any = await _rest!.MoveNextAsync().ConfigureAwait(false);
+        bool any = await _rest!.BuildAsync().ConfigureAwait(false);
         _query.Host.Counters.Window = _window;
         if (!any && !_ended)
         {
@@ -430,7 +454,7 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
         await CloseAsync(all: true).ConfigureAwait(false);
     }
 
-    public async ValueTask DisposeAsync()
+    private protected override async ValueTask LetGoAsync()
     {
         if (_rest is not null)
         {
@@ -814,7 +838,7 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
 
     private void Release()
     {
-        LetGo();
+        LetTables();
         End();
     }
 
@@ -829,7 +853,7 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
     }
 
     /// <summary>Everything the stream holds given back; its memory once the ranges in flight are awaited.</summary>
-    private void LetGo()
+    private void LetTables()
     {
         _done = true;
         _ranges?.Stop();
