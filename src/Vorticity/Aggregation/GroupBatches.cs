@@ -383,15 +383,13 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
         }
 
         bool first;
-        if (_parts is not null && _query.GathersParts)
+        if (_parts is not null && _builder.Rows() is { } rows)
         {
             using QueryMemory.Doing running = _outcome.Memory?.Runs() ?? default;
-            GroupSteps steps = new GroupSteps(_query);
-            _rows = new PartRows(_query, steps, _query.Host.Spec(_query.RowFilter), _outcome.Memory, _batchRows);
-            _builder.Gather(_rows, steps);
+            _rows = rows;
             _position = 0;
-            _sorted = await _rows.RowsAsync(new PartsRead(_query, _builder, _outcome, _cancellationToken), _cancellationToken).ConfigureAwait(false);
-            _query.Plan.LastSortedGroups = steps.Orders.Length > 0 ? _rows.Sorted : 0;
+            _sorted = await rows.RowsAsync(new PartsRead(_query, _builder, _outcome, _cancellationToken), _outcome.Memory, _cancellationToken).ConfigureAwait(false);
+            _query.Plan.LastSortedGroups = rows.Orders ? rows.Sorted : 0;
             first = await NextSortedAsync().ConfigureAwait(false);
         }
         else

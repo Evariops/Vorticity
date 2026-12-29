@@ -35,13 +35,9 @@ internal sealed class PartBuilder
     private DType _dtype;
     private bool _released;
 
-    // A result whose rows are gathered: the first operators, filters each part applies alone, the groups of the order after
-    // them its windows reach, and the rows' columns, which each part is built into, its chosen rows read by whoever gathers
-    // them or not.
-    private int? _until;
-    private long _reach;
-    private Func<ResultColumn[]>? _rowColumns;
-    private bool _late;
+    // The rows the parts are gathered into, when their result is.
+    private PartRows? _rows;
+    private bool _formed;
 
     internal PartBuilder(AggregationQuery query, int batchRows)
     {
@@ -51,20 +47,21 @@ internal sealed class PartBuilder
     }
 
     /// <summary>
-    /// Each part built into <paramref name="rows"/>, after the filters <paramref name="steps"/> leave the parts; of a part's
-    /// groups, the first in the order that follows at most, those its windows can keep, when a part ranks them alone. Asked
-    /// before any part is built.
+    /// The rows each part is built into when its result is gathered (<see cref="AggregationQuery.GathersParts"/>), after the
+    /// filters they leave the parts; null when a part is built as the result. Decided by the first to ask, the reader or a
+    /// worker that builds a part before the pass is over: every part takes the one form.
     /// </summary>
-    internal void Gather(PartRows rows, GroupSteps steps)
+    internal PartRows? Rows()
     {
         lock (_gate)
         {
-            _until = steps.InParts;
-            _reach = rows.Reach;
-            _rowColumns = rows.PartColumns;
-            _late = rows.Late;
-            _dtype = VortexTypes.ToDType(rows.PartSchema, new DTypeArena());
-            _columns.Clear();
+            if (!_formed)
+            {
+                _rows = _query.GathersParts ? new PartRows(_query, _spec, _batchRows) : null;
+                _formed = true;
+            }
+
+            return _rows;
         }
     }
 
@@ -76,9 +73,11 @@ internal sealed class PartBuilder
     {
         // The result's window is the reader's, over every part: each part's chosen rows are read for
         // every group its operators keep, unless they are read once every part is gathered.
-        (Block<int> groups, int count) = await GroupSelection.ApplyAsync(_query, outcome, _spec, cancellationToken, windowed: false, until: _until, late: _late).ConfigureAwait(false);
+        PartRows? rows = Rows();
+        (Block<int> groups, int count) = await GroupSelection.ApplyAsync(
+            _query, outcome, _spec, cancellationToken, windowed: false, until: rows?.InParts, late: rows is { Late: true }).ConfigureAwait(false);
         PartResult result = new PartResult(outcome.Count);
-        bool topped = TryTop(outcome, groups, count, out Block<int> top, out int kept, cancellationToken);
+        bool topped = TryTop(rows, outcome, groups, count, out Block<int> top, out int kept, cancellationToken);
         if (topped)
         {
             (groups, count) = (top, kept);
@@ -92,7 +91,7 @@ internal sealed class PartBuilder
 
         try
         {
-            columns ??= _rowColumns is { } rows ? rows() : _query.NewColumns();
+            columns ??= rows?.PartColumns() ?? _query.NewColumns();
             using QueryMemory.Delivery delivering = outcome.Memory?.Delivers() ?? default;
             for (int from = 0; from < count; from += _batchRows)
             {
@@ -137,16 +136,16 @@ internal sealed class PartBuilder
     /// build a column, which the workers building other parts would share; or when the query's memory does
     /// not grant the ranking's scratch, less than the rows of the part it spares.
     /// </summary>
-    private bool TryTop(AggregationOutcome outcome, Block<int> groups, int count, out Block<int> top, out int kept, CancellationToken cancellationToken)
+    private bool TryTop(PartRows? rows, AggregationOutcome outcome, Block<int> groups, int count, out Block<int> top, out int kept, CancellationToken cancellationToken)
     {
         top = default;
         kept = 0;
-        if (_until is not { } at || _reach > count / 2)
+        if (rows is null || rows.Reach > count / 2)
         {
             return false;
         }
 
-        GroupOrder order = (GroupOrder)_query.Operators[at];
+        GroupOrder order = (GroupOrder)_query.Operators[rows.InParts];
         if (!GroupSelection.RanksApart(_query, outcome, order))
         {
             return false;
@@ -154,7 +153,7 @@ internal sealed class PartBuilder
 
         try
         {
-            (top, kept) = GroupSelection.Order(_query, outcome, order, groups, count, _reach, cancellationToken);
+            (top, kept) = GroupSelection.Order(_query, outcome, order, groups, count, rows.Reach, cancellationToken);
             return true;
         }
         catch (VortexMemoryException)
@@ -247,7 +246,7 @@ internal sealed class PartBuilder
 
             if (_dtype.IsDefault)
             {
-                _dtype = VortexTypes.ToDType(_query.Schema, new DTypeArena());
+                _dtype = VortexTypes.ToDType(_rows?.PartSchema ?? _query.Schema, new DTypeArena());
             }
 
             dtype = _dtype;
