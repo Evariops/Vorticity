@@ -764,7 +764,7 @@ internal sealed class ExternalSort : IAsyncDisposable
 
                 merged.Delete();
                 merged.Clear();
-                await again.HoldAsync(held, asked, cancellationToken).ConfigureAwait(false);
+                await again.HoldAsync(Math.Max(0, held - again.Kept), asked, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -943,9 +943,9 @@ internal sealed class ExternalSort : IAsyncDisposable
                 catch (VortexMemoryException refused) when (_again.Can(refused))
                 {
                     // The rows gathered stay: the batch alone is built again, from its first row.
-                    long held = _again.Held;
+                    long past = _again.Past;
                     LetBatchGo();
-                    await _again.HoldAsync(held, refused.Asked, cancellationToken).ConfigureAwait(false);
+                    await _again.HoldAsync(past - _again.Past, refused.Asked, cancellationToken).ConfigureAwait(false);
                 }
             }
         }
@@ -1004,21 +1004,28 @@ internal sealed class ExternalSort : IAsyncDisposable
     }
 
     /// <summary>
-    /// What a batch of sorted rows, or a run merged from others, is built again under once memory was refused it: what it held
-    /// then and the block refused, waited for in the budget's line (<see cref="MemoryStep"/>), then kept for its blocks, which
-    /// draw on it first.
+    /// What a batch of sorted rows, or a run merged from others, is built again under once memory was refused it: what it gave
+    /// back that its question had not reserved, and the block refused, waited for in the budget's line (<see cref="MemoryStep"/>),
+    /// then kept for its blocks, which draw on it first.
     /// </summary>
+    /// <remarks>
+    /// Asked for whole, what all the question's blocks held was reserved twice, by the merge that reserved its cursors before
+    /// it opened them and by the steps that still held theirs: under a process short of memory, the first of the line took
+    /// 4 MiB more past a budget of 4 that others filled.
+    /// </remarks>
     private sealed class Resumption(QueryMemory? memory) : IDisposable
     {
         private long _reserved;
-        private long _asked;
         private bool _alone;
 
         /// <summary>Whether nothing else goes on that would make the room refused: what is built again is refused nothing.</summary>
         internal bool Alone => _alone;
 
-        /// <summary>What the query's blocks hold.</summary>
-        internal long Held => memory?.BlocksHeld ?? 0;
+        /// <summary>What the last wait reserved, kept for the blocks of what is built again.</summary>
+        internal long Kept => _reserved;
+
+        /// <summary>What the query's blocks hold past what it reserved.</summary>
+        internal long Past => memory?.BlocksPast ?? 0;
 
         /// <summary>
         /// Whether waiting may give what <paramref name="refused"/> lacked: not for a full scratch, nor for what was refused
@@ -1026,20 +1033,23 @@ internal sealed class ExternalSort : IAsyncDisposable
         /// </summary>
         internal bool Can(VortexMemoryException refused) => memory is not null && refused.Asked > 0 && !_alone;
 
-        /// <summary>Waits for the <paramref name="held"/> bytes given back since the block of <paramref name="refused"/> bytes was refused, and for that block.</summary>
-        internal async ValueTask HoldAsync(long held, long refused, CancellationToken cancellationToken)
+        /// <summary>
+        /// Waits for the <paramref name="past"/> bytes held past what the question reserved, given back since the block of
+        /// <paramref name="refused"/> bytes was refused, and for that block, beside what is kept from the wait before.
+        /// </summary>
+        internal async ValueTask HoldAsync(long past, long refused, CancellationToken cancellationToken)
         {
             if (memory is null)
             {
                 return;
             }
 
+            long asked = _reserved + Math.Max(0, past) + refused;
             GiveBack();
 
             // No step but while it waits: what is built again may wait in a step of its own.
             using MemoryStep step = memory.Step();
-            _asked = Math.Max(_asked, held) + refused;
-            if (!await step.HoldAsync(_asked, cancellationToken).ConfigureAwait(false))
+            if (!await step.HoldAsync(asked, cancellationToken).ConfigureAwait(false))
             {
                 _alone = true;
                 memory.First(1);
@@ -1050,14 +1060,22 @@ internal sealed class ExternalSort : IAsyncDisposable
             step.Keep();
         }
 
-        /// <summary>What was refused memory is built: what was held for it is kept for the next.</summary>
+        /// <summary>
+        /// What was refused memory is built: what was held for it is kept for the next, unless the budget is passed, whose
+        /// room is the others' then. Four questions that each kept what their sorts had gone past it by held 7 MiB under one
+        /// of 4.
+        /// </summary>
         internal void Built()
         {
-            _asked = 0;
             if (_alone)
             {
                 _alone = false;
                 memory!.First(-1);
+            }
+
+            if (_reserved > 0 && memory!.Budget.ReservedBytes > memory.Budget.CeilingBytes)
+            {
+                GiveBack();
             }
         }
 
@@ -1194,9 +1212,9 @@ internal sealed class ExternalSort : IAsyncDisposable
                 catch (VortexMemoryException refused) when (_again.Can(refused))
                 {
                     // Every block of the runs goes back, and the batch starts again from the rows they stood on.
-                    long held = _again.Held;
+                    long past = _again.Past;
                     await LetGoAsync().ConfigureAwait(false);
-                    await _again.HoldAsync(held, refused.Asked, cancellationToken).ConfigureAwait(false);
+                    await _again.HoldAsync(past - _again.Past, refused.Asked, cancellationToken).ConfigureAwait(false);
                 }
             }
         }

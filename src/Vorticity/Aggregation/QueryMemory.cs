@@ -294,6 +294,9 @@ internal sealed class QueryMemory : IDisposable
     /// <summary>The bytes the query holds of its budget, and its blocks past them of the process's.</summary>
     internal long HeldWhole => Held + (Volatile.Read(ref _account)?.ReservedPast ?? 0);
 
+    /// <summary>The bytes its blocks hold past what the query reserved, reserved in the process's budget.</summary>
+    internal long BlocksPast => Volatile.Read(ref _account)?.ReservedPast ?? 0;
+
     /// <summary>The bytes of the blocks its account counts, drawn on what the query reserved or past it.</summary>
     internal long BlocksHeld => Volatile.Read(ref _account)?.Held ?? 0;
 

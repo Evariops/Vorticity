@@ -16,11 +16,11 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
 {
     private const int Few = 100_000;
     private const int Many = 10 * Few;
-    private const long Budget = 4L << 20;
+    internal const long Budget = 4L << 20;
 
     // What goes on without asking: the pages the scratch is read and written by, and on each lane a page of values for a batch
     // begun.
-    private static long Floor(int lanes) => (512L << 10) + (lanes * (128L << 10));
+    internal static long Floor(int lanes) => (512L << 10) + (lanes * (128L << 10));
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
