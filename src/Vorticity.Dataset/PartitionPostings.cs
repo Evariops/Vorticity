@@ -67,7 +67,7 @@ internal sealed class PartitionPostings : IDisposable
         _unitBlocks = [.. unitBlocks];
         _columns = [.. columns];
         _scratch = new RunScratch(ScratchMemoryBytes, null, seal);
-        _account = new WorkAccount(budget, "partition postings");
+        _account = new WorkAccount(budget, "partition postings", refuses: false);
     }
 
     // What the taps' pairs hold before their runs go to the scratch, up to 32 MiB an object and identifier: the job's,

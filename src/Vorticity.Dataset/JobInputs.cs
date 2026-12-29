@@ -76,10 +76,10 @@ internal sealed class JobInputs : IAsyncDisposable
 
     /// <summary>
     /// The inputs of <paramref name="job"/> of <paramref name="dataset"/> read through the scratch, <paramref name="bytes"/>
-    /// of them read whole; null for a job that reads less than <see cref="FromBytes"/> of them whole, or whose store lies on
-    /// a local disk or in memory, which reads from the store.
+    /// of them read whole; null for a job that reads less than <see cref="FromBytes"/> of them whole, whose store lies on a
+    /// local disk or in memory, or whose scratch lies in memory or has no room for them: it reads from the store, in more
+    /// requests.
     /// </summary>
-    /// <exception cref="VortexMemoryException">No scratch on a disk, or not room enough there for the job's inputs.</exception>
     internal static JobInputs? For(VortexDataset dataset, CompactionJob job, long bytes)
     {
         CostProfile profile = StoreOf(dataset).CostProfile;
@@ -88,28 +88,19 @@ internal sealed class JobInputs : IAsyncDisposable
             return null;
         }
 
+        // A scratch in memory would take what it saves, and one with no room for the inputs would end the job half way.
         string scratch = ScratchDirectories.Of(dataset.Session.Options.ScratchDirectory);
         if (GroupCore.InMemory(scratch))
         {
-            throw new VortexMemoryException(
-                $"A compaction reads its inputs through a scratch on a disk, and the session's scratch directory {scratch} lies on a file system in memory, which would take the memory it saves. Give the session a ScratchDirectory on a disk: an emptyDir or a volume of a few times the largest job's inputs.");
+            return null;
         }
 
         Directory.CreateDirectory(scratch);
         SweepLeftovers(scratch);
         ScratchBudget? budget = dataset.Session.Options.ScratchBudget;
-        if (budget is not null && !budget.TryReserve(bytes))
+        if (budget is not null ? !budget.TryReserve(bytes) : GroupCore.Free(scratch) is long free && bytes > free - (free / 10))
         {
-            throw new VortexMemoryException(string.Create(
-                CultureInfo.InvariantCulture,
-                $"A compaction of {job.Inputs.Count} objects reads {bytes:N0} bytes through its scratch, past what the session's scratch budget leaves. Give the budget more room, or the layout smaller objects."));
-        }
-
-        if (budget is null && GroupCore.Free(scratch) is long free && bytes > free - (free / 10))
-        {
-            throw new VortexMemoryException(string.Create(
-                CultureInfo.InvariantCulture,
-                $"A compaction of {job.Inputs.Count} objects reads {bytes:N0} bytes through its scratch {scratch}, which has {free:N0} bytes free, a tenth of which it keeps. Give the scratch more room."));
+            return null;
         }
 
         string directory = Path.Combine(scratch, string.Create(CultureInfo.InvariantCulture, $"{DirectoryPrefix}{Environment.ProcessId}-{Guid.NewGuid():N}"));

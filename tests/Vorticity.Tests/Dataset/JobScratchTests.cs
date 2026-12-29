@@ -158,9 +158,9 @@ public sealed partial class JobScratchTests
         }
     }
 
-    /// <summary>The same job under a scratch budget of a mebibyte: refused before it reads, with nothing committed.</summary>
+    /// <summary>The same job under a scratch budget of a mebibyte, which does not hold its inputs: it reads them from the store, copying none.</summary>
     [Fact]
-    public async Task AJobTheScratchCannotHoldIsRefused()
+    public async Task AJobTheScratchCannotHoldReadsFromTheStore()
     {
         string scratch = Scratch();
         try
@@ -172,11 +172,16 @@ public sealed partial class JobScratchTests
             });
             await using MemoryObjectStore store = new MemoryObjectStore();
             await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Row.Schema, Options(session), Ct);
-            await AppendAsync(dataset, appends: 8);
-            ulong before = dataset.Version;
+            List<Row> all = await AppendAsync(dataset, appends: 8);
 
-            await Assert.ThrowsAsync<VortexMemoryException>(async () => await dataset.CompactAsync(cancellationToken: Ct));
-            Assert.Equal(before, dataset.Version);
+            CompactionResult? job = await dataset.CompactAsync(cancellationToken: Ct);
+
+            Assert.NotNull(job);
+            Assert.True(job.BytesIn >= JobInputs.FromBytes, $"the job read {job.BytesIn} bytes");
+            Assert.Equal(0, job.ScratchBytes);
+            Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
+            Assert.Equal(0, session.Options.ScratchBudget!.ReservedBytes);
+            Assert.Equal(all.OrderBy(r => r.Sequence), (await dataset.Scan<Row>().ToRecordsAsync(Ct).ToListAsync(Ct)).OrderBy(r => r.Sequence));
         }
         finally
         {

@@ -37,11 +37,26 @@ internal sealed class QueryMemory : IDisposable
 
     /// <summary>A query's memory under <paramref name="budget"/>, one more query to share its ceiling with until it is given back.</summary>
     internal QueryMemory(QueryMemoryBudget budget)
+        : this(budget, QueryMemoryBudget.Begins())
+    {
+    }
+
+    /// <summary>The memory of work that <paramref name="began"/> before it (<see cref="QueryMemoryBudget.Begins"/>), whose place in the line it keeps.</summary>
+    internal QueryMemory(QueryMemoryBudget budget, long began)
     {
         _budget = budget;
-        Began = QueryMemoryBudget.Begins();
+        Began = began;
         budget.Enter();
     }
+
+    /// <summary>The budget the query's memory is held under.</summary>
+    internal QueryMemoryBudget Budget => _budget;
+
+    /// <summary>Whether its budget, or the process's, has no room left for a piece of memory worth giving back (<see cref="QueryMemoryBudget.WorthWriting"/>).</summary>
+    internal bool IsShort => !_budget.HasRoom(_budget.WorthWriting);
+
+    /// <summary>A memory of the same query under the same budget, which outlives this one: that of the rows it sets aside for its reader.</summary>
+    internal QueryMemory Beside() => new QueryMemory(_budget, Began);
 
     /// <summary>When the query began, among those of the process: its place in the line of its budget (<see cref="QueryMemoryBudget.Begins"/>).</summary>
     internal long Began { get; }
@@ -276,6 +291,9 @@ internal sealed class QueryMemory : IDisposable
     /// <summary>The bytes the query holds of its budget.</summary>
     internal long Held => Volatile.Read(ref _held);
 
+    /// <summary>The bytes the query holds of its budget, and its blocks past them of the process's.</summary>
+    internal long HeldWhole => Held + (Volatile.Read(ref _account)?.ReservedPast ?? 0);
+
     /// <summary>The bytes of the blocks its account counts, drawn on what the query reserved or past it.</summary>
     internal long BlocksHeld => Volatile.Read(ref _account)?.Held ?? 0;
 
@@ -350,6 +368,12 @@ internal sealed class QueryMemory : IDisposable
     /// <summary>The ceiling of the query's budget, as it stands, or the process's when that is less.</summary>
     internal long Ceiling => _budget.LeastCeiling;
 
+    /// <summary>
+    /// What a batch of the query's result weighs at most: a sixteenth of the ceiling, 64 KiB at the least. Its reader may keep it
+    /// as long as it likes, and nothing then gives it back.
+    /// </summary>
+    internal long BatchBytes => Math.Max(1L << 16, Ceiling / 16);
+
     /// <summary>The bytes its tables hold, as last measured: at most what it holds of its budget, which keeps room for their growth.</summary>
     internal long Measured => Volatile.Read(ref _measured);
 
@@ -390,14 +414,41 @@ internal sealed class QueryMemory : IDisposable
         return true;
     }
 
-    /// <summary><see cref="TryGrow"/>, but false at once when the room is not there: no memory kept let go, nor a collection, to make it.</summary>
-    internal bool TryGrowInRoom(long bytes) => _budget.HasRoom(bytes) && TryGrow(bytes);
+    /// <summary>
+    /// <see cref="TryGrow"/>, but false at once when the room is not there, or other work goes on by it (<see cref="TrySee"/>):
+    /// no memory kept let go, nor a collection, to make it.
+    /// </summary>
+    internal bool TryGrowInRoom(long bytes)
+    {
+        if (!_budget.TrySee(bytes))
+        {
+            return false;
+        }
+
+        try
+        {
+            return TryGrow(bytes);
+        }
+        finally
+        {
+            _budget.Unsee(bytes);
+        }
+    }
 
     /// <summary>Whether the budget and the process's hold <paramref name="bytes"/> more now, whoever waits for them.</summary>
     internal bool HasRoom(long bytes) => _budget.HasRoom(bytes);
 
-    /// <summary>Whether nothing waits for memory, and there is room for <paramref name="bytes"/> more for each piece of work that goes on (<see cref="QueryMemoryBudget.HasRoomForEach"/>).</summary>
-    internal bool HasRoomForEach(long bytes) => LineIsEmpty && _budget.HasRoomForEach(bytes);
+    /// <summary>
+    /// Whether nothing waits for memory, and there is room for <paramref name="bytes"/> more that no other work goes on by: a
+    /// piece of work goes on by it then, holding nothing ahead, until <see cref="Unsee"/> (<see cref="QueryMemoryBudget.TrySee"/>).
+    /// </summary>
+    internal bool TrySee(long bytes) => LineIsEmpty && _budget.TrySee(bytes);
+
+    /// <summary><see cref="TrySee"/>, whatever waits for memory: for work that gives back more than it takes once it is done, which waits for no one.</summary>
+    internal bool TrySeePastLine(long bytes) => _budget.TrySee(bytes);
+
+    /// <summary>A piece of work is done with the room it went on by (<see cref="TrySee"/>).</summary>
+    internal void Unsee(long bytes) => _budget.Unsee(bytes);
 
     /// <summary>
     /// What a query that writes its groups to the scratch goes down to: three quarters of its budget's ceiling; of its share
@@ -546,6 +597,12 @@ internal sealed class QueryMemory : IDisposable
     /// <summary>The query waits on something outside, its reader or another question, until disposed.</summary>
     internal Doing Outside() => new Doing(this, OutsideOne);
 
+    /// <summary>
+    /// The stretch under way (<see cref="Runs"/>) goes on no more until disposed: it waits for a lane of the session's, which
+    /// the pieces of other questions hold, and those may wait for memory.
+    /// </summary>
+    internal Doing Pauses() => new Doing(this, -RunOne);
+
     /// <summary>A piece of the query's work that may wait for memory (<see cref="MemoryStep"/>).</summary>
     internal MemoryStep Step() => new MemoryStep(this);
 
@@ -556,7 +613,7 @@ internal sealed class QueryMemory : IDisposable
     /// <summary>One more of the query's steps waits for memory, or one fewer.</summary>
     internal void StepWaits(int change) => Do(change * WaitOne);
 
-    /// <summary>What a query does until disposed (<see cref="Runs"/>, <see cref="Outside"/>); the default, nothing.</summary>
+    /// <summary>What a query does until disposed (<see cref="Runs"/>, <see cref="Outside"/>, <see cref="Pauses"/>); the default, nothing.</summary>
     internal readonly struct Doing : IDisposable
     {
         private readonly QueryMemory? _memory;
@@ -815,5 +872,27 @@ internal sealed class QueryMemory : IDisposable
         return new VortexMemoryException(string.Create(
             CultureInfo.InvariantCulture,
             $"The {what} {holds} and asks for {asking:N0} more, past its memory budget of {_budget.CeilingBytes:N0} bytes, {_budget.ReservedBytes:N0} of which every query under it holds{shared}; the process leaves its queries {process.CeilingBytes:N0} bytes, the rest of its memory holding {process.RestText()}. Give its session a larger QueryMemoryBudget, group by fewer keys at once, or lower the degree of parallelism: each lane holds a table of the groups it meets.")) { Asked = scratch ? 0 : asking };
+    }
+
+    /// <summary>
+    /// The exception a query fails with when <paramref name="what"/> asks for <paramref name="asking"/> bytes its budget grants
+    /// and the heap has no room for, all that the process keeps given back (<see cref="QueryMemoryBudget.MakeRoom"/>).
+    /// </summary>
+    /// <param name="what">The operator.</param>
+    /// <param name="asking">The bytes it asks for.</param>
+    /// <param name="again">
+    /// Whether the piece of work may start again. It then asks for the whole budget, for no count of bytes tells what the heap
+    /// lacks: it goes on in smaller parts, or once nothing else goes on. Told the block's bytes, which the budget has, it would
+    /// ask for the same block at once.
+    /// </param>
+    /// <param name="failure">The collector's.</param>
+    internal VortexMemoryException HeapExceeded(string what, long asking, bool again, OutOfMemoryException failure)
+    {
+        QueryMemoryBudget.CountRefusal();
+        return new VortexMemoryException(
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"The {what} holds {Held:N0} bytes and asks for {asking:N0} more, which its memory budget of {_budget.CeilingBytes:N0} bytes grants and the process's heap has no room for: {QueryMemoryBudget.Process.ReservedBytes:N0} held by every query, the rest of its memory holding {QueryMemoryBudget.Process.RestText()}. Run it in a 64-bit process, give the heap a higher limit, or lower the degree of parallelism."),
+            failure) { Asked = again ? Ceiling : 0 };
     }
 }

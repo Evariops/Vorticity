@@ -30,11 +30,14 @@ namespace Vorticity.Aggregating;
 /// groups not delivered (<see cref="GiveOverAsync"/>).
 /// </para>
 /// </remarks>
-internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
+internal sealed class StreamingGroupBatches : ResultBatches
 {
     private readonly AggregationQuery _query;
     private readonly CancellationToken _cancellationToken;
-    private readonly int _batchRows;
+    private int _batchRows;
+
+    // The groups whose chosen rows were read for the batch to come (ReadGivenAsync); 0 when none are read a batch at a time.
+    private int _givenAtOnce;
     private readonly long[] _skips;
     private readonly long[] _takes;
     private long _resultSkip;
@@ -106,7 +109,7 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
         _cancellationToken = cancellationToken;
         _zones = zones;
         int asked = query.Host.Spec().Options.BatchRows;
-        _batchRows = asked > 0 ? asked : GroupBatches.BatchRows;
+        _batchRows = asked > 0 ? asked : GroupBatches.Rows;
         (_skips, _takes) = StreamMark.Counts(query);
         _resultSkip = query.Skip;
         _resultTake = query.Take;
@@ -212,10 +215,34 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
         return false;
     }
 
-    public RecordBatch Current => _rest is { } rest ? rest.Current : _current ?? throw new InvalidOperationException("The stream has no current batch.");
+    private protected override QueryMemory? Memory => _rest is { } rest ? rest.Holder : _done ? null : _memory;
+
+    internal override RecordBatch Built => _rest?.Built ?? _current!;
+
+    internal override VortexSession Session => _query.Session;
+
+    internal override VortexSchema Schema => _query.Schema;
+
+    internal override int BatchRows => _batchRows;
+
+    internal override CancellationToken CancellationToken => _cancellationToken;
+
+    internal override IDisposable? Leave()
+    {
+        if (_rest is { } rest)
+        {
+            return rest.Leave();
+        }
+
+        LeftBatch left = new LeftBatch(_current, _store, _arena);
+        _current = null;
+        _store = null;
+        _arena = null;
+        return left;
+    }
 
     [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
-    public async ValueTask<bool> MoveNextAsync()
+    internal override async ValueTask<bool> BuildAsync()
     {
         if (_rest is not null)
         {
@@ -231,6 +258,8 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
                     Release();
                     return false;
                 }
+
+                await ReadGivenAsync().ConfigureAwait(false);
             }
             catch (VortexMemoryException) when (_spec is not null && _mark.Resumes)
             {
@@ -238,8 +267,17 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
                 return await RestAsync().ConfigureAwait(false);
             }
         }
+        else
+        {
+            await ReadGivenAsync().ConfigureAwait(false);
+        }
 
         Emit();
+        if (_closedNext >= _closedCount || _query.ChosenReader == _query.Operators.Length)
+        {
+            _outcome!.LetBuiltChosen();
+        }
+
         return true;
     }
 
@@ -297,31 +335,48 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
                 }
 
                 // A group open across two ranges merges their states, which may grow while the ranges in
-                // flight hold the rest of the budget: the merge takes past it rather than fail halfway, and
-                // the ranges go, the rest of the rows streaming on one lane.
+                // flight hold the rest of the budget. With no room for what they grow by at most, the range goes
+                // with them, and its rows stream on one lane with the rest. Taken past the budget instead, the
+                // values of one group brought a stream of four lanes to one and a half times its budget.
+                bool absorbs = (_zones is not null || _absorbs) && _partition!.Keys!.Count < range.Keys!.Count;
+                long most = absorbs ? range.GrowthFor(_partition!, _partition!.Keys!.Count) : _partition!.GrowthFor(range, range.Keys!.Count);
+                if (!_memory.TrySeePastLine(most))
+                {
+                    range.LetGo();
+                    await NarrowAsync().ConfigureAwait(false);
+                    continue;
+                }
+
                 long merging = Stopwatch.GetTimestamp();
                 bool overdrawn;
-                if ((_zones is not null || _absorbs) && _partition!.Keys!.Count < range.Keys!.Count)
+                try
                 {
-                    // On a key its zones prove final, most of a range's groups are closed by the floor its own
-                    // rows raise: the few groups left open go into the range, which becomes the partition,
-                    // rather than every group of the range into them. On 4M rows of a key late by 2 500 at
-                    // fourteen lanes, following put 31 ranges of 33 000 groups each into the open ones, in
-                    // series: 6.3 ms of 15.7. On a sorted key, every group of a range is closed but its last,
-                    // and one value is open before it.
-                    AggregationPartition open = _partition;
-                    overdrawn = _zones is not null ? range.AbsorbPast(open, ref _numbers) : range.AbsorbOpen(open, ref _numbers);
-                    _partition = range;
-                    _outcome?.LetChosen();
-                    _outcome = new AggregationOutcome(_query.Plan, range.Slots, range.Keys, default) { Memory = _memory };
-                    open.LetGo();
-                }
-                else
-                {
-                    overdrawn = _partition!.FollowPast(range, ref _numbers);
+                    if (absorbs)
+                    {
+                        // On a key its zones prove final, most of a range's groups are closed by the floor its own
+                        // rows raise: the few groups left open go into the range, which becomes the partition,
+                        // rather than every group of the range into them. On 4M rows of a key late by 2 500 at
+                        // fourteen lanes, following put 31 ranges of 33 000 groups each into the open ones, in
+                        // series: 6.3 ms of 15.7. On a sorted key, every group of a range is closed but its last,
+                        // and one value is open before it.
+                        AggregationPartition open = _partition;
+                        overdrawn = _zones is not null ? range.AbsorbPast(open, ref _numbers) : range.AbsorbOpen(open, ref _numbers);
+                        _partition = range;
+                        _outcome?.LetChosen();
+                        _outcome = new AggregationOutcome(_query.Plan, range.Slots, range.Keys, default) { Memory = _memory };
+                        open.LetGo();
+                    }
+                    else
+                    {
+                        overdrawn = _partition!.FollowPast(range, ref _numbers);
 
-                    // The range's groups live in the partition now: its tables go, and what it held.
-                    range.LetGo();
+                        // The range's groups live in the partition now: its tables go, and what it held.
+                        range.LetGo();
+                    }
+                }
+                finally
+                {
+                    _memory.Unsee(most);
                 }
 
                 _mergeTicks += Stopwatch.GetTimestamp() - merging;
@@ -389,7 +444,7 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
         _peakBytes = _memory?.Peak ?? 0;
         _window = _query.Host.Counters.Window;
         AggregationQuery rest = _mark.Rest(_query, _spec!, Descends(_query));
-        LetGo();
+        LetTables();
         await StopAsync().ConfigureAwait(false);
         _rest = new GroupBatches(rest, _cancellationToken, _position);
     }
@@ -398,7 +453,7 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
     private async ValueTask<bool> RestAsync()
     {
         AggregationPlan plan = _query.Plan;
-        bool any = await _rest!.MoveNextAsync().ConfigureAwait(false);
+        bool any = await _rest!.BuildAsync().ConfigureAwait(false);
         _query.Host.Counters.Window = _window;
         if (!any && !_ended)
         {
@@ -424,7 +479,7 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
         await CloseAsync(all: true).ConfigureAwait(false);
     }
 
-    public async ValueTask DisposeAsync()
+    private protected override async ValueTask LetGoAsync()
     {
         if (_rest is not null)
         {
@@ -466,7 +521,13 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
         (ColumnShape[] columns, int[] inputs) = AggregationEngine.Columns(plan, new AggregateSlot?[plan.Aggregates.Length]);
         ScanSpec spec = await host.AlignedSpecAsync(plan, _query.RowFilter, _cancellationToken, _query.Operators).ConfigureAwait(false);
         _spec = spec;
-        ScanSpec pass = AggregationEngine.PassSpec(spec, columns, plan, host.Source.Schema);
+        if (plan.Chosen.Length > 0)
+        {
+            _batchRows = ChosenFetch.Batched(spec, _memory, _batchRows);
+        }
+
+        // A batch's groups stay in the partition while their reader has them in hand: a sixteenth of the budget's at most.
+        ScanSpec pass = AggregationEngine.Batched(AggregationEngine.PassSpec(spec, columns, plan, host.Source.Schema), _memory, 1, AggregationEngine.LaneRowBytes);
         int streaming = _mark.Component;
 
         // A source that brings the rows in the component's order when asked is asked, backwards
@@ -561,6 +622,7 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
             ranges,
             lanes,
             host.Source.Session.Lanes,
+            memory,
             async (rows, token) =>
             {
                 AggregationPartition range = new AggregationPartition(
@@ -646,8 +708,8 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
     }
 
     /// <summary>
-    /// Closes the groups now final and passes them through the operators, reading their chosen rows
-    /// before the first operator that reads one, for the groups left, or else for those delivered.
+    /// Closes the groups now final and passes them through the operators, reading the chosen rows of the groups left before
+    /// the first operator that reads one, or else those of each batch as it is given (<see cref="ReadGivenAsync"/>).
     /// </summary>
     private async ValueTask CloseAsync(bool all)
     {
@@ -659,16 +721,28 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
         }
 
         int operators = _query.Operators.Length;
-        bool chosen = _query.Plan.Chosen.Length > 0;
-        int reader = chosen ? _query.ChosenReader : operators;
+        int reader = _query.Plan.Chosen.Length > 0 ? _query.ChosenReader : operators;
         int count = Through(0, reader, _closedCount);
-        if (chosen && count > 0)
+        if (reader < operators && count > 0)
         {
-            await ChosenFetch.FetchAsync(_outcome!, _query.Host.Source, _pass!, _query.Host.Counters, new BlockSlice<int>(_closed, 0, count), _cancellationToken)
-                .ConfigureAwait(false);
+            await ReadChosenAsync(new BlockSlice<int>(_closed, 0, count)).ConfigureAwait(false);
         }
 
         _closedCount = reader < operators ? Through(reader, operators, count) : count;
+    }
+
+    /// <summary>
+    /// The chosen rows of the next groups given, which no operator reads: read for every group closed at once, those of a
+    /// range on four lanes took a quarter of the budget to be read by, before the first was given.
+    /// </summary>
+    private ValueTask ReadGivenAsync() => _query.Plan.Chosen.Length > 0 && _query.ChosenReader == _query.Operators.Length
+        ? ReadChosenAsync(new BlockSlice<int>(_closed, _closedNext, _givenAtOnce = ChosenFetch.AtOnce(_memory, Math.Min(_batchRows, _closedCount - _closedNext))))
+        : default;
+
+    private async ValueTask ReadChosenAsync(BlockSlice<int> groups)
+    {
+        using QueryMemory.Doing running = _memory!.Runs();
+        await ChosenFetch.FetchAsync(_outcome!, _query.Host.Source, _pass!, _query.Host.Counters, groups, _cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -761,16 +835,10 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
             _query.Plan.LastFirstBatchTicks = Stopwatch.GetTimestamp() - _started;
         }
 
-        int count = Math.Min(_batchRows, _closedCount - _closedNext);
-        ReadOnlySpan<int> groups = _closed.AsSpan(_closedNext, count);
         StructStore store = Store();
         store.Truncate(0);
-        ResultColumn[] columns = _query.Columns;
-        for (int c = 0; c < columns.Length; c++)
-        {
-            columns[c].Append(_outcome!, store.Children[c], groups);
-        }
-
+        ReadOnlySpan<int> groups = _closed.AsSpan(_closedNext, Math.Min(_givenAtOnce > 0 ? _givenAtOnce : _batchRows, _closedCount - _closedNext));
+        int count = ResultColumn.AppendWithin(_query.Columns, _outcome!, store, groups, _memory?.BatchBytes ?? long.MaxValue);
         _current?.Dispose();
         CanonicalArena arena = _arena!;
         arena.ResetKeepingBlocks();
@@ -796,7 +864,7 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
 
     private void Release()
     {
-        LetGo();
+        LetTables();
         End();
     }
 
@@ -811,7 +879,7 @@ internal sealed class StreamingGroupBatches : IAsyncEnumerator<RecordBatch>
     }
 
     /// <summary>Everything the stream holds given back; its memory once the ranges in flight are awaited.</summary>
-    private void LetGo()
+    private void LetTables()
     {
         _done = true;
         _ranges?.Stop();
@@ -1020,6 +1088,11 @@ internal sealed class StreamMark
 /// is theirs and a range's groups go out once it and those before it are done. Every range started is a task
 /// awaited, here or when the stream is disposed, and cancelled when what is left is not wanted.
 /// </summary>
+/// <remarks>
+/// A range counts among the work that goes on (<see cref="QueryMemory.Runs"/>) once it has its lane, and the reader that
+/// waits for it no sooner: the lanes may all be held by pieces of other questions that wait for memory, each told to wait on
+/// while any work goes on. Four such questions at four lanes held one another up for good.
+/// </remarks>
 internal sealed class StreamingRanges<T> : IAsyncDisposable
     where T : class
 {
@@ -1027,8 +1100,11 @@ internal sealed class StreamingRanges<T> : IAsyncDisposable
 
     // What the ranges read, read ahead of them; ends with them.
     private readonly IAsyncDisposable? _reads;
+    private readonly QueryMemory _memory;
     private readonly Func<RowRange, CancellationToken, Task<T>> _group;
-    private readonly Task<T>?[] _flight;
+
+    // Each range's work, once it has its lane.
+    private readonly Task<Task<T>>?[] _flight;
     private readonly Action<T> _letGo;
     private readonly CancellationTokenSource _stop;
     private readonly Execution.LaneBudget _lanes;
@@ -1036,15 +1112,16 @@ internal sealed class StreamingRanges<T> : IAsyncDisposable
     private int _started;
 
     internal StreamingRanges(
-        RowRange[] ranges, int degree, Execution.LaneBudget lanes, Func<RowRange, CancellationToken, Task<T>> group,
+        RowRange[] ranges, int degree, Execution.LaneBudget lanes, QueryMemory memory, Func<RowRange, CancellationToken, Task<T>> group,
         Action<T> letGo, IAsyncDisposable? reads, CancellationToken cancellationToken)
     {
         _reads = reads;
         _ranges = ranges;
         _lanes = lanes;
+        _memory = memory;
         _group = group;
         _letGo = letGo;
-        _flight = new Task<T>?[Math.Max(1, Math.Min(degree, ranges.Length))];
+        _flight = new Task<Task<T>>?[Math.Max(1, Math.Min(degree, ranges.Length))];
         _stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
     }
 
@@ -1058,7 +1135,13 @@ internal sealed class StreamingRanges<T> : IAsyncDisposable
         }
 
         int at = _next % _flight.Length;
-        T worked = await _flight[at]!.ConfigureAwait(false);
+        Task<T> working;
+        using (_flight[at]!.IsCompleted ? default : _memory.Pauses())
+        {
+            working = await _flight[at]!.ConfigureAwait(false);
+        }
+
+        T worked = await working.ConfigureAwait(false);
         _flight[at] = null;
         _next++;
         Start();
@@ -1074,11 +1157,11 @@ internal sealed class StreamingRanges<T> : IAsyncDisposable
 
         // Their outcome is no one's now, a failure included: awaited, so that nothing is left running.
         List<Task> running = [];
-        foreach (Task<T>? grouping in _flight)
+        foreach (Task<Task<T>>? grouping in _flight)
         {
             if (grouping is not null)
             {
-                running.Add(grouping);
+                running.Add(grouping.Unwrap());
             }
         }
 
@@ -1101,18 +1184,24 @@ internal sealed class StreamingRanges<T> : IAsyncDisposable
         }
     }
 
-    /// <summary>Range <paramref name="rows"/> grouped on a lane of the session's, once one is free.</summary>
-    private async Task<T> GroupedAsync(RowRange rows, CancellationToken token)
+    /// <summary>Range <paramref name="rows"/> grouped on a lane of the session's, asked for at once: its work, given once it has the lane.</summary>
+    private async Task<Task<T>> GroupedAsync(RowRange rows, CancellationToken token)
     {
-        T? grouped = null;
-        await Execution.Lanes.RunHeldAsync(_lanes, async () => grouped = await _group(rows, token).ConfigureAwait(false), token).ConfigureAwait(false);
-        return grouped!;
+        long entered = await _lanes.EnterAsync(token).ConfigureAwait(false);
+        return Execution.Lanes.RunOnAsync(
+            _lanes,
+            entered,
+            async () =>
+            {
+                using QueryMemory.Doing running = _memory.Runs();
+                return await _group(rows, token).ConfigureAwait(false);
+            });
     }
 
     /// <summary>
-    /// Starts the ranges the window has room for, on the pool, in the order of the rows: the pool
-    /// takes them in that order, so the range waited for is never queued behind the others. The
-    /// first is a block, which answers as the first batch of one stream would.
+    /// Starts the ranges the window has room for, on the pool, in the order of the rows: each asks for its lane here, in
+    /// that order, so the range waited for is never behind the others. The first is a block, which answers as the first
+    /// batch of one stream would.
     /// </summary>
     private void Start()
     {

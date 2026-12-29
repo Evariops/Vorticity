@@ -161,7 +161,7 @@ internal static class GrowthReads
         // told by the row it lies at.
         int degree = spec.Options.DegreeOfParallelism > 0 ? spec.Options.DegreeOfParallelism : source.Session.Options.MaxDegreeOfParallelism;
         ScanSpec pass = AggregationEngine.PassSpec(spec, columns, plan, source.Schema) with { Answering = null };
-        using Rereading rereading = await Rereading.BeginAsync(memory, Math.Clamp(degree, 1, ranges.Count), pass, cancellationToken).ConfigureAwait(false);
+        using Rereading rereading = await Rereading.BeginAsync(memory, Math.Clamp(degree, 1, ranges.Count), pass, beside: 0, cancellationToken).ConfigureAwait(false);
         Reading reading = new Reading(
             plan, columns, Array.FindIndex(columns, known => known.Is(node.Input!)), Array.FindIndex(columns, known => known.Is(node.Order!)),
             plan.Filters.FilterOf[aggregate], anchors, owners, source, spec.Rows, metrics,

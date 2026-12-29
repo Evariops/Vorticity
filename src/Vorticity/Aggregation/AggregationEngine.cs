@@ -911,6 +911,18 @@ internal sealed class AggregationOutcome
         }
     }
 
+    /// <summary>
+    /// The values of the chosen rows let go (<see cref="LetChosen"/>) once a batch is built of them, when memory is short: the
+    /// next batch reads others, and a reader that stops there would hold both until it comes back.
+    /// </summary>
+    internal void LetBuiltChosen()
+    {
+        if (Memory is { IsShort: true })
+        {
+            LetChosen();
+        }
+    }
+
     /// <summary>The values of a column of chosen rows, as the last fetch left them.</summary>
     internal ChosenValues ChosenOf(IChosenColumn column)
     {
@@ -2024,8 +2036,9 @@ internal sealed class AggregationPartition
     private long MostFor(int rows) => GrowthFor(rows) + (_core?.FlushBytes((Keys?.Count ?? 0) + rows) ?? 0);
 
     /// <summary>
-    /// Whether the lane folds a batch of <paramref name="rows"/> rows whole: there is room for the most it may take on every
-    /// lane that goes on, which it then holds nothing of, or it holds that much ahead now (<see cref="MemoryStep.Holds"/>).
+    /// Whether the lane folds a batch of <paramref name="rows"/> rows whole: there is room for the most it may take, which no
+    /// other lane goes on by and it holds nothing of (<see cref="MemoryStep.Sees"/>), or it holds that much ahead now
+    /// (<see cref="MemoryStep.Holds"/>).
     /// Folded in parts otherwise (<see cref="ProcessInPartsAsync"/>).
     /// </summary>
     /// <remarks>
@@ -2045,7 +2058,7 @@ internal sealed class AggregationPartition
         }
 
         long most = MostFor(rows);
-        if (most <= 0 || Memory!.HasRoomForEach(most))
+        if (most <= 0 || step.Sees(most))
         {
             return true;
         }
@@ -2163,9 +2176,36 @@ internal sealed class AggregationPartition
     internal bool Behind => Core is { Starved: true } || Emitter is { Overflowing: true };
 
     /// <summary>
+    /// The most bytes of a question's groups that go on past a budget others fill rather than to the scratch, a sixteenth of the
+    /// budget when that is less.
+    /// </summary>
+    private const long MostKeptPast = 1L << 20;
+
+    /// <summary>
+    /// Whether the groups the lane can write to the scratch, the core's, or its table's, weigh too little to be worth a run: the
+    /// lanes' together a sixteenth of the budget at most.
+    /// </summary>
+    private bool WeighsLittle
+    {
+        get
+        {
+            long least = Math.Min(Memory!.Ceiling / 16, MostKeptPast);
+            return _core is { } lane ? lane.Core.HeldBytes < least : TableBytes < least / Math.Max(1, Pressure?.Running ?? Lanes);
+        }
+    }
+
+    /// <summary>
+    /// What the lane's table holds: the blocks of its account, and what lies apart from them, a sketch's own arrays, as last
+    /// read. By the blocks alone, a lane whose hundred sketches weighed a megabyte and a half was never worth a run, and grew
+    /// past the budget by all of them.
+    /// </summary>
+    private long TableBytes => (_arrays?.Out ?? 0) + Measured;
+
+    /// <summary>
     /// Holds what <paramref name="rows"/> rows may take (<see cref="MostFor"/>), in the budget's line. The groups the lane can
     /// write to the scratch meanwhile, its table or the core's, go there when an older question needs their room, and when
-    /// nothing else goes on that would make the lane's.
+    /// nothing else goes on that would make the lane's: once they weigh a sixteenth of the budget, and all of them. Written
+    /// at each refusal, under a budget others hold whole, the groups of a million rows go there 64 rows at a time, in 20 s.
     /// </summary>
     private async ValueTask HoldAsync(int rows, CancellationToken cancellationToken)
     {
@@ -2179,6 +2219,11 @@ internal sealed class AggregationPartition
                 return;
             }
 
+            if (!step.ToldToGive && WeighsLittle)
+            {
+                break;
+            }
+
             gave = await GiveAsync(step, cancellationToken).ConfigureAwait(false);
         }
 
@@ -2190,7 +2235,7 @@ internal sealed class AggregationPartition
             // past the budget each array is counted as it comes. The first groups of an order that weigh on the budget by
             // themselves go no further: the question is asked again of every group, which go to the scratch.
             if (!await step.RoomAsync(most, cancellationToken).ConfigureAwait(false) && Top is not null && (_plan.LanesSpill || _plan.CoreSpills)
-                && _arrays!.Out > Memory!.Ceiling / 16)
+                && TableBytes > Memory!.Ceiling / 16)
             {
                 throw TopRefused(most);
             }
@@ -2248,7 +2293,7 @@ internal sealed class AggregationPartition
                 lane.GiveBatches();
             }
 
-            await lane.Core.SpillAsync(step, cancellationToken, whole: step.ToldToGive).ConfigureAwait(false);
+            await lane.Core.SpillAsync(step, cancellationToken, whole: step.ToldToGive || Memory!.Held <= Memory.SpillsDownTo).ConfigureAwait(false);
             lane.Core.LetIdleSlabs();
             return true;
         }
@@ -2867,10 +2912,16 @@ internal sealed class AggregationPartition
     /// grows one, that the budget would not grant. The lanes grow together, and each one's doubling past
     /// the budget would come at once. A lane whose table spills empties it into its scratch a page at a
     /// time instead, and asks only when its next batch may make its table grow: a table at its size for
-    /// good would otherwise go to the scratch under a budget that holds it twice.
+    /// good would otherwise go to the scratch under a budget that holds it twice. Never a table that weighs little
+    /// (<see cref="WeighsLittle"/>), under a budget others fill.
     /// </summary>
     private bool MemoryPressed()
     {
+        if (_spilling && Memory is not null && WeighsLittle)
+        {
+            return false;
+        }
+
         if (_arrays is { Overdrawn: true })
         {
             return true;
@@ -3708,13 +3759,25 @@ internal sealed class AggregationPartition
 
     /// <summary>
     /// Reserves <paramref name="bytes"/>, what a merge into the partition grows its tables by, before the
-    /// merge starts: its arrays come out of them until <see cref="GiveBackAhead"/>. Whether the budget
+    /// merge starts: its arrays come out of them until <see cref="EndMerge"/>. Whether the budget
     /// granted them; true for a partition nothing counts.
     /// </summary>
     internal bool ReserveAhead(long bytes) => _arrays is null || _arrays.ReserveAhead(bytes);
 
-    /// <summary>What <see cref="ReserveAhead"/> reserved and the merge did not use, given back.</summary>
-    internal void GiveBackAhead() => _arrays?.GiveBackAhead();
+    /// <summary>
+    /// The merge <see cref="ReserveAhead"/> reserved for is done: what its groups grew to outside the arrays its account hands
+    /// out comes out of what was reserved, and the rest is given back. Given back whole and asked for again, that room went
+    /// to the lanes that fold meanwhile, and a merge of sketches passed a budget of 4 MiB by 1.2.
+    /// </summary>
+    internal void EndMerge()
+    {
+        if (Memory is { } memory)
+        {
+            Account(memory, reserved: true);
+        }
+
+        _arrays?.GiveBackAhead();
+    }
 
     /// <summary>Gives back what the partition reserved past what its groups hold: the room for a doubling, once its table grows no more.</summary>
     internal void Trim()
@@ -3744,7 +3807,12 @@ internal sealed class AggregationPartition
     /// replaced stay in the heap until a collection, as much as they grew by when they doubled. Past
     /// the budget, the query fails, its memory given back as it unwinds.
     /// </summary>
-    private void Account(QueryMemory memory)
+    /// <param name="memory">The query's memory.</param>
+    /// <param name="reserved">
+    /// Whether a merge that reserved ahead brought them (<see cref="EndMerge"/>): they come out of that first, and once, as no
+    /// batch grows the table before the next merge reserves what it grows it by.
+    /// </param>
+    private void Account(QueryMemory memory, bool reserved = false)
     {
         long footprint = OutsideAccount;
         if (footprint != Measured)
@@ -3759,7 +3827,14 @@ internal sealed class AggregationPartition
         }
 
         // The lane's first tables come out of the working memory it was admitted with.
-        long need = (2 * Math.Max(0, footprint - AggregationEngine.LaneTables)) - Accounted;
+        long need = ((reserved ? 1 : 2) * Math.Max(0, footprint - AggregationEngine.LaneTables)) - Accounted;
+        if (reserved && need > 0)
+        {
+            long taken = _arrays?.TakeAhead(need) ?? 0;
+            Accounted += taken;
+            need -= taken;
+        }
+
         if (need <= 0)
         {
             return;
@@ -4795,7 +4870,7 @@ internal static class AggregationEngine
             // new groups, on every lane at once, a sixteenth of the ceiling at most, which is what a lane
             // takes past the budget before it writes its table. Asked only of a budget that would cut them.
             int spilledRow = spill is not null && plan.Grouped && !sorted && top is null
-                && memory.Ceiling / 16 / asked / LaneRowBytes < GroupBatches.BatchRows && !GroupCore.Holds(plan, settled, source, facts) ? LaneRowBytes : 0;
+                && memory.Ceiling / 16 / asked / LaneRowBytes < GroupBatches.Rows && !GroupCore.Holds(plan, settled, source, facts) ? LaneRowBytes : 0;
             pass = Batched(pass, memory, asked, spilledRow);
             if (top is { Closed: true, Kept: > KeyTop.MostClosedAlone } && asked == 1)
             {
@@ -5494,7 +5569,7 @@ internal static class AggregationEngine
             pass = pass.Under(memory);
         }
 
-        int asked = pass.Options.BatchRows > 0 ? pass.Options.BatchRows : GroupBatches.BatchRows;
+        int asked = pass.Options.BatchRows > 0 ? pass.Options.BatchRows : GroupBatches.Rows;
         long room = spilledRow > 0 ? memory.Ceiling / 16 / Math.Max(1, lanes) / spilledRow : memory.Ceiling / 4 / Math.Max(1, lanes) / CoreRowBytes;
         if (room >= asked)
         {

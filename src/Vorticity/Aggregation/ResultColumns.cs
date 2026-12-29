@@ -27,6 +27,36 @@ internal abstract class ResultColumn
     /// <summary>Appends the values of <paramref name="groups"/>, in order, to <paramref name="store"/>, a store of <see cref="Type"/>.</summary>
     internal abstract void Append(AggregationOutcome outcome, ColumnStore store, ReadOnlySpan<int> groups);
 
+    /// <summary>The groups written to a batch before what they weigh is read.</summary>
+    private const int Weighed = 4_096;
+
+    /// <summary>
+    /// Appends the values of the first of <paramref name="groups"/> to <paramref name="store"/>, a column of it each of
+    /// <paramref name="columns"/>: as many as weigh <paramref name="most"/> bytes, read as they are written, whatever their texts.
+    /// </summary>
+    /// <returns>The groups appended, one at least when there is any.</returns>
+    internal static int AppendWithin(ResultColumn[] columns, AggregationOutcome outcome, StructStore store, ReadOnlySpan<int> groups, long most)
+    {
+        int count = 0;
+        while (count < groups.Length)
+        {
+            ReadOnlySpan<int> next = groups.Slice(count, Math.Min(Weighed, groups.Length - count));
+            for (int c = 0; c < columns.Length; c++)
+            {
+                columns[c].Append(outcome, store.Children[c], next);
+            }
+
+            count += next.Length;
+            store.Commit();
+            if (store.CommittedBytes >= most)
+            {
+                break;
+            }
+        }
+
+        return count;
+    }
+
     /// <summary>
     /// The order of the values of <paramref name="groups"/>, position <c>i</c> being group
     /// <c>groups[i]</c>, read into an array of the pool rather than built into a column, when they are

@@ -62,7 +62,7 @@ internal sealed class DistinctLanes : IAsyncDisposable
         _memory = memory;
         _index = index;
         _rows = rows;
-        _ranges = new StreamingRanges<GivenValues>(rows, lanes, source.Session.Lanes, MeetAsync, Let, reads: null, cancellationToken);
+        _ranges = new StreamingRanges<GivenValues>(rows, lanes, source.Session.Lanes, memory, MeetAsync, Let, reads: null, cancellationToken);
     }
 
     /// <summary>The rows from the first range the reader has not taken on.</summary>

@@ -84,7 +84,9 @@ public sealed partial class DistributionTests
                 Assert.Equal(alone.Buckets(), stepped.Buckets());
                 Assert.Equal(alone.Count, stepped.Count);
                 Assert.Equal(alone.Zeros, stepped.Zeros);
-                Assert.Equal(alone.Bytes, stepped.Bytes);
+
+                // Eight values are kept with their group's, for no array.
+                Assert.Equal(alone.Count > 8 ? alone.Bytes : 0, stepped.Bytes);
             }
         }
     }

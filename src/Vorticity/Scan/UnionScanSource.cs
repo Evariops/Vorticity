@@ -398,7 +398,7 @@ internal sealed class UnionScanSource : ScanSource, IRowsCapability, IStatistics
         }
 
         SortKey key = new SortKey(new ColumnFieldExpr(path), TopRows.TypeOf(this, path), spec.Descending);
-        ExternalSort sort = new ExternalSort(Session, schema, [key], delivered, memory, GroupBatches.BatchRows);
+        ExternalSort sort = new ExternalSort(Session, schema, [key], delivered, memory, GroupBatches.Rows);
         await using (sort.ConfigureAwait(false))
         {
             await foreach (RecordBatch batch in ConcatAsync(kept, metrics, cancellationToken).ConfigureAwait(false))

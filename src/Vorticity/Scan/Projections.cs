@@ -50,7 +50,7 @@ public sealed class Projection<TResult>
     public Projection<TResult> Take(int count) => new Projection<TResult>((ProjectionQuery)_query.Limit(0, count));
 
     /// <summary>The distinct values, each the first time it is met: a group by the value with no aggregate, which streams.</summary>
-    /// <returns>The distinct values, in the order they are first met.</returns>
+    /// <returns>The distinct values, in no order promised.</returns>
     public Aggregation<TResult> Distinct() => new Aggregation<TResult>(_query.Distinct());
 
     /// <summary>The values as a scan of a record of one member, which takes the value.</summary>

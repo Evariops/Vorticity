@@ -130,6 +130,10 @@ internal sealed class DistinctValues<TValue>
     internal long GrowthFor(int values) =>
         (_count + (long)values) * 2 > _slots.Length ? FootprintOf((int)Math.Min(_count + (long)values, int.MaxValue / 4)) : 0;
 
+    /// <summary><see cref="GrowthFor(int)"/> for the values of <paramref name="other"/> (<see cref="MergeAll"/>), more than those held: the slots taken for those come first.</summary>
+    internal long GrowthFor(DistinctValues<TValue> other) =>
+        GrowthFor(other._count) is > 0 and long all ? all + (other._count > _count ? FootprintOf(other._count) : 0) : 0;
+
     /// <summary>Gives the slots back to their account: the values are let go, and read no more.</summary>
     internal void Release()
     {

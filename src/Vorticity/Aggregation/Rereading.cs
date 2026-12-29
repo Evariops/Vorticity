@@ -16,10 +16,12 @@ namespace Vorticity.Aggregating;
 internal readonly struct Rereading : IDisposable
 {
     private readonly QueryMemory? _memory;
+    private readonly long _beside;
 
-    private Rereading(QueryMemory? memory, int lanes, ScanSpec pass)
+    private Rereading(QueryMemory? memory, int lanes, ScanSpec pass, long beside)
     {
         _memory = memory;
+        _beside = beside;
         Pass = pass;
         Lanes = lanes;
     }
@@ -30,23 +32,38 @@ internal readonly struct Rereading : IDisposable
     /// <summary>The read, its blocks counted with the question's and its batches as many rows as the budget leaves its lanes.</summary>
     internal ScanSpec Pass { get; }
 
-    /// <summary>The working memory of <paramref name="lanes"/> lanes at the most, one at the least, that read <paramref name="pass"/>.</summary>
-    internal static async ValueTask<Rereading> BeginAsync(QueryMemory? memory, int lanes, ScanSpec pass, CancellationToken cancellationToken)
+    /// <summary>
+    /// The working memory of <paramref name="lanes"/> lanes at the most, one at the least, that read <paramref name="pass"/>, and
+    /// the <paramref name="beside"/> bytes of what they read by, both in the one turn: taken apart, four questions that read
+    /// their rows at once each held one and went past the budget for the other.
+    /// </summary>
+    internal static async ValueTask<Rereading> BeginAsync(QueryMemory? memory, int lanes, ScanSpec pass, long beside, CancellationToken cancellationToken)
     {
         if (memory is not null)
         {
             pass = AggregationEngine.Batched(pass, memory, lanes);
             int batchRows = pass.Options.BatchRows;
-            if (!(memory.LineIsEmpty && AggregationEngine.TryAdmit(memory, ref lanes, batchRows)))
+            bool admitted = memory.LineIsEmpty && AggregationEngine.TryAdmit(memory, ref lanes, batchRows);
+            if (admitted && !memory.TryGrow(beside))
+            {
+                AggregationEngine.Dismiss(memory, lanes, batchRows);
+                admitted = false;
+            }
+
+            if (admitted)
+            {
+                memory.Measure(beside);
+            }
+            else
             {
                 lanes = 1;
-                long bytes = AggregationEngine.Working(batchRows);
+                long bytes = AggregationEngine.Working(batchRows) + beside;
                 await memory.TakeInTurnAsync(bytes, cancellationToken).ConfigureAwait(false);
                 memory.Measure(bytes);
             }
         }
 
-        return new Rereading(memory, lanes, pass);
+        return new Rereading(memory, lanes, pass, beside);
     }
 
     public void Dispose()
@@ -54,6 +71,7 @@ internal readonly struct Rereading : IDisposable
         if (_memory is { } memory)
         {
             AggregationEngine.Dismiss(memory, Lanes, Pass.Options.BatchRows);
+            memory.LetGo(_beside);
         }
     }
 }

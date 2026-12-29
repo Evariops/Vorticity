@@ -12,20 +12,13 @@ using Vorticity.Indexes;
 namespace Vorticity.Aggregating;
 
 /// <summary>
-/// An approximate distinct count per group: a <see cref="CardinalitySketch"/> each, made at a group's
-/// first value, over a fixed-seed XXH3-64 of the value's bytes. The sketches are counted by the query's
-/// memory as they grow, and spill as their hashes or their set registers.
+/// An approximate distinct count per group, over a fixed-seed XXH3-64 of each value's bytes: a group's first distinct
+/// hashes, then a <see cref="CardinalitySketch"/> past them, which spills as its hashes or its set registers.
 /// </summary>
-internal abstract class CardinalitySlot : SketchSlot<CardinalitySketch, long>
+internal abstract class CardinalitySlot() : SketchSlot<CardinalitySketch, ulong, long>(FirstHashes)
 {
-    // A group's first distinct hashes, Firsts of them, kept in line, and how many it holds; past them, InSketch, its sketch
-    // holds them. A million groups of a few values each made a sketch and its array of hashes each, reached through an
-    // array of a million references: three cache misses in a chain a row, and a million objects aged to the oldest
-    // generation, 645 ms and 146 MB a question.
-    private const int Firsts = 4;
-    private const byte InSketch = Firsts + 1;
-    private Block<ulong> _firsts;
-    private Block<byte> _held;
+    /// <summary>The distinct hashes a group keeps in line: as many take the least array of a sketch.</summary>
+    private const int FirstHashes = 4;
 
     /// <summary>What a value may add at most: a register entry, or a hash kept exactly.</summary>
     private protected override long ValueBytes => sizeof(ulong);
@@ -34,35 +27,60 @@ internal abstract class CardinalitySlot : SketchSlot<CardinalitySketch, long>
 
     private protected override CardinalitySketch Read(ref SpillReader reader) => CardinalitySketch.Read(ref reader);
 
-    /// <summary>Adds a value's hash to a group's: among its first hashes while they number no more than <see cref="Firsts"/>, else to its sketch, counting what it grows by.</summary>
+    /// <summary>Another table's sketch taken as it is: its arrays are its own, which no account hands out.</summary>
+    private protected override bool Adopts(CardinalitySketch sketch) => true;
+
+    private protected override void AddFirsts(CardinalitySketch sketch, ReadOnlySpan<ulong> firsts)
+    {
+        foreach (ulong hash in firsts)
+        {
+            sketch.Add(hash);
+        }
+    }
+
+    private protected override void AddFirst(int group, ulong first) => Add(group, first);
+
+    /// <summary>The hashes ascending, as an exact sketch keeps them, with no sketch made.</summary>
+    private protected override void EncodeFirsts(ReadOnlySpan<ulong> firsts, ref CardinalitySketch? scratch, IBufferWriter<byte> into)
+    {
+        Span<ulong> sorted = stackalloc ulong[FirstHashes];
+        sorted = sorted[..firsts.Length];
+        firsts.CopyTo(sorted);
+        sorted.Sort();
+        into.Advance(CardinalitySketch.EncodeExact(sorted, into.GetSpan(CardinalitySketch.ExactBytes(FirstHashes))));
+    }
+
+    /// <summary>Adds a value's hash to a group's: among its first hashes while it has room for one more, else to its sketch, counting what it grows by.</summary>
     private protected void Add(int group, ulong hash)
     {
-        int held = _held[group];
-        if (held < InSketch)
+        ref byte count = ref Counts[group];
+        int held = count;
+        if (held != InSketch)
         {
-            ref ulong first = ref _firsts[group * Firsts];
+            Span<ulong> firsts = Firsts.Slice(group * FirstHashes, FirstHashes);
             for (int k = 0; k < held; k++)
             {
-                if (Unsafe.Add(ref first, k) == hash)
+                if (firsts[k] == hash)
                 {
                     return;
                 }
             }
 
-            if (held < Firsts)
+            if (held < FirstHashes)
             {
-                Unsafe.Add(ref first, held) = hash;
-                _held[group] = (byte)(held + 1);
+                firsts[held] = hash;
+                count = (byte)(held + 1);
                 return;
             }
-
-            Sketched(group);
         }
 
         CardinalitySketch sketch = Sketch(group);
         long before = sketch.Bytes;
         sketch.Add(hash);
-        Grew(sketch.Bytes - before);
+        if (sketch.Bytes != before)
+        {
+            Grew(sketch, sketch.Bytes - before);
+        }
     }
 
     /// <summary>Adds values' hashes to one group's: one at a time until its sketch holds every register, then all at once.</summary>
@@ -71,7 +89,7 @@ internal abstract class CardinalitySlot : SketchSlot<CardinalitySketch, long>
         int at = 0;
         while (at < hashes.Length)
         {
-            if (_held[group] == InSketch && Held(group) is { IsDense: true } sketch)
+            if (Held(group) is { IsDense: true } sketch)
             {
                 sketch.RaiseAll(hashes[at..]);
                 return;
@@ -87,7 +105,7 @@ internal abstract class CardinalitySlot : SketchSlot<CardinalitySketch, long>
         for (int i = 0; i < hashes.Length; i++)
         {
             int group = groups[i];
-            if (_held[group] == InSketch && Held(group) is { IsDense: true } sketch)
+            if (Counts[group] == InSketch && Held(group) is { IsDense: true } sketch)
             {
                 sketch.RaiseAll(hashes.Slice(i, 1));
                 continue;
@@ -97,205 +115,7 @@ internal abstract class CardinalitySlot : SketchSlot<CardinalitySketch, long>
         }
     }
 
-    /// <summary>Moves a group's first hashes, when it holds them in line, into its sketch, which holds the group from then on.</summary>
-    private void Sketched(int group)
-    {
-        int held = _held[group];
-        if (held == InSketch)
-        {
-            return;
-        }
-
-        CardinalitySketch sketch = Sketch(group);
-        long before = sketch.Bytes;
-        for (int k = 0; k < held; k++)
-        {
-            sketch.Add(_firsts[(group * Firsts) + k]);
-        }
-
-        Grew(sketch.Bytes - before);
-        _held[group] = InSketch;
-    }
-
-    /// <summary>Moves the first hashes of each of <paramref name="groups"/> into its sketch: what a path that reads or writes sketches reads.</summary>
-    private void Sketched(ReadOnlySpan<int> groups)
-    {
-        foreach (int group in groups)
-        {
-            Sketched(group);
-        }
-    }
-
-    internal override long Result(int group) =>
-        group < _held.Length && _held[group] < InSketch ? _held[group] : Held(group) is { } sketch ? sketch.Estimate() : 0;
-
-    internal override void EnsureGroups(int groups)
-    {
-        base.EnsureGroups(groups);
-        if (groups > _held.Length)
-        {
-            int capacity = Capacity(groups);
-            TableArrays.Resize(Account, ref _held, capacity);
-            TableArrays.Resize(Account, ref _firsts, capacity * Firsts);
-        }
-    }
-
-    /// <summary>The groups the arrays of first hashes make room for once they hold <paramref name="groups"/>: twice those they did, or as many.</summary>
-    private int Capacity(long groups) => (int)Math.Max(groups, Math.Min(2L * _held.Length, int.MaxValue / Firsts));
-
-    internal override bool StepStates(in StateInput input, ReadOnlySpan<ulong> selection, ReadOnlySpan<int> groups)
-    {
-        Sketched(groups);
-        return base.StepStates(input, selection, groups);
-    }
-
-    /// <summary>Another lane's groups into these: each one's first hashes added as values, a sketch merged into a sketch.</summary>
-    internal override void MergeFrom(AggregateSlot other, ReadOnlySpan<int> from, ReadOnlySpan<int> into)
-    {
-        CardinalitySlot theirs = (CardinalitySlot)other;
-        for (int i = 0; i < from.Length; i++)
-        {
-            int group = from[i];
-            if (theirs.Held(group) is { } sketch)
-            {
-                Sketched(into[i]);
-                CardinalitySketch mine = Sketch(into[i]);
-                long before = mine.Bytes;
-                mine.Merge(sketch);
-                Grew(mine.Bytes - before);
-                continue;
-            }
-
-            for (int k = 0, held = group < theirs._held.Length ? theirs._held[group] : 0; k < held && held < InSketch; k++)
-            {
-                Add(into[i], theirs._firsts[(group * Firsts) + k]);
-            }
-        }
-    }
-
-    internal override void MoveFrom(AggregateSlot other, ReadOnlySpan<int> from, ReadOnlySpan<int> into) => MergeFrom(other, from, into);
-
-    internal override void Keep(ReadOnlySpan<int> groups)
-    {
-        // The kept groups' first hashes taken aside in their order, then put first, as the sketches are.
-        Block<byte> held = Blocks.Rent<byte>(groups.Length);
-        Block<ulong> firsts = Blocks.Rent<ulong>(groups.Length * Firsts);
-        try
-        {
-            for (int i = 0; i < groups.Length; i++)
-            {
-                held[i] = _held[groups[i]];
-                _firsts.AsSpan(groups[i] * Firsts, Firsts).CopyTo(firsts.AsSpan(i * Firsts));
-            }
-
-            base.Keep(groups);
-            held.CopyTo(_held);
-            firsts.CopyTo(_firsts);
-            _held.AsSpan(groups.Length).Clear();
-        }
-        finally
-        {
-            Blocks.Return(held);
-            Blocks.Return(firsts);
-        }
-    }
-
-    internal override void Release()
-    {
-        base.Release();
-        if (_held.Length > 0)
-        {
-            Account.Return(_held);
-            Account.Return(_firsts);
-            (_held, _firsts) = (default, default);
-        }
-    }
-
-    internal override long Footprint => base.Footprint + ((long)_firsts.Length * sizeof(ulong)) + _held.Length;
-
-    /// <remarks>
-    /// The arrays of first hashes grow by doubling, which takes their whole new length from the account: asked as such. Asked
-    /// as a few bytes a group more, a doubling of a lane's arrays went past the budget by a megabyte, overdrawn at a
-    /// tenth of the peak.
-    /// </remarks>
-    internal override long GrowthFor(int more)
-    {
-        long groups = Groups + (long)more;
-        return base.GrowthFor(more) + (groups <= _held.Length ? 0 : (long)Capacity(groups) * ((Firsts * sizeof(ulong)) + 1));
-    }
-
-    /// <summary>
-    /// Each group's state as its sketch writes it, a group that holds its first hashes in line writing them as an exact
-    /// sketch of them would, with no sketch made for it: a spill is where memory runs short, and a sketch and its array a
-    /// group of a million took a hundred megabytes there.
-    /// </summary>
-    internal override void WriteStates(ReadOnlySpan<int> groups, SpillBuffer buffer)
-    {
-        Action<long>? write = null;
-        Span<ulong> sorted = stackalloc ulong[Firsts];
-        foreach (int group in groups)
-        {
-            int held = group < _held.Length ? _held[group] : 0;
-            if (held is > 0 and < InSketch)
-            {
-                buffer.Write(1);
-                CardinalitySketch.WriteExact(SortedFirsts(group, held, sorted), buffer);
-            }
-            else if (Held(group) is { } sketch)
-            {
-                buffer.Write(1);
-                sketch.Write(write ??= buffer.Write);
-            }
-            else
-            {
-                buffer.Write(0);
-            }
-        }
-    }
-
-    /// <summary>
-    /// Each group's sketch as a table of sketches holds it, a group that holds its first hashes in line, or none, encoded
-    /// as an exact sketch of them, the same bytes, with no sketch made for it.
-    /// </summary>
-    internal override void ExportStates(ReadOnlySpan<int> groups, in StateExport into)
-    {
-        ArrayBufferWriter<byte>? written = null;
-        Span<ulong> sorted = stackalloc ulong[Firsts];
-        Span<byte> exact = stackalloc byte[CardinalitySketch.ExactBytes(Firsts)];
-        for (int i = 0; i < groups.Length; i++)
-        {
-            int group = groups[i];
-            int held = group < _held.Length ? _held[group] : 0;
-            if (held < InSketch)
-            {
-                into.Sketches[i] = exact[..CardinalitySketch.EncodeExact(SortedFirsts(group, held, sorted), exact)].ToArray();
-                continue;
-            }
-
-            written ??= new ArrayBufferWriter<byte>();
-            written.ResetWrittenCount();
-            Held(group)!.Encode(written);
-            into.Sketches[i] = written.WrittenSpan.ToArray();
-        }
-    }
-
-    /// <summary>The <paramref name="held"/> first hashes of <paramref name="group"/>, ascending, in <paramref name="sorted"/>: as an exact sketch keeps them.</summary>
-    private ReadOnlySpan<ulong> SortedFirsts(int group, int held, Span<ulong> sorted)
-    {
-        Span<ulong> hashes = sorted[..held];
-        _firsts.AsSpan(group * Firsts, held).CopyTo(hashes);
-        hashes.Sort();
-        return hashes;
-    }
-
-    internal override void ReadStates(ref SpillReader reader, int count)
-    {
-        base.ReadStates(ref reader, count);
-        for (int group = 0; group < count; group++)
-        {
-            _held[group] = Held(group) is null ? (byte)0 : InSketch;
-        }
-    }
+    internal override long Result(int group) => Held(group) is { } sketch ? sketch.Estimate() : FirstsOf(group).Length;
 
     /// <summary>The hash every distinct count takes of a value's bytes: XXH3-64 of seed 0, the same in every process.</summary>
     internal static ulong Hash(ReadOnlySpan<byte> value) => XxHash3.HashToUInt64(value);

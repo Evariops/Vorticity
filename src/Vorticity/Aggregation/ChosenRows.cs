@@ -338,6 +338,22 @@ internal sealed class ChosenRowsColumn(string name, VortexType type, IChosenColu
 /// </summary>
 internal static class ChosenFetch
 {
+    /// <summary>The groups whose chosen rows are read at once when memory is short.</summary>
+    private const int LeastAtOnce = 1_024;
+
+    /// <summary>The rows of a batch of <paramref name="batchRows"/> at most whose chosen rows are read alone: as many as the budget leaves the take that reads them.</summary>
+    internal static int Batched(ScanSpec spec, QueryMemory? memory, int batchRows)
+    {
+        int rows = memory is null ? 0 : AggregationEngine.Batched(spec, memory, lanes: 1).Options.BatchRows;
+        return rows > 0 ? Math.Min(rows, batchRows) : batchRows;
+    }
+
+    /// <summary>
+    /// How many of the <paramref name="rows"/> left of a batch have their chosen rows read at once: all of them, or a few when
+    /// memory is short, whose texts and lists weigh what no one knows before they are read.
+    /// </summary>
+    internal static int AtOnce(QueryMemory? memory, int rows) => memory is { IsShort: true } ? Math.Min(rows, LeastAtOnce) : rows;
+
     /// <summary>Fetches the columns of the chosen rows of <paramref name="groups"/> into <paramref name="outcome"/>.</summary>
     /// <param name="outcome">The aggregation whose slots hold the positions, and where the values go.</param>
     /// <param name="source">The source the pass read.</param>
@@ -351,26 +367,14 @@ internal static class ChosenFetch
     {
         (IAggregateNode Row, int[] Columns)[] choices = choice < 0 ? outcome.Plan.ChosenRows : [outcome.Plan.ChosenRows[choice]];
 
-        // What the take may make of the positions, a long a group and choice, as a dataset's objects each
-        // list their own, reserved under the result's memory while it runs; the blocks the fetch sorts and
-        // reads by are rented under it, and the take reads the sorted positions in place.
+        // Reserved under the result's memory while the take runs, with the lanes that read it: the blocks the rows are sorted
+        // and read by, and what the take may make of the positions, a long a group and choice, as a dataset's objects each
+        // list their own. The take reads the sorted positions in place.
+        int entries = groups.Length * choices.Length;
+        long beside = ((entries < LeastSorted ? 3 : 5) * Blocks.BytesFor<long>(entries)) + (2 * Blocks.BytesFor<int>(entries));
+        int degree = spec.Options.DegreeOfParallelism > 0 ? spec.Options.DegreeOfParallelism : source.Session.Options.MaxDegreeOfParallelism;
         QueryMemory? memory = outcome.Memory;
-        long scratch = (long)groups.Length * choices.Length * sizeof(long);
-        memory?.HoldOn(scratch);
-        try
-        {
-            await FetchRowsAsync(outcome, source, spec, metrics, groups, choices, memory, cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            memory?.LetGo(scratch);
-        }
-    }
-
-    private static async ValueTask FetchRowsAsync(
-        AggregationOutcome outcome, ScanSource source, ScanSpec spec, ScanCounters metrics, BlockSlice<int> groups, (IAggregateNode Row, int[] Columns)[] choices,
-        QueryMemory? memory, CancellationToken cancellationToken)
-    {
+        using Rereading rereading = await Rereading.BeginAsync(memory, degree, spec, beside, cancellationToken).ConfigureAwait(false);
         IChosenColumn[] chosen = outcome.Plan.Chosen;
         int most = 0;
         foreach (int group in groups.Span)
@@ -388,25 +392,28 @@ internal static class ChosenFetch
 
         // Each row a group chose, with the choice and the group it serves; a group without a row
         // for a choice has the choice's columns left empty.
-        int entries = groups.Length * choices.Length;
-        Block<long> positions = Blocks.RentOn<long>(memory, entries);
+        Block<long> positions = Blocks.Rent<long>(entries);
         Block<long> owners = default;
         Block<int> rowOf = default;
         Block<int> groupOf = default;
         try
         {
-            owners = Blocks.RentOn<long>(memory, entries);
-            rowOf = Blocks.RentOn<int>(memory, entries);
-            groupOf = Blocks.RentOn<int>(memory, entries);
-            await ReadChosenAsync(outcome, source, spec, metrics, groups, chosen, choices, positions, owners, rowOf, groupOf, memory, cancellationToken)
+            owners = Blocks.Rent<long>(entries);
+            rowOf = Blocks.Rent<int>(entries);
+            groupOf = Blocks.Rent<int>(entries);
+
+            // On as many lanes as were admitted, the scan's own when that is all it asked for.
+            ScanSpec pass = rereading.Pass;
+            pass = pass with { Options = pass.Options with { DegreeOfParallelism = rereading.Lanes < degree ? rereading.Lanes : spec.Options.DegreeOfParallelism } };
+            await ReadChosenAsync(outcome, source, pass, metrics, groups, chosen, choices, positions, owners, rowOf, groupOf, cancellationToken)
                 .ConfigureAwait(false);
         }
         finally
         {
-            Blocks.Return(memory, positions);
-            Blocks.Return(memory, owners);
-            Blocks.Return(memory, rowOf);
-            Blocks.Return(memory, groupOf);
+            Blocks.Return(positions);
+            Blocks.Return(owners);
+            Blocks.Return(rowOf);
+            Blocks.Return(groupOf);
         }
     }
 
@@ -418,7 +425,7 @@ internal static class ChosenFetch
     private static async ValueTask ReadChosenAsync(
         AggregationOutcome outcome, ScanSource source, ScanSpec spec, ScanCounters metrics, BlockSlice<int> groups,
         IChosenColumn[] chosen, (IAggregateNode Row, int[] Columns)[] choices, Block<long> positions, Block<long> owners, Block<int> rowOf, Block<int> groupOf,
-        QueryMemory? memory, CancellationToken cancellationToken)
+        CancellationToken cancellationToken)
     {
         int[] ofChoice = new int[choices.Length + 1];
         int count = 0;
@@ -451,7 +458,7 @@ internal static class ChosenFetch
         // A take reads its positions in order, each once: the rows sorted, a row two choices share
         // read for both. Each choice lists, in that order, the row of the take it reads and the
         // group it serves.
-        Sort(positions, owners, count, memory);
+        Sort(positions, owners, count);
         for (int r = 0; r < choices.Length; r++)
         {
             ofChoice[r + 1] += ofChoice[r];
@@ -480,9 +487,7 @@ internal static class ChosenFetch
             }
         }
 
-        int degree = spec.Options.DegreeOfParallelism > 0 ? spec.Options.DegreeOfParallelism : source.Session.Options.MaxDegreeOfParallelism;
-        using Rereading rereading = await Rereading.BeginAsync(memory, degree, spec, cancellationToken).ConfigureAwait(false);
-        ScanSpec take = rereading.Pass with
+        ScanSpec take = spec with
         {
             Filter = null,
             MatchesNothing = false,
@@ -496,7 +501,7 @@ internal static class ChosenFetch
             PositionsUnread = false,
             Analysis = null,
             Answering = null,
-            Options = rereading.Pass.Options with { Compact = true, DegreeOfParallelism = rereading.Lanes < degree ? rereading.Lanes : spec.Options.DegreeOfParallelism },
+            Options = spec.Options with { Compact = true },
         };
 
         // Each batch of the take: for each choice, its rows among the batch's, read into its columns.
@@ -545,15 +550,18 @@ internal static class ChosenFetch
     /// <summary>The digits of a position a pass of <see cref="Sort"/> orders by.</summary>
     private const int DigitBits = 11;
 
+    /// <summary>The positions from which <see cref="Sort"/> orders them by their digits, into blocks as long as theirs.</summary>
+    private const int LeastSorted = 4_096;
+
     /// <summary>
     /// Sorts the first <paramref name="count"/> positions ascending, their owners with them: below
     /// a few thousand by comparison, above by their digits, from the lowest, each pass stable, as
     /// many passes as the largest position has digits. A position is a row of the source, so two
     /// passes order four million rows; a comparison sort of a million would take ten times longer.
     /// </summary>
-    private static void Sort(Block<long> positions, Block<long> owners, int count, QueryMemory? memory)
+    private static void Sort(Block<long> positions, Block<long> owners, int count)
     {
-        if (count < 4_096)
+        if (count < LeastSorted)
         {
             positions.AsSpan(0, count).Sort(owners.AsSpan(0, count));
             return;
@@ -567,8 +575,8 @@ internal static class ChosenFetch
 
         Block<long> fromPositions = positions;
         Block<long> fromOwners = owners;
-        Block<long> intoPositions = Blocks.RentOn<long>(memory, count);
-        Block<long> intoOwners = Blocks.RentOn<long>(memory, count);
+        Block<long> intoPositions = Blocks.Rent<long>(count);
+        Block<long> intoOwners = Blocks.Rent<long>(count);
         Block<int> starts = Blocks.Rent<int>(1 << DigitBits);
         try
         {
@@ -606,8 +614,8 @@ internal static class ChosenFetch
         finally
         {
             // The rented pair is whichever two the passes did not leave the result in.
-            Blocks.Return(memory, fromPositions.SameBytes(positions) ? intoPositions : fromPositions);
-            Blocks.Return(memory, fromOwners.SameBytes(owners) ? intoOwners : fromOwners);
+            Blocks.Return(fromPositions.SameBytes(positions) ? intoPositions : fromPositions);
+            Blocks.Return(fromOwners.SameBytes(owners) ? intoOwners : fromOwners);
             Blocks.Return(starts);
         }
     }

@@ -317,11 +317,9 @@ internal sealed class PartRows : IAsyncDisposable
     /// <summary>The sort of the rows by the position of choice <paramref name="choice"/>.</summary>
     private ExternalSort PositionSort(int choice)
     {
-        // As many rows as the budget leaves the take that reads them.
         VortexSchema schema = SchemaOf(choice);
-        int rows = _memory is null ? _batchRows : AggregationEngine.Batched(_spec, _memory, lanes: 1).Options.BatchRows;
         SortKey position = new SortKey(new ColumnFieldExpr($"$row{choice}"), VortexType.Int64, Descending: false);
-        return new ExternalSort(_query.Session, schema, [position], Numbered(0, schema.Count), _memory, rows > 0 ? Math.Min(rows, _batchRows) : _batchRows);
+        return new ExternalSort(_query.Session, schema, [position], Numbered(0, schema.Count), _memory, ChosenFetch.Batched(_spec, _memory, _batchRows));
     }
 
     /// <summary>The sort of the rows by order <paramref name="order"/>, its ties by the key, which gives every column when <paramref name="whole"/>, the result's alone otherwise.</summary>
@@ -374,7 +372,7 @@ internal sealed class PartRows : IAsyncDisposable
     /// The rows sorted by the position of a choice, with the columns read from it: each batch's rows taken from the source,
     /// written beside the columns it came with.
     /// </summary>
-    private sealed class Taken : IAsyncEnumerator<RecordBatch>
+    private sealed class Taken : IAsyncEnumerator<RecordBatch>, ILeavesBatches
     {
         private readonly PartRows _rows;
         private readonly int _choice;
@@ -383,13 +381,17 @@ internal sealed class PartRows : IAsyncDisposable
         private readonly FieldExpr _position;
         private readonly RowPositions _positions = new RowPositions();
         private readonly AggregationOutcome _outcome;
-        private readonly StructStore _store;
-        private readonly CanonicalArena _arena;
+        private readonly VortexSchema _schema;
+        private StructStore _store;
+        private CanonicalArena _arena;
 
         // The columns written: the one a choice gives at its place, or null for one its batch holds, read by its name.
         private readonly (ResultColumn? Read, FieldExpr? Held)[] _written;
         private RecordBatch? _current;
         private long _given;
+
+        // The rows of the sorted batch in hand that are written out already.
+        private int _done;
 
         internal Taken(PartRows rows, int choice, IAsyncEnumerator<RecordBatch> sorted, CancellationToken cancellationToken)
         {
@@ -421,29 +423,49 @@ internal sealed class PartRows : IAsyncDisposable
                 _written[at] = (null, new ColumnFieldExpr(schema[at].Name));
             }
 
-            MemoryAccount account = QueryMemory.AccountOf(rows._memory);
-            _store = (StructStore)ColumnStores.Create(VortexTypes.ToDType(schema, new DTypeArena()), account, rows._query.Session.Options.Extensions);
-            _arena = new CanonicalArena(GroupBatches.ResultNodes(schema.Count), account);
+            _schema = schema;
+            (_store, _arena) = NewStore();
         }
 
         public RecordBatch Current => _current!;
 
+        public IDisposable? Leave()
+        {
+            LeftBatch left = new LeftBatch(_current, _store, _arena);
+            _current = null;
+            (_store, _arena) = NewStore();
+            return left;
+        }
+
+        private (StructStore Store, CanonicalArena Arena) NewStore()
+        {
+            MemoryAccount account = QueryMemory.AccountOf(_rows._memory);
+            StructStore store = (StructStore)ColumnStores.Create(VortexTypes.ToDType(_schema, new DTypeArena()), account, _rows._query.Session.Options.Extensions);
+            return (store, new CanonicalArena(GroupBatches.ResultNodes(_schema.Count), account));
+        }
+
         public async ValueTask<bool> MoveNextAsync()
         {
-            if (!await _sorted.MoveNextAsync().ConfigureAwait(false))
+            if (_done == 0)
             {
-                return false;
+                if (!await _sorted.MoveNextAsync().ConfigureAwait(false))
+                {
+                    return false;
+                }
+
+                RecordBatch next = _sorted.Current;
+                _positions.Read(next.Arena, FilterEvaluator.Resolve(next.Arena, next.RootIndex, _position, next.RowCount), next.RowCount);
             }
 
             RecordBatch batch = _sorted.Current;
-            int count = batch.RowCount;
-            _positions.Read(batch.Arena, FilterEvaluator.Resolve(batch.Arena, batch.RootIndex, _position, count), count);
+            int first = _done;
+            int count = ChosenFetch.AtOnce(_outcome.Memory, batch.RowCount - first);
             Block<int> groups = Blocks.Rent<int>(count);
             try
             {
                 for (int g = 0; g < count; g++)
                 {
-                    groups[g] = g;
+                    groups[g] = first + g;
                 }
 
                 await ChosenFetch.FetchAsync(
@@ -459,7 +481,9 @@ internal sealed class PartRows : IAsyncDisposable
                     }
                     else
                     {
-                        StoreRows.Append(_store.Children[c], batch.Arena, FilterEvaluator.Resolve(batch.Arena, batch.RootIndex, _written[c].Held!, count), validated: true);
+                        int held = FilterEvaluator.Resolve(batch.Arena, batch.RootIndex, _written[c].Held!, batch.RowCount);
+                        StoreRows.Append(
+                            _store.Children[c], batch.Arena, count == batch.RowCount ? held : CanonicalFilter.Apply(batch.Arena, held, groups.AsSpan(0, count)), validated: true);
                     }
                 }
             }
@@ -468,6 +492,8 @@ internal sealed class PartRows : IAsyncDisposable
                 Blocks.Return(groups);
             }
 
+            _done = first + count < batch.RowCount ? first + count : 0;
+            _outcome.LetBuiltChosen();
             _arena.ResetKeepingBlocks();
             _current = RecordBatch.Over(_arena, _store.Build(_arena, count), _given, _current);
             _given += count;

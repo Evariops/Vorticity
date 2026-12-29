@@ -111,7 +111,7 @@ internal sealed class PendingObject : IAsyncDisposable
         _key = key;
         _streamedFrom = streamedFrom;
         Bound = bound < 0 ? -1 : Math.Max(bound, streamedFrom);
-        _account = new WorkAccount(budget, "segment sink");
+        _account = new WorkAccount(budget, "segment sink", refuses: false);
         _pool = new AccountMemoryPool(_account);
     }
 
@@ -183,11 +183,14 @@ internal sealed class PendingObject : IAsyncDisposable
             ? new TailReader(new SourceReader(new TailSource(this), ownsSource: true), _tailUsed)
             : null;
 
-    /// <summary>Takes <paramref name="data"/>, held in the chunks, or sent to the store once the object passes the threshold.</summary>
+    /// <summary>
+    /// Takes <paramref name="data"/>, held in the chunks, or sent to the store once the object passes the threshold, or once
+    /// the memory has no room for as many bytes again (<see cref="QueryMemoryBudget.Lacks"/>).
+    /// </summary>
     internal ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_end is not null, this);
-        if (_pipe is not null || _written + data.Length > _streamedFrom)
+        if (_pipe is not null || _written + data.Length > _streamedFrom || _account.Budget.Lacks(_written))
         {
             return StreamAsync(data, cancellationToken);
         }
@@ -407,19 +410,16 @@ internal sealed class PendingObject : IAsyncDisposable
         if (_tail is null || _tailUsed + data.Length > _tail.Length)
         {
             // Up to MostTailBytes an object written, counted in the object's account. The copy only spares a read of the
-            // object once put: refused, it is given up as past its bound, and the write goes on.
-            byte[] grown;
-            try
-            {
-                grown = Blocks.Rent<byte>(_account, Math.Max(_tailUsed + data.Length, Math.Max((_tail?.Length ?? 0) * 2, 64 << 10))).Array();
-            }
-            catch (VortexMemoryException)
+            // object once put: without the room for it, it is given up as past its bound, and the write goes on.
+            int length = Math.Max(_tailUsed + data.Length, Math.Max((_tail?.Length ?? 0) * 2, 64 << 10));
+            if (_account.Budget.Lacks(length))
             {
                 ReleaseTail();
                 _tailFrom = -1;
                 return;
             }
 
+            byte[] grown = Blocks.Rent<byte>(_account, length).Array();
             _tail?.AsSpan(0, _tailUsed).CopyTo(grown);
             ReleaseTail();
             _tail = grown;

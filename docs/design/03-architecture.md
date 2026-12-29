@@ -215,7 +215,8 @@ The writer writes to a `PipeWriter`. `CreateWriter(path)` builds one over a file
 forward only, in one pass: segments, then the metadata FlatBuffers, the postscript and the end
 record, the order the format is designed for. Padding is computed as each segment is written, so no
 file is ever materialized whole. Bytes leave the pipe at `FlushAsync` and `CompleteAsync`, so a sink
-that applies backpressure slows the producer instead of growing a buffer. A writer that gives up on a
+that applies backpressure slows the producer instead of growing a buffer; and, over a path, whenever
+the session's jobs' memory has no room for them. A writer that gives up on a
 file completes the caller's pipe with an error, so whatever the pipe feeds knows the bytes are not a
 file. The postscript's 65 527-byte ceiling is checked when user metadata is given, not at the last
 write.

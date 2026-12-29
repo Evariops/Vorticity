@@ -27,26 +27,27 @@ internal static partial class DatasetCompactor
     /// ended short of room or failed: those started run to their end and commit.
     /// </param>
     /// <param name="cancellationToken">Cancels the jobs.</param>
+    /// <param name="past">Whether the jobs go past their budget in their turn, one after the other (<see cref="VortexDataset.StoppedShort"/>).</param>
     /// <remarks>
     /// Run one after the other, each job paid its own round trips, some eight: a consolidation of 24 partitions of a few
     /// thousand rows waited 170 times for a store 20 ms away, four seconds, for a tenth of a second of work.
     /// </remarks>
     /// <exception cref="Exception">The failure of the first job in their order that failed, once every job started has ended.</exception>
     internal static async ValueTask RunTogetherAsync(
-        VortexDataset dataset, IReadOnlyList<CompactionJob> jobs, JobRun?[] runs, CancellationToken cancellationToken)
+        VortexDataset dataset, IReadOnlyList<CompactionJob> jobs, JobRun?[] runs, CancellationToken cancellationToken, bool past = false)
     {
         if (jobs.Count <= 1)
         {
             if (jobs.Count == 1)
             {
-                runs[0] = await RunAsync(dataset, jobs[0], cancellationToken).ConfigureAwait(false);
+                runs[0] = await RunAsync(dataset, jobs[0], null, past, cancellationToken).ConfigureAwait(false);
             }
 
             return;
         }
 
         JobCommits commits = new JobCommits(dataset, cancellationToken);
-        int most = Math.Min(JobsTogether, dataset.Session.Options.MaxConcurrentReads);
+        int most = past ? 1 : Math.Min(JobsTogether, dataset.Session.Options.MaxConcurrentReads);
         long budget = JobBudget(dataset);
         Task?[] started = new Task?[jobs.Count];
         List<(int Job, long Bytes)> running = [];
@@ -68,7 +69,7 @@ internal static partial class DatasetCompactor
             }
 
             int job = next;
-            started[job] = Waits.StartAsync(async () => runs[job] = await RunAsync(dataset, jobs[job], commits, cancellationToken).ConfigureAwait(false));
+            started[job] = Waits.StartAsync(async () => runs[job] = await RunAsync(dataset, jobs[job], commits, past, cancellationToken).ConfigureAwait(false));
             running.Add((next, bytes));
             held += bytes;
         }

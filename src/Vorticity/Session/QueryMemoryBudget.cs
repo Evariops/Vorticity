@@ -1,4 +1,5 @@
 using System;
+using System.Runtime;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Buffers;
@@ -293,8 +294,11 @@ public sealed class QueryMemoryBudget
     /// A budget under this one that refuses a block past its own ceiling and past this one's (<see cref="Hard"/>): what a
     /// compaction job's inputs, or its writer, rent under, so that the job learns what each held at most.
     /// </summary>
-    internal QueryMemoryBudget HardChild(long ceilingBytes = long.MaxValue / 4, bool countsPast = false) =>
-        new QueryMemoryBudget(ceilingBytes, this) { Hard = true, CountsPast = countsPast };
+    /// <param name="ceilingBytes">Its own ceiling.</param>
+    /// <param name="countsPast"><see cref="CountsPast"/>.</param>
+    /// <param name="past"><see cref="Past"/>.</param>
+    internal QueryMemoryBudget HardChild(long ceilingBytes = long.MaxValue / 4, bool countsPast = false, bool past = false) =>
+        new QueryMemoryBudget(ceilingBytes, this) { Hard = true, CountsPast = countsPast || past, Past = past };
 
     /// <summary>
     /// Whether a hard budget counts past its ceiling a block its work could not reserve, the process bounding it
@@ -307,15 +311,21 @@ public sealed class QueryMemoryBudget
     internal bool CountsPast { get; init; }
 
     /// <summary>
-    /// <see cref="HardChild(long, bool)"/>, funded by <paramref name="grant"/>, a reservation this budget granted
+    /// Whether a hard budget counts every block its work takes, whatever this budget and the process's hold: a compaction
+    /// job's that nothing makes smaller any more, in its turn, one at a time in the process.
+    /// </summary>
+    internal bool Past { get; init; }
+
+    /// <summary>
+    /// <see cref="HardChild(long, bool, bool)"/>, funded by <paramref name="grant"/>, a reservation this budget granted
     /// (<see cref="ReserveAsync"/>), which the child takes over: its first reservations take the grant's bytes, which this
     /// budget counts already, and ask this one for what passes them; its releases go back to this one, as any child's do.
     /// What is left of the grant goes back when the child's work closes it (<see cref="CloseGrant"/>).
     /// </summary>
-    internal QueryMemoryBudget HardChild(MemoryGrant grant, bool countsPast = false) =>
-        new QueryMemoryBudget(long.MaxValue / 4, this, share: 0, granted: grant.TakeOver()) { Hard = true, CountsPast = countsPast };
+    internal QueryMemoryBudget HardChild(MemoryGrant grant, bool countsPast = false, bool past = false) =>
+        new QueryMemoryBudget(long.MaxValue / 4, this, share: 0, granted: grant.TakeOver()) { Hard = true, CountsPast = countsPast || past, Past = past };
 
-    /// <summary>What is left of the grant that funds the budget (<see cref="HardChild(MemoryGrant, bool)"/>): 0 for one no grant funds, or once closed.</summary>
+    /// <summary>What is left of the grant that funds the budget (<see cref="HardChild(MemoryGrant, bool, bool)"/>): 0 for one no grant funds, or once closed.</summary>
     internal long GrantLeft => Math.Max(0, Volatile.Read(ref _grantLeft));
 
     /// <summary>
@@ -563,7 +573,7 @@ public sealed class QueryMemoryBudget
             return Volatile.Read(ref _goingOn) <= asking;
         }
 
-        return (Volatile.Read(ref _goingOn) <= asking || ReservedBytes + bytes <= OwnCeiling)
+        return (Volatile.Read(ref _goingOn) <= asking || ReservedBytes + Volatile.Read(ref _seen) + bytes <= OwnCeiling)
             && (_process.HasRoom(bytes) || _process.NoneGoesOn(bytes, asking));
     }
 
@@ -756,6 +766,73 @@ public sealed class QueryMemoryBudget
         }
     }
 
+    // The process's own: the results under it whose reader may stop reading, each held by its reader alone.
+    private readonly Lock _unreadGate = new Lock();
+    private WeakReference<Aggregating.UnreadRows>[] _unread = [];
+
+    /// <summary>A result held under the budget has a reader (<see cref="AsksUnread"/>).</summary>
+    internal void Read(WeakReference<Aggregating.UnreadRows> result)
+    {
+        QueryMemoryBudget root = Root;
+        lock (root._unreadGate)
+        {
+            // Those whose reader left without a word go with the next.
+            Volatile.Write(ref root._unread, [.. Array.FindAll(root._unread, static known => known.TryGetTarget(out _)), result]);
+        }
+    }
+
+    /// <summary>A result's reader is done with it.</summary>
+    internal void Unread(WeakReference<Aggregating.UnreadRows> result)
+    {
+        QueryMemoryBudget root = Root;
+        lock (root._unreadGate)
+        {
+            Volatile.Write(ref root._unread, Array.FindAll(root._unread, known => known != result));
+        }
+    }
+
+    /// <summary>
+    /// Has the result that holds the most, of those in the way of <paramref name="bytes"/> whose reader has a batch in hand, go
+    /// on without its reader (<see cref="Aggregating.UnreadRows.TryGoOn"/>); false when none holds enough to be worth writing.
+    /// </summary>
+    private bool AsksUnread(long bytes)
+    {
+        if (Volatile.Read(ref Root._unread).Length == 0)
+        {
+            return false;
+        }
+
+        while (true)
+        {
+            QueryMemoryBudget? tight = ShortAbove(bytes);
+            Aggregating.UnreadRows? largest = null;
+            long most = Math.Max(LeastUnread, Math.Max(Math.Min(MostUnread, Ceiling / 16), Ceiling / 256));
+            foreach (WeakReference<Aggregating.UnreadRows> known in Volatile.Read(ref Root._unread))
+            {
+                if (known.TryGetTarget(out Aggregating.UnreadRows? result) && result.Waiting is long held && held > most
+                    && (result.Budget == this || (tight is not null && (result.Budget == tight || result.Budget.LiesUnder(tight)))))
+                {
+                    (largest, most) = (result, held);
+                }
+            }
+
+            if (largest is null || largest.TryGoOn())
+            {
+                return largest is not null;
+            }
+        }
+    }
+
+    /// <summary>
+    /// The fewest bytes a result holds for its rows to be written aside, a sixteenth of the budget from there to
+    /// <see cref="MostUnread"/>: a batch's (<see cref="Aggregating.QueryMemory.BatchBytes"/>), which stays in its reader's hands. Four that
+    /// held 128 KiB each took 500 more to go on, and gave nothing back.
+    /// </summary>
+    private const long LeastUnread = 64L << 10;
+
+    /// <summary>The sixteenth of a budget of 16 MiB: past it, a 256th of the budget when that is more.</summary>
+    private const long MostUnread = 1L << 20;
+
     /// <summary>
     /// Tells the youngest of the questions that wait holding memory they can give back (<see cref="Waiter.Gives"/>) to do so,
     /// for <paramref name="head"/>, the first of the line, which finds no room though nothing goes on: what they hold is in its
@@ -769,6 +846,12 @@ public sealed class QueryMemoryBudget
     /// </remarks>
     private bool AsksToGive(Waiter head)
     {
+        // A result no one reads first: what the questions that wait hold, they would build again.
+        if (AsksUnread(head.Bytes))
+        {
+            return true;
+        }
+
         while (true)
         {
             Waiter? youngest = Younger(head, null);
@@ -1355,18 +1438,60 @@ public sealed class QueryMemoryBudget
         return ReservedBytes + bytes <= ceiling && Fair(bytes, held, ceiling, yields) && (_share > 0 || _process.CanReserve(bytes, held, yields));
     }
 
-    /// <summary>Whether this budget and the process's hold <paramref name="bytes"/> more now, no question's share looked at: what the first of the line waits for.</summary>
-    internal bool HasRoom(long bytes) =>
-        ReservedBytes + bytes <= (_process is null ? AvailableFor(bytes) : OwnCeiling) && (_process is null || _process.HasRoom(bytes));
+    /// <summary>
+    /// Whether this budget and the process's hold <paramref name="bytes"/> more now beside the room other work goes on by
+    /// (<see cref="TrySee"/>), no question's share looked at: what the first of the line waits for.
+    /// </summary>
+    internal bool HasRoom(long bytes)
+    {
+        long all = bytes + Volatile.Read(ref _seen);
+        return ReservedBytes + all <= (_process is null ? AvailableFor(all) : OwnCeiling) && (_process is null || _process.HasRoom(bytes));
+    }
+
+    /// <summary>The bytes from which rows, or chunks, that wait to be written are worth writing early (<see cref="Lacks"/>).</summary>
+    internal long WorthWriting => Math.Min(1L << 20, CeilingBytes / 16);
 
     /// <summary>
-    /// Whether this budget and the process's hold <paramref name="bytes"/> more now for each piece of the questions' work that
-    /// goes on (<see cref="GoesOn"/>): none needs to hold its own ahead then, for another that finds the same room to take it.
+    /// Whether what holds <paramref name="bytes"/> of rows had better write them than gather more: they are worth it, and the
+    /// budgets have no room for as many again, which the buffers the rows lie in take as they grow, or the copy that writes them.
     /// </summary>
-    internal bool HasRoomForEach(long bytes)
+    internal bool Lacks(long bytes) => bytes >= WorthWriting && !HasRoom(bytes);
+
+    // The room the questions' work goes on by and holds nothing of (TrySee).
+    private long _seen;
+
+    /// <summary>
+    /// Whether this budget and the process's hold <paramref name="bytes"/> more now beside the room other work goes on by: a
+    /// piece of work may then go on by it, holding nothing ahead, until it is done with it (<see cref="Unsee"/>).
+    /// </summary>
+    /// <remarks>
+    /// What waits in the line, or would hold memory ahead, finds that much less (<see cref="HasRoom"/>), until the work is done.
+    /// Looked at and told to no one, the room was taken by the lanes that fold in parts while four others folded their first
+    /// batches by it: a distinct count on fourteen lanes passed its budget by up to a quarter, one time in four.
+    /// </remarks>
+    internal bool TrySee(long bytes)
     {
-        long all = bytes * Math.Max(1, Volatile.Read(ref _goingOn));
-        return ReservedBytes + all <= (_process is null ? AvailableFor(all) : OwnCeiling) && (_process is null || _process.HasRoomForEach(bytes));
+        long seen = Interlocked.Add(ref _seen, bytes);
+        if (ReservedBytes + seen <= (_process is null ? AvailableFor(seen) : OwnCeiling) && (_process is null || _process.TrySee(bytes)))
+        {
+            return true;
+        }
+
+        // A reservation that looked meanwhile found that much less.
+        _ = Interlocked.Add(ref _seen, -bytes);
+        ServeLines();
+        return false;
+    }
+
+    /// <summary>
+    /// The work that went on by <paramref name="bytes"/> of room (<see cref="TrySee"/>) is done with it, what it took of them
+    /// reserved: the reservations that wait for room take their turn, as after a <see cref="Release"/>.
+    /// </summary>
+    internal void Unsee(long bytes)
+    {
+        _ = Interlocked.Add(ref _seen, -bytes);
+        _process?.Unsee(bytes);
+        ServeLines();
     }
 
     /// <summary>
@@ -1378,15 +1503,15 @@ public sealed class QueryMemoryBudget
     internal void Release(long bytes)
     {
         Interlocked.Add(ref _reserved, -bytes);
-        if (_process is { } process)
-        {
-            process.Release(bytes);
-            Serve();
-            return;
-        }
+        _process?.Release(bytes);
+        ServeLines();
+    }
 
+    /// <summary>The budget's line served, and those of the budgets under the process's own when it is that one.</summary>
+    private void ServeLines()
+    {
         Serve();
-        if (Volatile.Read(ref _told).Length > 0)
+        if (_process is null && Volatile.Read(ref _told).Length > 0)
         {
             ServeTold();
         }
@@ -1908,6 +2033,22 @@ public sealed class QueryMemoryBudget
     /// (<see cref="HeapAtRest"/>), read once it is done; none when one is under way for a reservation, which tells it too.
     /// </summary>
     internal void CollectToKnow() => CollectUnlessUnderWay(GCCollectionMode.Forced, blocking: false);
+
+    /// <summary>
+    /// The process's own, once the heap refused an array: everything the memory kept holds above its floors let go, and the
+    /// collection that takes it and packs what lives. After the one under way, which began before this was let go.
+    /// </summary>
+    internal void MakeRoom()
+    {
+        LetGo(HeldMemory.GiveBack(long.MaxValue));
+        lock (_collecting)
+        {
+            Interlocked.Increment(ref s_collectionsAsked);
+            GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            Observe();
+        }
+    }
 
     private void CollectUnlessUnderWay(GCCollectionMode mode, bool blocking)
     {

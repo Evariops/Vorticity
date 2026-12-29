@@ -1517,7 +1517,8 @@ public sealed partial class VortexFileWriter
 
         /// <summary>
         /// Waits, running the entries ready meanwhile and doing what falls to the owner, until the flights before
-        /// <paramref name="target"/> landed; rethrows what failed a flight, unless <paramref name="quietly"/>.
+        /// <paramref name="target"/> landed, those the line admitted: the blocks before the first of them went through one at a
+        /// time. Rethrows what failed a flight, unless <paramref name="quietly"/>.
         /// </summary>
         [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder))]
         internal async ValueTask SettleAsync(long target, bool quietly, CancellationToken cancellationToken)
@@ -1540,7 +1541,7 @@ public sealed partial class VortexFileWriter
                     {
                         owned = acting;
                     }
-                    else if (_landed >= target)
+                    else if (_landed >= Math.Min(target, _admitted))
                     {
                         done = true;
                     }

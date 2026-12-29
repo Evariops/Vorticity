@@ -31,21 +31,82 @@ public sealed partial class DatasetJobBudgetTests
     }
 
     /// <summary>
+    /// An append of 34 MiB of rows, six days of them sorted by service, under 8 MiB: it holds no more than its budget and a
+    /// block's encoding, writes days before it ends, and reads back every row. With the budget held whole by another, it
+    /// goes on by a call's rows and a day's.
+    /// </summary>
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(4, false)]
+    [InlineData(1, true)]
+    [InlineData(4, true)]
+    public async Task AnAppendHoldsNoMoreThanItsBudget(int degree, bool held)
+    {
+        const int Rows = 600_000;
+        const int CallRows = 10_000;
+        QueryMemoryBudget jobs = new QueryMemoryBudget(8L << 20);
+        if (held)
+        {
+            Assert.True(jobs.TryReserve(jobs.CeilingBytes));
+        }
+
+        await using MemoryObjectStore store = new MemoryObjectStore();
+        await using VortexSession session = VortexSession.Create(options =>
+        {
+            options.JobMemoryBudget = jobs;
+            options.MaxDegreeOfParallelism = degree;
+        });
+        await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Row.Schema, new DatasetOptions
+        {
+            Session = session,
+            Layout = new DatasetLayout { Partition = LayoutValue.Column(nameof(Row.Day)), SortKey = [LayoutValue.Column(nameof(Row.Service))] },
+        }, Ct);
+        await using (ObjectDraft draft = dataset.StartObject())
+        {
+            Row[] rows = new Row[CallRows];
+            for (int from = 0; from < Rows; from += CallRows)
+            {
+                for (int i = 0; i < CallRows; i++)
+                {
+                    long sequence = from + i;
+                    ulong mixed = (ulong)sequence * 0x9E3779B97F4A7C15;
+                    rows[i] = new Row((int)(mixed >> 32) % 6, $"service {mixed >> 52:x}", sequence, mixed / 1e6);
+                }
+
+                await draft.Writer.WriteAsync<Row>(rows, Ct);
+            }
+
+            await dataset.AppendAsync(draft, Ct);
+        }
+
+        long past = jobs.PeakBytes - jobs.CeilingBytes;
+        Assert.Equal((held ? jobs.CeilingBytes : 0), jobs.ReservedBytes);
+        Assert.True(await dataset.ScanBuilder().ObjectsAsync(Ct).CountAsync(Ct) > 6);
+        Assert.Equal((Rows, Rows * (Rows - 1L) / 2), (await dataset.Scan<Row>().CountAsync(Ct), await dataset.Scan<Row>().SumAsync(r => r.Sequence, Ct)));
+        long most = held ? 6L << 20 : 1L << 20;
+        Assert.True(past <= most, $"{past >> 10} KiB held past a budget of {jobs.CeilingBytes >> 10}{(held ? ", held whole by another" : "")}, under {most >> 10}");
+    }
+
+    /// <summary>
     /// Two days of documents consolidated on four lanes, under the process's jobs' share and under a budget of 24 MiB, which
-    /// holds a lane but not four: the census of their paths and the ranges on fewer lanes, every row the same. A budget
-    /// that holds nothing refuses a job's first block, which then fails, where it used to run past it.
+    /// holds a lane but not four: the census of their paths and the ranges on fewer lanes, every row the same. Under a budget
+    /// that holds nothing, no job is small enough: each goes past it in its turn.
     /// </summary>
     [Fact]
     public async Task AConsolidationOfVariantsTheJobsBudgetRefusesCountsAndWritesOnOneLaneAndHoldsTheSameRows()
     {
         List<Doc> wide = await ConsolidateAsync(jobs: null);
         List<Doc> narrow = await ConsolidateAsync(jobs: new QueryMemoryBudget(24L << 20));
-        await Assert.ThrowsAsync<VortexMemoryException>(async () => await ConsolidateAsync(jobs: new QueryMemoryBudget(1)));
+        QueryMemoryBudget nothing = new QueryMemoryBudget(1);
+        List<Doc> past = await ConsolidateAsync(nothing);
+        Assert.Equal(0, nothing.ReservedBytes);
         Assert.Equal(wide.Count, narrow.Count);
+        Assert.Equal(wide.Count, past.Count);
         for (int i = 0; i < wide.Count; i++)
         {
-            Assert.Equal(wide[i].Sequence, narrow[i].Sequence);
+            Assert.Equal((wide[i].Sequence, wide[i].Sequence), (narrow[i].Sequence, past[i].Sequence));
             Assert.True(wide[i].Attributes.Equals(narrow[i].Attributes), $"row {wide[i].Sequence}: {wide[i].Attributes.ToJson()} against {narrow[i].Attributes.ToJson()}");
+            Assert.True(wide[i].Attributes.Equals(past[i].Attributes), $"row {wide[i].Sequence}: {wide[i].Attributes.ToJson()} against {past[i].Attributes.ToJson()}");
         }
     }
 

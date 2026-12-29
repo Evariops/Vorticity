@@ -335,12 +335,12 @@ public sealed partial class JobMemoryTests
     /// A job that ends short of room with nothing it may commit is planned again. It is another job the next time when the
     /// handle kept that an input holds more open than it was counted at, which the next plan counts, when it took fewer
     /// inputs, or when it is of another kind: nothing of the handle changes for those. The same job, nothing learned of
-    /// its inputs, has its writer gather half as much, time after time down to a mebibyte, then fails, saying what it
-    /// held and what the budget holds; and a job as wide that commits gives the writer its whole share back. No cap is
-    /// set on a job's inputs or its batches.
+    /// its inputs, has its writer gather half as much, time after time down to a mebibyte, then goes past its budget in its
+    /// turn, and fails only if it ends so there; and a job as wide that commits gives the writer its whole share back. No
+    /// cap is set on a job's inputs or its batches.
     /// </summary>
     [Fact]
-    public async Task AJobThatEndsShortOfRoomWithNothingLearnedHalvesItsWriterThenFails()
+    public async Task AJobThatEndsShortOfRoomWithNothingLearnedHalvesItsWriterThenGoesPastItsBudget()
     {
         await using MemoryObjectStore store = new MemoryObjectStore();
         await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Row.Schema, Options(VortexSession.Default, fanout: 4), Ct);
@@ -350,27 +350,29 @@ public sealed partial class JobMemoryTests
             new JobStopped(of, 8L << 20, 8L << 20, new VortexMemoryException("short of room")) { Learned = learned };
 
         JobStopped first = Stopped(job, learned: false);
-        dataset.StoppedShort(null, first);
-        dataset.StoppedShort(first, Stopped(job, learned: true));
-        dataset.StoppedShort(first, Stopped(new CompactionJob(0, 0, CompactionStyle.Tiered, CompactionTrigger.Tier, [], 0, 0), learned: false));
+        Assert.False(dataset.StoppedShort(null, first));
+        Assert.False(dataset.StoppedShort(first, Stopped(job, learned: true)));
+        Assert.False(dataset.StoppedShort(first, Stopped(new CompactionJob(0, 0, CompactionStyle.Tiered, CompactionTrigger.Tier, [], 0, 0), learned: false)));
         Assert.Equal(whole, DatasetCompactor.GatherCeiling(dataset));
 
         // The same job, nothing learned: its writer gathers half as much, time after time, down to a mebibyte.
         Assert.True(whole > DatasetCompactor.LeastGatherCeiling, $"a writer that gathers {whole} bytes has nothing to halve");
         for (long halved = whole / 2; halved >= DatasetCompactor.LeastGatherCeiling; halved /= 2)
         {
-            dataset.StoppedShort(first, Stopped(job, learned: false));
+            Assert.False(dataset.StoppedShort(first, Stopped(job, learned: false)));
             Assert.Equal(Math.Max(halved, DatasetCompactor.LeastGatherCeiling), DatasetCompactor.GatherCeiling(dataset));
         }
 
         if (DatasetCompactor.GatherCeiling(dataset) > DatasetCompactor.LeastGatherCeiling)
         {
-            dataset.StoppedShort(first, Stopped(job, learned: false));
+            Assert.False(dataset.StoppedShort(first, Stopped(job, learned: false)));
         }
 
         Assert.Equal(DatasetCompactor.LeastGatherCeiling, DatasetCompactor.GatherCeiling(dataset));
-        VortexMemoryException failed = Assert.Throws<VortexMemoryException>(() => dataset.StoppedShort(first, Stopped(job, learned: false)));
-        Assert.Contains("needs more than the jobs' budget", failed.Message, StringComparison.Ordinal);
+        Assert.True(dataset.StoppedShort(first, Stopped(job, learned: false)));
+        Assert.True(dataset.StoppedShort(first, Stopped(job, learned: false)));
+        VortexMemoryException failed = Assert.Throws<VortexMemoryException>(() => dataset.StoppedShort(first, Stopped(job, learned: false) with { Past = true }));
+        Assert.Contains("past the jobs' budget", failed.Message, StringComparison.Ordinal);
 
         // A job as wide committed: the writer gathers its whole share again.
         dataset.JobCommitted(job.Inputs.Count);

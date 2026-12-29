@@ -62,7 +62,7 @@ implement its interface by hand without referencing the generator.
 
 | owned | why |
 |---|---|
-| the memory budgets, `MemoryBudget` and `JobMemoryBudget` | every block a query, a scan or a writer of the session rents from the process's one pool is counted in the account of its work, under one of them, and refused past it with a `VortexMemoryException` |
+| the memory budgets, `MemoryBudget` and `JobMemoryBudget` | every block a query, a scan or a writer of the session rents from the process's one pool is counted in the account of its work, under one of them: past it, the work writes what it holds, to its scratch or its file, or waits for its turn |
 | the segment cache | one budget for every file of the session, for sources that do I/O; by default the process's, which every session given none shares, but a session that holds keys, whose plaintext stays its own |
 | the bound on reads in flight, `MaxConcurrentReads` | an object store sees at most that many requests from the process |
 | the degree of parallelism, `MaxDegreeOfParallelism`, 1 by default | where every scan and writer of the session starts (see [parallelism](09-contracts.md#2-parallelism)) |
@@ -285,7 +285,8 @@ A caller whose own work to make the columns is the larger part of a write, readi
 
 `WriteAsync` takes a builder, a span or a stream of records, or a batch read from another file.
 `FlushAsync` seals the whole blocks into a chunk and is the only I/O before `CompleteAsync`, which
-writes the tail and returns the `WriteReport`. `Abandon()` gives the file up: a new file is deleted,
+writes the tail and returns the `WriteReport`, while the writer's memory has room: a writer over a
+path that is short of it writes its chunks to its file by itself. `Abandon()` gives the file up: a new file is deleted,
 an append is truncated back to its length, and a caller's pipe is completed with an error. What the
 writer does with the rows is described in [11-write-strategy.md](11-write-strategy.md), and the
 guide's writing pages show each form.

@@ -732,7 +732,7 @@ public sealed partial class VortexFileWriter
             // failure before gives them back here. Closed by the collector alone, the account was left to a finalizer.
             List<RecordBatch> reopened = [];
             List<CanonicalArena> reopenedArenas = [];
-            WorkAccount? reopening = reopen ? new WorkAccount(QueryMemoryBudget.JobsOf(file.Session), "append") : null;
+            WorkAccount? reopening = reopen ? new WorkAccount(QueryMemoryBudget.JobsOf(file.Session), "append", refuses: false) : null;
             RunScratch? scratch = null;
             try
             {

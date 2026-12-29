@@ -64,11 +64,27 @@ internal sealed partial class GroupCore
     /// </summary>
     internal bool CanSpill => Spills && Array.Exists(_parts, static part => HeldBy(part) > 0);
 
+    /// <summary>What the parts hold, their groups and their entries pending, at the bytes of a group each.</summary>
+    internal long HeldBytes
+    {
+        get
+        {
+            long held = 0;
+            foreach (CorePart part in _parts)
+            {
+                held += HeldBy(part);
+            }
+
+            return held * _groupBytes;
+        }
+    }
+
     /// <summary>
     /// The parts that hold the most, their groups and their entries pending, written to the scratch, their
     /// sub-tables and batches given back, one after the other, until the query holds no more than
-    /// <see cref="QueryMemory.SpillsDownTo"/>, or every part once with <paramref name="whole"/>, for an older question that needs
-    /// their room: the lanes' deposits go on into the parts, empty again. One spill at a time.
+    /// <see cref="QueryMemory.SpillsDownTo"/>, or every part once with <paramref name="whole"/>: for an older question that needs
+    /// their room, or a budget that others fill, which one part after the other left short each time. The lanes' deposits go on
+    /// into the parts, empty again. One spill at a time.
     /// </summary>
     /// <param name="step">The lane that spills, behind another's spill meanwhile.</param>
     /// <param name="cancellationToken">Stops the spill.</param>
@@ -551,7 +567,7 @@ internal sealed partial class GroupCore
                 }
 
                 step.Refused(held, refused);
-                if (!Halves(part, groups, held))
+                if (!Halves(part, groups, held + account.Refused))
                 {
                     past = !await step.HoldAsync(step.Asked, cancellationToken).ConfigureAwait(false);
                 }
@@ -573,8 +589,8 @@ internal sealed partial class GroupCore
     private long _broughtBack;
 
     /// <summary>
-    /// Whether a part, or its share, whose <paramref name="groups"/> held <paramref name="held"/> bytes is brought back in halves once
-    /// refused more: not a page's, numbered whole; not one group's; nor one a sixteenth of the budget holds.
+    /// Whether a part, or its share, whose <paramref name="groups"/> held <paramref name="held"/> bytes, the block they were refused
+    /// among them, is brought back in halves: not a page's, numbered whole; not one group's; nor one a sixteenth of the budget holds.
     /// </summary>
     private bool Halves(CorePart part, int groups, long held) => !Paged && groups > 1 && part.Shared < MostShared && held > _memory!.Ceiling / 16;
 

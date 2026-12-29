@@ -197,7 +197,7 @@ internal sealed class TableArrays
     /// the query's memory; past the budget when <paramref name="overdraw"/>, for a lane emptying its table into the core,
     /// whose table is given back right after.
     /// </summary>
-    /// <exception cref="VortexMemoryException">The query's budget does not grant the block.</exception>
+    /// <exception cref="VortexMemoryException">The query's budget does not grant the block, or the heap has no room for it.</exception>
     /// <param name="length">The block's elements.</param>
     /// <param name="zeroed">Whether they are zeroed.</param>
     /// <param name="overdraw">Whether it is taken past the budget rather than refused.</param>
@@ -207,9 +207,22 @@ internal sealed class TableArrays
     {
         long bytes = (long)length * Unsafe.SizeOf<T>();
         Count(bytes, overdraw, step);
-        Block<T> block = _lane && bytes > 0 && bytes < LeastCounted && TakeSpare(Blocks.BytesFor<T>(length)) is { } spare
-            ? new Block<T>(spare, length)
-            : Blocks.Rent<T>(length);
+        Block<T> block;
+        try
+        {
+            block = _lane && bytes > 0 && bytes < LeastCounted && TakeSpare(Blocks.BytesFor<T>(length)) is { } spare
+                ? new Block<T>(spare, length)
+                : Blocks.Rent<T>(length);
+        }
+        catch (OutOfMemoryException failure) when (_memory is not null)
+        {
+            // Counted nowhere, and refused as the budget refuses, which the work that holds the tables may start again from:
+            // not one that goes past its budget already, alone.
+            Uncount(bytes);
+            Refused = bytes;
+            throw _memory.HeapExceeded("group by", bytes, again: !overdraw && !Overdraws, failure);
+        }
+
         if (zeroed)
         {
             block.Clear();
@@ -288,6 +301,32 @@ internal sealed class TableArrays
 
         arrays.Disown(array);
         array = grown;
+    }
+
+    /// <summary>
+    /// Counts what a table of the core's, of a part's or of a step's holds apart from the account's blocks,
+    /// <paramref name="held"/> bytes now, by whole pages as its blocks are: <paramref name="told"/> is what was counted of
+    /// it. Nothing on a lane's account, whose partition reads what its tables hold apart once a batch.
+    /// </summary>
+    /// <exception cref="VortexMemoryException">The query's budget does not grant them.</exception>
+    internal void Weigh(ref long told, long held)
+    {
+        if (_lane || _memory is null)
+        {
+            return;
+        }
+
+        long pages = held - (held % LeastCounted);
+        if (pages > told)
+        {
+            Count(pages - told, overdraw: false);
+        }
+        else if (pages < told)
+        {
+            Uncount(told - pages);
+        }
+
+        told = pages;
     }
 
     /// <summary>
@@ -444,6 +483,17 @@ internal sealed class TableArrays
         return true;
     }
 
+    /// <summary>
+    /// Up to <paramref name="bytes"/> of what a lane's account still holds reserved ahead of a merge (<see cref="ReserveAhead"/>),
+    /// counted from now on by the caller, for what the merge made apart from the account's blocks: how many.
+    /// </summary>
+    internal long TakeAhead(long bytes)
+    {
+        long taken = _keepsAhead ? Math.Min(bytes, _credit) : 0;
+        _credit -= taken;
+        return taken;
+    }
+
     /// <summary>The bytes of a block about to be handed out, counted under the query's memory: a lane's from what it reserved ahead, the core's exactly.</summary>
     private void Count(long bytes, bool overdraw, MemoryStep? lane = null)
     {
@@ -486,6 +536,7 @@ internal sealed class TableArrays
         {
             if (!overdraw && !Overdraws && Pressure is not { Owed: true })
             {
+                Refused = bytes;
                 throw memory.Exceeded("group by", -1, bytes);
             }
 
@@ -584,6 +635,12 @@ internal sealed class TableArrays
         }
     }
 
+    /// <summary>
+    /// The block the account was refused, 0 for none: with it, its tables weigh what they would have a moment later, which says
+    /// whether they are small. A table that doubles asks for twice what it holds.
+    /// </summary>
+    internal long Refused { get; private set; }
+
     /// <summary>The bytes of a block a lane's account hands out, reserved from what it holds ahead, or else <see cref="_ahead"/> more.</summary>
     private void Reserve(QueryMemory memory, long bytes)
     {
@@ -599,6 +656,7 @@ internal sealed class TableArrays
                 {
                     if (!Overdraws)
                     {
+                        Refused = more;
                         throw memory.Exceeded("group by", -1, more);
                     }
 

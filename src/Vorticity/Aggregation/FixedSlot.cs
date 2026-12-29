@@ -1437,12 +1437,17 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
     /// </summary>
     internal override long GrowthFor(AggregateSlot from, int groups)
     {
-        if (_set is not null || _sets is not null)
+        FixedDistinctSlot<TValue> source = (FixedDistinctSlot<TValue>)from;
+        if (_sets is { } sets)
+        {
+            return source._sets is { } theirs ? Growth(sets, theirs) : 0;
+        }
+
+        if (_set is not null)
         {
             return 0;
         }
 
-        FixedDistinctSlot<TValue> source = (FixedDistinctSlot<TValue>)from;
         long counts = TableGrowth.Of(_groups, groups, _counts.Length, _counts.Length, sizeof(long));
         if (Laid && source.Laid)
         {
@@ -1452,6 +1457,40 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
 
         (long least, long most) = IntegerValues.Are<TValue>() ? source._pairs.Extremes() : (long.MaxValue, long.MinValue);
         return counts + _pairs.GrowthFor(groups, (int)Math.Min(source.Pairs, int.MaxValue), least, most);
+    }
+
+    /// <summary>
+    /// What <paramref name="sets"/> take at most to be merged with <paramref name="theirs"/>, whichever groups the two share: a
+    /// set takes one of theirs at most, and one of a new group changes hands (<see cref="MergeGroup"/>). A stream's side with
+    /// the fewest sets holds its open groups alone.
+    /// </summary>
+    private static long Growth(DistinctValues<TValue>?[] sets, DistinctValues<TValue>?[] theirs)
+    {
+        long byOwn = 0;
+        foreach (DistinctValues<TValue>? set in sets)
+        {
+            long most = 0;
+            foreach (DistinctValues<TValue>? other in set is null ? [] : theirs)
+            {
+                most = other is null ? most : Math.Max(most, set!.GrowthFor(other));
+            }
+
+            byOwn += most;
+        }
+
+        long byTheirs = 0;
+        foreach (DistinctValues<TValue>? other in theirs)
+        {
+            long most = 0;
+            foreach (DistinctValues<TValue>? set in other is null ? [] : sets)
+            {
+                most = set is null ? most : Math.Max(most, set.GrowthFor(other!));
+            }
+
+            byTheirs += most;
+        }
+
+        return Math.Min(byOwn, byTheirs);
     }
 
     /// <summary>Each group's values, their number first.</summary>

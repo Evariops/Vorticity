@@ -117,8 +117,54 @@ internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
     /// <summary>The zeros among them.</summary>
     internal long Zeros { get; private set; }
 
+    /// <inheritdoc/>
+    public static int ObjectBytes => IntPtr.Size == 8 ? 184 : 136;
+
     /// <summary>The bytes the sketch holds in its arrays, which grow as it meets buckets.</summary>
     public long Bytes => _positive.Bytes + _negative.Bytes + ((long)_waiting.Length * sizeof(int));
+
+    /// <inheritdoc/>
+    public long Told { get; private set; }
+
+    /// <inheritdoc/>
+    public long Untold()
+    {
+        long waiting = (long)_waiting.Length * sizeof(int);
+        long uncounted = _account is null
+            ? Bytes
+            : _positive.UncountedBytes + _negative.UncountedBytes + (waiting < TableArrays.LeastCounted ? waiting : 0);
+        long more = uncounted - Told;
+        Told = uncounted;
+        return more;
+    }
+
+    /// <summary>
+    /// What stands for a zero among the codes of values (<see cref="CodeOf"/>), past every bucket's, the infinity's among them.
+    /// </summary>
+    private const int ZeroCode = int.MaxValue;
+
+    /// <summary>
+    /// What a value other than a NaN is to a sketch whose grid is of <paramref name="bits"/>, in four bytes: its bucket, a
+    /// negative one's complement, or what stands for a zero. A slot keeps a group's first values so (<see cref="Wait(int)"/>).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int CodeOf(double value, int bits) =>
+        value > 0 ? Index(value, ShiftOf(bits))
+        : value < 0 ? ~Index(-value, ShiftOf(bits))
+        : ZeroCode;
+
+    /// <summary>Counts once the value whose code is <paramref name="code"/>, as <see cref="Wait(double)"/> does the value.</summary>
+    internal long Wait(int code)
+    {
+        Count++;
+        if (code == ZeroCode)
+        {
+            Zeros++;
+            return 0;
+        }
+
+        return WaitBucket(code);
+    }
 
     /// <summary>The fewest mantissa bits whose buckets answer within <paramref name="relativeError"/>: <c>2^-k / (2 + 2^-k)</c> at most.</summary>
     /// <exception cref="ArgumentOutOfRangeException">The error is not in (0, 1).</exception>
@@ -193,6 +239,13 @@ internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
         }
 
         Count++;
+        return WaitBucket(index);
+    }
+
+    /// <summary>Leaves a bucket to wait, its value counted, and returns the bytes the sketch grew by.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private long WaitBucket(int index)
+    {
         long grown = _waits < _room ? 0 : MakeRoom();
         if (_waiting.IsDefault)
         {
@@ -1074,6 +1127,21 @@ internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
             (long)_keys.Length * sizeof(int) < TableArrays.LeastCounted
             && (long)_counts.Length * sizeof(long) < TableArrays.LeastCounted
             && (long)_window.Length * sizeof(long) < TableArrays.LeastCounted;
+
+        /// <summary>The bytes of the store no query's memory counts: its blocks under a page, and its map.</summary>
+        internal readonly long UncountedBytes
+        {
+            get
+            {
+                long keys = (long)_keys.Length * sizeof(int);
+                long counts = (long)_counts.Length * sizeof(long);
+                long window = (long)_window.Length * sizeof(long);
+                return ((long)(_wide?.Count ?? 0) * WideEntryBytes)
+                    + (keys < TableArrays.LeastCounted ? keys : 0)
+                    + (counts < TableArrays.LeastCounted ? counts : 0)
+                    + (window < TableArrays.LeastCounted ? window : 0);
+            }
+        }
 
         /// <summary>Whether the store holds no bucket and no window or map: a sparse one, empty, perhaps with its blocks.</summary>
         internal readonly bool IsEmpty => _sparse == 0 && _window.IsDefault && _wide is null;

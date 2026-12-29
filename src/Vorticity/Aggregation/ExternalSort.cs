@@ -43,9 +43,9 @@ internal readonly record struct SortKey(FieldExpr Field, VortexType Type, bool D
 /// </remarks>
 internal sealed class ExternalSort : IAsyncDisposable
 {
-    private static readonly VortexWriteOptions RunOptions = new VortexWriteOptions { Compression = CompressionProfile.Fastest, WriteStatistics = false };
+    internal static readonly VortexWriteOptions RunOptions = new VortexWriteOptions { Compression = CompressionProfile.Fastest, WriteStatistics = false };
 
-    private static readonly VortexOpenOptions RunOpening = new VortexOpenOptions { LeastTail = true };
+    internal static readonly VortexOpenOptions RunOpening = new VortexOpenOptions { LeastTail = true };
 
     /// <summary>The blocks a file of a run is written in, each read back alone by the merge.</summary>
     private const int RunBlocks = 32;
@@ -86,7 +86,7 @@ internal sealed class ExternalSort : IAsyncDisposable
     private readonly long _runBytes;
     private readonly int _batchRows;
     private readonly List<Run> _runs = [];
-    private string? _directory;
+    private readonly RunPaths _paths;
     private StructStore? _store;
     private CanonicalArena? _arena;
     private long _held;
@@ -104,12 +104,6 @@ internal sealed class ExternalSort : IAsyncDisposable
     // Of those, the bytes of the runs the sort merged and the system would not delete: they stay reserved, on the disk.
     private long _kept;
 
-    /// <summary>What a run's file is named with, before the process and a guid: what a sort's sweep looks for.</summary>
-    private const string RunPrefix = "vorticity-sort-";
-
-    /// <summary>The age past which a run left in the scratch directory is a sort's that ended without deleting it.</summary>
-    private static readonly TimeSpan LeftFor = TimeSpan.FromDays(1);
-
     /// <param name="session">The session whose pool, scratch directory and writer the sort uses.</param>
     /// <param name="schema">The rows' columns.</param>
     /// <param name="keys">The chain of columns the rows sort by, the first first.</param>
@@ -119,6 +113,7 @@ internal sealed class ExternalSort : IAsyncDisposable
     internal ExternalSort(VortexSession session, VortexSchema schema, SortKey[] keys, int[] delivered, QueryMemory? memory, int batchRows)
     {
         _session = session;
+        _paths = new RunPaths(session.Options);
         _schema = schema;
         _dtype = VortexTypes.ToDType(schema, new DTypeArena());
         _keys = keys;
@@ -149,12 +144,12 @@ internal sealed class ExternalSort : IAsyncDisposable
     private RunAccount AccountOfRun(QueryMemory memory, bool alone) => new RunAccount(QueryMemoryBudget.JobsOf(_session), memory.Attempts(tries: !alone));
 
     /// <summary>
-    /// The rows of a batch the merge builds: what a quarter of the ceiling holds at the store's widest rows, each held twice,
-    /// as the runs give it and in its place; a thousand at the fewest.
+    /// The rows of a batch the sort delivers: what a batch may weigh (<see cref="QueryMemory.BatchBytes"/>) at the store's widest
+    /// rows; a thousand at the fewest.
     /// </summary>
-    private int MergeRows => _memory is null || _rowBytes == 0
+    private int GivenRows => _memory is null || _rowBytes == 0
         ? _batchRows
-        : (int)Math.Clamp(_memory.Ceiling / 4 / (2 * _rowBytes), 1_024, _batchRows);
+        : (int)Math.Clamp(_memory.BatchBytes / _rowBytes, Math.Min(1_024, _batchRows), _batchRows);
 
     /// <summary>
     /// The rows of <paramref name="batch"/>, a struct of the sort's columns, gathered; the rows gathered
@@ -280,6 +275,7 @@ internal sealed class ExternalSort : IAsyncDisposable
         _sorting = true;
         if (_runs.Count == 0)
         {
+            _rowBytes = _store is { Rows: > 0 } rows ? (rows.CommittedBytes / rows.Rows) + 1 : 0;
             return new InMemory(this, cancellationToken);
         }
 
@@ -289,7 +285,7 @@ internal sealed class ExternalSort : IAsyncDisposable
         }
 
         await CascadeAsync(cancellationToken).ConfigureAwait(false);
-        Merge merge = new Merge(this, 0, _runs.Count, MergeRows, whole: false, cancellationToken);
+        Merge merge = new Merge(this, 0, _runs.Count, GivenRows, whole: false, cancellationToken);
         try
         {
             merge.Open();
@@ -438,7 +434,7 @@ internal sealed class ExternalSort : IAsyncDisposable
         {
             // Blocks of a RunBlocks-th of the run, a chunk each, which the merge reads back one at a time.
             int count = Start(p + 1) - Start(p);
-            _runs.Add(new Run(RunPath(_held), Math.Clamp(count / RunBlocks, LeastRunBlockRows, RunOptions.BlockRows)));
+            _runs.Add(new Run(_paths.New(_held), Math.Clamp(count / RunBlocks, LeastRunBlockRows, RunOptions.BlockRows)));
             _runs[^1].Add(count);
         }
 
@@ -744,7 +740,7 @@ internal sealed class ExternalSort : IAsyncDisposable
         }
 
         _scratch += budget is null ? 0 : bytes;
-        Run merged = new Run(RunPath(bytes), blockRows);
+        Run merged = new Run(_paths.New(bytes), blockRows);
         _runs.Add(merged);
         using (Resumption again = new Resumption(_memory))
         {
@@ -817,55 +813,6 @@ internal sealed class ExternalSort : IAsyncDisposable
         finally
         {
             await merge.DisposeAsync().ConfigureAwait(false);
-        }
-    }
-
-    /// <summary>
-    /// What the files of a run of about <paramref name="bytes"/> are named by, in the session's scratch directory, never one in
-    /// memory, keeping a tenth of its free space. The first run looks there for the runs a sort left a day ago or more, and deletes them.
-    /// </summary>
-    private string RunPath(long bytes)
-    {
-        if (_directory is null)
-        {
-            string directory = ScratchDirectories.Of(_session.Options.ScratchDirectory);
-            if (GroupCore.InMemory(directory))
-            {
-                throw new VortexMemoryException(
-                    $"The sort needs to write runs, and its scratch directory {directory} lies on a file system in memory, which would take the memory the runs give back. Give its session a ScratchDirectory on a disk.");
-            }
-
-            _directory = directory;
-            SweepLeftovers(directory);
-        }
-
-        if (GroupCore.Free(_directory) is long free && free - bytes < free / 10)
-        {
-            throw new VortexMemoryException($"The sort needs to write a run of {bytes:N0} bytes, and its scratch directory {_directory} keeps too little free space.");
-        }
-
-        return Path.Combine(_directory, $"{RunPrefix}{Environment.ProcessId}-{Guid.NewGuid():N}");
-    }
-
-    /// <summary>
-    /// Deletes the runs left in <paramref name="directory"/> a day ago or more: a process that died with its sorts, or a run the
-    /// system kept, open on a system that will not delete an open file. A sort runs for minutes, never a day.
-    /// </summary>
-    private static void SweepLeftovers(string directory)
-    {
-        try
-        {
-            foreach (string left in System.IO.Directory.EnumerateFiles(directory, RunPrefix + "*.vortex"))
-            {
-                if (DateTime.UtcNow - System.IO.File.GetLastWriteTimeUtc(left) > LeftFor)
-                {
-                    Leftovers.TryDelete(left, "sort.sweep");
-                }
-            }
-        }
-        catch (Exception refused) when (refused is IOException or UnauthorizedAccessException)
-        {
-            VortexTelemetry.LeftBehind(refused, "sort.sweep");
         }
     }
 
@@ -957,7 +904,7 @@ internal sealed class ExternalSort : IAsyncDisposable
     }
 
     /// <summary>The rows of a sort that wrote no run: sorted in its store, delivered a batch at a time.</summary>
-    private sealed class InMemory(ExternalSort sort, CancellationToken cancellationToken) : IAsyncEnumerator<RecordBatch>
+    private sealed class InMemory(ExternalSort sort, CancellationToken cancellationToken) : IAsyncEnumerator<RecordBatch>, ILeavesBatches
     {
         private StructStore? _out;
         private CanonicalArena? _outArena;
@@ -969,6 +916,15 @@ internal sealed class ExternalSort : IAsyncDisposable
         private readonly Resumption _again = new Resumption(sort._memory);
 
         public RecordBatch Current => _current ?? throw new InvalidOperationException("The stream has no current batch.");
+
+        public IDisposable? Leave()
+        {
+            LeftBatch left = new LeftBatch(_current, _out, _outArena);
+            _current = null;
+            _out = null;
+            _outArena = null;
+            return left;
+        }
 
         [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
         public async ValueTask<bool> MoveNextAsync()
@@ -1017,7 +973,7 @@ internal sealed class ExternalSort : IAsyncDisposable
             _cut ??= new CanonicalArena(64, sort.Account);
 
             // The gathered rows are copied into the batch's store: the sort's arena is built again for the next batch.
-            int count = Math.Min(sort._batchRows, _rows - _next);
+            int count = Math.Min(sort.GivenRows, _rows - _next);
             int gathered = CanonicalFilter.Apply(arena, root, _positions.AsSpan(_next, count));
             _out.Truncate(0);
             sort.Append(_out, arena, gathered, 0, count, _cut);
@@ -1132,7 +1088,8 @@ internal sealed class ExternalSort : IAsyncDisposable
     /// one stretch, and every column is put in the rows' order at once. Copied as they were chosen, a stretch of one run at a
     /// time, they were a cut and a copy of each column for nearly every row of a key in no order.
     /// </remarks>
-    private sealed class Merge(ExternalSort sort, int first, int count, int most, bool whole, CancellationToken cancellationToken) : IAsyncEnumerator<RecordBatch>
+    private sealed class Merge(ExternalSort sort, int first, int count, int most, bool whole, CancellationToken cancellationToken)
+        : IAsyncEnumerator<RecordBatch>, ILeavesBatches
     {
         /// <summary>The rows in a row a run gives before its stretch is looked for rather than walked.</summary>
         private const int Stretch = 4;
@@ -1164,6 +1121,18 @@ internal sealed class ExternalSort : IAsyncDisposable
 
         public RecordBatch Current => _current ?? throw new InvalidOperationException("The stream has no current batch.");
 
+        public IDisposable? Leave()
+        {
+            LeftBatch left = new LeftBatch(_current, _out, _outArena);
+            _current = null;
+            _out = _away ? null : NewStore();
+            _outArena = new CanonicalArena(64, sort.Account);
+            return left;
+        }
+
+        private StructStore NewStore() =>
+            (StructStore)ColumnStores.Create(whole ? sort._dtype : sort._deliveredType, sort.Account, sort._session.Options.Extensions);
+
         /// <summary>A cursor made for each run, whose room the sort holds (<see cref="HoldCursorsAsync"/>).</summary>
         internal void Open()
         {
@@ -1179,7 +1148,7 @@ internal sealed class ExternalSort : IAsyncDisposable
         /// <summary>Each cursor on the row its run stood on as the batch began, the first of all to start with.</summary>
         private async ValueTask SeatAsync()
         {
-            _out = (StructStore)ColumnStores.Create(whole ? sort._dtype : sort._deliveredType, sort.Account, sort._session.Options.Extensions);
+            _out = NewStore();
             _live = 0;
             for (int c = 0; c < _cursors.Length; c++)
             {

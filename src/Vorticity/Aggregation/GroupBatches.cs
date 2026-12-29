@@ -273,10 +273,10 @@ internal sealed class AggregationQuery : ResultQuery
 /// copy. A batch is borrowed, valid until the next is asked for; the stores and the arena are
 /// reused from one to the next, so that a batch allocates nothing once the first has sized them.
 /// </summary>
-internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
+internal sealed class GroupBatches : ResultBatches
 {
     /// <summary>The groups of a batch, as many as the rows of a scan's batch, unless the scan's options say otherwise.</summary>
-    internal const int BatchRows = 65_536;
+    internal const int Rows = 65_536;
 
     private readonly AggregationQuery _query;
     private readonly CancellationToken _cancellationToken;
@@ -292,6 +292,9 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
     private CanonicalArena? _arena;
     private RecordBatch? _current;
     private bool _done;
+
+    // The batch in hand is the result's last, and everything but it is given back.
+    private bool _last;
 
     // A result its core delivers part by part, after the groups the
     // first outcome holds, which holds the query's memory until the end: the parts left; what builds
@@ -317,16 +320,29 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
         _query = query;
         _cancellationToken = cancellationToken;
         int asked = query.Host.Spec().Options.BatchRows;
-        _batchRows = asked > 0 ? asked : BatchRows;
+        _batchRows = asked > 0 ? asked : Rows;
     }
 
-    /// <summary>The current batch, valid until the next <see cref="MoveNextAsync"/>.</summary>
-    public RecordBatch Current => _current ?? throw new InvalidOperationException("The stream has no current batch.");
+    private protected override QueryMemory? Memory => _done || _last ? null : _outcome?.Memory;
 
-    /// <summary>Moves to the next batch: the first runs the query, the others are built from its groups without an await.</summary>
-    /// <returns>Whether there is one.</returns>
-    public ValueTask<bool> MoveNextAsync()
+    internal override RecordBatch Built => _current!;
+
+    internal override VortexSession Session => _query.Session;
+
+    internal override VortexSchema Schema => _query.Schema;
+
+    internal override int BatchRows => _batchRows;
+
+    internal override CancellationToken CancellationToken => _cancellationToken;
+
+    /// <summary>The next batch: the first runs the query, the others are built from its groups without an await.</summary>
+    internal override ValueTask<bool> BuildAsync()
     {
+        if (_last)
+        {
+            return new ValueTask<bool>(End());
+        }
+
         if (_done)
         {
             return new ValueTask<bool>(false);
@@ -350,8 +366,20 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
         return _parts is null ? new ValueTask<bool>(End()) : NextPartAsync();
     }
 
+    internal override IDisposable? Leave()
+    {
+        IDisposable? under = _given is { } given ? new LeftBatch(null, given.Store, given.Arena) : (_sorted as ILeavesBatches)?.Leave();
+        LeftBatch left = new LeftBatch(_current, _store, _arena, new LeftBatch(null, null, _cut, under));
+        _given = null;
+        _current = null;
+        _store = null;
+        _arena = null;
+        _cut = null;
+        return left;
+    }
+
     /// <summary>The result let go: its rows' runs deleted, the core's workers, when it delivers part by part, stopped and awaited first.</summary>
-    public async ValueTask DisposeAsync()
+    private protected override async ValueTask LetGoAsync()
     {
         // The workers first: one that waits for memory has the sort write its rows (GiveWayAsync).
         if (_parts is not null && !_done)
@@ -438,7 +466,8 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
     /// The batches of the parts of a result gathered: the groups its first outcome holds, then each part as it comes, the
     /// stores of a part back in the pool once its last batch is read. Disposed, it stops the workers that build them.
     /// </summary>
-    private sealed class PartsRead(AggregationQuery query, PartBuilder builder, AggregationOutcome outcome, CancellationToken cancellationToken) : IAsyncEnumerator<RecordBatch>
+    private sealed class PartsRead(AggregationQuery query, PartBuilder builder, AggregationOutcome outcome, CancellationToken cancellationToken)
+        : IAsyncEnumerator<RecordBatch>, ILeavesBatches
     {
         private PartResult? _part;
         private RecordBatch? _current;
@@ -447,6 +476,20 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
         private bool _begun;
 
         public RecordBatch Current => _current!;
+
+        public IDisposable? Leave()
+        {
+            if (_part is not { } part || _slate == 0)
+            {
+                return null;
+            }
+
+            PartSlate given = part.Slates[--_slate];
+            part.Slates.RemoveAt(_slate);
+            LeftBatch left = new LeftBatch(_current, given.Store, given.Arena);
+            _current = null;
+            return left;
+        }
 
         public async ValueTask<bool> MoveNextAsync()
         {
@@ -602,22 +645,23 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
         }
 
         _cancellationToken.ThrowIfCancellationRequested();
-        int count = (int)Math.Min(_batchRows, end - _next);
-        ReadOnlySpan<int> groups = order.AsSpan(_next, count);
         StructStore store = Store();
         store.Truncate(0);
-        ResultColumn[] columns = _query.Columns;
-        for (int c = 0; c < columns.Length; c++)
-        {
-            columns[c].Append(outcome, store.Children[c], groups);
-        }
-
+        int count = ResultColumn.AppendWithin(
+            _query.Columns, outcome, store, order.AsSpan(_next, (int)Math.Min(_batchRows, end - _next)), outcome.Memory?.BatchBytes ?? long.MaxValue);
         _current?.Dispose();
         CanonicalArena arena = _arena!;
         arena.ResetKeepingBlocks();
         int root = store.Build(arena, count);
         _current = RecordBatch.Over(arena, root, _before + _next - _query.Skip, _current);
         _next += count;
+        if (_next == end && _parts is null)
+        {
+            // A reader may keep its last batch as long as it likes: the groups it was built from go before.
+            _last = true;
+            LetGroupsGo();
+        }
+
         return true;
     }
 
@@ -669,9 +713,18 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
         _store?.Release();
         _arena?.Reset();
         _cut?.Reset();
+        if (!_last)
+        {
+            LetGroupsGo();
+        }
+    }
 
-        // The outcome held in memory holds the query's memory and its spilled parts: given back last,
-        // then the parts' stores, and the scratch of the result's columns.
+    /// <summary>
+    /// What the result's batches are built from given back: the query's memory and its spilled parts, which the outcome holds,
+    /// then the parts' stores, and the scratch of the result's columns.
+    /// </summary>
+    private void LetGroupsGo()
+    {
         _outcome?.Delivered();
         _builder?.Release();
         foreach (ResultColumn column in _query.Columns)

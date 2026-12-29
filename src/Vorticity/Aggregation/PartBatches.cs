@@ -92,12 +92,13 @@ internal sealed class PartBuilder
         try
         {
             columns ??= rows?.PartColumns() ?? _query.NewColumns();
-            for (int from = 0; from < count; from += _batchRows)
+            long most = outcome.Memory?.BatchBytes ?? long.MaxValue;
+            for (int from = 0; from < count;)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 PartSlate slate = Take(QueryMemory.AccountOf(outcome.Memory));
                 result.Slates.Add(slate);
-                slate.Build(columns, outcome, groups.AsSpan(from, Math.Min(_batchRows, count - from)));
+                from += slate.Build(columns, outcome, groups.AsSpan(from, Math.Min(_batchRows, count - from)), most);
             }
         }
         catch
@@ -294,12 +295,16 @@ internal sealed class PartSlate(StructStore store, CanonicalArena arena)
     /// <summary>What the query's memory holds for the batch while it waits to be read; 0 when nothing.</summary>
     internal long Held { get; set; }
 
-    /// <summary>The values of <paramref name="groups"/> of <paramref name="outcome"/> written in the store, its batch built over them.</summary>
-    internal void Build(ResultColumn[] columns, AggregationOutcome outcome, ReadOnlySpan<int> groups)
+    /// <summary>
+    /// The values of the first of <paramref name="groups"/> of <paramref name="outcome"/> written in the store, as many as weigh
+    /// <paramref name="most"/> bytes, its batch built over them: how many.
+    /// </summary>
+    internal int Build(ResultColumn[] columns, AggregationOutcome outcome, ReadOnlySpan<int> groups, long most)
     {
         Begin();
-        Append(columns, outcome, groups);
+        Rows = ResultColumn.AppendWithin(columns, outcome, Store, groups, most);
         Seal();
+        return Rows;
     }
 
     /// <summary>The store emptied for a batch written a few groups at a time (<see cref="Append"/>, then <see cref="Seal"/>).</summary>

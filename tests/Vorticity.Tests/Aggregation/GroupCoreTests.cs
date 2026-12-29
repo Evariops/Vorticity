@@ -407,7 +407,11 @@ public sealed partial class GroupCoreTests
 
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             using CancellationTokenSource cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct);
-            using PartsHeld held = new PartsHeld(PastHeld, whileHeld: cancel.Cancel);
+
+            // The callbacks of the cancellation run beside the holder, never on it: one resumes the query, which would run on to
+            // the end of this test there, and wait for the holder to end from the holder.
+            Task cancelled = Task.CompletedTask;
+            using PartsHeld held = new PartsHeld(PastHeld, whileHeld: () => cancelled = cancel.CancelAsync());
             Vorticity.Aggregation slowed = Query(
                 file,
                 plan =>
@@ -426,6 +430,7 @@ public sealed partial class GroupCoreTests
                 }
             });
             Assert.True(held.Reached, $"the lanes deposited {held.Deposited} entries past the held parts");
+            await cancelled;
             Assert.Equal(0, budget.ReservedBytes);
         }
         finally

@@ -138,7 +138,7 @@ An append holds what its rows weigh in the writer's columns, which grow by doubl
 | 30 appends of 324 000 rows | refused: a block of 64 MiB past the limit | 1 152 MiB, 720 MiB | 1 816 MiB, 720 MiB |
 | the same while 8 scans read the dataset | refused | 1 253 MiB, 975 MiB | 1 949 MiB, 1 043 MiB |
 
-Appends of a few tens of thousands of rows, a flush of a few seconds, hold in a quarter of a gibibyte whatever the limit. An append of hundreds of thousands of rows needs a limit of 2 GiB: its columns end in blocks of 32 to 64 MiB, each an array of its own, which a process held to 1 GiB, the caller's rows beside them, cannot take. The append's budget refuses the block before it is allocated: the append throws `VortexMemoryException` and commits nothing. Under a larger limit the process holds more, since the collector runs less often.
+Appends of a few tens of thousands of rows, a flush of a few seconds, hold in a quarter of a gibibyte whatever the limit. An append of hundreds of thousands of rows holds them by partition until it commits: once they are worth writing and the jobs' budget has no room for as many again, it writes its largest partition, in more objects than with room, and goes on. It never fails for want of memory: 600,000 rows over six days were appended under a budget of 8 MiB. Under a larger limit the process holds more, since the collector runs less often.
 
 ## Readers
 

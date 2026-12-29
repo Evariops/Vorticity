@@ -19,6 +19,7 @@ Vorticity.Tests.Aggregation.ByteKeyArenaTests         # a test of 3 GB of memory
 Vorticity.Tests.Aggregation.MemoryLimitTests
 Vorticity.Tests.Aggregation.PinnedFreeRestTests
 Vorticity.Tests.Aggregation.CappedHeapTests
+Vorticity.Tests.Buffers.HeapWithoutRoomTests
 Vorticity.Tests.Buffers.SlabRegionTests
 Vorticity.Tests.Buffers.BlocksKeptTests               # also a 2 GiB block the machine's memory does not grant
 #

@@ -6,6 +6,8 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Vorticity.Aggregating;
+using Vorticity.Execution;
 using Xunit;
 
 namespace Vorticity.Tests.Aggregation;
@@ -121,7 +123,7 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
         ["distinct of each quarter"] = file => SumAsync(
             file.Scan<Row>().Select(r => (r.Quarter, r.Number)).Distinct().As<InQuarter>().ToRecordsAsync(Ct),
             static t => HashCode.Combine(t.Quarter, t.Number)),
-        ["distinct ranks"] = file => InOrderAsync(file.Scan<Row>().Select(r => r.Rank).Distinct().ToValuesAsync(Ct), static rank => rank),
+        ["distinct ranks"] = file => SumAsync(file.Scan<Row>().Select(r => r.Rank).Distinct().ToValuesAsync(Ct), static rank => HashCode.Combine(rank)),
         ["distinct"] = file => SumAsync(file.Scan<Row>().Select(r => r.Number).Distinct().ToValuesAsync(Ct), static number => number),
     };
 
@@ -154,6 +156,63 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
         Assert.True(
             few <= most && many <= most,
             $"{question} at {degree}, {together} together: {few >> 10} KiB held at its peak over {Few} rows, {many >> 10} over {Many}, under {Budget >> 10}");
+    }
+
+    /// <summary>
+    /// The ranges of a stream follow one another while those after them hold the rest of its budget: what following one takes
+    /// is asked first. Many streams at once, each under a budget of its own, for their lanes to fall behind one another.
+    /// </summary>
+    [Theory]
+    [InlineData("as they stream")]
+    [InlineData("distinct counts of each quarter")]
+    public async Task RangesThatFollowOneAnotherHoldNoMore(string question)
+    {
+        const int Streams = 24;
+        const int Degree = 4;
+        long[] held = await Task.WhenAll(Enumerable.Range(0, Streams).Select(_ => Task.Run(() => PeakAsync(question, Degree, 1, Budget, files.ManyPath), Ct)));
+        Assert.All(held, peak => Assert.True(peak <= Budget + Floor(Degree), $"{question}: {peak >> 10} KiB held at its peak under {Budget >> 10}"));
+    }
+
+    /// <summary>
+    /// A stream whose ranges wait for lanes that others hold is none of the work that goes on: the others may be waiting for
+    /// memory, and the first of them goes on. Counted as work, four such questions at four lanes held one another up for good.
+    /// </summary>
+    [Theory]
+    [InlineData("as they stream")]
+    [InlineData("distinct counts of each quarter")]
+    public async Task AStreamThatWaitsForALaneHoldsUpNoOne(string question)
+    {
+        const int Degree = 4;
+        Func<VortexFile, Task<long>> ask = s_questions[question];
+        long expected = (await AskAsync(ask, Degree, 1, new QueryMemoryBudget(2L << 30), files.FewPath))[0];
+        QueryMemoryBudget budget = new QueryMemoryBudget(Budget);
+        await using VortexSession session = VortexSession.Create(options =>
+        {
+            options.MaxDegreeOfParallelism = Degree;
+            options.MemoryBudget = budget;
+        });
+        await using VortexFile file = await session.OpenAsync(files.FewPath, cancellationToken: Ct);
+        long[] held = Lanes.Take(session.Lanes, Degree);
+        Assert.Equal(Degree, held.Length);
+        Task<long> stream = Task.Run(() => ask(file), Ct);
+        while (session.Lanes.Waiting == 0)
+        {
+            await Task.Yield();
+        }
+
+        using (QueryMemory other = new QueryMemory(budget))
+        using (MemoryStep step = other.Step())
+        {
+            Assert.True(await step.HoldAsync(Budget, Ct).AsTask().WaitAsync(TimeSpan.FromSeconds(10), Ct));
+        }
+
+        foreach (long entered in held)
+        {
+            session.Lanes.Exit(entered);
+        }
+
+        Assert.Equal(expected, await stream);
+        Assert.Equal(0, budget.ReservedBytes);
     }
 
     /// <summary>
@@ -191,6 +250,7 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
     [InlineData("passed over")]
     [InlineData("passed over then filtered")]
     [InlineData("distinct counts")]
+    [InlineData("distinct counts of each quarter")]
     [InlineData("distinct")]
     [InlineData("distinct of each quarter")]
     [InlineData("growths")]
@@ -230,6 +290,7 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
         await foreach (T row in rows)
         {
             sum += value(row);
+            await ReadAsync();
         }
 
         return sum;
@@ -241,6 +302,7 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
         await foreach (T row in rows)
         {
             sum = unchecked((sum * 31) + value(row));
+            await ReadAsync();
         }
 
         return sum;

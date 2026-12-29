@@ -79,7 +79,7 @@ internal static class TopRows
         DType dtype = VortexTypes.ToDType(schema, new DTypeArena());
         int[] nodes = new int[fields.Length];
         SortKey key = new SortKey(new ColumnFieldExpr(order), fields[^1].Type, spec.Descending);
-        ExternalSort sort = new ExternalSort(source.Session, schema, [key], delivered, memory, GroupBatches.BatchRows);
+        ExternalSort sort = new ExternalSort(source.Session, schema, [key], delivered, memory, GroupBatches.Rows);
         await using (sort.ConfigureAwait(false))
         {
             await foreach (RecordBatch batch in source.Rows.BatchesAsync(take, metrics).WithCancellation(cancellationToken).ConfigureAwait(false))

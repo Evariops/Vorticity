@@ -131,7 +131,7 @@ internal class BudgetAccount : MemoryAccount
         long rest = bytes - reserved;
         if (rest > 0 && (InjectedRefusals.Refuse() || (!Budget.TryReserve(rest, kept) && !Budget.Force(rest, kept, first: true))))
         {
-            if (_refuses || Budget.Hard)
+            if ((_refuses || Budget.Hard) && !Budget.Past)
             {
                 return false;
             }
@@ -340,8 +340,15 @@ internal sealed class RunAccount(QueryMemoryBudget jobs, MemoryAccount question)
 /// and asks the budget for the rest alone. The work reserves on the flow that drives it, before a copy whose size it
 /// counted; what a lane of it takes past that is asked of the budget as any block is.
 /// </summary>
-internal sealed class ReservingAccount(QueryMemoryBudget budget, string work, MemoryReserve reserve) : WorkAccount(budget, work)
+/// <param name="budget">The budget the account reserves in.</param>
+/// <param name="work">What the account is told by, in a refusal.</param>
+/// <param name="reserve">What the work reserves in.</param>
+/// <param name="refuses">Whether a block the process has no room for is refused; counted all the same otherwise.</param>
+internal sealed class ReservingAccount(QueryMemoryBudget budget, string work, MemoryReserve reserve, bool refuses = true) : WorkAccount(budget, work, refuses)
 {
+    /// <summary>Whether the work waits for room in its budget's line, part of no other work that would make it: a writer's on its own.</summary>
+    internal bool Alone { get; init; }
+
     /// <inheritdoc/>
     internal override MemoryReserve? Reserve => reserve;
 

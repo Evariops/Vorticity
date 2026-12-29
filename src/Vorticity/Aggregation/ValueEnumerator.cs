@@ -111,7 +111,7 @@ public sealed class ValueEnumerator<T> : IAsyncDisposable
         int rows = batch.RowCount;
         if (_values.Length < rows)
         {
-            _values = new T[Math.Max(rows, Math.Min(_values.Length * 2, GroupBatches.BatchRows))];
+            _values = new T[Math.Max(rows, Math.Min(_values.Length * 2, GroupBatches.Rows))];
         }
 
         int column = arena.GetNode(batch.RootIndex).GetFieldIndex(0);

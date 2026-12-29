@@ -107,8 +107,10 @@ are cut there however they arrive.
 
 ## Watch out
 
-* A flush is the only I/O before completion, and it writes nothing while less than a block is
-  pending. `UnflushedBytes` counts the encoded chunks waiting for the file and the rows waiting for
+* A flush is the only I/O before completion while the writer's memory has room, and it writes nothing
+  while less than a block is pending. Short of memory, a writer over a path writes its chunks to its
+  file by itself, then ends them sooner ([threads.md](threads.md#the-memory-a-writer-holds)).
+  `UnflushedBytes` counts the encoded chunks waiting for the file and the rows waiting for
   their chunk.
 * Flush when you need the bytes out, to bound memory or to feed a slow sink
   ([stream-to-an-object.md](stream-to-an-object.md)), not after every write.

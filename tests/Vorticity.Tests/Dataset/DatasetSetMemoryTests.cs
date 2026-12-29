@@ -36,7 +36,10 @@ public sealed partial class DatasetSetTests
         await OneQuestionAsync(budget, members.Set.Scan<Request>().ToRecordsAsync(Ct));
         await OneQuestionAsync(budget, members.Set.Scan<Request>().OrderBy(r => r.At).ToRecordsAsync(Ct));
         await OneQuestionAsync(budget, members.Set.Scan<Request>().OrderByDescending(r => r.Latency).Select(r => r.Latency).Take(40).ToValuesAsync(Ct));
-        await OneQuestionAsync(budget, Hourly(members.Set.Scan<Request>()).As<HourTotal>().ToRecordsAsync(Ct));
+
+        // Its groups a few to a batch: a question gives everything back as it hands out its last one.
+        ScanOptions few = new ScanOptions { BatchRows = 4 };
+        await OneQuestionAsync(budget, Hourly(members.Set.Scan<Request>().With(few)).As<HourTotal>().ToRecordsAsync(Ct));
     }
 
     /// <summary>
