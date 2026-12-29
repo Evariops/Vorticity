@@ -1458,9 +1458,9 @@ internal sealed partial class GroupCore
     /// <summary>
     /// Applies every part's stack now, with <paramref name="lane"/>'s applier: a lane turned at the end of
     /// the pass under pressure, whose entries become groups while the memory its table gave
-    /// back is free, and whose batches the next lane fills again.
+    /// back is free, and go to the scratch once the budget holds no more of them (<see cref="ApplyPartAsync"/>).
     /// </summary>
-    /// <remarks>Between two parts, out of their locks, it waits for a <c>Distinct</c>'s reader when the values told it pass what may wait.</remarks>
+    /// <remarks>Between two parts it waits for a <c>Distinct</c>'s reader when the values told it pass what may wait.</remarks>
     internal async ValueTask ApplyAllAsync(LaneCore lane, CancellationToken cancellationToken)
     {
         CoreApplier applier = lane.Applier;
@@ -1471,26 +1471,11 @@ internal sealed partial class GroupCore
                 continue;
             }
 
-            ApplyHeld(part, applier);
+            await ApplyPartAsync(part, applier, cancellationToken).ConfigureAwait(false);
             if (Emitter is { Overflowing: true } emitter)
             {
                 await emitter.ReaderAsync(_memory, cancellationToken).ConfigureAwait(false);
             }
-        }
-    }
-
-    /// <summary>A part's stack applied under its lock, as a burst applies it.</summary>
-    private static void ApplyHeld(CorePart part, CoreApplier applier)
-    {
-        part.Gate.Enter();
-        try
-        {
-            int applied = applier.Apply(part, Interlocked.Exchange(ref part.Head.Value, null), burst: true);
-            Interlocked.Add(ref part.Pending.Value, -applied);
-        }
-        finally
-        {
-            part.Gate.Exit();
         }
     }
 

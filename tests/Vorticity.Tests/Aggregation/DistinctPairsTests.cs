@@ -235,7 +235,7 @@ public sealed partial class DistinctPairsTests
                 }
                 else
                 {
-                    Assert.True(query.Plan.LastRun?.MergePasses > 1, $"one pass under {budget.CeilingBytes:N0} bytes of {peak:N0}");
+                    Assert.True(query.Plan.LastRun?.MergePasses > 1, $"one pass under {budget.CeilingBytes:N0} bytes of {peak:N0}, {budget.PeakBytes:N0} held at once");
                 }
 
                 Assert.Equal(0, budget.ReservedBytes);
@@ -250,8 +250,8 @@ public sealed partial class DistinctPairsTests
         }
     }
 
-    // The dominant group again, a sum beside its distinct count and the plan as it comes: a part merged in passes merges
-    // the sum in its first pass alone, each value counted once a group and each row summed once.
+    // The dominant group again, its values far apart, a sum beside its distinct count and the plan as it comes: a part merged
+    // in passes merges the sum in its first pass alone, each value counted once a group and each row summed once.
     [Theory]
     [InlineData(1)]
     [InlineData(4)]
@@ -260,7 +260,7 @@ public sealed partial class DistinctPairsTests
         Row[] rows = Rows_(sorted: false);
         for (int row = 0; row < rows.Length; row += 2)
         {
-            rows[row] = new Row(7, 1_000 + row, $"w-{row}");
+            rows[row] = new Row(7, row * 7_919, $"w-{row}");
         }
 
         Dictionary<int, KeyValuesSum> expected = rows.GroupBy(r => r.Key).ToDictionary(
@@ -292,7 +292,7 @@ public sealed partial class DistinctPairsTests
                 }
                 else
                 {
-                    Assert.True(query.Plan.LastRun?.MergePasses > 1, $"one pass under {budget.CeilingBytes:N0} bytes of {peak:N0}");
+                    Assert.True(query.Plan.LastRun?.MergePasses > 1, $"one pass under {budget.CeilingBytes:N0} bytes of {peak:N0}, {budget.PeakBytes:N0} held at once");
                 }
 
                 Assert.Equal(0, budget.ReservedBytes);

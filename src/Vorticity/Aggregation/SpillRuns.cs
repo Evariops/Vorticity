@@ -937,9 +937,9 @@ internal sealed class RunMerge(
     /// </summary>
     /// <remarks>
     /// Halves and passes make the part's tables smaller, never the page its runs are read through nor a section's states: once
-    /// the tables weigh less than those, or all of them a sixteenth of the budget, the part goes past it in its turn, the one
-    /// work under the budget that does. A page refused under a limit others held whole made 1024 passes of tables still
-    /// empty, thirty seconds for a million rows.
+    /// the tables weigh a sixteenth of the budget, the part goes past it in its turn, the one work under the budget that
+    /// does. A page refused under a limit others held whole made 1024 passes of tables still empty, thirty seconds for a
+    /// million rows; tables lighter than their page went past it at once, a group's pairs to twice the budget.
     /// </remarks>
     internal override async ValueTask<(GroupKeys Keys, AggregateSlot[] Slots, long Reserved, long Measured)> MergeAsync(int part, CancellationToken cancellationToken)
     {
@@ -963,7 +963,7 @@ internal sealed class RunMerge(
                     continue;
                 }
 
-                bool least = attempt.Tables <= attempt.Held - attempt.Tables || step.Asked <= memory.Ceiling / 16;
+                bool least = attempt.Tables <= memory.Ceiling / 16;
                 if (!least && attempt.Groups > 1 && SpanOf(part).Width > 1)
                 {
                     Halve(part);
