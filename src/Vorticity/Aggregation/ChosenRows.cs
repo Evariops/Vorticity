@@ -330,18 +330,21 @@ internal static class ChosenFetch
     /// <param name="metrics">Where the take's reads count.</param>
     /// <param name="groups">The groups whose rows are read.</param>
     /// <param name="cancellationToken">Cancels the take.</param>
+    /// <param name="choice">The one choice whose rows are read, by its place in the plan; every one by default.</param>
     internal static async ValueTask FetchAsync(
-        AggregationOutcome outcome, ScanSource source, ScanSpec spec, ScanCounters metrics, BlockSlice<int> groups, CancellationToken cancellationToken)
+        AggregationOutcome outcome, ScanSource source, ScanSpec spec, ScanCounters metrics, BlockSlice<int> groups, CancellationToken cancellationToken, int choice = -1)
     {
+        (IAggregateNode Row, int[] Columns)[] choices = choice < 0 ? outcome.Plan.ChosenRows : [outcome.Plan.ChosenRows[choice]];
+
         // What the take may make of the positions, a long a group and choice, as a dataset's objects each
         // list their own, reserved under the result's memory while it runs; the blocks the fetch sorts and
         // reads by are rented under it, and the take reads the sorted positions in place.
         QueryMemory? memory = outcome.Memory;
-        long scratch = (long)groups.Length * outcome.Plan.ChosenRows.Length * sizeof(long);
+        long scratch = (long)groups.Length * choices.Length * sizeof(long);
         memory?.HoldOn(scratch);
         try
         {
-            await FetchRowsAsync(outcome, source, spec, metrics, groups, memory, cancellationToken).ConfigureAwait(false);
+            await FetchRowsAsync(outcome, source, spec, metrics, groups, choices, memory, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -350,19 +353,22 @@ internal static class ChosenFetch
     }
 
     private static async ValueTask FetchRowsAsync(
-        AggregationOutcome outcome, ScanSource source, ScanSpec spec, ScanCounters metrics, BlockSlice<int> groups, QueryMemory? memory, CancellationToken cancellationToken)
+        AggregationOutcome outcome, ScanSource source, ScanSpec spec, ScanCounters metrics, BlockSlice<int> groups, (IAggregateNode Row, int[] Columns)[] choices,
+        QueryMemory? memory, CancellationToken cancellationToken)
     {
         IChosenColumn[] chosen = outcome.Plan.Chosen;
-        (IAggregateNode Row, int[] Columns)[] choices = outcome.Plan.ChosenRows;
         int most = 0;
         foreach (int group in groups.Span)
         {
             most = Math.Max(most, group + 1);
         }
 
-        for (int c = 0; c < chosen.Length; c++)
+        foreach ((_, int[] columns) in choices)
         {
-            outcome.ChosenOf(chosen[c]).EnsureGroups(groups.Span, most, memory, source.Session);
+            foreach (int column in columns)
+            {
+                outcome.ChosenOf(chosen[column]).EnsureGroups(groups.Span, most, memory, source.Session);
+            }
         }
 
         // Each row a group chose, with the choice and the group it serves; a group without a row
@@ -451,9 +457,12 @@ internal static class ChosenFetch
         }
 
         FieldMaskBuilder mask = new FieldMaskBuilder();
-        foreach (IChosenColumn column in chosen)
+        foreach ((_, int[] columns) in choices)
         {
-            mask.Include(column.Read.FieldPath);
+            foreach (int column in columns)
+            {
+                mask.Include(chosen[column].Read.FieldPath);
+            }
         }
 
         int degree = spec.Options.DegreeOfParallelism > 0 ? spec.Options.DegreeOfParallelism : source.Session.Options.MaxDegreeOfParallelism;

@@ -35,11 +35,12 @@ internal sealed class PartBuilder
     private DType _dtype;
     private bool _released;
 
-    // A result sorted in runs: the operators before its order alone, the groups of that order its windows
-    // reach, and the sort's columns, whose rows each part is built into.
+    // A result whose rows are gathered: the operators before its order alone, the groups of that order its windows
+    // reach, and the rows' columns, which each part is built into, its chosen rows read by whoever gathers them or not.
     private int? _until;
     private long _reach;
-    private Func<ResultColumn[]>? _sortColumns;
+    private Func<ResultColumn[]>? _rowColumns;
+    private bool _late;
 
     internal PartBuilder(AggregationQuery query, int batchRows)
     {
@@ -49,20 +50,19 @@ internal sealed class PartBuilder
     }
 
     /// <summary>
-    /// Each part built into the rows of a sort of the result, of
-    /// <paramref name="schema"/>, by <paramref name="columns"/>, after the operators before
-    /// <paramref name="order"/>, the order's own, alone; of a part's groups, the first
-    /// <paramref name="reach"/> in the order at most, the ones its windows can keep. Asked before any
-    /// part is built.
+    /// Each part built into <paramref name="rows"/>, after the operators before <paramref name="order"/>, the query's order,
+    /// alone, every one when it has none; of a part's groups, the first <paramref name="reach"/> in the order at most, the
+    /// ones its windows can keep, when a part ranks them alone. Asked before any part is built.
     /// </summary>
-    internal void SortRows(int order, long reach, VortexSchema schema, Func<ResultColumn[]> columns)
+    internal void Gather(PartRows rows, int? order, long reach)
     {
         lock (_gate)
         {
             _until = order;
-            _reach = reach;
-            _sortColumns = columns;
-            _dtype = VortexTypes.ToDType(schema, new DTypeArena());
+            _reach = rows.RanksInParts ? reach : 0;
+            _rowColumns = rows.PartColumns;
+            _late = rows.Late;
+            _dtype = VortexTypes.ToDType(rows.PartSchema, new DTypeArena());
             _columns.Clear();
         }
     }
@@ -74,8 +74,8 @@ internal sealed class PartBuilder
     internal async ValueTask<PartResult> BuildAsync(AggregationOutcome outcome, CancellationToken cancellationToken)
     {
         // The result's window is the reader's, over every part: each part's chosen rows are read for
-        // every group its operators keep.
-        (Block<int> groups, int count) = await GroupSelection.ApplyAsync(_query, outcome, _spec, cancellationToken, windowed: false, until: _until).ConfigureAwait(false);
+        // every group its operators keep, unless they are read once every part is gathered.
+        (Block<int> groups, int count) = await GroupSelection.ApplyAsync(_query, outcome, _spec, cancellationToken, windowed: false, until: _until, late: _late).ConfigureAwait(false);
         PartResult result = new PartResult(outcome.Count);
         bool topped = TryTop(outcome, groups, count, out Block<int> top, out int kept, cancellationToken);
         if (topped)
@@ -91,7 +91,7 @@ internal sealed class PartBuilder
 
         try
         {
-            columns ??= _sortColumns is { } sort ? sort() : _query.NewColumns();
+            columns ??= _rowColumns is { } rows ? rows() : _query.NewColumns();
             using QueryMemory.Delivery delivering = outcome.Memory?.Delivers() ?? default;
             for (int from = 0; from < count; from += _batchRows)
             {

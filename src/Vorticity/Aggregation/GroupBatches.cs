@@ -293,10 +293,9 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
     private long _position;
     private CanonicalArena? _cut;
 
-    // A result whose groups spilled, under an order: the sort its parts'
-    // rows go through, its rows in order, and the window over them, the windows after the order and the
-    // result's own.
-    private ExternalSort? _sort;
+    // A result whose parts are gathered, for an order or for the rows their groups chose: the parts' rows, then the rows as
+    // they come, and the window over them, the windows after the order and the result's own.
+    private PartRows? _rows;
     private IAsyncEnumerator<RecordBatch>? _sorted;
     private long _sortSkip;
     private long _sortReach;
@@ -339,7 +338,7 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
         return _parts is null ? new ValueTask<bool>(End()) : NextPartAsync();
     }
 
-    /// <summary>The result let go: its sort's runs deleted, the core's workers, when it delivers part by part, stopped and awaited first.</summary>
+    /// <summary>The result let go: its rows' runs deleted, the core's workers, when it delivers part by part, stopped and awaited first.</summary>
     public async ValueTask DisposeAsync()
     {
         // The workers first: one that waits for memory has the sort write its rows (GiveWayAsync).
@@ -348,16 +347,11 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
             await _parts.StopAsync().ConfigureAwait(false);
         }
 
-        if (_sorted is not null)
+        _sorted = null;
+        if (_rows is not null)
         {
-            await _sorted.DisposeAsync().ConfigureAwait(false);
-            _sorted = null;
-        }
-
-        if (_sort is not null)
-        {
-            await _sort.DisposeAsync().ConfigureAwait(false);
-            _sort = null;
+            await _rows.DisposeAsync().ConfigureAwait(false);
+            _rows = null;
         }
 
         Release();
@@ -391,7 +385,13 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
             }
 
             using QueryMemory.Doing running = _outcome.Memory?.Runs() ?? default;
-            first = await SortPartsAsync(sorted.Order, sorted.Skip, sorted.Reach).ConfigureAwait(false);
+            first = await GatherPartsAsync(sorted.Order, sorted.Skip, sorted.Reach).ConfigureAwait(false);
+        }
+        else if (_parts is not null && PartRows.ReadsLate(_query))
+        {
+            using QueryMemory.Doing running = _outcome.Memory?.Runs() ?? default;
+            (long skip, long reach) = KeyTop.Narrowed(0, long.MaxValue, _query.Skip, _query.Take);
+            first = await GatherPartsAsync(null, skip, reach).ConfigureAwait(false);
         }
         else
         {
@@ -404,12 +404,12 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
 
     /// <summary>
     /// What the result can give back while a piece of its query waits for memory (<see cref="QueryMemory.GivesWay"/>): the
-    /// stores its parts were built in, idle until the next, and the rows of its sort, written to the scratch.
+    /// stores its parts were built in, idle until the next, and the rows gathered of them, written to the scratch.
     /// </summary>
     private ValueTask GiveWayAsync(CancellationToken cancellationToken)
     {
         _builder!.LetIdleGo();
-        return _sort?.GiveWayAsync(cancellationToken) ?? default;
+        return _rows?.GiveWayAsync(cancellationToken) ?? default;
     }
 
     /// <summary>
@@ -443,80 +443,48 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
     }
 
     /// <summary>
-    /// The groups of a result that spilled sorted in runs under its order:
-    /// the groups held in memory, then each part spilled, through the operators before the order, built
-    /// into the sort's rows — the order's results, the key's components that break their ties, then the
-    /// result's columns — and the first batch of their order. Of each part, the sort is given the groups
-    /// the windows after the order can reach alone.
+    /// The rows of a result in parts gathered (<see cref="PartRows"/>): the groups held in memory, then each part, through the
+    /// operators before <paramref name="order"/>, every one when there is none, and the first batch of the rows, in that order
+    /// and their chosen rows read. Of each part, an order is given the groups the windows after it can reach alone; without
+    /// one, the parts past those the window is full with are not built.
     /// </summary>
-    private async ValueTask<bool> SortPartsAsync(int order, long skip, long reach)
+    private async ValueTask<bool> GatherPartsAsync(int? order, long skip, long reach)
     {
-        GroupOrder ordered = (GroupOrder)_query.Operators[order];
-        ColumnShape[] keys = _query.Keys;
-        ResultColumn[] results = _query.Columns;
-        List<VortexField> fields = [];
-        List<SortKey> chain = [];
-        for (int i = 0; i < ordered.Keys.Length; i++)
-        {
-            VortexType type = ordered.Keys[i].Field.Column(keys).Type;
-            fields.Add(new VortexField($"$order{i}", type));
-            chain.Add(new SortKey(new ColumnFieldExpr($"$order{i}"), type, ordered.Keys[i].Descending));
-        }
-
-        for (int k = 0; k < keys.Length; k++)
-        {
-            fields.Add(new VortexField($"$tie{k}", keys[k].Type));
-            chain.Add(new SortKey(new ColumnFieldExpr($"$tie{k}"), keys[k].Type, Descending: false));
-        }
-
-        int[] delivered = new int[results.Length];
-        for (int c = 0; c < results.Length; c++)
-        {
-            delivered[c] = fields.Count;
-            fields.Add(new VortexField(results[c].Name, results[c].Type));
-        }
-
-        VortexSchema schema = VortexSchema.Create([.. fields]);
-        _builder!.SortRows(order, reach, schema, () => SortColumns(ordered, keys));
+        QueryMemory? memory = _outcome!.Memory;
+        GroupOrder? ordered = order is { } at ? (GroupOrder)_query.Operators[at] : null;
+        PartRows rows = _rows = new PartRows(_query, ordered, _query.Host.Spec(_query.RowFilter), memory, _batchRows);
+        _builder!.Gather(rows, order, reach);
         _query.Plan.LastSortedGroups = 0;
-        _sort = new ExternalSort(_query.Session, schema, [.. chain], delivered, _outcome!.Memory, _batchRows);
         _sortSkip = skip;
         _sortReach = reach;
         _position = 0;
-        await SortAsync(await _builder.BuildAsync(_outcome, _cancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
-        while (await _parts!.NextAsync(_cancellationToken).ConfigureAwait(false) is { } part)
+        long gathered = await GatherAsync(await _builder.BuildAsync(_outcome, _cancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
+        while (ordered is not null || gathered < reach)
         {
+            if (await _parts!.NextAsync(_cancellationToken).ConfigureAwait(false) is not { } part)
+            {
+                break;
+            }
+
             _query.Plan.LastGroups += part.Groups;
-            await SortAsync(part).ConfigureAwait(false);
+            gathered += await GatherAsync(part).ConfigureAwait(false);
         }
 
-        _sorted = await _sort.SortedAsync(_cancellationToken).ConfigureAwait(false);
+        if (ordered is null && gathered >= reach)
+        {
+            // The window is full: the workers left are stopped, what they hold given back to the rows.
+            await _parts!.StopAsync().ConfigureAwait(false);
+        }
+
+        _query.Plan.LastSortedGroups = ordered is null ? 0 : gathered;
+        _sorted = await rows.RowsAsync(_cancellationToken).ConfigureAwait(false);
         return await NextSortedAsync().ConfigureAwait(false);
     }
 
-    /// <summary>The columns of the sort's rows: the order's results, the key's components, then the result's own, made anew.</summary>
-    private ResultColumn[] SortColumns(GroupOrder order, ColumnShape[] keys)
+    /// <summary>A part's rows gathered, the stores they were built in given back: how many.</summary>
+    private async ValueTask<long> GatherAsync(PartResult result)
     {
-        ResultColumn[] results = _query.NewColumns();
-        ResultColumn[] columns = new ResultColumn[order.Keys.Length + keys.Length + results.Length];
-        int c = 0;
-        foreach (OrderKey key in order.Keys)
-        {
-            columns[c++] = key.Field.Column(keys);
-        }
-
-        for (int k = 0; k < keys.Length; k++)
-        {
-            columns[c++] = new KeyResultColumn($"$tie{k}", keys[k].Type, k);
-        }
-
-        results.CopyTo(columns, c);
-        return columns;
-    }
-
-    /// <summary>A part's rows, built as the sort's, added to it, the stores they were built in given back.</summary>
-    private async ValueTask SortAsync(PartResult result)
-    {
+        long gathered = 0;
         RecordBatch? batch = null;
         try
         {
@@ -524,9 +492,11 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
             {
                 batch?.Dispose();
                 batch = RecordBatch.Over(slate.Arena, slate.Root, 0, batch);
-                _query.Plan.LastSortedGroups += batch.RowCount;
-                await _sort!.AddAsync(batch, _cancellationToken).ConfigureAwait(false);
+                gathered += batch.RowCount;
+                await _rows!.AddAsync(batch, _cancellationToken).ConfigureAwait(false);
             }
+
+            return gathered;
         }
         finally
         {
@@ -544,7 +514,9 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
         {
             if (_position >= _sortReach || !await _sorted!.MoveNextAsync().ConfigureAwait(false))
             {
-                await DisposeSortAsync().ConfigureAwait(false);
+                _sorted = null;
+                await _rows!.DisposeAsync().ConfigureAwait(false);
+                _rows = null;
                 return End();
             }
 
@@ -565,22 +537,6 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
             int root = CanonicalSlice.SliceAcross(batch.Arena, cut, batch.RootIndex, from, until - from);
             _current = RecordBatch.Over(cut, root, first + from - _sortSkip, _current);
             return true;
-        }
-    }
-
-    /// <summary>The sorted rows' stream and the sort let go, its runs deleted.</summary>
-    private async ValueTask DisposeSortAsync()
-    {
-        if (_sorted is { } sorted)
-        {
-            _sorted = null;
-            await sorted.DisposeAsync().ConfigureAwait(false);
-        }
-
-        if (_sort is { } sort)
-        {
-            _sort = null;
-            await sort.DisposeAsync().ConfigureAwait(false);
         }
     }
 
@@ -832,8 +788,9 @@ internal static class GroupSelection
     /// The operators applied, the first ones; every one by default. A part of a result sorted in runs
     /// applies those before the order alone.
     /// </param>
+    /// <param name="late">Whether the chosen rows are left to be read once every part is gathered (<see cref="PartRows"/>).</param>
     internal static async ValueTask<(Block<int> Groups, int Count)> ApplyAsync(
-        AggregationQuery query, AggregationOutcome outcome, ScanSpec spec, CancellationToken cancellationToken, bool windowed = true, int? until = null)
+        AggregationQuery query, AggregationOutcome outcome, ScanSpec spec, CancellationToken cancellationToken, bool windowed = true, int? until = null, bool late = false)
     {
         int operators = until ?? query.Operators.Length;
         int degree = spec.Options.DegreeOfParallelism > 0 ? spec.Options.DegreeOfParallelism : query.Session.Options.MaxDegreeOfParallelism;
@@ -850,7 +807,7 @@ internal static class GroupSelection
             done = grower;
         }
 
-        bool chosen = query.Plan.Chosen.Length > 0;
+        bool chosen = !late && query.Plan.Chosen.Length > 0;
         int reader = chosen ? Math.Clamp(query.ChosenReader, done, operators) : operators;
         (groups, count) = await OperatorsAsync(query, outcome, done, reader, groups, count, degree, cancellationToken).ConfigureAwait(false);
         if (growing && grower == operators)

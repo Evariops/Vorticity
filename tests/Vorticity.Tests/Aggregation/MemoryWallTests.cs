@@ -36,6 +36,9 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
         ["greatest texts"] = file => SumAsync(
             file.Scan<Row>().GroupBy(r => r.Number).Select(g => (g.Key, g.Max(r => r.Text))).As<Greatest>().ToRecordsAsync(Ct),
             static t => HashCode.Combine(t.Number, t.Text.Length, t.Text[^1])),
+        ["first rows"] = file => SumAsync(
+            file.Scan<Row>().GroupBy(r => r.Number).Select(g => (g.Key, g.First().Text)).As<Greatest>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.Number, t.Text.Length, t.Text[^1])),
         ["distinct count"] = async file => await file.Scan<Row>().CountDistinctAsync(r => r.Number, Ct),
         ["distinct texts"] = async file => await file.Scan<Row>().CountDistinctAsync(r => r.Text, Ct),
         ["distinct counts"] = file => SumAsync(
@@ -88,6 +91,7 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
     [InlineData("texts")]
     [InlineData("composite")]
     [InlineData("greatest texts")]
+    [InlineData("first rows")]
     [InlineData("distinct counts")]
     [InlineData("distinct")]
     [InlineData("growths")]
