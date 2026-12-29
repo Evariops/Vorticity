@@ -315,6 +315,14 @@ public sealed class SegmentCache : IHeldMemory
 
                 // The handle holds the cache's reference to the block, and is the owner a hit takes its reference on.
                 SegmentOwner handle = copy is null ? new SliceSegmentOwner(owner, buffer) : new SliceSegmentOwner(copy, copy.Buffer);
+
+                // Memory the process keeps from now on, as the copy is: counted for the question that read it, the segments
+                // kept of a file read by copy were its own to its end, 6 MiB held under a budget of 4 (2026-12-29).
+                if (copy is null)
+                {
+                    (owner as BlockOwner)?.ChargeKept();
+                }
+
                 copy?.Release();
                 copy = null;
                 Entry entry = new Entry(source, place, table, handle) { Turn = _turn, Mapped = mapped };
