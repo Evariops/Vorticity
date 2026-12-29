@@ -5212,11 +5212,8 @@ internal static class AggregationEngine
     /// <summary>
     /// <see cref="Admit(QueryMemory, int, int, int)"/> for a query that waits rather than fail when its budget has no room
     /// for one lane: holding nothing yet, it takes its turn for the lane's working memory behind the reservations that wait
-    /// already, and starts once the work that holds the room gives it back. A query that holds memory never waits: two
-    /// queries that each held some and waited for the other's would wait for good. It fails as before when the room can
-    /// never come: past the budget's ceiling, or nothing under the budget holding what would make it.
+    /// already, and starts once the work that holds the room gives it back, or once no other work goes on that would.
     /// </summary>
-    /// <exception cref="VortexMemoryException">The budget can never grant one lane.</exception>
     /// <exception cref="OperationCanceledException">The wait was cancelled.</exception>
     internal static async ValueTask<int> AdmitAsync(QueryMemory memory, int lanes, int batchRows, CancellationToken cancellationToken)
     {
@@ -5239,22 +5236,11 @@ internal static class AggregationEngine
             return (lanes, ahead);
         }
 
-        await WaitForLaneAsync(memory, laneBytes, cancellationToken).ConfigureAwait(false);
-        return (1, 0);
-    }
-
-    /// <summary>One lane's working memory, waited for in the budget's line, and measured once held.</summary>
-    /// <exception cref="VortexMemoryException">The process cannot hold it, and no other work under the budget goes on.</exception>
-    private static async ValueTask WaitForLaneAsync(QueryMemory memory, long laneBytes, CancellationToken cancellationToken)
-    {
-        using MemoryStep step = memory.Step();
-        if (!await step.HoldAsync(laneBytes, cancellationToken).ConfigureAwait(false))
-        {
-            throw memory.Exceeded("group by", 0, laneBytes);
-        }
-
-        step.Keep();
+        // One lane's working memory, the least a question goes on with: past the ceiling, one question at a time, once nothing
+        // else goes on that would give some back.
+        await memory.TakeInTurnAsync(laneBytes, cancellationToken).ConfigureAwait(false);
         memory.Measure(laneBytes);
+        return (1, 0);
     }
 
     /// <summary>As many of <paramref name="lanes"/> lanes that read nothing ahead as the budget has the room for now, their working memory reserved and measured; false, nothing reserved, when it has none for one.</summary>
