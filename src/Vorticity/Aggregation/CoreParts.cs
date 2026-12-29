@@ -210,7 +210,7 @@ internal sealed class CoreParts : ResultParts
     /// <summary>A part's batches, as delivered: the most groups the parts held at once, the plan's peak.</summary>
     private PartResult Delivered(PartResult result)
     {
-        _plan.PeakGroups = Math.Max(_plan.PeakGroups, _core.PeakGroups);
+        _plan.Held(_core.PeakGroups);
         return result;
     }
 }

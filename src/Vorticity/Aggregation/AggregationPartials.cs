@@ -475,7 +475,7 @@ internal sealed class PartialsSource(ScanSource question, IAsyncEnumerable<Aggre
     }
 
     /// <summary>
-    /// A batch of a partial's file as a batch of its states: each column as its values lie, a constant, a dictionary or runs
+    /// A batch of a partial's file, or of a question's states read back from the scratch, as a batch of its states: each column as its values lie, a constant, a dictionary or runs
     /// made whole, as the words of states are read.
     /// </summary>
     internal static RecordBatch Canonical(RecordBatch batch, long row)
