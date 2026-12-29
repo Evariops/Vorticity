@@ -4055,7 +4055,7 @@ internal sealed class AggregationPartition
             }
         }
 
-        Scratch.Grow(ref _componentOf, groups);
+        Scratch.GrowKeeping(ref _componentOf, groups);
         _componentOf.AsSpan(before, groups - before).Fill(-1);
         int nullComponent = components.NullNumber;
         int last = LastValueGroup;
@@ -4249,7 +4249,7 @@ internal sealed class AggregationPartition
         Scratch.Grow(ref _followComponents, next._componentKeys!.Count);
         Span<int> components = _followComponents.AsSpan(0, next._componentKeys.Count);
         next._componentKeys.MergeInto(_componentKeys, Numbers.Upto(components.Length, ref numbers), components);
-        Scratch.Grow(ref _componentOf, Keys.Count);
+        Scratch.GrowKeeping(ref _componentOf, Keys.Count);
         for (int g = 0; g < map.Length; g++)
         {
             if (map[g] >= before)
