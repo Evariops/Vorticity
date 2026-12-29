@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -35,18 +36,28 @@ internal readonly record struct SortKey(FieldExpr Field, VortexType Type, bool D
 /// <see cref="RunBlocks"/>th of its rows, a chunk a block, and read back a block at a time, so that
 /// the runs' cursors hold a <see cref="RunBlocks"/>th of a run each, and the batch it builds a quarter
 /// of the ceiling at most. Read whole, as they were written, forty runs of a sort ten times its budget
-/// held ten times its budget. The runs' files are written as the writer writes them fastest, without
+/// held ten times its budget. A run merged of others is written in several files, of
+/// <see cref="RunBlocks"/> blocks each, one of them open at a time: a file open holds its footer and its
+/// layout, which grow with its blocks, 150 KiB for one of 2.8 MB. The runs' files are written as the writer writes them fastest, without
 /// statistics, and deleted once the sort is.
 /// </remarks>
 internal sealed class ExternalSort : IAsyncDisposable
 {
     private static readonly VortexWriteOptions RunOptions = new VortexWriteOptions { Compression = CompressionProfile.Fastest, WriteStatistics = false };
 
-    /// <summary>The blocks a run is written in, each read back alone by the merge.</summary>
+    private static readonly VortexOpenOptions RunOpening = new VortexOpenOptions { LeastTail = true };
+
+    /// <summary>The blocks a file of a run is written in, each read back alone by the merge.</summary>
     private const int RunBlocks = 32;
 
     /// <summary>The fewest rows of a run's block.</summary>
     private const int LeastRunBlockRows = 256;
+
+    /// <summary>
+    /// What a cursor keeps beside its file and the blocks of a page and more its account counts, whatever the run: its scan,
+    /// its arena's records and its context's, 24 KiB measured over three columns.
+    /// </summary>
+    private const int CursorBytes = 24 * 1_024;
 
     /// <summary>
     /// The fewest rows of a run that is one of several a store's rows are cut in, a lane each: under them, its blocks are so
@@ -54,12 +65,13 @@ internal sealed class ExternalSort : IAsyncDisposable
     /// </summary>
     private const int LeastPartRows = 32 * 1_024;
 
-    // The rows of each run's blocks, and the most bytes a row of the store held: what the merge reads and builds by. Each
-    // run's rows and its file's bytes, which a level of the merge sums for the run it writes of several.
-    private readonly List<int> _runBlockRows = [];
-    private readonly List<long> _runRows = [];
-    private readonly List<long> _runFileBytes = [];
+    // The most bytes a row of the store held, which the merge builds its batches by.
     private long _rowBytes;
+
+    // What a cursor over a run holds that its account does not count, weighed over the largest of the runs' files; and that
+    // of the cursors of the merges under way, held before the first is opened (HoldCursorsAsync).
+    private long _cursorBytes;
+    private long _cursorsHeld;
 
     // What every text of the first key starts with in the runs written, null before the first that holds one.
     private byte[]? _shared;
@@ -73,7 +85,7 @@ internal sealed class ExternalSort : IAsyncDisposable
     private readonly QueryMemory? _memory;
     private readonly long _runBytes;
     private readonly int _batchRows;
-    private readonly List<string> _runs = [];
+    private readonly List<Run> _runs = [];
     private string? _directory;
     private StructStore? _store;
     private CanonicalArena? _arena;
@@ -269,7 +281,7 @@ internal sealed class ExternalSort : IAsyncDisposable
         Merge merge = new Merge(this, 0, _runs.Count, MergeRows, whole: false, cancellationToken);
         try
         {
-            await merge.OpenAsync().ConfigureAwait(false);
+            merge.Open();
         }
         catch
         {
@@ -290,15 +302,13 @@ internal sealed class ExternalSort : IAsyncDisposable
         _disposed = true;
         _gathering.Dispose();
         LetStoreGo();
+        LetCursorsGo();
 
         // A run the system keeps stays reserved: its bytes are on the disk until a sort's sweep takes them.
         long kept = _kept;
-        for (int r = 0; r < _runs.Count; r++)
+        foreach (Run run in _runs)
         {
-            if (!Leftovers.TryDelete(_runs[r], "sort.run") && r < _runFileBytes.Count)
-            {
-                kept += _runFileBytes[r];
-            }
+            kept += run.Delete();
         }
 
         if (_session.Options.ScratchBudget is { } budget)
@@ -308,9 +318,6 @@ internal sealed class ExternalSort : IAsyncDisposable
 
         _scratch = 0;
         _runs.Clear();
-        _runBlockRows.Clear();
-        _runRows.Clear();
-        _runFileBytes.Clear();
         return ValueTask.CompletedTask;
     }
 
@@ -420,21 +427,19 @@ internal sealed class ExternalSort : IAsyncDisposable
         {
             // Blocks of a RunBlocks-th of the run, a chunk each, which the merge reads back one at a time.
             int count = Start(p + 1) - Start(p);
-            _runs.Add(RunPath(_held));
-            _runBlockRows.Add(Math.Clamp(count / RunBlocks, LeastRunBlockRows, RunOptions.BlockRows));
-            _runRows.Add(count);
-            _runFileBytes.Add(0);
+            _runs.Add(new Run(RunPath(_held), Math.Clamp(count / RunBlocks, LeastRunBlockRows, RunOptions.BlockRows)));
+            _runs[^1].Add(count);
         }
 
         // Every lane reads the rows through the one root, over an arena of its own.
         int root = store.Build(arena, rows);
         byte[]?[] shared = new byte[parts][];
         await Execution.Lanes.ForAsync(
-            _session.Lanes, parts, parts, async (p, token) => shared[p] = await WritePartAsync(root, Start(p), run + p, token).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+            _session.Lanes, parts, parts, async (p, token) => shared[p] = await WritePartAsync(root, Start(p), _runs[run + p], token).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
         long written = 0;
         for (int p = 0; p < parts; p++)
         {
-            written += _runFileBytes[run + p];
+            written += _runs[run + p].Bytes;
             if (shared[p] is { } starts)
             {
                 _shared = _shared is null ? starts : _shared[.._shared.AsSpan().CommonPrefixLength(starts)];
@@ -466,10 +471,10 @@ internal sealed class ExternalSort : IAsyncDisposable
     }
 
     /// <summary>
-    /// Rows [<paramref name="start"/>, ...) of <paramref name="root"/>, the store's, as many as run <paramref name="run"/> holds,
-    /// sorted and written as that run; what the texts of their first key start with (<see cref="SharedOf"/>).
+    /// Rows [<paramref name="start"/>, ...) of <paramref name="root"/>, the store's, as many as <paramref name="run"/> holds,
+    /// sorted and written as that run, in its one file; what the texts of their first key start with (<see cref="SharedOf"/>).
     /// </summary>
-    private async ValueTask<byte[]?> WritePartAsync(int root, int start, int run, CancellationToken cancellationToken)
+    private async ValueTask<byte[]?> WritePartAsync(int root, int start, Run run, CancellationToken cancellationToken)
     {
         if (_memory is not { } memory)
         {
@@ -497,19 +502,19 @@ internal sealed class ExternalSort : IAsyncDisposable
         }
     }
 
-    /// <summary>One try of <see cref="WritePartAsync(int, int, int, CancellationToken)"/>, its blocks and its writer's counted in <paramref name="account"/>.</summary>
-    private async ValueTask<byte[]?> WritePartAsync(RunAccount? account, int root, int start, int run, CancellationToken cancellationToken)
+    /// <summary>One try of <see cref="WritePartAsync(int, int, Run, CancellationToken)"/>, its blocks and its writer's counted in <paramref name="account"/>.</summary>
+    private async ValueTask<byte[]?> WritePartAsync(RunAccount? account, int root, int start, Run run, CancellationToken cancellationToken)
     {
         CanonicalArena arena = new CanonicalArena(64, (MemoryAccount?)account ?? Account);
-        int rows = (int)_runRows[run];
-        int blockRows = _runBlockRows[run];
+        int rows = (int)run.Rows;
+        int blockRows = run.BlockRows;
         Block<int> positions = default;
         try
         {
             // The positions in a block of the pool, given back once the run is written.
             (positions, ColumnOrder first) = Ranked(arena, CanonicalSlice.SliceAcross(_arena!, arena, root, start, rows), rows, cancellationToken);
             byte[]? shared = SharedOf(first, positions.AsSpan(0, rows));
-            VortexFileWriter writer = RunWriter(_runs[run], blockRows, account);
+            VortexFileWriter writer = RunWriter(run.Files[0].Path, blockRows, account);
             await using (writer.ConfigureAwait(false))
             {
                 RecordBatch? batch = null;
@@ -526,7 +531,7 @@ internal sealed class ExternalSort : IAsyncDisposable
                         arena.ResetKeepingBlocks();
                         int gathered = CanonicalFilter.Apply(arena, CanonicalSlice.SliceAcross(_arena!, arena, root, start, rows), positions.AsSpan(block, count));
                         batch = RecordBatch.Over(arena, gathered, 0, batch);
-                        await writer.WriteAsync(batch, cancellationToken).ConfigureAwait(false);
+                        await WriteAsync(writer, batch, cancellationToken).ConfigureAwait(false);
                     }
                 }
                 finally
@@ -537,13 +542,27 @@ internal sealed class ExternalSort : IAsyncDisposable
                 await writer.CompleteAsync(cancellationToken).ConfigureAwait(false);
             }
 
-            _runFileBytes[run] = new System.IO.FileInfo(_runs[run]).Length;
+            run.Written();
             return shared;
         }
         finally
         {
             Blocks.Return(positions);
             arena.Reset();
+        }
+    }
+
+    /// <summary>
+    /// A block of a run written, and handed to the file with those before it once they pass a sixteenth of the ceiling, a
+    /// mebibyte at most. A writer hands nothing on until it is asked to: a run merged from the others was held whole until its
+    /// end, 26 MiB of one under a budget of four.
+    /// </summary>
+    private async ValueTask WriteAsync(VortexFileWriter writer, RecordBatch block, CancellationToken cancellationToken)
+    {
+        await writer.WriteAsync(block, cancellationToken).ConfigureAwait(false);
+        if (writer.UnflushedBytes >= Math.Min(1L << 20, _runBytes / 4))
+        {
+            await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -566,8 +585,9 @@ internal sealed class ExternalSort : IAsyncDisposable
     {
         while (true)
         {
-            int fanIn = FanIn();
+            await WeighAsync(cancellationToken).ConfigureAwait(false);
             int count = _runs.Count;
+            int fanIn = await HoldCursorsAsync(Math.Min(FanIn(), count), cancellationToken).ConfigureAwait(false);
             if (count <= fanIn)
             {
                 return;
@@ -581,9 +601,6 @@ internal sealed class ExternalSort : IAsyncDisposable
                 {
                     carried[first] = true;
                     _runs.Add(_runs[first]);
-                    _runBlockRows.Add(_runBlockRows[first]);
-                    _runRows.Add(_runRows[first]);
-                    _runFileBytes.Add(_runFileBytes[first]);
                     continue;
                 }
 
@@ -600,26 +617,94 @@ internal sealed class ExternalSort : IAsyncDisposable
                 }
 
                 // A run the system keeps stays reserved, its bytes on the disk, until the sort is disposed and after.
-                if (!Leftovers.TryDelete(_runs[r], "sort.run"))
+                long kept = _runs[r].Delete();
+                if (budget is not null)
                 {
-                    _kept += budget is null ? 0 : _runFileBytes[r];
-                    continue;
+                    budget.Release(_runs[r].Bytes - kept);
+                    _scratch -= _runs[r].Bytes - kept;
+                    _kept += kept;
                 }
-
-                budget?.Release(_runFileBytes[r]);
-                _scratch -= budget is null ? 0 : _runFileBytes[r];
             }
 
             _runs.RemoveRange(0, count);
-            _runBlockRows.RemoveRange(0, count);
-            _runRows.RemoveRange(0, count);
-            _runFileBytes.RemoveRange(0, count);
+            LetCursorsGo();
         }
     }
 
     /// <summary>
-    /// The runs a merge reads at once: as many cursors as half of the ceiling holds blocks of, the largest run's block each,
-    /// beside the batch it builds, a quarter, and its reads; two at least. Unbounded with no memory, whose sort writes no run.
+    /// Holds what <paramref name="most"/> cursors keep that no account counts, until <see cref="LetCursorsGo"/>, or half as many,
+    /// and half again, once nothing else goes on that would make their room: a merge of fewer runs writes their rows once
+    /// more, where the cursors of sixteen took a mebibyte and a half past a budget that others filled. Two go past it in turn.
+    /// </summary>
+    /// <returns>The runs a merge may read at once.</returns>
+    private async ValueTask<int> HoldCursorsAsync(int most, CancellationToken cancellationToken)
+    {
+        if (_memory is null)
+        {
+            return most;
+        }
+
+        using MemoryStep step = _memory.Step();
+        int cursors = most;
+        while (cursors > 2 && !await step.RoomAsync(cursors * _cursorBytes, cancellationToken).ConfigureAwait(false))
+        {
+            cursors = Math.Max(2, cursors / 2);
+        }
+
+        if (cursors <= 2)
+        {
+            _ = await step.HoldAsync(cursors * _cursorBytes, cancellationToken).ConfigureAwait(false);
+        }
+
+        _cursorsHeld = step.Ahead;
+        _memory.Measure(_cursorsHeld);
+        step.Keep();
+        return cursors;
+    }
+
+    /// <summary>The cursors of a level of the merge, or of the last, are closed: what they held goes back.</summary>
+    private void LetCursorsGo()
+    {
+        long held = _cursorsHeld;
+        _cursorsHeld = 0;
+        if (held > 0)
+        {
+            _memory!.LetGo(held);
+        }
+    }
+
+    /// <summary>
+    /// What a cursor holds that its account does not count, found on the largest of the runs' files: open, it keeps its tail
+    /// and its layout. Sixty small runs held 8 MiB so under a budget of four.
+    /// </summary>
+    private async ValueTask WeighAsync(CancellationToken cancellationToken)
+    {
+        if (_memory is null)
+        {
+            return;
+        }
+
+        string? largest = null;
+        long most = -1;
+        foreach (Run run in _runs)
+        {
+            foreach (RunFile part in run.Files)
+            {
+                (largest, most) = part.Bytes > most ? (part.Path, part.Bytes) : (largest, most);
+            }
+        }
+
+        VortexFile file = await _session.OpenAsync(largest!, RunOpening, cancellationToken).ConfigureAwait(false);
+        await using (file.ConfigureAwait(false))
+        {
+            _cursorBytes = Math.Max(_cursorBytes, file.WeighWhole() + CursorBytes);
+        }
+    }
+
+    /// <summary>
+    /// The runs a merge reads at once: as many cursors as half of the ceiling holds, each with what it was weighed at
+    /// (<see cref="WeighAsync"/>) and a block of the largest run's, beside the batch it builds, a quarter, and its reads; two
+    /// at least. Unbounded with no memory, whose sort writes no run.
     /// </summary>
     private int FanIn()
     {
@@ -629,12 +714,12 @@ internal sealed class ExternalSort : IAsyncDisposable
         }
 
         long block = 1;
-        for (int r = 0; r < _runBlockRows.Count; r++)
+        foreach (Run run in _runs)
         {
-            block = Math.Max(block, _runBlockRows[r] * (_rowBytes + sizeof(ulong)));
+            block = Math.Max(block, run.BlockRows * (_rowBytes + sizeof(ulong)));
         }
 
-        return (int)Math.Clamp(_memory.Ceiling / 2 / block, 2, int.MaxValue);
+        return (int)Math.Clamp(_memory.Ceiling / 2 / (block + _cursorBytes), 2, int.MaxValue);
     }
 
     /// <summary>
@@ -643,14 +728,12 @@ internal sealed class ExternalSort : IAsyncDisposable
     /// </summary>
     private async ValueTask MergeRunsAsync(int first, int count, CancellationToken cancellationToken)
     {
-        long rows = 0;
         long bytes = 0;
         int blockRows = 0;
         for (int r = first; r < first + count; r++)
         {
-            rows += _runRows[r];
-            bytes += _runFileBytes[r];
-            blockRows = Math.Max(blockRows, _runBlockRows[r]);
+            bytes += _runs[r].Bytes;
+            blockRows = Math.Max(blockRows, _runs[r].BlockRows);
         }
 
         // Under the host's scratch budget, the run reserved at what the runs it merges took, then at what it took.
@@ -661,11 +744,8 @@ internal sealed class ExternalSort : IAsyncDisposable
         }
 
         _scratch += budget is null ? 0 : bytes;
-        string path = RunPath(bytes);
-        _runs.Add(path);
-        _runBlockRows.Add(blockRows);
-        _runRows.Add(rows);
-        _runFileBytes.Add(bytes);
+        Run merged = new Run(RunPath(bytes), blockRows);
+        _runs.Add(merged);
         using (Resumption again = new Resumption(_memory))
         {
             while (true)
@@ -675,7 +755,7 @@ internal sealed class ExternalSort : IAsyncDisposable
                 long asked;
                 try
                 {
-                    await MergeRunsAsync(first, count, path, blockRows, account, cancellationToken).ConfigureAwait(false);
+                    await MergeRunsAsync(first, count, merged, account, cancellationToken).ConfigureAwait(false);
                     break;
                 }
                 catch (VortexMemoryException refused) when (again.Can(refused))
@@ -686,11 +766,13 @@ internal sealed class ExternalSort : IAsyncDisposable
                     asked = refused.Asked;
                 }
 
+                merged.Delete();
+                merged.Clear();
                 await again.HoldAsync(held, asked, cancellationToken).ConfigureAwait(false);
             }
         }
 
-        long written = new System.IO.FileInfo(path).Length;
+        long written = merged.Bytes;
         if (budget is not null)
         {
             if (written < bytes)
@@ -704,27 +786,32 @@ internal sealed class ExternalSort : IAsyncDisposable
 
             _scratch += written - bytes;
         }
-
-        _runFileBytes[^1] = written;
     }
 
-    /// <summary>One try of a merge of runs into one at <paramref name="path"/>, its writer's blocks counted in <paramref name="account"/>.</summary>
-    private async ValueTask MergeRunsAsync(int first, int count, string path, int blockRows, RunAccount? account, CancellationToken cancellationToken)
+    /// <summary>One try of a merge of runs into <paramref name="merged"/>, its writers' blocks counted in <paramref name="account"/>.</summary>
+    private async ValueTask MergeRunsAsync(int first, int count, Run merged, RunAccount? account, CancellationToken cancellationToken)
     {
-        Merge merge = new Merge(this, first, count, blockRows, whole: true, cancellationToken);
+        Merge merge = new Merge(this, first, count, merged.BlockRows, whole: true, cancellationToken);
         try
         {
-            await merge.OpenAsync().ConfigureAwait(false);
-            VortexFileWriter writer = RunWriter(path, blockRows, account);
-            await using (writer.ConfigureAwait(false))
+            merge.Open();
+            for (bool more = await merge.MoveNextAsync().ConfigureAwait(false); more;)
             {
-                // A block a batch, a chunk each, as the runs it reads were written.
-                while (await merge.MoveNextAsync().ConfigureAwait(false))
+                VortexFileWriter writer = RunWriter(merged.Add(0), merged.BlockRows, account);
+                await using (writer.ConfigureAwait(false))
                 {
-                    await writer.WriteAsync(merge.Current, cancellationToken).ConfigureAwait(false);
-                }
+                    // A block a batch, a chunk each, as the runs it reads were written.
+                    long rows = 0;
+                    for (int block = 0; more && block < RunBlocks; block++)
+                    {
+                        rows += merge.Current.RowCount;
+                        await WriteAsync(writer, merge.Current, cancellationToken).ConfigureAwait(false);
+                        more = await merge.MoveNextAsync().ConfigureAwait(false);
+                    }
 
-                await writer.CompleteAsync(cancellationToken).ConfigureAwait(false);
+                    await writer.CompleteAsync(cancellationToken).ConfigureAwait(false);
+                    merged.Written(rows);
+                }
             }
         }
         finally
@@ -734,8 +821,8 @@ internal sealed class ExternalSort : IAsyncDisposable
     }
 
     /// <summary>
-    /// A run's file of about <paramref name="bytes"/> in the session's scratch directory, never one in memory, keeping a tenth
-    /// of its free space. The first run looks there for the runs a sort left a day ago or more, and deletes them.
+    /// What the files of a run of about <paramref name="bytes"/> are named by, in the session's scratch directory, never one in
+    /// memory, keeping a tenth of its free space. The first run looks there for the runs a sort left a day ago or more, and deletes them.
     /// </summary>
     private string RunPath(long bytes)
     {
@@ -757,7 +844,7 @@ internal sealed class ExternalSort : IAsyncDisposable
             throw new VortexMemoryException($"The sort needs to write a run of {bytes:N0} bytes, and its scratch directory {_directory} keeps too little free space.");
         }
 
-        return Path.Combine(_directory, $"{RunPrefix}{Environment.ProcessId}-{Guid.NewGuid():N}.vortex");
+        return Path.Combine(_directory, $"{RunPrefix}{Environment.ProcessId}-{Guid.NewGuid():N}");
     }
 
     /// <summary>
@@ -812,6 +899,60 @@ internal sealed class ExternalSort : IAsyncDisposable
         for (int c = 0; c < _delivered.Length; c++)
         {
             StoreRows.Append(into.Children[c], cut, node.GetFieldIndex(_delivered[c]), validated: true);
+        }
+    }
+
+    /// <summary>A file of a run: its rows, and its bytes once written.</summary>
+    private readonly record struct RunFile(string Path, long Rows, long Bytes);
+
+    /// <summary>
+    /// Rows in order, in files read one after the other, each in blocks of <paramref name="blockRows"/> rows and named by
+    /// <paramref name="name"/> and its number.
+    /// </summary>
+    private sealed class Run(string name, int blockRows)
+    {
+        internal List<RunFile> Files { get; } = [];
+
+        internal int BlockRows { get; } = blockRows;
+
+        internal long Rows { get; private set; }
+
+        internal long Bytes { get; private set; }
+
+        /// <summary>One more file, of <paramref name="rows"/> rows, about to be written: its path.</summary>
+        internal string Add(long rows)
+        {
+            Files.Add(new RunFile(string.Create(CultureInfo.InvariantCulture, $"{name}.{Files.Count}.vortex"), rows, 0));
+            Rows += rows;
+            return Files[^1].Path;
+        }
+
+        /// <summary>The last file is written, whole, and holds <paramref name="more"/> rows past those it was added with.</summary>
+        internal void Written(long more = 0)
+        {
+            long bytes = new System.IO.FileInfo(Files[^1].Path).Length;
+            Files[^1] = Files[^1] with { Rows = Files[^1].Rows + more, Bytes = bytes };
+            Rows += more;
+            Bytes += bytes;
+        }
+
+        /// <summary>Its files deleted; the bytes of those the system keeps.</summary>
+        internal long Delete()
+        {
+            long kept = 0;
+            foreach (RunFile file in Files)
+            {
+                kept += Leftovers.TryDelete(file.Path, "sort.run") ? 0 : file.Bytes;
+            }
+
+            return kept;
+        }
+
+        /// <summary>Its files forgotten, for it to be written again.</summary>
+        internal void Clear()
+        {
+            Files.Clear();
+            Rows = Bytes = 0;
         }
     }
 
@@ -928,10 +1069,15 @@ internal sealed class ExternalSort : IAsyncDisposable
         /// <summary>Waits for the <paramref name="held"/> bytes given back since the block of <paramref name="refused"/> bytes was refused, and for that block.</summary>
         internal async ValueTask HoldAsync(long held, long refused, CancellationToken cancellationToken)
         {
+            if (memory is null)
+            {
+                return;
+            }
+
             GiveBack();
 
             // No step but while it waits: what is built again may wait in a step of its own.
-            using MemoryStep step = memory!.Step();
+            using MemoryStep step = memory.Step();
             _asked = Math.Max(_asked, held) + refused;
             if (!await step.HoldAsync(_asked, cancellationToken).ConfigureAwait(false))
             {
@@ -1014,16 +1160,15 @@ internal sealed class ExternalSort : IAsyncDisposable
 
         public RecordBatch Current => _current ?? throw new InvalidOperationException("The stream has no current batch.");
 
-        /// <summary>Each run opened.</summary>
-        internal async ValueTask OpenAsync()
+        /// <summary>A cursor made for each run, whose room the sort holds (<see cref="HoldCursorsAsync"/>).</summary>
+        internal void Open()
         {
             _outArena = new CanonicalArena(64, sort.Account);
             _cut = new CanonicalArena(64, sort.Account);
-            _places = Blocks.Rent<int>(most);
+            _places = Blocks.RentOn<int>(sort._memory, most);
             for (int c = 0; c < _cursors.Length; c++)
             {
-                VortexFile file = await sort._session.OpenAsync(sort._runs[first + c], cancellationToken: cancellationToken).ConfigureAwait(false);
-                _cursors[c] = new Cursor(sort, file, first + c, cancellationToken);
+                _cursors[c] = new Cursor(sort, sort._runs[first + c], first + c, cancellationToken);
             }
         }
 
@@ -1327,7 +1472,7 @@ internal sealed class ExternalSort : IAsyncDisposable
                 }
             }
 
-            Blocks.Return(_places);
+            Blocks.Return(sort._memory, _places);
             _places = default;
             _again.Dispose();
         }
@@ -1359,19 +1504,26 @@ internal sealed class ExternalSort : IAsyncDisposable
         }
     }
 
-    /// <summary>A run read a batch at a time: the batch it stands in, its row there, and the orders of the chain's columns over it.</summary>
-    private sealed class Cursor(ExternalSort sort, VortexFile file, int ordinal, CancellationToken cancellationToken) : IAsyncDisposable
+    /// <summary>
+    /// A run read a batch at a time, one of its files open: the batch it stands in, its row there, and the orders of the
+    /// chain's columns over it.
+    /// </summary>
+    private sealed class Cursor(ExternalSort sort, Run run, int ordinal, CancellationToken cancellationToken) : IAsyncDisposable
     {
         private IAsyncEnumerator<RecordBatch>? _batches;
 
-        // The run's row the batches are read from, and the one its batch starts at.
+        // The file open, its number among the run's, -1 for none, and the row of it the batches are read from.
+        private VortexFile? _file;
+        private int _number = -1;
         private long _start;
+
+        // The run's row its batch starts at.
         private long _first;
 
         internal int Ordinal { get; } = ordinal;
 
         /// <summary>The run's row it stands on, the count of them past its last.</summary>
-        internal long Position => Batch is null ? file.RowCount : _first + Row;
+        internal long Position => Batch is null ? run.Rows : _first + Row;
 
         internal RecordBatch? Batch { get; private set; }
 
@@ -1396,19 +1548,50 @@ internal sealed class ExternalSort : IAsyncDisposable
         /// <summary>The cursor put on row <paramref name="row"/> of its run, or past its last, from the start of the block that holds it.</summary>
         internal async ValueTask StandAsync(long row)
         {
-            if (row >= file.RowCount)
+            if (row >= run.Rows)
             {
                 return;
             }
 
-            _start = row - (row % sort._runBlockRows[Ordinal]);
+            // The file that holds the row, and the block of it.
+            int number = 0;
+            long before = 0;
+            while (row - before >= run.Files[number].Rows)
+            {
+                before += run.Files[number++].Rows;
+            }
+
+            await OpenAsync(number).ConfigureAwait(false);
+            long into = row - before;
+            _start = into - (into % run.BlockRows);
             Batch = null;
             Rows = 0;
-            _first = _start;
+            _first = before + _start;
             if (await NextBatchAsync().ConfigureAwait(false))
             {
-                Row = Taken = (int)(row - _start);
+                Row = Taken = (int)(into - _start);
             }
+        }
+
+        /// <summary>File <paramref name="number"/> of the run opened, the one open before it closed.</summary>
+        private async ValueTask OpenAsync(int number)
+        {
+            if (number == _number)
+            {
+                return;
+            }
+
+            await LeaveAsync().ConfigureAwait(false);
+            _number = -1;
+            if (_file is { } file)
+            {
+                _file = null;
+                await file.DisposeAsync().ConfigureAwait(false);
+            }
+
+            _file = await sort._session.OpenAsync(run.Files[number].Path, RunOpening, cancellationToken).ConfigureAwait(false);
+            _number = number;
+            _start = 0;
         }
 
         /// <summary>The batches' stream let go, and the batch the cursor stands in with it.</summary>
@@ -1426,51 +1609,64 @@ internal sealed class ExternalSort : IAsyncDisposable
         /// <summary>The run's next batch, its orders made over it; false past its last.</summary>
         internal async ValueTask<bool> NextBatchAsync()
         {
-            // A block of the run at a time, decoded on demand on one lane, under the sort's question: a cursor that decoded
-            // ahead held several of the run's splits, and the runs together ten times the sort's budget.
-            if (_batches is null)
+            while (true)
             {
-                ScanSpec spec = new ScanSpec
+                // A block of the run at a time, decoded on demand on one lane, under the sort's question: a cursor that decoded
+                // ahead held several of the run's splits, and the runs together ten times the sort's budget.
+                if (_batches is null)
                 {
-                    Options = ScanOptions.Default with { BatchRows = sort._runBlockRows[Ordinal], DegreeOfParallelism = 1, Prefetch = 0 },
-                    Rows = _start == 0 ? null : new RowRange(_start, file.RowCount),
-                };
-                _batches = file.ScanSource.Rows.BatchesAsync(sort._memory is { } memory ? spec.Under(memory) : spec, new ScanCounters())
-                    .GetAsyncEnumerator(cancellationToken);
-            }
-
-            while (await _batches.MoveNextAsync().ConfigureAwait(false))
-            {
-                RecordBatch batch = _batches.Current;
-                if (batch.RowCount == 0)
-                {
-                    continue;
+                    ScanSpec spec = new ScanSpec
+                    {
+                        Options = ScanOptions.Default with { BatchRows = run.BlockRows, DegreeOfParallelism = 1, Prefetch = 0 },
+                        Rows = _start == 0 ? null : new RowRange(_start, _file!.RowCount),
+                    };
+                    _batches = _file!.ScanSource.Rows.BatchesAsync(sort._memory is { } memory ? spec.Under(memory) : spec, new ScanCounters())
+                        .GetAsyncEnumerator(cancellationToken);
                 }
 
-                _first += Rows;
-                Batch = batch;
-                Row = 0;
-                Taken = 0;
-                Rows = batch.RowCount;
-                for (int k = 0; k < Orders.Length; k++)
+                while (await _batches.MoveNextAsync().ConfigureAwait(false))
                 {
-                    int node = FilterEvaluator.Resolve(batch.Arena, batch.RootIndex, sort._keys[k].Field, Rows);
-                    Orders[k] = ColumnOrder.For(batch.Arena, node, sort._keys[k].Type, sort._keys[k].Descending);
+                    if (_batches.Current is { RowCount: > 0 } batch)
+                    {
+                        Stand(batch);
+                        return true;
+                    }
                 }
 
-                if (Leads.Length < Rows)
+                if (_number + 1 == run.Files.Count)
                 {
-                    Block<ulong> longer = Blocks.Rent<ulong>(Rows);
-                    Blocks.Return(Leads);
-                    Leads = longer;
+                    break;
                 }
 
-                Orders[0].Leads(Leads.AsSpan(0, Rows), sort._shared?.Length ?? 0);
-                return true;
+                await OpenAsync(_number + 1).ConfigureAwait(false);
             }
 
             Batch = null;
             return false;
+        }
+
+        /// <summary>The cursor on the first row of <paramref name="batch"/>, the one after its own, whose orders it makes.</summary>
+        private void Stand(RecordBatch batch)
+        {
+            _first += Rows;
+            Batch = batch;
+            Row = 0;
+            Taken = 0;
+            Rows = batch.RowCount;
+            for (int k = 0; k < Orders.Length; k++)
+            {
+                int node = FilterEvaluator.Resolve(batch.Arena, batch.RootIndex, sort._keys[k].Field, Rows);
+                Orders[k] = ColumnOrder.For(batch.Arena, node, sort._keys[k].Type, sort._keys[k].Descending);
+            }
+
+            if (Leads.Length < Rows)
+            {
+                Block<ulong> longer = Blocks.Rent<ulong>(Rows);
+                Blocks.Return(Leads);
+                Leads = longer;
+            }
+
+            Orders[0].Leads(Leads.AsSpan(0, Rows), sort._shared?.Length ?? 0);
         }
 
         public async ValueTask DisposeAsync()
@@ -1480,7 +1676,11 @@ internal sealed class ExternalSort : IAsyncDisposable
                 await _batches.DisposeAsync().ConfigureAwait(false);
             }
 
-            await file.DisposeAsync().ConfigureAwait(false);
+            if (_file is not null)
+            {
+                await _file.DisposeAsync().ConfigureAwait(false);
+            }
+
             Blocks.Return(Leads);
             Leads = default;
         }

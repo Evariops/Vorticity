@@ -22,7 +22,7 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
-    private static readonly Dictionary<string, Func<VortexFile, Task<long>>> s_questions = new Dictionary<string, Func<VortexFile, Task<long>>>
+    internal static readonly Dictionary<string, Func<VortexFile, Task<long>>> s_questions = new Dictionary<string, Func<VortexFile, Task<long>>>
     {
         ["numbers"] = file => SumAsync(
             file.Scan<Row>().GroupBy(r => r.Number).Select(g => (g.Key, g.Count(), g.Sum(r => r.Bytes))).As<ByNumber>().ToRecordsAsync(Ct),
@@ -66,6 +66,58 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
             file.Scan<Row>().GroupBy(r => r.Few).Select(g => (g.Key, g.OrderedBy(r => r.Bytes).Increase(r => r.Number))).As<Grown>().ToRecordsAsync(Ct),
             static t => HashCode.Combine(t.Few, t.Growth)),
         ["growth"] = async file => await file.Scan<Row>().AggregateAsync(a => a.OrderedBy(r => r.Bytes).Increase(r => r.Number), Ct) ?? 0,
+        ["as they stream"] = file => InOrderAsync(
+            file.Scan<Row>().GroupBy(r => r.Rank).Select(g => (g.Key, g.Count(), g.Sum(r => r.Bytes))).As<ByNumber>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.Number, t.Count, t.Bytes)),
+        ["first rows as they stream"] = file => InOrderAsync(
+            file.Scan<Row>().GroupBy(r => r.Rank).Select(g => (g.Key, g.First().Text)).As<Greatest>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.Number, t.Text.Length, t.Text[^1])),
+        ["numbers of each quarter"] = file => SumAsync(
+            file.Scan<Row>().GroupBy(r => (r.Quarter, r.Number)).Select(g => (g.Key.Number, g.Count(), g.Sum(r => r.Bytes))).As<ByNumber>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.Number, t.Count, t.Bytes)),
+        ["distinct counts of each quarter"] = file => SumAsync(
+            file.Scan<Row>().GroupBy(r => r.Quarter).Select(g => (g.Key, g.CountDistinct(r => r.Number))).As<ByFew>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.Few, t.Count)),
+        ["places"] = file => SumAsync(
+            file.Scan<Row>().GroupBy(r => r.Place).Select(g => (g.Key, g.Count(), g.Sum(r => r.Bytes))).As<ByNumber>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.Number, t.Count, t.Bytes)),
+        ["distinct counts by place"] = file => SumAsync(
+            file.Scan<Row>().GroupBy(r => r.Place).Select(g => (g.Key, g.CountDistinct(r => r.Bytes), g.Sum(r => r.Bytes))).As<ByNumber>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.Number, t.Count, t.Bytes)),
+        ["quantiles"] = file => SumAsync(
+            file.Scan<Row>().GroupBy(r => r.Number).Select(g => (g.Key, g.Quantile(r => r.Bytes, 0.5))).As<Measured>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.Number, t.Value)),
+        ["quantiles of few"] = file => SumAsync(
+            file.Scan<Row>().GroupBy(r => r.Few).Select(g => (g.Key, g.Quantile(r => r.Bytes, 0.5))).As<MeasuredFew>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.Few, t.Value)),
+        ["approximate counts"] = file => SumAsync(
+            file.Scan<Row>().GroupBy(r => r.Number).Select(g => (g.Key, g.ApproximateCountDistinct(r => r.Bytes), g.Sum(r => r.Bytes))).As<ByNumber>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.Number, t.Count, t.Bytes)),
+        ["approximate counts of few"] = file => SumAsync(
+            file.Scan<Row>().GroupBy(r => r.Few).Select(g => (g.Key, g.ApproximateCountDistinct(r => r.Text))).As<ByFew>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.Few, t.Count)),
+        ["variances"] = file => SumAsync(
+            file.Scan<Row>().GroupBy(r => r.Number).Select(g => (g.Key, g.Variance(r => r.Bytes))).As<Measured>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.Number, t.Value)),
+        ["totals of a host's own"] = file => SumAsync(
+            file.Scan<Row>().GroupBy(r => r.Number).Select(g => (g.Key, g.Count(), g.Aggregate<long, UnitsTotal, long>(r => r.Rank))).As<ByNumber>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.Number, t.Count, t.Bytes)),
+        ["three columns"] = file => SumAsync(
+            file.Scan<Row>().GroupBy(r => (r.Number, r.Bytes, r.Few)).Select(g => (g.Key.Number, g.Count(), g.Sum(r => r.Bytes))).As<ByNumber>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.Number, t.Count, t.Bytes)),
+        ["texts of the greatest"] = file => SumAsync(
+            file.Scan<Row>().GroupBy(r => r.Number).Select(g => (g.Key, g.MaxBy(r => r.Bytes).Text)).As<Named>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.Number, t.Text?.Length, t.Text?[^1])),
+        ["last in order"] = file => SumAsync(
+            file.Scan<Row>().GroupBy(r => r.Few).Select(g => (g.Key, g.OrderedBy(r => r.Rank).Last(r => r.Number))).As<Grown>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.Few, t.Growth)),
+        ["last in order of many"] = file => SumAsync(
+            file.Scan<Row>().GroupBy(r => r.Place).Select(g => (g.Key, g.OrderedBy(r => r.Rank).Last(r => r.Number))).As<Latest>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.Place, t.Number)),
+        ["of a result"] = file => SumAsync(
+            file.Scan<Row>().GroupBy(r => (r.Few, r.Text)).Select(g => (g.Key.Few, g.Key.Text, g.Count())).As<ByBoth>()
+                .GroupBy(t => t.Text).Select(g => (g.Key, g.Sum(t => t.Count))).As<ByText>().ToRecordsAsync(Ct),
+            static t => (t.Text.Length * 31L) + (t.Text[^1] * t.Count)),
         ["distinct"] = file => SumAsync(file.Scan<Row>().Select(r => r.Number).Distinct().ToValuesAsync(Ct), static number => number),
     };
 
@@ -98,6 +150,25 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
     }
 
     /// <summary>
+    /// The same over a file read by copy, as a store's objects are, whose segments the session's cache keeps: they are the
+    /// process's to let go of, and no part of what the question holds.
+    /// </summary>
+    [Theory]
+    [InlineData("numbers", 1, 1)]
+    [InlineData("numbers", 4, 1)]
+    [InlineData("as they stream", 1, 1)]
+    [InlineData("as they stream", 4, 1)]
+    [InlineData("first rows", 4, 1)]
+    [InlineData("first rows as they stream", 1, 1)]
+    [InlineData("texts of the greatest", 4, 1)]
+    [InlineData("texts of the greatest", 4, 4)]
+    public async Task AFileReadByCopyHoldsNoMore(string question, int degree, int together)
+    {
+        long held = await PeakAsync(question, degree, together, Budget, files.ManyPath, maps: false);
+        Assert.True(held <= Budget + Floor(degree * together), $"{question} at {degree}, {together} together: {held >> 10} KiB held at its peak under {Budget >> 10}");
+    }
+
+    /// <summary>
     /// A part of the groups weighs several times the budget: it comes back from the scratch in halves, then in halves of
     /// those. A group's points weigh as much: they are sorted in runs on the scratch.
     /// </summary>
@@ -123,22 +194,23 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
         Assert.True(held <= Little + Floor(1), $"{question}: {held >> 10} KiB held at its peak under {Little >> 10}");
     }
 
-    private static async Task<long> PeakAsync(string question, int degree, int together, long bytes, string path)
+    private static async Task<long> PeakAsync(string question, int degree, int together, long bytes, string path, bool maps = true)
     {
         Func<VortexFile, Task<long>> ask = s_questions[question];
         long expected = (await AskAsync(ask, 4, 1, new QueryMemoryBudget(2L << 30), path))[0];
         QueryMemoryBudget budget = new QueryMemoryBudget(bytes);
-        Assert.All(await AskAsync(ask, degree, together, budget, path), answer => Assert.Equal(expected, answer));
+        Assert.All(await AskAsync(ask, degree, together, budget, path, maps), answer => Assert.Equal(expected, answer));
         Assert.Equal(0, budget.ReservedBytes);
         return budget.PeakBytes;
     }
 
-    private static async Task<long[]> AskAsync(Func<VortexFile, Task<long>> ask, int degree, int together, QueryMemoryBudget budget, string path)
+    private static async Task<long[]> AskAsync(Func<VortexFile, Task<long>> ask, int degree, int together, QueryMemoryBudget budget, string path, bool maps = true)
     {
         await using VortexSession session = VortexSession.Create(options =>
         {
             options.MaxDegreeOfParallelism = degree;
             options.MemoryBudget = budget;
+            options.MapFiles = maps;
         });
         await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
         return await Task.WhenAll(Enumerable.Range(0, together).Select(_ => Task.Run(() => ask(file), Ct)));
@@ -190,7 +262,9 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
             {
                 for (int i = 0; i < rows.Length; i++)
                 {
-                    rows[i] = new Row(random.NextInt64(1L << 40), $"/items/{random.NextInt64(1L << 40):x}", random.Next(100), random.Next(100_000));
+                    rows[i] = new Row(
+                        random.NextInt64(1L << 40), $"/items/{random.NextInt64(1L << 40):x}", random.Next(100), random.Next(100_000),
+                        at + i, (int)((at + i) * 4L / count), (at + i) * 48_271L % count);
                 }
 
                 await writer.WriteAsync<Row>(rows, Ct);
@@ -207,7 +281,7 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
     }
 
     [VortexRecord]
-    public partial record struct Row(long Number, string Text, int Few, int Bytes);
+    public partial record struct Row(long Number, string Text, int Few, int Bytes, long Rank, int Quarter, long Place);
 
     [VortexRecord]
     public partial record struct ByNumber(long Number, long Count, long Bytes);
@@ -223,6 +297,18 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
 
     [VortexRecord]
     public partial record struct ByFew(int Few, long Count);
+
+    [VortexRecord]
+    public partial record struct Measured(long Number, double? Value);
+
+    [VortexRecord]
+    public partial record struct MeasuredFew(int Few, double? Value);
+
+    [VortexRecord]
+    public partial record struct Named(long Number, string? Text);
+
+    [VortexRecord]
+    public partial record struct Latest(long Place, long? Number);
 
     [VortexRecord]
     public partial record struct Grown(int Few, long? Growth);

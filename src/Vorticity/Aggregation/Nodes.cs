@@ -278,11 +278,12 @@ internal sealed class ChosenColumnNode<T> : ResultNode<T>, IChosenColumn
         Row.Kind is AggregateKind.MinBy or AggregateKind.MaxBy || Row.Filter is not null ? Read.Type.Nullable : Read.Type;
 
     /// <summary>
-    /// Whether the column holds no single value — a list, a variant, a struct — whose rows are kept as rows and gathered
-    /// into the result, rather than read as values of <typeparamref name="T"/>.
+    /// Whether the column's rows are kept as rows and gathered into the result, rather than read as values of
+    /// <typeparamref name="T"/>: a column that holds no single value — a list, a variant, a struct — and one whose values
+    /// would each be an object of the heap, a text or bytes, a group's each.
     /// </summary>
-    private bool AsRows => Read.Type.Kind is VortexTypeKind.List or VortexTypeKind.FixedSizeList or VortexTypeKind.Struct
-        or VortexTypeKind.Variant or VortexTypeKind.Map or VortexTypeKind.Union;
+    private bool AsRows => Read.Type.Kind is VortexTypeKind.Utf8 or VortexTypeKind.Binary or VortexTypeKind.List or VortexTypeKind.FixedSizeList
+        or VortexTypeKind.Struct or VortexTypeKind.Variant or VortexTypeKind.Map or VortexTypeKind.Union;
 
     internal override ColumnSym? Comparable =>
         _comparable ??= new ColumnSym(new ResultFieldExpr($"${Key}", this, -1), Natural, Read.Extensions, null, -1, []);
@@ -291,6 +292,11 @@ internal sealed class ChosenColumnNode<T> : ResultNode<T>, IChosenColumn
 
     internal override Func<int, T> Bind(AggregationOutcome outcome)
     {
+        if (Read.Type.Kind is VortexTypeKind.Utf8 or VortexTypeKind.Binary)
+        {
+            return ((ChosenRows)outcome.ChosenOf(this)).At<T>;
+        }
+
         if (AsRows)
         {
             throw new NotSupportedException(

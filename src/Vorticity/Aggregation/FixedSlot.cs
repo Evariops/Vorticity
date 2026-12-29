@@ -1455,14 +1455,24 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
     }
 
     /// <summary>Each group's values, their number first.</summary>
-    internal override void WriteStates(ReadOnlySpan<int> groups, SpillBuffer buffer)
+    internal override void WriteStates(ReadOnlySpan<int> groups, SpillBuffer buffer) => WriteStates(groups, buffer, PairPass.All, long.MaxValue);
+
+    internal override long PairBytes(int group) => _counts[group] * Unsafe.SizeOf<TValue>();
+
+    internal override void WriteStates(ReadOnlySpan<int> groups, SpillBuffer buffer, PairPass share, long most)
     {
         _pairs.Order();
         foreach (int group in groups)
         {
             int at = buffer.Length;
             buffer.Write(0);
-            buffer.Patch(at, _pairs.WriteGroup(group, buffer));
+            PairPass of = PairBytes(group) > most ? share : PairPass.All;
+            if (of.Whole && share.Pass > 0)
+            {
+                continue;
+            }
+
+            buffer.Patch(at, _pairs.WriteGroup(group, buffer, of));
         }
     }
 

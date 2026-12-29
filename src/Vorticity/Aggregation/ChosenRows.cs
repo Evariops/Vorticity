@@ -174,9 +174,10 @@ internal sealed class ChosenResultColumn<T>(string name, VortexType type, Chosen
 }
 
 /// <summary>
-/// The rows of a column of chosen rows that holds no single value — a list, a variant, a struct — by group: kept as the
-/// rows they are, each once, in a store of the column's type, and gathered into the result's column; never made .NET
-/// values, so no object is made a value or an element of a list. A fetch's rows are the ones kept until the next fetch.
+/// The rows of a column of chosen rows whose values are no plain ones — a text, bytes, a list, a variant, a struct — by
+/// group: kept as the rows they are, each once, in a store of the column's type, and gathered into the result's column;
+/// never made .NET values, so no object is made a value or an element of a list, and what the rows take is counted. A
+/// fetch's rows are the ones kept until the next fetch.
 /// </summary>
 /// <param name="type">The type of the result's column, nullable where a group may have no row.</param>
 internal sealed class ChosenRows(VortexType type) : ChosenValues
@@ -236,6 +237,20 @@ internal sealed class ChosenRows(VortexType type) : ChosenValues
     }
 
     internal override void Clear(int group) => _rows[Place(group)] = -1;
+
+    /// <summary>The text or the bytes of <paramref name="group"/>'s row, the default when it has none: for a result that is that one value.</summary>
+    internal T At<T>(int group)
+    {
+        T[] value = new T[1];
+        int row = _rows[Place(group)];
+        if (row >= 0)
+        {
+            _arena!.ResetKeepingBlocks();
+            ResultValues.Copy(_arena, CanonicalFilter.Apply(_arena, _store!.Build(_arena, _store.Rows), [row]), type, value.AsSpan());
+        }
+
+        return value[0];
+    }
 
     internal override void Read(RecordBatch batch, int node, int first, ReadOnlySpan<int> rows, ReadOnlySpan<int> groups)
     {

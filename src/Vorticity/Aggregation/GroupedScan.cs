@@ -95,7 +95,7 @@ public sealed class GroupedScan<TRecord, TKey>
             }
             else
             {
-                results.Add(GroupPredicates.Rewrite(conjunct, field => field as ResultFieldExpr ?? KeyField(ComponentOf(field))));
+                results.Add(GroupPredicates.Rewrite(conjunct, field => field as ResultFieldExpr ?? ResultFieldExpr.OfKey(ComponentOf(field))));
             }
         }
 
@@ -286,7 +286,7 @@ public sealed class GroupedScan<TRecord, TKey>
 
         int component = ComponentOf(field);
         return component >= 0
-            ? KeyField(component)
+            ? ResultFieldExpr.OfKey(component)
             : throw new InvalidOperationException(
                 $"'{field.Path}' is a column of the rows, neither a component of the key nor an aggregate: groups are ordered by their results.");
     }
@@ -307,8 +307,6 @@ public sealed class GroupedScan<TRecord, TKey>
 
         return -1;
     }
-
-    private static ResultFieldExpr KeyField(int component) => new ResultFieldExpr($"$key{component}", null, component);
 
     private AggregationQuery Query(IResultNode[] nodes)
     {

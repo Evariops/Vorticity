@@ -199,7 +199,7 @@ internal sealed class SpillScope : IDisposable
                 _directory = directory;
             }
 
-            SpillFile file = new SpillFile(this, _directory, _options.ScratchBudget);
+            SpillFile file = new SpillFile(this, _directory, _options.ScratchBudget, _options.MaxDegreeOfParallelism);
             _files.Add(file);
             return file;
         }
@@ -489,12 +489,18 @@ internal sealed class SpillFile : IDisposable
     private readonly RunScratch _scratch;
     private SpaceClaims _claims;
 
-    internal SpillFile(SpillScope scope, string directory, ScratchBudget? budget)
+    // The page its file is written by, held from its making to its end, as large as those the lanes write by. Of a mebibyte
+    // whatever the budget, and counted nowhere, those of a few files passed a small one.
+    private int _page;
+
+    internal SpillFile(SpillScope scope, string directory, ScratchBudget? budget, int lanes)
     {
         _scope = scope;
         _directory = directory;
         _budget = budget;
-        _scratch = new RunScratch(memoryBudget: 0, directory, sealFile: scope.SealsScratch);
+        _page = SpillBuffer.PageOf(scope.Memory, lanes);
+        scope.Memory.HoldOn(_page);
+        _scratch = new RunScratch(memoryBudget: 0, directory, scope.SealsScratch, _page);
     }
 
     /// <summary>The bytes written.</summary>
@@ -531,6 +537,8 @@ internal sealed class SpillFile : IDisposable
     {
         _budget?.Release(_claims.ReleaseAll());
         _scratch.Dispose();
+        _scope.Memory.LetGo(_page);
+        _page = 0;
     }
 }
 
@@ -1037,7 +1045,12 @@ internal sealed class RunMerge(
                         }
 
                         int length = checked((int)(stream.Starts[end] - stream.Starts[section]));
-                        if (length > 0)
+                        if (length > readBytes && stream.Runs.Length > 1)
+                        {
+                            // A section past a read, one of every run of the stream: a run's at a time.
+                            await MergeSectionAsync(stream, section, span, buffer, keys, slots, which, reading, cancellationToken).ConfigureAwait(false);
+                        }
+                        else if (length > 0)
                         {
                             ReadOnlyMemory<byte> bytes = ahead is null
                                 ? default
@@ -1096,6 +1109,24 @@ internal sealed class RunMerge(
             reading.LetGo();
             account.LetGo();
             throw;
+        }
+    }
+
+    /// <summary>Section <paramref name="section"/> of a stream, read through <paramref name="buffer"/> and merged a run after the other.</summary>
+    private async ValueTask MergeSectionAsync(
+        RunStream stream, int section, HashSpan span, SpillBuffer buffer, GroupKeys keys, AggregateSlot[] slots, PairPass pass, TableArrays reading, CancellationToken cancellationToken)
+    {
+        long at = stream.Starts[section];
+        foreach (SpillRun run in stream.Runs)
+        {
+            int length = checked((int)(run.Starts[section + 1] - run.Starts[section]));
+            if (length > 0)
+            {
+                Memory<byte> into = buffer.Ensure(length);
+                await stream.File.ReadAsync(at, into, cancellationToken).ConfigureAwait(false);
+                MergeSections(run, section, section + 1, span, into.Span, keys, slots, pass, reading);
+                at += length;
+            }
         }
     }
 

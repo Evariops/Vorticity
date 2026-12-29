@@ -29,7 +29,10 @@ namespace Vorticity.Writing;
 /// </remarks>
 internal sealed class RunScratch : IDisposable
 {
+    /// <summary>The bytes of a page unless its owner asks for smaller ones.</summary>
     internal const int PageBytes = 1 << 20;
+
+    private readonly int _pageBytes;
 
     private readonly long _memoryBudget;
     private readonly string _directory;
@@ -78,9 +81,13 @@ internal sealed class RunScratch : IDisposable
     /// <summary>Gives back bytes <see cref="AdmitAsync"/> granted.</summary>
     internal void Release(long bytes) => _admitted = Math.Max(0, _admitted - bytes);
 
-    /// <summary>A null directory spills to the default scratch directory (<see cref="ScratchDirectories"/>); <paramref name="sealFile"/> seals the file it spills to.</summary>
-    internal RunScratch(long memoryBudget, string? directory, bool sealFile = false)
+    /// <summary>
+    /// A null directory spills to the default scratch directory (<see cref="ScratchDirectories"/>); <paramref name="sealFile"/>
+    /// seals the file it spills to. It holds pages of <paramref name="pageBytes"/>, one while it is on disk.
+    /// </summary>
+    internal RunScratch(long memoryBudget, string? directory, bool sealFile = false, int pageBytes = PageBytes)
     {
+        _pageBytes = pageBytes;
         _memoryBudget = Math.Max(memoryBudget, 0);
         _directory = ScratchDirectories.Of(directory);
         _sealFile = sealFile;
@@ -119,14 +126,14 @@ internal sealed class RunScratch : IDisposable
 
         while (!bytes.IsEmpty)
         {
-            int page = (int)(_length / PageBytes);
-            int at = (int)(_length % PageBytes);
+            int page = (int)(_length / _pageBytes);
+            int at = (int)(_length % _pageBytes);
             if (page == _pages.Count)
             {
-                _pages.Add(Blocks.Rent<byte>(PageBytes).Array());
+                _pages.Add(Blocks.Rent<byte>(_pageBytes).Array());
             }
 
-            int take = Math.Min(PageBytes - at, bytes.Length);
+            int take = Math.Min(_pageBytes - at, bytes.Length);
             bytes[..take].CopyTo(_pages[page].AsSpan(at));
             bytes = bytes[take..];
             _length += take;
@@ -147,7 +154,7 @@ internal sealed class RunScratch : IDisposable
         }
 
         // Bytes that leave a plain file's page short of full go in it at once: only a page filled goes to the file.
-        if (_tail is { } tail && _length - _flushed + bytes.Length < PageBytes)
+        if (_tail is { } tail && _length - _flushed + bytes.Length < _pageBytes)
         {
             long offset = _length;
             bytes.Span.CopyTo(tail.AsSpan((int)(_length - _flushed)));
@@ -174,19 +181,19 @@ internal sealed class RunScratch : IDisposable
         while (!bytes.IsEmpty)
         {
             int at = (int)(_length - _flushed);
-            int take = Math.Min(PageBytes - at, bytes.Length);
+            int take = Math.Min(_pageBytes - at, bytes.Length);
             bytes.Span[..take].CopyTo(tail.AsSpan(at));
             bytes = bytes[take..];
             _length += take;
-            if (at + take == PageBytes)
+            if (at + take == _pageBytes)
             {
-                await RandomAccess.WriteAsync(_file!, tail.AsMemory(0, PageBytes), _flushed, cancellationToken).ConfigureAwait(false);
+                await RandomAccess.WriteAsync(_file!, tail.AsMemory(0, _pageBytes), _flushed, cancellationToken).ConfigureAwait(false);
 
                 // The page is on disk before a reader is sent there, and refilled only once no reader can still be
                 // copying it out.
                 lock (_gate)
                 {
-                    _flushed += PageBytes;
+                    _flushed += _pageBytes;
                 }
             }
         }
@@ -205,9 +212,9 @@ internal sealed class RunScratch : IDisposable
 
         while (!destination.IsEmpty)
         {
-            int page = (int)(offset / PageBytes);
-            int at = (int)(offset % PageBytes);
-            int take = Math.Min(PageBytes - at, destination.Length);
+            int page = (int)(offset / _pageBytes);
+            int at = (int)(offset % _pageBytes);
+            int take = Math.Min(_pageBytes - at, destination.Length);
             _pages[page].AsSpan(at, take).CopyTo(destination);
             destination = destination[take..];
             offset += take;
@@ -307,7 +314,7 @@ internal sealed class RunScratch : IDisposable
         SafeFileHandle file = stream.SafeFileHandle;
 
         // A plain store's last page, when it is not full, stays in memory as the page being filled.
-        int whole = _sealFile ? _pages.Count : (int)(_length / PageBytes);
+        int whole = _sealFile ? _pages.Count : (int)(_length / _pageBytes);
         try
         {
             if (!OperatingSystem.IsWindows())
@@ -321,7 +328,7 @@ internal sealed class RunScratch : IDisposable
                 long position = 0;
                 for (int i = 0; i < whole; i++)
                 {
-                    int length = (int)Math.Min(PageBytes, _length - position);
+                    int length = (int)Math.Min(_pageBytes, _length - position);
                     if (frames is not null)
                     {
                         await frames.AppendAsync(file, _pages[i].AsMemory(0, length), cancellationToken).ConfigureAwait(false);
@@ -353,8 +360,8 @@ internal sealed class RunScratch : IDisposable
         _file = file;
         if (!_sealFile)
         {
-            _flushed = (long)whole * PageBytes;
-            _tail = whole < _pages.Count ? _pages[whole] : Blocks.Rent<byte>(PageBytes).Array();
+            _flushed = (long)whole * _pageBytes;
+            _tail = whole < _pages.Count ? _pages[whole] : Blocks.Rent<byte>(_pageBytes).Array();
         }
 
         foreach (byte[] page in _pages)

@@ -22,6 +22,9 @@ namespace Vorticity.Writing;
 /// </remarks>
 internal class FilePipeWriter : PipeWriter
 {
+    /// <summary>The bytes of the first segment, doubled at each one after up to <see cref="SegmentBytes"/>: a small file holds little.</summary>
+    private const int FirstSegmentBytes = 16 * 1024;
+
     private const int SegmentBytes = 256 * 1024;
 
     /// <summary>
@@ -34,11 +37,17 @@ internal class FilePipeWriter : PipeWriter
     private readonly MemoryPool<byte> _pool;
     private readonly long _origin;
 
-    /// <summary>What the next flush writes, in order: the pool's segments it owns, and the bytes callers lent.</summary>
-    private readonly List<(IMemoryOwner<byte>? Owner, ReadOnlyMemory<byte> Bytes)> _filled = [];
-    private readonly List<ReadOnlyMemory<byte>> _gather = [];
+    /// <summary>What the next flush writes, in order: stretches of the pool's segments, and the bytes callers lent.</summary>
+    private readonly List<ReadOnlyMemory<byte>> _filled = [];
+
+    /// <summary>The pool's segments filled since the last flush, which the next gives back.</summary>
+    private readonly List<IMemoryOwner<byte>> _full = [];
+
+    // The segment being filled, up to _currentLength; its bytes below _currentStart are in _filled already.
     private IMemoryOwner<byte>? _current;
+    private int _currentStart;
     private int _currentLength;
+    private int _nextSegment = FirstSegmentBytes;
     private long _offset;
     private long _unflushed;
     private bool _completed;
@@ -120,8 +129,8 @@ internal class FilePipeWriter : PipeWriter
         if (_current is null || _current.Memory.Length - _currentLength < wanted)
         {
             Seal();
-            _current = _pool.Rent(Math.Max(wanted, SegmentBytes));
-            _currentLength = 0;
+            _current = _pool.Rent(Math.Max(wanted, _nextSegment));
+            _nextSegment = Math.Min(SegmentBytes, 2 * _nextSegment);
         }
 
         return _current.Memory[_currentLength..];
@@ -131,13 +140,15 @@ internal class FilePipeWriter : PipeWriter
 
     /// <summary>
     /// Appends <paramref name="data"/> where it lies, after what was written before it: the next flush
-    /// writes it gathered with the rest, and the caller leaves it as it is until that flush completes.
+    /// writes it gathered with the rest, and the caller leaves it as it is until that flush completes. The segment being
+    /// filled goes on being filled after it: ended at each loan, a file of small chunks held 256 KiB for each, 26 MiB for
+    /// one of two.
     /// </summary>
     internal void Lend(ReadOnlyMemory<byte> data)
     {
         ObjectDisposedException.ThrowIf(_completed, this);
-        Seal();
-        _filled.Add((null, data));
+        Fill();
+        _filled.Add(data);
         _unflushed += data.Length;
     }
 
@@ -147,20 +158,11 @@ internal class FilePipeWriter : PipeWriter
         Seal();
         if (_filled.Count > 0)
         {
-            _gather.Clear();
-            long bytes = 0;
-            foreach ((IMemoryOwner<byte>? _, ReadOnlyMemory<byte> filled) in _filled)
-            {
-                _gather.Add(filled);
-                bytes += filled.Length;
-            }
-
-            await RandomAccess.WriteAsync(_handle, _gather, _offset, cancellationToken).ConfigureAwait(false);
-            _offset += bytes;
-            _gather.Clear();
-            ReturnFilled();
+            await RandomAccess.WriteAsync(_handle, _filled, _offset, cancellationToken).ConfigureAwait(false);
+            _offset += _unflushed;
         }
 
+        ReturnFilled();
         _unflushed = 0;
         return new FlushResult(isCanceled: false, isCompleted: false);
     }
@@ -271,41 +273,43 @@ internal class FilePipeWriter : PipeWriter
         }
 
         _completed = true;
+        Seal();
         ReturnFilled();
-        _current?.Dispose();
-        _current = null;
-        _currentLength = 0;
         _unflushed = 0;
         _handle.Dispose();
     }
 
+    /// <summary>What the segment being filled took since it was last asked put among what the next flush writes.</summary>
+    private void Fill()
+    {
+        if (_current is not null && _currentLength > _currentStart)
+        {
+            _filled.Add(_current.Memory[_currentStart.._currentLength]);
+            _currentStart = _currentLength;
+        }
+    }
+
+    /// <summary>Ends the segment being filled, which the next flush gives back.</summary>
     private void Seal()
     {
-        if (_current is null)
+        Fill();
+        if (_current is not null)
         {
-            return;
-        }
-
-        if (_currentLength > 0)
-        {
-            _filled.Add((_current, _current.Memory[.._currentLength]));
-        }
-        else
-        {
-            _current.Dispose();
+            _full.Add(_current);
         }
 
         _current = null;
-        _currentLength = 0;
+        _currentStart = _currentLength = 0;
     }
 
     private void ReturnFilled()
     {
-        foreach ((IMemoryOwner<byte>? owner, ReadOnlyMemory<byte> _) in _filled)
+        foreach (IMemoryOwner<byte> segment in _full)
         {
-            owner?.Dispose();
+            segment.Dispose();
         }
 
+        _full.Clear();
         _filled.Clear();
     }
 

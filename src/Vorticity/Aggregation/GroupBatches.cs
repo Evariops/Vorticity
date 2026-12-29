@@ -93,6 +93,13 @@ internal sealed class AggregationQuery : ResultQuery
     internal AggregationQuery Merged(PartialsHost host) => new AggregationQuery(host, Plan, Nodes, Keys, _typed, Skip, Take, null, Operators);
 
     /// <summary>
+    /// The rest of the query's result once a stream delivered its first groups: the same plan and columns over
+    /// <paramref name="host"/>, the rows of the groups left, whose spec holds every filter on them.
+    /// </summary>
+    internal AggregationQuery Rest(AggregationHost host, GroupOperator[] operators, long skip, long take) =>
+        new AggregationQuery(host, Plan, Nodes, Keys, _typed, skip, take, null, operators, Exports);
+
+    /// <summary>
     /// The first operator on groups that reads a column of a chosen row, before which those columns
     /// are fetched for the groups left; the number of operators when none does, the columns being
     /// fetched then for the groups delivered.
@@ -274,6 +281,9 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
     private readonly AggregationQuery _query;
     private readonly CancellationToken _cancellationToken;
     private readonly int _batchRows;
+
+    // The groups of the result delivered before these, by the stream that gave the rest over.
+    private readonly long _before;
     private AggregationOutcome? _outcome;
     private Block<int> _groups;
     private int _count;
@@ -301,8 +311,9 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
     private PartRows? _rows;
     private IAsyncEnumerator<RecordBatch>? _sorted;
 
-    internal GroupBatches(AggregationQuery query, CancellationToken cancellationToken)
+    internal GroupBatches(AggregationQuery query, CancellationToken cancellationToken, long before = 0)
     {
+        _before = before;
         _query = query;
         _cancellationToken = cancellationToken;
         int asked = query.Host.Spec().Options.BatchRows;
@@ -418,7 +429,7 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
         _current?.Dispose();
         CanonicalArena cut = _cut ??= new CanonicalArena(64, QueryMemory.AccountOf(_outcome?.Memory));
         cut.ResetKeepingBlocks();
-        _current = RecordBatch.Over(cut, CanonicalSlice.SliceAcross(batch.Arena, cut, batch.RootIndex, 0, batch.RowCount), _position, _current);
+        _current = RecordBatch.Over(cut, CanonicalSlice.SliceAcross(batch.Arena, cut, batch.RootIndex, 0, batch.RowCount), _before + _position, _current);
         _position += batch.RowCount;
         return true;
     }
@@ -549,7 +560,7 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
         _current?.Dispose();
         GiveBack();
         _given = slate;
-        long start = first + from - _query.Skip;
+        long start = _before + first + from - _query.Skip;
         if (from == 0 && until == slate.Rows)
         {
             _current = RecordBatch.Over(slate.Arena, slate.Root, start, _current);
@@ -606,7 +617,7 @@ internal sealed class GroupBatches : IAsyncEnumerator<RecordBatch>
         CanonicalArena arena = _arena!;
         arena.ResetKeepingBlocks();
         int root = store.Build(arena, count);
-        _current = RecordBatch.Over(arena, root, _next - _query.Skip, _current);
+        _current = RecordBatch.Over(arena, root, _before + _next - _query.Skip, _current);
         _next += count;
         return true;
     }

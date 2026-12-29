@@ -437,6 +437,13 @@ internal abstract class GroupKeys
     /// </summary>
     internal virtual bool Squeeze(int more) => false;
 
+    /// <summary>
+    /// Has a key numbered by value hash its groups from here on, when <paramref name="more"/> rows may ask for more pages of
+    /// its table of groups than an index of them all takes: a page for each row, on values spread over a wide span. What a
+    /// lane does when its budget refuses the pages; its groups keep their numbers. Whether it did.
+    /// </summary>
+    internal virtual bool LeavePages(int more) => false;
+
     private static NotSupportedException NotSpilled() => new NotSupportedException("These keys do not go to a spill.");
 
     /// <summary>
@@ -798,8 +805,8 @@ internal sealed class FixedKeys<TValue> : GroupKeys
     // until then; a value past the bounds, which exact statistics never leave, goes to the index alone.
     // A page lies in a slab of pages at its start (Page): the slab of each page, and where it starts. A slab is the bytes
     // of a block of numbers (Numbers reads them as such), rented its whole class long.
-    private readonly byte[][]? _pages;
-    private readonly int[]? _pageStarts;
+    private byte[][]? _pages;
+    private int[]? _pageStarts;
     private readonly long _directMin;
     private readonly ulong _span;
     private readonly long _rows;
@@ -2401,6 +2408,29 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         _ranked = 0;
     }
 
+    internal override bool LeavePages(int more)
+    {
+        if (_pages is null || _mapSlots is not null || _unmet >= 0 || !_metBits.IsDefault || _ranked > 0
+            || PagesFor(more) <= _index.GrowthFor(Count + more))
+        {
+            return false;
+        }
+
+        ReleasePages();
+        _pages = null;
+        _pageStarts = null;
+        ReserveIndex(Count);
+        for (int g = 0; g < Count; g++)
+        {
+            if (g != _null)
+            {
+                GetOrAdd(_keys[g], g);
+            }
+        }
+
+        return true;
+    }
+
     /// <summary>The slabs of the pages of a key numbered by value given back, each once, by the page that starts it: every page unmet.</summary>
     private void ReleasePages()
     {
@@ -2776,8 +2806,14 @@ internal sealed class FixedKeys<TValue> : GroupKeys
             return bytes + (_follows ? 0 : IndexGrowthFor(more));
         }
 
-        long left = Math.Max(0, ((long)_pages.Length << PageBits) - _slabsHeld) >> PageBits;
-        return bytes + (Math.Min(more, left) << PageBits) * sizeof(int);
+        return bytes + PagesFor(more);
+    }
+
+    /// <summary>The bytes of the pages <paramref name="more"/> new values may ask of a key numbered by value: one each, those left at most.</summary>
+    private long PagesFor(int more)
+    {
+        long left = Math.Max(0, ((long)_pages!.Length << PageBits) - _slabsHeld) >> PageBits;
+        return (Math.Min(more, left) << PageBits) * sizeof(int);
     }
 
     internal override GroupKeys? Appending(TableArrays? account) => new FixedKeys<TValue>(_shape, sorted: false, appending: true, account: account);

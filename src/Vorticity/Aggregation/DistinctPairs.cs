@@ -725,15 +725,18 @@ internal sealed class DistinctPairs<TValue>
         return added;
     }
 
-    /// <summary>Writes the values of group <paramref name="group"/>, its own alone read; the values written.</summary>
-    internal int WriteGroup(int group, SpillBuffer buffer)
+    /// <summary>Writes the values of group <paramref name="group"/> that <paramref name="share"/> keeps, its own alone read; the values written.</summary>
+    internal int WriteGroup(int group, SpillBuffer buffer, PairPass share)
     {
         int written = 0;
         Walk walk = Of(group);
         while (walk.Next(out _, out TValue value))
         {
-            buffer.Write(value);
-            written++;
+            if (share.Whole || share.Keeps(PairPass.Of(value)))
+            {
+                buffer.Write(value);
+                written++;
+            }
         }
 
         return written;

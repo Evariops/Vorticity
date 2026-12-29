@@ -181,6 +181,9 @@ On such a key:
 
 * one key holds one open group, and a composite key with such a component holds the groups of that
   component's current value, so `(Day, City)` on a file sorted by time holds one day's cities
+* the groups of one value that do not fit the memory budget go through the scratch: the stream stops
+  at the last group it delivered, and the blocking pass answers the rest, in the same order (see
+  [memory](#95-memory))
 * `orderby g.Key` ascending, and on a composite key an order that starts with that component, sorts
   nothing
 * `Take(n)` stops the read once `n` groups have gone out, so `group r by

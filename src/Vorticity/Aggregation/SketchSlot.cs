@@ -247,6 +247,9 @@ internal abstract class SketchSlot<TSketch, TResult> : AggregateSlot<TResult>
         (_groups + (long)more > _sketches.Length ? (long)Scratch.Capacity(_groups + more, _sketches.Length) * IntPtr.Size : 0)
         + (more * ValueBytes);
 
+    /// <summary>Merging another lane's sketches grows those of the groups both hold too: by what the other's hold at most.</summary>
+    internal override long GrowthFor(AggregateSlot from, int groups) => GrowthFor(groups) + ((SketchSlot<TSketch, TResult>)from)._bytes;
+
     internal override bool SpillsStates => true;
 
     internal override bool HoldsSketches => true;
