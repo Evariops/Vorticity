@@ -435,8 +435,9 @@ internal sealed class LaneRetirement
                 // A shared table the budget cannot double fills tighter first: it holds every key past its
                 // growth point, where a spill would write it whole. What the merge grows it by is reserved
                 // before it starts, not only checked: the other lanes go on folding meanwhile.
-                if (lane.Memory is not null && !retired.ReserveAhead(retired.GrowthFor(lane, grows))
-                    && !(retired.Keys!.Squeeze(grows) && retired.ReserveAhead(retired.GrowthFor(lane, grows))))
+                if (lane.Memory is not null && !await retired.ReserveAheadAsync(retired.GrowthFor(lane, grows), lane.Step, cancellationToken).ConfigureAwait(false)
+                    && !(retired.Keys!.Squeeze(grows)
+                        && await retired.ReserveAheadAsync(retired.GrowthFor(lane, grows), lane.Step, cancellationToken).ConfigureAwait(false)))
                 {
                     if (retired.Keys!.Count <= count)
                     {

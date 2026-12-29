@@ -279,7 +279,7 @@ public sealed partial class QueryMemoryTests
     }
 
     [Fact]
-    public void AMergeKeepsTheRoomItReservedUntilItEnds()
+    public async Task AMergeKeepsTheRoomItReservedUntilItEnds()
     {
         // The table the retired lanes share reserves what a merge grows it by before the merge starts:
         // the merge's arrays come out of it, and what its tables give back meanwhile stays with it, so
@@ -291,9 +291,9 @@ public sealed partial class QueryMemoryTests
         using (QueryMemory memory = new QueryMemory(budget))
         {
             TableArrays shared = new TableArrays(memory);
-            Assert.False(shared.ReserveAhead(9 * MiB));
+            Assert.False(await shared.ReserveAheadAsync(9 * MiB, null, Ct));
             Assert.Equal(0, memory.Held);
-            Assert.True(shared.ReserveAhead(6 * MiB));
+            Assert.True(await shared.ReserveAheadAsync(6 * MiB, null, Ct));
 
             // A table of the merge doubles: its new block from the reservation, its old one back to it.
             Block<long> table = shared.Rent<long>(64 * 1024, zeroed: false);
@@ -309,13 +309,39 @@ public sealed partial class QueryMemoryTests
             memory.Shrink(3 * MiB);
 
             // The merge over, what it did not use is given back, and what its table holds stays.
-            Assert.True(shared.ReserveAhead(2 * MiB));
+            Assert.True(await shared.ReserveAheadAsync(2 * MiB, null, Ct));
             shared.GiveBackAhead();
             Assert.Equal(3 * MiB, memory.Held);
             Assert.Equal(0, shared.TakeAhead(1));
             Assert.True(memory.TryGrow(3 * MiB));
             memory.Shrink(5 * MiB);
             shared.LetGo();
+        }
+
+        Assert.Equal(0, budget.ReservedBytes);
+        Assert.Equal(6 * MiB, budget.PeakBytes);
+    }
+
+    /// <summary>A merge waits for the room another lane folds a batch by, until that batch is done, and is told no at once where the budget has none.</summary>
+    [Fact]
+    public async Task AMergeWaitsForTheRoomALaneFoldsBy()
+    {
+        const long MiB = 1 << 20;
+        QueryMemoryBudget budget = new QueryMemoryBudget(8 * MiB);
+        using (QueryMemory memory = new QueryMemory(budget))
+        {
+            using MemoryStep folding = memory.Step();
+            using MemoryStep merging = memory.Step();
+            TableArrays shared = new TableArrays(memory);
+            Assert.True(folding.Sees(4 * MiB));
+            Assert.False(await shared.ReserveAheadAsync(9 * MiB, merging, Ct));
+            Task<bool> reserving = shared.ReserveAheadAsync(6 * MiB, merging, Ct).AsTask();
+            Assert.False(reserving.IsCompleted, "the merge took the room a lane folds by");
+            Assert.Equal(0, memory.Held);
+            folding.GiveBackAhead();
+            Assert.True(await reserving.WaitAsync(Eventually.Patience, Ct));
+            Assert.Equal(6 * MiB, memory.Held);
+            shared.GiveBackAhead();
         }
 
         Assert.Equal(0, budget.ReservedBytes);
