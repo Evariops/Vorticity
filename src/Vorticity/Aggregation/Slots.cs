@@ -667,33 +667,31 @@ internal static class PairedParts
 
     /// <summary>
     /// Runs <paramref name="work"/> on parts 0 to <paramref name="count"/> − 1 side by side, each once its query's turn came to
-    /// take the bytes <paramref name="bytesOf"/> tells it takes, given back once it is done: a merge that holds every lane's
-    /// pairs waits between two parts, and is refused in the middle of none.
+    /// hold the bytes <paramref name="bytesOf"/> tells, or a first few without it, which the account it is given draws its
+    /// blocks from: a merge that holds every lane's pairs waits between two parts, and is refused in the middle of none, each
+    /// counted to its end whatever its tables take.
     /// </summary>
-    internal static Task InTurnAsync(int count, Func<int, long> bytesOf, Action<int> work, Execution.Spread degree, QueryMemory? memory, CancellationToken cancellationToken) =>
+    /// <remarks>
+    /// A part goes on in its query's count until it is done, so that where nothing makes room for the parts they go past the
+    /// budget one after another. Its turn over once it held its bytes, and those counted beside its tables, four parts went a
+    /// mebibyte past a budget of four each.
+    /// </remarks>
+    internal static Task InTurnAsync(
+        int count, Func<int, long>? bytesOf, Action<int, TableArrays> work, Execution.Spread degree, QueryMemory? memory, CancellationToken cancellationToken) =>
         memory is null
-            ? SideBySide.RunAsync(count, work, degree, cancellationToken)
+            ? SideBySide.RunAsync(count, part => work(part, TableArrays.Uncounted), degree, cancellationToken)
             : SideBySide.RunAsync(
                 count,
                 async (part, stop) =>
                 {
-                    long bytes = bytesOf(part);
-                    if (bytes == 0)
+                    using MemoryStep step = memory.Step();
+                    long bytes = bytesOf?.Invoke(part) ?? Math.Min(QueryMemory.Chunk, memory.BatchBytes);
+                    if (bytes > 0)
                     {
-                        work(part);
-                        return;
+                        _ = await step.HoldAsync(bytes, stop).ConfigureAwait(false);
                     }
 
-                    await memory.TakeInTurnAsync(bytes, stop).ConfigureAwait(false);
-                    memory.Measure(bytes);
-                    try
-                    {
-                        work(part);
-                    }
-                    finally
-                    {
-                        memory.LetGo(bytes);
-                    }
+                    work(part, TableArrays.OfPart(memory, step));
                 },
                 degree,
                 cancellationToken);
@@ -827,7 +825,7 @@ internal static class PairedParts
             degree,
             memory,
             cancellationToken).ConfigureAwait(false);
-        // A part begun is counted to its end, whatever its table takes: it begins in its query's turn.
+        // The counts of each part, summed once every part is done.
         TableArrays tables = TableArrays.OfParts(memory);
         tables.Overdraws = true;
         Block<long>[] own = new Block<long>[byGroup ? 0 : parts];
@@ -836,12 +834,12 @@ internal static class PairedParts
             counts.AsSpan(0, groups).Clear();
             await InTurnAsync(
                 parts,
-                static _ => QueryMemory.Chunk,
-                part =>
+                bytesOf: null,
+                (part, account) =>
                 {
                     Block<long> count = byGroup ? counts : own[part] = tables.Rent<long>(groups, zeroed: true);
                     DistinctPairs<TValue> distinct = new DistinctPairs<TValue>(packs: false);
-                    distinct.Govern(tables);
+                    distinct.Govern(account);
                     try
                     {
                         for (int p = 0; p < all.Length; p++)

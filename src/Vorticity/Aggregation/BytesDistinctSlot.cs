@@ -667,16 +667,12 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
                 numbers = Array.ConvertAll(all, static lane => GC.AllocateUninitializedArray<int>(lane._values.Count));
             }
 
-            // The parts' tables grow under one account of the query's memory, each begun in the query's turn, and counted to its
-            // end whatever it takes.
-            TableArrays tables = TableArrays.OfParts(memory);
-            tables.Overdraws = true;
             await PairedParts.InTurnAsync(
                 parts,
-                static _ => QueryMemory.Chunk,
-                part =>
+                bytesOf: null,
+                (part, account) =>
                 {
-                    ByteKeyTable table = new ByteKeyTable(tables);
+                    ByteKeyTable table = new ByteKeyTable(account);
                     Span<int> known = stackalloc int[Chunk];
                     try
                     {
