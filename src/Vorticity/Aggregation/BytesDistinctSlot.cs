@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Arrays;
@@ -757,6 +759,120 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
         }
 
         return starts;
+    }
+
+    // What a slot of one group wrote to its lane's scratch, the values it held, each time its budget held them no more.
+    private SpillFile? _file;
+    private List<SpillRun>? _runs;
+
+    /// <summary>The values of a slot of one group, which go to the scratch a table at a time.</summary>
+    internal override bool SpillsAlone => _one;
+
+    internal override bool Spilled => _runs is not null;
+
+    internal override long GrowthAhead(int rows) => _values.GrowthFor(rows);
+
+    /// <summary>The slot's values written to the lane's file as a run, each its length and its bytes, then the table let go and a new one started.</summary>
+    internal override async ValueTask SpillAsync(SpillScope scope, SpillBuffer buffer, CancellationToken cancellationToken)
+    {
+        if (_values.Count > 0)
+        {
+            SpillRun run = await SpillRun.WriteAsync(_file ??= scope.NewFile(), _values.Count, Sections, WriteValues, scope.Memory, lanes: 1, cancellationToken).ConfigureAwait(false);
+            (_runs ??= []).Add(run);
+            scope.Ran(run.Bytes);
+        }
+
+        _values.Release();
+        _values = new ByteKeyTable(_account);
+        _codesOf = default;
+    }
+
+    /// <summary>The section of each value, the top byte of its hash.</summary>
+    private void Sections(byte[] sections)
+    {
+        for (int number = 0; number < sections.Length; number++)
+        {
+            sections[number] = (byte)(_values.SeedHashOf(number) >> (64 - SpillRun.SectionBits));
+        }
+    }
+
+    private void WriteValues(int[] placed, int start, int count, SpillBuffer buffer)
+    {
+        foreach (int number in placed.AsSpan(start, count))
+        {
+            buffer.WriteBytes(_values.KeyOf(number));
+        }
+    }
+
+    /// <summary>
+    /// The values every lane's runs hold, made distinct part by part (<see cref="ValueRuns"/>): the lanes' tables written as
+    /// runs too first, which gives their memory to the parts.
+    /// </summary>
+    internal override async Task MergeSpilledAsync(AggregateSlot[] lanes, SpillScope scope, Execution.Spread spread, QueryMemory memory, CancellationToken cancellationToken)
+    {
+        List<SpillRun> runs = [];
+        SpillBuffer page = SpillBuffer.Writing(memory);
+        try
+        {
+            foreach (AggregateSlot slot in lanes)
+            {
+                BytesDistinctSlot lane = (BytesDistinctSlot)slot;
+                await lane.SpillAsync(scope, page, cancellationToken).ConfigureAwait(false);
+                lane._account.GiveBackAhead();
+                runs.AddRange(lane._runs ?? []);
+                lane._runs = null;
+                lane._counts[0] = 0;
+            }
+        }
+        finally
+        {
+            page.Release();
+        }
+
+        long count = await ValueRuns.CountAsync(
+            runs, ByteKeyTable.BytesFor, static (account, _, least, _) => new Read(account, least), spread, memory, cancellationToken).ConfigureAwait(false);
+        _counts[0] = count;
+    }
+
+    /// <summary>The values of a stretch of hashes read back (<see cref="ValueRuns"/>).</summary>
+    private sealed class Read : ReadValues
+    {
+        private readonly ByteKeyTable _values;
+        private readonly ulong _seed = MergeHash.Seed;
+
+        internal Read(TableArrays account, int capacity)
+        {
+            _values = new ByteKeyTable(account);
+            _values.Reserve(capacity, capacity);
+        }
+
+        internal override long Count => _values.Count;
+
+        internal override int Add(ReadOnlySpan<byte> bytes, HashSpan span)
+        {
+            int at = 0;
+            while (bytes.Length - at >= sizeof(int))
+            {
+                int length = MemoryMarshal.Read<int>(bytes[at..]);
+                if (length > bytes.Length - at - sizeof(int))
+                {
+                    break;
+                }
+
+                ReadOnlySpan<byte> value = bytes.Slice(at + sizeof(int), length);
+                ulong hash = MergeHash.Of(value, _seed);
+                if (!span.Partial || span.Holds(hash))
+                {
+                    _ = _values.GetOrAdd(value, hash, out _);
+                }
+
+                at += sizeof(int) + length;
+            }
+
+            return at;
+        }
+
+        internal override void Release() => _values.Release();
     }
 
     /// <summary>The table of values, the pairs, and the counts.</summary>

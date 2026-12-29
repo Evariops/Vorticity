@@ -142,30 +142,34 @@ internal sealed class RunGather : IDisposable
         RunSpan[] spans, long stretches, int parts, long ahead, QueryMemory memory, SpillScope spill, CancellationToken cancellationToken)
     {
         long written = spans.Sum(static span => span.Bytes);
-        long bytes = RunsAhead.BytesOf(memory.Ceiling);
         int fan = (int)Math.Ceiling(Math.Sqrt(spans.Length));
-        if (fan < 2 || bytes / fan == 0)
+        if (fan < 2 || !spill.HasRoomTwice(written))
         {
             return null;
         }
 
+        // It waits its turn for what gathering reads through, a share of the ceiling, then for half as much as long as nothing
+        // else goes on that would make the room: down to what the reads it saves are worth.
         int groups = GroupsOf(spans.Length, fan);
-        long gathering = Math.Max(spans.Length, written / (bytes / fan)) + (written / WriteBytes);
+        long most = RunsAhead.ReadsOf(written, spans.Length, stretches, ahead);
         long after = RunsAhead.ReadsOf(written, groups, (long)groups * parts, ahead);
-        if (2 * (gathering + after) >= RunsAhead.ReadsOf(written, spans.Length, stretches, ahead) || !spill.HasRoomTwice(written))
-        {
-            return null;
-        }
-
-        // The query holds nothing between its pass and its first part: it waits its turn for what gathering reads through.
         MemoryStep step = memory.Step();
         try
         {
-            if (await step.HoldAsync(bytes, cancellationToken).ConfigureAwait(false))
+            for (long bytes = RunsAhead.BytesOf(memory.Ceiling); bytes / fan > 0; bytes /= 2)
             {
-                RunGather gather = new RunGather(spans, fan, step, bytes, memory, spill.NewFile());
-                step = null!;
-                return gather;
+                long gathering = Math.Max(spans.Length, written / (bytes / fan)) + (written / WriteBytes);
+                if (2 * (gathering + after) >= most)
+                {
+                    return null;
+                }
+
+                if (await step.RoomAsync(bytes, cancellationToken).ConfigureAwait(false))
+                {
+                    RunGather gather = new RunGather(spans, fan, step, bytes, memory, spill.NewFile());
+                    step = null!;
+                    return gather;
+                }
             }
 
             return null;

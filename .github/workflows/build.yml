@@ -375,9 +375,9 @@ jobs:
           "$python" tests/skips-check.py "$RUNNER_TEMP/reports" tests/skips-allowed.txt
 
       # Where the time goes, test by test, kept a fortnight: what the next split of the runners is
-      # decided on.
+      # decided on. Of a job cut short by its time too, which is where it is worth the most.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() }}
+        if: ${{ always() }}
         with:
           name: test-times-${{ matrix.key }}
           path: ${{ runner.temp }}/reports

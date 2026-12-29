@@ -1,0 +1,182 @@
+// A budget is a wall: what a question holds stays under it whatever the rows it reads and the groups it makes, and the rest
+// goes to the scratch. The same question over ten times the rows, under the same budget, holds as much at its peak.
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using Xunit;
+
+namespace Vorticity.Tests.Aggregation;
+
+public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClassFixture<MemoryWallTests.Files>
+{
+    private const int Few = 100_000;
+    private const int Many = 10 * Few;
+    private const long Budget = 4L << 20;
+
+    // What goes on without asking: the pages the scratch is read and written by, and on each lane a page of values for a batch
+    // begun.
+    private static long Floor(int lanes) => (512L << 10) + (lanes * (128L << 10));
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private static readonly Dictionary<string, Func<VortexFile, Task<long>>> s_questions = new Dictionary<string, Func<VortexFile, Task<long>>>
+    {
+        ["numbers"] = file => SumAsync(
+            file.Scan<Row>().GroupBy(r => r.Number).Select(g => (g.Key, g.Count(), g.Sum(r => r.Bytes))).As<ByNumber>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.Number, t.Count, t.Bytes)),
+        ["texts"] = file => SumAsync(
+            file.Scan<Row>().GroupBy(r => r.Text).Select(g => (g.Key, g.Count())).As<ByText>().ToRecordsAsync(Ct),
+            static t => (t.Text.Length * 31L) + (t.Text[^1] * t.Count)),
+        ["composite"] = file => SumAsync(
+            file.Scan<Row>().GroupBy(r => (r.Few, r.Text)).Select(g => (g.Key.Few, g.Key.Text, g.Count())).As<ByBoth>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.Few, t.Text.Length, t.Text[^1], t.Count)),
+        ["greatest texts"] = file => SumAsync(
+            file.Scan<Row>().GroupBy(r => r.Number).Select(g => (g.Key, g.Max(r => r.Text))).As<Greatest>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.Number, t.Text.Length, t.Text[^1])),
+        ["distinct count"] = async file => await file.Scan<Row>().CountDistinctAsync(r => r.Number, Ct),
+        ["distinct texts"] = async file => await file.Scan<Row>().CountDistinctAsync(r => r.Text, Ct),
+        ["distinct counts"] = file => SumAsync(
+            file.Scan<Row>().GroupBy(r => r.Few).Select(g => (g.Key, g.CountDistinct(r => r.Number))).As<ByFew>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.Few, t.Count)),
+        ["distinct counts of texts"] = file => SumAsync(
+            file.Scan<Row>().GroupBy(r => r.Few).Select(g => (g.Key, g.CountDistinct(r => r.Text))).As<ByFew>().ToRecordsAsync(Ct),
+            static t => HashCode.Combine(t.Few, t.Count)),
+        ["distinct"] = file => SumAsync(file.Scan<Row>().Select(r => r.Number).Distinct().ToValuesAsync(Ct), static number => number),
+    };
+
+    public static TheoryData<string, int, int> Cases
+    {
+        get
+        {
+            TheoryData<string, int, int> cases = [];
+            foreach (string question in s_questions.Keys)
+            {
+                cases.Add(question, 1, 1);
+                cases.Add(question, 4, 1);
+                cases.Add(question, 4, 4);
+            }
+
+            return cases;
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(Cases))]
+    public async Task TenTimesTheRowsHoldNoMore(string question, int degree, int together)
+    {
+        long few = await PeakAsync(question, degree, together, Budget, files.FewPath);
+        long many = await PeakAsync(question, degree, together, Budget, files.ManyPath);
+        long most = Budget + Floor(degree * together);
+        Assert.True(
+            few <= most && many <= most,
+            $"{question} at {degree}, {together} together: {few >> 10} KiB held at its peak over {Few} rows, {many >> 10} over {Many}, under {Budget >> 10}");
+    }
+
+    /// <summary>A part of the groups weighs several times the budget: it comes back from the scratch in halves, then in halves of those.</summary>
+    [Theory]
+    [InlineData("numbers")]
+    [InlineData("texts")]
+    [InlineData("composite")]
+    [InlineData("greatest texts")]
+    [InlineData("distinct counts")]
+    [InlineData("distinct")]
+    public async Task APartLargerThanTheBudgetIsReadInHalves(string question)
+    {
+        const long Little = 256L << 10;
+        long held = await PeakAsync(question, 1, 1, Little, files.ManyPath);
+        Assert.True(held <= Little + Floor(1), $"{question}: {held >> 10} KiB held at its peak under {Little >> 10}");
+    }
+
+    private static async Task<long> PeakAsync(string question, int degree, int together, long bytes, string path)
+    {
+        Func<VortexFile, Task<long>> ask = s_questions[question];
+        long expected = (await AskAsync(ask, 4, 1, new QueryMemoryBudget(2L << 30), path))[0];
+        QueryMemoryBudget budget = new QueryMemoryBudget(bytes);
+        Assert.All(await AskAsync(ask, degree, together, budget, path), answer => Assert.Equal(expected, answer));
+        Assert.Equal(0, budget.ReservedBytes);
+        return budget.PeakBytes;
+    }
+
+    private static async Task<long[]> AskAsync(Func<VortexFile, Task<long>> ask, int degree, int together, QueryMemoryBudget budget, string path)
+    {
+        await using VortexSession session = VortexSession.Create(options =>
+        {
+            options.MaxDegreeOfParallelism = degree;
+            options.MemoryBudget = budget;
+        });
+        await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+        return await Task.WhenAll(Enumerable.Range(0, together).Select(_ => Task.Run(() => ask(file), Ct)));
+    }
+
+    private static async Task<long> SumAsync<T>(IAsyncEnumerable<T> rows, Func<T, long> value)
+    {
+        long sum = 0;
+        await foreach (T row in rows)
+        {
+            sum += value(row);
+        }
+
+        return sum;
+    }
+
+    /// <summary>The same rows, some and ten times as many, written once: nearly each its own number and its own text.</summary>
+    public sealed class Files : IAsyncLifetime
+    {
+        private readonly string _directory = TestScratch.Create("vorticity-wall-");
+
+        internal string FewPath => Path.Combine(_directory, "few.vortex");
+
+        internal string ManyPath => Path.Combine(_directory, "many.vortex");
+
+        public async ValueTask InitializeAsync()
+        {
+            await WriteAsync(FewPath, Few);
+            await WriteAsync(ManyPath, Many);
+        }
+
+        private static async Task WriteAsync(string path, int count)
+        {
+            Random random = new Random(7);
+            await using VortexFileWriter writer = VortexSession.Default.CreateWriter<Row>(path, new VortexWriteOptions { BlockRows = 4_096, ChunkTargetBytes = 128 << 10 });
+            Row[] rows = new Row[50_000];
+            for (int at = 0; at < count; at += rows.Length)
+            {
+                for (int i = 0; i < rows.Length; i++)
+                {
+                    rows[i] = new Row(random.NextInt64(1L << 40), $"/items/{random.NextInt64(1L << 40):x}", random.Next(100), random.Next(100_000));
+                }
+
+                await writer.WriteAsync<Row>(rows, Ct);
+            }
+
+            await writer.CompleteAsync(Ct);
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            Refusals.DeleteDirectory(_directory);
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    [VortexRecord]
+    public partial record struct Row(long Number, string Text, int Few, int Bytes);
+
+    [VortexRecord]
+    public partial record struct ByNumber(long Number, long Count, long Bytes);
+
+    [VortexRecord]
+    public partial record struct ByText(string Text, long Count);
+
+    [VortexRecord]
+    public partial record struct ByBoth(int Few, string Text, long Count);
+
+    [VortexRecord]
+    public partial record struct Greatest(long Number, string Text);
+
+    [VortexRecord]
+    public partial record struct ByFew(int Few, long Count);
+}

@@ -116,14 +116,19 @@ internal sealed class CoreParts : ResultParts
             _core.LetHeld();
         }
 
-        if (_spilled is null || _next == _spilled.Length)
+        while (_spilled is not null && _next < _spilled.Length)
         {
-            return null;
+            // A share of the part, when the budget does not hold it whole: its runs stay with it until the last.
+            CorePart spilled = _spilled[_next];
+            await _core.MaterializeAsync(spilled, cancellationToken).ConfigureAwait(false);
+            _next += spilled.Runs is null ? 1 : 0;
+            if (spilled.Tables.Count > 0)
+            {
+                return Delivered(await _core.BuildAsync(spilled, Builder, cancellationToken).ConfigureAwait(false));
+            }
         }
 
-        CorePart spilled = _spilled[_next++];
-        await _core.MaterializeAsync(spilled, cancellationToken).ConfigureAwait(false);
-        return Delivered(await _core.BuildAsync(spilled, Builder, cancellationToken).ConfigureAwait(false));
+        return null;
     }
 
     /// <summary>
@@ -141,8 +146,11 @@ internal sealed class CoreParts : ResultParts
 
         foreach (CorePart spilled in _spilled ?? [])
         {
-            await _core.MaterializeAsync(spilled, cancellationToken).ConfigureAwait(false);
-            _core.Let(spilled);
+            while (spilled.Runs is not null)
+            {
+                await _core.MaterializeAsync(spilled, cancellationToken).ConfigureAwait(false);
+                _core.Let(spilled);
+            }
         }
 
         _spilled = [];

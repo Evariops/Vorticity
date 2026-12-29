@@ -34,11 +34,26 @@ internal abstract class PartSource
 {
     private int _taken = -1;
 
-    /// <summary>The parts the merge cuts its groups into.</summary>
+    /// <summary>The parts the merge cuts its groups into: more of them once one was cut again, before that one is merged.</summary>
     internal abstract int Parts { get; }
 
-    /// <summary>The next part no one took; <see cref="Parts"/> past the last.</summary>
-    internal int Take() => Math.Min(Interlocked.Increment(ref _taken), Parts);
+    /// <summary>The next part no one took; false when none is left for now.</summary>
+    internal bool TryTake(out int part)
+    {
+        part = Volatile.Read(ref _taken) + 1;
+        while (part < Parts)
+        {
+            int taken = Interlocked.CompareExchange(ref _taken, part, part - 1);
+            if (taken == part - 1)
+            {
+                return true;
+            }
+
+            part = taken + 1;
+        }
+
+        return false;
+    }
 
     /// <summary>
     /// The part <paramref name="part"/> merged: its keys and slots, and what it reserved and measured of
@@ -521,8 +536,7 @@ internal sealed class MergedParts : ResultParts
                 return ready.Result;
             }
 
-            int part = _merge.Take();
-            if (part < _merge.Parts)
+            if (_merge.TryTake(out int part))
             {
                 _handed = await BuildAsync(part, cancellationToken).ConfigureAwait(false);
                 return _handed.Result;
@@ -588,8 +602,7 @@ internal sealed class MergedParts : ResultParts
     /// <summary>The parts a worker takes, merged and built, each published once built: the next waits for the reader past a part each ahead.</summary>
     private async Task PublishAsync(ChannelWriter<Built> writer, CancellationToken cancellationToken)
     {
-        int part;
-        while ((part = _merge.Take()) < _merge.Parts)
+        while (_merge.TryTake(out int part))
         {
             Built built = await BuildAsync(part, cancellationToken).ConfigureAwait(false);
             try

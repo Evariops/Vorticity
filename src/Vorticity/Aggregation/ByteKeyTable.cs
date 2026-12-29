@@ -110,6 +110,10 @@ internal sealed class ByteKeyTable
         return past <= 0 ? bytes : bytes + (((past + PageBytes - 1) >> PageBits) << PageBits);
     }
 
+    /// <summary>The bytes a table of <paramref name="keys"/> keys holds, of <paramref name="bytes"/> bytes with their lengths: its slots, half full, its places and hashes, and its pages.</summary>
+    internal static long BytesFor(long keys, long bytes) =>
+        bytes + (keys * (sizeof(int) + sizeof(uint) + sizeof(ulong))) + ((long)BitOperations.RoundUpToPowerOf2((ulong)Math.Max(32, 2 * keys)) * Unsafe.SizeOf<Slot>());
+
     /// <summary>
     /// Room for <paramref name="keys"/> keys at once: the slots, which place every key again as they double, and where
     /// <paramref name="held"/> of them lie, which are copied in their order. Their bytes take their pages as they come.
