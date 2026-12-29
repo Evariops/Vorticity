@@ -154,17 +154,18 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
     /// process's to let go of, and no part of what the question holds.
     /// </summary>
     [Theory]
-    [InlineData("numbers", 1)]
-    [InlineData("numbers", 4)]
-    [InlineData("as they stream", 1)]
-    [InlineData("as they stream", 4)]
-    [InlineData("first rows", 4)]
-    [InlineData("first rows as they stream", 1)]
-    [InlineData("texts of the greatest", 4)]
-    public async Task AFileReadByCopyHoldsNoMore(string question, int degree)
+    [InlineData("numbers", 1, 1)]
+    [InlineData("numbers", 4, 1)]
+    [InlineData("as they stream", 1, 1)]
+    [InlineData("as they stream", 4, 1)]
+    [InlineData("first rows", 4, 1)]
+    [InlineData("first rows as they stream", 1, 1)]
+    [InlineData("texts of the greatest", 4, 1)]
+    [InlineData("texts of the greatest", 4, 4)]
+    public async Task AFileReadByCopyHoldsNoMore(string question, int degree, int together)
     {
-        long held = await PeakAsync(question, degree, 1, Budget, files.ManyPath, maps: false);
-        Assert.True(held <= Budget + Floor(degree), $"{question} at {degree}: {held >> 10} KiB held at its peak under {Budget >> 10}");
+        long held = await PeakAsync(question, degree, together, Budget, files.ManyPath, maps: false);
+        Assert.True(held <= Budget + Floor(degree * together), $"{question} at {degree}, {together} together: {held >> 10} KiB held at its peak under {Budget >> 10}");
     }
 
     /// <summary>
