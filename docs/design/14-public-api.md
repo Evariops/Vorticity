@@ -75,7 +75,8 @@ implement its interface by hand without referencing the generator.
 
 `VortexSession.Default` is immutable and is what `VortexFile.OpenAsync(path)` uses. A session is
 thread-safe and meant to be shared by every request of a process, and its options are frozen when it
-is created. It opens files from a path or from any `ISegmentSource`, creates writers over a path or a
+is created. Its number of cores alone may change as it works, through
+`VortexSession.MaxDegreeOfParallelism`. It opens files from a path or from any `ISegmentSource`, creates writers over a path or a
 `PipeWriter`, and appends. How a path is read is described in [I/O](03-architecture.md#35-io).
 
 ## 3. Schema and types

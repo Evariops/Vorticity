@@ -48,7 +48,8 @@ A `VortexSession` holds what would otherwise be process-wide state, so a host de
 
 The options are set inside `Create` and frozen when it returns. Setting one afterwards throws
 `InvalidOperationException: The session is created; its options are frozen. Set them inside
-VortexSession.Create.` `VortexFile.OpenAsync(path)` uses `VortexSession.Default`, which is
+VortexSession.Create.` The number of cores alone may change later, on the session itself
+([below](#parallelism)). `VortexFile.OpenAsync(path)` uses `VortexSession.Default`, which is
 immutable: the shared pool, no cache, 128 reads in flight, the cores the process has, and 64 closed
 files kept mapped.
 
@@ -174,6 +175,18 @@ the ones the process is bound to: what `Environment.ProcessorCount` says.
 
 The sessions given no number share the same cores, so that two of them take the machine once and not
 twice. A session given a number has as many of its own: one at 4 beside one at 8 may compute on twelve.
+
+The number may change while the session works, to leave the host its cores by day and take them back by
+night:
+
+```csharp
+session.MaxDegreeOfParallelism = 8;   // 0 is the cores the process has
+```
+
+The questions, the writers and the jobs that run follow it. More cores go at once to what waits for one.
+Fewer, and what computes on those past the number stops between two batches and waits its turn. A
+question divides its work by the number there is as it starts: one that runs alone takes the cores added
+at its next execution. `VortexSession.Default` refuses a number, since the whole process shares it.
 
 A single scan can ask for its own degree:
 

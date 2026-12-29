@@ -52,7 +52,7 @@ internal sealed class LaneBudget
     internal LaneBudget(int lanes)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(lanes);
-        Lanes = lanes;
+        _read.Lanes = lanes;
     }
 
     /// <summary>
@@ -62,8 +62,30 @@ internal sealed class LaneBudget
     /// </summary>
     internal static LaneBudget Process { get; set; } = new LaneBudget(Environment.ProcessorCount);
 
-    /// <summary>The lanes there are.</summary>
-    internal int Lanes { get; }
+    /// <summary>The lanes there are, which <see cref="Resize"/> changes.</summary>
+    internal int Lanes => Volatile.Read(ref _read.Lanes);
+
+    /// <summary>
+    /// Makes the lanes <paramref name="lanes"/> from now on, whatever is held: more go to the works that wait for one at
+    /// once; fewer, and those held past them are given back as their flows wait, end or stand aside
+    /// (<see cref="HeldLane.MustStandAside"/>), none taken anew until then.
+    /// </summary>
+    internal void Resize(int lanes)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(lanes);
+
+        // A full fence before the waiters are read: one that queues reads the lanes after it counted itself.
+        Interlocked.Exchange(ref _read.Lanes, lanes);
+        if (Volatile.Read(ref _read.Waiting) > 0)
+        {
+            WakeWaiters();
+        }
+
+        for (int free = lanes - Held; free > 0 && Volatile.Read(ref _read.Wanting) > 0; free--)
+        {
+            CallWanting();
+        }
+    }
 
     /// <summary>The degree of a piece of work whose options ask for <paramref name="asked"/>, where 0 takes the lanes there are.</summary>
     internal int DegreeOf(int asked) => asked > 0 ? asked : Lanes;
@@ -512,6 +534,9 @@ internal sealed class LaneBudget
         internal int Peak;
 
         [FieldOffset(76)]
+        internal int Lanes;
+
+        [FieldOffset(80)]
         internal bool TimesHolds;
     }
 

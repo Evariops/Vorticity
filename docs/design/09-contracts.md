@@ -33,6 +33,11 @@ and not a number each scan takes for itself:
   is bound to (`Environment.ProcessorCount`). `VortexSession.Default` has them too.
 - Every session left unset shares one budget, the process's, so that two of them take the machine once
   and not twice. A session given a number has as many lanes of its own, beside the others'.
+- `VortexSession.MaxDegreeOfParallelism` changes the budget of a session while it works. More lanes go
+  at once to the flows that wait for one; fewer, and the flows on those past the number stand aside at
+  their next safe point, and queue. A question keeps the number of pieces it was cut into as it
+  started. A session that goes from the process's lanes to its own, or back, does so for what starts
+  from then on.
 - The degree is where every scan and every writer of the session starts, which suits a host that
   decides its cores at start-up rather than at a hundred call sites.
 - A ratio against another reader only means something at equal threading: the benches ask for one lane,

@@ -2928,6 +2928,7 @@ Vorticity:     method VortexSession Create(Action<VortexSessionOptions>)
 Vorticity:     method void ReleaseMappedFiles()
 Vorticity:     property VortexSession Default { get; }
 Vorticity:     property VortexSessionOptions Options { get; }
+Vorticity:     property int MaxDegreeOfParallelism { get; set; }
 Vorticity: sealed class Vorticity.VortexSessionOptions
 Vorticity:     property ObjectStoreRegistry ObjectStores { get; }
 Vorticity:     property QueryMemoryBudget JobMemoryBudget { get; set; }
