@@ -40,26 +40,40 @@ public sealed class MachineMemoryTests
         Assert.Null(VortexMemory.Weigh(0, 2 * Gib, null));
     }
 
-    /// <summary>Memory the library knows nothing of, as another program's, leaves its work that much less at the next reading.</summary>
+    /// <summary>
+    /// Memory the library knows nothing of, as another program's, leaves its work that much less at the next reading. Another
+    /// program that ends between two readings gives back more than the test takes: it takes it several times, and one is enough.
+    /// </summary>
     [Fact]
-    public unsafe void MemoryTakenBesideTheLibraryIsTheRests()
+    public void MemoryTakenBesideTheLibraryIsTheRests()
     {
         MachineMemory? machine = MachineMemory.Read();
         Assert.SkipWhen(machine is null, "The system does not tell what its memory has left.");
         Assert.InRange(machine.Available, 1, machine.Total);
 
         const int Taken = 256 << 20;
+        const int Times = 5;
+        long most = long.MinValue;
+        for (int i = 0; i < Times && most < Taken / 2; i++)
+        {
+            most = Math.Max(most, CountedMoreOnceTaken(Taken));
+        }
+
+        Assert.True(most >= Taken / 2, $"{most >> 20} MiB more counted at the most for {Taken >> 20} MiB taken, {Times} times");
+    }
+
+    private static unsafe long CountedMoreOnceTaken(int bytes)
+    {
         QueryMemoryBudget process = QueryMemoryBudget.Process;
         process.ReadMemory();
         long before = process.RestParts.Container;
-        byte* taken = (byte*)NativeMemory.Alloc(Taken);
+        byte* taken = (byte*)NativeMemory.Alloc((nuint)bytes);
         try
         {
             // Written, and with what no system compresses, for its pages to be the machine's.
-            new Random(1).NextBytes(new Span<byte>(taken, Taken));
+            new Random(1).NextBytes(new Span<byte>(taken, bytes));
             process.ReadMemory();
-            long after = process.RestParts.Container;
-            Assert.True(after - before >= Taken / 2, $"{(after - before) >> 20} MiB more counted for {Taken >> 20} MiB taken, {before >> 20} MiB before");
+            return process.RestParts.Container - before;
         }
         finally
         {
