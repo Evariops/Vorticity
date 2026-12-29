@@ -320,8 +320,25 @@ internal sealed class AggregationPlan
     /// </summary>
     internal static long AloneReadAheadBytes => Sse.IsSupported ? 1L << 20 : GroupCore.AloneCacheBytes;
 
+    private long _peakGroups;
+
     /// <summary>The most groups the plan's last run held at once (<see cref="AggregationQuery.PeakGroups"/>).</summary>
-    internal long PeakGroups { get; set; }
+    internal long PeakGroups => Volatile.Read(ref _peakGroups);
+
+    /// <summary>A run begins: it has held no group yet.</summary>
+    internal void HoldsNoGroup() => Volatile.Write(ref _peakGroups, 0);
+
+    /// <summary>
+    /// The run held <paramref name="groups"/> at once, said by whichever part of it counted them: those that build its result
+    /// ahead of its reader may be done before the pass that started them says its own.
+    /// </summary>
+    internal void Held(long groups)
+    {
+        long peak;
+        while (groups > (peak = Volatile.Read(ref _peakGroups)) && Interlocked.CompareExchange(ref _peakGroups, groups, peak) != peak)
+        {
+        }
+    }
 
     /// <summary>
     /// Whether a blocking group by holds its groups once, in the parts of <see cref="GroupCore"/>,
@@ -4630,6 +4647,7 @@ internal abstract class AggregationHost
         Begin();
         try
         {
+            query.Plan.HoldsNoGroup();
             ScanSpec spec = await AlignedSpecAsync(query.Plan, query.RowFilter, cancellationToken, query.Operators).ConfigureAwait(false);
 
             // The first groups of an order on the key, or of any order where the key is sorted: each lane keeps the best
@@ -4650,7 +4668,7 @@ internal abstract class AggregationHost
                 outcome = await AggregationEngine.RunAsync(Source, spec, Counters, query.Plan, cancellationToken, top, parted, builder, query.Exports).ConfigureAwait(false);
             }
 
-            query.PeakGroups = Math.Max(top?.Peak ?? 0, outcome.Keys?.Count ?? 1);
+            query.Plan.Held(Math.Max(top?.Peak ?? 0, outcome.Keys?.Count ?? 1));
             if (outcome.Parts is not null && query.GathersParts)
             {
                 // Groups spilled under an order or a window: the reader takes the rows of every part through them, each part

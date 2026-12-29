@@ -117,11 +117,7 @@ internal sealed class AggregationQuery : ResultQuery
     /// batch's closed ones of a streaming one. Kept with the plan, which the query a record's columns
     /// read it through (<c>As</c>) shares.
     /// </summary>
-    internal long PeakGroups
-    {
-        get => Plan.PeakGroups;
-        set => Plan.PeakGroups = value;
-    }
+    internal long PeakGroups => Plan.PeakGroups;
 
     /// <summary>What follows the group by before its <c>Select</c>, in the order written.</summary>
     internal GroupOperator[] Operators { get; }

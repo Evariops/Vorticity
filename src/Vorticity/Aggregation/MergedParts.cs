@@ -647,7 +647,7 @@ internal sealed class MergedParts : ResultParts
             }
 
             LetLanesGo();
-            _plan.PeakGroups = Math.Max(_plan.PeakGroups, Interlocked.Read(ref _groups));
+            _plan.Held(Interlocked.Read(ref _groups));
         }
 
         Built built = new Built(reserved, measured);

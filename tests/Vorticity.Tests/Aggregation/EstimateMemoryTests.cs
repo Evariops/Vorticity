@@ -1,7 +1,9 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Vorticity.Aggregating;
 using Xunit;
 
 namespace Vorticity.Tests.Aggregation;
@@ -82,6 +84,77 @@ public sealed partial class EstimateMemoryTests
 
             Assert.True(roomy.PeakBytes > 4L << 20, $"{roomy.PeakBytes:N0} bytes held at most");
             Assert.Equal(0, roomy.ReservedBytes);
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
+    /// <summary>
+    /// An estimate's ranges give their states a batch at a time, and another question that lacks room has the rest of them
+    /// written to the scratch while the estimate folds the batch in hand: read back, a column of one value, each user's one
+    /// row, comes as a constant, and the estimate answers as it would have.
+    /// </summary>
+    [Fact]
+    public async Task AnEstimateFoldsTheStatesItReadsBackFromTheScratch()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string path = Path.Combine(Path.GetTempPath(), $"vorticity-estimate-{Guid.NewGuid():N}.vortex");
+        Hit[] hits = new Hit[200_000];
+        for (int i = 0; i < hits.Length; i++)
+        {
+            hits[i] = new Hit((long)((ulong)i * 0x9E3779B97F4A7C15UL >> 1), i % 1_000);
+        }
+
+        await using (VortexFileWriter writer = VortexSession.Default.CreateWriter<Hit>(path))
+        {
+            await writer.WriteAsync<Hit>(hits, ct);
+            await writer.CompleteAsync(ct);
+        }
+
+        try
+        {
+            QueryMemoryBudget budget = new QueryMemoryBudget(128L << 20);
+            await using VortexSession session = VortexSession.Create(options =>
+            {
+                options.MaxDegreeOfParallelism = 2;
+                options.MemoryBudget = budget;
+            });
+            await using VortexFile file = await session.OpenAsync(path, cancellationToken: ct);
+            using CancellationTokenSource done = CancellationTokenSource.CreateLinkedTokenSource(ct);
+
+            // Another question asks for more than there will ever be room for, again and again: what the estimate has not read
+            // is in its way.
+            using QueryMemory other = new QueryMemory(budget);
+            Assert.True(other.TryGrow(2L << 20));
+            Task pressing = Task.Run(
+                async () =>
+                {
+                    using MemoryStep step = other.Step();
+                    while (!done.IsCancellationRequested)
+                    {
+                        Assert.Null(await budget.TurnAsync(127L << 20, step, gives: false, ct));
+                        await Task.Yield();
+                    }
+                },
+                ct);
+            EstimateOptions whole = new EstimateOptions { ExactUnder = TimeSpan.MaxValue };
+            (long users, long rows, long bytes) = (0, 0, 0);
+            Scan<Hit> scan = file.Scan<Hit>().With(new ScanOptions { BatchRows = 1_024 });
+            await foreach (AggregationEstimate tier in scan.GroupBy(h => h.User).Select(g => (g.Key, g.Count(), g.Sum(h => h.Bytes))).EstimateAsync(whole, ct))
+            {
+                Assert.True(tier.IsExact);
+                await foreach (UserBytes user in tier.As<UserBytes>().ToRecordsAsync(ct))
+                {
+                    (users, rows, bytes) = (users + 1, rows + user.Rows, bytes + user.Bytes);
+                }
+            }
+
+            await done.CancelAsync();
+            await pressing;
+            Assert.Equal((hits.Length, hits.Length, hits.Sum(static h => h.Bytes)), (users, rows, bytes));
+            Assert.Equal(other.Held, budget.ReservedBytes);
         }
         finally
         {
