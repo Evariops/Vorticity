@@ -39,7 +39,7 @@ public sealed partial class AllocationContractTests
             await TypedAsync(file, Sequential);
         }
 
-        (long batches, long allocated) = await TypedAsync(file, Sequential);
+        (long batches, long allocated) = await LeastAsync(() => TypedAsync(file, Sequential));
         Assert.True(batches > 8, $"the file gave {batches} batches, too few to say anything per batch");
         Assert.True(
             allocated == 0,
@@ -62,7 +62,7 @@ public sealed partial class AllocationContractTests
             await InstantsAsync(file, into);
         }
 
-        (long batches, long allocated) = await InstantsAsync(file, into);
+        (long batches, long allocated) = await LeastAsync(() => InstantsAsync(file, into));
         Assert.True(batches > 8, $"the file gave {batches} batches, too few to say anything per batch");
         Assert.True(
             allocated == 0,
@@ -200,7 +200,7 @@ public sealed partial class AllocationContractTests
             await TypedAsync(file, Sequential);
         }
 
-        (long batches, long allocated) = await TypedAsync(file, Sequential);
+        (long batches, long allocated) = await LeastAsync(() => TypedAsync(file, Sequential));
         Assert.True(batches > 8, $"the file gave {batches} batches, too few to say anything per batch");
         Assert.True(
             allocated == 0,
@@ -231,7 +231,7 @@ public sealed partial class AllocationContractTests
             await TypedAsync(scan());
         }
 
-        (long batches, long allocated) = await TypedAsync(scan());
+        (long batches, long allocated) = await LeastAsync(() => TypedAsync(scan()));
         Assert.True(batches > 8, $"the filter left {batches} batches, too few to say anything per batch");
         Assert.True(
             allocated == 0,
@@ -249,7 +249,7 @@ public sealed partial class AllocationContractTests
             await ToolAsync(file);
         }
 
-        (long batches, long allocated) = await ToolAsync(file);
+        (long batches, long allocated) = await LeastAsync(() => ToolAsync(file));
         Assert.True(batches > 8, $"the file gave {batches} batches, too few to say anything per batch");
         Assert.True(
             allocated == 0,
@@ -442,6 +442,22 @@ public sealed partial class AllocationContractTests
         Assert.True(
             allocated < 85_000,
             string.Create(CultureInfo.InvariantCulture, $"{Runs} scans allocated {allocated} B after their first batches, room for an object on the large object heap"));
+    }
+
+    /// <summary>
+    /// The pass that allocated the least of <see cref="Runs"/>: what a scan allocates for its batches it allocates at each one,
+    /// where the runtime's own work on the measuring thread, a method it compiles again, comes once.
+    /// </summary>
+    private static async Task<(long Batches, long Allocated)> LeastAsync(Func<Task<(long Batches, long Allocated)>> pass)
+    {
+        (long Batches, long Allocated) least = await pass();
+        for (int run = 1; run < Runs && least.Allocated > 0; run++)
+        {
+            (long Batches, long Allocated) next = await pass();
+            least = next.Allocated < least.Allocated ? next : least;
+        }
+
+        return least;
     }
 
     /// <summary>A typed scan of the whole file under <paramref name="options"/>.</summary>
