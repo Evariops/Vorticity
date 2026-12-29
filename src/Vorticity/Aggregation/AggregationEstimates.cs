@@ -287,7 +287,7 @@ internal sealed class EstimateRun
             {
                 if (groups.Current.RowCount > 0)
                 {
-                    _sample.Process(RecordBatch.OfPartial(groups.Current.Arena, groups.Current.RootIndex, 0));
+                    _sample.Process(PartialsSource.Canonical(groups.Current, 0));
                 }
             }
         }
@@ -396,7 +396,9 @@ internal sealed class EstimateRun
             return;
         }
 
-        _sample.Process(RecordBatch.OfPartial(batch.Arena, batch.RootIndex, 0));
+        // The batch may come from the scratch, where another question had it set aside: a column of one value is a constant then.
+        batch = PartialsSource.Canonical(batch, 0);
+        _sample.Process(batch);
         if (_exact)
         {
             return;
