@@ -607,6 +607,13 @@ internal sealed class TableArrays
         }
     }
 
+    /// <summary>
+    /// Whether there is room for <paramref name="bytes"/> more, that a table is faster with and does without: held ahead for its
+    /// next blocks where a lane folds, and never waited for nor taken past the budget.
+    /// </summary>
+    internal bool HasToSpare(long bytes) =>
+        _memory is not { } memory || _forgotten || (_lane && _credit >= bytes) || (Step is { } step ? step.Holds(bytes) : memory.HasRoom(bytes));
+
     /// <summary>What the small blocks of an account are counted by, together: 64 KiB of them.</summary>
     private const long SmallStep = 16 * LeastCounted;
 

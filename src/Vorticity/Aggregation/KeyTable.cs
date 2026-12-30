@@ -66,6 +66,9 @@ internal struct KeyTable<TValue>
     private int _count;
     private int _growAt;
 
+    // The keys from which its chains may have the table double again, once refused the room (Eases); 0 for any.
+    private int _easesFrom;
+
     // Whether the table was cleared to keep some groups, a stream's or a cache's: it then fills to six tenths (Clear).
     private bool _carried;
     private readonly TableArrays? _account;
@@ -363,6 +366,7 @@ internal struct KeyTable<TValue>
         _chains.Clear();
         _overflowed = 0;
         _count = 0;
+        _easesFrom = 0;
 
         // A table cleared to keep some groups, a stream's from batch to batch or a cache's, fills to six tenths
         // from then on: a quarter full, a stream of sorted names grew its table once more after its first
@@ -439,7 +443,7 @@ internal struct KeyTable<TValue>
 
         // A new key past a full line: the table grows if it is full, or if its chains hold one key in
         // eight while it is past three tenths full, or takes a seed if the chain is long.
-        if (_count >= _growAt || (8L * _overflowed > _count && 10L * _count > 3L * slots.Length))
+        if (_count >= _growAt || (8L * _overflowed > _count && 10L * _count > 3L * slots.Length && Eases()))
         {
             Resize(PrimeAtLeast(GroupKeys.Doubled(slots.Length)));
             return Search(key, next);
@@ -535,6 +539,30 @@ internal struct KeyTable<TValue>
     internal static uint SlotOf(uint hash, uint length, ulong multiplier) =>
         typeof(TValue) == typeof(TextWord) ? (uint)(((ulong)hash * length) >> 32) : FastMod(hash, length, multiplier);
 
+    /// <summary>
+    /// Whether the table doubles for its chains alone, before it is full: with room to spare, and never past the budget, for it
+    /// does without. Refused, it asks again once it holds an eighth more keys.
+    /// </summary>
+    /// <remarks>
+    /// A table that doubled for being full is at three tenths of its new length, where its chains may have it double again: twice
+    /// in a batch that had announced one (<see cref="GrowthFor"/>), the second a mebibyte past a budget of 4.
+    /// </remarks>
+    private bool Eases()
+    {
+        if (_count < _easesFrom)
+        {
+            return false;
+        }
+
+        if (Arrays.HasToSpare(2 * Footprint))
+        {
+            return true;
+        }
+
+        _easesFrom = _count + (_count / 8) + 1;
+        return false;
+    }
+
     /// <summary>Places every key again in <paramref name="length"/> slots, a prime, under the seed the table has.</summary>
     private void Resize(int length)
     {
@@ -557,6 +585,7 @@ internal struct KeyTable<TValue>
         _overflowed = 0;
         _multiplier = (ulong.MaxValue / (uint)length) + 1;
         _growAt = FillOf(length);
+        _easesFrom = 0;
 
         // The low bits no key has set, left out of the homes; under a seed, every bit goes to the mix.
         _shift = Shift(old, overflow.AsSpan(0, overflowed));
@@ -604,6 +633,7 @@ internal struct KeyTable<TValue>
         _overflowed = 0;
         _count = 0;
         _growAt = 0;
+        _easesFrom = 0;
         _shift = 0;
     }
 
