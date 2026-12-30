@@ -132,7 +132,9 @@ internal static class AggregationEngine
         }
 
         // A file's rows are cut here, at its chunks; another source cuts its own, a dataset at its objects.
-        RowRange[]? ranges = Ranges(source, pass, degree)
+        // The first groups met are asked for in the order of the rows, a range after the other.
+        bool isFirst = top is { EndsRead: true };
+        RowRange[]? ranges = isFirst ? StreamingRanges(source, pass, degree) : Ranges(source, pass, degree)
             ?? (degree > 1 && pass.Take is null && !pass.MatchesNothing && source is not FileScanSource
                 ? source.Tasks is { } tasks ? await tasks.PiecesAsync(pass, degree, cancellationToken).ConfigureAwait(false) : null
                 : null);
@@ -159,20 +161,21 @@ internal static class AggregationEngine
         // What the memory does not hold goes to the same packets from every lane, whose groups are then merged a packet at a
         // time; an aggregation without a key has one group, whose distinct values are what is cut.
         Packets packets = new Packets(work, Packets.DeeperBits, byValue: !plan.Grouped);
-        AggregationPartition[] tables = new AggregationPartition[lanes];
+        AggregationPartition NewTable() => new AggregationPartition(plan, settled, columns, inputs, sorted, source: source, facts: facts, work: work)
+        {
+            Top = lanes > 1 && top is { FirstMet: true, EndsRead: false } ? null : top,
+            NumbersWhole = plan.NumberWhole && !isFirst,
+            Lanes = lanes,
+            DenseRows = isFirst ? -1 : denseRows,
+            Shared = packets,
+        };
+        AggregationPartition[] tables = new AggregationPartition[isFirst ? 1 : lanes];
         bool folded = false;
         try
         {
-            for (int lane = 0; lane < lanes; lane++)
+            for (int lane = 0; lane < tables.Length; lane++)
             {
-                tables[lane] = new AggregationPartition(plan, settled, columns, inputs, sorted, source: source, facts: facts, work: work)
-                {
-                    Top = lanes > 1 && top is { FirstMet: true } ? null : top,
-                    NumbersWhole = plan.NumberWhole,
-                    Lanes = lanes,
-                    DenseRows = denseRows,
-                    Shared = packets,
-                };
+                tables[lane] = NewTable();
             }
 
             plan.Watch?.Invoke(tables);
@@ -185,6 +188,10 @@ internal static class AggregationEngine
                 }
 
                 await RunPartitionAsync(source, readsAhead ? pass with { ReadAhead = ahead } : pass, metrics, only, cancellationToken).ConfigureAwait(false);
+            }
+            else if (isFirst)
+            {
+                await RunFirstAsync(source, pass, metrics, tables[0], NewTable, ranges, lanes, settling, cancellationToken).ConfigureAwait(false);
             }
             else
             {
@@ -663,9 +670,58 @@ internal static class AggregationEngine
         await foreach (RecordBatch batch in source.Rows.BatchesAsync(spec, metrics).WithCancellation(cancellationToken).ConfigureAwait(false))
         {
             await partition.ProcessAsync(batch, cancellationToken).ConfigureAwait(false);
+            if (partition.IsFull || partition.IsLost)
+            {
+                break;
+            }
         }
 
         await partition.EndRangeAsync(started, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Fills <paramref name="table"/> with the groups first met, as many as its query takes: the ranges read side by side, each
+    /// into a table of its own, and those tables taken in one after the other, in the order of the rows, until there are as many.
+    /// </summary>
+    private static async Task RunFirstAsync(
+        ScanSource source, ScanSpec spec, ScanCounters metrics, AggregationPartition table, Func<AggregationPartition> newTable, RowRange[] ranges, int lanes,
+        ZoneSettling? settling, CancellationToken cancellationToken)
+    {
+        ScanSpec lane = spec with { Options = spec.Options with { DegreeOfParallelism = 1, Prefetch = 0 } };
+        StreamingRanges<AggregationPartition> read = new StreamingRanges<AggregationPartition>(
+            ranges,
+            lanes,
+            source.Session.Lanes,
+            async (rows, token) =>
+            {
+                AggregationPartition range = newTable();
+                try
+                {
+                    if (settling is not null)
+                    {
+                        range.Settle(settling, rows);
+                    }
+
+                    await RunPartitionAsync(source, lane with { Rows = rows }, metrics, range, token).ConfigureAwait(false);
+                    return range;
+                }
+                catch
+                {
+                    range.Dispose();
+                    throw;
+                }
+            },
+            static range => range.Dispose(),
+            reads: null,
+            cancellationToken);
+        await using (read.ConfigureAwait(false))
+        {
+            while (!table.IsFull && await read.NextAsync().ConfigureAwait(false) is { } range)
+            {
+                await range.PinAsync(cancellationToken).ConfigureAwait(false);
+                await table.MergeAsync(range, cancellationToken).ConfigureAwait(false);
+            }
+        }
     }
 
     /// <summary>

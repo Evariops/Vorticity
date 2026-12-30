@@ -262,6 +262,9 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     /// </summary>
     internal bool Streams { get; private set; }
 
+    /// <summary>Whether it met the groups its query takes, of which there is nothing more to know: its read ends there.</summary>
+    internal bool IsFull => Top is { EndsRead: true } top && Keys!.Count >= top.Kept;
+
     /// <summary>Whether a stream's table was let go for want of memory: it holds nothing, and takes nothing any more.</summary>
     internal bool IsLost { get; private set; }
 

@@ -45,6 +45,9 @@ internal sealed class KeyTop
     /// <summary>The most groups a top keeps: past it, ranking every lane's groups at each trim costs more than holding them.</summary>
     internal const long MostKept = 100_000;
 
+    /// <summary>The most groups with no aggregate, which nothing trims.</summary>
+    private const long MostMet = 1L << 28;
+
     private readonly AggregationQuery _query;
     private readonly GroupOrder? _order;
     private readonly int _keep;
@@ -105,6 +108,9 @@ internal sealed class KeyTop
     /// lane alone, since lanes would each keep groups the others drop.
     /// </summary>
     internal bool FirstMet => _order is null;
+
+    /// <summary>Whether the groups first met are all there is to know: their query computes nothing over their rows.</summary>
+    internal bool EndsRead => FirstMet && _query.Plan.Aggregates.Length == 0;
 
     /// <summary>The groups the top keeps.</summary>
     internal int Kept => _keep;
@@ -240,7 +246,8 @@ internal sealed class KeyTop
     /// The top of <paramref name="query"/> that keeps the groups first met, or null: windows open the
     /// operators, or the result's own closes none, and reach no further than <see cref="MostKept"/>
     /// groups, which come in no order promised. On one lane, a group made once the top is full is
-    /// dropped, again whenever its key comes back, and those kept hold every one of their rows.
+    /// dropped, again whenever its key comes back, and those kept hold every one of their rows. With no aggregate
+    /// there is nothing to read of them once they are met: any number of them, and the read ends with the last.
     /// </summary>
     internal static KeyTop? FirstOf(AggregationQuery query)
     {
@@ -251,7 +258,7 @@ internal sealed class KeyTop
         }
 
         long reach = Reach(query, 0);
-        return reach is > 0 and <= MostKept ? new KeyTop(query, null, (int)reach, extreme: false) : null;
+        return reach > 0 && reach <= (query.Plan.Aggregates.Length == 0 ? MostMet : MostKept) ? new KeyTop(query, null, (int)reach, extreme: false) : null;
     }
 
     /// <summary>A window of <paramref name="skip"/> and <paramref name="take"/> over the groups from <paramref name="start"/> on, of which those before <paramref name="reach"/> are left.</summary>
