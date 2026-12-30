@@ -451,7 +451,7 @@ internal sealed partial class GroupCore
             return made;
         }
 
-        return _page = new byte[_memory?.Tool(PageBytes(), LeastPage) ?? PageBytes()];
+        return _page = Blocks.Plain<byte>((int)(_memory?.Tool(PageBytes(), LeastPage) ?? PageBytes()));
     }
 
     private int PageBytes() => (int)Math.Clamp(BitOperations.RoundUpToPowerOf2((ulong)Math.Max(0, _memory?.Ceiling ?? RunScratch.PageBytes) / 16), LeastPage, RunScratch.PageBytes);

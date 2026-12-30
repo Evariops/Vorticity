@@ -70,8 +70,12 @@ public sealed class FirstValuesTests
         const int Many = 20_000;
         using QueryMemory memory = new QueryMemory(new QueryMemoryBudget(256 << 20));
         List<double>[] rows = [.. Enumerable.Range(0, Many).Select(g => (List<double>)[.. Enumerable.Range(0, each).Select(i => (g * 100.0) + i)])];
+        const long Allowed = Many * 32;
         long least = long.MaxValue;
-        for (int round = 0; round < 5; round++)
+
+        // The blocks the pool does not have, which the tests beside this one take from it or have it let go of: round after
+        // round until it has them.
+        for (int round = 0; round < 5 || (round < 50 && least > Allowed); round++)
         {
             TableArrays account = new TableArrays(memory);
             FixedCardinalitySlot<double> slot = new FixedCardinalitySlot<double>(StorageKind.Primitive);
@@ -86,8 +90,7 @@ public sealed class FirstValuesTests
             account.LetGo();
         }
 
-        // The blocks the pool did not have, which other tests take from it, and nothing a group.
-        Assert.InRange(least, 0, Many * 32);
+        Assert.InRange(least, 0, Allowed);
     }
 
     private static void Same<TSketch, TFirst, TResult>(

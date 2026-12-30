@@ -365,7 +365,7 @@ internal sealed class BlockOwner : SegmentOwner
         // piece of one, aligned to 64 as well.
         if (Slabs.Cuts(capacity))
         {
-            QueryMemoryBudget.MakeWay(Slabs.SpanFor(capacity));
+            using QueryMemoryBudget.Way way = QueryMemoryBudget.MakeWay(Slabs.SpanFor(capacity));
             if ((Slabs.TryTake(capacity) ?? MakeRoom(pool, capacity)) is (Slabs.Slab slab, byte[] slabArray, int start, bool made))
             {
                 reused = !made;

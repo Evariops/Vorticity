@@ -111,11 +111,7 @@ internal static class Blocks
     private static byte[] Made(int bytes)
     {
         // The blocks kept that serve no rent of this size give way to it when the process has no room for both.
-        if (bytes >= FloorBytesPerClass)
-        {
-            QueryMemoryBudget.MakeWay(bytes);
-        }
-
+        using QueryMemoryBudget.Way way = bytes >= FloorBytesPerClass ? QueryMemoryBudget.MakeWay(bytes) : default;
         byte[] made;
         try
         {
@@ -125,6 +121,30 @@ internal static class Blocks
         {
             QueryMemoryBudget.Process.MakeRoom();
             made = GC.AllocateUninitializedArray<byte>(bytes);
+        }
+
+        ProcessHeap.Allocated(bytes);
+        return made;
+    }
+
+    /// <summary>
+    /// An array of <paramref name="length"/> elements that is no block, for what holds one: made as a block is, the pool's
+    /// giving way to it, and asked for once more when the heap refuses it (<see cref="Made"/>). The collector takes it.
+    /// </summary>
+    internal static T[] Plain<T>(int length)
+        where T : unmanaged
+    {
+        long bytes = (long)length * Unsafe.SizeOf<T>();
+        using QueryMemoryBudget.Way way = bytes >= FloorBytesPerClass ? QueryMemoryBudget.MakeWay(bytes) : default;
+        T[] made;
+        try
+        {
+            made = GC.AllocateUninitializedArray<T>(length);
+        }
+        catch (OutOfMemoryException)
+        {
+            QueryMemoryBudget.Process.MakeRoom();
+            made = GC.AllocateUninitializedArray<T>(length);
         }
 
         ProcessHeap.Allocated(bytes);

@@ -213,6 +213,7 @@ public sealed partial class SharedBudgetTests
     /// Blocks a question gives back and takes again leave the budget the room it had, however many times they come and go, a
     /// collection between or none: the heap holds them all the while. Each return counted as let go, a question of 200 MB
     /// asked thirty times left the process's budget 6 GB less, and the next ones kept to the way they have for want of room.
+    /// Judged on the process's heap alone: what the machine's other programs take meanwhile is none of it.
     /// </summary>
     [Theory]
     [InlineData(false)]
@@ -226,7 +227,7 @@ public sealed partial class SharedBudgetTests
         Blocks.Return(memory, block);
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
         Assert.True(process.CanReserve(1));
-        long before = process.CeilingBytes;
+        long before = process.RestParts.Heap.Rest;
         for (int i = 0; i < 64; i++)
         {
             Assert.True(Blocks.TryRent(memory, Bytes, out block));
@@ -239,8 +240,8 @@ public sealed partial class SharedBudgetTests
         }
 
         Assert.True(process.CanReserve(1));
-        long after = process.CeilingBytes;
-        Assert.True(after >= before - (2L * Bytes), $"{after:N0} bytes left to the questions, {before:N0} before; the rest's parts {process.RestParts}");
+        long after = process.RestParts.Heap.Rest;
+        Assert.True(after <= before + (2L * Bytes), $"{after:N0} bytes the rest's, {before:N0} before: {process.RestParts}");
     }
 
     /// <summary>What the pools keep is room for the next question, which takes it as it is: the budget grants as much with it as before it was allocated.</summary>
@@ -253,7 +254,7 @@ public sealed partial class SharedBudgetTests
         using QueryMemory memory = new QueryMemory(process);
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
         Assert.True(process.CanReserve(1));
-        long before = process.CeilingBytes;
+        long before = process.RestParts.Heap.Rest;
         Block<byte>[] blocks = new Block<byte>[Count];
         for (int i = 0; i < Count; i++)
         {
@@ -267,8 +268,8 @@ public sealed partial class SharedBudgetTests
 
         Assert.True(ProcessHeap.Kept >= (long)Bytes * Count);
         Assert.True(process.CanReserve(1));
-        long after = process.CeilingBytes;
-        Assert.True(after >= before - (4L * Bytes), $"{after:N0} bytes left to the questions, {before:N0} before; the rest's parts {process.RestParts}");
+        long after = process.RestParts.Heap.Rest;
+        Assert.True(after <= before + (4L * Bytes), $"{after:N0} bytes the rest's, {before:N0} before: {process.RestParts}");
     }
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;

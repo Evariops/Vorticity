@@ -639,9 +639,9 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
 
         BytesDistinctSlot[] all = Array.ConvertAll(slots, static slot => (BytesDistinctSlot)slot);
         int shift = 64 - BitOperations.Log2((uint)parts);
-        ((int[] Placed, int[] Starts)[] cuts, _, long cut) = await PairedParts.CutAsync(
+        ((Block<int> Placed, int[] Starts)[] cuts, _, long cut) = await PairedParts.CutAsync(
             Array.ConvertAll(all, static lane => lane._values.Count),
-            (p, _, partOf) => all[p].PartsOf(shift, parts, partOf),
+            (p, _, partOf) => all[p].PartsOf(shift, parts, partOf.AsSpan()),
             groups: 0,
             parts,
             degree,
@@ -664,7 +664,7 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
 
                 await PairedParts.HoldAsync(memory, bytes, cancellationToken).ConfigureAwait(false);
                 held = bytes;
-                numbers = Array.ConvertAll(all, static lane => GC.AllocateUninitializedArray<int>(lane._values.Count));
+                numbers = Array.ConvertAll(all, static lane => Blocks.Plain<int>(lane._values.Count));
             }
 
             await PairedParts.InTurnAsync(
@@ -686,10 +686,10 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
                         table.Reserve(most, most);
                         for (int p = 0; p < all.Length; p++)
                         {
-                            (int[] placed, int[] starts) = cuts[p];
+                            (Block<int> placed, int[] starts) = cuts[p];
                             ByteKeyTable lane = all[p]._values;
                             int[]? into = numbers?[p];
-                            ReadOnlySpan<int> entries = placed.AsSpan(starts[part]..starts[part + 1]);
+                            ReadOnlySpan<int> entries = placed.AsSpan(starts[part], starts[part + 1] - starts[part]);
                             for (int start = 0; start < entries.Length; start += Chunk)
                             {
                                 ReadOnlySpan<int> chunk = entries.Slice(start, Math.Min(Chunk, entries.Length - start));
@@ -736,10 +736,10 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
                 all.Length,
                 p =>
                 {
-                    (int[] placed, int[] starts) = cuts[p];
+                    (Block<int> placed, int[] starts) = cuts[p];
                     for (int part = 1; part < parts; part++)
                     {
-                        foreach (int number in placed.AsSpan(starts[part]..starts[part + 1]))
+                        foreach (int number in placed.AsSpan(starts[part], starts[part + 1] - starts[part]))
                         {
                             numbers[p][number] += first[part];
                         }
@@ -753,6 +753,7 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
         }
         finally
         {
+            PairedParts.Return(cuts);
             memory?.LetGo(held + cut);
         }
 
@@ -761,7 +762,7 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
     }
 
     /// <summary>Each value's part, the top bits of its hash past <paramref name="shift"/>, into <paramref name="partOf"/>; where each part starts once placed.</summary>
-    private int[] PartsOf(int shift, int parts, int[] partOf)
+    private int[] PartsOf(int shift, int parts, Span<int> partOf)
     {
         int[] starts = new int[parts + 1];
         for (int number = 0; number < partOf.Length; number++)
@@ -806,7 +807,7 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
     }
 
     /// <summary>The section of each value, the top byte of its hash.</summary>
-    private void Sections(byte[] sections)
+    private void Sections(Span<byte> sections)
     {
         for (int number = 0; number < sections.Length; number++)
         {
@@ -814,9 +815,9 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
         }
     }
 
-    private void WriteValues(int[] placed, int start, int count, SpillBuffer buffer)
+    private void WriteValues(ReadOnlySpan<int> placed, SpillBuffer buffer)
     {
-        foreach (int number in placed.AsSpan(start, count))
+        foreach (int number in placed)
         {
             buffer.WriteBytes(_values.KeyOf(number));
         }

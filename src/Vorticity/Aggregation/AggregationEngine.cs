@@ -1351,11 +1351,11 @@ internal sealed class AggregationPartition
                 PairPass of = new PairPass(share, shares);
                 SpillRun run = share == 0
                     ? await SpillRun.WriteAsync(
-                        runs.File, count, sections => keys.Sections(sections), (placed, start, held, buffer) => WriteSection(placed.AsSpan(start, held), buffer, of, most),
+                        runs.File, count, keys.Sections, (placed, buffer) => WriteSection(placed, buffer, of, most),
                         heads: true, memory, Lanes, cancellationToken).ConfigureAwait(false)
                     : await SpillRun.WriteAsync(
                         runs.File, heavy.Length, sections => SectionsOf(keys, heavy, sections),
-                        (placed, start, held, buffer) => WriteSection(Array.ConvertAll(placed[start..(start + held)], at => heavy[at]), buffer, of, most),
+                        (placed, buffer) => WriteSection(Array.ConvertAll(placed.ToArray(), at => heavy[at]), buffer, of, most),
                         heads: true, memory, Lanes, cancellationToken).ConfigureAwait(false);
                 runs.Add(run);
                 _spill.Ran(run.Bytes);
@@ -2272,7 +2272,7 @@ internal sealed class AggregationPartition
             // past the budget each array is counted as it comes. The first groups of an order that weigh on the budget by
             // themselves go no further: the question is asked again of every group, which go to the scratch.
             if (!await step.RoomAsync(most, cancellationToken).ConfigureAwait(false) && Top is not null && (_plan.LanesSpill || _plan.CoreSpills)
-                && TableBytes > Memory!.Ceiling / 16)
+                && TableBytes > MostOfTop)
             {
                 throw TopRefused(most);
             }
@@ -2297,6 +2297,13 @@ internal sealed class AggregationPartition
 
         _arrays!.Relieved();
     }
+
+    /// <summary>
+    /// What a lane's first groups of an order may weigh for it to go on past the budget: a sixteenth of the ceiling, and of its
+    /// question's share a quarter among its lanes. Of the ceiling alone, the sixteen lanes of four questions went past it by
+    /// half.
+    /// </summary>
+    private long MostOfTop => Math.Min(Memory!.Ceiling / 16, Memory.Share / (4 * Math.Max(1, Lanes)));
 
     /// <summary>The refusal of the first groups of an order, which has the question asked again without them.</summary>
     private VortexMemoryException TopRefused(long asked)

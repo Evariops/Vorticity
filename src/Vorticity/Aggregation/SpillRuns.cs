@@ -815,30 +815,35 @@ internal sealed class SpillRun
     /// <param name="file">The file the run goes to.</param>
     /// <param name="count">The entries.</param>
     /// <param name="sectionsOf">Gives each entry its section.</param>
-    /// <param name="write">Writes a section's entries: those of the places given, from a first, so many of them.</param>
+    /// <param name="write">Writes a section's entries: those of the places given.</param>
     /// <param name="heads">Whether each section's entries lie behind a head that counts them (<see cref="SectionHead"/>); false for values read one after the other, whatever their section.</param>
     /// <param name="memory">The memory of the query, which what writing takes never waits for (<see cref="QueryMemory.Tool"/>).</param>
     /// <param name="lanes">The lanes that write.</param>
     /// <param name="cancellationToken">Stops the writes.</param>
     internal static async ValueTask<SpillRun> WriteAsync(
-        SpillFile file, int count, Action<byte[]> sectionsOf, Action<int[], int, int, SpillBuffer> write, bool heads, QueryMemory memory, int lanes, CancellationToken cancellationToken)
+        SpillFile file, int count, SpillSections sectionsOf, SpillSection write, bool heads, QueryMemory memory, int lanes, CancellationToken cancellationToken)
     {
         SpillBuffer buffer = SpillBuffer.Writing(memory, lanes);
         long scratch = memory.Tool(count, count);
         Block<long> starts = Blocks.Rent<long>(Sections + 1);
         Block<int> counts = Blocks.RentCleared<int>(Sections);
+
+        // The pool's, as all a spill takes: it is what gives the heap its room back, and an array the collector refused it
+        // failed the question.
+        Block<byte> sections = default;
+        Block<int> placed = default;
         try
         {
-            byte[] sections = new byte[count];
-            sectionsOf(sections);
-            Count(sections, counts.AsSpan(0, Sections));
+            sections = Blocks.Rent<byte>(count);
+            sectionsOf(sections.AsSpan());
+            Count(sections.AsSpan(), counts.AsSpan(0, Sections));
             long places = memory.Tool((long)count * sizeof(int), (long)Largest(counts.AsSpan(0, Sections)) * sizeof(int));
             scratch += places;
-            int[] placed = new int[places / sizeof(int)];
+            placed = Blocks.Rent<int>((int)(places / sizeof(int)));
             int past;
             for (int first = 0; first < Sections; first = past)
             {
-                past = Place(sections, counts.AsSpan(0, Sections), first, placed);
+                past = Place(sections.AsSpan(), counts.AsSpan(0, Sections), first, placed.AsSpan());
                 int at = 0;
                 for (int section = first; section < past; section++)
                 {
@@ -850,7 +855,7 @@ internal sealed class SpillRun
                     }
 
                     int head = heads ? SectionHead.Begin(buffer, section, held) : 0;
-                    write(placed, at, held, buffer);
+                    write(placed.AsSpan(at, held), buffer);
                     if (heads)
                     {
                         SectionHead.End(buffer, head);
@@ -880,6 +885,8 @@ internal sealed class SpillRun
         {
             Blocks.Return(starts);
             Blocks.Return(counts);
+            Blocks.Return(sections);
+            Blocks.Return(placed);
             memory.LetGo(scratch);
             buffer.Release();
         }
@@ -930,6 +937,12 @@ internal sealed class SpillRun
         return past;
     }
 }
+
+/// <summary>Gives each entry a run writes the section it lies in, <paramref name="sections"/> an entry a byte.</summary>
+internal delegate void SpillSections(Span<byte> sections);
+
+/// <summary>Writes to <paramref name="buffer"/> the entries <paramref name="placed"/> names, a section's.</summary>
+internal delegate void SpillSection(ReadOnlySpan<int> placed, SpillBuffer buffer);
 
 /// <summary>
 /// The bytes of a spill on their way to its file, or read back from it: a page, appended to the file once

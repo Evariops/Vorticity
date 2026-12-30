@@ -32,17 +32,31 @@ internal sealed class ProcessHeap
     // The two counts as the last collection of any generation found them, and as the last full one and the one before did:
     // noted by the first of the two to move after it, nothing having moved in between.
     private static readonly Lock s_noteGate = new Lock();
-    private static Note s_any = new Note(-1, 0, 0);
-    private static Note s_full = new Note(-1, 0, 0);
-    private static Note s_fullBefore = new Note(-1, 0, 0);
+    private static Note s_any = Note.None;
+    private static Note s_anyBefore = Note.None;
+    private static Note s_full = Note.None;
+    private static Note s_fullBefore = Note.None;
 
     // Taken by every writer of the last reading.
     private readonly Lock _gate = new Lock();
-    private Reading _last = new Reading(-1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0);
+    private Reading _last = new Reading(-1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     private long _measured;
 
     /// <summary>The bytes the work measures now, its blocks' for nearly all of them.</summary>
     internal long Measured => Atomic.Read(ref _measured);
+
+    // What the threads that make way for a new block are about to allocate (QueryMemoryBudget.MakeWay).
+    private static long s_coming;
+
+    /// <summary>
+    /// The bytes of the blocks about to be allocated: each thread's told to the others before it looks at what the heap has
+    /// left. Looked at first and told once allocated, twenty-eight lanes that grew their tables at once each found the same
+    /// room, and took the heap 83 MiB past the 672 it was to hold.
+    /// </summary>
+    internal static long Coming => Atomic.Read(ref s_coming);
+
+    /// <summary><paramref name="bytes"/> more are about to be allocated, or as many less, allocated or not after all.</summary>
+    internal static void Announce(long bytes) => Atomic.Add(ref s_coming, bytes);
 
     /// <summary>The library allocated <paramref name="bytes"/> in the heap: a block no pool kept, a slab, a table's own array.</summary>
     internal static void Allocated(long bytes)
@@ -82,13 +96,30 @@ internal sealed class ProcessHeap
     }
 
     /// <summary>
+    /// The bytes the collector may hold committed now at the most: what it did after the last collection of any kind, and all
+    /// that the process allocated since, the host's objects with the library's, and what is about to be, as if none of it had
+    /// gone where the heap was committed and free.
+    /// </summary>
+    internal long MostCommitted => Volatile.Read(ref _last).Held + AllocatedSince + Coming;
+
+    /// <summary>The bytes the process allocated since the last collection of any kind.</summary>
+    internal long AllocatedSince => Math.Max(0, GC.GetTotalAllocatedBytes(precise: false) - Volatile.Read(ref _last).HeldAllocated);
+
+    /// <summary>The bytes the last collection of any kind left committed and free.</summary>
+    internal long Spared => Volatile.Read(ref _last).Spared;
+
+    /// <summary>The bytes the collector holds committed for the heap now, as far as the counts tell: what it left so at the last full collection, which the allocations since took first.</summary>
+    internal long Committed => Math.Max(Volatile.Read(ref _last).Committed, InUse);
+
+    /// <summary>
     /// The collector's state read again when a collection ran since the last reading: whole from a full one, once it is done;
     /// from one of the youngest generations, what the heap grew by past what the library allocated.
     /// </summary>
     /// <remarks>
-    /// A background collection counts from its start, and the collector tells the one before's memory until it ends: the
-    /// counts noted at its start, what was allocated while it ran counts as past what it found, which is too much rather than
-    /// too little.
+    /// A background collection counts from its start, and the collector tells the one before's memory until it ends. So each
+    /// note knows the collections it is of by their number: read with the note of one that had just begun, a collection made
+    /// as the process started had the heap hold 386 MiB less than it did, and thirty-two questions took it to its limit. What
+    /// was allocated while it ran counts as past what it found, which is too much rather than too little.
     /// </remarks>
     /// <param name="ended">Whether a background collection ended that no count tells: read then whatever the counts say.</param>
     internal void Observe(bool ended = false)
@@ -110,25 +141,34 @@ internal sealed class ProcessHeap
             }
 
             NoteCollections();
-            (Note ofAny, Note ofFull, Note ofFullBefore) = Notes();
             GCMemoryInfo blocking = GC.GetGCMemoryInfo(GCKind.FullBlocking);
             GCMemoryInfo background = GC.GetGCMemoryInfo(GCKind.Background);
             GCMemoryInfo info = background.Index > blocking.Index ? background : blocking;
             if (info.Index > last.FullIndex)
             {
-                // Two full collections since the last reading: the second may be a background one still under way, and the
-                // collector tells the first, whose counts are the note's before.
-                Note note = !info.Concurrent && last.Full >= 0 && full - last.Full > 1 ? ofFullBefore : ofFull;
+                Note note = Of(info.Index, full: true);
                 long inUse = info.HeapSizeBytes - info.FragmentedBytes;
                 long live = Math.Max(0, inUse - Measured - Kept);
-                last = new Reading(full, any, info.Index, info.Index, inUse, info.TotalCommittedBytes, PinnedFree(info), 0, note.Allocated, note.LetGo, live);
+                long pinnedFree = PinnedFree(info);
+                last = new Reading(
+                    full, any, info.Index, info.Index, inUse, info.TotalCommittedBytes, pinnedFree, 0, note.Allocated, note.LetGo, live, info.TotalCommittedBytes,
+                    note.Total, Math.Max(0, info.TotalCommittedBytes - inUse - pinnedFree));
             }
 
             GCMemoryInfo ephemeral = GC.GetGCMemoryInfo(GCKind.Ephemeral);
             if (ephemeral.Index > last.Read)
             {
-                long expected = last.InUse + ofAny.Allocated - last.Allocated;
-                last = last with { Read = ephemeral.Index, Uncertain = Math.Max(0, ephemeral.HeapSizeBytes - ephemeral.FragmentedBytes - expected) };
+                Note note = Of(ephemeral.Index, full: false);
+                long expected = last.InUse + Math.Max(0, note.Allocated - last.Allocated);
+                long inUse = ephemeral.HeapSizeBytes - ephemeral.FragmentedBytes;
+                last = last with
+                {
+                    Read = ephemeral.Index,
+                    Uncertain = Math.Max(0, inUse - expected),
+                    Held = ephemeral.TotalCommittedBytes,
+                    HeldAllocated = note.Total,
+                    Spared = Math.Max(0, ephemeral.TotalCommittedBytes - inUse - last.PinnedFree),
+                };
             }
 
             Volatile.Write(ref _last, last with { Full = full, Any = any });
@@ -197,45 +237,63 @@ internal sealed class ProcessHeap
             int full = GC.CollectionCount(2);
             long allocated = Atomic.Read(ref s_allocated);
             long letGo = Atomic.Read(ref s_letGo);
-            if (full != s_full.Collections)
+            long total = GC.GetTotalAllocatedBytes(precise: false);
+            int after = s_any.Collections;
+            if (full != s_full.Full)
             {
                 s_fullBefore = s_full;
-                s_full = new Note(full, allocated, letGo);
+                s_full = new Note(any, after, full, allocated, letGo, total);
             }
 
-            Volatile.Write(ref s_any, new Note(any, allocated, letGo));
+            s_anyBefore = s_any;
+            Volatile.Write(ref s_any, new Note(any, after, full, allocated, letGo, total));
         }
     }
 
-    private static (Note Any, Note Full, Note FullBefore) Notes()
+    /// <summary>
+    /// The note of the collection of number <paramref name="index"/>, a <paramref name="full"/> one or any; for one older than
+    /// those kept, none allocated, as if all of it had come since: too much, which the heap's own total corrects once room
+    /// lacks (<see cref="HoldToHeap"/>).
+    /// </summary>
+    private static Note Of(long index, bool full)
     {
         lock (s_noteGate)
         {
-            return (s_any, s_full, s_fullBefore);
+            (Note last, Note before) = full ? (s_full, s_fullBefore) : (s_any, s_anyBefore);
+            return index > last.After ? last : index > before.After ? before : Note.None;
         }
     }
 
-    /// <summary>The heap's parts past the work and the pools, whose sum is the rest of the process.</summary>
+    /// <summary>The heap's parts past the work and the pools.</summary>
     /// <param name="Live">What lives past them, as far as the process knows: the host's memory, the runtime's, a result its caller holds.</param>
     /// <param name="Uncertain">What a collection of the youngest generations saw past that and past what the library allocated: the host's growth, or garbage.</param>
-    /// <param name="Reclaimable">What the collector keeps committed and free, which the next allocations take, or a collection gives back.</param>
+    /// <param name="Reclaimable">What the collector keeps committed and free: no part of the rest, the next allocations taking it.</param>
     /// <param name="PinnedFree">The free space between the arrays of the pinned heap, which no collection gives back.</param>
     /// <param name="Pending">What the library let go of and no collection took yet.</param>
     /// <param name="Grown">What of <paramref name="Live"/> came since the last full collection: blocks their holders dropped, or keep.</param>
     internal readonly record struct Parts(long Live, long Uncertain, long Reclaimable, long PinnedFree, long Pending, long Grown)
     {
         /// <summary>The rest of the process's heap.</summary>
-        internal long Rest => Live + Uncertain + Reclaimable + PinnedFree + Pending;
+        internal long Rest => Live + Uncertain + PinnedFree + Pending;
     }
 
-    /// <summary>The library's two counts as a collection found them, <paramref name="Collections"/> its number in its kind.</summary>
-    private sealed record Note(int Collections, long Allocated, long LetGo);
+    /// <summary>
+    /// The library's two counts, and all the process had allocated, as the collections past the number <paramref name="After"/>
+    /// and up to <paramref name="Collections"/> found them, one of them but when nothing moved in between; and how many full
+    /// ones had run then.
+    /// </summary>
+    private sealed record Note(int Collections, int After, int Full, long Allocated, long LetGo, long Total)
+    {
+        internal static Note None { get; } = new Note(-1, int.MaxValue, -1, 0, 0, 0);
+    }
 
     /// <summary>
     /// The heap as last read: the counts of full collections and of all then, the index of the full collection and of the last
     /// one read; what the full one left in use, committed, and free in the pinned heap; what a younger one saw past it; the
-    /// library's counts as the full one found them; and what lived past the work and the pools.
+    /// library's counts as the full one found them; what lived past the work and the pools; and what the last collection of
+    /// any kind left committed, what the process had allocated then, and what of the committed was free.
     /// </summary>
     private sealed record Reading(
-        int Full, int Any, long FullIndex, long Read, long InUse, long Committed, long PinnedFree, long Uncertain, long Allocated, long LetGo, long Live);
+        int Full, int Any, long FullIndex, long Read, long InUse, long Committed, long PinnedFree, long Uncertain, long Allocated, long LetGo, long Live,
+        long Held, long HeldAllocated, long Spared);
 }
