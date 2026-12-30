@@ -549,6 +549,19 @@ internal sealed class BlockPool : IHeldMemory
         return given;
     }
 
+    /// <summary>Gives back whole the slabs that hold nothing but blocks the pool keeps, as <see cref="GiveBack"/> does, and no other block.</summary>
+    /// <returns>The bytes that leave the heap at the next collection.</returns>
+    internal long LetSlabsGo(long bytes)
+    {
+        lock (s_census)
+        {
+            Arrange();
+            long given = LetGoSlabs(bytes);
+            s_slabs.Clear();
+            return given;
+        }
+    }
+
     /// <summary>
     /// Under <see cref="s_census"/>, after <see cref="Arrange"/>: gives back whole the slabs whose pieces the pool keeps
     /// parked, all above the floors, those it keeps the fewest pages of first, until <paramref name="bytes"/> are given.

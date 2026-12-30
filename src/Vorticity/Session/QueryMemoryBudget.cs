@@ -101,6 +101,9 @@ public sealed class QueryMemoryBudget
     // The process's own: the full collection asked for that took too little, after which none is asked for before another ran.
     private int _futile = -1;
 
+    // The process's own: the collections run when a reservation last had the pool let its slabs go (LetSlabsGo).
+    private int _slabsAsked = -1;
+
     // The process's own: what its container used, or its machine outside one, past the process's heap, at
     // its last reading; and the timer that reads it again, made once something holds the process.
     private long _beside;
@@ -1177,7 +1180,7 @@ public sealed class QueryMemoryBudget
         (ProcessHeap.Parts heap, long container) = RestParts;
         return string.Create(
             System.Globalization.CultureInfo.InvariantCulture,
-            $"{RestBytes:N0}: {heap.Live:N0} live, {heap.Uncertain:N0} grown since the last full collection, {heap.PinnedFree:N0} free between the arrays of the pinned heap, which no collection gives back, {heap.Pending:N0} let go and not yet collected, and {container:N0} its container or its machine uses past the process's heap, other programs included; {heap.Reclaimable:N0} the collector keeps committed and free, which the next blocks take");
+            $"{RestBytes:N0}: {heap.Live:N0} live, {heap.Uncertain:N0} grown since the last full collection, {heap.PinnedFree:N0} free between the arrays of the pinned heap, which no collection gives back, {heap.SlabsFree:N0} free between the blocks of the library's pinned arrays, which the next of those blocks take, {heap.Pending:N0} let go and not yet collected, and {container:N0} its container or its machine uses past the process's heap, other programs included; {heap.Reclaimable:N0} the collector keeps committed and free, which the next blocks take");
     }
 
     /// <summary>The bytes the work under the budget may hold: the host's ceiling; for the process's own, its limit as last read.</summary>
@@ -1279,6 +1282,7 @@ public sealed class QueryMemoryBudget
                 return true;
             }
 
+            LetSlabsGo();
             if (Collect(bytes) is long after)
             {
                 return TryAdd(ref _reserved, bytes, after);
@@ -1722,7 +1726,7 @@ public sealed class QueryMemoryBudget
     {
         QueryMemoryBudget process = Process;
         process._heap!.Observe();
-        return process.ReservedBytes + process.RestBytes + Slabs.FreeBytes + span - piece <= process.Ceiling;
+        return process.ReservedBytes + process.RestBytes + span - piece <= process.Ceiling;
     }
 
     /// <summary>
@@ -1862,6 +1866,21 @@ public sealed class QueryMemoryBudget
 
         _heap.HoldToHeap();
         return Available();
+    }
+
+    /// <summary>
+    /// Has the pool let go of the slabs that hold nothing but blocks it keeps, for the next collection to take them whole:
+    /// what they hold free is no room for a block that is not pinned. When it is worth a sixteenth of the ceiling, and once
+    /// between two collections, the reservations that lack room coming by the thousand.
+    /// </summary>
+    private void LetSlabsGo()
+    {
+        long worth = Ceiling / 16;
+        int collections = GC.CollectionCount(0);
+        if (Slabs.FreeBytes >= worth && Interlocked.Exchange(ref _slabsAsked, collections) != collections)
+        {
+            _ = MemoryAccount.Pool.LetSlabsGo(worth);
+        }
     }
 
     /// <summary>

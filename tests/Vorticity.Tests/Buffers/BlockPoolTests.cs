@@ -910,6 +910,42 @@ public sealed class SharedPoolTests
         MemoryAccount.Pool.Trim();
     }
 
+    /// <summary>
+    /// What a slab holds free beside a piece in use is no room for a table, and counts with the rest of the process's memory: the
+    /// pool lets go of a slab whose pieces are all its own, whole, and of nothing of one that a piece in use holds.
+    /// </summary>
+    [Fact]
+    public void What_a_slab_in_use_holds_free_is_the_rests()
+    {
+        const int piece = 8 * 1024 * 1024;
+        long made = Slabs.Slab.Made;
+        List<BlockOwner> taken = [];
+        while (taken.Count < 256 && (taken.Count == 0 || taken[^1].Slab!.Id <= made))
+        {
+            taken.Add(MemoryAccount.Pool.Rent(TestAccount.Shared, piece, 64));
+        }
+
+        BlockOwner held = taken[^1];
+        Slabs.Slab slab = held.Slab!;
+        foreach (BlockOwner owner in taken.Where(owner => owner != held))
+        {
+            MemoryAccount.Pool.Return(owner);
+        }
+
+        MemoryAccount.Pool.Trim();
+        QueryMemoryBudget process = new QueryMemoryBudget(1 << 20, process: null);
+        ProcessHeap.Parts rest = process.RestParts.Heap;
+        Assert.InRange(rest.SlabsFree, slab.Bytes - piece - Slabs.LeastBytes, long.MaxValue);
+        Assert.True(rest.Rest >= rest.SlabsFree);
+
+        MemoryAccount.Pool.LetSlabsGo(long.MaxValue);
+        Assert.True(Slabs.IsAlive(slab));
+        MemoryAccount.Pool.Return(held);
+        Assert.InRange(MemoryAccount.Pool.LetSlabsGo(long.MaxValue), slab.Bytes, long.MaxValue);
+        Assert.False(Slabs.IsAlive(slab));
+        MemoryAccount.Pool.Trim();
+    }
+
     private static int OnSlab(BlockOwner[] owners, Slabs.Slab slab) => owners.Count(owner => owner.Slab == slab);
 
     /// <summary>

@@ -201,7 +201,7 @@ internal static class VortexTelemetry
 
     private static readonly ObservableGauge<long> MemoryRestParts = Meter.CreateObservableGauge(
         "vortex.memory.rest.part", static () => RestParts(), "By",
-        "The parts of the rest, by part: live, uncertain, reclaimable, pinned_free (the free space between the pinned heap's arrays, which no collection gives back), pending, container.");
+        "The parts of the rest, by part: live, uncertain, reclaimable, pinned_free (the free space between the pinned heap's arrays, which no collection gives back), slabs_free (what the library's pinned arrays hold free for its next pinned blocks), pending, container.");
 
     private static readonly ObservableGauge<long> MemoryPinned = Meter.CreateObservableGauge(
         "vortex.memory.pinned", static () => MemoryReport.PinnedNow(), "By", "The pinned memory the library holds: its slabs and its blocks past the pool's classes.");

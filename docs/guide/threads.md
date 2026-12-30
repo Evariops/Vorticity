@@ -89,7 +89,7 @@ await using VortexSession session = VortexSession.Create(o =>
 });
 ```
 
-What the pool keeps parked between rents is counted in no budget: it is the process's, kept above its floors only for as long as rents take it, and it is room for the budgets, which take it back as it is. When the blocks asked for are of other sizes, the pool lets go of its own before the heap would pass the limit with both.
+What the pool keeps parked between rents is counted in no budget: it is the process's, kept above its floors only for as long as rents take it, and it is room for the budgets, which take it back as it is. What a slab holds free beside a block in use is room for the next pinned blocks alone, and leaves the tables of the questions that much less. When the blocks asked for are of other sizes, the pool lets go of its own before the heap would pass the limit with both.
 
 ## The memory a writer holds
 

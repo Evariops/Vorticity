@@ -43,6 +43,7 @@ public sealed record MemoryReport
     /// The parts of the rest, as last read: <c>live</c>, what lives in the heap past the work and the pool;
     /// <c>uncertain</c>, what the heap grew by since the last full collection that the library did not allocate;
     /// <c>pinned_free</c>, the free space between the arrays of the pinned heap, which no collection gives back;
+    /// <c>slabs_free</c>, what the library's pinned arrays hold free, which its next pinned blocks alone take;
     /// <c>pending</c>, what the work let go and no collection took yet; <c>container</c>, what the container uses past the
     /// process's heap, or the machine outside one, its other programs included: all of it, of which what the heap's own limit
     /// leaves the container does not count. And <c>reclaimable</c>, what the collector keeps committed and free, no part of
@@ -78,7 +79,7 @@ public sealed record MemoryReport
         }
 
         QueryMemoryBudget process = QueryMemoryBudget.Process;
-        Dictionary<string, long> parts = new Dictionary<string, long>(6, System.StringComparer.Ordinal);
+        Dictionary<string, long> parts = new Dictionary<string, long>(7, System.StringComparer.Ordinal);
         foreach ((string part, long bytes) in RestParts())
         {
             parts[part] = bytes;
@@ -109,7 +110,7 @@ public sealed record MemoryReport
         return
         [
             ("live", heap.Live), ("uncertain", heap.Uncertain), ("reclaimable", heap.Reclaimable), ("pinned_free", heap.PinnedFree),
-            ("pending", heap.Pending), ("container", container),
+            ("slabs_free", heap.SlabsFree), ("pending", heap.Pending), ("container", container),
         ];
     }
 

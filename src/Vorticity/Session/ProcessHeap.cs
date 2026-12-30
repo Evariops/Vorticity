@@ -22,6 +22,11 @@ namespace Vorticity;
 /// pools let go of as much before they allocate (<see cref="QueryMemoryBudget.MakeWay"/>): counted as taken, half the memory
 /// of a process was lost to the questions once the pools had grown to the other half.
 /// </para>
+/// <para>
+/// What the slabs hold free is, though the pool counts it as kept: a slab goes whole or not at all, and one piece of it in
+/// use holds it all. Counted as room, 88 MiB free in two slabs that 7 MiB of blocks held were lent to the tables of eight
+/// questions under a heap held to 512 MiB, and the heap refused them.
+/// </para>
 /// </remarks>
 internal sealed class ProcessHeap
 {
@@ -92,7 +97,8 @@ internal sealed class ProcessHeap
         long past = Math.Max(0, inUse - last.Uncertain - measured - kept);
         long pending = Math.Clamp(Atomic.Read(ref s_letGo) - last.LetGo, 0, past);
         long live = past - pending;
-        return new Parts(live, last.Uncertain, Math.Max(0, last.Committed - inUse - last.PinnedFree), last.PinnedFree, pending, Math.Max(0, live - last.Live));
+        return new Parts(
+            live, last.Uncertain, Math.Max(0, last.Committed - inUse - last.PinnedFree), last.PinnedFree, Slabs.FreeBytes, pending, Math.Max(0, live - last.Live));
     }
 
     /// <summary>
@@ -269,12 +275,16 @@ internal sealed class ProcessHeap
     /// <param name="Uncertain">What a collection of the youngest generations saw past that and past what the library allocated: the host's growth, or garbage.</param>
     /// <param name="Reclaimable">What the collector keeps committed and free: no part of the rest, the next allocations taking it.</param>
     /// <param name="PinnedFree">The free space between the arrays of the pinned heap, which no collection gives back.</param>
+    /// <param name="SlabsFree">
+    /// What the slabs hold free between their pieces: the next pinned blocks are cut from it, whatever the rest is
+    /// (<see cref="QueryMemoryBudget.TryReserve"/>), and no table or other block of the work's ever is.
+    /// </param>
     /// <param name="Pending">What the library let go of and no collection took yet.</param>
     /// <param name="Grown">What of <paramref name="Live"/> came since the last full collection: blocks their holders dropped, or keep.</param>
-    internal readonly record struct Parts(long Live, long Uncertain, long Reclaimable, long PinnedFree, long Pending, long Grown)
+    internal readonly record struct Parts(long Live, long Uncertain, long Reclaimable, long PinnedFree, long SlabsFree, long Pending, long Grown)
     {
         /// <summary>The rest of the process's heap.</summary>
-        internal long Rest => Live + Uncertain + PinnedFree + Pending;
+        internal long Rest => Live + Uncertain + PinnedFree + SlabsFree + Pending;
     }
 
     /// <summary>
