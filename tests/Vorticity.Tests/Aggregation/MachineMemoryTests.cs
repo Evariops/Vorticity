@@ -2,6 +2,7 @@
 // the library's work may hold, whether a limit is set or not.
 using System;
 using System.Runtime.InteropServices;
+using Vorticity.Buffers;
 using Xunit;
 
 namespace Vorticity.Tests.Aggregation;
@@ -50,6 +51,10 @@ public sealed class MachineMemoryTests
         MachineMemory? machine = MachineMemory.Read();
         Assert.SkipWhen(machine is null, "The system does not tell what its memory has left.");
         Assert.InRange(machine.Available, 1, machine.Total);
+
+        // What the pools keep is taken off what the machine uses: blocks no one wrote to, which it does not hold, had the
+        // count start below zero, where it reads none, and 256 MiB taken showed as 89.
+        _ = HeldMemory.GiveBack(long.MaxValue);
 
         const int Taken = 256 << 20;
         const int Times = 20;
