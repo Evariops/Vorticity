@@ -57,7 +57,7 @@ public sealed class ShapeTests
 
         // Memory a question takes without being granted it, out of what a budget keeps aside of its ceiling: to end a batch
         // begun, or to give back what it holds. Work that asks waits for its turn (MemoryStep.HoldAsync), and is told no.
-        (Unasked, "src", 45),
+        (Unasked, "src", 44),
 
         // The filter that counted a failure let go before the body ran, which the body does now (VortexTelemetry.LetGo).
         (LetsGo, "src", 0),

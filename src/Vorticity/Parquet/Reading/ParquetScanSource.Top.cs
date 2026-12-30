@@ -21,52 +21,37 @@ internal sealed partial class ParquetScanSource
     private const int TopShare = 8;
 
     /// <summary>A window of a column the file does not lie in: the column read alone, then the other columns of the batches that hold the window's rows.</summary>
-    public bool ReadsTopLate(FieldExpr column, bool descending, long keep) =>
-        column is not FunctionFieldExpr && keep <= file.RowCount / TopShare && Leaf(column.Path) is not null && !Ordered(column.Path, descending);
+    public ValueTask<bool> ReadsTopLateAsync(FieldExpr column, bool descending, long keep, bool indexes, CancellationToken cancellationToken) =>
+        ValueTask.FromResult(column is not FunctionFieldExpr && keep <= file.RowCount / TopShare && Leaf(column.Path) is not null && !Ordered(column.Path, descending));
 
     /// <summary>
-    /// The places of the best <paramref name="keep"/> rows <paramref name="spec"/> keeps in the order of
-    /// <paramref name="path"/>: the file cut in pieces, those of the row groups whose statistics give the column the best
-    /// bound first, read side by side, each under the edge the top holds as it starts, which the row groups' statistics and
-    /// the page index prune by.
+    /// Gives <paramref name="top"/> the best rows <paramref name="spec"/> keeps: the file cut in pieces, those of the row
+    /// groups whose statistics give the column the best bound first, the first rows alone for an edge, then the pieces side
+    /// by side, each under the edge the top holds as it starts, which the row groups' statistics and the page index prune by.
     /// </summary>
-    public async ValueTask<long[]?> TopPositionsAsync(
-        ScanSpec spec, string path, bool descending, long keep, ScanCounters metrics, CancellationToken cancellationToken)
+    public async ValueTask<bool> FillTopAsync(ScanSpec spec, TopFeed top, ScanCounters metrics, CancellationToken cancellationToken)
     {
-        if (Leaf(path) is not { } leaf || spec.Take is not null)
+        if (Leaf(top.Path) is not { } leaf || spec.Take is not null)
         {
-            return null;
+            return false;
         }
 
-        using QueryMemory.Lease lease = QueryMemory.For(spec, Session);
         int degree = Session.DegreeOf(spec.Options.DegreeOfParallelism);
 
         // One column a piece: the lanes are the pieces', none its pages'.
-        spec = spec.Under(lease.Memory) with { Options = spec.Options with { DegreeOfParallelism = 1 } };
-        ScanSpec column = spec with { Projection = new Layouts.FieldMaskBuilder().Include(ToolPaths.Resolve(Schema, path)).Build() };
+        spec = spec with { Options = spec.Options with { DegreeOfParallelism = 1 } };
+        ScanSpec column = spec with { Projection = new Layouts.FieldMaskBuilder().Include(ToolPaths.Resolve(Schema, top.Path)).Build() };
         List<RowRange> pieces = Ranked(
             await PiecesAsync(column, Math.Max(degree, TopPieces), cancellationToken).ConfigureAwait(false) ?? [spec.Rows ?? new RowRange(0, file.RowCount)],
             leaf,
-            descending);
-        using TopKeep top = new TopKeep(Session, TopRows.TypeOf(this, path), descending, TopRows.Kept(keep), lease.Memory);
-        Lock gate = new Lock();
-        await Execution.Lanes.ForAsync(
-            Session.Lanes,
-            pieces.Count,
-            degree,
-            async (piece, token) =>
-            {
-                FilterLiteral? edge;
-                lock (gate)
-                {
-                    edge = top.Edge;
-                }
+            top.Descending);
+        if (pieces.Count > 0)
+        {
+            RowRange lead = TopRows.Lead(pieces[0], top.Keep, block: 1, top.Descending);
+            await TopRows.PiecesAsync(this, spec, lead, TopRows.Without(pieces, lead), reaches: null, top, degree, metrics, cancellationToken).ConfigureAwait(false);
+        }
 
-                ScanSpec rows = spec with { Rows = pieces[piece], Filter = TopRows.Bounded(spec.Filter, path, edge, descending) };
-                await TopRows.FeedAsync(this, rows, path, top, gate, metrics, token).ConfigureAwait(false);
-            },
-            cancellationToken).ConfigureAwait(false);
-        return top.Places(cancellationToken);
+        return true;
     }
 
     /// <summary>

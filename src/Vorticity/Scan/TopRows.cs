@@ -16,7 +16,7 @@ namespace Vorticity;
 /// <summary>
 /// A window of the rows in the order of a column, read late (spec G, 2): the places of its best rows first, from the filter
 /// and the column alone, then the rows at those places, sorted back by the column. What a projection ordered and bounded
-/// reads from a source that says so (<see cref="IRowsCapability.ReadsTopLate"/>), in place of a walk of a key source.
+/// reads from a source that says so (<see cref="IRowsCapability.ReadsTopLateAsync"/>), in place of a walk of a key source.
 /// </summary>
 internal static class TopRows
 {
@@ -38,8 +38,7 @@ internal static class TopRows
         // Rows asked for by their places are few already: read as they are asked for, all of them sorted.
         if (spec.Take is null)
         {
-            long[] places = await source.Rows.TopPositionsAsync(unordered, path, spec.Descending, keep, metrics, cancellationToken).ConfigureAwait(false)
-                ?? await PlacesAsync(source, unordered, path, spec.Descending, keep, metrics, cancellationToken).ConfigureAwait(false);
+            long[] places = await PlacesAsync(source, unordered, path, spec.Descending, keep, metrics, cancellationToken).ConfigureAwait(false);
             if (places.Length == 0)
             {
                 yield break;
@@ -111,28 +110,113 @@ internal static class TopRows
 
     /// <summary>
     /// The places of the best <paramref name="keep"/> rows <paramref name="spec"/> keeps in the order of
-    /// <paramref name="path"/>, ascending: one read of the filter and the column, its batches numbered.
+    /// <paramref name="path"/>, ascending: a null last whichever the direction, a tie to the earlier place.
     /// </summary>
     internal static async ValueTask<long[]> PlacesAsync(
         ScanSource source, ScanSpec spec, string path, bool descending, long keep, ScanCounters metrics, CancellationToken cancellationToken)
     {
         using QueryMemory.Lease lease = QueryMemory.For(spec, source.Session);
         using TopKeep top = new TopKeep(source.Session, TypeOf(source, path), descending, Kept(keep), lease.Memory);
-        await FeedAsync(source, spec.Under(lease.Memory), path, top, null, metrics, cancellationToken).ConfigureAwait(false);
+        await FillAsync(source, spec.Under(lease.Memory), new TopFeed(top, path, descending), metrics, cancellationToken).ConfigureAwait(false);
         return top.Places(cancellationToken);
     }
 
+    /// <summary>Gives <paramref name="top"/> the rows <paramref name="spec"/> keeps of <paramref name="source"/>, as the source knows best, or by one read of the filter and the column.</summary>
+    internal static async ValueTask FillAsync(ScanSource source, ScanSpec spec, TopFeed top, ScanCounters metrics, CancellationToken cancellationToken)
+    {
+        if (!await source.Rows.FillTopAsync(spec, top, metrics, cancellationToken).ConfigureAwait(false))
+        {
+            await FeedAsync(source, spec, top, metrics, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Gives <paramref name="top"/> the rows of <paramref name="lead"/>, read alone for the edge the others start under, then
+    /// those of <paramref name="pieces"/>, from the best a source knows of, side by side: each under the edge the top holds as it
+    /// starts, or not read at all once <paramref name="reaches"/> says that no row of it enters past that edge.
+    /// </summary>
+    /// <remarks>Read side by side from the first, as many pieces as lanes were read whole, under no edge.</remarks>
+    internal static async ValueTask PiecesAsync(
+        ScanSource source, ScanSpec spec, RowRange lead, List<RowRange> pieces, Func<RowRange, bool>? reaches, TopFeed top, int degree, ScanCounters metrics,
+        CancellationToken cancellationToken)
+    {
+        bool requests = source.Cost is { ReadsRoundTrips: true };
+        if (!requests)
+        {
+            // Every lane reads a piece of its own: none is left to decode a piece's next batch ahead of it.
+            spec = spec with { Options = spec.Options with { Prefetch = 0 } };
+        }
+
+        await FeedAsync(source, spec with { Rows = lead }, top, metrics, cancellationToken).ConfigureAwait(false);
+        top.Settle(cancellationToken);
+        Func<int, CancellationToken, ValueTask> read = (piece, token) =>
+            reaches is null || top.Edge is null || reaches(pieces[piece])
+                ? FeedAsync(source, spec with { Rows = pieces[piece] }, top, metrics, token)
+                : default;
+
+        // Over a store, the pieces wait on their requests, as many at once as it answers well; elsewhere they compute, a lane each.
+        if (requests)
+        {
+            await Execution.Waits.ForAsync(pieces.Count, Math.Max(degree, StoreReads), read, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            await Execution.Lanes.ForAsync(source.Session.Lanes, pieces.Count, degree, read, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>The pieces read at once over a store at least, whatever the degree: each waits a round trip for a few blocks.</summary>
+    private const int StoreReads = 16;
+
+    /// <summary>
+    /// The rows of <paramref name="first"/>, the piece of the best rows a source knows of, to read alone (<see cref="PiecesAsync"/>):
+    /// as many as a top of <paramref name="keep"/> rows sets a close edge by, in whole blocks of <paramref name="block"/>; its
+    /// last ones when <paramref name="last"/>, where a column that climbs with the rows has its greatest.
+    /// </summary>
+    internal static RowRange Lead(RowRange first, int keep, long block, bool last)
+    {
+        long rows = Math.Max(LeadRows, 2L * keep);
+        return last
+            ? new RowRange(Math.Max(first.Start, (first.End - rows) / block * block), first.End)
+            : new RowRange(first.Start, Math.Min(first.End, (first.Start + rows + block - 1) / block * block));
+    }
+
+    /// <summary><paramref name="pieces"/> without the rows of <paramref name="lead"/>, what is left of each on either side in its place.</summary>
+    internal static List<RowRange> Without(IReadOnlyList<RowRange> pieces, RowRange lead)
+    {
+        List<RowRange> left = new List<RowRange>(pieces.Count + 1);
+        foreach (RowRange piece in pieces)
+        {
+            RowRange before = new RowRange(piece.Start, Math.Max(piece.Start, Math.Min(piece.End, lead.Start)));
+            RowRange after = new RowRange(Math.Min(piece.End, Math.Max(piece.Start, lead.End)), piece.End);
+            if (!before.IsEmpty)
+            {
+                left.Add(before);
+            }
+
+            if (!after.IsEmpty)
+            {
+                left.Add(after);
+            }
+        }
+
+        return left;
+    }
+
+    /// <summary>The rows read alone before the others at least (<see cref="Lead"/>).</summary>
+    private const int LeadRows = 16_384;
+
     /// <summary>
     /// Gives <paramref name="top"/> the rows <paramref name="spec"/> keeps of <paramref name="source"/>: the column of the
-    /// order read alone beside the filter, the batches whole with their selection, which number their rows; each under
-    /// <paramref name="gate"/>, when reads beside this one feed the same top.
+    /// order read alone beside the filter, the batches whole with their selection, which number their rows; under the edge
+    /// the top holds as the read starts, which the zone maps and the statistics prune by.
     /// </summary>
-    internal static async ValueTask FeedAsync(
-        ScanSource source, ScanSpec spec, string path, TopKeep top, Lock? gate, ScanCounters metrics, CancellationToken cancellationToken)
+    internal static async ValueTask FeedAsync(ScanSource source, ScanSpec spec, TopFeed top, ScanCounters metrics, CancellationToken cancellationToken)
     {
         ScanSpec pass = spec with
         {
-            Projection = new FieldMaskBuilder().Include(ToolPaths.Resolve(source.Schema, path)).Build(),
+            Filter = top.Bounded(spec.Filter),
+            Projection = new FieldMaskBuilder().Include(ToolPaths.Resolve(source.Schema, top.Path)).Build(),
             Take = null,
             PositionsUnread = false,
             KeepEncodings = false,
@@ -141,21 +225,14 @@ internal static class TopRows
             Options = spec.Options with { Compact = false },
         };
 
-        FieldExpr column = new ColumnFieldExpr(path);
+        FieldExpr column = new ColumnFieldExpr(top.Path);
         await foreach (RecordBatch batch in source.Rows.BatchesAsync(pass, metrics).WithCancellation(cancellationToken).ConfigureAwait(false))
         {
-            int rows = batch.RowCount;
-            int node = FilterEvaluator.Resolve(batch.Arena, batch.RootIndex, column, rows);
-            if (gate is null)
-            {
-                top.Add(batch.Arena, node, rows, batch.SelectionWords, batch.StartRow, cancellationToken);
-                continue;
-            }
+            top.Add(batch, FilterEvaluator.Resolve(batch.Arena, batch.RootIndex, column, batch.RowCount), cancellationToken);
 
-            lock (gate)
-            {
-                top.Add(batch.Arena, node, rows, batch.SelectionWords, batch.StartRow, cancellationToken);
-            }
+            // Its rows are in the top, and nothing it holds is waited for: where more lanes are held than there are, a read that
+            // came back from a wait on one, this one goes on once it has its turn.
+            await Execution.HeldLane.GiveWayAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 

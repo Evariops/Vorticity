@@ -404,6 +404,138 @@ internal sealed class FileScanSource : ScanSource, IRowsCapability, IStatisticsC
     public long ReadAheadBytes(ScanSpec spec) =>
         _file.Source.ReadsInPlace || spec.MatchesNothing ? 0 : Builder(spec, new ScanCounters()).LargestSplitBytes();
 
+    /// <summary>
+    /// A window of a column no key source orders the file by, neither sorted nor indexed: the column read alone, then the other
+    /// columns at the window's rows.
+    /// </summary>
+    public async ValueTask<bool> ReadsTopLateAsync(FieldExpr column, bool descending, long keep, bool indexes, CancellationToken cancellationToken)
+    {
+        if (column is FunctionFieldExpr)
+        {
+            return false;
+        }
+
+        (KeySource? source, _) = await KeyCursorBuilder.OpenSourceAsync(_file, column.Path, indexes, cancellationToken).ConfigureAwait(false);
+        if (source is null)
+        {
+            return true;
+        }
+
+        await source.DisposeAsync().ConfigureAwait(false);
+        return false;
+    }
+
+    /// <summary>
+    /// Gives <paramref name="top"/> the best rows <paramref name="spec"/> keeps: the file cut in pieces, those whose zones hold
+    /// the best bound first, the zones of the best one alone for an edge, then the pieces side by side, each left out once its
+    /// zones do not reach the edge the top holds.
+    /// </summary>
+    public async ValueTask<bool> FillTopAsync(ScanSpec spec, TopFeed top, ScanCounters metrics, CancellationToken cancellationToken)
+    {
+        RowRange whole = new RowRange(0, _file.RowCount);
+        RowRange rows = spec.Rows is { } asked ? asked.Intersect(whole) : whole;
+        if (spec.MatchesNothing || spec.Take is not null || rows.Length <= 2 * LeastPieceRows)
+        {
+            return false;
+        }
+
+        // What another source of the union found may leave the whole file out, by its statistics.
+        if (top.Bounded(spec.Filter) is { } bounded && Refuse(spec with { Filter = bounded }, metrics))
+        {
+            return true;
+        }
+
+        int degree = Session.DegreeOf(spec.Options.DegreeOfParallelism);
+        Compute.ZoneColumn? zones = spec.Options.UseStatistics ? await ZonesAsync(top.Path, metrics, cancellationToken).ConfigureAwait(false) : null;
+        long block = zones?.ZoneLength ?? Compute.ZoneColumn.LoneZoneRows;
+        long size = Math.Clamp(rows.Length / (PiecesPerLane * (long)degree), LeastPieceRows, MostPieceRows);
+        size = Math.Max(1, size / block) * block;
+        List<(RowRange Rows, FilterLiteral? Bound)> ranked = [];
+        for (long start = rows.Start; start < rows.End;)
+        {
+            RowRange piece = new RowRange(start, Math.Min(rows.End, ((start / size) + 1) * size));
+            ranked.Add((piece, zones is null ? null : Best(zones, zones.Zones(piece), top.Descending).Bound));
+            start = piece.End;
+        }
+
+        // The best bound first, a piece of none before them: it may hold anything. Alike, in the order of the file, or from its
+        // end descending, where a column that climbs with the rows, a time, holds its greatest.
+        bool decimals = zones?.IsDecimal ?? false;
+        ranked.Sort((left, right) =>
+            Better(left.Bound, right.Bound, top.Descending, decimals) is var order and not 0 ? order
+            : top.Descending ? right.Rows.Start.CompareTo(left.Rows.Start) : left.Rows.Start.CompareTo(right.Rows.Start));
+        List<RowRange> pieces = ranked.ConvertAll(static piece => piece.Rows);
+        RowRange lead = pieces[0];
+        if (zones is not null && ranked[0].Bound is not null)
+        {
+            long at = Best(zones, zones.Zones(lead), top.Descending).Zone * block;
+            lead = TopRows.Lead(new RowRange(Math.Max(lead.Start, at), lead.End), top.Keep, block, last: false);
+        }
+        else
+        {
+            lead = TopRows.Lead(lead, top.Keep, block, last: top.Descending);
+        }
+
+        Func<RowRange, bool>? reaches = zones is null
+            ? null
+            : piece => top.Bounded(filter: null) is not { } past || new Compute.ZonePruner(past, [zones]).MayMatch(piece);
+        spec = spec with { Options = spec.Options with { DegreeOfParallelism = 1 } };
+        await TopRows.PiecesAsync(this, spec, lead, TopRows.Without(pieces, lead), reaches, top, degree, metrics, cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    /// <summary>The pieces a top cuts a file into for each lane, so that most are read under the edge the first ones set.</summary>
+    private const int PiecesPerLane = 8;
+
+    /// <summary>The rows of a piece at least: fewer cost more to plan than to read.</summary>
+    private const int LeastPieceRows = 1 << 16;
+
+    /// <summary>The rows of a piece at most: a lane alone reads the edge again after each.</summary>
+    private const int MostPieceRows = 1 << 20;
+
+    /// <summary>The zone map of the column at <paramref name="path"/>, read once a file; null for a column that keeps none.</summary>
+    private async ValueTask<Compute.ZoneColumn?> ZonesAsync(string path, ScanCounters metrics, CancellationToken cancellationToken)
+    {
+        Compute.ZonePruningPlan.PruningPlan plan = await Compute.ZonePruningPlan
+            .PlanAsync(_file, _file.LayoutTree, Expr.IsNotNull(Expr.Field(path)), cancellationToken, steps: null, metrics)
+            .ConfigureAwait(false);
+        return plan.Zones?.Column(path) is { HasStatistics: true } zones ? zones : null;
+    }
+
+    /// <summary>The zone of <paramref name="range"/> of the best bound, its greatest value descending, its least ascending; the first of no bound, which may hold anything.</summary>
+    private static (int Zone, FilterLiteral? Bound) Best(Compute.ZoneColumn zones, Compute.ZoneRange range, bool descending)
+    {
+        (int Zone, FilterLiteral? Bound) best = (range.Start, null);
+        for (int zone = range.Start; zone < range.End; zone++)
+        {
+            Compute.ZoneBounds bounds = zones.Bounds(zone);
+            if (!(descending ? bounds.HasMax : bounds.HasMin))
+            {
+                return (zone, null);
+            }
+
+            FilterLiteral bound = descending ? bounds.Max : bounds.Min;
+            if (zone == range.Start || Better(bound, best.Bound, descending, zones.IsDecimal) < 0)
+            {
+                best = (zone, bound);
+            }
+        }
+
+        return best;
+    }
+
+    /// <summary>Which of two bounds comes first: none, which bounds nothing, then the best; 0 for two alike or not compared.</summary>
+    private static int Better(FilterLiteral? left, FilterLiteral? right, bool descending, bool decimals)
+    {
+        if (left is not { } a || right is not { } b)
+        {
+            return left is null == right is null ? 0 : left is null ? -1 : 1;
+        }
+
+        int order = ExtremeOrder.Compare(a, b, decimals) ?? 0;
+        return descending ? -order : order;
+    }
+
     public async ValueTask<IKeyWalker> OpenKeysAsync(string path, bool distinct, bool indexes, CancellationToken cancellationToken) =>
         await KeysOf(path, distinct, indexes).OpenAsync(cancellationToken).ConfigureAwait(false);
 

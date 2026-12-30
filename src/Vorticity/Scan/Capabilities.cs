@@ -87,17 +87,21 @@ internal interface IRowsCapability
     /// when <paramref name="descending"/>, reads cheaper late (spec G, 2): the column read alone, the places of the window's
     /// rows kept, then the other columns at those places, rather than walked in the order from a key source, or every row
     /// sorted. A dataset on any column but the first of its sort key, in whose order its objects lie; a Parquet file on a
-    /// column it does not lie in, for a window well under its rows.
+    /// column it does not lie in, for a window well under its rows; a file on a column it has no key source for.
     /// </summary>
-    bool ReadsTopLate(FieldExpr column, bool descending, long keep) => false;
+    /// <param name="column">The column of the order.</param>
+    /// <param name="descending">Whether the largest comes first.</param>
+    /// <param name="keep">The rows of the window, and those it passes over.</param>
+    /// <param name="indexes">Whether the read may use the source's indexes.</param>
+    /// <param name="cancellationToken">Cancels what the source reads to say it: its index directory, once.</param>
+    ValueTask<bool> ReadsTopLateAsync(FieldExpr column, bool descending, long keep, bool indexes, CancellationToken cancellationToken) => ValueTask.FromResult(false);
 
     /// <summary>
-    /// The places of the best <paramref name="keep"/> rows <paramref name="spec"/> keeps in the order of
-    /// <paramref name="path"/>, ascending, a null last and a tie to the earlier place (spec G, 2); null for the one read of
-    /// the filter and the column that serves every source. A dataset reads its objects and granules best first (spec G, 3).
+    /// Gives <paramref name="top"/> the rows <paramref name="spec"/> keeps that may enter it, its best first where the source
+    /// knows them (spec G, 2); false, and nothing given, for the one read of the filter and the column that serves every
+    /// source. A dataset reads its objects and granules best first (spec G, 3).
     /// </summary>
-    ValueTask<long[]?> TopPositionsAsync(ScanSpec spec, string path, bool descending, long keep, ScanCounters metrics, CancellationToken cancellationToken) =>
-        ValueTask.FromResult<long[]?>(null);
+    ValueTask<bool> FillTopAsync(ScanSpec spec, TopFeed top, ScanCounters metrics, CancellationToken cancellationToken) => ValueTask.FromResult(false);
 }
 
 /// <summary>What a source knows of its rows before reading them (spec B, 8): their number, bounds, and what rules a filter out.</summary>

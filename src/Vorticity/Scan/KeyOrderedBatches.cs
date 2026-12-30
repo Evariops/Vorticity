@@ -555,7 +555,7 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
                     ComponentKind.Index,
                     $"InKeyOrder(\"{_owner._path}\") needs a key source: the column is neither stated sorted " +
                     "nor indexed with IndexPolicy.SortedRuns, and ordering an unindexed column would mean " +
-                    "holding the whole column in memory.");
+                    "holding the whole column in memory. The first rows of the order need none: a Select and its Take.");
                 source.Share(_held, _retained);
                 _slices = await ExactCover.RangeAsync(_owner._filter, source, _owner._path, _token).ConfigureAwait(false);
             }
