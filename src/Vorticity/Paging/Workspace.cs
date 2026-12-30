@@ -48,6 +48,7 @@ internal sealed class Workspace : MemoryHolder, IDisposable
 
     private int _state;
     private int _doomed;
+    private bool _pinned;
 
     // Nothing stands between the space and its next step: no room to wait for, no page to read back, no state half laid out.
     private bool _ready;
@@ -95,10 +96,10 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     internal bool IsOwed => _gaveTo is not null;
 
     /// <summary>Whether laying it out gives enough back: it holds a quarter more than the last layout left it with.</summary>
-    internal bool CanGive => _failure is null && Present > Math.Max(Atomic.Read(in _least) * 5 / 4, _scratchBytes + ((long)LeastPages * Work.PageBytes));
+    internal bool CanGive => !IsPinned && _failure is null && Present > Math.Max(Atomic.Read(in _least) * 5 / 4, _scratchBytes + ((long)LeastPages * Work.PageBytes));
 
     /// <summary>Whether laying it out gives anything back: for the last resort, when nothing else moves.</summary>
-    internal bool HasMore => _failure is null && Present > Math.Max(Atomic.Read(in _least), _scratchBytes);
+    internal bool HasMore => !IsPinned && _failure is null && Present > Math.Max(Atomic.Read(in _least), _scratchBytes);
 
     /// <summary>What a layout is known to give back.</summary>
     internal long Promise => Math.Max(0, Present - Atomic.Read(in _least));
@@ -124,6 +125,34 @@ internal sealed class Workspace : MemoryHolder, IDisposable
         return new StepAwaitable(this, SettleAsync(cancellationToken));
     }
 
+    /// <summary>
+    /// Whether the state stays in memory, read outside any step: by who builds rows out of it, or merges it into another.
+    /// Set within a step alone, or the engine might be laying it out; never kept while its lane waits for a reader.
+    /// </summary>
+    internal bool IsPinned
+    {
+        get => Volatile.Read(ref _pinned);
+        set => Volatile.Write(ref _pinned, value);
+    }
+
+    /// <summary>
+    /// The lane is done with its state: lays it out in pages, as the engine would for want of room. The pages stay in memory
+    /// for as long as there is some.
+    /// </summary>
+    internal async ValueTask EmptyAsync(CancellationToken cancellationToken)
+    {
+        using (Step step = await StepAsync(cancellationToken))
+        {
+            _halfway = true;
+            _ready = false;
+        }
+
+        // The next step begins once the layout is done.
+        using (Step step = await StepAsync(cancellationToken))
+        {
+        }
+    }
+
     /// <summary>Takes hold of the space, if nobody does.</summary>
     internal bool TryHold() => Interlocked.CompareExchange(ref _state, Held, AtRest) == AtRest;
 
@@ -138,6 +167,18 @@ internal sealed class Workspace : MemoryHolder, IDisposable
         }
 
         return new Span<byte>(place.Bytes, 0, block.Length);
+    }
+
+    /// <summary>The bytes of <paramref name="block"/>, as the array they lie in: for what writes in several calls of one step.</summary>
+    internal byte[] ArrayOf(Block block)
+    {
+        ref Place place = ref _places[block.Place];
+        if (place.Turn != block.Turn)
+        {
+            ThrowReturned();
+        }
+
+        return place.Bytes!;
     }
 
     /// <summary>A block cut from the credit, more pages taken for it when there is room (<see cref="Step.TryRent"/>).</summary>

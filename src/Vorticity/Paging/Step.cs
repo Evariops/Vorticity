@@ -49,7 +49,24 @@ internal readonly ref struct Step : IDisposable
     /// A page, its bytes left as they are: the one size that can be set aside (<see cref="Spool.Add"/>). False as
     /// <see cref="TryRent"/>. Who just gave a full page to a spool gets the room of it back, before anyone else.
     /// </summary>
-    internal bool TryRentPage(out Block page) => _space.TryRent(_space.Engine.PageBytes, clears: false, out page);
+    internal bool TryRentPage(out Block page) => _space.TryRent(_space.Work.PageBytes, clears: false, out page);
+
+    /// <summary>
+    /// A block of <paramref name="bytes"/> bytes, not cleared, if there is room now: something faster is done with it, which
+    /// goes without all the same. Refused, nobody waits for it.
+    /// </summary>
+    internal bool TryRentSpare(long bytes, out Block block)
+    {
+        long wanted = _space.Wanted;
+        if (bytes <= int.MaxValue && _space.TryRent((int)bytes, clears: false, out block))
+        {
+            return true;
+        }
+
+        _space.Wanted = wanted;
+        block = default;
+        return false;
+    }
 
     /// <summary>Gives <paramref name="block"/> back, and forgets it; nothing for one never rented.</summary>
     internal void Return(ref Block block)

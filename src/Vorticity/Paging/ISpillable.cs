@@ -21,8 +21,8 @@ internal interface ISpillable
     /// keeps from one step to the next must hold afterwards: a count of the rows it took does, the number of a group does not.
     /// </para>
     /// <para>
-    /// A state holds the pages it fills from its start, one a packet: a page given back full makes room for the next one, so
-    /// that laying a state out never takes more memory than it holds.
+    /// It fills one page at a time: a page given back full makes room for the next one, so that laying a state out never takes
+    /// more than a page beside it.
     /// </para>
     /// </remarks>
     bool ToPages(in Step step);
