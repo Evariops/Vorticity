@@ -141,10 +141,10 @@ public sealed class MemoryTurnTests
         using MemoryStep first = oldest.Step();
         using MemoryStep second = middle.Step();
         using MemoryStep third = youngest.Step();
-        Task<bool> last = third.RoomAsync(Mib / 8, Ct, gives: true).AsTask();
-        Task<bool> next = second.RoomAsync(Mib / 8, Ct, gives: true).AsTask();
+        Task<bool> last = third.RoomAsync(Mib / 8, Ct, gives: Mib / 4).AsTask();
+        Task<bool> next = second.RoomAsync(Mib / 8, Ct, gives: Mib / 4).AsTask();
         Assert.False(last.IsCompleted);
-        Task<bool> one = first.RoomAsync(Mib / 2, Ct, gives: true).AsTask();
+        Task<bool> one = first.RoomAsync(Mib / 2, Ct, gives: Mib / 4).AsTask();
 
         Assert.False(await last.WaitAsync(Soon, Ct));
         Assert.True(third.ToldToGive);
@@ -155,6 +155,81 @@ public sealed class MemoryTurnTests
         Assert.False(first.ToldToGive);
         Assert.False(next.IsCompleted);
         Assert.Equal(Mib, budget.ReservedBytes);
+    }
+
+    /// <summary>
+    /// Others go on, and may for long: a question that waits, begun after the first of the line, is told to give back what it
+    /// holds all the same, which it does nothing with; one at a time, and none for a question that began before.
+    /// </summary>
+    [Fact]
+    public async Task AYoungerThatWaitsGivesBackWhileOthersGoOn()
+    {
+        QueryMemoryBudget budget = new QueryMemoryBudget(Mib, QueryMemoryBudget.Process) { BoundsAsProcess = true };
+        using QueryMemory goingOn = new QueryMemory(budget);
+        using QueryMemory older = new QueryMemory(budget);
+        using QueryMemory asking = new QueryMemory(budget);
+        using QueryMemory younger = new QueryMemory(budget);
+        using QueryMemory youngest = new QueryMemory(budget);
+        Assert.True(older.TryGrow(Mib / 2));
+        Assert.True(younger.TryGrow(Mib / 4));
+        Assert.True(youngest.TryGrow(Mib / 4));
+        using QueryMemory.Doing running = goingOn.Runs();
+        using MemoryStep first = older.Step();
+        using MemoryStep second = asking.Step();
+        using MemoryStep third = younger.Step();
+        using MemoryStep fourth = youngest.Step();
+        Task<bool> last = fourth.RoomAsync(Mib / 8, Ct, gives: Mib / 4).AsTask();
+        Task<bool> next = third.RoomAsync(Mib / 8, Ct, gives: Mib / 4).AsTask();
+        Task<bool> one = second.RoomAsync(Mib / 2, Ct).AsTask();
+
+        Assert.False(await last.WaitAsync(Soon, Ct));
+        Assert.True(fourth.ToldToGive);
+        Assert.False(next.IsCompleted);
+        youngest.Shrink(Mib / 4);
+        Assert.False(next.IsCompleted);
+
+        // What it held is given back and it waits again: the next is told, the room it left not being enough.
+        Task<bool> again = fourth.RoomAsync(Mib / 8, Ct).AsTask();
+        Assert.False(await next.WaitAsync(Soon, Ct));
+        younger.Shrink(Mib / 4);
+        Assert.True(await one.WaitAsync(Soon, Ct));
+        Assert.False(again.IsCompleted);
+
+        // The first to begin waits now: none is told to give for one that began after it.
+        Task<bool> before = first.RoomAsync(Mib / 8, Ct, gives: Mib / 2).AsTask();
+        Assert.False(before.IsCompleted);
+        Assert.False(first.ToldToGive);
+        second.GiveBackAhead();
+        Assert.True(await before.WaitAsync(Soon, Ct));
+        Assert.True(await again.WaitAsync(Soon, Ct));
+    }
+
+    /// <summary>
+    /// Told to give back little, a question writes a run that relieves no one: the youngest of those that hold what is worth
+    /// one is told, not the youngest of all.
+    /// </summary>
+    [Fact]
+    public async Task ThoseThatHoldLittleAreLeftAlone()
+    {
+        QueryMemoryBudget budget = new QueryMemoryBudget(Mib, QueryMemoryBudget.Process) { BoundsAsProcess = true };
+        using QueryMemory oldest = new QueryMemory(budget);
+        using QueryMemory large = new QueryMemory(budget);
+        using QueryMemory little = new QueryMemory(budget);
+        Assert.True(large.TryGrow(Mib - (Mib / 32)));
+        Assert.True(little.TryGrow(Mib / 32));
+        using MemoryStep first = oldest.Step();
+        using MemoryStep second = large.Step();
+        using MemoryStep third = little.Step();
+        Task<bool> last = third.RoomAsync(Mib / 8, Ct, gives: Mib / 32).AsTask();
+        Task<bool> next = second.RoomAsync(Mib / 8, Ct, gives: Mib - (Mib / 32)).AsTask();
+        Task<bool> one = first.RoomAsync(Mib / 2, Ct).AsTask();
+
+        Assert.False(await next.WaitAsync(Soon, Ct));
+        Assert.True(second.ToldToGive);
+        Assert.False(last.IsCompleted);
+        large.Shrink(Mib - (Mib / 32));
+        Assert.True(await one.WaitAsync(Soon, Ct));
+        Assert.True(await last.WaitAsync(Soon, Ct));
     }
 
     /// <summary>
@@ -179,9 +254,9 @@ public sealed class MemoryTurnTests
         using MemoryStep first = oldest.Step();
         using MemoryStep second = younger.Step();
         using MemoryStep third = youngest.Step();
-        Task<bool> unrelated = third.RoomAsync(Mib / 8, Ct, gives: true).AsTask();
-        Task<bool> last = second.RoomAsync(Mib / 8, Ct, gives: true).AsTask();
-        Task<bool> one = first.RoomAsync(Mib / 2, Ct, gives: true).AsTask();
+        Task<bool> unrelated = third.RoomAsync(Mib / 8, Ct, gives: Mib / 4).AsTask();
+        Task<bool> last = second.RoomAsync(Mib / 8, Ct, gives: Mib / 4).AsTask();
+        Task<bool> one = first.RoomAsync(Mib / 2, Ct, gives: Mib / 4).AsTask();
 
         Assert.False(await last.WaitAsync(Soon, Ct));
         Assert.False(unrelated.IsCompleted);

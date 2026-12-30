@@ -2238,19 +2238,24 @@ internal sealed class AggregationPartition
     {
         MemoryStep step = Step!;
         bool gave = true;
-        while (gave && Gives)
+        long given = 0;
+        while (gave && (Gives || given > 0))
         {
             Stock(rows);
-            if (await step.RoomAsync(MostFor(rows), cancellationToken, gives: true).ConfigureAwait(false))
+            long holds = _core?.Core.HeldBytes ?? TableBytes;
+            if (await step.RoomAsync(given + MostFor(rows), cancellationToken, gives: Gives ? holds : 0).ConfigureAwait(false))
             {
                 return;
             }
 
-            if (!step.ToldToGive && WeighsLittle)
+            if (!step.ToldToGive && (given > 0 || WeighsLittle))
             {
                 break;
             }
 
+            // Told to give back what it held, for an older question, it goes on once there is room for as much: on the first
+            // bytes that came free, 32 questions each took a little again, and the first of them had them all write it anew.
+            given = step.ToldToGive ? holds : 0;
             gave = await GiveAsync(step, cancellationToken).ConfigureAwait(false);
         }
 
@@ -2505,7 +2510,7 @@ internal sealed class AggregationPartition
     private async ValueTask EmptyIntoAsync(GroupCore core, MemoryStep? step, CancellationToken cancellationToken)
     {
         long emptied = core.EmptyingBytes(Keys!.Count);
-        if (step is not null && !await step.RoomAsync(emptied, cancellationToken, gives: core.Spills).ConfigureAwait(false))
+        if (step is not null && !await step.RoomAsync(emptied, cancellationToken, gives: core.Spills ? TableBytes : 0).ConfigureAwait(false))
         {
             if (core.Spills)
             {
@@ -2643,8 +2648,10 @@ internal sealed class AggregationPartition
         {
             _stayed = true;
             _spilling = true;
-            if (!MemoryPressed())
+            if (!MemoryPressed() || Memory!.OthersShare(Pressing()))
             {
+                // What other questions hold comes back in the line, which the lane joins before its next rows: the first to
+                // begin has it from the last, whose groups go to the scratch instead of its own.
                 return;
             }
 

@@ -54,7 +54,7 @@ public sealed partial class VortexFileWriter
             GoesOn(-1);
             try
             {
-                if (await budget.TurnAsync(bytes, step, gives: false, cancellationToken).ConfigureAwait(false) is not { } grant)
+                if (await budget.TurnAsync(bytes, step, gives: 0, cancellationToken).ConfigureAwait(false) is not { } grant)
                 {
                     return false;
                 }

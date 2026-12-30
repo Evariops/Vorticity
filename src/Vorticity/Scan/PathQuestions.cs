@@ -250,7 +250,7 @@ internal sealed class CensusMemory(QueryMemory? memory) : IDisposable
         }
 
         using MemoryStep step = memory.Step();
-        if (!await step.RoomAsync(more, cancellationToken, gives: true).ConfigureAwait(false))
+        if (!await step.RoomAsync(more, cancellationToken, gives: _held).ConfigureAwait(false))
         {
             return false;
         }
