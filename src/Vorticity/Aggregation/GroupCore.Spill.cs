@@ -559,6 +559,13 @@ internal sealed partial class GroupCore
                 {
                     await WriteTablesAsync(part, met, emitted: true, cancellationToken).ConfigureAwait(false);
                 }
+                else
+                {
+                    foreach (SubTable table in met)
+                    {
+                        table.Release();
+                    }
+                }
 
                 account.LetGo();
                 if (since.Length > 0)

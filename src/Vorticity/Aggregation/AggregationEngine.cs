@@ -1545,6 +1545,7 @@ internal sealed class AggregationPartition
     internal void HandTo(AggregationPartition retired)
     {
         // What the tables it replaces held, little or nothing, given back first.
+        retired.ReturnTables();
         retired.GiveBack();
         retired.Keys = Keys;
         retired.Slots = Slots;
@@ -1594,6 +1595,7 @@ internal sealed class AggregationPartition
         // The key blocks the table counted, kept: its keys go.
         (long range, long code, long hashed) = Keys!.Blocks;
         _evictedBlocks = (_evictedBlocks.ByRange + range, _evictedBlocks.ByCode + code, _evictedBlocks.Hashed + hashed);
+        ReturnTables();
         GiveBack();
         Renew();
         _arrays?.Relieved();
@@ -2476,7 +2478,28 @@ internal sealed class AggregationPartition
         _arrays?.Clear();
     }
 
-    /// <summary>What the partition's tables held of its query's memory given back, the tables themselves left to the next collection.</summary>
+    /// <summary>
+    /// The arrays of the lane's keys, records and slots back to the pool in the middle of the pass, its groups written to the
+    /// scratch or held by another, for the tables made after them: but for the settled slots, which every lane shares.
+    /// </summary>
+    /// <remarks>
+    /// Their bytes alone given back, the arrays went to the collector: 32 group bys by texts under 1 GiB made 4 GiB of them
+    /// again, each a table that had just been let go.
+    /// </remarks>
+    private void ReturnTables()
+    {
+        Keys?.Release();
+        Records?.Release();
+        for (int i = 0; i < Slots.Length; i++)
+        {
+            if (!ReferenceEquals(Slots[i], _settledSlots[i]))
+            {
+                Slots[i].Release();
+            }
+        }
+    }
+
+    /// <summary>What the partition's tables held of its query's memory given back: their arrays returned first (<see cref="ReturnTables"/>), or left to the next collection.</summary>
     private void GiveBack()
     {
         if (Memory is { } memory)
@@ -2662,7 +2685,9 @@ internal sealed class AggregationPartition
             // budget: one that holds no group yet is hashed from now on, as each run's next is.
             if (!_hashed && Keys!.Count == 0)
             {
-                Keys = Keys.ForSpill(_arrays);
+                GroupKeys numbered = Keys;
+                Keys = numbered.ForSpill(_arrays);
+                numbered.Release();
                 _hashed = true;
             }
 

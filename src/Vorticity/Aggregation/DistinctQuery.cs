@@ -940,6 +940,7 @@ internal sealed class DistinctBatches : ResultBatches
     /// <summary>The part's set let go, with what its account held of the query's memory.</summary>
     private void LetPartGo()
     {
+        _set?.Release();
         _set = null;
         _setAccount?.LetGo();
         _setAccount = null;

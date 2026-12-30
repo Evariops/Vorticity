@@ -1428,6 +1428,7 @@ internal sealed class RunMerge(
             attempt.Held = account.Reserved + attempt.StatesRead + (buffer?.Held ?? 0);
             buffer?.Release();
             attempt.Reading.LetGo();
+            LetPartGo(keys, slots);
             account.LetGo();
             throw;
         }

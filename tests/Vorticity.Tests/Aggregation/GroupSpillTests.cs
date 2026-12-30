@@ -467,6 +467,51 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
         }
     }
 
+    /// <summary>
+    /// The arrays of a table written to the scratch, and of a part refused memory as it is read back, go back to the pool: a
+    /// question whose groups spill, beside another that holds memory, makes few of them again once one like it ran. Left to the
+    /// collector, they were made anew for each run.
+    /// </summary>
+    [Fact]
+    public async Task TheTablesASpillLetsGoServeTheNext()
+    {
+        (string path, Row[] rows) = await Fixture.Async;
+        int groups = rows.Select(r => r.Text).Distinct().Count();
+        string scratch = TestScratch.Create("vorticity-group-spill-");
+        try
+        {
+            QueryMemoryBudget budget = new QueryMemoryBudget(2L << 20);
+            await using VortexSession session = Session(1, budget, scratch);
+            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+            using QueryMemory another = new QueryMemory(budget);
+            long least = long.MaxValue;
+            for (int round = 0; round < 4; round++)
+            {
+                long before = GC.GetTotalAllocatedBytes(precise: true);
+                Vorticity.Aggregation grouped = file.Scan<Row>().GroupBy(r => r.Text).Select(g => (g.Key, g.Count(), g.Sum(x => x.Value)));
+                long read = 0;
+                await foreach (RecordBatch batch in grouped.As<TextTotal>().ToBatchesAsync(Ct))
+                {
+                    using (batch)
+                    {
+                        read += batch.RowCount;
+                    }
+                }
+
+                Assert.Equal(groups, read);
+                Assert.True(grouped.Plan.LastRun!.SpilledRuns > 8, $"{grouped.Plan.LastRun.SpilledRuns} runs");
+                least = Math.Min(least, GC.GetTotalAllocatedBytes(precise: true) - before);
+            }
+
+            // 22 MB with the arrays given back, 63 with them left to the collector.
+            Assert.True(least < 40L << 20, $"{least:N0} bytes allocated by a question like the one before it");
+        }
+        finally
+        {
+            Directory.Delete(scratch, recursive: true);
+        }
+    }
+
     [Fact]
     public async Task LanesThatEachMeetMostKeysRetireAndWriteNothing()
     {
