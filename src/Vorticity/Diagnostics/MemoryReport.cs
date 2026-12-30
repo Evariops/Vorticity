@@ -59,7 +59,7 @@ public sealed record MemoryReport
     /// <summary>The full collections the library asked for since the process started, to give its work the room a collection gives back, or to hand back the heap of a process at rest.</summary>
     public long CollectionsAsked { get; init; }
 
-    /// <summary>The reservations refused to the work since the process started: a query failed, or a job's step gave way.</summary>
+    /// <summary>The times a work asked for more than its memory will ever have since the process started: a query failed, or a compaction ended early.</summary>
     public long Refusals { get; init; }
 
     /// <summary>The dataset handles open.</summary>

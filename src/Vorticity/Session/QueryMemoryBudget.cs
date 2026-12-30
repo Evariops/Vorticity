@@ -248,7 +248,8 @@ public sealed class QueryMemoryBudget
         Math.Max(0, rest - Math.Max(0, VortexMemory.HeapOf(limit) - collector));
 
     // The full collections the budget asked for since the process started, those after which the collector still kept what
-    // a collection gives back, and the reservations refused to the work: what the memory report and the meter count.
+    // a collection gives back, and the works told that the memory will never have what they ask for: what the memory report
+    // and the meter count.
     private static long s_collectionsAsked;
     private static long s_collectionsFutile;
     private static long s_refusals;
@@ -259,10 +260,10 @@ public sealed class QueryMemoryBudget
     /// <summary>Of <see cref="CollectionsAsked"/>, those after which the collector still kept a sixteenth of the ceiling it could give back.</summary>
     internal static long CollectionsFutile => Atomic.Read(ref s_collectionsFutile);
 
-    /// <summary>The reservations refused to the work since the process started: each a <see cref="VortexMemoryException"/> raised, or a job's step given way.</summary>
+    /// <summary>The times a work asked for more than the memory will ever have since the process started: each a <see cref="VortexMemoryException"/> raised, or a job that ended at the key it reached.</summary>
     internal static long Refusals => Atomic.Read(ref s_refusals);
 
-    /// <summary>Counts one reservation refused to the work, as its refusal is raised: at the rare points where work fails or gives way.</summary>
+    /// <summary>Counts one such refusal, as it is raised.</summary>
     internal static void CountRefusal() => Atomic.Increment(ref s_refusals);
 
     /// <summary>

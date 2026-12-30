@@ -151,10 +151,13 @@ internal sealed class Work : IDisposable
     }
 
     /// <summary>What <paramref name="what"/> of <paramref name="bytes"/> bytes fails with, when the memory will never have as many.</summary>
-    internal VortexMemoryException TooMuch(string what, long bytes) =>
-        new VortexMemoryException(string.Create(
+    internal VortexMemoryException TooMuch(string what, long bytes)
+    {
+        QueryMemoryBudget.CountRefusal();
+        return new VortexMemoryException(string.Create(
             CultureInfo.InvariantCulture,
             $"A {what} asks for {bytes:N0} bytes at once, more than its memory budget has for it: {Limit:N0} bytes in all, of which this work holds {Taken:N0}. A budget of more bytes lets it through."));
+    }
 
     /// <summary>
     /// Gives everything back: what a lane's step, or another work's write, still holds goes as that ends. The lanes have
