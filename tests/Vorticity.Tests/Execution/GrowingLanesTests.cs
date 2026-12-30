@@ -168,7 +168,12 @@ public sealed partial class GrowingLanesTests
         });
         await using VortexFile file = await session.OpenAsync(reader, cancellationToken: Ct);
         Vorticity.Aggregation grouped = file.Scan<Visit>().GroupBy(static v => v.User).Select(static g => (g.Key, g.Count(), g.Sum(static v => v.At)));
-        grouped.Plan.Watch = _ => held = Lanes.Take(session.Lanes, 4);
+        AggregationPartition[] partitions = [];
+        grouped.Plan.Watch = watched =>
+        {
+            partitions = watched;
+            held = Lanes.Take(session.Lanes, 4);
+        };
         long rows = 0;
         long sum = 0;
         await foreach (PerUser user in grouped.As<PerUser>().ToRecordsAsync(Ct))
@@ -179,8 +184,10 @@ public sealed partial class GrowingLanesTests
 
         Assert.Equal(Rows, rows);
         Assert.Equal((long)Rows * (Rows - 1) / 2, sum);
-        AggregationRun run = grouped.Plan.LastRun!;
-        Assert.True(run.Lanes.Count(static lane => lane.Rows > 0) > 1, $"rows a lane: {string.Join(", ", run.Lanes.Select(static lane => lane.Rows))}");
+
+        // The lanes that came, not what each read: on a machine whose threads are all taken, the first may have read it all.
+        Assert.Equal(4, partitions.Length);
+        Assert.InRange(partitions[0].Crew!.Count, 2, 4);
         Assert.True(session.Lanes.PeakHeld <= 4, $"{session.Lanes.PeakHeld} lanes held at once");
         await LaneCrewTests.AssertEveryLaneBackAsync(session.Lanes);
     }
