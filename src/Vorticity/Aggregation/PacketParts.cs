@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
+using Vorticity.Buffers;
 using Vorticity.Execution;
 using Vorticity.Paging;
 
@@ -12,11 +13,55 @@ namespace Vorticity.Aggregating;
 /// <summary>The batches of a grouped result, as they are ready, in any order: its one reader takes them one after the other.</summary>
 internal abstract class ResultParts
 {
+    /// <summary>Whether every operator of the query applied, its window with them, to all of the groups at once.</summary>
+    internal virtual bool IsWhole => false;
+
     /// <summary>The next batch, which the reader gives back once read (<see cref="PartSlate.Give"/>); null past the last.</summary>
     internal abstract ValueTask<PartSlate?> NextAsync(CancellationToken cancellationToken);
 
     /// <summary>Stops the lanes that build ahead, and lets go of all they held.</summary>
     internal abstract ValueTask StopAsync();
+}
+
+/// <summary>The one group of an aggregation nothing was read for: the statistics answered it.</summary>
+internal sealed class AnswerParts(AggregationOutcome answer, PartLane lane) : ResultParts
+{
+    private bool _given;
+
+    internal override bool IsWhole => true;
+
+    internal override async ValueTask<PartSlate?> NextAsync(CancellationToken cancellationToken)
+    {
+        if (_given)
+        {
+            return null;
+        }
+
+        _given = true;
+        (Block<int> groups, int from, int to) = await lane.ChooseAsync(answer, chosen: false, cancellationToken).ConfigureAwait(false);
+        return from < to ? await lane.BuildAsync(answer, groups, from, to, cancellationToken).ConfigureAwait(false) : null;
+    }
+
+    internal override ValueTask StopAsync()
+    {
+        answer.LetGo();
+        lane.Dispose();
+        return ValueTask.CompletedTask;
+    }
+}
+
+/// <summary>The rows of one table that holds every group.</summary>
+internal sealed class TableParts(TableRows rows, PartLane lane) : ResultParts
+{
+    internal override bool IsWhole => true;
+
+    internal override ValueTask<PartSlate?> NextAsync(CancellationToken cancellationToken) => rows.NextAsync(cancellationToken);
+
+    internal override async ValueTask StopAsync()
+    {
+        await rows.DisposeAsync().ConfigureAwait(false);
+        lane.Dispose();
+    }
 }
 
 /// <summary>
@@ -39,7 +84,6 @@ internal sealed class PacketParts : ResultParts
 
     // What is left to merge, the last cut first: pieces of one packet, whose pages are still in memory.
     private readonly Stack<(Packets Of, int Packet)> _left = [];
-    private AggregationPartition? _ready;
 
     private readonly Lane _own;
     private readonly List<Lane> _lanes = [];
@@ -48,53 +92,46 @@ internal sealed class PacketParts : ResultParts
     private long _groups;
     private bool _stopped;
 
-    /// <summary>The rows of <paramref name="table"/>, which holds every group; with <paramref name="whole"/>, every operator applies to it.</summary>
-    internal PacketParts(AggregationPartition table, PartBuilder builder, bool whole, long started, CancellationToken cancellationToken)
-        : this(table, table, null, builder, 0, null, whole, started, cancellationToken)
-    {
-    }
-
     /// <summary>
     /// The groups of <paramref name="packets"/>, merged into tables like <paramref name="kind"/> on <paramref name="lanes"/>
-    /// lanes beside the reader's.
+    /// lanes of <paramref name="budget"/>, the reader's one of them.
     /// </summary>
+    /// <param name="kind">A table of the query's, empty.</param>
+    /// <param name="packets">The packets every lane laid its groups out in.</param>
+    /// <param name="builder">How the groups become batches.</param>
+    /// <param name="lanes">The lanes, one at least.</param>
+    /// <param name="budget">The session's lanes.</param>
+    /// <param name="started">When the last row was read.</param>
+    /// <param name="cancellationToken">Cancels the merge.</param>
     internal PacketParts(
         AggregationPartition kind, Packets packets, PartBuilder builder, int lanes, LaneBudget budget, long started, CancellationToken cancellationToken)
-        : this(kind, null, packets, builder, lanes, budget, whole: false, started, cancellationToken)
-    {
-    }
-
-    private PacketParts(
-        AggregationPartition kind, AggregationPartition? ready, Packets? packets, PartBuilder builder, int lanes, LaneBudget? budget, bool whole, long started,
-        CancellationToken cancellationToken)
     {
         _kind = kind;
-        _ready = ready;
         _work = kind.Work!;
         _started = started;
         _stopping = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _token = _stopping.Token;
-        _own = new Lane(this, new PartLane(builder, _work, whole));
-        for (int packet = (packets?.Count ?? 0) - 1; packet >= 0; packet--)
+        _own = new Lane(this, new PartLane(builder, _work, whole: false));
+        for (int packet = packets.Count - 1; packet >= 0; packet--)
         {
-            _left.Push((packets!, packet));
+            _left.Push((packets, packet));
         }
 
-        lanes = Math.Min(lanes, _left.Count - 1);
-        if (lanes <= 0 || budget is null)
+        int beside = Math.Min(lanes, _left.Count) - 1;
+        if (beside <= 0)
         {
             _running = Task.CompletedTask;
             return;
         }
 
-        Channel<PartSlate> built = Channel.CreateBounded<PartSlate>(new BoundedChannelOptions(lanes) { SingleReader = true });
+        Channel<PartSlate> built = Channel.CreateBounded<PartSlate>(new BoundedChannelOptions(beside) { SingleReader = true });
         _built = built.Reader;
-        for (int lane = 0; lane < lanes; lane++)
+        for (int lane = 0; lane < beside; lane++)
         {
-            _lanes.Add(new Lane(this, new PartLane(builder, _work, whole)));
+            _lanes.Add(new Lane(this, new PartLane(builder, _work, whole: false)));
         }
 
-        Task[] running = Lanes.Start(budget, lanes, lane => new ValueTask(PublishAsync(_lanes[lane], built.Writer)));
+        Task[] running = Lanes.Start(budget, beside, lane => new ValueTask(PublishAsync(_lanes[lane], built.Writer)));
         _running = CompleteAsync(running, built.Writer);
     }
 
@@ -143,7 +180,7 @@ internal sealed class PacketParts : ResultParts
             await lane.DisposeAsync().ConfigureAwait(false);
         }
 
-        _ready?.Dispose();
+        _kind.Dispose();
         _stopping.Dispose();
     }
 
@@ -209,13 +246,6 @@ internal sealed class PacketParts : ResultParts
             int packet;
             lock (_gate)
             {
-                if (_ready is { } ready)
-                {
-                    _ready = null;
-                    Met(ready);
-                    return ready;
-                }
-
                 if (!_left.TryPop(out (Packets Of, int Packet) next))
                 {
                     return null;
@@ -226,26 +256,24 @@ internal sealed class PacketParts : ResultParts
 
             if (await MergeAsync(of, packet, cancellationToken).ConfigureAwait(false) is { } table)
             {
-                lock (_gate)
-                {
-                    Met(table);
-                }
-
                 return table;
             }
         }
     }
 
-    /// <summary>Counts the groups of a table, in the query's metrics. Under the lock.</summary>
+    /// <summary>Counts the groups of a table, in the query's metrics.</summary>
     private void Met(AggregationPartition table)
     {
         AggregationPlan plan = _kind.Plan;
-        _groups += table.GroupCount;
-        plan.LastGroups = _groups;
-        plan.Held(_groups);
-        if (_left.Count == 0 && plan.LastRun is { } run)
+        plan.Held(table.GroupCount);
+        lock (_gate)
         {
-            plan.LastRun = run with { MergeTicks = Stopwatch.GetTimestamp() - _started };
+            _groups += table.GroupCount;
+            plan.LastGroups = _groups;
+            if (_left.Count == 0 && plan.LastRun is { } run)
+            {
+                plan.LastRun = run with { MergeTicks = Stopwatch.GetTimestamp() - _started };
+            }
         }
     }
 
@@ -278,14 +306,7 @@ internal sealed class PacketParts : ResultParts
                 return merged;
             }
 
-            lock (_gate)
-            {
-                for (int deeper = aside.Count - 1; deeper >= 0; deeper--)
-                {
-                    _left.Push((aside, deeper));
-                }
-            }
-
+            Cut(aside);
             return null;
         }
         finally
@@ -293,6 +314,18 @@ internal sealed class PacketParts : ResultParts
             if (!ReferenceEquals(merged, table))
             {
                 table.Dispose();
+            }
+        }
+    }
+
+    /// <summary>Leaves the packets a table was cut in to be merged, before the others.</summary>
+    private void Cut(Packets packets)
+    {
+        lock (_gate)
+        {
+            for (int packet = packets.Count - 1; packet >= 0; packet--)
+            {
+                _left.Push((packets, packet));
             }
         }
     }
@@ -376,6 +409,27 @@ internal sealed class PacketParts : ResultParts
                 }
 
                 _rows = new TableRows(table, builds);
+                if (await _rows.TryChooseAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    parts.Met(table);
+                    continue;
+                }
+
+                Packets packets = await _rows.CutAsync(cancellationToken).ConfigureAwait(false);
+                TableRows cut = _rows;
+                _rows = null;
+                await cut.DisposeAsync().ConfigureAwait(false);
+                if (!packets.ByValue)
+                {
+                    parts.Cut(packets);
+                    continue;
+                }
+
+                _rows = new TableRows(await CountAsync(parts._kind, packets, cancellationToken).ConfigureAwait(false), builds);
+                if (!await _rows.TryChooseAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    throw new InvalidOperationException("A table of counts was cut, which holds nothing to cut.");
+                }
             }
         }
 

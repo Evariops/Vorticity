@@ -119,6 +119,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     // The rows the partition folded, and whether its groups had seen SettledRows each at the batch folded.
     private long _rowsFolded;
     private bool _settled = true;
+
     // The memory of the state, and what its tables take of it; none for a partition outside a query's memory.
     private readonly Workspace? _space;
     private readonly TableArrays? _arrays;
@@ -410,6 +411,16 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         }
     }
 
+    /// <summary>The table may be laid out again, whole: nobody chose among its groups.</summary>
+    internal void Unpin()
+    {
+        if (_space is not null)
+        {
+            _isRead = false;
+            _space.IsPinned = false;
+        }
+    }
+
     /// <summary>
     /// The table is read no more until it is pinned again: it may go meanwhile, the groups <paramref name="from"/> to
     /// <paramref name="to"/> of <paramref name="groups"/>, which are left to read, and no other.
@@ -480,11 +491,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     }
 
     /// <summary>What the operators read of the groups it holds, all of them, pinned or within a step.</summary>
-    internal AggregationOutcome Outcome()
-    {
-        int count = Keys?.Count ?? 1;
-        return new AggregationOutcome(_plan, Slots, Keys, AggregationEngine.OrderOfAll(count), count) { Work = Work };
-    }
+    internal AggregationOutcome Outcome(Room? room) => AggregationOutcome.Of(_plan, Slots, Keys, room);
 
     /// <summary>
     /// Takes the groups of <paramref name="other"/>, a lane's that is pinned and read no more, which is let go of. In as many
@@ -693,7 +700,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         _begun = true;
     }
 
-    private AggregationPartition Alike() =>
+    internal AggregationPartition Alike() =>
         new AggregationPartition(_plan, _settledSlots, _columns, _inputs, sorted: false, source: _source, keys: Keys?.ForSpill(null), work: Work).Hashed();
 
     /// <summary>Its keys in the memory of its own state, before it has any.</summary>
@@ -995,8 +1002,10 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             slot.EnsureGroups(groups);
         }
     }
+
     /// <summary>The rows past which the first of them tell how many values a key has.</summary>
     internal const long JudgedRows = 65_536;
+
     /// <summary>
     /// The groups, nulls included, the statistics bound the key of a streaming group by to at most for
     /// its slots to take the shape of few groups (<see cref="AggregateSlot.FewGroups"/>): a distinct
@@ -1008,6 +1017,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     /// their arrays a third of a gigabyte a query.
     /// </summary>
     internal const long FewGroups = 4_096;
+
     /// <summary>Whether the statistics bound every column of the key, and their product, nulls included, to <see cref="FewGroups"/> at most.</summary>
     private static bool Few(KeyFacts? facts)
     {
@@ -1033,6 +1043,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
 
         return true;
     }
+
     /// <summary>
     /// The values of a uniform key whose <paramref name="rows"/> draws made <paramref name="groups"/>
     /// distinct ones: the <c>K</c> of <c>groups = K (1 − e^(−rows / K))</c>, found by halving its range;
@@ -1062,13 +1073,16 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
 
         return low;
     }
+
     private void RentRowGroups(int rows)
     {
         GiveBackRowGroups();
         _rowGroups = ScratchBlock<int>.Rent((int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(rows, 16)));
     }
+
     /// <summary>The groups of the rows given back to the pool, once nothing folds into the partition.</summary>
     private void GiveBackRowGroups() => Scratch.Return(ref _rowGroups);
+
     /// <summary>
     /// Lets go of the groups and of what folded them: every block of the pool goes back to it, for the next query. The
     /// partition is read no more.
@@ -1103,6 +1117,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         _ranges.Release();
         _componentRanges.Release();
     }
+
     /// <summary>
     /// The arrays of the lane's keys, records and slots back to the pool in the middle of the pass, its groups written to the
     /// scratch or held by another, for the tables made after them: but for the settled slots, which every lane shares.
@@ -1123,9 +1138,11 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             }
         }
     }
+
     /// <summary>A slot for each aggregate of the plan: the settled one, or a new one.</summary>
     internal static AggregateSlot[] NewSlots(AggregationPlan plan, AggregateSlot?[] settled, ScanSource? source) =>
         NewSlots(plan, settled, source, out _);
+
     /// <summary>
     /// The arrays of slots <see cref="NewSlots(AggregationPlan, AggregateSlot?[], ScanSource?, out GroupRecords?, TableArrays?, RecordLayout?)"/>
     /// made on an account, back to it: the records they share, once, and what each keeps of its own.
@@ -1144,6 +1161,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             slot.Release();
         }
     }
+
     /// <summary>
     /// A slot for each aggregate of the plan, the settled one or a new one, the new ones whose states
     /// hold no reference sharing <paramref name="records"/>, a record a group, laid out as
@@ -1184,6 +1202,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
 
         return slots;
     }
+
     /// <summary>The time the partition's passes took, in <see cref="Stopwatch"/> ticks: the lane's active time.</summary>
     internal long ActiveTicks { get; set; }
     /// <summary>The ranges of rows the partition read.</summary>
@@ -1196,6 +1215,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     /// <see cref="Backward"/>, the group of the batch's first such row, its smallest key.
     /// </summary>
     internal int LastValueGroup { get; private set; } = -1;
+
     /// <summary>
     /// Whether the batches come last one first, each in file order, on a key sorted ascending: the
     /// group a batch leaves open is then that of its first row, whose key the batches before it in
@@ -1204,15 +1224,19 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     internal bool Backward { get; init; }
     /// <summary>The value of the streaming component a group holds, as the number <see cref="LastValueGroup"/> is: the group itself on a key of one column.</summary>
     internal int ComponentOf(int group) => _componentKeys is null ? group : _componentOf[group];
+
     /// <summary>Appends the value of the streaming component the open groups hold to <paramref name="store"/>.</summary>
     internal void AppendOpen(Writing.ColumnStore store) => (_componentKeys ?? Keys!).Append(0, store, [LastValueGroup]);
+
     /// <summary>The number of the streaming component's null, or -1.</summary>
     internal int ComponentNull => (_componentKeys ?? Keys!).NullNumber;
+
     /// <summary>
     /// Keeps the groups <paramref name="groups"/> alone, keys and states, numbered again from 0 in
     /// their order, the indexes keeping their size: a top's best groups.
     /// </summary>
     internal void Keep(ReadOnlySpan<int> groups) => Keep(groups, carry: false);
+
     /// <summary>
     /// <see cref="Keep(ReadOnlySpan{int})"/> for a stream once it has delivered the groups it closed, the
     /// indexes making room for as many groups as those brought (<see cref="GroupKeys.Carry"/>).
@@ -1285,6 +1309,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             slot.Keep(groups);
         }
     }
+
     /// <summary>
     /// Hands the partition the blocks the zone maps settled within <paramref name="rows"/>, its
     /// own: each is folded when the rows before it are, before the batch after it, or at the end.
@@ -1294,6 +1319,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         _settling = settling;
         (_settledNext, _settledEnd) = settling.Within(rows);
     }
+
     /// <summary>The first groups of an order on the key the query takes, which the partition keeps alone as it goes; null to keep every group.</summary>
     internal KeyTop? Top
     {
@@ -1304,7 +1330,9 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             _opening = value is { Closed: true };
         }
     }
+
     private readonly KeyTop? _top;
+
     // On a top of closed groups: whether the range the partition reads has met no value yet, whose first group is then one a
     // range before may hold rows of; the first and the last group of each range it met, ascending; those and the ones open
     // at the last batch's end (OpenGroups); and the rows folded when it last judged its groups.
@@ -1312,8 +1340,10 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     private readonly List<int> _edges = [];
     private readonly List<int> _open = [];
     private long _judgedAt;
+
     /// <summary>The rows folded since a top of closed groups last judged them.</summary>
     internal long RowsSinceTrim => _rowsFolded - _judgedAt;
+
     /// <summary>The groups a top of closed groups judged and kept, the first ones: those from there on it has not judged.</summary>
     internal int JudgedGroups { get; private set; }
     /// <summary>
@@ -1326,6 +1356,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         JudgedGroups = LastValueGroup < 0 || _edges.BinarySearch(LastValueGroup) >= 0 ? kept.Length : LastValueGroup;
         _judgedAt = _rowsFolded;
     }
+
     /// <summary>
     /// The groups of a sorted key whose rows other ranges may hold, or the next batch, ascending: the first and the last of
     /// each range read, the one the last batch ended in, and the null.
@@ -1338,6 +1369,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         Mark(_open, Keys!.NullNumber);
         return System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_open);
     }
+
     /// <summary>Puts <paramref name="group"/> in its place among <paramref name="groups"/>, ascending, when it is a group and is not there yet.</summary>
     private static void Mark(List<int> groups, int group)
     {
@@ -1347,6 +1379,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             groups.Insert(~at, group);
         }
     }
+
     /// <summary>
     /// Whether a key numbered by value may number its span whole (<see cref="GroupKeys.NumberWhole"/>): a
     /// lane of a group by's pass, whose groups no one reads before its rows are folded but through
@@ -1355,13 +1388,16 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     internal bool NumbersWhole { get; init; }
     // Whether the partition judged at its first batch whether its key numbers its span whole.
     private bool _wholeJudged;
+
     /// <summary>
     /// The rows the partition folds with the other lanes', every one of the source's, when no filter leaves any out and it may
     /// number whole a span past the private cache (<see cref="NumberDense"/>); -1 for never.
     /// </summary>
     internal long DenseRows { get; init; } = -1;
+
     // Whether the partition judged whether its key's span is dense enough to be numbered whole.
     private bool _denseJudged;
+
     /// <summary>Whether the first rows had the partition number whole a span past the private cache.</summary>
     internal bool NumberedDense { get; private set; }
     /// <summary>
@@ -1369,16 +1405,19 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     /// rows at least: were every value it will ever meet among them, the states of the span would be sixteen times theirs.
     /// </summary>
     private const int DenseJudgedShare = 16;
+
     /// <summary>
     /// The share of a span its rows must be expected to meet for it to be numbered whole: what as many uniform rows as
     /// values meet, 63 %, and a little less, so that the states of the values never met stay fewer than the others'.
     /// </summary>
     private const double MetShare = 0.6;
+
     /// <summary>
     /// The groups a row the lanes' spans numbered whole may hold among them: past it, going over every lane's span to merge
     /// them outweighs the rows each lane folds, and their tables, a span a lane, what the lanes would hold of their own rows.
     /// </summary>
     private const int DenseGroupsPerRow = 4;
+
     /// <summary>
     /// Numbers whole the span of a key numbered by value, once the first rows say that most of its values will be met: past
     /// the private cache, a row otherwise misses it twice, for its number in the table of groups and for its record, and the
@@ -1440,6 +1479,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             Buffers.Blocks.Return(numbers);
         }
     }
+
     /// <summary>
     /// The bytes of a group's record, or -1 when a slot keeps its states apart. The groups no row met are
     /// dropped by a keep, which moves the records within their array, but a set of values a group to
@@ -1458,6 +1498,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
 
         return (long)(Records?.Layout.Stride ?? 0) * sizeof(ulong);
     }
+
     /// <summary>
     /// The groups of a span numbered whole that no row met, dropped, keys and states: before anyone else
     /// reads the partition's groups, at the end of its lane, or when it turns to the core or writes its
@@ -1472,6 +1513,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             Buffers.Blocks.Return(met);
         }
     }
+
     /// <summary>
     /// The lane folds no more rows: the group of each row back to the pool now, where it went
     /// back with the partition's release, which the partition a merge in series keeps as the result
@@ -1482,9 +1524,11 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         GiveBackRowGroups();
         LetFiltersGo();
     }
+
     // The filters a top of closed groups passes its groups through, by operator, with what they read them into: made once
     // for every judging of the lane, where each made another.
     private GroupSelection.GroupFilterRun?[] _filters = [];
+
     /// <summary>The lane's own run of <paramref name="filter"/>, the operator <paramref name="at"/> of <paramref name="query"/>.</summary>
     internal GroupSelection.GroupFilterRun FilterRun(AggregationQuery query, int at, GroupFilter filter)
     {
@@ -1495,6 +1539,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
 
         return _filters[at] ??= new GroupSelection.GroupFilterRun(query, filter, Work?.Own.Account ?? MemoryAccount.Kept);
     }
+
     private void LetFiltersGo()
     {
         foreach (GroupSelection.GroupFilterRun? run in _filters)
@@ -1504,12 +1549,14 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
 
         _filters = [];
     }
+
     /// <summary>The groups the partition held at most when its top trimmed them.</summary>
     internal int PeakGroups { get; set; }
     /// <summary>Those of them the top counted among the groups its lanes held, at the end of a range before.</summary>
     internal int PeakCounted { get; set; }
     /// <summary>The worst of the groups the top kept at its last trim, which no row past it joins; -1 before.</summary>
     internal int TopFrontier { get; set; } = -1;
+
     /// <summary>
     /// The key a row's value must reach to join a top on a column's extreme (<see cref="ValueFrontier"/>):
     /// that of the worst value the top kept at the lane's last trim, or the tighter edge the lanes share,
@@ -1518,11 +1565,13 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     internal long? TopEdge { get; set; }
     // The batch's selection less the rows past the top's frontier.
     private ScratchBlock<ulong> _narrowed;
+
     // The rows a filter kept of the batch folded, the nodes its columns were gathered from, and whether they are gathered: not
     // for a slot that keeps a row by its place in the source, nor for one an aggregate's own filter reads the batch for.
     private ScratchBlock<int> _keptRows;
     private ScratchBlock<int> _gatheredFrom;
     private readonly bool _gathers;
+
     /// <summary>Folds the settled blocks no batch came after: what the end of the rows leaves.</summary>
     internal void Finish()
     {
@@ -1535,6 +1584,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             _opening = true;
         }
     }
+
     /// <summary>Folds <paramref name="batch"/>, or goes on with it: within a step, when the partition has a memory.</summary>
     /// <exception cref="NoRoomException">The step found no room: the same batch is folded again at the next one, from where this one stopped.</exception>
     internal void Process(RecordBatch batch)
@@ -1565,6 +1615,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         Top?.Trim(this, final: false);
         _foldedWhole = false;
     }
+
     /// <summary>
     /// Folds a batch of states (<see cref="RecordBatch.CarriesStates"/>), which only a pass that asked
     /// for them (<see cref="StateRequest"/>) is sent: its key columns, read through the functions the rows'
@@ -1697,11 +1748,13 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         _rowsFolded += rows;
         Unready();
     }
+
     /// <summary>
     /// The group of each of the first <paramref name="rows"/> rows of the last batch of states the partition folded: what an
     /// estimate sums by stratum beside the states the partition merges.
     /// </summary>
     internal ReadOnlySpan<int> StateGroups(int rows) => _rowGroups.AsSpan(0, rows);
+
     /// <summary>
     /// The states of the aggregate whose measure's columns <paramref name="names"/> names in a batch of states, and with
     /// <paramref name="sketched"/>, a distribution's, its sketches; the rows alone for a count of rows.
@@ -1739,6 +1792,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             SketchData = sketch ? sketches.SketchData : default,
         };
     }
+
     /// <summary>
     /// The sketches of the binary column <paramref name="name"/> of a batch of states, beside the rows each row of states
     /// stands for, when the batch holds the column.
@@ -1762,6 +1816,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         sketches = new StateInput { Rows = rows, SketchViews = column.Views.Span, SketchData = column.DataBuffers };
         return true;
     }
+
     /// <summary>The 64-bit integers of the field <paramref name="name"/> of a batch of states.</summary>
     private static ReadOnlySpan<long> StateColumn(CanonicalArena arena, int root, ReadOnlySpan<byte> name)
     {
@@ -1780,6 +1835,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
 
         return column.Values.Cast<long>();
     }
+
     /// <summary>Aggregate <paramref name="slot"/> has folded the batch whole: a next attempt passes over it.</summary>
     private void Folded(int slot)
     {
@@ -1806,6 +1862,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             _settledNext++;
         }
     }
+
     /// <summary>
     /// Narrows the next fold by the edge the lanes share where it is tighter than this lane's, before
     /// the lane's first trim too; the trim sets the lane's own again.
@@ -1822,6 +1879,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             TopEdge = shared;
         }
     }
+
     private void Fold(RecordBatch batch)
     {
         int rows = batch.RowCount;
@@ -2003,6 +2061,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         _rowsFolded += rows;
         Unready();
     }
+
     /// <summary>
     /// Readies a batch for its fold, once however many steps it takes: the nodes of its columns, the rows an order cannot use
     /// left out, those selected gathered, the filters of the aggregates read. False when no row is left.
@@ -2128,6 +2187,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
 
         return filled;
     }
+
     /// <summary>
     /// The batch's columns over its selected rows alone, side by side; as they were when one has a form a gather
     /// would have to spread.
@@ -2177,6 +2237,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         selection = default;
         return kept;
     }
+
     /// <summary>
     /// The value of the streaming component each new group holds, and the last one read that is
     /// not null: the component's own index assigns every row, and a group takes the value of the
@@ -2226,9 +2287,11 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         int open = Backward ? first : last;
         return open < 0 || nullComponent == open ? LastValueGroup : open;
     }
+
     /// <summary>The group of the batch's last selected row whose key is not null, its first when read <see cref="Backward"/>; <paramref name="previous"/> when every one is null.</summary>
     private int LastValue(bool ranged, int rows, ReadOnlySpan<ulong> selection, int previous) =>
         ValueGroup(first: Backward, ranged, rows, selection) is >= 0 and int group ? group : previous;
+
     /// <summary>The group of the batch's <paramref name="first"/> selected row whose key is not null, or of its last; -1 when every one is null.</summary>
     private int ValueGroup(bool first, bool ranged, int rows, ReadOnlySpan<ulong> selection)
     {
@@ -2258,9 +2321,11 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
 
         return -1;
     }
+
     // The groups kept open at the front of a range that a later one's meet (AbsorbOpen).
     /// <summary>The group the last value of an earlier range became here, when it was new; -1 for none.</summary>
     internal int Front { get; private set; } = -1;
+
     /// <summary>
     /// <see cref="AbsorbPast"/> on a sorted key of one column, whose groups go out in the order of their rows:
     /// <paramref name="earlier"/> holds the last value met and the null alone. A value this partition did not meet comes
@@ -2276,6 +2341,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             LastValueGroup = LastValueGroup < 0 ? map[open] : LastValueGroup;
         }
     }
+
     /// <summary>
     /// Folds in the partition of the range of rows after this one's, as its batches would have been
     /// folded: its groups mapped onto this one's by key, the new ones numbered after, in the order
@@ -2320,6 +2386,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
 
         LastValueGroup = next.LastValueGroup >= 0 ? components[next.LastValueGroup] : LastValueGroup;
     }
+
     /// <summary>Folds another partition into this one, its groups mapped onto this one's by key.</summary>
     /// <param name="other">The partition folded in.</param>
     /// <param name="numbers">The numbers of the groups of a partition past those every thread shares (<see cref="Numbers"/>), the caller's.</param>
@@ -2327,6 +2394,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     /// <returns>The map of the other's groups onto this one's.</returns>
     internal int[] MergeFrom(AggregationPartition other, ref int[]? numbers, bool[]? apart) =>
         MergeFrom(other, ref numbers, apart, kept: true)!;
+
     /// <summary>
     /// <see cref="MergeFrom(AggregationPartition, ref int[], bool[])"/> for a caller that keeps no map: the
     /// map rented from the pool and given back, where every lane merged in series made one.
@@ -2364,14 +2432,17 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         Buffers.Blocks.Return(rented);
         return owned;
     }
+
     /// <summary>The input of an aggregate settled before the scan, which is never stepped.</summary>
     internal const int Settled = -2;
+
     /// <summary>
     /// The rows a range of one group must average for its batch to be folded a range at a time:
     /// below, the call per aggregate and per range outweighs the rows it folds, and the batch is
     /// folded row by row instead.
     /// </summary>
     internal const int ShortRange = 64;
+
     /// <summary>The aggregate's input over the batch: its column, and the rows the scan kept, or those its filter keeps of them.</summary>
     private BatchInput Input(long number, CanonicalArena arena, int slot, int rows, ReadOnlySpan<ulong> selection)
     {
@@ -2382,10 +2453,13 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             number, arena, column >= 0 ? _nodes[column] : -1, rows, filter < 0 ? selection : _masks!.Selection(filter), _startRow, _settled,
             order >= 0 ? _nodes[order] : -1, Piece);
     }
+
     /// <summary>Whether the aggregate has rows of the batch to fold: none when its filter keeps none.</summary>
     private bool Folds(int slot) => _filterOf[slot] < 0 || !_masks!.KeepsNone(_filterOf[slot]);
+
     // Each slot's twin (TwinOf), made at the first batch.
     private int[]? _twins;
+
     /// <summary>
     /// The slot that folds in <paramref name="slot"/>'s pass (<see cref="AggregateSlot.StepRowsPaired"/>), or
     /// -1: the next one of the same type, the same aggregate over another column, both unfiltered, their
@@ -2422,6 +2496,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
 
         return _twins[slot];
     }
+
     /// <summary>
     /// The slot of a count of rows in the records, unfiltered, and the fixed slot that can carry it in its
     /// own pass: unfiltered too, its state in the same record, and when <paramref name="large"/> records

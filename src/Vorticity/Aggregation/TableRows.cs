@@ -23,6 +23,7 @@ internal sealed class TableRows : IAsyncDisposable
     private Block<int> _groups;
     private int _count;
     private int _given;
+    private bool _read;
 
     // The groups the table laid out before they were given, once it did.
     private Packets? _aside;
@@ -34,6 +35,54 @@ internal sealed class TableRows : IAsyncDisposable
         _lane = lane;
     }
 
+    /// <summary>
+    /// Whether the operators chose among the groups in memory, and ordered them; those that come back from pages were chosen
+    /// already. False when that takes more than the memory has beside the table: none was given, and the table is to be cut
+    /// (<see cref="CutAsync"/>).
+    /// </summary>
+    internal async ValueTask<bool> TryChooseAsync(CancellationToken cancellationToken)
+    {
+        // Some of its groups went before any was read: the rest follows them, and its packets are read instead.
+        await _table.PinAsync(cancellationToken).ConfigureAwait(false);
+        if (_aside is null && _table.HasAside)
+        {
+            _table.Unpin();
+            return false;
+        }
+
+        AggregationOutcome? outcome = null;
+        try
+        {
+            outcome = await _lane.ReadAsync(_table, cancellationToken).ConfigureAwait(false);
+            (_groups, _given, _count) = await _lane.ChooseAsync(outcome, _aside is not null, cancellationToken).ConfigureAwait(false);
+            _outcome = outcome;
+            return true;
+        }
+        catch (VortexMemoryException) when (_aside is null && _table.CanLayOut && _table.GroupCount > 1)
+        {
+            return false;
+        }
+        finally
+        {
+            if (_outcome is null)
+            {
+                outcome?.LetGo();
+                _table.Unpin();
+            }
+            else
+            {
+                _table.Unpin(_groups, _given, _count);
+            }
+        }
+    }
+
+    /// <summary>The packets of the table, laid out whole, for tables of fewer groups each to read; the rows are over.</summary>
+    internal async ValueTask<Packets> CutAsync(CancellationToken cancellationToken)
+    {
+        await _table.EmptyAsync(cancellationToken).ConfigureAwait(false);
+        return _table.TakeAside() ?? throw new InvalidOperationException("A table of groups was cut in no packet.");
+    }
+
     /// <summary>The next batch, which its reader gives back to its lane; null past the last.</summary>
     internal async ValueTask<PartSlate?> NextAsync(CancellationToken cancellationToken)
     {
@@ -41,12 +90,16 @@ internal sealed class TableRows : IAsyncDisposable
         {
             if (_outcome is null)
             {
-                if (_aside is not null ? !await _table.NextChunkAsync(_aside, cancellationToken).ConfigureAwait(false) : _given < 0)
+                if (_aside is null ? _read : !await _table.NextChunkAsync(_aside, cancellationToken).ConfigureAwait(false))
                 {
                     return null;
                 }
 
-                await ChooseAsync(cancellationToken).ConfigureAwait(false);
+                if (!await TryChooseAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    throw new InvalidOperationException("The groups of a table are chosen before the first of them is asked for.");
+                }
+
                 continue;
             }
 
@@ -54,7 +107,7 @@ internal sealed class TableRows : IAsyncDisposable
             {
                 // A table is read once; pages may hold more.
                 LetSelectionGo();
-                _given = -1;
+                _read = true;
                 continue;
             }
 
@@ -83,28 +136,6 @@ internal sealed class TableRows : IAsyncDisposable
         _aside?.LetGo(0);
         _table.Dispose();
         return ValueTask.CompletedTask;
-    }
-
-    /// <summary>The operators choose among the groups in memory, and order them; those that come back from pages were chosen already.</summary>
-    private async ValueTask ChooseAsync(CancellationToken cancellationToken)
-    {
-        // Nothing of it is laid out yet: a table that was is not read, its packets are.
-        await _table.PinAsync(cancellationToken).ConfigureAwait(false);
-        AggregationOutcome outcome = _table.Outcome();
-        try
-        {
-            (_groups, _given, _count) = await _lane.ChooseAsync(outcome, _aside is not null, cancellationToken).ConfigureAwait(false);
-            _outcome = outcome;
-        }
-        finally
-        {
-            if (_outcome is null)
-            {
-                outcome.LetGo();
-            }
-
-            _table.Unpin(_groups, _given, _count);
-        }
     }
 
     /// <summary>The table stays from here on; false when it went meanwhile, its groups to come back a chunk at a time.</summary>

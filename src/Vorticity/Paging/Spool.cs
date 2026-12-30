@@ -76,15 +76,18 @@ internal sealed class Spool : MemoryHolder, IDisposable
     /// Sets <paramref name="page"/> aside, <paramref name="used"/> of its bytes filled: the spool's from now on, and no longer
     /// the step's.
     /// </summary>
-    /// <exception cref="ArgumentException">It is not a page, or a page of another work.</exception>
+    /// <remarks>
+    /// A block smaller than a page goes as well: what one hardly filled is copied to, which then leaves no empty page behind.
+    /// </remarks>
+    /// <exception cref="ArgumentException">It is larger than a page, or a block of another work.</exception>
     internal void Add(in Step from, ref Block page, int used)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(used);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(used, page.Length);
         Workspace giver = from.Space;
-        if (page.Length != Work.PageBytes || giver.Work != Work)
+        if (page.Length > Work.PageBytes || giver.Work != Work)
         {
-            throw new ArgumentException("A spool takes whole pages, of its own work.", nameof(page));
+            throw new ArgumentException("A spool takes a page at most, of its own work.", nameof(page));
         }
 
         lock (Engine.Gate)

@@ -233,6 +233,28 @@ internal sealed class Workspace : MemoryHolder, IDisposable
         return true;
     }
 
+    /// <summary>
+    /// Whether the step has <paramref name="bytes"/> to rent without being refused: asked for ahead of a change of many
+    /// arrays that a refusal would leave half done, and that the state can do without.
+    /// </summary>
+    /// <remarks>Refused, the step wants nothing: it goes on without that change.</remarks>
+    internal bool TryStock(long bytes)
+    {
+        if (_credit >= bytes)
+        {
+            return true;
+        }
+
+        long pages = Work.InPages(bytes - _credit);
+        if (IsAtRest || !Engine.TryTake(this, pages))
+        {
+            return false;
+        }
+
+        _credit += pages;
+        return true;
+    }
+
     /// <summary>The <paramref name="size"/> bytes the state took go back to the credit (<see cref="TryTake"/>).</summary>
     internal void Give(long size) => Cut(-size);
 
@@ -525,6 +547,9 @@ internal sealed class Workspace : MemoryHolder, IDisposable
             return true;
         }
     }
+
+    /// <summary>Lets go of a space <see cref="TryHold"/> gave, for its owner to dispose of what it keeps in it.</summary>
+    internal void EndHold() => LetGo();
 
     /// <summary>Lets go of the space, then of its memory if it was disposed meanwhile (<see cref="Dispose"/>).</summary>
     private void LetGo()

@@ -88,6 +88,9 @@ internal sealed class PartLane : IDisposable
     private readonly Lock _gate = new Lock();
     private readonly Stack<PartSlate> _slates = [];
     private ResultColumn[]? _columns;
+
+    // Up to where the chosen rows of the groups given now were read.
+    private int _fetched;
     private bool _released;
 
     /// <summary>
@@ -102,33 +105,40 @@ internal sealed class PartLane : IDisposable
         _room = work.OpenRoom();
     }
 
+    /// <summary>The groups of <paramref name="table"/>, pinned, for the lane to read.</summary>
+    /// <exception cref="VortexMemoryException">The memory will never have room for their order beside the table.</exception>
+    internal ValueTask<AggregationOutcome> ReadAsync(AggregationPartition table, CancellationToken cancellationToken) =>
+        _room.DoAsync(() => table.Outcome(_room), cancellationToken);
+
     /// <summary>
     /// The groups of <paramref name="outcome"/> to give, in their order, and the first of them and the one past the last: the
-    /// operators applied, unless they were (<paramref name="chosen"/>), and what they read of the rows fetched. The groups are
-    /// the outcome's.
+    /// operators applied, unless they were (<paramref name="chosen"/>). The groups are the outcome's.
     /// </summary>
+    /// <exception cref="VortexMemoryException">The memory will never have room for what the operators read beside the table.</exception>
     internal async ValueTask<(Block<int> Groups, int From, int To)> ChooseAsync(AggregationOutcome outcome, bool chosen, CancellationToken cancellationToken)
     {
         AggregationQuery query = _builder.Query;
+        _fetched = -1;
+        outcome.Room ??= _room;
         if (chosen)
         {
-            await GroupSelection.FetchAsync(query, outcome, _builder.Spec, late: _rows is { Late: true }, cancellationToken).ConfigureAwait(false);
+            await GroupSelection.SettleAsync(query, outcome, _builder.Spec, new BlockSlice<int>(outcome.Order, 0, outcome.Count), cancellationToken).ConfigureAwait(false);
             return (outcome.Order, 0, outcome.Count);
         }
 
         if (_whole)
         {
-            (Block<int> kept, int all) = await GroupSelection.ApplyAsync(query, outcome, _builder.Spec, _room, cancellationToken).ConfigureAwait(false);
+            (Block<int> kept, int all) = await GroupSelection.ApplyAsync(query, outcome, _builder.Spec, windowed: true, query.Operators.Length, cancellationToken).ConfigureAwait(false);
             int first = (int)Math.Min(query.Skip, all);
             return (kept, first, query.Take == long.MaxValue ? all : (int)Math.Min(all, first + query.Take));
         }
 
         (Block<int> groups, int count) = await GroupSelection.ApplyAsync(
-            query, outcome, _builder.Spec, _room, cancellationToken, windowed: false, until: _rows?.InParts, late: _rows is { Late: true }).ConfigureAwait(false);
+            query, outcome, _builder.Spec, windowed: false, _rows?.InParts ?? query.Operators.Length, cancellationToken).ConfigureAwait(false);
         if (_rows is { } rows && rows.Reach <= count / 2 && (GroupOrder)query.Operators[rows.InParts] is { } order && GroupSelection.RanksApart(query, outcome, order))
         {
             // The first of an order over every part are among the first of each: the others' rows are never built.
-            (groups, count) = await GroupSelection.OrderAsync(query, outcome, order, groups, count, rows.Reach, _room, cancellationToken).ConfigureAwait(false);
+            (groups, count) = await GroupSelection.OrderAsync(query, outcome, order, groups, count, rows.Reach, cancellationToken).ConfigureAwait(false);
         }
 
         return (groups, 0, count);
@@ -140,20 +150,24 @@ internal sealed class PartLane : IDisposable
     /// </summary>
     internal async ValueTask<PartSlate> BuildAsync(AggregationOutcome outcome, Block<int> groups, int from, int to, CancellationToken cancellationToken)
     {
+        // The rows the result reads of the chosen ones, unless they are read once every part is in the order of their places.
+        if (_builder.Query.Plan.Chosen.Length > 0 && _rows is not { Late: true } && !outcome.ChosenRead)
+        {
+            if (from >= _fetched)
+            {
+                _fetched = from + await FetchAsync(outcome, new BlockSlice<int>(groups, from, to - from), cancellationToken).ConfigureAwait(false);
+            }
+
+            to = _fetched;
+        }
+
         int rows = Math.Min(_builder.BatchRows, to - from);
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (!await _room.FitAsync(cancellationToken).ConfigureAwait(false))
             {
-                if (rows == 1)
-                {
-                    throw _room.TooMuch();
-                }
-
-                LetIdleGo();
-                _room.Smaller();
-                rows = Math.Max(1, rows / 2);
+                rows = Fewer(rows);
                 continue;
             }
 
@@ -176,6 +190,46 @@ internal sealed class PartLane : IDisposable
                 slate?.Release();
             }
         }
+    }
+
+    /// <summary>Reads the chosen rows of the first of <paramref name="groups"/>, as many as there is room for: how many.</summary>
+    private async ValueTask<int> FetchAsync(AggregationOutcome outcome, BlockSlice<int> groups, CancellationToken cancellationToken)
+    {
+        AggregationHost host = _builder.Query.Host;
+        int rows = groups.Length;
+        while (true)
+        {
+            // The rows read before were built into batches.
+            outcome.LetChosen();
+            if (!await _room.FitAsync(cancellationToken).ConfigureAwait(false))
+            {
+                rows = Fewer(rows);
+                continue;
+            }
+
+            try
+            {
+                await ChosenFetch.FetchAsync(outcome, host.Source, _builder.Spec, host.Counters, groups[..rows], cancellationToken).ConfigureAwait(false);
+                return rows;
+            }
+            catch (VortexMemoryException) when (_room.IsRefused)
+            {
+                // Read again, once the lane has waited for the room it lacked.
+            }
+        }
+    }
+
+    /// <summary>Half of the <paramref name="rows"/> the memory will never have room for.</summary>
+    private int Fewer(int rows)
+    {
+        if (rows == 1)
+        {
+            throw _room.TooMuch();
+        }
+
+        LetIdleGo();
+        _room.Smaller();
+        return Math.Max(1, rows / 2);
     }
 
     /// <summary>A batch comes back, read: its store serves the next one, unless others wait for its room.</summary>

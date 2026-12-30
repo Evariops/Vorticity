@@ -53,6 +53,7 @@ internal sealed class PageFile : IDisposable
     private string _directory = "";
 
     private long _writes;
+    private long _written;
     private SpaceClaims _claims;
 
     // The reads and writes under way: the file closes with the last of them once the work ended.
@@ -90,6 +91,9 @@ internal sealed class PageFile : IDisposable
         }
     }
 
+    /// <summary>The bytes of pages written since the work began.</summary>
+    internal long WrittenBytes => Atomic.Read(in _written);
+
     /// <summary>Writes <paramref name="page"/>, whose bytes are the file's until it returns: sealed in place, they are read back by <see cref="ReadAsync"/> alone.</summary>
     /// <returns>Where it lies; null, and nothing written, once the work ended: nobody will read it.</returns>
     /// <exception cref="VortexMemoryException">The disk, or the host's budget of scratch, has no room for it. The page is as it was.</exception>
@@ -113,6 +117,7 @@ internal sealed class PageFile : IDisposable
 
             await HeldLane.AwaitAsync(RandomAccess.WriteAsync(stream.SafeFileHandle, page, Offset(address), CancellationToken.None)).ConfigureAwait(false);
             written = true;
+            Atomic.Add(ref _written, page.Length);
             return address;
         }
         finally
