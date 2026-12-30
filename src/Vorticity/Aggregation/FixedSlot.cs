@@ -1490,6 +1490,8 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
         return Math.Min(byOwn, byTheirs);
     }
 
+    internal override void WillWrite() => _pairs.Order();
+
     /// <summary>Each group's values, their number first.</summary>
     internal override void WriteStates(ReadOnlySpan<int> groups, SpillBuffer buffer) => WriteStates(groups, buffer, PairPass.All, long.MaxValue);
 
@@ -1497,7 +1499,6 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
 
     internal override void WriteStates(ReadOnlySpan<int> groups, SpillBuffer buffer, PairPass share, long most)
     {
-        _pairs.Order();
         foreach (int group in groups)
         {
             int at = buffer.Length;

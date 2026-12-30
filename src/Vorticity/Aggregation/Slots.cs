@@ -293,6 +293,11 @@ internal abstract class AggregateSlot
     /// </summary>
     internal virtual bool SpillsStates => StateBytes > 0;
 
+    /// <summary>The slot's states are all there, and go to the scratch: after it, writing them (<see cref="WriteStates(ReadOnlySpan{int}, SpillBuffer)"/>) changes nothing, on any lane.</summary>
+    internal virtual void WillWrite()
+    {
+    }
+
     /// <summary>
     /// Writes the states of <paramref name="groups"/>, in order, that the slot keeps apart from the
     /// records: what <see cref="ReadStates(ref SpillReader, int)"/> reads back. Nothing for a slot whose states lie in records.

@@ -75,6 +75,36 @@ public sealed class MemoryTurnTests
     }
 
     /// <summary>
+    /// Work under way goes on by the room there is while the first of the line waits for more than that; once the first would
+    /// fit but for the room gone on by, it is left to it.
+    /// </summary>
+    [Fact]
+    public async Task WorkUnderWayGoesOnByTheRoomTheFirstDoesNotFitIn()
+    {
+        QueryMemoryBudget budget = Budget(Mib);
+        using QueryMemory holder = new QueryMemory(budget);
+        using QueryMemory.Doing running = holder.Runs();
+        Assert.True(holder.TryGrow(Mib / 2));
+        using QueryMemory question = new QueryMemory(budget);
+        using MemoryStep waits = question.Step();
+        using MemoryStep folds = question.Step();
+        using MemoryStep other = question.Step();
+        Task<bool> held = waits.HoldAsync(Mib * 3 / 4, Ct).AsTask();
+        Assert.False(folds.Holds(Mib / 4));
+        Assert.True(folds.Sees(Mib / 4));
+        Assert.False(other.Sees(Mib / 2));
+
+        // What is given back would hold the first, once the room gone on by is left: none goes on by it any more.
+        holder.Shrink(Mib / 4);
+        Assert.False(held.IsCompleted);
+        Assert.False(other.Sees(Mib / 8));
+        folds.GiveBackAhead();
+        Assert.True(await held.WaitAsync(Soon, Ct));
+        Assert.Equal(Mib, budget.ReservedBytes);
+        Assert.Equal(Mib, budget.PeakBytes);
+    }
+
+    /// <summary>
     /// The question that began first is served first, whenever it was refused: served in the order they were refused, the
     /// questions took turns a block at a time, each keeping what it held, and none ended.
     /// </summary>

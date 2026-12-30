@@ -92,10 +92,6 @@ internal sealed class PackedKeys<TKey> : GroupKeys
     private ScratchBlock<int> _renumbered;
     private ScratchBlock<int> _held;
 
-    // For a spill, each part number's place among the distinct numbers a part writes, -1 for one not met: -1 throughout
-    // between two writes.
-    private ScratchBlock<int> _placeOf;
-
     // The lane's account its tables grow under, the query's memory's.
     private readonly TableArrays _account;
 
@@ -659,7 +655,6 @@ internal sealed class PackedKeys<TKey> : GroupKeys
         Scratch.Return(ref _partIds);
         Scratch.Return(ref _renumbered);
         Scratch.Return(ref _held);
-        Scratch.Return(ref _placeOf);
         Count = 0;
     }
 
@@ -669,7 +664,7 @@ internal sealed class PackedKeys<TKey> : GroupKeys
         get
         {
             long bytes = ((long)_keys.Length * Unsafe.SizeOf<TKey>())
-                + ((long)(_words.Length + _table.Length + _slots.Length + _partIds.Length + _renumbered.Length + _held.Length + _placeOf.Length) * sizeof(int));
+                + ((long)(_words.Length + _table.Length + _slots.Length + _partIds.Length + _renumbered.Length + _held.Length) * sizeof(int));
             foreach (GroupKeys part in _parts)
             {
                 bytes += part.Footprint;
@@ -918,47 +913,47 @@ internal sealed class PackedKeys<TKey> : GroupKeys
     /// had the second read as the column's next value: the read ran past the section's end, or gave the tuple's rows to
     /// another group, under a process held to 768 MiB (2026-11-15).
     /// </summary>
+    /// <remarks>
+    /// Side by side with other lanes', each with what it works in: the numbers met, found again through a table of them. An
+    /// array of a place for each number a part has took 6 MB a lane for a million and a half addresses.
+    /// </remarks>
     internal override void WriteKeys(ReadOnlySpan<int> groups, SpillBuffer buffer)
     {
         int count = groups.Length;
-        Scratch.Grow(ref _partIds, 2 * count);
-        Span<int> distinct = _partIds.AsSpan(0, count);
-        Span<int> places = _partIds.AsSpan(count, count);
+        int length = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(2, 2 * count));
+        int shift = 32 - BitOperations.Log2((uint)length);
+        Span<int> scratch = buffer.Numbers((2 * count) + length);
+        Span<int> distinct = scratch[..count];
+        Span<int> places = scratch.Slice(count, count);
+        Span<int> table = scratch[(2 * count)..];
         for (int p = 0; p < _parts.Length; p++)
         {
-            int most = 0;
-            for (int i = 0; i < count; i++)
-            {
-                most = Math.Max(most, Id(_keys[groups[i]], p) + 1);
-            }
-
-            if (_placeOf.Length < most)
-            {
-                Scratch.Grow(ref _placeOf, most);
-                _placeOf.AsSpan(0, _placeOf.Length).Fill(-1);
-            }
-
-            Span<int> placeOf = _placeOf.AsSpan(0, most);
+            // A slot holds the place of a number met, one more than it: none is 0.
+            table.Clear();
             int values = 0;
             for (int i = 0; i < count; i++)
             {
                 int id = Id(_keys[groups[i]], p);
-                if (placeOf[id] < 0)
+                int slot = (int)(((uint)id * 0x9E3779B1u) >> shift);
+                int place;
+                while ((place = table[slot]) != 0 && distinct[place - 1] != id)
                 {
-                    placeOf[id] = values;
-                    distinct[values++] = id;
+                    slot = (slot + 1) & (length - 1);
                 }
 
-                places[i] = placeOf[id];
+                if (place == 0)
+                {
+                    distinct[values++] = id;
+                    place = values;
+                    table[slot] = place;
+                }
+
+                places[i] = place - 1;
             }
 
             buffer.Write(values);
             _parts[p].WriteKeys(distinct[..values], buffer);
             MemoryMarshal.AsBytes(places).CopyTo(buffer.Take(count * sizeof(int)));
-            foreach (int id in distinct[..values])
-            {
-                placeOf[id] = -1;
-            }
         }
     }
 

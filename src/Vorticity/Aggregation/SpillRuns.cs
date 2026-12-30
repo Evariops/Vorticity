@@ -142,11 +142,15 @@ internal sealed class SpillScope : IDisposable
     private long _firstHeld = -1;
     private long _places;
 
-    internal SpillScope(VortexSessionOptions options, QueryMemory memory)
+    internal SpillScope(VortexSessionOptions options, QueryMemory memory, Execution.LaneBudget? lanes = null)
     {
         _options = options;
         Memory = memory;
+        Lanes = lanes;
     }
+
+    /// <summary>The session's lanes, on which a table goes to the scratch side by side; null for one lane alone.</summary>
+    internal Execution.LaneBudget? Lanes { get; }
 
     /// <summary>The query's memory, which the spill's buffers are counted in.</summary>
     internal QueryMemory Memory { get; }
@@ -379,6 +383,9 @@ internal sealed class LaneRetirement
     /// <summary>The pass starts on <paramref name="lanes"/> lanes, each taking ranges: those that run, however many partitions it has.</summary>
     internal void Begin(int lanes) => _takers = lanes;
 
+    /// <summary>One more lane takes ranges, the pass under way.</summary>
+    internal void Joined() => Interlocked.Increment(ref _takers);
+
     /// <summary>
     /// <paramref name="lane"/>'s table merged into the shared one, the lane's emptied; the first lane's
     /// handed over whole. Whether it was, and whether the lane retires: one already
@@ -408,7 +415,7 @@ internal sealed class LaneRetirement
                 return (false, false);
             }
 
-            bool retires = retiring || _takers > 1;
+            bool retires = retiring || Volatile.Read(ref _takers) > 1;
             if (Retired is null)
             {
                 if (!retires)
@@ -461,7 +468,7 @@ internal sealed class LaneRetirement
             if (!retiring && retires)
             {
                 Lanes++;
-                _takers--;
+                Interlocked.Decrement(ref _takers);
             }
 
             return (true, retires);
@@ -810,15 +817,19 @@ internal sealed class SpillRun
     /// <summary>
     /// <paramref name="count"/> entries written to <paramref name="file"/> as a run, a section after the other: a byte an entry
     /// for its section, then the entries placed section by section, as many sections at a time as there is room for the places
-    /// of, one at least.
+    /// of, one at least, and those written side by side (<see cref="RunWriter"/>).
     /// </summary>
+    /// <remarks>
+    /// For want of any room, the places take a sixty-fourth of the query's share, as its pages do: one section at a time, a
+    /// table of four million groups was read through two hundred times, on one lane, seventeen others waiting for its memory.
+    /// </remarks>
     /// <param name="file">The file the run goes to.</param>
     /// <param name="count">The entries.</param>
     /// <param name="sectionsOf">Gives each entry its section.</param>
     /// <param name="write">Writes a section's entries: those of the places given.</param>
     /// <param name="heads">Whether each section's entries lie behind a head that counts them (<see cref="SectionHead"/>); false for values read one after the other, whatever their section.</param>
     /// <param name="memory">The memory of the query, which what writing takes never waits for (<see cref="QueryMemory.Tool"/>).</param>
-    /// <param name="lanes">The lanes that write.</param>
+    /// <param name="lanes">The lanes that write, of the session's that are free then (<see cref="SpillScope.Lanes"/>).</param>
     /// <param name="cancellationToken">Stops the writes.</param>
     internal static async ValueTask<SpillRun> WriteAsync(
         SpillFile file, int count, SpillSections sectionsOf, SpillSection write, bool heads, QueryMemory memory, int lanes, CancellationToken cancellationToken)
@@ -837,44 +848,23 @@ internal sealed class SpillRun
             sections = Blocks.Rent<byte>(count);
             sectionsOf(sections.AsSpan());
             Count(sections.AsSpan(), counts.AsSpan(0, Sections));
-            long places = memory.Tool((long)count * sizeof(int), (long)Largest(counts.AsSpan(0, Sections)) * sizeof(int));
+            long all = (long)count * sizeof(int);
+            long places = memory.Tool(all, Math.Min(all, Math.Max((long)Largest(counts.AsSpan(0, Sections)) * sizeof(int), memory.Share / 64)));
             scratch += places;
             placed = Blocks.Rent<int>((int)(places / sizeof(int)));
+            RunWriter writer = new RunWriter(file, write, heads, memory, lanes, buffer, starts, counts);
             int past;
             for (int first = 0; first < Sections; first = past)
             {
-                past = Place(sections.AsSpan(), counts.AsSpan(0, Sections), first, placed.AsSpan());
-                int at = 0;
-                for (int section = first; section < past; section++)
-                {
-                    starts[section] = file.Length + buffer.Length;
-                    int held = counts[section];
-                    if (held == 0)
-                    {
-                        continue;
-                    }
-
-                    int head = heads ? SectionHead.Begin(buffer, section, held) : 0;
-                    write(placed.AsSpan(at, held), buffer);
-                    if (heads)
-                    {
-                        SectionHead.End(buffer, head);
-                    }
-
-                    at += held;
-                    if (buffer.Full)
-                    {
-                        await file.AppendAsync(buffer.Written, cancellationToken).ConfigureAwait(false);
-                        buffer.Clear();
-                    }
-                }
+                past = Place(sections.AsSpan(), counts.AsSpan(0, Sections), first, placed.AsSpan(), out int held);
+                await writer.WriteAsync(first, past, held, placed, cancellationToken).ConfigureAwait(false);
             }
 
-            starts[Sections] = file.Length + buffer.Length;
-            if (buffer.Length > 0)
+            // One that holds nothing begins where the next does.
+            starts[Sections] = file.Length;
+            for (int section = Sections - 1; section >= 0; section--)
             {
-                await file.AppendAsync(buffer.Written, cancellationToken).ConfigureAwait(false);
-                buffer.Clear();
+                starts[section] = counts[section] == 0 ? starts[section + 1] : starts[section];
             }
 
             return heads
@@ -913,13 +903,13 @@ internal sealed class SpillRun
 
     /// <summary>
     /// The entries of the sections from <paramref name="first"/> on, as many whole sections as <paramref name="placed"/> holds,
-    /// placed there section by section in their order: the first section not placed.
+    /// placed there section by section in their order: the first section not placed, and the entries <paramref name="held"/> there.
     /// </summary>
-    private static int Place(ReadOnlySpan<byte> sections, ReadOnlySpan<int> counts, int first, Span<int> placed)
+    private static int Place(ReadOnlySpan<byte> sections, ReadOnlySpan<int> counts, int first, Span<int> placed, out int held)
     {
         Span<int> next = stackalloc int[Sections];
         int past = first;
-        for (int held = 0; past < counts.Length && counts[past] <= placed.Length - held; past++)
+        for (held = 0; past < counts.Length && counts[past] <= placed.Length - held; past++)
         {
             next[past] = held;
             held += counts[past];
@@ -957,6 +947,7 @@ internal sealed class SpillBuffer
     private readonly bool _writes;
     private byte[] _bytes = [];
     private int _length;
+    private ScratchBlock<int> _numbers;
 
     /// <summary>A buffer of a page of <see cref="PageOf"/>'s bytes, taken now, from what <paramref name="step"/> holds ahead first.</summary>
     internal SpillBuffer(QueryMemory memory, MemoryStep step)
@@ -1073,9 +1064,17 @@ internal sealed class SpillBuffer
     internal void Patch<T>(int at, T value)
         where T : unmanaged => MemoryMarshal.Write(_bytes.AsSpan(at), in value);
 
+    /// <summary><paramref name="length"/> numbers for whoever writes to the buffer to work with, until the next call: whatever they held.</summary>
+    internal Span<int> Numbers(int length)
+    {
+        Scratch.Grow(ref _numbers, length);
+        return _numbers.AsSpan(0, length);
+    }
+
     /// <summary>The buffer let go, its bytes given back.</summary>
     internal void Release()
     {
+        Scratch.Return(ref _numbers);
         byte[] bytes = _bytes;
         _bytes = [];
         _length = 0;

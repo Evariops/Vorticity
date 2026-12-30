@@ -1605,6 +1605,33 @@ public sealed class QueryMemoryBudget
     }
 
     /// <summary>
+    /// <see cref="TrySee"/> for work under way, past the reservations that wait: by the room there is that the first of their
+    /// line does not fit in, once it would not wait for this work alone.
+    /// </summary>
+    /// <remarks>
+    /// Kept behind it, fourteen group bys whose tables had all their groups waited 3.5 s for the room of a few rows each, 348 MiB
+    /// being free, while the first of the line waited for 384. None that begins goes past the line: those that do are as many as
+    /// they were when the first joined it, and give all they hold back as they end.
+    /// </remarks>
+    internal bool TrySeeUnderWay(long bytes) => (LineIsEmpty || !FirstFits()) && TrySee(bytes);
+
+    /// <summary>Whether the first of the reservations that wait, under the budget or the process's, would fit were no room gone on by (<see cref="TrySee"/>).</summary>
+    private bool FirstFits()
+    {
+        long first;
+        lock (_waitGate)
+        {
+            first = _firstWaiter?.Bytes ?? long.MaxValue;
+        }
+
+        return (first < long.MaxValue && Fits(first)) || _process?.FirstFits() == true;
+    }
+
+    /// <summary>Whether <paramref name="bytes"/> more fit under the budget's ceiling and the process's, whatever room work goes on by.</summary>
+    private bool Fits(long bytes) =>
+        ReservedBytes + bytes <= (_process is null ? AvailableFor(bytes) : OwnCeiling) && _process?.Fits(bytes) != false;
+
+    /// <summary>
     /// The work that went on by <paramref name="bytes"/> of room (<see cref="TrySee"/>) is done with it, what it took of them
     /// reserved: the reservations that wait for room take their turn, as after a <see cref="Release"/>.
     /// </summary>

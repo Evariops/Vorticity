@@ -2291,6 +2291,20 @@ internal sealed class CorePressure(Func<bool, GroupCore?> make, int lanes)
     /// <summary>The end of a lane's turn: the next may turn.</summary>
     internal void Exit() => _turn!.Release();
 
+    /// <summary>A partition of the query's no lane reads for, not yet at least: it holds no table to give back, and none waits for it.</summary>
+    internal void Without()
+    {
+        Interlocked.Decrement(ref _running);
+        Interlocked.Decrement(ref _holding);
+    }
+
+    /// <summary>A lane reads for a partition counted out (<see cref="Without"/>).</summary>
+    internal void With()
+    {
+        Interlocked.Increment(ref _holding);
+        Interlocked.Increment(ref _running);
+    }
+
     /// <summary>
     /// A lane runs no more with a table it may give back: it gave back its own, holds too little to turn,
     /// or ran out of rows. The lanes waiting for room stop waiting for it.

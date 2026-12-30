@@ -487,10 +487,11 @@ internal sealed class QueryMemory : IDisposable
     internal bool HasRoom(long bytes) => _budget.HasRoom(bytes);
 
     /// <summary>
-    /// Whether nothing waits for memory, and there is room for <paramref name="bytes"/> more that no other work goes on by: a
-    /// piece of work goes on by it then, holding nothing ahead, until <see cref="Unsee"/> (<see cref="QueryMemoryBudget.TrySee"/>).
+    /// Whether there is room for <paramref name="bytes"/> more that no other work goes on by, and that no work waiting for memory
+    /// fits in: a piece of work under way goes on by it then, holding nothing ahead, until <see cref="Unsee"/>
+    /// (<see cref="QueryMemoryBudget.TrySeeUnderWay"/>).
     /// </summary>
-    internal bool TrySee(long bytes) => LineIsEmpty && _budget.TrySee(bytes);
+    internal bool TrySee(long bytes) => _budget.TrySeeUnderWay(bytes);
 
     /// <summary><see cref="TrySee"/>, whatever waits for memory: for work that gives back more than it takes once it is done, which waits for no one.</summary>
     internal bool TrySeePastLine(long bytes) => _budget.TrySee(bytes);

@@ -1281,6 +1281,8 @@ A lack of memory slows a question down and does not fail it, for the work that c
 
 A lane waits before it folds a batch rather than in the middle of it. A batch is folded whole, nothing held ahead, when there is room for what its groups would take in its table, were they all new, that no other piece of work goes on by; or else once that much is held ahead, then given back when the batch is folded; or else in halves, and halves of those down to 4 096 rows, the memory of that part alone waited for. That much is a bound, and no more than a bound: once nothing else goes on the lane folds with nothing held, each array counted as it comes, where the bound taken past the ceiling held 1.3 MiB of a budget of 0.6 for tables that never took it. Room looked at for one lane and not held, 256 lanes found the same room and took it all, and 21 of 32 group bys failed under a limit of 1 GiB. So the room a lane goes on by is told to the budget (`QueryMemoryBudget.TrySee`), and whatever waits in the line, or would hold memory ahead, finds that much less until the batch is folded: seven lanes of a distinct count, four of them folding their first batches by the room they saw while three waited in the line for it, passed their budget by up to a quarter, one time in four.
 
+Such room is seen past the line too, as long as the first of it would not fit there (`QueryMemoryBudget.TrySeeUnderWay`). Kept behind it, fourteen group bys whose tables had all their groups waited 3.5 s for the room of a few rows each, 348 MiB being free, while the first waited for 384. Once the first would fit but for the room gone on by, no lane goes on by any more until it is served. Work that begins never passes the line, so those that do are as many as they were, and give all they hold back as they end.
+
 What waits gives back what it can write aside, as soon as an older question needs it. When the first of the line is refused with nothing else going on, the youngest that waits and holds groups it can write is told no first (`MemoryStep.ToldToGive`): it writes them to the scratch, the core's parts, a lane's own table, a sort's rows and the blocks they lay in, gives back the slabs none of its batches lies in, and asks again behind. Eight questions that waited on one another had kept 230 MiB between them under a limit fallen to 172.
 
 A result no one reads gives way too (`UnreadRows`). A question that hands its reader a batch does nothing until the reader comes back, which may be never, and holds its groups meanwhile: four readers that stopped after their first row held a budget of 4 MiB between them, and a fifth question did not answer in 5 s. Once nothing else goes on and the first of the line finds no room, the result that holds the most among those whose readers have a batch in hand goes on without its reader: it builds its next batches and sets their rows aside on the scratch in their order (`RowsAside`), a file at a time, until its last or until the reader is back, and gives its groups back. The reader keeps the batch it has in hand, then reads the rows set aside, then those the question builds; the fifth question answers in 0.2 to 1.2 s, and the four readers find the same rows. A reader is never asked for anything before that point, since most come back before another question lacks memory. Where the scratch takes no more, the rows already built stay in memory and the question waits for its reader again. What a batch weighs is bounded for the same reason, a sixteenth of the ceiling, 64 KiB at the least (`QueryMemory.BatchBytes`): the one in hand is given back by nothing but its reader.
@@ -1306,6 +1308,11 @@ part applies it. The table is given back, and the lane carries on with a cache. 
 groups the budget cannot take yet waits while a lane still holds a table, and its lane waits for the
 next table given back. Meanwhile, and while arrays of their own wait on their stacks, the core takes
 past its ceiling whatever an application asks for beyond it.
+
+The lanes a question reads by are those free when it begins, and one more as another work gives it
+back, while ranges are left to take, no work waits for memory and the budget is not short
+(`GrowingLanes`). A lane that comes under pressure turns at its first batch, as one that began late
+does.
 
 A lane that runs out of rows without turning merges its table with the others that did not turn
 either, in series into the largest, each one given back once merged, and the last lane to stop empties
@@ -1360,6 +1367,13 @@ byte of its keys' hash under the merge's seed, each group with its key, its reco
 slots keep apart (a text's bytes, a distinct count's values). The lane carries on with its table
 emptied in place, its arrays kept.
 
+Encoding the groups is four fifths of what a run takes, its file a twentieth: a table of thirteen
+million groups held its lane for four seconds, while the questions its memory was for waited. So the
+lanes free then encode it together (`RunWriter`), a block of whole sections each, or a part of a large
+one behind a head of its own, into a page of their own, and the blocks go to the file in their order.
+What they work in is held to a sixty-fourth of the question's share, as pages are, when the budget has
+no room.
+
 While other lanes run, a pressed lane may first merge its table into one that the retiring lanes share
 and retire at the end of its range. A sketch of each table's keys (HyperLogLog on their hashes) tells
 what the shared table lacks of the lane's, and so how much it grows by, a table of keys wider than a
@@ -1369,9 +1383,9 @@ runs.
 
 At the end every table goes to the scratch, and the result comes back part by part, as a merge in
 parts delivers it. A part is a stretch of every run's sections, merged into a table that grows from an
-account of its own under the budget, built into batches and let go, with as few parts as keep one within
-half the room the budget leaves, and as many built ahead as that half holds (none when one part takes
-it all). A distinct count over the whole scan spills its set alone, by the top byte of its values'
+account of its own under the budget, built into batches and let go. There are as many parts as a merge in
+memory has on the question's lanes, more where one would take over half the room the budget leaves, and
+as many are built ahead as that half holds (none when one part takes it all). A distinct count over the whole scan spills its set alone, by the top byte of its values'
 hash, its parts counted from sets sized by their sections. A `Distinct` on a key the core cannot take
 spills the reader's index: the values met before its first run are announced as they came, the others
 at the end, each part read back with the first run's values silently first. Such a query's batches of

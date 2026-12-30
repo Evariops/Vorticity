@@ -1345,6 +1345,11 @@ internal sealed class AggregationPartition
             // A section is written and read back whole: a group whose distinct pairs alone would make a large one goes in
             // shares of its values, a run each, an eighth of them at the least.
             long most = 4L * SpillBuffer.PageOf(memory, Lanes);
+            foreach (AggregateSlot slot in Slots)
+            {
+                slot.WillWrite();
+            }
+
             (int[] heavy, int shares) = HeavyGroups(count, ref most);
             for (int share = 0; share < shares; share++)
             {
@@ -2130,7 +2135,7 @@ internal sealed class AggregationPartition
             {
                 int count = Math.Min(most, rows - from);
                 Stock(count);
-                if (Stuck || !step.Holds(MostFor(count)))
+                if (Stuck || !(step.Holds(MostFor(count)) || step.Sees(MostFor(count))))
                 {
                     if (Keys?.LeavePages(count) == true)
                     {
@@ -2848,6 +2853,25 @@ internal sealed class AggregationPartition
             _given = true;
             pressure.GaveBack();
         }
+    }
+
+    /// <summary>The lanes the pass reads by, one more of which the partition's may start between two batches; null for a pass on one lane.</summary>
+    internal Execution.GrowingLanes? Crew { get; set; }
+
+    /// <summary>No lane reads for the partition, not yet at least: out of those that run, and of those whose table is to come back.</summary>
+    internal void Unread()
+    {
+        _left = true;
+        _given = true;
+        Pressure?.Without();
+    }
+
+    /// <summary>A lane reads for the partition from now on, which none did (<see cref="Unread"/>).</summary>
+    internal void Joins()
+    {
+        _left = false;
+        _given = false;
+        Pressure?.With();
     }
 
     /// <summary>Whether the lane ran out of rows without turning to the core, under pressure: any lane may merge it from then on.</summary>
@@ -4935,7 +4959,7 @@ internal static class AggregationEngine
 
         // What the lanes write to the scratch when the budget holds them no more and the core cannot take
         // them: no file until one does.
-        SpillScope? spill = plan.LanesSpill ? new SpillScope(source.Session.Options, memory) : null;
+        SpillScope? spill = plan.LanesSpill ? new SpillScope(source.Session.Options, memory, source.Session.Lanes) : null;
         try
         {
             // The lanes' batches under the budget, then each lane's working memory admitted: on fewer
@@ -5310,7 +5334,8 @@ internal static class AggregationEngine
         // table and its builder's batches, the runs' entries counting a key once a run. As few parts as
         // keep one under half the room the budget leaves, the estimate erring; then as many workers as
         // that half holds parts at once beside the reader's, each one building and one built and waiting,
-        // none when a part takes it all: the reader merges each part itself.
+        // none when a part takes it all: the reader merges each part itself. No fewer parts than a merge in memory has: whole
+        // where the budget held it, a table of four million groups came back on one core, sixteen being free.
         long written = 0;
         foreach (SpillRun run in runs)
         {
@@ -5320,7 +5345,7 @@ internal static class AggregationEngine
         double slack = Math.Clamp((double)bytes / Math.Max(1, written), 1, 4);
         long perEntry = Math.Max(1, (long)(slack * written / Math.Max(1, entries)));
         long room = memory.Room;
-        int bits = 0;
+        int bits = BitOperations.Log2((uint)Math.Min(SpillRun.Sections, Parts(lanes, (int)Math.Min(entries, int.MaxValue), PartGroups)));
         while (bits < SpillRun.SectionBits && 2 * (entries >> bits) * perEntry > room / 2)
         {
             bits++;
@@ -6635,6 +6660,7 @@ internal static class AggregationEngine
                 await partition.CatchUpAsync(cancellationToken).ConfigureAwait(false);
             }
 
+            partition.Crew?.Grow();
             if (partition.Step is { MustStandAside: true } step)
             {
                 await step.StandAsideAsync(cancellationToken).ConfigureAwait(false);
@@ -6691,11 +6717,17 @@ internal static class AggregationEngine
         int[] next = [-1];
 
         // The partitions that read: the first on the caller's flow, which is one of the degree, and each other on a lane of the
-        // session's it holds while it reads, as many as are free now. A question and a job together never compute past the
-        // session's degree: each partition ran on a task of the pool the degree did not count. A partition left without a lane
+        // session's it holds while it reads: as many as are free now, and one more as another goes free, while ranges are left
+        // to take and there is room for its table beside the others'. A question and a job together never compute past the
+        // session's degree: each partition ran on a task of the pool the degree did not count. A partition no lane came for
         // reads nothing, and ends empty for the merge.
-        long[] entered = partitions.Length > 1 ? Execution.Lanes.Take(source.Session.Lanes, partitions.Length - 1) : [];
-        int running = 1 + entered.Length;
+        int running = 1;
+        int[]? taken = null;
+        QueryMemory? memory = partitions[0].Memory;
+        using Execution.GrowingLanes crew = new Execution.GrowingLanes(
+            source.Session.Lanes, partitions.Length, ReadAsync,
+            () => Volatile.Read(ref next[0]) + 1 < ranges.Length && memory is null or { LineIsEmpty: true, IsShort: false });
+        running = crew.Enter();
         metrics.NoteLanes(running);
 
         // The last lane that runs never retires: a partition without a lane, counted among those that take ranges, would let
@@ -6704,7 +6736,7 @@ internal static class AggregationEngine
 
         // The ranges the fan's first ranges took, each its lane's before any lane starts, which the queue
         // passes over: a lane that started first would take another's from the queue. Null without a fan.
-        int[]? taken = fan ? new int[ranges.Length] : null;
+        taken = fan ? new int[ranges.Length] : null;
         for (int p = 0; taken is not null && p < running; p++)
         {
             taken[(int)((long)p * ranges.Length / running)] = 1;
@@ -6724,9 +6756,27 @@ internal static class AggregationEngine
             pool.Reads = reads;
         }
 
+        for (int p = 0; p < partitions.Length; p++)
+        {
+            partitions[p].Crew = crew;
+            if (p >= running)
+            {
+                partitions[p].Unread();
+                pool?.Finished(shared);
+            }
+        }
+
         async Task ReadAsync(int p)
         {
             AggregationPartition partition = partitions[p];
+            if (p >= running)
+            {
+                partition.Joins();
+                retirement?.Joined();
+                pool?.Began(shared);
+                metrics.NoteLanes(p + 1);
+            }
+
             using AggregationPartition.Reading reading = partition.Reads();
             try
             {
@@ -6740,7 +6790,7 @@ internal static class AggregationEngine
                 // A lane that retired under pressure takes no more ranges past its own, the others
                 // taking them with the memory its table gave back.
                 int at;
-                while (p < running && !partition.Retiring && (at = Interlocked.Increment(ref next[0])) < ranges.Length)
+                while (!partition.Retiring && (at = Interlocked.Increment(ref next[0])) < ranges.Length)
                 {
                     if (taken is not null && Interlocked.Exchange(ref taken[at], 1) != 0)
                     {
@@ -6757,20 +6807,7 @@ internal static class AggregationEngine
                 }
 
                 pool?.Finished(shared);
-
-                // The lanes that number one span whole are merged number by number, the values no row met among them
-                // (MergeSpansAsync); any other drops them now.
-                if (!partition.HoldsSpan || partition.Retiring)
-                {
-                    partition.DropUnmet();
-                }
-
-                if (partition.Retiring)
-                {
-                    await partition.RetireAsync(token).ConfigureAwait(false);
-                }
-
-                await partition.EndedAsync(token).ConfigureAwait(false);
+                await EndAsync(partition).ConfigureAwait(false);
             }
             catch
             {
@@ -6780,23 +6817,33 @@ internal static class AggregationEngine
             }
         }
 
-        // The partitions left without a lane end first, empty, on the caller.
-        for (int p = running; p < partitions.Length; p++)
+        async ValueTask EndAsync(AggregationPartition partition)
         {
-            await ReadAsync(p).ConfigureAwait(false);
-        }
+            // The lanes that number one span whole are merged number by number, the values no row met among them
+            // (MergeSpansAsync); any other drops them now.
+            if (!partition.HoldsSpan || partition.Retiring)
+            {
+                partition.DropUnmet();
+            }
 
-        Task[] lanes = new Task[running];
-        for (int p = 1; p < running; p++)
-        {
-            int partition = p;
-            lanes[p] = Execution.Lanes.RunOnAsync(source.Session.Lanes, entered[p - 1], () => new ValueTask(ReadAsync(partition)));
+            if (partition.Retiring)
+            {
+                await partition.RetireAsync(token).ConfigureAwait(false);
+            }
+
+            await partition.EndedAsync(token).ConfigureAwait(false);
         }
 
         // The caller's lane first, then the others': what it held goes to other work while it waits for them.
-        lanes[0] = ReadAsync(0);
-        await lanes[0].ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-        await Execution.HeldLane.AwaitAsync(new ValueTask(Task.WhenAll(lanes))).ConfigureAwait(false);
+        await crew.BeginAsync().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        await Execution.HeldLane.AwaitAsync(new ValueTask(crew.EndedAsync())).ConfigureAwait(false);
+
+        // The partitions no lane came for end last, empty, on the caller.
+        for (int p = crew.Count; p < partitions.Length; p++)
+        {
+            using AggregationPartition.Reading reading = partitions[p].Reads();
+            await EndAsync(partitions[p]).ConfigureAwait(false);
+        }
     }
 
     /// <summary>

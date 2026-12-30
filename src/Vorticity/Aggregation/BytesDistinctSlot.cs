@@ -530,6 +530,8 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
         _values.GrowthFor(values)
         + (_one ? 0 : _pairs.GrowthFor(groups, pairs, 0, (long)_values.Count + values) + TableGrowth.Of(_groups, groups, _counts.Length, _counts.Length, sizeof(long)));
 
+    internal override void WillWrite() => _pairs.Order();
+
     /// <summary>Each group's values, their number first, each after its length.</summary>
     internal override void WriteStates(ReadOnlySpan<int> groups, SpillBuffer buffer) => WriteStates(groups, buffer, PairPass.All, long.MaxValue);
 
@@ -538,7 +540,6 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
 
     internal override void WriteStates(ReadOnlySpan<int> groups, SpillBuffer buffer, PairPass share, long most)
     {
-        _pairs.Order();
         foreach (int group in groups)
         {
             int at = buffer.Length;

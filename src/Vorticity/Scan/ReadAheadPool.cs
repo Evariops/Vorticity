@@ -133,6 +133,13 @@ internal sealed class ReadAheadPool : IDisposable
         Give(splits);
     }
 
+    /// <summary>A lane begins to read whose share went to the others (<see cref="Finished"/>): it comes back as they give theirs.</summary>
+    internal void Began(int splits)
+    {
+        Interlocked.Decrement(ref _finished);
+        Give(-splits);
+    }
+
     /// <summary>
     /// Takes a split to read ahead; false when none is free, or while a quarter of the pass's lanes or more still read. Taken
     /// as lanes finished one by one, a lane's reads ahead filled the reads in flight while lanes still reading waited on

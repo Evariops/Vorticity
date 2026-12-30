@@ -128,6 +128,9 @@ internal sealed class LaneBudget
     /// </summary>
     internal int PeakHeld => Volatile.Read(ref _read.Peak);
 
+    /// <summary>Whether a lane is free that no work waits for.</summary>
+    internal bool HasFree => Waiting == 0 && Held < Lanes;
+
     /// <summary>The works that hold no lane and wait for one (<see cref="EnterAsync"/>): the crews' loops give theirs at a claim's end.</summary>
     internal int Waiting => Volatile.Read(ref _read.Waiting);
 

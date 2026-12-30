@@ -38,6 +38,9 @@ internal abstract class PartSource
     /// <summary>The parts the merge cuts its groups into: more of them once one was cut again, before that one is merged.</summary>
     internal abstract int Parts { get; }
 
+    /// <summary>Whether a part is left that no one took.</summary>
+    internal bool HasMore => Volatile.Read(ref _taken) + 1 < Parts;
+
     /// <summary>The next part no one took; false when none is left for now.</summary>
     internal bool TryTake(out int part)
     {
@@ -184,8 +187,8 @@ internal sealed class PartMerge : PartSource
 
     /// <summary>
     /// The part <paramref name="part"/> merged from every partition: its keys and slots, and what it
-    /// reserved and measured of the query's memory, twice its groups' bytes beside the lanes' tables.
-    /// It waits in turn before it takes any of it, and is never refused once begun.
+    /// reserved and measured of the query's memory, its groups' bytes beside the lanes' tables.
+    /// It waits in turn before it takes any of it, a doubling's room held until it is merged, and is never refused once begun.
     /// </summary>
     internal override async ValueTask<(GroupKeys Keys, AggregateSlot[] Slots, long Reserved, long Measured)> MergeAsync(int part, CancellationToken cancellationToken)
     {
@@ -275,11 +278,16 @@ internal sealed class PartMerge : PartSource
                 Blocks.Return(map);
             }
 
-            // Twice what the part's table came to, beside the lanes', which live until the merge is done.
+            // What the part's table came to, no more of what was held for it to grow by: it grows no more. Kept until the part was
+            // read, that room was 3 GiB of the 8 a budget had, the other questions waiting for it.
             built = keys.Footprint + AggregateSlot.FootprintOf(slots);
             _memory.Measure(built);
-            long more = (2 * built) - ahead;
-            if (more > 0 && !_memory.TryGrow(more))
+            long more = built - ahead;
+            if (more <= 0)
+            {
+                _memory.Shrink(-more);
+            }
+            else if (!_memory.TryGrow(more))
             {
                 _memory.Count(more);
             }
@@ -290,7 +298,7 @@ internal sealed class PartMerge : PartSource
                 _doneEntries += entries;
             }
 
-            return (keys, slots, ahead + Math.Max(0, more), built);
+            return (keys, slots, built, built);
         }
         catch
         {
@@ -480,6 +488,10 @@ internal sealed class MergedParts : ResultParts
     private readonly long _cut;
     private readonly long _started;
     private readonly CancellationTokenSource _stopping;
+
+    // The workers, and what tells that no part is left to them: every one taken, or the merge called off.
+    private readonly Execution.GrowingLanes _workers;
+    private readonly TaskCompletionSource _taken = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     private ChannelReader<Built>? _built;
     private Built? _handed;
     private long _groups;
@@ -508,12 +520,14 @@ internal sealed class MergedParts : ResultParts
         _built = built.Reader;
         CancellationToken token = _stopping.Token;
 
-        // Each worker on a lane of the session's it holds while it builds, as many as are free: the reader merges and builds
-        // the parts none took.
+        // Each worker on a lane of the session's it holds while it builds, as many as are free, and one more as another goes
+        // free: the reader merges and builds the parts none took.
         // The flow that completes the channel once they ended: its end and its failure are the channel's, which the reader
         // drains to its completion, and it never throws.
-        Task[] running = Execution.Lanes.Start(lanes, workers, _ => new ValueTask(PublishAsync(built.Writer, token)));
-        _ = CompleteAsync(running, built.Writer);
+        _workers = new Execution.GrowingLanes(
+            lanes, workers, _ => PublishAsync(built.Writer, token), () => merge.HasMore && memory is { LineIsEmpty: true, IsShort: false });
+        _workers.Begin();
+        _ = CompleteAsync(built.Writer);
     }
 
     internal override async ValueTask<PartResult?> NextAsync(CancellationToken cancellationToken)
@@ -539,10 +553,12 @@ internal sealed class MergedParts : ResultParts
 
             if (_merge.TryTake(out int part))
             {
+                _workers.Grow();
                 _handed = await BuildAsync(part, cancellationToken).ConfigureAwait(false);
                 return _handed.Result;
             }
 
+            _taken.TrySetResult();
             if (!await Execution.HeldLane.AwaitAsync(built.WaitToReadAsync(cancellationToken)).ConfigureAwait(false))
             {
                 break;
@@ -566,6 +582,7 @@ internal sealed class MergedParts : ResultParts
         // The channel drained until the workers complete it, the batches built given back: the consumer
         // left, and a worker's failure past that point is no one's to see.
         await _stopping.CancelAsync().ConfigureAwait(false);
+        _taken.TrySetResult();
         try
         {
             while (await built.WaitToReadAsync(CancellationToken.None).ConfigureAwait(false))
@@ -603,24 +620,38 @@ internal sealed class MergedParts : ResultParts
     /// <summary>The parts a worker takes, merged and built, each published once built: the next waits for the reader past a part each ahead.</summary>
     private async Task PublishAsync(ChannelWriter<Built> writer, CancellationToken cancellationToken)
     {
-        while (_merge.TryTake(out int part))
+        try
         {
-            Built built = await BuildAsync(part, cancellationToken).ConfigureAwait(false);
-            try
+            while (_merge.TryTake(out int part))
             {
-                // The reader makes room, which takes a lane to do it.
-                await Execution.HeldLane.AwaitAsync(writer.WriteAsync(built, cancellationToken)).ConfigureAwait(false);
-            }
-            catch
-            {
-                _builder.Give(built.Result);
-                GiveBack(built);
-                throw;
-            }
+                _workers.Grow();
+                Built built = await BuildAsync(part, cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    // The reader makes room, which takes a lane to do it.
+                    await Execution.HeldLane.AwaitAsync(writer.WriteAsync(built, cancellationToken)).ConfigureAwait(false);
+                }
+                catch
+                {
+                    _builder.Give(built.Result);
+                    GiveBack(built);
+                    throw;
+                }
 
-            // The pool's queue: the reader's continuation behind the workers' own gets its turn.
-            await Execution.Lanes.YieldBehind();
-            await Execution.HeldLane.GiveWayAsync(cancellationToken).ConfigureAwait(false);
+                // The pool's queue: the reader's continuation behind the workers' own gets its turn.
+                await Execution.Lanes.YieldBehind();
+                await Execution.HeldLane.GiveWayAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            // The first failure stops the others, and is the reader's to see.
+            await _stopping.CancelAsync().ConfigureAwait(false);
+            throw;
+        }
+        finally
+        {
+            _taken.TrySetResult();
         }
     }
 
@@ -727,13 +758,17 @@ internal sealed class MergedParts : ResultParts
         _memory.Measure(-_cut);
     }
 
-    /// <summary>The workers awaited, the result's channel completed, with their failure if any, which its reader then throws. It never throws itself.</summary>
-    private async Task CompleteAsync(Task[] workers, ChannelWriter<Built> writer)
+    /// <summary>
+    /// The workers awaited once no part is left to one that would come, then the result's channel completed, with their failure
+    /// if any, which its reader then throws. It never throws itself.
+    /// </summary>
+    private async Task CompleteAsync(ChannelWriter<Built> writer)
     {
         Exception? failure = null;
         try
         {
-            await AggregationEngine.GuardedAsync(workers, _stopping).ConfigureAwait(false);
+            await _taken.Task.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            await _workers.EndedAsync().ConfigureAwait(false);
         }
         catch (Exception error)
         {

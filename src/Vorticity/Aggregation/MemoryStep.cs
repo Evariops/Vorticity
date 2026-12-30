@@ -106,8 +106,8 @@ internal sealed class MemoryStep : IDisposable
     }
 
     /// <summary>
-    /// Whether nothing waits for memory, and there is room for <paramref name="bytes"/> that no other work goes on by: the piece
-    /// goes on by it, holding nothing ahead, until <see cref="GiveBackAhead"/>.
+    /// Whether there is room for <paramref name="bytes"/> that no other work goes on by nor waits for: the piece goes on by it,
+    /// holding nothing ahead, until <see cref="GiveBackAhead"/>.
     /// </summary>
     internal bool Sees(long bytes)
     {
