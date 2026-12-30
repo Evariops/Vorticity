@@ -9,6 +9,7 @@ using Vorticity.Aggregating;
 using Vorticity.Buffers;
 using Vorticity.Indexes;
 using Vorticity.Layouts;
+using Vorticity.Paging;
 using Vorticity.RowEncoding;
 using Vorticity.Writing;
 

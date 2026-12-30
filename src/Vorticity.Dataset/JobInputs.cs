@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using Vorticity.Aggregating;
 using Vorticity.Execution;
 using Vorticity.IO;
+using Vorticity.Paging;
 
 namespace Vorticity.Dataset;
 
