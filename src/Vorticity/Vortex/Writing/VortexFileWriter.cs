@@ -2,19 +2,20 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Collections.Immutable;
-using Vorticity.Buffers;
-using Vorticity.Editions;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Arrays;
-using Vorticity.Layouts;
 using Vorticity.Arrays.Decoders.Canonical;
+using Vorticity.Buffers;
+using Vorticity.Editions;
 using Vorticity.Execution;
 using Vorticity.Expressions;
 using Vorticity.File;
 using Vorticity.Indexes;
+using Vorticity.Layouts;
+using Vorticity.Paging;
 using Vorticity.Serialization.FlatBuffers;
 using Vorticity.Serialization.Schemas;
 using Vorticity.Types;
@@ -586,14 +587,10 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     // (VortexWriteOptions.StagedRows); 0 for the writer's own bounds.
     private int _stagedRows;
 
-    // What the work the writer is part of tells it of its memory (VortexWriteOptions.Room); null for a writer on its own.
-    private Writing.WriteRoom? _room;
-
     /// <summary>
-    /// Whether the writer's arenas keep their blocks from one use to the next: always for a writer on its own, and for a
-    /// job's writer while the job holds what the writer holds (<see cref="Writing.WriteRoom.Holds"/>). Read by each
-    /// arena's owner where it resets it, a lane's workspace, a staging, an index's keys, which then keeps its blocks or
-    /// gives them back.
+    /// Whether the writer's arenas keep their blocks from one use to the next: while nobody waits for memory they could give
+    /// back. Read by each arena's owner where it resets it, a lane's workspace, a staging, an index's keys, which then keeps
+    /// its blocks or gives them back.
     /// </summary>
     /// <remarks>
     /// Kept, the blocks spare their owner the pool and the budget at each use: given back each time, those of the leaves
@@ -601,7 +598,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     /// writer holds past its share when the room is short: 70 to 100 MiB of the 339 to 358 a consolidation's writer held
     /// under 2 GiB at degree 14, for a share of 269 (2026-11-21).
     /// </remarks>
-    internal bool KeepsBlocks => _room is not { } room || room.Holds;
+    internal bool KeepsBlocks => !_memory.Room.IsShort;
 
     /// <summary>The blocks the line sent through only once the blocks before them landed, the memory of the work not admitting more in flight.</summary>
     internal int FlightsHeldBack { get; private set; }
@@ -845,7 +842,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     private LaneBudget _budget = LaneBudget.Process;
 
     /// <summary>The lane of the session's each of the caller's calls computes on, past the copy of its rows into the builder.</summary>
-    private HeldCalls Calls => _calls ??= new HeldCalls(_budget);
+    private HeldCalls Calls => _calls ??= new HeldCalls(_budget, _memory);
 
     private HeldCalls? _calls;
 
@@ -870,7 +867,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     private System.Diagnostics.Activity? _activity;
 
     private VortexFileWriter(
-        VortexSession session, WorkAccount account, ISegmentSink sink, DType schema, bool compress, VortexEdition target, int rowBlock,
+        VortexSession session, WriterMemory memory, ISegmentSink sink, DType schema, bool compress, VortexEdition target, int rowBlock,
         long blockBytes, bool fileStatistics, WritePolicy indexes, int indexBudgetPerMille, IKeyEncoder? keyEncoder,
         int stringBoundBytes, Guid? identity, string? scratchDirectory, long scratchMemoryBytes, long wideRowsAbove,
         FenceShape fences, bool elementStatistics, IReadOnlyDictionary<string, EncodingHint>? hints, bool budgetSparesRequired,
@@ -880,9 +877,8 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     {
         VortexRuntimeChecks.Require();
         Session = session;
-        Account = account;
+        _memory = memory;
         _sink = sink;
-        _own = account is ReservingAccount { Alone: true } ? new OwnRoom(this, account.Budget) : null;
         _meteredBytes = sink.Position;
         _activity = VortexTelemetry.StartWrite();
         _elementStatistics = elementStatistics;
@@ -898,7 +894,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         _arrayEncodings = new EncodingDictionary(ComponentKind.Array, target);
         _layoutEncodings = new EncodingDictionary(ComponentKind.Layout, target);
         _isTabular = schema.Kind == DTypeKind.Struct;
-        _rootValidity = _isTabular && schema.IsNullable ? new RootValidity(account) : null;
+        _rootValidity = _isTabular && schema.IsNullable ? new RootValidity(Account) : null;
         _blockRows = rowBlock;
 
         // A non-struct root is one column whose layout IS the root, with no struct level above it.
@@ -1112,11 +1108,11 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     /// <param name="schema">The file's dtype.</param>
     /// <param name="options">Write-time policy.</param>
     /// <param name="session">The session whose registered extensions the schema may name beyond the target edition; none when null.</param>
-    /// <param name="account">The writer's account, made already for the pipe it writes through; one of its own when null.</param>
+    /// <param name="memory">The writer's memory, made already for the pipe it writes through or the job it writes for; one of its own when null.</param>
     /// <returns>The writer. The caller completes and disposes it.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="sink"/> or <paramref name="options"/> is null.</exception>
     /// <exception cref="ArgumentException"><paramref name="schema"/> has not been set.</exception>
-    internal static VortexFileWriter Create(ISegmentSink sink, DType schema, VortexWriteOptions options, VortexSession? session = null, WorkAccount? account = null)
+    internal static VortexFileWriter Create(ISegmentSink sink, DType schema, VortexWriteOptions options, VortexSession? session = null, WriterMemory? memory = null)
     {
         ArgumentNullException.ThrowIfNull(sink);
         Validate(schema, options, session?.Options.Extensions);
@@ -1148,7 +1144,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         // do (vortex-layout-0.93.0/src/layouts/file_stats.rs:814, zoned/writer.rs:127).
         bool rootNullable = schema.Kind == DTypeKind.Struct && schema.IsNullable;
         VortexFileWriter writer = new VortexFileWriter(
-            owner, account ?? AccountFor(owner), sink, schema, options.Compress, options.TargetEdition, rowBlock, blockBytes,
+            owner, memory ?? new WriterMemory(owner), sink, schema, options.Compress, options.TargetEdition, rowBlock, blockBytes,
             options.FileStatistics && !rootNullable, indexes, options.IndexBudgetPerMille, options.KeyEncoder,
             options.StringBoundBytes, options.Identity, options.ScratchDirectory, options.ScratchMemoryBytes,
             options.WideRowsAbove, options.Fences, options.ElementStatistics, options.EncodingHints, options.BudgetSparesRequired,
@@ -1219,7 +1215,6 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
 
         writer._groupRows = writer._gathering is null ? 0 : options.GatheredGroupRows;
         writer._stagedRows = options.StagedRows;
-        writer._room = options.Room ?? writer._own;
 
         // A table of several columns cut into chunks by their bytes takes its caller's rows a block at a time, whatever its
         // degree, and sends them through its line, four at once: its blocks go as a merge's do, a merge saying itself how
@@ -1480,26 +1475,26 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     /// <param name="schema">The file's dtype.</param>
     /// <param name="options">Write-time policy.</param>
     /// <param name="session">The session the writer belongs to.</param>
-    /// <param name="counted">What the writer's blocks are counted in, closed with it; an account of its own when null (<see cref="AccountFor"/>).</param>
-    internal static VortexFileWriter Create(string path, DType schema, VortexWriteOptions options, VortexSession session, WorkAccount? counted = null)
+    /// <param name="given">The writer's memory, given back with it; one of its own when null.</param>
+    internal static VortexFileWriter Create(string path, DType schema, VortexWriteOptions options, VortexSession session, WriterMemory? given = null)
     {
         ArgumentNullException.ThrowIfNull(path);
         Validate(schema, options, session.Options.Extensions);
         options = Identified(options, session);
 
-        // One account for the writer and the pipe it writes through, whose segments are the writer's bytes in flight.
-        WorkAccount account = counted ?? AccountFor(session);
-        FilePipeWriter pipe = FilePipeWriter.Create(path, new AccountMemoryPool(account), options.Durable);
+        // One memory for the writer and the pipe it writes through, whose segments are the writer's bytes in flight.
+        WriterMemory memory = given ?? new WriterMemory(session);
+        FilePipeWriter pipe = FilePipeWriter.Create(path, new AccountMemoryPool(memory.Account), options.Durable);
         try
         {
-            VortexFileWriter writer = Create(SinkOver(pipe, session, options, account), schema, options, session, account);
+            VortexFileWriter writer = Create(SinkOver(pipe, session, options, memory.Account), schema, options, session, memory);
             writer._filePipe = pipe;
             return writer;
         }
         catch
         {
             pipe.Abandon();
-            account.Dispose();
+            memory.Dispose();
             throw;
         }
     }
@@ -1508,8 +1503,8 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     internal static VortexFileWriter Create(System.IO.Pipelines.PipeWriter sink, DType schema, VortexWriteOptions options, VortexSession session)
     {
         options = Identified(options, session);
-        WorkAccount account = AccountFor(session);
-        VortexFileWriter writer = Create(SinkOver(sink, session, options, account), schema, options, session, account);
+        WriterMemory memory = new WriterMemory(session);
+        VortexFileWriter writer = Create(SinkOver(sink, session, options, memory.Account), schema, options, session, memory);
         writer._callerPipe = sink;
         return writer;
     }
@@ -1528,7 +1523,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     /// The sink over <paramref name="pipe"/>: a sealing stage when the session seals its files, its frame counted for
     /// <paramref name="account"/>, the writer's; a plain one otherwise.
     /// </summary>
-    private static ISegmentSink SinkOver(System.IO.Pipelines.PipeWriter pipe, VortexSession session, VortexWriteOptions options, WorkAccount account)
+    private static ISegmentSink SinkOver(System.IO.Pipelines.PipeWriter pipe, VortexSession session, VortexWriteOptions options, MemoryAccount account)
     {
         if (!session.Seals)
         {
@@ -1543,24 +1538,6 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
 
     /// <summary>The session the writer belongs to.</summary>
     internal VortexSession Session { get; }
-
-    /// <summary>
-    /// The account of a writer on its own in <paramref name="session"/>: under its jobs' budget, the process's without one (D3).
-    /// It refuses no block: the writer waits for its room before it takes one (<see cref="HoldRoomAsync"/>), and could not go
-    /// back on a chunk half encoded.
-    /// </summary>
-    internal static WorkAccount AccountFor(VortexSession session)
-    {
-        QueryMemoryBudget budget = QueryMemoryBudget.JobsOf(session);
-        return new ReservingAccount(budget, "writer", new MemoryReserve(budget), refuses: false) { Alone = true };
-    }
-
-    /// <summary>
-    /// The account the writer's blocks are counted in, its builders' stores and arenas, its dictionaries', its indexes' and
-    /// its lanes': under its session's jobs' budget, the process's without one (D3). Closed when the writer is disposed, and
-    /// by the collector for a writer never disposed.
-    /// </summary>
-    internal WorkAccount Account { get; }
 
     /// <summary>
     /// Hands the writer the put that takes what it writes to a store, which completing the file awaits,
@@ -1620,15 +1597,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         }
 
         RequireMatchingSchema(arena.GetNode(root).DType);
-        _own?.GoesOn(1);
-        try
-        {
-            await TakeAsync(arena, root, rows, seal, cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            _own?.GoesOn(-1);
-        }
+        await TakeAsync(arena, root, rows, seal, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary><see cref="WriteCoreAsync"/> for <paramref name="rows"/> rows of the file's schema.</summary>
@@ -1660,14 +1629,14 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
 
         // The rows waiting go through first, counted first, the rows of each call following those of the call before.
         await UnstageAsync(cancellationToken).ConfigureAwait(false);
-        long raised = _own is null ? 0 : await HoldRoomAsync(arena.NamedBytes(root), cancellationToken).ConfigureAwait(false);
+        long raised = await HoldRoomAsync(arena.NamedBytes(root), cancellationToken).ConfigureAwait(false);
         try
         {
             await WriteWholeAsync(arena, root, rows, seal, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
-            Account.Reserve?.Close(raised);
+            _memory.Close(raised);
         }
     }
 
@@ -1936,7 +1905,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
                 if (lent)
                 {
                     // Short of memory, the rows that wait for their chunk make a shorter one, where they would be copied.
-                    if (_own is { } own && own.Lacks(_pendingBytes + Atomic.Read(ref _gatheredHeld)))
+                    if (_memory.Lacks(_pendingBytes + Atomic.Read(ref _gatheredHeld)))
                     {
                         await EndShortAsync(cancellationToken).ConfigureAwait(false);
                     }
@@ -3439,7 +3408,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         }
         finally
         {
-            Account.Reserve?.Close(raised);
+            _memory.Close(raised);
         }
     }
 
@@ -3524,21 +3493,20 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     {
         FlightLine line = Line;
 
-        // Up to FlightDepth blocks in flight while the work's memory admits them. Otherwise the blocks before this one land
+        // Up to FlightDepth blocks in flight while there is room for them. Otherwise the blocks before this one land
         // and the chunks in emission end before the block is assembled, its rows copied out of the merge's inputs, and it
         // goes through alone: the file is the same either way. The wait came after the copy, which the writer then held
         // beside everything in the air.
-        bool alone = _room is { } room && !room.Admits(BlockCopied(staging));
+        bool alone = !_memory.Room.HasRoomFor(BlockCopied(staging));
         if (alone)
         {
             FlightsHeldBack++;
 
             await line.SettleAsync(_flown, quietly: false, cancellationToken).ConfigureAwait(false);
-            await RoomAsync(BlockCopied(staging)).ConfigureAwait(false);
         }
 
-        // What the assembly copies, reserved before it is offered, and given back once the block landed (Epilogue).
-        long raised = _own is null ? Raise(BlockCopied(staging)) : await HoldRoomAsync(BlockCopied(staging), cancellationToken).ConfigureAwait(false);
+        // What the assembly copies, lent before it is offered; what of it no block took goes back once the block landed (Epilogue).
+        long raised = await HoldRoomAsync(BlockCopied(staging), cancellationToken).ConfigureAwait(false);
         long flight = NextFlight();
         _staging = null;
         BatchesFlown++;
@@ -3641,7 +3609,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
             }
             finally
             {
-                Account.Reserve?.Close(raised);
+                _memory.Close(raised);
             }
         }
     }
@@ -4502,7 +4470,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
                         // The chunk's nodes are copied into one as it leaves, what the column gathered once more: reserved
                         // first, the chunks in emission ending while the writer's share does not hold it.
                         await RoomAsync(CopiedLeaving(gathering)).ConfigureAwait(false);
-                        StartEmission(Detach(field, gathering, raised: Raise(CopiedLeaving(gathering))));
+                        StartEmission(Detach(field, gathering, raised: _memory.Raise(CopiedLeaving(gathering))));
                     }
                     else if (DueOrOver(gathering))
                     {
@@ -5015,7 +4983,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
                     // Every column leaves at once only while the writer's share holds them: otherwise those that left
                     // before end first, and the columns are compressed a few at a time, written in their order all the same.
                     await RoomAsync(CopiedLeaving(column)).ConfigureAwait(false);
-                    StartEmission(Detach(field, column, due: false, raised: Raise(CopiedLeaving(column))));
+                    StartEmission(Detach(field, column, due: false, raised: _memory.Raise(CopiedLeaving(column))));
                 }
             }
 
@@ -5875,9 +5843,9 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     private async ValueTask<long> PadAsync(CancellationToken cancellationToken)
     {
         // Short of memory, the chunks written so far go to the file, rather than wait for the caller's flush.
-        if (_own is { } own && _filePipe is { } pipe && own.Lacks(pipe.UnflushedBytes))
+        if (_filePipe is { } pipe && _memory.Lacks(pipe.UnflushedBytes))
         {
-            await own.MakeRoomAsync().ConfigureAwait(false);
+            await FlushChunksAsync().ConfigureAwait(false);
         }
 
         long position = _sink.Position;

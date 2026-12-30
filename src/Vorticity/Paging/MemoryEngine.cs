@@ -244,6 +244,35 @@ internal sealed class MemoryEngine
         }
     }
 
+    /// <summary>
+    /// Takes <paramref name="bytes"/> for <paramref name="room"/> whether they are free or not: what is under way there cannot
+    /// stop halfway (<see cref="Room.Owing"/>). Nobody is granted anything until what was taken past the ceilings is back.
+    /// </summary>
+    internal void TakeOwing(Room room, long bytes)
+    {
+        lock (Gate)
+        {
+            if (!room.Ended)
+            {
+                Take(room, bytes);
+            }
+        }
+    }
+
+    /// <summary>Whether <paramref name="bytes"/> more fit in <paramref name="room"/> now (<see cref="TryTake(Room, long)"/>).</summary>
+    internal bool HasRoomFor(Room room, long bytes)
+    {
+        if (IsBusy(room.Work))
+        {
+            return false;
+        }
+
+        lock (Gate)
+        {
+            return HasRoom(room.Work, bytes) && PassesHalf(room.Work, bytes) is null;
+        }
+    }
+
     /// <summary>Whether <paramref name="bytes"/> more fit for <paramref name="work"/> now, nobody waiting: what comes next may tell.</summary>
     internal bool HasRoomFor(Work work, long bytes)
     {

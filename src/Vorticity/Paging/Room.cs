@@ -22,6 +22,11 @@ namespace Vorticity.Paging;
 /// The rooms of every lane together keep to half of the memory, since they cannot go, unless nobody else has anything to
 /// give back. What a room gave and nobody returned when it closes is its reader's: it is no longer counted.
 /// </para>
+/// <para>
+/// A writer's lane cannot go back on a chunk half encoded. Whoever drives it has the bytes whose size it knows lent ahead,
+/// and waits for them between two chunks (<see cref="StockAsync"/>); what the lane takes past them, it takes
+/// (<see cref="Owing"/>), and the next wait lasts until it is back.
+/// </para>
 /// </remarks>
 internal sealed class Room : MemoryHolder, IDisposable
 {
@@ -33,6 +38,9 @@ internal sealed class Room : MemoryHolder, IDisposable
     private long _credit;
     private long _kept;
 
+    // What was lent ahead of blocks whose size is known, until those who asked for it are done: the credit is kept at that.
+    private long _stocked;
+
     // What the attempt that was refused needs in all; 0 when none was.
     private long _need;
     private bool _closed;
@@ -41,8 +49,9 @@ internal sealed class Room : MemoryHolder, IDisposable
     internal Room(Work work)
         : base(work)
     {
-        Account = new RoomAccount(this, isAhead: false);
-        Ahead = new RoomAccount(this, isAhead: true);
+        Account = new RoomAccount(this, RoomUse.Attempt);
+        Ahead = new RoomAccount(this, RoomUse.Ahead);
+        Owing = new RoomAccount(this, RoomUse.Owing);
     }
 
     /// <summary>What the lane's blocks are charged to.</summary>
@@ -53,6 +62,12 @@ internal sealed class Room : MemoryHolder, IDisposable
     /// in its turn. Nobody waits for what it lacked.
     /// </summary>
     internal MemoryAccount Ahead { get; }
+
+    /// <summary>
+    /// What cannot stop halfway is charged to: it is refused nothing. What it takes past the memory, whose every other holder
+    /// waits meanwhile, is what the chunk under way needs beyond the bytes lent for it (<see cref="TryStock"/>).
+    /// </summary>
+    internal MemoryAccount Owing { get; }
 
     /// <summary>
     /// Lets go of what was made ready ahead of the reader, who makes it again: called by whoever lacks the room, on any flow,
@@ -156,6 +171,89 @@ internal sealed class Room : MemoryHolder, IDisposable
     /// <summary>The attempt that was just refused cannot be cut: the failure that says so.</summary>
     internal VortexMemoryException TooMuch() => Work.TooMuch("block that nothing cuts", Atomic.Read(in _need));
 
+    /// <summary>
+    /// Has <paramref name="bytes"/> lent ahead of blocks of a known size, which take them first, until <see cref="Unstock"/>;
+    /// false, and nothing lent, when there is no room for them now.
+    /// </summary>
+    internal bool TryStock(long bytes)
+    {
+        long more = Stock(bytes);
+        if (more <= 0)
+        {
+            return true;
+        }
+
+        if (Engine.TryTake(this, more))
+        {
+            lock (_gate)
+            {
+                _credit += more;
+            }
+
+            return true;
+        }
+
+        Unstock(bytes);
+        return false;
+    }
+
+    /// <summary><see cref="TryStock"/>, waiting for the room: one flow of the room's at a time. False when there will never be any.</summary>
+    internal async ValueTask<bool> StockAsync(long bytes, CancellationToken cancellationToken)
+    {
+        if (TryStock(bytes))
+        {
+            return true;
+        }
+
+        lock (_gate)
+        {
+            Wanted = Math.Max(Work.PageBytes, Work.InPages(_stocked + bytes - _credit));
+        }
+
+        if (!await Engine.TurnAsync(this, laysOut: false, cancellationToken).ConfigureAwait(false))
+        {
+            return false;
+        }
+
+        lock (_gate)
+        {
+            // Kept by what it is lent for from now on, and not by an attempt.
+            _kept = 0;
+            _stocked += bytes;
+        }
+
+        return true;
+    }
+
+    /// <summary>The blocks <paramref name="bytes"/> were lent for are taken, or never will be: what is left of them goes back.</summary>
+    internal void Unstock(long bytes)
+    {
+        long over;
+        lock (_gate)
+        {
+            _stocked = Math.Max(0, _stocked - bytes);
+            over = _closed ? 0 : Over();
+        }
+
+        LetGo(over);
+    }
+
+    /// <summary>Whether <paramref name="bytes"/> more fit now.</summary>
+    internal bool HasRoomFor(long bytes) => Engine.HasRoomFor(this, bytes);
+
+    /// <summary>Whether anyone, itself or another, waits for memory it may give back.</summary>
+    internal bool IsShort => Engine.IsShort(Work);
+
+    /// <summary>Notes <paramref name="bytes"/> more to keep, and tells how many of them the credit does not hold.</summary>
+    private long Stock(long bytes)
+    {
+        lock (_gate)
+        {
+            _stocked += bytes;
+            return _closed || _stocked <= _credit ? 0 : Work.InPages(_stocked - _credit);
+        }
+    }
+
     /// <summary>The engine lends <paramref name="bytes"/> more. Under its lock.</summary>
     internal void Grant(long bytes)
     {
@@ -205,7 +303,7 @@ internal sealed class Room : MemoryHolder, IDisposable
         return true;
     }
 
-    private bool TryTake(long bytes, bool spare)
+    private bool TryTake(long bytes, RoomUse use)
     {
         long more;
         lock (_gate)
@@ -229,8 +327,22 @@ internal sealed class Room : MemoryHolder, IDisposable
                 return true;
             }
 
-            Atomic.Write(ref _need, spare ? _need : Math.Max(_need, _out + bytes));
-            return false;
+            if (use != RoomUse.Owing)
+            {
+                Atomic.Write(ref _need, use == RoomUse.Ahead ? _need : Math.Max(_need, _out + bytes));
+                return false;
+            }
+
+            // Between the two locks, blocks came back or others left: what is lacked now.
+            more = Work.InPages(bytes - _credit);
+        }
+
+        Engine.TakeOwing(this, more);
+        lock (_gate)
+        {
+            _credit += more;
+            Cut(bytes);
+            return true;
         }
     }
 
@@ -263,11 +375,11 @@ internal sealed class Room : MemoryHolder, IDisposable
 
     /// <summary>
     /// Takes off the credit the whole pages the room can do without: past one, or all of them while others wait; but for what a
-    /// second attempt keeps for itself.
+    /// second attempt keeps for itself, and what was lent ahead.
     /// </summary>
     private long Over()
     {
-        long over = Math.Min(_credit, _out + _credit - _kept);
+        long over = Math.Min(_credit - _stocked, _out + _credit - _kept);
         over -= Engine.IsShort(Work) ? 0 : Work.PageBytes;
         over = Math.Max(0, over - (over % Work.PageBytes));
         _credit -= over;
@@ -282,20 +394,33 @@ internal sealed class Room : MemoryHolder, IDisposable
         }
     }
 
+    /// <summary>What a block that finds no room leads to.</summary>
+    private enum RoomUse
+    {
+        /// <summary>Its attempt is made again, once there is.</summary>
+        Attempt,
+
+        /// <summary>It is not made ready ahead.</summary>
+        Ahead,
+
+        /// <summary>It is taken all the same.</summary>
+        Owing,
+    }
+
     /// <summary>What the lane's blocks are charged to.</summary>
-    private sealed class RoomAccount(Room room, bool isAhead) : MemoryAccount
+    private sealed class RoomAccount(Room room, RoomUse use) : MemoryAccount
     {
         internal override bool TryTake(long bytes)
         {
-            if (isAhead && !Volatile.Read(ref room._hasAhead))
+            if (use == RoomUse.Ahead && !Volatile.Read(ref room._hasAhead))
             {
                 Volatile.Write(ref room._hasAhead, true);
             }
 
-            return room.TryTake(bytes, spare: isAhead);
+            return room.TryTake(bytes, use);
         }
 
-        internal override bool TrySpare(long bytes) => room.TryTake(bytes, spare: true);
+        internal override bool TrySpare(long bytes) => room.TryTake(bytes, RoomUse.Ahead);
 
         internal override void Give(long bytes) => room.Give(bytes);
 

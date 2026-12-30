@@ -2,6 +2,7 @@ using System;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
+using Vorticity.Paging;
 
 namespace Vorticity.Execution;
 
@@ -14,7 +15,8 @@ namespace Vorticity.Execution;
 /// only where the caller's is another than at the call before: a call allocates nothing.
 /// </remarks>
 /// <param name="lanes">The lanes of the object's session.</param>
-internal sealed class HeldCalls(LaneBudget lanes)
+/// <param name="memory">The object's memory, which is its caller's to hold up between two calls; null for an object that holds none.</param>
+internal sealed class HeldCalls(LaneBudget lanes, WriterMemory? memory = null)
 {
     private readonly HeldLane _lane = new HeldLane(lanes);
     private ExecutionContext? _caller;
@@ -25,6 +27,48 @@ internal sealed class HeldCalls(LaneBudget lanes)
     /// caller's own when the flow that calls holds one already, a compaction's or a question's.
     /// </summary>
     internal ValueTask RunAsync<TState>(Func<TState, ValueTask> call, TState state, CancellationToken cancellationToken)
+    {
+        if (memory is null)
+        {
+            return OnLaneAsync(call, state, cancellationToken);
+        }
+
+        memory.GoesOn();
+        ValueTask running = default;
+        try
+        {
+            running = OnLaneAsync(call, state, cancellationToken);
+            if (!running.IsCompleted)
+            {
+                ValueTask returning = ReturnsAsync(running, memory);
+                running = default;
+                return returning;
+            }
+        }
+        catch
+        {
+            memory.IsAtCaller();
+            throw;
+        }
+
+        memory.IsAtCaller();
+        return running;
+    }
+
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder))]
+    private static async ValueTask ReturnsAsync(ValueTask running, WriterMemory memory)
+    {
+        try
+        {
+            await running.ConfigureAwait(false);
+        }
+        finally
+        {
+            memory.IsAtCaller();
+        }
+    }
+
+    private ValueTask OnLaneAsync<TState>(Func<TState, ValueTask> call, TState state, CancellationToken cancellationToken)
     {
         if (HeldLane.Has(lanes))
         {

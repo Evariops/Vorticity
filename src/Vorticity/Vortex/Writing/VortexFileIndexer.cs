@@ -11,6 +11,7 @@ using Vorticity.Editions;
 using Vorticity.File;
 using Vorticity.Indexes;
 using Vorticity.Layouts;
+using Vorticity.Paging;
 using Vorticity.Scanning;
 using Vorticity.Serialization.Schemas;
 using Vorticity.Types;
@@ -248,7 +249,9 @@ public static class VortexFileIndexer
                 // of a sealed file holds the sealed epoch, so no plaintext reaches it.
                 // The pass is a job: the tail's segments, its indexes' and its blobs' blocks count under the session's jobs'
                 // budget until it ends.
-                using WorkAccount account = VortexFileWriter.AccountFor(file.Session);
+                using WriterMemory memory = new WriterMemory(file.Session);
+                memory.GoesOn();
+                MemoryAccount account = memory.Account;
                 FilePipeWriter tail = new FilePipeWriter(
                     System.IO.File.OpenHandle(scratch, FileMode.CreateNew, FileAccess.Write, FileShare.None, FileOptions.Asynchronous),
                     0,
@@ -439,9 +442,8 @@ public static class VortexFileIndexer
         // Sealed as a file the session writes is, as it is written: its plaintext is never whole in memory.
         System.IO.Pipelines.PipeWriter pipe = System.IO.Pipelines.PipeWriter.Create(
             bytes, new System.IO.Pipelines.StreamPipeWriterOptions(leaveOpen: true));
-        // Released in the finally below whatever happens: the process's account.
         Sealing.SealingSegmentSink sealing = new Sealing.SealingSegmentSink(
-            pipe, Sealing.SealParameters.ForFile(), file.Session.Keys!.FileKeyAsync) { Account = QueryMemoryBudget.Process.Account };
+            pipe, Sealing.SealParameters.ForFile(), file.Session.Keys!.FileKeyAsync) { Account = MemoryAccount.Kept };
         try
         {
             IReadOnlyList<IndexWriteReport> reports = await WriteContainerAsync(
@@ -465,9 +467,10 @@ public static class VortexFileIndexer
             ComponentKind.Array, options?.TargetEdition ?? EditionRegistry.Newest);
 
         // The container is a job: its indexes' and its blobs' blocks count under the session's jobs' budget until it ends.
-        using WorkAccount account = VortexFileWriter.AccountFor(file.Session);
+        using WriterMemory memory = new WriterMemory(file.Session);
+        memory.GoesOn();
         using IndexWriter indexes = await BuildAsync(
-            file, sink, policy, options, encodings, [], 0, rows, sealScratch, account, cancellationToken).ConfigureAwait(false);
+            file, sink, policy, options, encodings, [], 0, rows, sealScratch, memory.Account, cancellationToken).ConfigureAwait(false);
         FragmentBinding binding = new FragmentBinding(file.FileLength, file.StoredIdentity, token, hash, [.. encodings.Ids]);
         long offset = sink.Position;
         byte[] directory = indexes.Directory(file.RowCount, binding)!;
@@ -486,7 +489,7 @@ public static class VortexFileIndexer
     private static async ValueTask<IndexWriter> BuildAsync(
         VortexFile file, ISegmentSink sink, WritePolicy policy, VortexWriteOptions? options,
         EncodingDictionary encodings, IReadOnlyList<IndexEntry> previous, long previousEof, RowRange range,
-        bool sealScratch, WorkAccount account, CancellationToken cancellationToken)
+        bool sealScratch, MemoryAccount account, CancellationToken cancellationToken)
     {
         DType schema = file.DType;
         if (schema.IsDefault || schema.Kind != DTypeKind.Struct)

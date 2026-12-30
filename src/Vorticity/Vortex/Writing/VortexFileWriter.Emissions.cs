@@ -6,6 +6,7 @@ using Vorticity.Arrays;
 using Vorticity.Arrays.Decoders.Canonical;
 using Vorticity.Execution;
 using Vorticity.Indexes;
+using Vorticity.Paging;
 using Vorticity.Writing;
 
 namespace Vorticity;
@@ -309,7 +310,7 @@ public sealed partial class VortexFileWriter
         internal long Cut;
         internal long Held;
 
-        /// <summary>What the writer reserved for the copy it took as it left (<see cref="RoomAsync"/>), until it is emitted.</summary>
+        /// <summary>What the writer had lent for the copy it took as it left (<see cref="WriterMemory.Raise"/>), until it is emitted.</summary>
         internal long Raised;
         internal string[] Known = [];
         internal int KnownCount;
@@ -796,11 +797,10 @@ public sealed partial class VortexFileWriter
 
     /// <summary>
     /// How many of the <paramref name="leaves"/> of a shredded chunk are written at once: as many as the writer has lanes,
-    /// for a writer on its own. A job's writer reserves first what the leaves it writes at once lay out, the largest of
-    /// them each at its own size (<see cref="VariantShredder.Shredding.LargestLeaves"/>): as many leaves never lay out
-    /// more than as many of the largest. Without waiting, a lane's way, it writes at once as many as the job admitted
-    /// and the budget held: one at least, which is its least, the others taking their turn in the piece. What it
-    /// reserved goes back as the chunk's emission ends (<see cref="CloseRaised"/>).
+    /// or as there is room for: what the leaves it writes at once lay out is lent first, the largest of them each at its own
+    /// size (<see cref="VariantShredder.Shredding.LargestLeaves"/>), as many leaves never laying out more than as many of the
+    /// largest. Without waiting, a lane's way: one at least, which is its least, the others taking their turn in the piece.
+    /// What was lent goes back as the chunk's emission ends (<see cref="CloseRaised"/>).
     /// </summary>
     /// <remarks>
     /// Offered all at once to fourteen lanes, the leaves of a chunk of a log's attributes laid out 84 MB at the same time,
@@ -810,11 +810,6 @@ public sealed partial class VortexFileWriter
     /// </remarks>
     private int LeavesAtOnce(ColumnEmission chunk, VariantShredder.Shredding shredding, int leaves)
     {
-        if (_room is not { } room || Account.Reserve is not { } reserve)
-        {
-            return _lanes;
-        }
-
         int most = Math.Min(Math.Min(_lanes, MostLeavesReserved), Math.Max(leaves, 1));
         Span<long> largest = stackalloc long[MostLeavesReserved];
         int listed = shredding.LargestLeaves(largest[..most]);
@@ -824,7 +819,7 @@ public sealed partial class VortexFileWriter
         {
             // The leaves past those listed lay out nothing, and take a lane without a reservation.
             long each = width < listed ? largest[width] : 0;
-            if (each != 0 && !(room.Admits(each) && reserve.TryRaise(each)))
+            if (each != 0 && _memory.Raise(each) == 0)
             {
                 break;
             }
@@ -837,7 +832,7 @@ public sealed partial class VortexFileWriter
         return Math.Max(width, 1);
     }
 
-    /// <summary>The most leaves of a chunk a job's writer reserves for and writes at once (<see cref="LeavesAtOnce"/>): the lanes of a large machine.</summary>
+    /// <summary>The most leaves of a chunk a writer has room lent for and writes at once (<see cref="LeavesAtOnce"/>): the lanes of a large machine.</summary>
     private const int MostLeavesReserved = 64;
 
     /// <summary>
@@ -1177,67 +1172,38 @@ public sealed partial class VortexFileWriter
         }
         finally
         {
-            // Its copy is taken, or it never will be: what was reserved for it and no block took goes back.
+            // Its copy is taken, or it never will be: what was lent for it and no block took goes back.
             CloseRaised(chunk);
         }
     }
 
-    /// <summary>Gives back what was reserved for <paramref name="chunk"/>'s copy and no block took, once.</summary>
+    /// <summary>Gives back what was lent for <paramref name="chunk"/>'s copy and no block took, once.</summary>
     private void CloseRaised(ColumnEmission chunk)
     {
         if (chunk.Raised > 0)
         {
-            Account.Reserve?.Close(chunk.Raised);
+            _memory.Close(chunk.Raised);
             chunk.Raised = 0;
         }
     }
 
     /// <summary>
-    /// Makes room for <paramref name="bytes"/> the writer is about to take, a block's copy or a chunk's as it leaves for
-    /// its emission, on the flow that drives the writer, the one place where it can wait: while the work the writer is
-    /// part of does not admit them past what the writer holds (<see cref="Writing.WriteRoom.Admits"/>), the chunks
-    /// in emission end, the oldest first, each column's in their order. The writer then reserves the bytes
-    /// (<see cref="Raise"/>), so that what the work beside it reserves meanwhile leaves them.
+    /// Waits for the chunks in emission to end, none written before its place in the file: what a writer short of room does
+    /// once its blocks in flight landed (<see cref="LandAsync"/>), and what a job short of it asks of its writer, for the rows
+    /// and the workspaces their compression holds.
     /// </summary>
     /// <remarks>
     /// A wait changes nothing of the file: a chunk's blob is written at a point of the rows' own order
-    /// (<see cref="LandEmissionAsync"/>), whenever its emission ended. Once nothing is left in emission the writer goes on
-    /// all the same, on what it holds at least; and what a lane of it takes past what was reserved, a shredding's copies,
-    /// an encoder's output, is asked of the budget as it is taken, the next wait here making up for it.
+    /// (<see cref="LandEmissionAsync"/>), whenever its emission ended.
     /// </remarks>
-    private ValueTask RoomAsync(long bytes) =>
-        _room is { } room && !room.Admits(bytes) ? EmissionsEndAsync(room, bytes) : ValueTask.CompletedTask;
-
-    /// <summary>
-    /// Waits for the chunks in emission to end, none written before its place in the file: what a work short of room asks
-    /// of its writer once its blocks in flight landed (<see cref="LandAsync"/>), for the rows and the workspaces their
-    /// compression holds.
-    /// </summary>
-    internal ValueTask EmissionsEndAsync() =>
-        _emissions is null ? ValueTask.CompletedTask : EmissionsEndAsync(null, 0);
-
-    /// <summary>
-    /// <see cref="RoomAsync"/>, once the work does not admit <paramref name="bytes"/>: the chunks in emission end until it
-    /// does, then the work gives back what it started ahead of the writer (<see cref="Writing.WriteRoom.MakeRoomAsync"/>).
-    /// Without a <paramref name="room"/>, every chunk in emission ends.
-    /// </summary>
-    private async ValueTask EmissionsEndAsync(Writing.WriteRoom? room, long bytes)
+    internal async ValueTask EmissionsEndAsync()
     {
         for (int field = 0; _emissions is not null && field < _emissions.Length; field++)
         {
             for (int i = 0; _emissions[field] is { } chunks && i < chunks.Count; i++)
             {
                 await EmittedAsync(chunks[i]).ConfigureAwait(false);
-                if (room is not null && room.Admits(bytes))
-                {
-                    return;
-                }
             }
-        }
-
-        if (room is not null)
-        {
-            await room.MakeRoomAsync().ConfigureAwait(false);
         }
     }
 
@@ -1247,14 +1213,6 @@ public sealed partial class VortexFileWriter
     /// </summary>
     private static long CopiedLeaving(Gathering gathering) =>
         gathering.Nodes.Count > 1 && gathering.ThinNodes == 0 ? gathering.Held : 0;
-
-    /// <summary>
-    /// Reserves <paramref name="bytes"/> the writer is about to take, when its account reserves
-    /// (<see cref="Buffers.WorkAccount.Reserve"/>) and the budget holds them now: what it reserved, to give back once the copy is
-    /// taken (<see cref="MemoryReserve.Close"/>); 0 for none, the copy then asking the budget as it is taken.
-    /// </summary>
-    private long Raise(long bytes) =>
-        bytes > 0 && Account.Reserve is { } reserve && reserve.TryRaise(bytes) ? bytes : 0;
 
     /// <summary>
     /// Lets <paramref name="chunk"/>'s rows go, once: its context back to the process's, its hold on the transit it reads

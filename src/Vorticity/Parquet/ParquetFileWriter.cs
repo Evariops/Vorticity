@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.Execution;
+using Vorticity.Paging;
 using Vorticity.Parquet.Codecs;
 using Vorticity.Parquet.Metadata;
 using Vorticity.Parquet.Schema;
@@ -49,10 +50,12 @@ public sealed class ParquetFileWriter : IAsyncDisposable
     internal FilePipeWriter? FilePipe => _filePipe;
 
     /// <summary>
-    /// The account the writer's blocks are counted in, its pages', its stores' and its arenas': under its session's jobs'
-    /// budget, the process's without one. Closed when the writer is released, and by the collector for one never disposed.
+    /// What the writer's blocks are counted in, its pages', its stores' and its arenas': under its session's jobs' budget, the
+    /// process's without one. Given back when the writer is released, and by the collector for one never disposed.
     /// </summary>
-    internal WorkAccount Account { get; }
+    internal MemoryAccount Account => _memory.Account;
+
+    private readonly WriterMemory _memory;
     private readonly DType _dtype;
 
     /// <summary>Whether the root is a struct of the columns: one whose root is not is its one column, with no struct level above it.</summary>
@@ -136,7 +139,7 @@ public sealed class ParquetFileWriter : IAsyncDisposable
         WriteSchema map,
         ParquetWriteOptions options,
         VortexSession session,
-        WorkAccount account,
+        WriterMemory memory,
         PipeSegmentSink sink,
         FilePipeWriter? filePipe,
         PipeWriter? callerPipe)
@@ -148,12 +151,12 @@ public sealed class ParquetFileWriter : IAsyncDisposable
         _map = map;
         _options = options;
         _session = session;
-        Account = account;
+        _memory = memory;
         _sink = sink;
         _filePipe = filePipe;
         _callerPipe = callerPipe;
         _lanes = session.DegreeOf(options.DegreeOfParallelism);
-        _calls = new HeldCalls(session.Lanes);
+        _calls = new HeldCalls(session.Lanes, memory);
 
         _columns = new ColumnChunkWriter[map.Columns.Length];
 
@@ -230,17 +233,17 @@ public sealed class ParquetFileWriter : IAsyncDisposable
         options.Validate();
         WriteSchema map = WriteSchema.Map(schema);
 
-        // One account for the writer and the pipe it writes through, whose segments are the writer's bytes in flight.
-        WorkAccount account = VortexFileWriter.AccountFor(session);
-        FilePipeWriter pipe = FilePipeWriter.Create(path, new AccountMemoryPool(account), options.Durable);
+        // One memory for the writer and the pipe it writes through, whose segments are the writer's bytes in flight.
+        WriterMemory memory = new WriterMemory(session);
+        FilePipeWriter pipe = FilePipeWriter.Create(path, new AccountMemoryPool(memory.Account), options.Durable);
         try
         {
-            return new ParquetFileWriter(schema, map, options, session, account, new PipeSegmentSink(pipe), pipe, null);
+            return new ParquetFileWriter(schema, map, options, session, memory, new PipeSegmentSink(pipe), pipe, null);
         }
         catch
         {
             pipe.Abandon();
-            account.Dispose();
+            memory.Dispose();
             throw;
         }
     }
@@ -251,7 +254,7 @@ public sealed class ParquetFileWriter : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(sink);
         ArgumentNullException.ThrowIfNull(schema);
         options.Validate();
-        return new ParquetFileWriter(schema, WriteSchema.Map(schema), options, session, VortexFileWriter.AccountFor(session), new PipeSegmentSink(sink), null, sink);
+        return new ParquetFileWriter(schema, WriteSchema.Map(schema), options, session, new WriterMemory(session), new PipeSegmentSink(sink), null, sink);
     }
 
     /// <summary>The writer's builder, over buffers from the library's pool counted for the writer; reusable, and cleared by each write.</summary>
@@ -535,7 +538,7 @@ public sealed class ParquetFileWriter : IAsyncDisposable
         }
 
         // Last: what the writer's blocks still hold goes back to its budget.
-        Account.Dispose();
+        _memory.Dispose();
     }
 
     /// <summary>The crew's loops stopped, each awaited, once nothing is left for them: at once when none started.</summary>
@@ -861,8 +864,8 @@ public sealed class ParquetFileWriter : IAsyncDisposable
             }
 
             // The block is whole in every column, its pages closed. A row group is what the writer holds: short of memory, it
-            // ends sooner (QueryMemoryBudget.Lacks), and the file has more of them.
-            if (_groupRows >= _options.RowGroupRows || await FilledAsync().ConfigureAwait(false) || Account.Budget.Lacks(BufferedBound()))
+            // ends sooner (WriterMemory.Lacks), and the file has more of them.
+            if (_groupRows >= _options.RowGroupRows || await FilledAsync().ConfigureAwait(false) || _memory.Lacks(BufferedBound()))
             {
                 await CloseRowGroupAsync(partial: false, cancellationToken).ConfigureAwait(false);
             }
