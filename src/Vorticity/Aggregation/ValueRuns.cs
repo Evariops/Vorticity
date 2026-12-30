@@ -59,8 +59,11 @@ internal abstract class ReadValues
     /// <summary>The values met.</summary>
     internal abstract long Count { get; }
 
-    /// <summary>Adds the values at the head of <paramref name="bytes"/>, those whose hash <paramref name="span"/> holds when it is <see cref="HashSpan.Partial"/>; the bytes of the values that lie whole there.</summary>
-    internal abstract int Add(ReadOnlySpan<byte> bytes, HashSpan span);
+    /// <summary>
+    /// Adds the values at the head of <paramref name="bytes"/>, those whose hash <paramref name="span"/> holds when
+    /// <paramref name="others"/> lie among them; the bytes of the values that lie whole there.
+    /// </summary>
+    internal abstract int Add(ReadOnlySpan<byte> bytes, HashSpan span, bool others);
 
     /// <summary>The values let go, their blocks back to their account.</summary>
     internal abstract void Release();
@@ -92,7 +95,7 @@ internal static class ValueRuns
         long bytes = 0;
         foreach (SpillRun run in runs)
         {
-            entries += run.Entries(0, SpillRun.Sections);
+            entries += run.Entries;
             bytes += run.Bytes;
         }
 
@@ -216,7 +219,7 @@ internal static class ValueRuns
         long most = 0;
         foreach (SpillRun run in runs)
         {
-            long entries = run.Entries(first, past);
+            long entries = run.EntriesOf(first, past);
             least = Math.Max(least, entries);
             most += entries;
         }
@@ -229,14 +232,16 @@ internal static class ValueRuns
     private static async ValueTask ReadAsync(SpillRun run, HashSpan span, ReadValues values, SpillBuffer buffer, CancellationToken cancellationToken)
     {
         (int first, int past) = span.Sections;
-        long offset = run.Starts[first];
-        long end = run.Starts[past];
+        (int place, int last) = run.Places.Of(first, past);
+        long offset = run.Places[place];
+        long end = run.Places[last];
+        bool others = span.Partial || !run.Places.Holds(first, past);
         int length = buffer.Page;
         while (offset < end)
         {
             int read = (int)Math.Min(length, end - offset);
             await run.File.ReadAsync(offset, buffer.Ensure(read), cancellationToken).ConfigureAwait(false);
-            int taken = values.Add(buffer.Span(read), span);
+            int taken = values.Add(buffer.Span(read), span, others);
             if (taken > 0)
             {
                 offset += taken;

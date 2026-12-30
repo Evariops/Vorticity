@@ -431,6 +431,7 @@ internal sealed class DistinctBatches : ResultBatches
         _partition = new AggregationPartition(plan, [], columns, inputs, sorted: _streaming == 0 && plan.Keys.Length == 1, _streaming, facts: facts, memory: _memory)
         {
             Spill = _spill,
+            FirstRunApart = true,
         };
         plan.Watch?.Invoke([_partition]);
         _outcome = new AggregationOutcome(plan, _partition.Slots, _partition.Keys, default);
@@ -902,25 +903,20 @@ internal sealed class DistinctBatches : ResultBatches
                 _next = set.Count;
             }
 
-            // As many of the run's sections at a time as a read of _readBytes takes, one at least.
+            // As many of the run's stretches at a time as a read of _readBytes takes, one at least.
             SpillRun run = runs[r];
-            int section = first;
-            while (section < past)
+            (int place, int last) = run.Places.Of(first, past);
+            while (place < last)
             {
-                int end = section + 1;
-                while (end < past && run.Starts[end + 1] - run.Starts[section] <= _readBytes)
-                {
-                    end++;
-                }
-
-                int length = checked((int)(run.Starts[end] - run.Starts[section]));
+                int end = run.Places.Within(place, last, _readBytes);
+                int length = checked((int)(run.Places[end] - run.Places[place]));
                 if (length > 0)
                 {
-                    await run.File.ReadAsync(run.Starts[section], buffer.Ensure(length), _cancellationToken).ConfigureAwait(false);
-                    ReadSections(run, section, end, buffer.Span(length), set);
+                    await run.File.ReadAsync(run.Places[place], buffer.Ensure(length), _cancellationToken).ConfigureAwait(false);
+                    ReadSections(new RunSections(buffer.Span(length), first, past), set);
                 }
 
-                section = end;
+                place = end;
             }
         }
 
@@ -930,21 +926,14 @@ internal sealed class DistinctBatches : ResultBatches
         }
     }
 
-    /// <summary>The values of sections [<paramref name="first"/>, <paramref name="past"/>) of a run, read back into <paramref name="set"/>.</summary>
-    private void ReadSections(SpillRun run, int first, int past, ReadOnlySpan<byte> bytes, GroupKeys set)
+    /// <summary>The values of <paramref name="sections"/>, read back into <paramref name="set"/>.</summary>
+    private void ReadSections(RunSections sections, GroupKeys set)
     {
-        SpillReader reader = new SpillReader(bytes);
-        for (int section = first; section < past; section++)
+        while (sections.Next())
         {
-            int count = run.Counts[section];
-            if (count == 0)
-            {
-                // A section no value fell in was written as no byte at all, not even where its null lies.
-                continue;
-            }
-
-            Scratch.Grow(ref _open, count);
-            set.ReadKeys(ref reader, _open.AsSpan(0, count));
+            SpillReader reader = new SpillReader(sections.Entries);
+            Scratch.Grow(ref _open, sections.Count);
+            set.ReadKeys(ref reader, _open.AsSpan(0, sections.Count));
         }
     }
 

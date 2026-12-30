@@ -1622,35 +1622,45 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
         }
 
         SpillFile file = _file ??= scope.NewFile();
-        SpillRun run = new SpillRun(file) { Zero = set.HoldsZero };
-        buffer.Clear();
-        for (int section = 0; section < SpillRun.Sections; section++)
+        Block<long> starts = Blocks.Rent<long>(SpillRun.Sections + 1);
+        Block<int> counts = Blocks.RentCleared<int>(SpillRun.Sections);
+        try
         {
-            run.Starts[section] = file.Length + buffer.Length;
-            int at = -1;
-            while (at != DistinctValues<TValue>.PartDone)
-            {
-                if (buffer.Full)
-                {
-                    await file.AppendAsync(buffer.Written, cancellationToken).ConfigureAwait(false);
-                    buffer.Clear();
-                }
-
-                int copied = set.CopyPart(section, SpillRun.SectionBits, ref at, MemoryMarshal.Cast<byte, TValue>(buffer.Room));
-                buffer.Advance(copied * Unsafe.SizeOf<TValue>());
-                run.Counts[section] += copied;
-            }
-        }
-
-        run.Starts[SpillRun.Sections] = file.Length + buffer.Length;
-        if (buffer.Length > 0)
-        {
-            await file.AppendAsync(buffer.Written, cancellationToken).ConfigureAwait(false);
             buffer.Clear();
-        }
+            for (int section = 0; section < SpillRun.Sections; section++)
+            {
+                starts[section] = file.Length + buffer.Length;
+                int at = -1;
+                while (at != DistinctValues<TValue>.PartDone)
+                {
+                    if (buffer.Full)
+                    {
+                        await file.AppendAsync(buffer.Written, cancellationToken).ConfigureAwait(false);
+                        buffer.Clear();
+                    }
 
-        (_runs ??= []).Add(run);
-        scope.Ran(run.Bytes);
+                    int copied = set.CopyPart(section, SpillRun.SectionBits, ref at, MemoryMarshal.Cast<byte, TValue>(buffer.Room));
+                    buffer.Advance(copied * Unsafe.SizeOf<TValue>());
+                    counts[section] += copied;
+                }
+            }
+
+            starts[SpillRun.Sections] = file.Length + buffer.Length;
+            if (buffer.Length > 0)
+            {
+                await file.AppendAsync(buffer.Written, cancellationToken).ConfigureAwait(false);
+                buffer.Clear();
+            }
+
+            SpillRun run = new SpillRun(file, starts.AsSpan(0, SpillRun.Sections + 1), counts.AsSpan(0, SpillRun.Sections)) { Zero = set.HoldsZero };
+            (_runs ??= []).Add(run);
+            scope.Ran(run.Bytes);
+        }
+        finally
+        {
+            Blocks.Return(starts);
+            Blocks.Return(counts);
+        }
     }
 
     /// <summary>
@@ -1716,10 +1726,10 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
 
         internal override long Count => _values.Count;
 
-        internal override int Add(ReadOnlySpan<byte> bytes, HashSpan span)
+        internal override int Add(ReadOnlySpan<byte> bytes, HashSpan span, bool others)
         {
             ReadOnlySpan<TValue> values = MemoryMarshal.Cast<byte, TValue>(bytes);
-            if (span.Partial)
+            if (others)
             {
                 _values.AddOf(values, span);
             }

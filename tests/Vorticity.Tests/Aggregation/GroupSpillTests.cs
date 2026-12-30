@@ -429,8 +429,9 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
     }
 
     /// <summary>
-    /// A budget that writes many small runs and merges them in many parts: the runs are gathered first, each byte read twice or
-    /// little more, a page of the budget at a time rather than the stretch a part of every run takes, many times smaller.
+    /// A budget that writes many small runs and merges them in many parts: the runs are gathered as they come and before they
+    /// are merged, each byte read three times at the most, a page of the budget at a time rather than the stretch a part of
+    /// every run takes, many times smaller.
     /// </summary>
     [Fact]
     public async Task ManySmallRunsAreGatheredBeforeTheyAreMerged()
@@ -457,7 +458,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
             Assert.True(run.SpilledRuns > 8 && run.MergeParts > 8, $"{run.SpilledRuns} runs in {run.MergeParts} parts");
             Assert.True(8 * stretch < page, $"{run.SpilledBytes} bytes in {run.SpilledRuns} runs and {run.MergeParts} parts");
             Assert.True(10 * run.SpillReads * page <= 11 * run.SpillReadBytes, $"{run.SpillReads} reads of {run.SpillReadBytes} bytes, {page} a page");
-            Assert.InRange(run.SpillReadBytes, 2 * run.SpilledBytes, 2.2 * run.SpilledBytes);
+            Assert.InRange(run.SpillReadBytes, 2 * run.SpilledBytes, 3 * run.SpilledBytes);
             Assert.Equal(0, budget.ReservedBytes);
         }
         finally
