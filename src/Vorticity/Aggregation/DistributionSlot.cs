@@ -51,7 +51,7 @@ internal sealed class DistributionSlot<TValue, TResult> : SketchSlot<QuantileSke
     /// <param name="final">A group's answer from its sketch.</param>
     /// <param name="accounted">Whether the answers only read the sketches, which may then take their arrays from the query's account.</param>
     internal DistributionSlot(int bits, Func<QuantileSketch?, TResult> final, bool accounted)
-        : base(FirstValues)
+        : base(FirstValues, FirstValues)
     {
         _bits = bits;
         _final = final;
