@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
+using Vorticity.Paging;
 using Vorticity.Scanning;
 using Vorticity.Types;
 using Vorticity.Writing;
@@ -63,13 +64,22 @@ internal sealed class EstimateRun
     // ranges' rows, then for each measure the values, their squares, the sum, its square, the product of the two, and the
     // products of the values and of the sum with the ranges' rows.
     private readonly Dictionary<long, double[]> _sums = [];
-    private readonly object _gate = new object();
 
-    // What the run holds of its session's memory: the sample's tables and the scaled ones, the sums by stratum and group,
-    // the totals and orders of a tier. Given back whole once the tiers end; the estimates handed out keep reading their
-    // tables, which the collector then takes, as a result's. Held nowhere, a million groups over a hundred strata were a
-    // hundred million entries no budget saw.
-    private readonly QueryMemory _memory;
+    // One batch at a time is folded in the sample.
+    private readonly SemaphoreSlim _gate = new SemaphoreSlim(1, 1);
+
+    // What the run works in: the sample's tables, and in its own room the sums by stratum and group. Given back once the
+    // tiers end; the estimates handed out are their caller's, as a result is. Held nowhere, a million groups over a hundred
+    // strata were a hundred million entries no budget saw.
+    private readonly Work _work;
+    private readonly Room _room;
+
+    // Whether the memory has no room for the groups sampled: no tier is drawn any more, and the exact answer comes alone.
+    private volatile bool _gaveUp;
+
+    // What the sums by stratum hold, and whether the tier being read is exact, which takes none.
+    private long _sumsBytes;
+    private bool _exact;
 
     // Each row's sums of the batch folded, reused from one batch to the next under the lock the folds take.
     private double[]?[] _rowSums = [];
@@ -96,8 +106,9 @@ internal sealed class EstimateRun
         AggregationPlan plan = question.Plan;
         AggregateSlot?[] settled = new AggregateSlot?[plan.Aggregates.Length];
         (_columns, _inputs) = AggregationEngine.Columns(plan, settled);
-        _memory = QueryMemory.Start(question.Session);
-        _sample = new AggregationPartition(plan, settled, _columns, _inputs, sorted: false, memory: _memory);
+        _work = QueryMemoryBudget.Start(question.Session);
+        _room = _work.OpenRoom();
+        _sample = new AggregationPartition(plan, settled, _columns, _inputs, sorted: false, work: _work) { Streams = true };
         _rows = Array.FindIndex(plan.Aggregates, static a => a.Kind == AggregateKind.Count && a.Input is null);
         List<Measure> measures = [];
         foreach (IAggregateNode aggregate in plan.Aggregates)
@@ -149,7 +160,8 @@ internal sealed class EstimateRun
         }
         finally
         {
-            _memory.Dispose();
+            _sample.Dispose();
+            _work.Dispose();
         }
     }
 
@@ -167,7 +179,7 @@ internal sealed class EstimateRun
             if (exactCost <= _options.ExactUnder && _options.Exact && host.Source.Statistics?.RowBound is long whole and >= 0)
             {
                 await ReadWholeAsync(whole, cancellationToken).ConfigureAwait(false);
-                yield return Estimate(exact: true);
+                yield return await ExactAsync(cancellationToken).ConfigureAwait(false);
                 yield break;
             }
         }
@@ -192,18 +204,64 @@ internal sealed class EstimateRun
 
             bool whole = Array.TrueForAll(_strata, static s => s.Drawn == s.Ranges.Length);
             await ReadAsync(drawn, whole, cancellationToken).ConfigureAwait(false);
-            yield return Estimate(whole);
-            if (whole)
+            if (whole || _gaveUp || await EstimateAsync(cancellationToken).ConfigureAwait(false) is not { } estimate)
             {
+                // Every range was asked for; or the groups of a tier are more than the memory holds, and only the exact
+                // answer can go without it.
+                yield return await ExactAsync(cancellationToken).ConfigureAwait(false);
                 yield break;
             }
+
+            yield return estimate;
         }
 
         if (_options.Exact)
         {
             await ReadAsync(Draw(1), exact: true, cancellationToken).ConfigureAwait(false);
-            yield return Estimate(exact: true);
+            yield return await ExactAsync(cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>Reads every one of the source's <paramref name="rows"/> as one part, its states folded into the sample's: the exact answer at once.</summary>
+    private async Task ReadWholeAsync(long rows, CancellationToken cancellationToken)
+    {
+        _exact = true;
+        AggregationQuery part = _question.Ranged(new RangeHost(_question.Host, new RowRange(0, rows), _counters));
+        IAsyncEnumerator<RecordBatch> groups = part.GroupsAsync(cancellationToken);
+        await using (groups.ConfigureAwait(false))
+        {
+            while (!_gaveUp && await groups.MoveNextAsync().ConfigureAwait(false))
+            {
+                await FoldAsync(groups.Current, stratum: 0, rows, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        _read = _total = rows;
+        _ranges = 1;
+    }
+
+    /// <summary>
+    /// The exact answer, with margins of 0: the states of every range, which the estimate keeps; or, when the memory had no
+    /// room for them, the question's own answer, read as it is asked for.
+    /// </summary>
+    private async ValueTask<AggregationEstimate> ExactAsync(CancellationToken cancellationToken)
+    {
+        AggregationOutcome? outcome = null;
+        await _sample.PinAsync(cancellationToken).ConfigureAwait(false);
+        int groups = Math.Max(1, _sample.GroupCount);
+        if (!_gaveUp && !_sample.IsLost)
+        {
+            // A copy of its own, which its caller reads for as long as it likes: no part of the run's memory.
+            groups = _sample.GroupCount;
+            AggregationPartition kept = new AggregationPartition(
+                _question.Plan, new AggregateSlot?[_question.Plan.Aggregates.Length], _columns, _inputs, sorted: false);
+            await kept.TakeInAsync(_sample, groups: null, isEarlier: false, cancellationToken).ConfigureAwait(false);
+            outcome = new AggregationOutcome(_question.Plan, kept.Slots, kept.Keys, Order(groups));
+        }
+
+        _sample.Unpin();
+        AggregationQuery question = outcome is null ? _question.Over(new RangeHost(_question.Host, null, _counters)) : _question;
+        return new AggregationEstimate(new EstimateQuery(question, outcome, groups, Margins(null, null, groups), _counters), 1, _ranges, groups, exact: true, _exactCost);
     }
 
     /// <summary>
@@ -276,26 +334,6 @@ internal sealed class EstimateRun
         return drawn;
     }
 
-    /// <summary>Reads every one of the source's <paramref name="rows"/> as one part, its states folded into the sample's: the exact answer at once.</summary>
-    private async Task ReadWholeAsync(long rows, CancellationToken cancellationToken)
-    {
-        AggregationQuery part = _question.Ranged(new RangeHost(_question.Host, new RowRange(0, rows), _counters));
-        IAsyncEnumerator<RecordBatch> groups = part.GroupsAsync(cancellationToken);
-        await using (groups.ConfigureAwait(false))
-        {
-            while (await groups.MoveNextAsync().ConfigureAwait(false))
-            {
-                if (groups.Current.RowCount > 0)
-                {
-                    _sample.Process(PartialsSource.Canonical(groups.Current, 0));
-                }
-            }
-        }
-
-        _read = _total = rows;
-        _ranges = 1;
-    }
-
     /// <summary>
     /// The ranges drawn of an exact tier in the order of their rows, those that follow one another read as one, up to
     /// <paramref name="rows"/> rows, with the count of ranges each holds. A range read apart gives a line of states for every
@@ -323,8 +361,9 @@ internal sealed class EstimateRun
 
     /// <summary>
     /// Reads <paramref name="drawn"/>, as many at once as the session's lanes, or <see cref="RoundTripRanges"/> over an object
-    /// store, each range's states folded as they come; <paramref name="exact"/> when they are all that was left, whose answer
-    /// takes the states alone: their sums by stratum are not made, and those of the tiers before are let go.
+    /// store, each range's states folded as they come, no further than the memory has room for their groups;
+    /// <paramref name="exact"/> when they are all that was left, whose answer takes the states alone: their sums by stratum are
+    /// not made, and those of the tiers before are let go.
     /// </summary>
     private async Task ReadAsync(List<(int Stratum, RowRange Range, int Ranges)> drawn, bool exact, CancellationToken cancellationToken)
     {
@@ -336,7 +375,7 @@ internal sealed class EstimateRun
             _exact = true;
             _sums.Clear();
             _sums.TrimExcess();
-            _memory.LetGo(_sumsBytes);
+            _room.Account.Give(_sumsBytes);
             _sumsBytes = 0;
             long left = 0;
             foreach ((_, RowRange range, _) in drawn)
@@ -360,7 +399,7 @@ internal sealed class EstimateRun
             async _ =>
             {
                 int at;
-                while ((at = Interlocked.Increment(ref next[0])) < drawn.Count)
+                while (!_gaveUp && (at = Interlocked.Increment(ref next[0])) < drawn.Count)
                 {
                     token.ThrowIfCancellationRequested();
                     (int stratum, RowRange range, int ranges) = drawn[at];
@@ -368,42 +407,79 @@ internal sealed class EstimateRun
                     IAsyncEnumerator<RecordBatch> groups = part.GroupsAsync(token);
                     await using (groups.ConfigureAwait(false))
                     {
-                        while (await groups.MoveNextAsync().ConfigureAwait(false))
+                        while (!_gaveUp && await groups.MoveNextAsync().ConfigureAwait(false))
                         {
-                            lock (_gate)
-                            {
-                                Fold(groups.Current, stratum, range.Length);
-                            }
+                            await FoldAsync(groups.Current, stratum, range.Length, token).ConfigureAwait(false);
                         }
                     }
 
-                    lock (_gate)
-                    {
-                        _read += range.Length;
-                        _ranges += ranges;
-                    }
+                    _ = Interlocked.Add(ref _ranges, ranges);
+                    Execution.Atomic.Add(ref _read, range.Length);
                 }
             },
             failed).ConfigureAwait(false);
     }
 
-    /// <summary>A batch of the states of a range of <paramref name="length"/> rows: merged into the sample's, and summed by stratum and group unless the tier is exact.</summary>
-    private void Fold(RecordBatch batch, int stratum, long length)
+    /// <summary>
+    /// A batch of the states of a range of <paramref name="length"/> rows: merged into the sample's, and summed by stratum and
+    /// group; or the run gives up, when the memory has no room for its groups.
+    /// </summary>
+    private async ValueTask FoldAsync(RecordBatch batch, int stratum, long length, CancellationToken cancellationToken)
+    {
+        if (batch.RowCount == 0)
+        {
+            return;
+        }
+
+        batch = PartialsSource.Canonical(batch, 0);
+        await Execution.HeldLane.AwaitAsync(new ValueTask(_gate.WaitAsync(cancellationToken))).ConfigureAwait(false);
+        try
+        {
+            if (_gaveUp)
+            {
+                return;
+            }
+
+            await _sample.ProcessAsync(batch, cancellationToken).ConfigureAwait(false);
+            if (_sample.IsLost)
+            {
+                _gaveUp = true;
+                return;
+            }
+
+            if (_exact)
+            {
+                return;
+            }
+
+            Sum(batch, stratum, length);
+            while (_newSums > 0 && !_room.Account.TryTake(_newSums))
+            {
+                if (!await _room.FitAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    _gaveUp = true;
+                    return;
+                }
+            }
+
+            _sumsBytes += _newSums;
+            _newSums = 0;
+        }
+        catch (VortexMemoryException)
+        {
+            // The memory will never have room for the sample beside what else it holds.
+            _gaveUp = true;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>A batch of the states of a range of <paramref name="length"/> rows summed by stratum and group, once they are in the sample's.</summary>
+    private void Sum(RecordBatch batch, int stratum, long length)
     {
         int rows = batch.RowCount;
-        if (rows == 0)
-        {
-            return;
-        }
-
-        // The batch may come from the scratch, where another question had it set aside: a column of one value is a constant then.
-        batch = PartialsSource.Canonical(batch, 0);
-        _sample.Process(batch);
-        if (_exact)
-        {
-            return;
-        }
-
         ReadOnlySpan<int> groups = _sample.StateGroups(rows);
         if (_rowSums.Length < rows)
         {
@@ -414,14 +490,6 @@ internal sealed class EstimateRun
         for (int row = 0; row < rows; row++)
         {
             sums[row] = Sums(stratum, groups[row]);
-        }
-
-        if (_newSums > 0)
-        {
-            long added = _newSums;
-            _newSums = 0;
-            _memory.HoldOn(added);
-            _sumsBytes += added;
         }
 
         CanonicalArena arena = batch.Arena;
@@ -482,7 +550,7 @@ internal sealed class EstimateRun
         long key = ((long)stratum << 32) | (uint)group;
         if (!_sums.TryGetValue(key, out double[]? sums))
         {
-            // Counted with the batch's others once it is folded (Fold): the array, its header and its doubles, and the
+            // Counted with the batch's others once it is folded (FoldAsync): the array, its header and its doubles, and the
             // dictionary's entry, its key, its reference, its hash and its link.
             int length = Rows + (Measured * _measures.Length);
             _newSums += SumsEntryOverhead + ((long)length * sizeof(double));
@@ -497,10 +565,6 @@ internal sealed class EstimateRun
     // hundred million entries were as many reservations, each a fence.
     private long _newSums;
 
-    // What of the memory held is the sums', and whether the tier being read is exact, which takes none.
-    private long _sumsBytes;
-    private bool _exact;
-
     /// <summary>
     /// What a group's entry of the sums by stratum holds beside its doubles, on a 64-bit runtime: the array's header and
     /// length, 24 bytes, and the dictionary's entry, its key, its value's reference, its hash and its link, 24 more.
@@ -511,33 +575,18 @@ internal sealed class EstimateRun
     private static ReadOnlySpan<long> Words(CanonicalArena arena, CanonicalNode root, string name) =>
         arena.GetNode(root.GetFieldIndex(root.DType.IndexOfField(name))).Values.Cast<long>();
 
-    /// <summary>The tier's estimate: the sample's states, its totals scaled, or for the exact tier its states as they are.</summary>
-    private AggregationEstimate Estimate(bool exact)
+    /// <summary>The tier's estimate: the sample's states, its totals scaled; null when the memory let the sample go.</summary>
+    private async ValueTask<AggregationEstimate?> EstimateAsync(CancellationToken cancellationToken)
     {
-        AggregationPlan plan = _question.Plan;
-        int groups = _sample.Keys?.Count ?? 1;
-        if (_sample.Keys is null)
-        {
-            // The one group of a whole scan, which no range read may have made.
-            foreach (AggregateSlot slot in _sample.Slots)
-            {
-                slot.EnsureGroups(1);
-            }
-        }
-
-        if (exact)
-        {
-            AggregationOutcome whole = new AggregationOutcome(plan, _sample.Slots, _sample.Keys, Order(groups));
-            EstimateQuery answers = new EstimateQuery(_question, whole, groups, Margins(null, null, groups), _counters);
-            return new AggregationEstimate(answers, 1, _ranges, groups, exact: true, _exactCost);
-        }
-
-        // The totals and the groups' places in the scaled states live while the tier is made, held for it and let go after:
-        // two doubles a group, four a measure, and a place.
-        long totalsBytes = ((long)groups * sizeof(double) * (2 + (4L * _measures.Length))) + ((long)groups * sizeof(int));
-        _memory.HoldOn(totalsBytes);
+        await _sample.PinAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            if (_sample.IsLost)
+            {
+                return null;
+            }
+
+            int groups = _sample.Keys?.Count ?? 1;
             Totals totals = TotalsOf(groups);
             (AggregationOutcome scaled, int[] place) = Scaled(totals, groups);
             EstimateQuery estimate = new EstimateQuery(_question, scaled, groups, Margins(totals, place, groups), _counters);
@@ -545,7 +594,7 @@ internal sealed class EstimateRun
         }
         finally
         {
-            _memory.LetGo(totalsBytes);
+            _sample.Unpin();
         }
     }
 
@@ -614,11 +663,12 @@ internal sealed class EstimateRun
 
         VortexSessionOptions options = _question.Session.Options;
         DType dtype = VortexTypes.ToDType(VortexSchema.Create(fields), new DTypeArena());
-        // Scratch given back in the finally below: the process's account.
-        MemoryAccount account = QueryMemoryBudget.Process.Account;
+
+        // The scaled states are the estimate's, which its caller reads: no part of the run's memory, nor is what they are made in.
+        MemoryAccount account = MemoryAccount.Kept;
         StructStore store = (StructStore)ColumnStores.Create(dtype, account, options.Extensions);
         CanonicalArena arena = new CanonicalArena(GroupBatches.ResultNodes(dtype.FieldCount), account);
-        AggregationPartition scaled = new AggregationPartition(plan, new AggregateSlot?[plan.Aggregates.Length], _columns, _inputs, sorted: false, memory: _memory);
+        AggregationPartition scaled = new AggregationPartition(plan, new AggregateSlot?[plan.Aggregates.Length], _columns, _inputs, sorted: false);
         int[] place = new int[groups];
         try
         {
@@ -680,8 +730,7 @@ internal sealed class EstimateRun
                 continue;
             }
 
-            // Kept by the estimate, which its caller reads: held until the run's memory is given back.
-            _memory.HoldOn((long)groups * sizeof(double));
+            // Kept by the estimate, which its caller reads.
             double[] margin = new double[groups];
             if (totals is not null)
             {
@@ -697,10 +746,9 @@ internal sealed class EstimateRun
         return [.. margins];
     }
 
-    /// <summary>The groups <c>0</c> to <paramref name="groups"/> − 1, in order: the estimate's, which its caller reads, held until the run's memory is given back.</summary>
+    /// <summary>The groups <c>0</c> to <paramref name="groups"/> − 1, in order: the estimate's, which its caller reads.</summary>
     private Block<int> Order(int groups)
     {
-        _memory.HoldOn((long)groups * sizeof(int));
         Block<int> order = Blocks.Allocate<int>(groups);
         for (int g = 0; g < groups; g++)
         {
@@ -881,8 +929,8 @@ internal sealed class EstimateRun
     }
 }
 
-/// <summary>A range an estimate draws, as the engine sees it: the question's scan over the range's rows, its reads counted with the estimate's.</summary>
-internal sealed class RangeHost(AggregationHost question, RowRange rows, ScanCounters counters) : AggregationHost
+/// <summary>A range an estimate draws, as the engine sees it, or every row for none: the question's scan over the range's rows, its reads counted with the estimate's.</summary>
+internal sealed class RangeHost(AggregationHost question, RowRange? rows, ScanCounters counters) : AggregationHost
 {
     internal override ScanSource Source => question.Source;
 
@@ -891,7 +939,7 @@ internal sealed class RangeHost(AggregationHost question, RowRange rows, ScanCou
     internal override ScanSpec Spec()
     {
         ScanSpec spec = question.Spec();
-        return spec with { Rows = spec.Rows is { } asked ? asked.Intersect(rows) : rows };
+        return rows is { } drawn ? spec with { Rows = spec.Rows is { } asked ? asked.Intersect(drawn) : drawn } : spec;
     }
 
     internal override void Begin()
@@ -905,12 +953,13 @@ internal sealed class RangeHost(AggregationHost question, RowRange rows, ScanCou
 
 /// <summary>
 /// An estimate's answers: the question's columns over the estimate's states, then a margin for each count of rows, sum and
-/// mean among them, every group the estimate holds in the order of its numbers.
+/// mean among them, every group the estimate holds in the order of its numbers. With no states, the answers are the
+/// question's own, asked again, and every margin 0.
 /// </summary>
 internal sealed class EstimateQuery : ResultQuery
 {
     private readonly AggregationQuery _question;
-    private readonly AggregationOutcome _outcome;
+    private readonly AggregationOutcome? _outcome;
     private readonly int _groups;
     private readonly (int Element, double[] Margins)[] _margins;
     private readonly ScanCounters _counters;
@@ -920,7 +969,7 @@ internal sealed class EstimateQuery : ResultQuery
     private VortexSchema? _schema;
 
     internal EstimateQuery(
-        AggregationQuery question, AggregationOutcome outcome, int groups, (int Element, double[] Margins)[] margins, ScanCounters counters,
+        AggregationQuery question, AggregationOutcome? outcome, int groups, (int Element, double[] Margins)[] margins, ScanCounters counters,
         (VortexSchema Record, Type Type)? typed = null, long skip = 0, long take = long.MaxValue)
     {
         _question = question;
@@ -957,7 +1006,54 @@ internal sealed class EstimateQuery : ResultQuery
 
     internal override ScanCounters Counters => _counters;
 
-    internal override IAsyncEnumerator<RecordBatch> BatchesAsync(CancellationToken cancellationToken) => new EstimateBatches(this, cancellationToken);
+    internal override IAsyncEnumerator<RecordBatch> BatchesAsync(CancellationToken cancellationToken) =>
+        _outcome is { } outcome ? new EstimateBatches(this, outcome, cancellationToken) : AnsweredAsync(cancellationToken).GetAsyncEnumerator(cancellationToken);
+
+    /// <summary>The question's own answers, a column of zeros after them for each margin.</summary>
+    private async IAsyncEnumerable<RecordBatch> AnsweredAsync([EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        int elements = _question.Nodes.Length;
+        AggregationQuery question = _question;
+        if (_typed is { } typed)
+        {
+            VortexField[] members = new VortexField[elements];
+            for (int i = 0; i < elements; i++)
+            {
+                members[i] = typed.Record[i];
+            }
+
+            question = question.Typed(VortexSchema.Create(members), typed.Type);
+        }
+
+        DType dtype = VortexTypes.ToDType(Schema, new DTypeArena());
+        IAsyncEnumerator<RecordBatch> answers = ((AggregationQuery)question.Limit(_skip, _take)).GroupsAsync(cancellationToken);
+        await using (answers.ConfigureAwait(false))
+        {
+            RecordBatch? given = null;
+            while (await answers.MoveNextAsync().ConfigureAwait(false))
+            {
+                RecordBatch answer = answers.Current;
+                given = RecordBatch.Over(answer.Arena, WithMargins(answer, dtype, elements), answer.StartRow, given);
+                yield return given;
+                given.Dispose();
+            }
+        }
+    }
+
+    private static int WithMargins(RecordBatch answer, DType dtype, int elements)
+    {
+        CanonicalArena arena = answer.Arena;
+        int rows = answer.RowCount;
+        int[] columns = new int[dtype.FieldCount];
+        for (int c = 0; c < columns.Length; c++)
+        {
+            columns[c] = c < elements
+                ? arena.GetNode(answer.RootIndex).GetFieldIndex(c)
+                : arena.AddConstant(dtype.GetField(c), rows, dtype.GetField(c).IsNullable ? Validity.AllValid : Validity.NonNullable, new byte[sizeof(double)]);
+        }
+
+        return arena.AddStruct(dtype, rows, Validity.NonNullable, columns);
+    }
 
     /// <summary>The question's plan, the question an estimate.</summary>
     internal override async ValueTask<ScanPlan> ExplainAsync(bool analyze, CancellationToken cancellationToken)
@@ -1017,14 +1113,11 @@ internal sealed class EstimateQuery : ResultQuery
     }
 
     /// <summary>The estimate's batches, built a batch of groups at a time in stores reused from one to the next.</summary>
-    private sealed class EstimateBatches(EstimateQuery query, CancellationToken cancellationToken) : IAsyncEnumerator<RecordBatch>
+    private sealed class EstimateBatches(EstimateQuery query, AggregationOutcome outcome, CancellationToken cancellationToken) : IAsyncEnumerator<RecordBatch>
     {
         private ResultColumn[]? _columns;
         private StructStore? _store;
         private CanonicalArena? _arena;
-
-        // The account of the estimate's batches, which the caller reads: closed when the enumeration ends.
-        private WorkAccount? _account;
         private RecordBatch? _current;
         private int[] _order = [];
         private long _next;
@@ -1039,9 +1132,8 @@ internal sealed class EstimateQuery : ResultQuery
                 _columns = query.NewColumns();
                 VortexSessionOptions options = query.Session.Options;
                 DType dtype = VortexTypes.ToDType(query.Schema, new DTypeArena());
-                _account = new WorkAccount(QueryMemoryBudget.Of(query.Session), "estimate", refuses: false);
-                _store = (StructStore)ColumnStores.Create(dtype, _account, options.Extensions);
-                _arena = new CanonicalArena(GroupBatches.ResultNodes(dtype.FieldCount), _account);
+                _store = (StructStore)ColumnStores.Create(dtype, MemoryAccount.Kept, options.Extensions);
+                _arena = new CanonicalArena(GroupBatches.ResultNodes(dtype.FieldCount), MemoryAccount.Kept);
                 _order = new int[query._groups];
                 for (int g = 0; g < _order.Length; g++)
                 {
@@ -1063,7 +1155,7 @@ internal sealed class EstimateQuery : ResultQuery
             store.Truncate(0);
             for (int c = 0; c < _columns.Length; c++)
             {
-                _columns[c].Append(query._outcome, store.Children[c], some);
+                _columns[c].Append(outcome, store.Children[c], some);
             }
 
             _current?.Dispose();
@@ -1085,7 +1177,6 @@ internal sealed class EstimateQuery : ResultQuery
                 column.Release();
             }
 
-            _account?.Dispose();
             return ValueTask.CompletedTask;
         }
     }

@@ -9,6 +9,7 @@ using Vorticity.Buffers;
 using Vorticity.Compute;
 using Vorticity.Expressions;
 using Vorticity.Layouts;
+using Vorticity.Paging;
 using Vorticity.Scanning;
 using Vorticity.Types;
 using Vorticity.Writing;
@@ -91,6 +92,9 @@ internal sealed class AggregationQuery : ResultQuery
 
     /// <summary>The same query over <paramref name="host"/>, a merge of its parts' partials, which applied its filter on the rows.</summary>
     internal AggregationQuery Merged(PartialsHost host) => new AggregationQuery(host, Plan, Nodes, Keys, _typed, Skip, Take, null, Operators);
+
+    /// <summary>The same query, asked of <paramref name="host"/>.</summary>
+    internal AggregationQuery Over(AggregationHost host) => new AggregationQuery(host, Plan, Nodes, Keys, _typed, Skip, Take, RowFilter, Operators);
 
     /// <summary>
     /// The rest of the query's result once a stream delivered its first groups: the same plan and columns over

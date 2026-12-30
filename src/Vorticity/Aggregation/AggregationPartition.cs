@@ -257,10 +257,10 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     internal bool HasAside => _isLaidOut;
 
     /// <summary>
-    /// Whether the rows of its groups can be read again, as a stream's can: when the memory is short it lets go of all it
-    /// holds, and says so (<see cref="IsLost"/>), rather than lay it out in pages.
+    /// Whether the rows of its groups can be read again, as a stream's can, or its holder does without them, an estimate's:
+    /// when the memory is short it lets go of all it holds, and says so (<see cref="IsLost"/>), rather than lay it out in pages.
     /// </summary>
-    internal bool Streams { get; private set; }
+    internal bool Streams { get; set; }
 
     /// <summary>Whether it met the groups its query takes, of which there is nothing more to know: its read ends there.</summary>
     internal bool IsFull => Top is { EndsRead: true } top && Keys!.Count >= top.Kept;
@@ -567,6 +567,12 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     /// <param name="cancellationToken">Cancels the waits for memory.</param>
     internal async ValueTask TakeInAsync(AggregationPartition other, BlockSlice<int>? groups, bool isEarlier, CancellationToken cancellationToken)
     {
+        if (_space is null)
+        {
+            _ = TryTakeIn(other, groups, isEarlier);
+            return;
+        }
+
         if (other._space is { } read)
         {
             read.PinnedFor = _space;
@@ -574,7 +580,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
 
         while (true)
         {
-            using Step step = await _space!.StepAsync(cancellationToken);
+            using Step step = await _space.StepAsync(cancellationToken);
             if (IsLost || TryTakeIn(other, groups, isEarlier))
             {
                 return;
@@ -1066,7 +1072,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
 
             EnsureGroups(Keys?.Count ?? 1);
             MergeStates(other.Slots, from, map);
-            if (Streams)
+            if (_streaming >= 0 || other.LastValueGroup >= 0)
             {
                 TakeLastValue(other, from, map, isEarlier);
             }
