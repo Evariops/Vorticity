@@ -991,7 +991,7 @@ internal sealed class SpillBuffer
     /// </remarks>
     internal static int PageOf(QueryMemory? memory, int lanes)
     {
-        long share = (memory?.Ceiling ?? (1L << 26)) / 64 / Math.Max(1, lanes) / Math.Max(1, memory?.Budget.ActiveQueries ?? 1);
+        long share = (memory?.Share ?? (1L << 26)) / 64 / Math.Max(1, lanes);
         return (int)BitOperations.RoundUpToPowerOf2((ulong)Math.Clamp(share, LeastPage, 1 << 20));
     }
 
@@ -1428,6 +1428,7 @@ internal sealed class RunMerge(
             attempt.Held = account.Reserved + attempt.StatesRead + (buffer?.Held ?? 0);
             buffer?.Release();
             attempt.Reading.LetGo();
+            LetPartGo(keys, slots);
             account.LetGo();
             throw;
         }

@@ -417,10 +417,30 @@ internal sealed class QueryMemory : IDisposable
     internal long Ceiling => _budget.LeastCeiling;
 
     /// <summary>
-    /// What a batch of the query's result weighs at most: a sixteenth of the ceiling, 64 KiB at the least. Its reader may keep it
+    /// What the query cuts its work in pieces by: the ceiling alone, as much of it as each of the others beside them. What it
+    /// may take is the budget's to say, and no piece is refused for it.
+    /// </summary>
+    /// <remarks>
+    /// Cut by the ceiling, 32 questions that shared 600 MiB each read their groups back by parts of 300 and through buffers of
+    /// 64: refused, each part was read again in halves, down to what a 32nd held.
+    /// </remarks>
+    internal long Share => _budget.LeastShare;
+
+    /// <summary>What is left of <see cref="Share"/> beside what the query holds: a sixteenth of it at the least.</summary>
+    internal long Room
+    {
+        get
+        {
+            long share = Share;
+            return Math.Max(share / 16, share - Held);
+        }
+    }
+
+    /// <summary>
+    /// What a batch of the query's result weighs at most: a sixteenth of its share, 64 KiB at the least. Its reader may keep it
     /// as long as it likes, and nothing then gives it back.
     /// </summary>
-    internal long BatchBytes => Math.Max(1L << 16, Ceiling / 16);
+    internal long BatchBytes => Math.Max(1L << 16, Share / 16);
 
     /// <summary>The bytes its tables hold, as last measured: at most what it holds of its budget, which keeps room for their growth.</summary>
     internal long Measured => Atomic.Read(ref _measured);
@@ -502,7 +522,7 @@ internal sealed class QueryMemory : IDisposable
     /// What a query that writes its groups to the scratch goes down to: three quarters of its budget's ceiling; of its share
     /// of it, while other work waits for memory.
     /// </summary>
-    internal long SpillsDownTo => (_budget.LineIsEmpty ? Ceiling : Ceiling / Math.Max(1, _budget.ActiveQueries)) / 4 * 3;
+    internal long SpillsDownTo => (_budget.LineIsEmpty ? Ceiling : Share) / 4 * 3;
 
     /// <summary>
     /// What the query holds aside and can write to the scratch, a sort's rows gathered: written while a step of the query waits

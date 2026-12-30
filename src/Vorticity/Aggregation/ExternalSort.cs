@@ -128,7 +128,7 @@ internal sealed class ExternalSort : IAsyncDisposable
         _deliveredType = VortexTypes.ToDType(VortexSchema.Create(fields), new DTypeArena());
         _memory = memory;
         _attempts = memory?.Attempts();
-        _runBytes = memory is null ? long.MaxValue : Math.Max(64 * 1024, memory.Ceiling / 4);
+        _runBytes = memory is null ? long.MaxValue : Math.Max(64 * 1024, memory.Share / 4);
         _batchRows = batchRows;
     }
 
@@ -712,7 +712,7 @@ internal sealed class ExternalSort : IAsyncDisposable
             block = Math.Max(block, run.BlockRows * (_rowBytes + sizeof(ulong)));
         }
 
-        return (int)Math.Clamp(_memory.Ceiling / 2 / (block + _cursorBytes), 2, int.MaxValue);
+        return (int)Math.Clamp(_memory.Share / 2 / (block + _cursorBytes), 2, int.MaxValue);
     }
 
     /// <summary>

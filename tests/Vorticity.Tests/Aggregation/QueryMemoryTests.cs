@@ -20,6 +20,36 @@ public sealed partial class QueryMemoryTests
 {
     private const int Rows = 400_000;
 
+    /// <summary>
+    /// A question alone cuts its work by its budget's ceiling; beside others that hold memory under it, by as much of it as each
+    /// of them, or of the process's when that leaves less; and by what it holds already.
+    /// </summary>
+    [Fact]
+    public void AQuestionCutsItsWorkByItsShareOfTheBudget()
+    {
+        QueryMemoryBudget process = new QueryMemoryBudget(64L << 20) { BoundsAsProcess = true };
+        QueryMemoryBudget budget = new QueryMemoryBudget(32L << 20, process);
+        using QueryMemory one = new QueryMemory(budget);
+        Assert.Equal(32L << 20, one.Share);
+        Assert.Equal(32L << 20, one.Room);
+        Assert.Equal(2L << 20, one.BatchBytes);
+        using (QueryMemory second = new QueryMemory(budget))
+        {
+            Assert.Equal(16L << 20, one.Share);
+            Assert.True(one.TryGrow(12L << 20));
+            Assert.Equal(4L << 20, one.Room);
+            Assert.Equal(16L << 20, second.Room);
+            Assert.True(one.TryGrow(4L << 20));
+            Assert.Equal(1L << 20, one.Room);
+            Assert.Equal(1L << 20, one.BatchBytes);
+        }
+
+        QueryMemory[] beside = [.. Enumerable.Range(0, 7).Select(_ => new QueryMemory(process))];
+        Assert.Equal(8L << 20, one.Share);
+        Array.ForEach(beside, static memory => memory.Dispose());
+        Assert.Equal(32L << 20, one.Share);
+    }
+
     [Fact]
     public void WhatAnOwnerKeepsForAQueryIsMadeOnceAndIsTheOwnersAlone()
     {

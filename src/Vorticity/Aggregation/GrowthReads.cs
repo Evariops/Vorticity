@@ -175,7 +175,7 @@ internal static class GrowthReads
 
         // The points of the lanes together take half of the budget, what reads them and writes them aside the rest.
         using SpillScope? scope = memory is null ? null : new SpillScope(source.Session.Options, memory);
-        long most = memory is null ? long.MaxValue : memory.Ceiling / 2 / lanes;
+        long most = memory is null ? long.MaxValue : memory.Share / 2 / lanes;
         Lane[] read = new Lane[lanes];
         int first = 0;
         long given = 0;

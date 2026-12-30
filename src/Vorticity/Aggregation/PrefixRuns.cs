@@ -133,7 +133,7 @@ internal sealed class PrefixRuns(VortexSessionOptions options, QueryMemory memor
     internal async ValueTask<PrefixMerge> OpenAsync(CancellationToken cancellationToken)
     {
         int page = SpillBuffer.PageOf(memory, lanes: 2);
-        int most = (int)Math.Clamp(memory.Ceiling / 4 / page, 2, MostRuns);
+        int most = (int)Math.Clamp(memory.Share / 4 / page, 2, MostRuns);
         using MemoryStep step = memory.Step();
         while (true)
         {
@@ -506,7 +506,7 @@ internal sealed class PrefixPieces : IDisposable
 
         _merge ??= await _runs.OpenAsync(cancellationToken).ConfigureAwait(false);
         Carry();
-        long most = _memory.Ceiling / 4;
+        long most = _memory.Share / 4;
         using MemoryStep step = _memory.Step();
         PrefixRoom room = new PrefixRoom(_memory, step);
         Table.Step = step;

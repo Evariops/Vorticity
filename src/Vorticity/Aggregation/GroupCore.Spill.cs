@@ -559,6 +559,13 @@ internal sealed partial class GroupCore
                 {
                     await WriteTablesAsync(part, met, emitted: true, cancellationToken).ConfigureAwait(false);
                 }
+                else
+                {
+                    foreach (SubTable table in met)
+                    {
+                        table.Release();
+                    }
+                }
 
                 account.LetGo();
                 if (since.Length > 0)
@@ -605,7 +612,7 @@ internal sealed partial class GroupCore
         CorePart[] parts = SpilledList();
         RunSpan[] spans = SpansOf(parts, _scratch!);
         long stretches = parts.Sum(static part => (long)part.Runs!.Count);
-        long room = Math.Max(memory.Ceiling / 16, memory.Ceiling - memory.Held);
+        long room = memory.Room;
 
         // A Distinct's parts wait for their room holding what they told: nothing is held ahead of them.
         long ahead = Emitter is null && memory.LineIsEmpty ? RunsAhead.BytesOf(room) : 0;

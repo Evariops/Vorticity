@@ -99,7 +99,7 @@ internal static class ValueRuns
             bytes += run.Bytes;
         }
 
-        long room = Math.Max(memory.Ceiling / 16, memory.Ceiling - memory.Held);
+        long room = memory.Room;
         int bits = 1;
         while (bits < SpillRun.SectionBits && bytesOf(entries >> bits, bytes >> bits) > room / 4)
         {
