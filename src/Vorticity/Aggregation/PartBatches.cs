@@ -84,6 +84,7 @@ internal sealed class PartLane : IDisposable
     private readonly PartBuilder _builder;
     private readonly PartRows? _rows;
     private readonly bool _whole;
+    private readonly WindowsLeft? _windows;
     private readonly Room _room;
     private readonly Lock _gate = new Lock();
     private readonly Stack<PartSlate> _slates = [];
@@ -95,10 +96,12 @@ internal sealed class PartLane : IDisposable
 
     /// <summary>
     /// A lane of <paramref name="work"/>'s that builds as <paramref name="builder"/> says. With <paramref name="whole"/>, its
-    /// one table is the whole result: every operator applies to it.
+    /// one table is the whole result: every operator applies to it. With <paramref name="windows"/>, so are its tables one
+    /// after the other, a stream's.
     /// </summary>
-    internal PartLane(PartBuilder builder, Work work, bool whole)
+    internal PartLane(PartBuilder builder, Work work, bool whole, WindowsLeft? windows = null)
     {
+        _windows = windows;
         _builder = builder;
         _whole = whole;
         _rows = whole ? null : builder.Rows();
@@ -128,13 +131,16 @@ internal sealed class PartLane : IDisposable
 
         if (_whole)
         {
-            (Block<int> kept, int all) = await GroupSelection.ApplyAsync(query, outcome, _builder.Spec, windowed: true, query.Operators.Length, cancellationToken).ConfigureAwait(false);
-            int first = (int)Math.Min(query.Skip, all);
-            return (kept, first, query.Take == long.MaxValue ? all : (int)Math.Min(all, first + query.Take));
+            // Counted once they are chosen: given up midway, they are chosen again, or by another.
+            WindowsLeft left = _windows?.Copy() ?? new WindowsLeft(query);
+            (Block<int> kept, int all) = await GroupSelection.ApplyAsync(query, outcome, _builder.Spec, left, query.Operators.Length, cancellationToken).ConfigureAwait(false);
+            (int first, int last) = left.Cut(query.Operators.Length, all);
+            _windows?.Set(left);
+            return (kept, first, last);
         }
 
         (Block<int> groups, int count) = await GroupSelection.ApplyAsync(
-            query, outcome, _builder.Spec, windowed: false, _rows?.InParts ?? query.Operators.Length, cancellationToken).ConfigureAwait(false);
+            query, outcome, _builder.Spec, windows: null, _rows?.InParts ?? query.Operators.Length, cancellationToken).ConfigureAwait(false);
         if (_rows is { } rows && rows.Reach <= count / 2 && (GroupOrder)query.Operators[rows.InParts] is { } order && GroupSelection.RanksApart(query, outcome, order))
         {
             // The first of an order over every part are among the first of each: the others' rows are never built.

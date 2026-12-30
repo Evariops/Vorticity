@@ -355,7 +355,7 @@ internal struct RankedCodes
         {
             Scratch.Grow(ref sorted, count);
             Span<ulong> ranks = sorted.AsSpan(0, count);
-            if (count == 0 || !TextRanks.TryRank(new Values(dictionary, valid), ranks, descending: max, memory: null, CancellationToken.None))
+            if (count == 0 || !TextRanks.TryRank(new Values(dictionary, valid), ranks, descending: max, MemoryAccount.Kept, CancellationToken.None))
             {
                 return false;
             }

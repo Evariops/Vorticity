@@ -88,9 +88,6 @@ internal sealed class KeyTop
     /// <summary>The groups it judges at a range's end, whose lane may read no other: those the merge would take in.</summary>
     private const int ClosedAtEnd = 1_024;
 
-    /// <summary>What judging a group takes at most: its number and its place, and the values it is ordered by.</summary>
-    private const int JudgedBytes = 64;
-
     private KeyTop(AggregationQuery query, GroupOrder? order, int keep, bool extreme, bool closed = false)
     {
         _query = query;
@@ -289,9 +286,8 @@ internal sealed class KeyTop
         }
         else if (count > (final ? _keep : _ceiling))
         {
-            // The order's scratch under the query's memory, as the lane's tables.
-            QueryMemory? memory = partition.Memory;
-            Block<int> groups = Blocks.RentOn<int>(memory, count);
+            // The order's scratch, a word or two of each group a trim holds, for as long as the trim lasts: no page of the table.
+            Block<int> groups = Blocks.Rent<int>(count);
             try
             {
                 for (int g = 0; g < count; g++)
@@ -299,7 +295,7 @@ internal sealed class KeyTop
                     groups[g] = g;
                 }
 
-                AggregationOutcome outcome = new AggregationOutcome(_query.Plan, partition.Slots, keys, default) { Memory = memory };
+                AggregationOutcome outcome = new AggregationOutcome(_query.Plan, partition.Slots, keys, default);
                 (Block<int> best, int keptCount) = GroupSelection.Order(_query, outcome, _order, groups, count, _keep, CancellationToken.None);
 
                 // In the order they were met, as the groups of a lane are numbered; the worst kept,
@@ -316,12 +312,11 @@ internal sealed class KeyTop
                 partition.Keep(kept);
                 partition.TopFrontier = _narrows && keptCount == _keep ? kept.BinarySearch(worst) : -1;
 
-                // The order the lane kept by is let go, not delivered.
-                GroupSelection.LetGo(memory, best, keptCount);
+                Blocks.Return(best);
             }
             finally
             {
-                Blocks.Return(memory, groups);
+                Blocks.Return(groups);
             }
         }
 
@@ -349,19 +344,11 @@ internal sealed class KeyTop
             return;
         }
 
-        // Judging takes memory of its own: a budget that has no room for it leaves the groups where they are.
-        QueryMemory? memory = partition.Memory;
-        if (memory?.CanGrow((long)count * JudgedBytes) == false)
-        {
-            return;
-        }
-
-        Block<int> groups = Blocks.RentOn<int>(memory, count);
+        Block<int> groups = Blocks.Rent<int>(count);
         Block<int> best = default;
-        int ranked = 0;
         try
         {
-            AggregationOutcome outcome = new AggregationOutcome(_query.Plan, partition.Slots, partition.Keys, default) { Memory = memory };
+            AggregationOutcome outcome = new AggregationOutcome(_query.Plan, partition.Slots, partition.Keys, default);
             ReadOnlySpan<int> open = partition.OpenGroups();
             int closed = Without(open, judged, count, groups);
             closed = Reaching(outcome, groups, Passing(partition, outcome, groups, closed));
@@ -369,7 +356,7 @@ internal sealed class KeyTop
             ReadOnlySpan<int> left = groups.AsSpan(0, closed);
             if (closed > _ceiling)
             {
-                (best, ranked) = GroupSelection.Order(_query, outcome, _order!, groups, closed, _keep, CancellationToken.None);
+                (best, int ranked) = GroupSelection.Order(_query, outcome, _order!, groups, closed, _keep, CancellationToken.None);
                 left = best.AsSpan(0, ranked);
                 if (Edge(outcome, best[ranked - 1]) is long edge)
                 {
@@ -386,12 +373,8 @@ internal sealed class KeyTop
         }
         finally
         {
-            if (ranked > 0)
-            {
-                GroupSelection.LetGo(memory, best, ranked);
-            }
-
-            Blocks.Return(memory, groups);
+            Blocks.Return(best);
+            Blocks.Return(groups);
         }
     }
 

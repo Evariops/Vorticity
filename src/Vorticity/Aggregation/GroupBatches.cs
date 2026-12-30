@@ -306,7 +306,7 @@ internal sealed class GroupBatches : ResultBatches
         (_skip, _take) = (query.Skip, query.Take);
     }
 
-    private protected override Work? Work => _done ? null : _owner?.Work;
+    internal override Work? Work => _done ? null : _owner?.Work;
 
     internal override RecordBatch Built => _current!;
 

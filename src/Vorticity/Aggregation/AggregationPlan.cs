@@ -216,7 +216,7 @@ internal sealed class AggregationPlan
     internal void Ended(Work work)
     {
         LastPeakBytes = Math.Max(LastPeakBytes, work.Peak);
-        LastSpilledBytes = work.File.WrittenBytes;
+        LastSpilledBytes += work.File.WrittenBytes;
     }
 
     /// <summary>Called with the lanes' partitions once made, before the pass: what a test watches their tables by. Null but in tests.</summary>
@@ -289,7 +289,12 @@ internal sealed class AggregationPlan
     internal long PeakGroups => Atomic.Read(ref _peakGroups);
 
     /// <summary>A run begins: it has held no group yet.</summary>
-    internal void HoldsNoGroup() => Atomic.Write(ref _peakGroups, 0);
+    internal void HoldsNoGroup()
+    {
+        Atomic.Write(ref _peakGroups, 0);
+        LastPeakBytes = 0;
+        LastSpilledBytes = 0;
+    }
 
     /// <summary>
     /// The run held <paramref name="groups"/> at once, said by whichever part of it counted them: those that build its result

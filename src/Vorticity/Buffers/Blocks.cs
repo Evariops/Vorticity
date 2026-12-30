@@ -330,6 +330,33 @@ internal static class Blocks
         }
     }
 
+    /// <summary>
+    /// <see cref="Rent{T}(MemoryAccount, int)"/> for what its renter can do without: <see langword="false"/>, and nothing to
+    /// wait for, when <paramref name="account"/> has no room to spare (<see cref="MemoryAccount.TrySpare"/>).
+    /// </summary>
+    internal static bool TryRent<T>(MemoryAccount account, int length, out Block<T> block)
+        where T : unmanaged
+    {
+        long bytes = BytesFor<T>(length);
+        if (bytes >= LeastCounted && !account.TrySpare(bytes))
+        {
+            block = default;
+            return false;
+        }
+
+        try
+        {
+            block = Rent<T>(length);
+            return true;
+        }
+        catch
+        {
+            // The heap refused what the account granted: the bytes go back with the failure.
+            account.Give(bytes < LeastCounted ? 0 : bytes);
+            throw;
+        }
+    }
+
     /// <summary>A block <see cref="Rent{T}(MemoryAccount, int)"/> handed out, given back, its bytes given back to <paramref name="account"/>.</summary>
     internal static void Return<T>(MemoryAccount account, Block<T> block)
         where T : unmanaged

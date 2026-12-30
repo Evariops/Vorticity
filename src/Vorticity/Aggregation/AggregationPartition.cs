@@ -98,7 +98,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     // The source's row the current batch starts at, which a chosen row keeps.
     private long _startRow;
 
-    // What the partition makes its slots from: made again empty once it wrote them to a spill.
+    // What the partition makes its slots from: made again empty once their states are in pages.
     private readonly AggregationPlan _plan;
     private readonly AggregateSlot?[] _settledSlots;
     private readonly ScanSource? _source;
@@ -125,6 +125,13 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     private readonly TableArrays? _arrays;
     private bool _begun;
     private bool _disposed;
+
+    // The groups a stream closed, the only ones it gives of the table (Close).
+    private Block<int> _closed;
+    private int _closedCount;
+
+    // The groups there were when a table's began to be taken in; -1 between two (TryTakeIn).
+    private int _takenFrom = -1;
 
     // The batch a step left unfinished: its rows and its selection as they were readied, the aggregates folded whole, and
     // whether the batch is folded and only what follows is left.
@@ -204,6 +211,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         }
 
         Keys = keys ?? (plan.Grouped ? plan.CreateKeys(sorted, facts, _arrays) : null);
+        Streams = streaming >= 0;
         if (streaming >= 0 && _keyCount > 1)
         {
             _streaming = streaming;
@@ -248,11 +256,23 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     /// <summary>Whether part of its groups went to pages.</summary>
     internal bool HasAside => _isLaidOut;
 
+    /// <summary>
+    /// Whether the rows of its groups can be read again, as a stream's can: when the memory is short it lets go of all it
+    /// holds, and says so (<see cref="IsLost"/>), rather than lay it out in pages.
+    /// </summary>
+    internal bool Streams { get; private set; }
+
+    /// <summary>Whether a stream's table was let go for want of memory: it holds nothing, and takes nothing any more.</summary>
+    internal bool IsLost { get; private set; }
+
     /// <summary>The rows it folded.</summary>
     internal long RowsFolded => _rowsFolded;
 
     /// <summary>The blocks its tables took one after the other as they grew, their bytes, and those they copied.</summary>
-    internal (long Arrays, long Bytes, long Copied) Growth => _arrays is { } arrays ? (arrays.Handed, arrays.HandedBytes, arrays.CopiedBytes) : default;
+    internal (long Arrays, long Bytes, long Copied) Growth =>
+        (_pastGrowth.Arrays + (_arrays?.Handed ?? 0), _pastGrowth.Bytes + (_arrays?.HandedBytes ?? 0), _pastGrowth.Copied + (_arrays?.CopiedBytes ?? 0));
+
+    private (long Arrays, long Bytes, long Copied) _pastGrowth;
 
     /// <summary>The bytes its keys and its states hold.</summary>
     internal long Footprint => (Keys?.Footprint ?? 0) + (_componentKeys?.Footprint ?? 0) + AggregateSlot.FootprintOf(Slots);
@@ -312,7 +332,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         while (true)
         {
             using Step step = await _space.StepAsync(cancellationToken);
-            if (TryProcess(batch))
+            if (IsLost || TryProcess(batch))
             {
                 return;
             }
@@ -328,7 +348,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         while (_space is not null)
         {
             using Step step = await _space.StepAsync(cancellationToken);
-            if (TryFinish())
+            if (IsLost || TryFinish())
             {
                 break;
             }
@@ -497,24 +517,60 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     }
 
     /// <summary>What the operators read of the groups it holds, all of them, pinned or within a step.</summary>
-    internal AggregationOutcome Outcome(Room? room) => AggregationOutcome.Of(_plan, Slots, Keys, room);
+    internal AggregationOutcome Outcome(Room? room) =>
+        _closed.IsDefault ? AggregationOutcome.Of(_plan, Slots, Keys, room) : AggregationOutcome.Of(_plan, Slots, Keys, room, _closed.AsSpan(0, _closedCount));
 
     /// <summary>
-    /// Takes the groups of <paramref name="other"/>, a lane's that is pinned and read no more, which is let go of. In as many
-    /// steps as it takes.
+    /// The stream is done with the table, but for <paramref name="groups"/>, which are complete and all it gives, in that order:
+    /// the open ones were taken in by the table of the rows to come. It is laid out in pages like any other from here on.
     /// </summary>
+    /// <remarks>Of a table that is pinned.</remarks>
+    internal void Close(ReadOnlySpan<int> groups)
+    {
+        _closed = Buffers.Blocks.Rent<int>(groups.Length);
+        _closedCount = groups.Length;
+        groups.CopyTo(_closed);
+        Streams = false;
+        _componentKeys?.Release();
+        _componentKeys = null;
+    }
+
+    /// <summary>The table goes on with the rows <paramref name="before"/> was at, whose counts it adds to its own: the blocks settled ahead of them.</summary>
+    internal void GoOn(AggregationPartition before)
+    {
+        (_settling, _settledNext, _settledEnd) = (before._settling, before._settledNext, before._settledEnd);
+        _rowsFolded = before._rowsFolded;
+        _pastBlocks = before.Blocks;
+        _pastGrowth = before.Growth;
+        ActiveTicks = before.ActiveTicks;
+    }
+
+    /// <summary>Takes the groups of <paramref name="other"/>, a lane's that is pinned and read no more, which is let go of.</summary>
     internal async ValueTask MergeAsync(AggregationPartition other, CancellationToken cancellationToken)
+    {
+        await TakeInAsync(other, groups: null, isEarlier: false, cancellationToken).ConfigureAwait(false);
+        other.Dispose();
+    }
+
+    /// <summary>
+    /// Takes <paramref name="groups"/> of <paramref name="other"/> in, every one by default, in as many steps as it takes: each
+    /// becomes the group of its key here, the new ones numbered after those there were, in the order given. A stream's table
+    /// also takes the last value the other met.
+    /// </summary>
+    /// <param name="other">A table that is pinned.</param>
+    /// <param name="groups">Some of its groups, ascending; null for all.</param>
+    /// <param name="isEarlier">Whether its rows came before this one's, rather than after.</param>
+    /// <param name="cancellationToken">Cancels the waits for memory.</param>
+    internal async ValueTask TakeInAsync(AggregationPartition other, BlockSlice<int>? groups, bool isEarlier, CancellationToken cancellationToken)
     {
         while (true)
         {
             using Step step = await _space!.StepAsync(cancellationToken);
-            if (TryMerge(other))
+            if (IsLost || TryTakeIn(other, groups, isEarlier))
             {
-                break;
+                return;
             }
         }
-
-        other.Dispose();
     }
 
     /// <summary>Gives everything back: its tables to the pool, and what it holds to the engine.</summary>
@@ -550,6 +606,15 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     {
         if (_disposed || _writer is not { IsUnderWay: true })
         {
+            if (Streams && !_disposed)
+            {
+                // Its rows are read again by a pass that lays its groups out.
+                ReturnTables();
+                Renew();
+                IsLost = true;
+                return true;
+            }
+
             if (_disposed || !CanLayOut)
             {
                 return true;
@@ -750,6 +815,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         Keys = Keys?.ForSpill(_arrays);
         _begun = false;
         Known = 0;
+        _takenFrom = -1;
         _twins = null;
     }
 
@@ -970,34 +1036,102 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         _chunkRead = false;
     }
 
-    private bool TryMerge(AggregationPartition other)
+    private bool TryTakeIn(AggregationPartition other, BlockSlice<int>? groups, bool isEarlier)
     {
         try
         {
             Begin();
-            int count = other.Keys?.Count ?? 1;
-            Scratch.Grow(ref _followMap, count);
-            Span<int> map = _followMap.AsSpan(0, count);
             int[]? numbers = null;
-            ReadOnlySpan<int> all = Numbers.Upto(count, ref numbers);
+            ReadOnlySpan<int> from = groups is { } some ? some.Span : Numbers.Upto(other.Keys?.Count ?? 1, ref numbers);
+            Scratch.Grow(ref _followMap, from.Length);
+            Span<int> map = _followMap.AsSpan(0, from.Length);
             if (Keys is null)
             {
                 map[0] = 0;
             }
             else
             {
-                other.Keys!.MergeInto(Keys, all, map);
+                _takenFrom = _takenFrom < 0 ? Keys.Count : _takenFrom;
+                other.Keys!.MergeInto(Keys, from, map);
             }
 
             EnsureGroups(Keys?.Count ?? 1);
-            MergeStates(other.Slots, all, map);
+            MergeStates(other.Slots, from, map);
+            if (Streams)
+            {
+                TakeLastValue(other, from, map, isEarlier);
+            }
+
             _pastBlocks = (_pastBlocks.ByRange + other._pastBlocks.ByRange, _pastBlocks.ByCode + other._pastBlocks.ByCode, _pastBlocks.Hashed + other._pastBlocks.Hashed);
+            _takenFrom = -1;
             return true;
         }
         catch (NoRoomException)
         {
             return false;
         }
+    }
+
+    /// <summary>
+    /// The last value met once the groups <paramref name="from"/> of <paramref name="other"/> are the groups
+    /// <paramref name="map"/> here, and the component of each: the other's, whose rows came after, or before
+    /// (<paramref name="isEarlier"/>) when this table met none.
+    /// </summary>
+    private void TakeLastValue(AggregationPartition other, ReadOnlySpan<int> from, ReadOnlySpan<int> map, bool isEarlier)
+    {
+        if (_componentKeys is null)
+        {
+            int at = other.LastValueGroup < 0 ? -1 : from.IndexOf(other.LastValueGroup);
+            int last = at < 0 ? -1 : map[at];
+            if (isEarlier)
+            {
+                // A value this table did not meet comes before every one it did, and took the last number.
+                Front = last >= _takenFrom ? last : -1;
+                LastValueGroup = LastValueGroup < 0 ? last : LastValueGroup;
+                return;
+            }
+
+            LastValueGroup = last < 0 ? LastValueGroup : last;
+            return;
+        }
+
+        // The values of the component the groups hold, and no other: those of the groups a stream gave are not to come again.
+        GroupKeys components = other._componentKeys!;
+        Scratch.Grow(ref _followComponents, components.Count);
+        Span<int> taken = _followComponents.AsSpan(0, components.Count);
+        if (from.Length == other.Keys!.Count)
+        {
+            components.MergeInto(_componentKeys, Numbers.Upto(taken.Length), taken);
+        }
+        else
+        {
+            taken.Fill(-1);
+            foreach (int group in from)
+            {
+                taken[other._componentOf[group]] = 0;
+            }
+
+            for (int c = 0; c < taken.Length; c++)
+            {
+                if (taken[c] == 0)
+                {
+                    components.MergeInto(_componentKeys, [c], taken.Slice(c, 1));
+                }
+            }
+        }
+
+        Scratch.GrowKeeping(ref _componentOf, Keys!.Count);
+        for (int i = 0; i < from.Length; i++)
+        {
+            if (map[i] >= _takenFrom)
+            {
+                _componentOf[map[i]] = taken[other._componentOf[from[i]]];
+            }
+        }
+
+        _componentsKnown = Keys.Count;
+        int met = other.LastValueGroup < 0 ? -1 : taken[other.LastValueGroup];
+        LastValueGroup = met < 0 ? LastValueGroup : met;
     }
 
     /// <summary>
@@ -1132,6 +1266,8 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     internal void Release()
     {
         ReturnTables();
+        _componentKeys?.Release();
+        _componentKeys = null;
         Keys = null;
         Slots = [];
         Records = null;
@@ -1161,8 +1297,8 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     }
 
     /// <summary>
-    /// The arrays of the lane's keys, records and slots back to the pool in the middle of the pass, its groups written to the
-    /// scratch or held by another, for the tables made after them: but for the settled slots, which every lane shares.
+    /// The arrays of the lane's keys, records and slots back to the pool in the middle of the pass, its groups in pages or
+    /// held by another, for the tables made after them: but for the settled slots, which every lane shares.
     /// </summary>
     /// <remarks>
     /// Their bytes alone given back, the arrays went to the collector: 32 group bys by texts under 1 GiB made 4 GiB of them
@@ -1170,6 +1306,8 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     /// </remarks>
     private void ReturnTables()
     {
+        Buffers.Blocks.Return(_closed);
+        _closed = default;
         Keys?.Release();
         Records?.Release();
         for (int i = 0; i < Slots.Length; i++)
@@ -1280,61 +1418,20 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     internal void Keep(ReadOnlySpan<int> groups) => Keep(groups, carry: false);
 
     /// <summary>
-    /// <see cref="Keep(ReadOnlySpan{int})"/> for a stream once it has delivered the groups it closed, the
-    /// indexes making room for as many groups as those brought (<see cref="GroupKeys.Carry"/>).
+    /// <see cref="Keep(ReadOnlySpan{int})"/>, the indexes making room for as many groups as those that go
+    /// (<see cref="GroupKeys.Carry"/>): as many come after them.
     /// </summary>
     internal void Carry(ReadOnlySpan<int> groups) => Keep(groups, carry: true);
+
     private void Keep(ReadOnlySpan<int> groups, bool carry)
     {
-        if (_componentKeys is not null)
-        {
-            // The values of the component the kept groups hold, kept too and numbered again.
-            Span<int> components = stackalloc int[2];
-            int count = 0;
-            foreach (int group in groups)
-            {
-                int component = _componentOf[group];
-                if (components[..count].IndexOf(component) < 0)
-                {
-                    if (count == components.Length)
-                    {
-                        throw new InvalidOperationException("A streaming group by keeps the groups of one value of its component and of its null.");
-                    }
-
-                    components[count++] = component;
-                }
-            }
-
-            components[..count].Sort();
-            if (carry)
-            {
-                _componentKeys.Carry(components[..count]);
-            }
-            else
-            {
-                _componentKeys.Keep(components[..count]);
-            }
-            for (int i = 0; i < groups.Length; i++)
-            {
-                _componentOf[i] = components[..count].IndexOf(_componentOf[groups[i]]);
-            }
-
-            _componentsKnown = groups.Length;
-            LastValueGroup = components[..count].IndexOf(LastValueGroup);
-        }
-        else
-        {
-            LastValueGroup = groups.IndexOf(LastValueGroup);
-        }
+        LastValueGroup = groups.IndexOf(LastValueGroup);
 
         // The first and the last group of a range are kept, all of them: their new numbers ascend as their old ones did.
         for (int i = 0; i < _edges.Count; i++)
         {
             _edges[i] = groups.BinarySearch(_edges[i]);
         }
-
-        // Of the one value a stream keeps and the null, neither comes before the other.
-        Front = -1;
 
         if (carry)
         {
@@ -1427,7 +1524,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     /// <summary>
     /// Whether a key numbered by value may number its span whole (<see cref="GroupKeys.NumberWhole"/>): a
     /// lane of a group by's pass, whose groups no one reads before its rows are folded but through
-    /// <see cref="DropUnmet"/>; never with a top, the core or a key that streams.
+    /// <see cref="DropUnmet"/>; never with a top or a key that streams.
     /// </summary>
     internal bool NumbersWhole { get; init; }
     // Whether the partition judged at its first batch whether its key numbers its span whole.
@@ -1469,7 +1566,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     /// and the rows alone: ten thousand identifiers spread over ten million values would take the states of ten million.
     /// </summary>
     /// <remarks>
-    /// Only where <see cref="GroupKeys.NumberWhole"/> could: the groups' states in their records, no top, core nor component. Every row
+    /// Only where <see cref="GroupKeys.NumberWhole"/> could: the groups' states in their records, no top nor component. Every row
     /// is to be folded, so that the values met by the first rows foretell those met by all. And only when the memory has room
     /// for the tables at their full length.
     /// </remarks>
@@ -1536,8 +1633,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
 
     /// <summary>
     /// The groups of a span numbered whole that no row met, dropped, keys and states: before anyone else
-    /// reads the partition's groups, at the end of its lane, or when it turns to the core or writes its
-    /// table to the scratch. Its key numbers values as they first come from then on.
+    /// reads the partition's groups, or lays them out in pages. Its key numbers values as they first come from then on.
     /// </summary>
     internal void DropUnmet()
     {
@@ -1572,7 +1668,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             _filters = new GroupSelection.GroupFilterRun?[query.Operators.Length];
         }
 
-        return _filters[at] ??= new GroupSelection.GroupFilterRun(query, filter, Work?.Own.Account ?? MemoryAccount.Kept);
+        return _filters[at] ??= new GroupSelection.GroupFilterRun(query, filter, MemoryAccount.Kept);
     }
 
     private void LetFiltersGo()
@@ -2357,116 +2453,11 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         return -1;
     }
 
-    // The groups kept open at the front of a range that a later one's meet (AbsorbOpen).
-    /// <summary>The group the last value of an earlier range became here, when it was new; -1 for none.</summary>
+    /// <summary>
+    /// The group the last value of an earlier table became here when it was new, which comes before the others though it took
+    /// the last number; -1 for none.
+    /// </summary>
     internal int Front { get; private set; } = -1;
-
-    /// <summary>
-    /// <see cref="AbsorbPast"/> on a sorted key of one column, whose groups go out in the order of their rows:
-    /// <paramref name="earlier"/> holds the last value met and the null alone. A value this partition did not meet comes
-    /// before every one it did, and takes the last number: <see cref="Front"/> tells it.
-    /// </summary>
-    internal void AbsorbOpen(AggregationPartition earlier, ref int[]? numbers)
-    {
-        int before = Keys!.Count;
-        int[] map = MergeFrom(earlier, ref numbers, apart: null);
-        if (earlier.LastValueGroup is >= 0 and int open)
-        {
-            Front = map[open] >= before ? map[open] : -1;
-            LastValueGroup = LastValueGroup < 0 ? map[open] : LastValueGroup;
-        }
-    }
-
-    /// <summary>
-    /// Folds in the partition of the range of rows after this one's, as its batches would have been
-    /// folded: its groups mapped onto this one's by key, the new ones numbered after, in the order
-    /// they were met; the streaming component of each, and the last value met, carried over.
-    /// </summary>
-    /// <param name="next">The partition of the next range.</param>
-    /// <param name="numbers">The numbers of the groups of a partition past those every thread shares (<see cref="Numbers"/>), the caller's.</param>
-    internal void Follow(AggregationPartition next, ref int[]? numbers)
-    {
-        int before = Keys!.Count;
-        Scratch.Grow(ref _followMap, next.Keys!.Count);
-        Span<int> map = _followMap.AsSpan(0, next.Keys.Count);
-        ReadOnlySpan<int> all = Numbers.Upto(map.Length, ref numbers);
-        next.Keys.MergeInto(Keys, all, map);
-        for (int i = 0; i < Slots.Length; i++)
-        {
-            Slots[i].EnsureGroups(Keys.Count);
-            if (_inputs[i] != Settled)
-            {
-                Slots[i].MergeFrom(next.Slots[i], all, map);
-            }
-        }
-
-        if (_componentKeys is null)
-        {
-            LastValueGroup = next.LastValueGroup >= 0 ? map[next.LastValueGroup] : LastValueGroup;
-            return;
-        }
-
-        // The values of the streaming component the new groups hold, in this partition's numbers.
-        Scratch.Grow(ref _followComponents, next._componentKeys!.Count);
-        Span<int> components = _followComponents.AsSpan(0, next._componentKeys.Count);
-        next._componentKeys.MergeInto(_componentKeys, Numbers.Upto(components.Length, ref numbers), components);
-        Scratch.GrowKeeping(ref _componentOf, Keys.Count);
-        for (int g = 0; g < map.Length; g++)
-        {
-            if (map[g] >= before)
-            {
-                _componentOf[map[g]] = components[next._componentOf[g]];
-            }
-        }
-
-        LastValueGroup = next.LastValueGroup >= 0 ? components[next.LastValueGroup] : LastValueGroup;
-    }
-
-    /// <summary>Folds another partition into this one, its groups mapped onto this one's by key.</summary>
-    /// <param name="other">The partition folded in.</param>
-    /// <param name="numbers">The numbers of the groups of a partition past those every thread shares (<see cref="Numbers"/>), the caller's.</param>
-    /// <param name="apart">The slots left to merge apart, by parts of their pairs (<see cref="IPairedSlot"/>); null for none.</param>
-    /// <returns>The map of the other's groups onto this one's.</returns>
-    internal int[] MergeFrom(AggregationPartition other, ref int[]? numbers, bool[]? apart) =>
-        MergeFrom(other, ref numbers, apart, kept: true)!;
-
-    /// <summary>
-    /// <see cref="MergeFrom(AggregationPartition, ref int[], bool[])"/> for a caller that keeps no map: the
-    /// map rented from the pool and given back, where every lane merged in series made one.
-    /// </summary>
-    internal void MergeFrom(AggregationPartition other, ref int[]? numbers) => MergeFrom(other, ref numbers, apart: null, kept: false);
-    private int[]? MergeFrom(AggregationPartition other, ref int[]? numbers, bool[]? apart, bool kept)
-    {
-        // The map the caller keeps is its own; one it does not, a block of the pool.
-        int count = Keys is null ? 1 : other.Keys!.Count;
-        int[]? owned = kept ? new int[count] : null;
-        Block<int> rented = owned is null ? Buffers.Blocks.Rent<int>(count) : default;
-        Span<int> map = owned is not null ? owned : rented.AsSpan();
-        if (Keys is null)
-        {
-            map[0] = 0;
-        }
-        else
-        {
-            other.Keys!.MergeInto(Keys, Numbers.Upto(count, ref numbers), map);
-            foreach (AggregateSlot slot in Slots)
-            {
-                slot.EnsureGroups(Keys.Count);
-            }
-        }
-
-        ReadOnlySpan<int> all = Numbers.Upto(count, ref numbers);
-        for (int i = 0; i < Slots.Length; i++)
-        {
-            if (_inputs[i] != Settled && (apart is null || !apart[i]))
-            {
-                Slots[i].MergeFrom(other.Slots[i], all, map);
-            }
-        }
-
-        Buffers.Blocks.Return(rented);
-        return owned;
-    }
 
     /// <summary>The input of an aggregate settled before the scan, which is never stepped.</summary>
     internal const int Settled = -2;

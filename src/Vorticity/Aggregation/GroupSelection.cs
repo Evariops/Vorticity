@@ -70,39 +70,41 @@ internal static class GroupSelection
     /// <param name="query">The query, whose operators and window apply.</param>
     /// <param name="outcome">The groups and their states, and the room they are read in.</param>
     /// <param name="spec">The query's scan, which the chosen rows are read from.</param>
-    /// <param name="windowed">
-    /// Whether the result's window falls on these groups: not on a part of a result, whose reader cuts the window over every
-    /// part.
+    /// <param name="windows">
+    /// What the windows have left, which these groups are counted in; null when the result's window does not fall on them, a
+    /// part of a result, whose reader cuts it over every part.
     /// </param>
     /// <param name="until">The operators applied, the first ones: those before the order alone, on a part of a result sorted whole.</param>
     /// <param name="cancellationToken">Cancels the operators and the reads.</param>
     /// <exception cref="VortexMemoryException">The memory will never have room for what an operator reads beside the groups.</exception>
     internal static async ValueTask<(Block<int> Groups, int Count)> ApplyAsync(
-        AggregationQuery query, AggregationOutcome outcome, ScanSpec spec, bool windowed, int until, CancellationToken cancellationToken)
+        AggregationQuery query, AggregationOutcome outcome, ScanSpec spec, WindowsLeft? windows, int until, CancellationToken cancellationToken)
     {
         int degree = query.Session.DegreeOf(spec.Options.DegreeOfParallelism);
         (Block<int> groups, int count) = (outcome.Order, outcome.Count);
         int done = 0;
+        bool isWindowed = windows is not null;
+        windows ??= new WindowsLeft(query);
 
         // The growths settled for the groups the first operator that reads one is given, or else for those delivered.
         bool growing = query.Plan.Ordered;
         int grower = growing ? Math.Min(query.GrowthReader, until) : until;
         if (growing && grower < until)
         {
-            (groups, count) = await OperatorsAsync(query, outcome, 0, grower, groups, count, degree, cancellationToken).ConfigureAwait(false);
+            (groups, count) = await OperatorsAsync(query, outcome, windows, 0, grower, groups, count, degree, cancellationToken).ConfigureAwait(false);
             await SettleAsync(query, outcome, spec, new BlockSlice<int>(groups, 0, count), cancellationToken).ConfigureAwait(false);
             done = grower;
         }
 
         int reader = query.Plan.Chosen.Length > 0 ? Math.Clamp(query.ChosenReader, done, until) : until;
-        (groups, count) = await OperatorsAsync(query, outcome, done, reader, groups, count, degree, cancellationToken).ConfigureAwait(false);
+        (groups, count) = await OperatorsAsync(query, outcome, windows, done, reader, groups, count, degree, cancellationToken).ConfigureAwait(false);
         if (growing && grower == until)
         {
             // Only the groups of the window are settled, unless an operator left still reads the chosen rows of every group,
             // or the window falls on every part's groups together.
-            bool all = reader < until || !windowed;
-            int first = all ? 0 : (int)Math.Min(query.Skip, count);
-            int last = all ? count : (int)Math.Min(count, Saturated(query.Skip, query.Take));
+            bool all = reader < until || !isWindowed;
+            int first = all ? 0 : (int)Math.Min(windows.SkipAt(query.Operators.Length), count);
+            int last = all ? count : (int)Math.Min(count, windows.ReachAt(query.Operators.Length));
             await SettleAsync(query, outcome, spec, new BlockSlice<int>(groups, first, last - first), cancellationToken).ConfigureAwait(false);
         }
 
@@ -121,7 +123,7 @@ internal static class GroupSelection
             },
             cancellationToken).ConfigureAwait(false);
         outcome.ChosenRead = true;
-        return await OperatorsAsync(query, outcome, reader, until, groups, count, degree, cancellationToken).ConfigureAwait(false);
+        return await OperatorsAsync(query, outcome, windows, reader, until, groups, count, degree, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Settles the growths of <paramref name="groups"/>, whose rows may be read again.</summary>
@@ -133,7 +135,7 @@ internal static class GroupSelection
     /// left. What an operator leaves lies in a block the outcome holds.
     /// </summary>
     private static async ValueTask<(Block<int> Groups, int Count)> OperatorsAsync(
-        AggregationQuery query, AggregationOutcome outcome, int start, int end, Block<int> groups, int count, int degree, CancellationToken cancellationToken)
+        AggregationQuery query, AggregationOutcome outcome, WindowsLeft windows, int start, int end, Block<int> groups, int count, int degree, CancellationToken cancellationToken)
     {
         GroupOperator[] operators = query.Operators;
         for (int o = start; o < end; o++)
@@ -147,23 +149,22 @@ internal static class GroupSelection
                         .DoAsync(() => Filter(query, outcome, filter, given, all, cancellationToken), cancellationToken).ConfigureAwait(false);
                     outcome.HoldOperated(groups);
                     break;
+                case GroupOrder order when windows.InKeyOrder && order.Keys.Length == 1 && !order.Keys[0].Descending:
+                    break;
                 case GroupOrder order:
                 {
                     // An order followed by a window ranks only the groups the window can keep.
-                    long keep = o + 1 < operators.Length
-                        ? operators[o + 1] is GroupWindow window ? Saturated(window.Skip, window.Take) : long.MaxValue
-                        : Saturated(query.Skip, query.Take);
+                    long keep = windows.ReachAt(o + 1);
                     (groups, count) = await RankAsync(query, outcome, order, given, all, keep, degree, cancellationToken).ConfigureAwait(false);
                     outcome.HoldOperated(groups);
                     break;
                 }
 
-                case GroupWindow window:
+                case GroupWindow:
                 {
-                    int from = (int)Math.Min(window.Skip, all);
-                    int kept = (int)Math.Min(all - from, window.Take);
-                    groups = await outcome.Room!.DoAsync(() => Copied(outcome.Account, given.AsSpan(from, kept)), cancellationToken).ConfigureAwait(false);
-                    count = kept;
+                    (int from, int to) = windows.Cut(o, all);
+                    groups = await outcome.Room!.DoAsync(() => Copied(outcome.Account, given.AsSpan(from, to - from)), cancellationToken).ConfigureAwait(false);
+                    count = to - from;
                     outcome.HoldOperated(groups);
                     break;
                 }
@@ -211,8 +212,6 @@ internal static class GroupSelection
         groups.CopyTo(copied);
         return copied;
     }
-
-    private static long Saturated(long skip, long take) => take == long.MaxValue || skip > long.MaxValue - take ? long.MaxValue : skip + take;
 
     /// <summary>
     /// The groups a chunk of a top-k ranks at least: fewer, its task costs more than it shares. The plan's

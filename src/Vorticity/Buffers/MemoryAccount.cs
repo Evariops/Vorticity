@@ -37,6 +37,12 @@ internal abstract class MemoryAccount
     /// <summary>Takes <paramref name="bytes"/>; false, and nothing taken, when the account refuses them.</summary>
     internal abstract bool TryTake(long bytes);
 
+    /// <summary>
+    /// <see cref="TryTake"/> for what its lane can do without, a sort's keys that a comparison would replace: a refusal leaves
+    /// nothing to wait for behind it.
+    /// </summary>
+    internal virtual bool TrySpare(long bytes) => TryTake(bytes);
+
     /// <summary>Gives back <paramref name="bytes"/> taken; nothing once the account has given back everything at its end.</summary>
     internal abstract void Give(long bytes);
 

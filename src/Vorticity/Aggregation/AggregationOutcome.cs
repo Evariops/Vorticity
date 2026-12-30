@@ -85,6 +85,15 @@ internal sealed class AggregationOutcome
         return new AggregationOutcome(plan, slots, keys, order, count) { Room = room, _lent = order };
     }
 
+    /// <summary><paramref name="groups"/> of a table, in that order: those a stream closed.</summary>
+    /// <exception cref="VortexMemoryException">The room has no place for them now (<see cref="Paging.Room.DoAsync"/>).</exception>
+    internal static AggregationOutcome Of(AggregationPlan plan, AggregateSlot[] slots, GroupKeys? keys, Room? room, ReadOnlySpan<int> groups)
+    {
+        Block<int> order = Blocks.Rent<int>(room?.Account ?? MemoryAccount.Kept, Math.Max(1, groups.Length));
+        groups.CopyTo(order);
+        return new AggregationOutcome(plan, slots, keys, order, groups.Length) { Room = room, _lent = order };
+    }
+
     /// <summary>
     /// Holds <paramref name="groups"/>, the groups an operator on groups left in a block of the pool; the block the operator
     /// before it left, which it read, goes back now.

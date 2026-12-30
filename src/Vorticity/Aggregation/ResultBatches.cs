@@ -25,7 +25,7 @@ internal abstract class ResultBatches : IAsyncEnumerator<RecordBatch>
     public RecordBatch Current => _given ?? throw new InvalidOperationException("The stream has no current batch.");
 
     /// <summary>The work the batches come from; null before it begins, and once it ended.</summary>
-    private protected abstract Work? Work { get; }
+    internal abstract Work? Work { get; }
 
     /// <summary>The batch <see cref="BuildAsync"/> just built.</summary>
     internal abstract RecordBatch Built { get; }

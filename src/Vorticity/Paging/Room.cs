@@ -177,7 +177,7 @@ internal sealed class Room : MemoryHolder, IDisposable
         return true;
     }
 
-    private bool TryTake(long bytes)
+    private bool TryTake(long bytes, bool spare)
     {
         long more;
         lock (_gate)
@@ -201,7 +201,7 @@ internal sealed class Room : MemoryHolder, IDisposable
                 return true;
             }
 
-            Atomic.Write(ref _need, Math.Max(_need, _out + bytes));
+            Atomic.Write(ref _need, spare ? _need : Math.Max(_need, _out + bytes));
             return false;
         }
     }
@@ -257,7 +257,9 @@ internal sealed class Room : MemoryHolder, IDisposable
     /// <summary>What the lane's blocks are charged to.</summary>
     private sealed class RoomAccount(Room room) : MemoryAccount
     {
-        internal override bool TryTake(long bytes) => room.TryTake(bytes);
+        internal override bool TryTake(long bytes) => room.TryTake(bytes, spare: false);
+
+        internal override bool TrySpare(long bytes) => room.TryTake(bytes, spare: true);
 
         internal override void Give(long bytes) => room.Give(bytes);
 
