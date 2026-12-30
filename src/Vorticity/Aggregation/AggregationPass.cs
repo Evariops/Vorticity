@@ -278,7 +278,7 @@ internal sealed class AggregationPass : IDisposable
             most = Math.Max(most, table.Present);
         }
 
-        return _tables.Length == 1 || (groups <= FewGroups && bytes - most <= Math.Min(_work.Limit / 4, FewBytes));
+        return _tables.Length == 1 || (groups <= FewGroups && bytes - most <= Math.Min(_work.Sure / 2, FewBytes));
     }
 
     private ResultParts Packed(AggregationPartition kind, PartBuilder builder, CancellationToken cancellationToken)

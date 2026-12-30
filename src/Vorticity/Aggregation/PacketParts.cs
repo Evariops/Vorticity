@@ -39,7 +39,7 @@ internal sealed class AnswerParts(AggregationOutcome answer, PartLane lane) : Re
 
         _given = true;
         (Block<int> groups, int from, int to) = await lane.ChooseAsync(answer, chosen: false, cancellationToken).ConfigureAwait(false);
-        return from < to ? await lane.BuildAsync(answer, groups, from, to, cancellationToken).ConfigureAwait(false) : null;
+        return from < to ? await lane.BuildAsync(answer, groups, from, to, cuts: true, cancellationToken).ConfigureAwait(false) : null;
     }
 
     internal override ValueTask StopAsync()

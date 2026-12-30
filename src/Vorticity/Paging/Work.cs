@@ -84,6 +84,21 @@ internal sealed class Work : IDisposable
     /// <summary>What a batch had better keep to, in bytes (<see cref="MemoryEngine.BatchFor"/>).</summary>
     internal long BatchBytes => Engine.BatchFor(this);
 
+    /// <summary>
+    /// The bytes the work is sure of now, whatever the others hold: those of all the works leave half the memory free. What
+    /// is kept from going to disk for a while keeps to it, so that no two works wait for one another.
+    /// </summary>
+    internal long Sure
+    {
+        get
+        {
+            lock (Engine.Gate)
+            {
+                return MemoryEngine.Guarantee(this);
+            }
+        }
+    }
+
     /// <summary><paramref name="bytes"/>, rounded up to whole pages.</summary>
     internal long InPages(long bytes) => (bytes + PageBytes - 1) & -(long)PageBytes;
 

@@ -452,8 +452,8 @@ internal sealed class MemoryEngine
         }
     }
 
-    /// <summary>What each work is sure of: an equal part of half the ceiling, those whose caller reads a batch aside; the least of its ceilings'.</summary>
-    private static long Guarantee(Work work)
+    /// <summary>What each work is sure of: an equal part of half the ceiling, those whose caller reads a batch aside; the least of its ceilings'. Under the lock.</summary>
+    internal static long Guarantee(Work work)
     {
         long least = long.MaxValue;
         for (MemoryCeiling? ceiling = work.Ceiling; ceiling is not null; ceiling = ceiling.Parent)
@@ -735,11 +735,37 @@ internal sealed class MemoryEngine
                 }
             }
 
-            if (verdict != Verdict.Answered)
+            if (verdict != Verdict.Answered && !TryRelease())
             {
                 return;
             }
         }
+    }
+
+    /// <summary>
+    /// Nobody could be served this pass. When a waiter found that nothing will ever give it room, all there is being kept by
+    /// lanes that wait as well, one is told so, and gives up what it keeps or does with less: one that has something to give
+    /// up first (<see cref="MemoryHolder.Yields"/>), then the youngest work's. Whether there was one.
+    /// </summary>
+    private bool TryRelease()
+    {
+        Waiter? told = null;
+        foreach (Waiter waiter in CollectionsMarshal.AsSpan(_line))
+        {
+            if (waiter.StuckPass == _pass && (told is null
+                || (waiter.Holder.Yields, waiter.Holder.Work.Age, waiter.Arrival).CompareTo((told.Holder.Yields, told.Holder.Work.Age, told.Arrival)) > 0))
+            {
+                told = waiter;
+            }
+        }
+
+        if (told is null)
+        {
+            return false;
+        }
+
+        Reply(told, new Answer(AnswerKind.TooMuch));
+        return true;
     }
 
     /// <summary>
@@ -858,9 +884,10 @@ internal sealed class MemoryEngine
 
     /// <summary>
     /// Whether a room under <paramref name="ceiling"/>, other than <paramref name="asker"/>, will give back what it holds
-    /// without this one's help: its lane goes on, it does not wait, and no caller reads what it gave.
+    /// without this one's help: its lane goes on, it does not wait, and no caller reads what it gave. Or whether a state kept
+    /// in memory will go, its reader going on (<see cref="Workspace.PinFor"/>).
     /// </summary>
-    private bool GivesBack(MemoryCeiling ceiling, Room asker)
+    private bool GivesBack(MemoryCeiling ceiling, MemoryHolder asker)
     {
         foreach (Work work in CollectionsMarshal.AsSpan(_works))
         {
@@ -872,6 +899,14 @@ internal sealed class MemoryEngine
             foreach (Room room in CollectionsMarshal.AsSpan(work.Rooms))
             {
                 if (room != asker && room.Held > 0 && !room.IsKept && !Waits(room))
+                {
+                    return true;
+                }
+            }
+
+            foreach (Workspace space in CollectionsMarshal.AsSpan(work.Spaces))
+            {
+                if (space.PinnedFor is { } reader && reader != asker && !reader.Ended && !Waits(reader))
                 {
                     return true;
                 }
@@ -983,8 +1018,8 @@ internal sealed class MemoryEngine
     /// <summary>
     /// Nothing gives enough to be worth it. While anything moves, a step, a write, a layout, its end may do. When nothing
     /// does, any state that holds more than its last layout left goes, whoever's it is; and if there is none, whoever comes
-    /// after is served with what is free: it moves then, and gives back. A room nobody can make room for is told so: what it
-    /// asks for must be cut.
+    /// after is served with what is free: it moves then, and gives back. If nobody can be, one of them is told
+    /// (<see cref="TryRelease"/>).
     /// </summary>
     private Verdict TryLastResort(Waiter waiter, MemoryCeiling under)
     {
@@ -1022,9 +1057,12 @@ internal sealed class MemoryEngine
             return Verdict.Answered;
         }
 
-        return waiter.Holder is Room room && !GivesBack(under, room) && !OthersGoOn(under, room.Work)
-            ? Tell(waiter, new Answer(AnswerKind.TooMuch))
-            : Verdict.Passed;
+        if (!waiter.Gives && !GivesBack(under, waiter.Holder) && !OthersGoOn(under, waiter.Holder.Work))
+        {
+            waiter.StuckPass = _pass;
+        }
+
+        return Verdict.Passed;
     }
 
     /// <summary>Whether another work under <paramref name="ceiling"/> holds memory and gets on without any: it will give it back.</summary>
@@ -1156,6 +1194,9 @@ internal sealed class MemoryEngine
 
         /// <summary>The last pass over the line that saw it.</summary>
         internal long Pass { get; set; }
+
+        /// <summary>The last pass that found nothing would ever give it room, as things are.</summary>
+        internal long StuckPass { get; set; }
 
         /// <summary>The ceiling it lacks room under, until it has it: nobody takes what is free there meanwhile.</summary>
         internal MemoryCeiling? Under { get; private set; }

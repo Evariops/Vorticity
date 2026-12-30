@@ -406,9 +406,9 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
 
     /// <summary>
     /// The table stays in memory, read outside any step, until <see cref="Unpin"/>: its groups alone, those of a span no row met
-    /// dropped.
+    /// dropped. By <paramref name="reader"/>, its lane's room or the state it goes to, that lane waits for memory meanwhile.
     /// </summary>
-    internal async ValueTask PinAsync(CancellationToken cancellationToken)
+    internal async ValueTask PinAsync(CancellationToken cancellationToken, MemoryHolder? reader = null)
     {
         if (_space is null)
         {
@@ -423,6 +423,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
                 Begin();
                 DropUnmet();
                 _space.IsPinned = true;
+                _space.PinnedFor = reader;
                 return;
             }
             catch (NoRoomException)
@@ -563,6 +564,11 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     /// <param name="cancellationToken">Cancels the waits for memory.</param>
     internal async ValueTask TakeInAsync(AggregationPartition other, BlockSlice<int>? groups, bool isEarlier, CancellationToken cancellationToken)
     {
+        if (other._space is { } read)
+        {
+            read.PinnedFor = _space;
+        }
+
         while (true)
         {
             using Step step = await _space!.StepAsync(cancellationToken);

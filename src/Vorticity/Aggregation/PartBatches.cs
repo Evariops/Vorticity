@@ -106,7 +106,11 @@ internal sealed class PartLane : IDisposable
         _whole = whole;
         _rows = whole ? null : builder.Rows();
         _room = work.OpenRoom();
+        _room.Yields = true;
     }
+
+    /// <summary>What the lane waits for memory by.</summary>
+    internal Room Room => _room;
 
     /// <summary>The groups of <paramref name="table"/>, pinned, for the lane to read.</summary>
     /// <exception cref="VortexMemoryException">The memory will never have room for their order beside the table.</exception>
@@ -152,16 +156,17 @@ internal sealed class PartLane : IDisposable
 
     /// <summary>
     /// The next batch of <paramref name="groups"/>, from <paramref name="from"/>, <paramref name="to"/> at most: as many as a
-    /// batch takes, or as there is room for.
+    /// batch takes, or, when it <paramref name="cuts"/>, as there is room for.
     /// </summary>
-    internal async ValueTask<PartSlate> BuildAsync(AggregationOutcome outcome, Block<int> groups, int from, int to, CancellationToken cancellationToken)
+    /// <exception cref="VortexMemoryException">The memory will never have room for the batch beside the table; for one group when it cuts.</exception>
+    internal async ValueTask<PartSlate> BuildAsync(AggregationOutcome outcome, Block<int> groups, int from, int to, bool cuts, CancellationToken cancellationToken)
     {
         // The rows the result reads of the chosen ones, unless they are read once every part is in the order of their places.
         if (_builder.Query.Plan.Chosen.Length > 0 && _rows is not { Late: true } && !outcome.ChosenRead)
         {
             if (from >= _fetched)
             {
-                _fetched = from + await FetchAsync(outcome, new BlockSlice<int>(groups, from, to - from), cancellationToken).ConfigureAwait(false);
+                _fetched = from + await FetchAsync(outcome, new BlockSlice<int>(groups, from, to - from), cuts, cancellationToken).ConfigureAwait(false);
             }
 
             to = _fetched;
@@ -173,7 +178,7 @@ internal sealed class PartLane : IDisposable
             cancellationToken.ThrowIfCancellationRequested();
             if (!await _room.FitAsync(cancellationToken).ConfigureAwait(false))
             {
-                rows = Fewer(rows);
+                rows = Fewer(rows, cuts);
                 continue;
             }
 
@@ -199,7 +204,7 @@ internal sealed class PartLane : IDisposable
     }
 
     /// <summary>Reads the chosen rows of the first of <paramref name="groups"/>, as many as there is room for: how many.</summary>
-    private async ValueTask<int> FetchAsync(AggregationOutcome outcome, BlockSlice<int> groups, CancellationToken cancellationToken)
+    private async ValueTask<int> FetchAsync(AggregationOutcome outcome, BlockSlice<int> groups, bool cuts, CancellationToken cancellationToken)
     {
         AggregationHost host = _builder.Query.Host;
         int rows = groups.Length;
@@ -209,7 +214,7 @@ internal sealed class PartLane : IDisposable
             outcome.LetChosen();
             if (!await _room.FitAsync(cancellationToken).ConfigureAwait(false))
             {
-                rows = Fewer(rows);
+                rows = Fewer(rows, cuts);
                 continue;
             }
 
@@ -225,10 +230,10 @@ internal sealed class PartLane : IDisposable
         }
     }
 
-    /// <summary>Half of the <paramref name="rows"/> the memory will never have room for.</summary>
-    private int Fewer(int rows)
+    /// <summary>Half of the <paramref name="rows"/> the memory will never have room for, when they can be cut.</summary>
+    private int Fewer(int rows, bool cuts)
     {
-        if (rows == 1)
+        if (rows == 1 || !cuts)
         {
             throw _room.TooMuch();
         }

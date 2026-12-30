@@ -20,6 +20,12 @@ internal abstract class MemoryHolder
     /// </summary>
     internal long Wanted { get; set; }
 
+    /// <summary>
+    /// Whether its lane keeps something it can let go of when it is told that the memory will not have what it asks for: a
+    /// state it reads, which it then lays out. It is told before those that could only do with less.
+    /// </summary>
+    internal bool Yields { get; set; }
+
     /// <summary>Whether it gave everything back. Under the engine's lock.</summary>
     internal bool Ended { get; set; }
 

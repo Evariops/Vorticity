@@ -143,8 +143,18 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     internal bool IsPinned
     {
         get => Volatile.Read(ref _pinned);
-        set => Volatile.Write(ref _pinned, value);
+        set
+        {
+            PinnedFor = null;
+            Volatile.Write(ref _pinned, value);
+        }
     }
+
+    /// <summary>
+    /// What the lane that reads the state pinned waits for memory by, its room or the state it merges into: while that does
+    /// not wait, the lane goes on, and will let the state go. Null when nothing tells.
+    /// </summary>
+    internal MemoryHolder? PinnedFor { get; set; }
 
     /// <summary>
     /// The lane is done with its state: lays it out in pages, as the engine would for want of room. The pages stay in memory

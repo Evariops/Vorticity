@@ -43,7 +43,7 @@ internal sealed class TableRows : IAsyncDisposable
     internal async ValueTask<bool> TryChooseAsync(CancellationToken cancellationToken)
     {
         // Some of its groups went before any was read: the rest follows them, and its packets are read instead.
-        await _table.PinAsync(cancellationToken).ConfigureAwait(false);
+        await _table.PinAsync(cancellationToken, _lane.Room).ConfigureAwait(false);
         if (_aside is null && _table.HasAside)
         {
             _table.Unpin();
@@ -119,14 +119,20 @@ internal sealed class TableRows : IAsyncDisposable
 
             try
             {
-                PartSlate slate = await _lane.BuildAsync(_outcome, _groups, _given, _count, cancellationToken).ConfigureAwait(false);
+                PartSlate slate = await _lane.BuildAsync(_outcome, _groups, _given, _count, cuts: !_table.CanLayOut, cancellationToken).ConfigureAwait(false);
                 _given += slate.Rows;
                 return slate;
+            }
+            catch (VortexMemoryException) when (_table.CanLayOut)
+            {
+                // Nothing but the table can make the room: what is left of it goes, and comes back a chunk at a time.
             }
             finally
             {
                 _table.Unpin(_groups, _given, _count);
             }
+
+            await _table.EmptyAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -145,7 +151,7 @@ internal sealed class TableRows : IAsyncDisposable
     /// <summary>The table stays from here on; false when it went meanwhile, its groups to come back a chunk at a time.</summary>
     private async ValueTask<bool> PinAsync(CancellationToken cancellationToken)
     {
-        await _table.PinAsync(cancellationToken).ConfigureAwait(false);
+        await _table.PinAsync(cancellationToken, _lane.Room).ConfigureAwait(false);
         if (_table.TakeAside() is not { } aside)
         {
             return true;

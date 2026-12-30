@@ -452,7 +452,7 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
         RowPager pager = new RowPager();
         Spool pages = _work.NewSpool();
         StructStore shape = NewStore(_dtype, MemoryAccount.Kept);
-        using Workspace writing = _work.Open(Passing.Instance);
+        using Workspace writing = _work.Open(PassingState.Instance);
         Merge merge = new Merge(this, runs, isWhole: true, cancellationToken);
         await using (merge.ConfigureAwait(false))
         {
@@ -507,14 +507,6 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
 
     /// <summary>Rows in order, in pages, and the bytes of their longest chunk.</summary>
     private readonly record struct Run(Spool Pages, int Longest);
-
-    /// <summary>A state that keeps nothing from one step to the next.</summary>
-    private sealed class Passing : ISpillable
-    {
-        internal static readonly Passing Instance = new Passing();
-
-        bool ISpillable.ToPages(in Step step) => true;
-    }
 
     /// <summary>
     /// The rows in order: those of the store where they lie for as long as they stay there, then those of the runs, once there

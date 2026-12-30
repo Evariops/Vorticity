@@ -27,3 +27,13 @@ internal interface ISpillable
     /// </remarks>
     bool ToPages(in Step step);
 }
+
+/// <summary>The state of a workspace that keeps nothing worth laying out from one step to the next: a page being filled at most.</summary>
+internal sealed class PassingState : ISpillable
+{
+    /// <summary>The one there is.</summary>
+    internal static PassingState Instance { get; } = new PassingState();
+
+    /// <inheritdoc/>
+    bool ISpillable.ToPages(in Step step) => true;
+}
