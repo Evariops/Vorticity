@@ -36,6 +36,24 @@ internal sealed partial record MachineMemory(long Total, long Available)
             : null;
     }
 
+    /// <summary>The bytes the process holds of its own, as Linux tells them; null on another system.</summary>
+    internal static long? ReadOwn() =>
+        OperatingSystem.IsLinux() && ReadText("/proc/self/statm") is { } text ? ParseOwn(text, Environment.SystemPageSize) : null;
+
+    /// <summary>
+    /// What <paramref name="text"/>, Linux's <c>/proc/self/statm</c>, tells of the process, in pages of <paramref name="page"/>
+    /// bytes: those it holds, its second count, less those of files and of memory it shares, its third. Null when a count lacks.
+    /// </summary>
+    internal static long? ParseOwn(string text, int page)
+    {
+        Span<Range> counts = stackalloc Range[4];
+        return text.AsSpan().Split(counts, ' ') >= 3
+            && long.TryParse(text.AsSpan()[counts[1]], NumberStyles.None, CultureInfo.InvariantCulture, out long resident)
+            && long.TryParse(text.AsSpan()[counts[2]], NumberStyles.None, CultureInfo.InvariantCulture, out long shared)
+            ? Math.Max(0, resident - shared) * page
+            : null;
+    }
+
     /// <summary>The memory <paramref name="text"/> tells, Linux's <c>/proc/meminfo</c>; null when a count lacks, as before Linux 3.14.</summary>
     internal static MachineMemory? Parse(string text)
     {

@@ -1,7 +1,7 @@
 // What the process reads of its machine's memory outside a container: what is left of it, whoever took the rest, lowers what
 // the library's work may hold, whether a limit is set or not.
 using System;
-using System.Runtime.InteropServices;
+using System.IO.MemoryMappedFiles;
 using Vorticity.Buffers;
 using Xunit;
 
@@ -24,6 +24,53 @@ public sealed class MachineMemoryTests
         Assert.Null(MachineMemory.Parse("MemTotal:       64914064 kB\nMemFree:        27143536 kB\n"));
         Assert.Null(MachineMemory.Parse("MemTotal:       none\nMemAvailable:   39447644 kB\n"));
         Assert.Null(MachineMemory.Parse(string.Empty));
+    }
+
+    /// <summary>What the process holds of its own: its pages, less those of files, from the counts Linux tells.</summary>
+    [Fact]
+    public void AProcesssOwnPagesAreCountedWithoutItsFiles()
+    {
+        Assert.Equal((1511L - 1322) * 4096, MachineMemory.ParseOwn("4139 1511 1322 2023 0 94 0\n", 4096));
+        Assert.Equal(0, MachineMemory.ParseOwn("4139 1322 1511 2023 0 94 0\n", 4096));
+        Assert.Null(MachineMemory.ParseOwn("4139 1511", 4096));
+        Assert.Null(MachineMemory.ParseOwn(string.Empty, 4096));
+    }
+
+    /// <summary>A heap in the machine's memory whole, one with blocks no one wrote to, and one past what the machine counts.</summary>
+    [Fact]
+    public void WhatIsUsedBesideTheHeapIsAllButWhatTheHeapHolds()
+    {
+        Assert.Equal(4 * Gib, QueryMemoryBudget.BesideHeap(used: 10 * Gib, committed: 6 * Gib, resident: 7 * Gib));
+        Assert.Equal(8 * Gib, QueryMemoryBudget.BesideHeap(used: 10 * Gib, committed: 6 * Gib, resident: 2 * Gib));
+        Assert.Equal(0, QueryMemoryBudget.BesideHeap(used: 1 * Gib, committed: 6 * Gib, resident: 2 * Gib));
+    }
+
+    /// <summary>
+    /// A block the heap committed and no one wrote to is no memory of the machine's: it hides nothing of what the others hold.
+    /// Tried several times, since another program may give some back between two readings.
+    /// </summary>
+    [Fact]
+    public void ABlockNoOneWroteToHidesNothingOfTheRest()
+    {
+        Assert.SkipWhen(MachineMemory.ReadOwn() is null, "The system does not tell a process's own pages apart.");
+        const int Untouched = 512 << 20;
+        const int Times = 20;
+        QueryMemoryBudget process = QueryMemoryBudget.Process;
+        long least = long.MaxValue;
+        for (int i = 0; i < Times && least > Untouched / 4; i++)
+        {
+            // What an earlier block left of its pages goes back to the system first.
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            process.ReadMemory();
+            long before = process.RestParts.Container;
+            byte[] block = GC.AllocateUninitializedArray<byte>(Untouched);
+            GC.Collect();
+            process.ReadMemory();
+            least = Math.Min(least, before - process.RestParts.Container);
+            GC.KeepAlive(block);
+        }
+
+        Assert.True(least <= Untouched / 4, $"{least >> 20} MiB fewer counted at the least beside {Untouched >> 20} MiB no one wrote to, {Times} times");
     }
 
     /// <summary>Of a machine of 64 GiB: no limit, one under what is left, one past it, and one past the machine.</summary>
@@ -52,9 +99,10 @@ public sealed class MachineMemoryTests
         Assert.SkipWhen(machine is null, "The system does not tell what its memory has left.");
         Assert.InRange(machine.Available, 1, machine.Total);
 
-        // What the pools keep is taken off what the machine uses: blocks no one wrote to, which it does not hold, had the
-        // count start below zero, where it reads none, and 256 MiB taken showed as 89.
+        // What the heap keeps committed and no one wrote to goes back first: no system tells what the process takes elsewhere
+        // from what its heap would write there.
         _ = HeldMemory.GiveBack(long.MaxValue);
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
 
         const int Taken = 256 << 20;
         const int Times = 20;
@@ -72,7 +120,12 @@ public sealed class MachineMemoryTests
         QueryMemoryBudget process = QueryMemoryBudget.Process;
         process.ReadMemory();
         long before = process.RestParts.Container;
-        byte* taken = (byte*)NativeMemory.Alloc((nuint)bytes);
+
+        // Shared, it is no more the process's own than another program's is.
+        using MemoryMappedFile shared = MemoryMappedFile.CreateNew(mapName: null, bytes);
+        using MemoryMappedViewAccessor view = shared.CreateViewAccessor();
+        byte* taken = null;
+        view.SafeMemoryMappedViewHandle.AcquirePointer(ref taken);
         try
         {
             // Written, and with what no system compresses, for its pages to be the machine's.
@@ -82,7 +135,7 @@ public sealed class MachineMemoryTests
         }
         finally
         {
-            NativeMemory.Free(taken);
+            view.SafeMemoryMappedViewHandle.ReleasePointer();
         }
     }
 }

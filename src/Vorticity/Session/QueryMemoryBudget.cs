@@ -1197,9 +1197,20 @@ public sealed class QueryMemoryBudget
         if (Volatile.Read(ref s_reading) is { } now)
         {
             _heap!.Observe();
-            Atomic.Write(ref _beside, Math.Max(0, now.WorkingSet - _heap.Committed));
+            Atomic.Write(ref _beside, BesideHeap(now.WorkingSet, _heap.Committed, VortexMemory.ResidentBytes()));
         }
     }
+
+    /// <summary>
+    /// What is used beside the process's heap of the <paramref name="used"/> bytes its container or its machine counts: all but
+    /// the heap's <paramref name="committed"/>, of which no more are the machine's than the <paramref name="resident"/> bytes
+    /// the process holds.
+    /// </summary>
+    /// <remarks>
+    /// Taken off whole, blocks committed that no one had written to yet hid as much of what the other programs held: of 256 MiB
+    /// one took, 88 were counted.
+    /// </remarks>
+    internal static long BesideHeap(long used, long committed, long resident) => Math.Max(0, used - Math.Min(committed, resident));
 
     /// <summary>The queries that hold memory under the budget now, those of its sessions; every query of the process, for the process's own.</summary>
     internal int ActiveQueries => Volatile.Read(ref _active);
