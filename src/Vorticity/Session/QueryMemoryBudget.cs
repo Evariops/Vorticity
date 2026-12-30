@@ -22,8 +22,8 @@ namespace Vorticity;
 /// its budget has left writes what it can to the scratch and waits for what the others give back, the
 /// first to begin first; once none of them goes on, it goes on by what the budget keeps aside of its
 /// ceiling for that, an eighth of a megabyte for each core and half of one more, a quarter of the
-/// ceiling at most. Only what no work can cut goes past the ceiling, one text larger than it, within
-/// the process's limit. What can do neither fails with a <see cref="VortexMemoryException"/>, everything
+/// ceiling at most, and nothing of its first megabyte. Only what no work can cut goes past the ceiling,
+/// one text larger than it, within the process's limit. What can do neither fails with a <see cref="VortexMemoryException"/>, everything
 /// it held given back.
 /// </para>
 /// <para>
@@ -163,13 +163,14 @@ public sealed class QueryMemoryBudget
     /// What a host's budget of <paramref name="ceilingBytes"/> keeps aside of them, granted to no work that asks: what the work
     /// that goes on takes without asking, to end a batch begun or to write its groups to the scratch (<see cref="Force"/>,
     /// <see cref="Count"/>). A page of 128 KiB for each core, whose lane has one batch begun, and 512 KiB for the scratch's; a
-    /// quarter of a small budget at most.
+    /// quarter of a small budget at most, and nothing of its first megabyte, which a question of a few groups lives on.
     /// </summary>
     /// <remarks>
     /// Taken past the ceiling, those pages had eight lanes under a budget of 4 MiB hold 4.6: a budget is what the process gives
     /// its questions, and what they hold stays within it.
     /// </remarks>
-    private static long AsideOf(long ceilingBytes) => Math.Min(ceilingBytes / 4, (512L << 10) + (Environment.ProcessorCount * (128L << 10)));
+    private static long AsideOf(long ceilingBytes) =>
+        Math.Clamp(ceilingBytes - (1L << 20), 0, Math.Min(Math.Max(0, ceilingBytes / 4), (512L << 10) + (Environment.ProcessorCount * (128L << 10))));
 
     /// <summary>
     /// A budget under <paramref name="process"/> rather than the process's own, or the process's own when

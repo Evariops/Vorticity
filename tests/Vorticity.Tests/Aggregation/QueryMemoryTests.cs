@@ -271,15 +271,15 @@ public sealed partial class QueryMemoryTests
     /// scratch, is kept aside of the ceiling, and what asks is told no before it.
     /// </summary>
     [Theory]
-    [InlineData(1)]
-    [InlineData(64)]
-    [InlineData(4096)]
-    public void ABudgetKeepsAsideWhatIsTakenWithoutAsking(int mebibytes)
+    [InlineData(1, 0)]
+    [InlineData(4, 1024)]
+    [InlineData(256, 8704)]
+    public void ABudgetKeepsAsideWhatIsTakenWithoutAsking(int mebibytes, int mostKibibytes)
     {
         QueryMemoryBudget budget = new QueryMemoryBudget((long)mebibytes << 20);
         long aside = budget.CeilingBytes - budget.GrantedBytes;
         Assert.Equal((long)mebibytes << 20, budget.CeilingBytes);
-        Assert.Equal(Math.Min(budget.CeilingBytes / 4, (512L << 10) + (Environment.ProcessorCount * (128L << 10))), aside);
+        Assert.Equal(Math.Min((long)mostKibibytes << 10, (512L << 10) + (Environment.ProcessorCount * (128L << 10))), aside);
         using QueryMemory memory = new QueryMemory(budget);
         Assert.Equal(budget.GrantedBytes, memory.Ceiling);
         Assert.False(memory.TryGrow(budget.GrantedBytes + 1));
