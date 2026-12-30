@@ -676,7 +676,10 @@ internal sealed class Workspace : MemoryHolder, IDisposable
         internal override void Give(long bytes) => space.Give(bytes);
 
         internal override VortexMemoryException Refused(long bytes) =>
-            new VortexMemoryException(string.Create(CultureInfo.InvariantCulture, $"A state of {space.Present:N0} bytes waits for room for {bytes:N0} more."));
+            new VortexMemoryException(string.Create(CultureInfo.InvariantCulture, $"A state of {space.Present:N0} bytes waits for room for {bytes:N0} more."))
+            {
+                Asked = bytes,
+            };
     }
 
     /// <summary>Where a block lies, and the turn that tells it from those before it at the same place.</summary>

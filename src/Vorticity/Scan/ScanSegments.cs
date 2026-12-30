@@ -480,6 +480,32 @@ internal sealed class ScanSegments : IDisposable
     }
 
     /// <summary>
+    /// Lets go of the segments batches past <paramref name="batch"/> read first, for want of room: whoever still asks for one
+    /// reads it again, and a batch that holds one keeps its own reference. False when none was held.
+    /// </summary>
+    internal bool Forget(long batch)
+    {
+        bool any = false;
+        using (Enter())
+        {
+            for (int i = 0; i < _count; i++)
+            {
+                ref Entry entry = ref Entries[i];
+                if (entry.Owner is { } owner && entry.Claimant > batch)
+                {
+                    owner.Release();
+                    entry.Owner = null;
+                    entry.View = default;
+                    entry.Dead = true;
+                    any = true;
+                }
+            }
+        }
+
+        return any;
+    }
+
+    /// <summary>
     /// Keeps entry <paramref name="i"/>, moving it down to <paramref name="kept"/> when entries before
     /// it were dropped; its chain is mended by <see cref="Truncate"/>, which follows every such loop.
     /// </summary>

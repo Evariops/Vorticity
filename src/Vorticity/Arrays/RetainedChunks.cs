@@ -473,6 +473,35 @@ internal class RetainedChunks : IDisposable
     }
 
     /// <summary>
+    /// Lets go of every chunk kept, for want of room, while no batch being built reads one: a batch that asks for one decodes
+    /// it again. False when none was kept.
+    /// </summary>
+    internal bool Forget()
+    {
+        bool any = false;
+        lock (Gate)
+        {
+            // A chunk lent to another goes once that one has.
+            for (bool more = true; more;)
+            {
+                more = false;
+                for (int i = _count - 1; i >= 0; i--)
+                {
+                    if (i < _count && _entries[i] is { NodeIndex: >= 0, Borrowers: 0 } entry)
+                    {
+                        RemoveAt(i);
+                        Evict(entry);
+                        any = true;
+                        more = true;
+                    }
+                }
+            }
+        }
+
+        return any;
+    }
+
+    /// <summary>
     /// Whether <paramref name="entry"/> is published, touched by no batch from the floor on, and
     /// viewed by no live entry: what makes it evictable.
     /// </summary>

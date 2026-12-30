@@ -6,6 +6,7 @@ using Vorticity.Compute;
 using Vorticity.Expressions;
 using Vorticity.Keys;
 using Vorticity.Layouts;
+using Vorticity.Paging;
 using Vorticity.Scanning;
 
 namespace Vorticity;
@@ -50,20 +51,14 @@ internal sealed record ScanSpec
     internal ScanOptions Options { get; init; } = ScanOptions.Default;
 
     /// <summary>
-    /// Whom the scan's blocks are counted for, its reads' and its batches': the question it serves, whose account the engine
-    /// sets with the question's memory; null for a scan that counts under an account of its own.
+    /// The question the scan serves, begun once where the question starts and carried down with the spec: the sources, tops,
+    /// sorts and unions below take their memory in it, so that a budget sees one work for one question, whatever its shape.
+    /// Null at the question's start.
     /// </summary>
-    internal Buffers.MemoryAccount? Account { get; init; }
+    internal Work? Work { get; init; }
 
-    /// <summary>
-    /// The memory of the question the scan serves, made once where the question starts and carried down with the spec: the
-    /// sources, tops, sorts and unions below reserve in it rather than make their own, so that a budget counts one query
-    /// for one question, whatever its shape. Null at the question's start.
-    /// </summary>
-    internal Aggregating.QueryMemory? Memory { get; init; }
-
-    /// <summary>This spec, of the question whose memory is <paramref name="memory"/>: its scans' blocks counted in its account.</summary>
-    internal ScanSpec Under(Aggregating.QueryMemory memory) => this with { Memory = memory, Account = memory.Account };
+    /// <summary>This spec, of the question <paramref name="work"/>.</summary>
+    internal ScanSpec Under(Work work) => this with { Work = work };
 
     /// <summary>
     /// The consumer that takes the scan's batches over past its next step, a writer of its rows; null for one done with each

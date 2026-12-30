@@ -159,18 +159,8 @@ public sealed class VortexMemoryException : VortexException
     }
 
     /// <summary>
-    /// The bytes a step of a compaction job lacked, when the refusal is of a block the step had not reserved under an
-    /// account that reserves (<see cref="Buffers.CountedAccount"/>): the step reserves them, waiting for the job to make
-    /// room, and runs again. 0 for any other refusal, which fails what asked.
-    /// </summary>
-    internal long ShortOfRoom { get; set; }
-
-    /// <summary>Whether the budget did not hold the first groups of an order, kept alone as the rows come: the question is asked again of every group, which go to the scratch.</summary>
-    internal bool OfTop { get; set; }
-
-    /// <summary>
-    /// The bytes a question asked and was not granted, for the piece of its work that asked them to wait for and start again
-    /// (<see cref="Vorticity.Aggregating.MemoryStep"/>); 0 for a refusal no wait would change, a scratch out of space.
+    /// The bytes of the block an account refused, for whoever asked for it to wait for, and make what it was doing again
+    /// (<see cref="Paging.Room"/>, <see cref="Paging.Workspace"/>); 0 for a failure no wait would change.
     /// </summary>
     internal long Asked { get; init; }
 }

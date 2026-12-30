@@ -39,10 +39,38 @@ internal sealed class Room : MemoryHolder, IDisposable
 
     /// <summary>A room of <paramref name="work"/> (<see cref="Work.OpenRoom"/>), empty.</summary>
     internal Room(Work work)
-        : base(work) => Account = new RoomAccount(this);
+        : base(work)
+    {
+        Account = new RoomAccount(this, isAhead: false);
+        Ahead = new RoomAccount(this, isAhead: true);
+    }
 
     /// <summary>What the lane's blocks are charged to.</summary>
     internal MemoryAccount Account { get; }
+
+    /// <summary>
+    /// What is made ready ahead of the lane's reader is charged to, on other lanes: refused, it stops, and its reader makes it
+    /// in its turn. Nobody waits for what it lacked.
+    /// </summary>
+    internal MemoryAccount Ahead { get; }
+
+    /// <summary>
+    /// Lets go of what was made ready ahead of the reader, who makes it again: called by whoever lacks the room, on any flow,
+    /// at any time. Null when there is never any.
+    /// </summary>
+    internal Action? LetAheadGo { get; set; }
+
+    /// <summary>Whether something was made ready ahead since it was last let go of.</summary>
+    internal bool HasAhead => LetAheadGo is not null && Volatile.Read(ref _hasAhead);
+
+    private bool _hasAhead;
+
+    /// <summary>Lets go of what was made ready ahead, for the engine.</summary>
+    internal void DropAhead()
+    {
+        Volatile.Write(ref _hasAhead, false);
+        LetAheadGo?.Invoke();
+    }
 
     /// <summary>The bytes the engine counts for it: its blocks out, and what is left for the next ones. Under the engine's lock.</summary>
     internal long Held { get; set; }
@@ -255,9 +283,17 @@ internal sealed class Room : MemoryHolder, IDisposable
     }
 
     /// <summary>What the lane's blocks are charged to.</summary>
-    private sealed class RoomAccount(Room room) : MemoryAccount
+    private sealed class RoomAccount(Room room, bool isAhead) : MemoryAccount
     {
-        internal override bool TryTake(long bytes) => room.TryTake(bytes, spare: false);
+        internal override bool TryTake(long bytes)
+        {
+            if (isAhead && !Volatile.Read(ref room._hasAhead))
+            {
+                Volatile.Write(ref room._hasAhead, true);
+            }
+
+            return room.TryTake(bytes, spare: isAhead);
+        }
 
         internal override bool TrySpare(long bytes) => room.TryTake(bytes, spare: true);
 
@@ -266,6 +302,9 @@ internal sealed class Room : MemoryHolder, IDisposable
         internal override VortexMemoryException Refused(long bytes) =>
             new VortexMemoryException(string.Create(
                 CultureInfo.InvariantCulture,
-                $"A block of {bytes:N0} bytes waits for room: the lane holds {room.Out:N0} already."));
+                $"A block of {bytes:N0} bytes waits for room: the lane holds {room.Out:N0} already."))
+            {
+                Asked = bytes,
+            };
     }
 }

@@ -306,6 +306,18 @@ internal sealed class MemoryEngine
 
                     break;
 
+                case AnswerKind.Drop:
+                    try
+                    {
+                        answer.Room!.DropAhead();
+                    }
+                    finally
+                    {
+                        Done(waiter);
+                    }
+
+                    break;
+
                 default:
                     throw new ObjectDisposedException(holder.GetType().FullName, "The work ended while a lane of it waited for memory.");
             }
@@ -653,7 +665,7 @@ internal sealed class MemoryEngine
     private void Reply(Waiter waiter, Answer answer)
     {
         _line.Remove(waiter);
-        bool isMoving = answer.Kind is AnswerKind.Write or AnswerKind.LayOut;
+        bool isMoving = answer.Kind is AnswerKind.Write or AnswerKind.LayOut or AnswerKind.Drop;
         _moving += waiter.LaysOut || isMoving ? 1 : 0;
         if (!isMoving)
         {
@@ -988,6 +1000,12 @@ internal sealed class MemoryEngine
     /// </summary>
     private Verdict TryStates(Waiter waiter, MemoryCeiling under, Workspace? space, long need)
     {
+        // What a reader who is elsewhere would find ready when it comes back: made again, it costs less than a write.
+        if (TryDrop(waiter, under, isAtCaller: true))
+        {
+            return Verdict.Answered;
+        }
+
         Work own = waiter.Holder.Work;
         bool isDue = own.Taken + need <= Guarantee(own);
         bool isHeld = false;
@@ -1028,6 +1046,11 @@ internal sealed class MemoryEngine
             return Verdict.Waits;
         }
 
+        if (TryDrop(waiter, under, isAtCaller: false))
+        {
+            return Verdict.Answered;
+        }
+
         Workspace? largest = null;
         for (int at = _works.Count - 1; at >= 0; at--)
         {
@@ -1063,6 +1086,33 @@ internal sealed class MemoryEngine
         }
 
         return Verdict.Passed;
+    }
+
+    /// <summary>
+    /// Tells <paramref name="waiter"/> to have a room let go of what was made ready ahead of its reader, the youngest work's
+    /// first: of the works whose caller reads a batch, or of any.
+    /// </summary>
+    private bool TryDrop(Waiter waiter, MemoryCeiling under, bool isAtCaller)
+    {
+        for (int at = _works.Count - 1; at >= 0; at--)
+        {
+            Work work = _works[at];
+            if ((isAtCaller && !work.IsAtCaller) || !work.Ceiling.IsUnder(under))
+            {
+                continue;
+            }
+
+            foreach (Room room in CollectionsMarshal.AsSpan(work.Rooms))
+            {
+                if (room != waiter.Holder && room.HasAhead)
+                {
+                    Reply(waiter, new Answer(AnswerKind.Drop, Room: room));
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     /// <summary>Whether another work under <paramref name="ceiling"/> holds memory and gets on without any: it will give it back.</summary>
@@ -1158,12 +1208,15 @@ internal sealed class MemoryEngine
         /// <summary>Lay this state out in pages, then ask again.</summary>
         LayOut,
 
+        /// <summary>Have this room let go of what was made ready ahead of its reader, then ask again.</summary>
+        Drop,
+
         /// <summary>What asked was disposed.</summary>
         Ended,
     }
 
     /// <summary>An answer, and what it is about.</summary>
-    private readonly record struct Answer(AnswerKind Kind, List<LeavingPage>? Pages = null, Workspace? Space = null, long Promised = 0);
+    private readonly record struct Answer(AnswerKind Kind, List<LeavingPage>? Pages = null, Workspace? Space = null, long Promised = 0, Room? Room = null);
 
     /// <summary>A request in the line.</summary>
     private sealed class Waiter : TaskCompletionSource<Answer>
