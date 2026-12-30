@@ -58,9 +58,9 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>, IFilteredB
     private readonly int _batchRows;
     private readonly ScanContext _context;
 
-    // Whom the scan's blocks are counted for: its question's account, or its own, which it closes as it is disposed.
+    // Whom the scan's blocks are counted for.
     private readonly MemoryAccount _account;
-    private readonly WorkAccount? _ownAccount;
+    private readonly ParquetReadShape _shape;
 
     /// <summary>Every column the scan reads: a flat field's own, and those under a nested field.</summary>
     private readonly ColumnChunkReader[] _readers;
@@ -214,7 +214,9 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>, IFilteredB
     /// <paramref name="groups"/> marks; a variant as its group of the columns the file holds when
     /// <paramref name="storage"/>, as a check of the columns' own values reads it.
     /// </summary>
-    internal ParquetBatches(ParquetFile file, ScanSpec spec, int[]? columns, bool[] groups, ScanCounters metrics, CancellationToken cancellationToken, bool storage = false)
+    internal ParquetBatches(
+        ParquetFile file, ScanSpec spec, int[]? columns, bool[] groups, ScanCounters metrics, MemoryAccount account, ParquetReadShape shape,
+        CancellationToken cancellationToken, bool storage = false)
     {
         _file = file;
         _rows = spec.Rows;
@@ -223,19 +225,9 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>, IFilteredB
         _metrics = metrics;
         _cancellationToken = cancellationToken;
         _abandon = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        _batchRows = RowsOf(spec);
-
-        // The question's account when the scan serves one; else one of the scan's own, closed as it is disposed.
-        if (spec.Account is { } given)
-        {
-            _account = given;
-        }
-        else
-        {
-            _ownAccount = new WorkAccount(QueryMemoryBudget.Of(file.Session), "Parquet scan", refuses: false);
-            _account = _ownAccount;
-        }
-
+        _batchRows = shape.BatchRows;
+        _account = account;
+        _shape = shape;
         _indexes.Account = _account;
         _offsets.Account = _account;
         ParquetSchema schema = file.Compiled;
@@ -275,7 +267,7 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>, IFilteredB
 
         // A scan given lanes decompresses each column's next pages on them while the pages before are
         // read: as many at once as its degree, shared by the columns.
-        int degree = file.Session.DegreeOf(spec.Options.DegreeOfParallelism);
+        int degree = shape.IsNarrow ? 1 : file.Session.DegreeOf(spec.Options.DegreeOfParallelism);
         _crew = degree > 1 ? new LaneCrew(file.Session.Lanes, degree - 1) : null;
         PageLanes? lanes = _crew is { } crew ? new PageLanes(degree, crew) : null;
         _lanes = lanes;
@@ -300,7 +292,7 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>, IFilteredB
         _spare = new GroupRead(schema.Columns.Length, _readers.Length);
         _group.Chunks.Account = _account;
         _spare.Chunks.Account = _account;
-        _readsAhead = !file.Reader.ReadsInPlace && spec.Take is null;
+        _readsAhead = !file.Reader.ReadsInPlace && spec.Take is null && !shape.IsNarrow;
         _nodes = new int[fields.Length];
         _every = Every(fields.Length);
         _first = FilterFirst.For(spec.Filter, _struct, types);
@@ -700,9 +692,6 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>, IFilteredB
         }
 
         _abandon.Dispose();
-
-        // Last: what the scan's blocks still hold goes back to its budget; a batch the caller keeps is the caller's.
-        _ownAccount?.Dispose();
     }
 
     /// <summary>
@@ -1013,10 +1002,10 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>, IFilteredB
         bool sparse = ChunkReads.Sparse(_file, first, end, group.RowCount, live);
         read.Windowed = false;
         read.Windows.Clear();
-        if (sparse || ChunkReads.MayWindow(_file, _chosen, _leaves))
+        if (sparse || _shape.IsNarrow || ChunkReads.MayWindow(_file, _chosen, _leaves))
         {
             await ChunkReads.OffsetsAsync(_file, _chosen, _leaves, read.Locations, _offsets, _metrics, cancellationToken).ConfigureAwait(false);
-            read.Windowed = ChunkReads.Windows(_file, _chosen, _leaves, read.Locations, live, first, end, _batchRows, group.RowCount, read.Windows, read.Maps);
+            read.Windowed = ChunkReads.Windows(_file, _chosen, _leaves, read.Locations, live, first, end, _batchRows, group.RowCount, _shape, read.Windows, read.Maps);
         }
 
         long bytes = 0;

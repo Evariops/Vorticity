@@ -316,7 +316,7 @@ internal static class ParquetVerifier
         groups[group] = true;
         ScanSpec spec = new ScanSpec { Rows = new RowRange(entry.FirstRow, entry.FirstRow + entry.RowCount) };
         bool decimals = ColumnBounds.IsDecimal(column);
-        ParquetBatches batches = new ParquetBatches(file, spec, [field], groups, new ScanCounters(), cancellationToken, storage: true);
+        ParquetScan batches = new ParquetScan(file, spec, [field], groups, new ScanCounters(), cancellationToken, storage: true);
         await using (batches.ConfigureAwait(false))
         {
             while (await batches.MoveNextAsync().ConfigureAwait(false))
