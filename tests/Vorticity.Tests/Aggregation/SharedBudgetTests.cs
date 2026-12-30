@@ -223,6 +223,11 @@ public sealed partial class SharedBudgetTests
         const int Bytes = 64 << 20;
         QueryMemoryBudget process = QueryMemoryBudget.Process;
         using QueryMemory memory = new QueryMemory(process);
+
+        // What the tests before left in the pools goes first: let go of meanwhile, it is garbage the rest counts until a
+        // collection takes it, and none of this test's blocks.
+        MemoryAccount.Pool.Trim();
+        Blocks.Trim();
         Assert.True(Blocks.TryRent(memory, Bytes, out Block<byte> block));
         Blocks.Return(memory, block);
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
@@ -252,6 +257,8 @@ public sealed partial class SharedBudgetTests
         const int Count = 12;
         QueryMemoryBudget process = QueryMemoryBudget.Process;
         using QueryMemory memory = new QueryMemory(process);
+        MemoryAccount.Pool.Trim();
+        Blocks.Trim();
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
         Assert.True(process.CanReserve(1));
         long before = process.RestParts.Heap.Rest;
