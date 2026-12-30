@@ -5527,12 +5527,20 @@ internal static class AggregationEngine
         // thinly that each one's batch of new groups outgrows its share, and lanes that spill would
         // write a run a batch. Lanes whose tables spill, their batches of new groups a sixteenth of it:
         // what they take past the budget before they write their tables (Batched).
-        while (lanes > 1 && (4 * lanes * laneBytes > memory.Ceiling || 16L * lanes * Math.Max(batchRows, 1_024) * spilledRow > memory.Ceiling))
+        // What they read ahead, a quarter of what the questions under the budget may each count on: four questions whose reads
+        // took a quarter of the ceiling each left their tables none of it, and wrote a run of a hundred values a batch.
+        long share = Math.Min(memory.Ceiling, memory.Share);
+        while (lanes > 1)
         {
-            if (splitBytes > 0 && ahead > 0 && 4 * lanes * laneBytes > memory.Ceiling)
+            if (splitBytes > 0 && ahead > 0 && 4 * lanes * laneBytes > share)
             {
                 laneBytes = working + (splitBytes * --ahead);
                 continue;
+            }
+
+            if (4 * lanes * laneBytes <= memory.Ceiling && 16L * lanes * Math.Max(batchRows, 1_024) * spilledRow <= memory.Ceiling)
+            {
+                break;
             }
 
             lanes = Math.Max(1, lanes / 2);
