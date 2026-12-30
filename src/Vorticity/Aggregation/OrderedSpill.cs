@@ -1,32 +1,45 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Buffers;
+using Vorticity.Paging;
 
 namespace Vorticity.Aggregating;
 
 /// <summary>
-/// Entries of one size put in order under a query's memory: gathered in a block while the budget holds them, sorted there,
-/// and written to the scratch as a sorted run each time it holds no more of them; read back in order, a page of each run at a
-/// time (<see cref="OrderedEntries{T, TOrder}"/>). One flow at a time adds to it.
+/// Entries of one size put in order: gathered in a block, sorted there, and laid out in pages as a sorted run each time the
+/// engine asks for their room; read back in order, a page of each run at a time (<see cref="OrderedEntries{T, TOrder}"/>). One
+/// flow at a time adds to it.
 /// </summary>
 /// <typeparam name="T">An entry, written as its bytes lie.</typeparam>
 /// <typeparam name="TOrder">The order: nothing tells apart two entries it holds equal.</typeparam>
-/// <param name="memory">What the entries are held under; null for none, and nothing is written then.</param>
-/// <param name="scope">The query's scratch, where the runs go; null with no memory.</param>
-/// <param name="most">The bytes it holds of the query's memory at most, beside what feeds it.</param>
-internal sealed class OrderedSpill<T, TOrder>(QueryMemory? memory, SpillScope? scope, long most) : IDisposable
+internal sealed class OrderedSpill<T, TOrder> : ISpillable, IDisposable
     where T : unmanaged
     where TOrder : struct, IComparer<T>
 {
+    private readonly TableArrays _arrays;
     private Block<T> _block;
-    private SpillFile? _file;
     private bool _sorted;
 
-    /// <summary>The runs written.</summary>
-    internal List<OrderedRun> Runs { get; } = [];
+    // The run being laid out, and the entries of it that are.
+    private Spool? _run;
+    private int _laid;
+
+    /// <summary>No entry yet, those to come in the memory of <paramref name="work"/>; outside any for null, where nothing is laid out.</summary>
+    internal OrderedSpill(Work? work)
+    {
+        Space = work?.Open(this);
+        _arrays = Space is null ? TableArrays.Uncounted : new TableArrays(Space);
+    }
+
+    /// <summary>The space of the entries, within a step of which they are added; null outside a work.</summary>
+    internal Workspace? Space { get; }
+
+    /// <summary>The runs laid out, each a queue of pages in order.</summary>
+    internal List<Spool> Runs { get; } = [];
 
     /// <summary>The block of the entries held in memory, the first <see cref="Held"/> of it.</summary>
     internal Block<T> Block => _block;
@@ -34,62 +47,19 @@ internal sealed class OrderedSpill<T, TOrder>(QueryMemory? memory, SpillScope? s
     /// <summary>The entries held in memory.</summary>
     internal int Held { get; private set; }
 
-    /// <summary>
-    /// Room for <paramref name="count"/> entries more, every one of which the caller writes; false when the budget does not
-    /// hold them beside those held, which <see cref="WriteAsync"/> then writes aside.
-    /// </summary>
-    internal bool TryAdd(int count, out Span<T> into)
+    /// <summary>Room for <paramref name="count"/> entries more, every one of which the caller writes before its step ends.</summary>
+    /// <exception cref="NoRoomException">There is none now: nothing was added.</exception>
+    internal Span<T> Add(int count)
     {
-        if (Held + count > _block.Length && !TryGrow(Held + count))
+        if (Held + count > _block.Length)
         {
-            into = default;
-            return false;
+            TableArrays.Resize(_arrays, ref _block, Scratch.Capacity(Held + count, _block.Length));
         }
 
-        into = _block.AsSpan(Held, count);
+        Span<T> into = _block.AsSpan(Held, count);
         Held += count;
         _sorted = false;
-        return true;
-    }
-
-    private bool TryGrow(int length)
-    {
-        int capacity = Scratch.Capacity(length, _block.Length);
-        if ((Held > 0 && Blocks.BytesFor<T>(capacity) > most) || !Blocks.TryRent(memory, capacity, out Block<T> grown))
-        {
-            return false;
-        }
-
-        _block.AsSpan(0, Held).CopyTo(grown);
-        Blocks.Return(memory, _block);
-        _block = grown;
-        return true;
-    }
-
-    /// <summary>
-    /// The entries held written as a sorted run, and room made for <paramref name="count"/> more: in the block they lay in, or
-    /// in another, waited for, when it is shorter.
-    /// </summary>
-    internal async ValueTask WriteAsync(int count, CancellationToken cancellationToken)
-    {
-        if (Held > 0)
-        {
-            Sort();
-            _file ??= scope!.NewFile();
-            int bytes = Held * Unsafe.SizeOf<T>();
-            Runs.Add(new OrderedRun(_file, await _file.AppendAsync(_block.Bytes.AsMemory(0, bytes), cancellationToken).ConfigureAwait(false), Held));
-            scope!.Ran(bytes);
-            Held = 0;
-        }
-
-        if (count > _block.Length && !TryGrow(count))
-        {
-            LetGo();
-            long bytes = Blocks.BytesFor<T>(count);
-            await memory!.TakeInTurnAsync(bytes, cancellationToken).ConfigureAwait(false);
-            memory.Measure(bytes);
-            _block = Blocks.Rent<T>(count);
-        }
+        return into;
     }
 
     /// <summary>Puts the entries held in order, unless they are.</summary>
@@ -102,47 +72,98 @@ internal sealed class OrderedSpill<T, TOrder>(QueryMemory? memory, SpillScope? s
         }
     }
 
-    /// <summary>The block given back: its entries are written, or read.</summary>
-    internal void LetGo()
+    /// <summary>The entries stay where they are from here on, sorted: until the spill is disposed of, or lets them go (<see cref="EmptyAsync"/>).</summary>
+    internal async ValueTask PinAsync(CancellationToken cancellationToken)
     {
-        Blocks.Return(memory, _block);
+        if (Space is { } space)
+        {
+            using Step step = await space.StepAsync(cancellationToken);
+            space.IsPinned = true;
+        }
+
+        Sort();
+    }
+
+    /// <summary>Lays out what is left in memory.</summary>
+    internal ValueTask EmptyAsync(CancellationToken cancellationToken)
+    {
+        Space!.IsPinned = false;
+        return Space.EmptyAsync(cancellationToken);
+    }
+
+    /// <inheritdoc/>
+    bool ISpillable.ToPages(in Step step)
+    {
+        if (Held == 0)
+        {
+            return true;
+        }
+
+        Sort();
+        Work work = step.Space.Work;
+        _run ??= work.NewSpool();
+        int page = Math.Max(1, work.PageBytes / Unsafe.SizeOf<T>());
+        while (_laid < Held)
+        {
+            if (!step.TryRentPage(out Block rented))
+            {
+                return false;
+            }
+
+            ReadOnlySpan<byte> entries = MemoryMarshal.AsBytes(_block.AsSpan(_laid, Math.Min(page, Held - _laid)));
+            entries.CopyTo(step.Span(rented));
+            _run.Add(in step, ref rented, entries.Length);
+            _laid += entries.Length / Unsafe.SizeOf<T>();
+        }
+
+        Runs.Add(_run);
+        _run = null;
+        _laid = 0;
+        Held = 0;
+        _arrays.Return(_block);
+        _block = default;
+        return true;
+    }
+
+    /// <summary>What it holds let go; the runs are their reader's.</summary>
+    public void Dispose()
+    {
+        if (Space is not { } space)
+        {
+            _arrays.Return(_block);
+        }
+        else
+        {
+            if (space.TryHold())
+            {
+                _arrays.Return(_block);
+                _arrays.LetGo();
+                space.EndHold();
+            }
+
+            space.Dispose();
+        }
+
         _block = default;
         Held = 0;
     }
-
-    /// <summary>What it holds let go, its file gone.</summary>
-    public void Dispose()
-    {
-        LetGo();
-        _file?.Dispose();
-        _file = null;
-        Runs.Clear();
-    }
 }
-
-/// <summary>A sorted run of entries of one size in the scratch.</summary>
-/// <param name="File">Its file.</param>
-/// <param name="Start">Where it starts there.</param>
-/// <param name="Entries">Its entries.</param>
-internal readonly record struct OrderedRun(SpillFile File, long Start, long Entries);
 
 /// <summary>
 /// The entries of several <see cref="OrderedSpill{T, TOrder}"/>, a lane's each, in one order: those held in memory merged
-/// where they lie when none wrote a run; every one from the scratch otherwise, a page of each run in memory. Runs too many
-/// for a page each within a quarter of the room are merged by levels first, each level writing the entries once.
+/// where they lie when none was laid out; every one from pages otherwise, a page of each run in memory. Runs too many for a
+/// page each within a quarter of the memory are merged by levels first, each level writing the entries once.
 /// </summary>
-internal sealed class OrderedEntries<T, TOrder> : IDisposable
+internal sealed class OrderedEntries<T, TOrder> : ISpillable, IDisposable
     where T : unmanaged
     where TOrder : struct, IComparer<T>
 {
     // The entries of a page of the merged order, when several sources give them.
     private const int MergedEntries = 1_024;
 
-    private readonly QueryMemory? _memory;
+    // The space of the pages read, one a run: what a merge cannot do without, and never lays out.
+    private readonly Workspace? _space;
     private readonly List<Source> _sources = [];
-
-    // The files the levels of a merge wrote, gone with the entries.
-    private readonly List<SpillFile> _files = [];
 
     // The sources left, the one with the least entry first: a heap of them, by their first entry.
     private Source[] _heap = [];
@@ -152,98 +173,107 @@ internal sealed class OrderedEntries<T, TOrder> : IDisposable
     private int _count;
     private bool _alone;
 
-    private OrderedEntries(QueryMemory? memory) => _memory = memory;
+    private OrderedEntries(Work? work) => _space = work?.Open(this);
 
     /// <summary>The entries of the page read last, in order.</summary>
     internal ReadOnlySpan<T> Page => _alone ? _heap[0].Rest : _merged.AsSpan(0, _count);
 
-    /// <summary>The entries of <paramref name="spills"/>, which keep what they hold until they are disposed, past these.</summary>
-    internal static async ValueTask<OrderedEntries<T, TOrder>> OpenAsync(
-        IReadOnlyList<OrderedSpill<T, TOrder>> spills, QueryMemory? memory, SpillScope? scope, CancellationToken cancellationToken)
+    /// <summary>The entries of <paramref name="spills"/>, all in the memory of <paramref name="work"/>, which keep what they hold until they are disposed, past these.</summary>
+    internal static async ValueTask<OrderedEntries<T, TOrder>> OpenAsync(IReadOnlyList<OrderedSpill<T, TOrder>> spills, Work? work, CancellationToken cancellationToken)
     {
         bool written = false;
         foreach (OrderedSpill<T, TOrder> spill in spills)
         {
+            await spill.PinAsync(cancellationToken).ConfigureAwait(false);
             written |= spill.Runs.Count > 0;
         }
 
-        OrderedEntries<T, TOrder> entries = new OrderedEntries<T, TOrder>(memory);
         if (!written)
         {
+            OrderedEntries<T, TOrder> inPlace = new OrderedEntries<T, TOrder>(work: null);
             foreach (OrderedSpill<T, TOrder> spill in spills)
             {
-                spill.Sort();
-                entries._sources.Add(new Source(spill.Block, spill.Held));
+                inPlace._sources.Add(new Source(spill.Block, spill.Held));
             }
 
-            return entries;
+            return inPlace;
         }
 
-        List<OrderedRun> runs = [];
+        List<Spool> runs = [];
         foreach (OrderedSpill<T, TOrder> spill in spills)
         {
-            await spill.WriteAsync(0, cancellationToken).ConfigureAwait(false);
-            spill.LetGo();
+            await spill.EmptyAsync(cancellationToken).ConfigureAwait(false);
             runs.AddRange(spill.Runs);
         }
 
-        try
+        int most = (int)Math.Clamp(work!.Limit / 4 / work.PageBytes, 2, int.MaxValue);
+        while (runs.Count > most)
         {
-            int page = Math.Max(1, SpillBuffer.PageOf(memory, lanes: 1) / Unsafe.SizeOf<T>());
-            long room = memory!.Room;
-            int most = (int)Math.Clamp(room / 4 / Blocks.BytesFor<T>(page), 2, int.MaxValue);
-            while (runs.Count > most)
+            List<Spool> merged = [];
+            for (int first = 0; first < runs.Count; first += most)
             {
-                runs = await entries.LevelAsync(runs, most, page, scope!, cancellationToken).ConfigureAwait(false);
+                using OrderedEntries<T, TOrder> several = Over(runs.GetRange(first, Math.Min(most, runs.Count - first)), work);
+                merged.Add(await several.WriteAsync(cancellationToken).ConfigureAwait(false));
             }
 
-            entries.Over(runs, page);
-            return entries;
+            runs = merged;
         }
-        catch
-        {
-            entries.Dispose();
-            throw;
-        }
+
+        return Over(runs, work);
     }
 
-    private void Over(List<OrderedRun> runs, int page)
+    private static OrderedEntries<T, TOrder> Over(List<Spool> runs, Work work)
     {
-        foreach (OrderedRun run in runs)
+        OrderedEntries<T, TOrder> entries = new OrderedEntries<T, TOrder>(work);
+        entries._space!.IsPinned = true;
+        foreach (Spool run in runs)
         {
-            _sources.Add(new Source(run, Blocks.RentOn<T>(_memory, (int)Math.Min(page, run.Entries))));
+            entries._sources.Add(new Source(run, entries._space));
         }
+
+        return entries;
     }
 
-    /// <summary>Every <paramref name="most"/> runs merged into one, of a file of the level's own; the files of the level before gone.</summary>
-    private async ValueTask<List<OrderedRun>> LevelAsync(List<OrderedRun> runs, int most, int page, SpillScope scope, CancellationToken cancellationToken)
+    /// <summary>Every entry, in one run.</summary>
+    private async ValueTask<Spool> WriteAsync(CancellationToken cancellationToken)
     {
-        SpillFile file = scope.NewFile();
-        SpillFile? before = _files.Count > 0 ? _files[^1] : null;
-        _files.Add(file);
-        List<OrderedRun> merged = [];
-        for (int first = 0; first < runs.Count; first += most)
+        Spool run = _space!.Work.NewSpool();
+        Block page = default;
+        int used = 0;
+        while (await NextAsync(cancellationToken).ConfigureAwait(false))
         {
-            using OrderedEntries<T, TOrder> several = new OrderedEntries<T, TOrder>(_memory);
-            several.Over(runs.GetRange(first, Math.Min(most, runs.Count - first)), page);
-            long start = file.Length;
-            long entries = 0;
-            while (await several.NextAsync(cancellationToken).ConfigureAwait(false))
+            for (int at = 0; at < Page.Length;)
             {
-                entries += several.Page.Length;
-                await file.AppendAsync(several.Bytes, cancellationToken).ConfigureAwait(false);
-            }
+                using Step step = await _space.StepAsync(cancellationToken);
+                if (page.IsEmpty && !step.TryRentPage(out page))
+                {
+                    continue;
+                }
 
-            merged.Add(new OrderedRun(file, start, entries));
-            scope.Ran(entries * Unsafe.SizeOf<T>());
+                Span<T> into = MemoryMarshal.Cast<byte, T>(step.Span(page)[used..]);
+                ReadOnlySpan<T> some = Page.Slice(at, Math.Min(into.Length, Page.Length - at));
+                some.CopyTo(into);
+                at += some.Length;
+                used += some.Length * Unsafe.SizeOf<T>();
+                if (some.Length == into.Length)
+                {
+                    run.Add(in step, ref page, used);
+                    used = 0;
+                }
+            }
         }
 
-        before?.Dispose();
-        return merged;
+        if (used > 0)
+        {
+            using Step step = await _space.StepAsync(cancellationToken);
+            run.Add(in step, ref page, used);
+        }
+
+        return run;
     }
 
-    /// <summary>The bytes of <see cref="Page"/>.</summary>
-    private ReadOnlyMemory<byte> Bytes => _alone ? _heap[0].Bytes : _merged.Bytes.AsMemory(0, _count * Unsafe.SizeOf<T>());
+    /// <inheritdoc/>
+    bool ISpillable.ToPages(in Step step) => true;
 
     /// <summary>Reads the next page of the order; false past the last entry.</summary>
     internal async ValueTask<bool> NextAsync(CancellationToken cancellationToken)
@@ -275,7 +305,7 @@ internal sealed class OrderedEntries<T, TOrder> : IDisposable
 
         if (_merged.IsDefault)
         {
-            _merged = Blocks.RentOn<T>(_memory, MergedEntries);
+            _merged = Blocks.Rent<T>(MergedEntries);
         }
 
         _count = 0;
@@ -359,56 +389,49 @@ internal sealed class OrderedEntries<T, TOrder> : IDisposable
 
     private static bool Before(Source left, Source right) => default(TOrder).Compare(left.First, right.First) < 0;
 
+    /// <summary>The pages read go, and the runs not read to their end.</summary>
     public void Dispose()
     {
         foreach (Source source in _sources)
         {
-            source.Release(_memory);
+            source.Dispose();
         }
 
         _sources.Clear();
         _heap = [];
         _left = 0;
         _alone = false;
-        Blocks.Return(_memory, _merged);
+        Blocks.Return(_merged);
         _merged = default;
-        foreach (SpillFile file in _files)
-        {
-            file.Dispose();
-        }
-
-        _files.Clear();
+        _space?.Dispose();
     }
 
     /// <summary>Entries in order: a spill's held in memory, or a run's, a page of them at a time.</summary>
-    private sealed class Source
+    private sealed class Source : IDisposable
     {
-        private readonly bool _lent;
-        private readonly OrderedRun _run;
+        private readonly Spool? _run;
+        private readonly Workspace? _space;
+        private Block _rented;
         private Block<T> _page;
-        private long _read;
         private int _at;
         private int _held;
 
         internal Source(Block<T> entries, int count)
         {
-            _lent = true;
             _page = entries;
             _held = count;
         }
 
-        internal Source(OrderedRun run, Block<T> page)
+        internal Source(Spool run, Workspace space)
         {
             _run = run;
-            _page = page;
+            _space = space;
         }
 
         internal ref T First => ref _page[_at];
 
         /// <summary>The entries of the page not taken.</summary>
         internal ReadOnlySpan<T> Rest => _page.AsSpan(_at, _held - _at);
-
-        internal ReadOnlyMemory<byte> Bytes => _page.Bytes.AsMemory(_at * Unsafe.SizeOf<T>(), (_held - _at) * Unsafe.SizeOf<T>());
 
         internal void Take(int count) => _at += count;
 
@@ -420,28 +443,38 @@ internal sealed class OrderedEntries<T, TOrder> : IDisposable
                 return true;
             }
 
-            int count = _lent ? 0 : (int)Math.Min(_page.Length, _run.Entries - _read);
             _at = 0;
-            _held = count;
-            if (count == 0)
+            _held = 0;
+            if (_run is null)
             {
                 return false;
             }
 
-            int size = Unsafe.SizeOf<T>();
-            await _run.File.ReadAsync(_run.Start + (_read * size), _page.Bytes.AsMemory(0, count * size), cancellationToken).ConfigureAwait(false);
-            _read += count;
+            using (Step step = await _space!.StepAsync(cancellationToken))
+            {
+                step.Return(ref _rented);
+            }
+
+            SpooledPage next = await _run.TakeAsync(_space, cancellationToken).ConfigureAwait(false);
+            if (next.IsNone)
+            {
+                return false;
+            }
+
+            // The page there, whichever way it came: nobody moves it, the space being pinned.
+            using (Step step = await _space.StepAsync(cancellationToken))
+            {
+                _rented = next.Page;
+                _held = next.Used / Unsafe.SizeOf<T>();
+                _page = new Block<T>(_space.ArrayOf(_rented), _held);
+            }
+
             return true;
         }
 
-        /// <summary>The page given back to <paramref name="memory"/>, unless its spill holds it.</summary>
-        internal void Release(QueryMemory? memory)
+        public void Dispose()
         {
-            if (!_lent)
-            {
-                Blocks.Return(memory, _page);
-            }
-
+            _run?.Dispose();
             _page = default;
             _held = _at = 0;
         }

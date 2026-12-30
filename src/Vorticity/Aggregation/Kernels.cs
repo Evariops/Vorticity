@@ -965,11 +965,12 @@ internal struct ValueScratch<T>
     internal readonly T[] Owned => (T[])_held!;
 
     /// <summary>
-    /// Room for <paramref name="length"/> values at least, counted under <paramref name="memory"/> when given, past its budget
-    /// rather than refused (<see cref="QueryMemory.HoldOn"/>); what the scratch held let go first, the new values zeroed. An
-    /// array of the holder's own when <paramref name="owned"/>, for a record that reads the values as one.
+    /// Room for <paramref name="length"/> values at least, counted in <paramref name="account"/> when given; what the scratch
+    /// held let go first, the new values zeroed. An array of the holder's own when <paramref name="owned"/>, for a record that
+    /// reads the values as one.
     /// </summary>
-    internal void Grow(int length, bool owned = false, QueryMemory? memory = null)
+    /// <exception cref="VortexMemoryException">The account refuses the values: the scratch holds none.</exception>
+    internal void Grow(int length, bool owned = false, MemoryAccount? account = null)
     {
         int held = Values.Length;
         if (length <= held)
@@ -977,27 +978,27 @@ internal struct ValueScratch<T>
             return;
         }
 
-        Return(memory);
+        Return(account);
         int capacity = Scratch.Capacity(length, held);
         long bytes = (long)capacity * Unsafe.SizeOf<T>();
         if (owned || RuntimeHelpers.IsReferenceOrContainsReferences<T>())
         {
-            if (memory is not null && bytes >= Blocks.LeastCounted)
+            if (account is not null && bytes >= Blocks.LeastCounted && !account.TryTake(bytes))
             {
-                memory.HoldOn(bytes);
+                throw account.Refused(bytes);
             }
 
             _held = new T[capacity];
             return;
         }
 
-        byte[] rented = Blocks.RentOn<byte>(memory, checked((int)bytes)).Bytes!;
+        byte[] rented = (account is null ? Blocks.Rent<byte>(checked((int)bytes)) : Blocks.Rent<byte>(account, checked((int)bytes))).Bytes!;
         rented.AsSpan().Clear();
         _held = rented;
     }
 
-    /// <summary>Lets the values go, the pool's bytes given back, and what was reserved under <paramref name="memory"/> with them.</summary>
-    internal void Return(QueryMemory? memory = null)
+    /// <summary>Lets the values go, the pool's bytes given back, and to the <paramref name="account"/> they were counted in.</summary>
+    internal void Return(MemoryAccount? account = null)
     {
         Array? held = _held;
         _held = null;
@@ -1009,16 +1010,23 @@ internal struct ValueScratch<T>
         if (Owns(held) && typeof(T) != typeof(byte))
         {
             long bytes = (long)held.Length * Unsafe.SizeOf<T>();
-            if (memory is not null && bytes >= Blocks.LeastCounted)
+            if (bytes >= Blocks.LeastCounted)
             {
-                memory.Shrink(bytes);
-                memory.Measure(-bytes);
+                account?.Give(bytes);
             }
 
             return;
         }
 
-        Blocks.Return(memory, Block<byte>.Over(Unsafe.As<byte[]>(held), held.Length));
+        Block<byte> block = Block<byte>.Over(Unsafe.As<byte[]>(held), held.Length);
+        if (account is null)
+        {
+            Blocks.Return(block);
+        }
+        else
+        {
+            Blocks.Return(account, block);
+        }
     }
 
     /// <summary>Whether <paramref name="held"/> is an array of the values' own type: always for a type that holds references; for one that holds none, an array grown owned.</summary>

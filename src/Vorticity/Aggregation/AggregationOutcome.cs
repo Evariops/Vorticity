@@ -42,9 +42,6 @@ internal sealed class AggregationOutcome
 
     internal AggregationPlan Plan => _plan;
 
-    /// <summary>Whether the growths' runs of points were settled once the pass was done (<see cref="GrowthReads"/>).</summary>
-    internal bool RunsSettled { get; set; }
-
     /// <summary>
     /// The room of the lane that reads the groups: what it chooses them, orders them and builds their batches in. Null outside
     /// a query's memory, a settled answer's.

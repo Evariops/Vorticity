@@ -206,8 +206,9 @@ internal static class BytesWalk
                 continue;
             }
 
-            slot = pair;
+            // Seen once it is taken: refused room, the batch comes again.
             sink.Take(group, dictionary[(int)code]);
+            slot = pair;
         }
     }
 
@@ -504,11 +505,15 @@ internal sealed class BytesExtremeSlot<TResult> : AggregateSlot<TResult>, IBytes
 
     internal override void EnsureGroups(int groups)
     {
+        // Each against its own length: refused between the two, the second is still to grow.
         if (groups > _at.Length)
         {
-            int grown = Scratch.Capacity(groups, _at.Length);
-            TableArrays.Resize(_account, ref _at, grown);
-            TableArrays.Resize(_account, ref _lengths, grown);
+            TableArrays.Resize(_account, ref _at, Scratch.Capacity(groups, _at.Length));
+        }
+
+        if (groups > _lengths.Length)
+        {
+            TableArrays.Resize(_account, ref _lengths, Scratch.Capacity(groups, _lengths.Length));
         }
 
         _lengths.AsSpan(_groups, Math.Max(0, groups - _groups)).Fill(-1);
@@ -566,8 +571,8 @@ internal sealed class BytesExtremeSlot<TResult> : AggregateSlot<TResult>, IBytes
                 ref int best = ref bests[groups[i]];
                 if (rank < best)
                 {
-                    best = rank;
                     Offer(groups[i], dictionary[(int)codes[i]]);
+                    best = rank;
                 }
             }
 
@@ -581,8 +586,8 @@ internal sealed class BytesExtremeSlot<TResult> : AggregateSlot<TResult>, IBytes
             ref int best = ref bests[groups[row]];
             if (rank < best)
             {
-                best = rank;
                 Offer(groups[row], dictionary[(int)codes[row]]);
+                best = rank;
             }
         }
     }
@@ -669,22 +674,8 @@ internal sealed class BytesExtremeSlot<TResult> : AggregateSlot<TResult>, IBytes
 
     internal override bool SpillsStates => true;
 
-    /// <summary>Where each group's value lies, and the pages new values take at the mean of those held, past the last page's room.</summary>
-    internal override long GrowthFor(int more)
-    {
-        long bytes = TableGrowth.Of(_groups, more, _at.Length, _at.Length, sizeof(long) + sizeof(int));
-        long mean = _groups > 0 ? (_held / _groups) + 8 : 16;
-        long past = (more * mean) - (_fill < 0 ? 0 : _fillBytes - _used);
-
-        // Each page twice the one before, up to a page (Place).
-        for (long page = _fillBytes; past > 0 && page < PageBytes; past -= page)
-        {
-            page = Math.Min(PageBytes, Math.Max(FirstPageBytes, 2 * page));
-            bytes += page;
-        }
-
-        return past <= 0 ? bytes : bytes + (((past + PageBytes - 1) / PageBytes) * PageBytes);
-    }
+    /// <summary>A value offered again changes nothing.</summary>
+    internal override bool Grows => true;
 
     /// <summary>Each group's value after its length, -1 for a group with none.</summary>
     internal override void WriteStates(ReadOnlySpan<int> groups, SpillBuffer buffer)
@@ -763,13 +754,12 @@ internal sealed class BytesExtremeSlot<TResult> : AggregateSlot<TResult>, IBytes
                 return;
             }
 
-            _held -= RoomOf(length);
-            _lengths[group] = -1;
         }
 
+        // Its place first: refused room, the group keeps the value it had.
         _at[group] = Place(value);
         _lengths[group] = value.Length;
-        _held += RoomOf(value.Length);
+        _held += RoomOf(value.Length) - (length < 0 ? 0 : RoomOf(length));
     }
 
     /// <summary>Copies <paramref name="value"/> to the end of the last page, or to a page of its own when it is long.</summary>
@@ -793,8 +783,9 @@ internal sealed class BytesExtremeSlot<TResult> : AggregateSlot<TResult>, IBytes
 
             if (_fill < 0 || _used + room > _fillBytes)
             {
-                _fillBytes = Math.Min(PageBytes, Math.Max(FirstPageBytes, Math.Max(room, 2 * _fillBytes)));
-                _fill = AddPage(_fillBytes);
+                int bytes = Math.Min(PageBytes, Math.Max(FirstPageBytes, Math.Max(room, 2 * _fillBytes)));
+                _fill = AddPage(bytes);
+                _fillBytes = bytes;
                 _used = 0;
             }
         }
@@ -808,6 +799,12 @@ internal sealed class BytesExtremeSlot<TResult> : AggregateSlot<TResult>, IBytes
     /// <summary>Copies every value held into new pages, in the order of the groups, and drops the old ones.</summary>
     private void Compact()
     {
+        // All it may take at once, twice the values at most by the pages they are cut in: it is not to stop halfway.
+        if (!_account.TryAhead((2 * _held) + (2L * PageBytes) + ((long)_pages.Length * IntPtr.Size)))
+        {
+            return;
+        }
+
         byte[][] pages = _pages;
         int held = _pageCount;
         _pages = [];

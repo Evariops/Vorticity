@@ -764,9 +764,6 @@ internal sealed class PackedKeys<TKey> : GroupKeys
     {
         PackedKeys<TKey> into = (PackedKeys<TKey>)target;
         into.Begin();
-            MergeSeen(target);
-            return;
-        }
 
         // The parts' numbers here become their numbers in the target's parts, then each tuple its
         // group there. The target's table learns them as its rows meet them: a tuple new to it had

@@ -371,19 +371,6 @@ internal abstract class SketchSlot<TSketch, TFirst, TResult> : AggregateSlot<TRe
 
     /// <summary>A sketch of the slot's own, outside its account, of an encoded one: for the moment it takes to merge it.</summary>
     private protected abstract TSketch Decoded(ReadOnlySpan<byte> encoded);
-        }
-
-        TSketch sketch = Sketch(group);
-        long before = sketch.Bytes;
-        sketch.MergeEncoded(encoded);
-        long grown = sketch.Bytes - before;
-        if (grown != 0)
-        {
-            Grew(sketch, grown);
-        }
-
-        return grown;
-    }
 
     /// <summary>
     /// Each group's sketch as a table of sketches holds it, a group that keeps its values itself, or none, written as the
@@ -485,21 +472,6 @@ internal abstract class SketchSlot<TSketch, TFirst, TResult> : AggregateSlot<TRe
         return room;
     }
 
-        for (int i = 0; i < from.Length; i++)
-        {
-            if (_counts[into[i]] != InSketch && theirs.Held(from[i]) is { } sketch && Adopts(sketch))
-            {
-                // The other's account counts it until that table is let go: the parts of a merge take from one side by side.
-                theirs._sketches[from[i]] = null;
-                theirs._counts[from[i]] = 0;
-                Hold(into[i], sketch);
-                continue;
-            }
-
-            MergeOne(theirs, from[i], into[i]);
-        }
-    }
-
     internal override void Keep(ReadOnlySpan<int> groups)
     {
         // In place, the groups ascending: a kept group's values move down to its place, which its own group's or one before
@@ -583,10 +555,6 @@ internal abstract class SketchSlot<TSketch, TFirst, TResult> : AggregateSlot<TRe
         ((long)_sketches.Length * IntPtr.Size) + ((long)_firsts.Length * Unsafe.SizeOf<TFirst>()) + _counts.Length + CellBytes + _bytes;
 
     private long CellBytes => _cells?.Bytes ?? 0;
-
-        return (groups <= _counts.Length ? 0 : (long)Capacity(groups) * ((_most * (long)Unsafe.SizeOf<TFirst>()) + 1 + (_sketches.Length > 0 ? IntPtr.Size : 0)))
-            + (more * ValueBytes);
-    }
 
     internal override bool SpillsStates => true;
 

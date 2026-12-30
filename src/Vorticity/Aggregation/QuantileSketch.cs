@@ -377,31 +377,6 @@ internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
         (int least, int greatest) = Extent(buckets);
         return complements ? store.Cover(~greatest, ~least, buckets.Length, _account) : store.Cover(least, greatest, buckets.Length, _account);
     }
-        (int least, int greatest) = Extent(waiting);
-        if (least >= 0)
-        {
-            _positive.AddEach(waiting, least, greatest, _account);
-            _waits = 0;
-            return;
-        }
-
-        int negative = SignsApart(waiting);
-        Span<int> negatives = waiting[..negative];
-        for (int i = 0; i < negatives.Length; i++)
-        {
-            negatives[i] = ~negatives[i];
-        }
-
-        (least, greatest) = Extent(negatives);
-        _negative.AddEach(negatives, least, greatest, _account);
-        if (negative < waiting.Length)
-        {
-            (least, greatest) = Extent(waiting[negative..]);
-            _positive.AddEach(waiting[negative..], least, greatest, _account);
-        }
-
-        _waits = 0;
-    }
 
     /// <summary>
     /// The buckets of the negative values put before the others', and how many they are: each swapped with the first of the
@@ -613,12 +588,6 @@ internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
         _waiting = default;
         _waits = 0;
         _room = FewWaiting;
-    }
-
-        }
-
-        _account = account;
-        return true;
     }
 
     /// <summary>Forgets every value, its arrays kept for the next ones: a sketch that counts an hour after another.</summary>
@@ -1339,40 +1308,6 @@ internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
                 window[(index ^ flip) - origin]++;
             }
         }
-                long span = (long)(_sparse == 0 ? high : Math.Max(high, _keys[_sparse - 1])) - first + 1;
-                if (span <= MaxWindow)
-                {
-                    Densify(first, (int)span, account);
-                }
-            }
-
-            if (!_window.IsDefault && low < _low)
-            {
-                Widen(low, account);
-            }
-
-            if (!_window.IsDefault && high >= _low + _window.Length)
-            {
-                Widen(high, account);
-            }
-
-            if (_window.IsDefault)
-            {
-                foreach (int index in indices)
-                {
-                    Add(index, 1, account);
-                }
-
-                return;
-            }
-
-            Span<long> window = _window;
-            int origin = _low;
-            foreach (int index in indices)
-            {
-                window[index - origin]++;
-            }
-        }
 
         /// <summary>Forgets every count and gives its arrays back to <paramref name="account"/>, when they came from one.</summary>
         internal void Release(TableArrays? account)
@@ -1870,11 +1805,6 @@ internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
             {
                 account.Return(block.Block);
             }
-        }
-
-            block.AsSpan().CopyTo(grown.AsSpan());
-            Give(account, block);
-            block = grown;
         }
     }
 }

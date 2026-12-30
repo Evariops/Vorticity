@@ -119,9 +119,6 @@ internal sealed class DistributionSlot<TValue, TResult> : SketchSlot<QuantileSke
         }
     }
 
-        _stepped += rows;
-    }
-
     /// <summary>Lets the sketches go, and gives the slot's buffers back to the pool, which the next query's take.</summary>
     internal override void Release()
     {
@@ -376,8 +373,4 @@ internal sealed class DistributionSlot<TValue, TResult> : SketchSlot<QuantileSke
         return _final(firsts.IsEmpty ? null : SketchOf(firsts, ref scratch));
     }
 
-        }
-
-        Stepped(grown, values);
-    }
 }

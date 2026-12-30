@@ -25,17 +25,18 @@ internal abstract class ChosenValues
     /// <summary>
     /// Makes room for the values of <paramref name="groups"/>, the groups a fetch reads, each below
     /// <paramref name="most"/>: arrays their number when they are a few of many, a top-k's or a window's,
-    /// found through a map of their numbers; arrays indexed by the group otherwise. The arrays are held
-    /// under the result's <paramref name="memory"/> until it is delivered, the ones they replace let go. A fetch's values are the ones read until the next fetch.
+    /// found through a map of their numbers; arrays indexed by the group otherwise. The arrays are counted in
+    /// <paramref name="account"/> until they are let go (<see cref="Release"/>), the ones they replace let go. A fetch's values
+    /// are the ones read until the next fetch.
     /// </summary>
     /// <param name="groups">The groups the fetch reads.</param>
     /// <param name="most">A bound on the groups' numbers.</param>
-    /// <param name="memory">What the values are held under; null for none.</param>
+    /// <param name="account">What the values are counted in.</param>
     /// <param name="session">The session whose pool holds what the values need of it.</param>
-    internal abstract void EnsureGroups(ReadOnlySpan<int> groups, int most, QueryMemory? memory, VortexSession session);
+    internal abstract void EnsureGroups(ReadOnlySpan<int> groups, int most, MemoryAccount account, VortexSession session);
 
-    /// <summary>Lets the arrays go, and what they held of <paramref name="memory"/>.</summary>
-    internal abstract void Release(QueryMemory? memory);
+    /// <summary>Lets the arrays go.</summary>
+    internal abstract void Release();
 
     /// <summary>Leaves <paramref name="group"/> without a row: its value null, or a value type's default.</summary>
     internal abstract void Clear(int group);
@@ -45,12 +46,6 @@ internal abstract class ChosenValues
     /// <paramref name="first"/>: the take's row <c>rows[i]</c> goes to group <c>groups[i]</c>.
     /// </summary>
     internal abstract void Read(RecordBatch batch, int node, int first, ReadOnlySpan<int> rows, ReadOnlySpan<int> groups);
-
-    /// <summary>
-    /// Holds what the batch read added, whose values weigh what no one knows before they are read: in turn, between two
-    /// batches of the take, and past the ceiling once nothing else goes on that would make the room.
-    /// </summary>
-    internal virtual ValueTask HoldReadAsync(CancellationToken cancellationToken) => default;
 
     /// <summary>The place of <paramref name="group"/>'s value: the group itself, or its place among a fetch's few groups.</summary>
     protected int Place(int group) => _places is null ? group : _places[group];
@@ -84,6 +79,7 @@ internal abstract class ChosenValues
 /// <summary>The values of a column of chosen rows as <typeparamref name="T"/>, and the groups that have no row.</summary>
 internal sealed class ChosenValues<T>(ChosenColumnNode<T> column) : ChosenValues
 {
+    private MemoryAccount _account = MemoryAccount.Kept;
     private ValueScratch<T> _values;
     private Block<bool> _missing;
     private ValueScratch<T> _scratch;
@@ -94,30 +90,31 @@ internal sealed class ChosenValues<T>(ChosenColumnNode<T> column) : ChosenValues
     /// <summary>Whether <paramref name="group"/> has no chosen row: no candidate, or no row its filter keeps.</summary>
     internal bool Missing(int group) => _missing[Place(group)];
 
-    internal override void EnsureGroups(ReadOnlySpan<int> groups, int most, QueryMemory? memory, VortexSession session)
+    internal override void EnsureGroups(ReadOnlySpan<int> groups, int most, MemoryAccount account, VortexSession session)
     {
         int length = Places(groups, most);
         if (length > _missing.Length)
         {
             // Each value a fetch reads is written, or its group cleared: the values and their flags rented as they
             // are, under the query's memory, and given back once the result is built.
-            GiveBack(memory);
-            _values.Grow(length, memory: memory);
-            _missing = Blocks.RentOn<bool>(memory, length);
+            GiveBack();
+            _account = account;
+            _values.Grow(length, account: account);
+            _missing = Blocks.Rent<bool>(account, length);
         }
     }
 
-    internal override void Release(QueryMemory? memory)
+    internal override void Release()
     {
-        GiveBack(memory);
+        GiveBack();
         _scratch.Return();
         ForgetPlaces();
     }
 
-    private void GiveBack(QueryMemory? memory)
+    private void GiveBack()
     {
-        _values.Return(memory);
-        Blocks.Return(memory, _missing);
+        _values.Return(_account);
+        Blocks.Return(_account, _missing);
         _missing = default;
     }
 
@@ -190,10 +187,10 @@ internal sealed class ChosenRows(VortexType type) : ChosenValues
 {
     private ColumnStore? _store;
     private CanonicalArena? _arena;
-    private QueryMemory? _memory;
+    private MemoryAccount _account = MemoryAccount.Kept;
 
     // The row of the store each place's group chose; -1 for a group without one.
-    private int[] _rows = [];
+    private Block<int> _rows;
 
     // The rows a gather takes: of a fetched batch, or of the store.
     private ScratchBlock<int> _picked;
@@ -201,25 +198,21 @@ internal sealed class ChosenRows(VortexType type) : ChosenValues
     // The store's row that stands for a group without a row, added once a fetch; -1 until one is asked for.
     private int _missing = -1;
 
-    // What the store holds of the result's memory.
-    private long _held;
-
-    internal override void EnsureGroups(ReadOnlySpan<int> groups, int most, QueryMemory? memory, VortexSession session)
+    internal override void EnsureGroups(ReadOnlySpan<int> groups, int most, MemoryAccount account, VortexSession session)
     {
-        _memory = memory;
-        int length = Places(groups, most);
-        if (length > _rows.Length)
+        if (!ReferenceEquals(account, _account))
         {
-            int capacity = Scratch.Capacity(length, _rows.Length);
-            memory?.HoldOn((capacity - _rows.Length) * (long)sizeof(int));
-            _rows = new int[capacity];
+            Release();
+            _account = account;
         }
+
+        Blocks.Ensure(_account, ref _rows, Places(groups, most));
 
         if (_store is null)
         {
             VortexSessionOptions options = session.Options;
-            _store = ColumnStores.Create(VortexTypes.ToDType(type.Nullable, new DTypeArena()), QueryMemory.AccountOf(memory), options.Extensions);
-            _arena = new CanonicalArena(16, QueryMemory.AccountOf(memory));
+            _store = ColumnStores.Create(VortexTypes.ToDType(type.Nullable, new DTypeArena()), _account, options.Extensions);
+            _arena = new CanonicalArena(16, _account);
         }
 
         // Each fetch keeps its own rows: the store emptied, its buffers kept, none of its rows accepted.
@@ -228,17 +221,15 @@ internal sealed class ChosenRows(VortexType type) : ChosenValues
         _missing = -1;
     }
 
-    internal override void Release(QueryMemory? memory)
+    internal override void Release()
     {
         _store?.Release();
         _arena?.Reset();
         _store = null;
         _arena = null;
-        memory?.LetGo(_held + (_rows.Length * (long)sizeof(int)));
-        _held = 0;
-        _rows = [];
+        Blocks.Return(_account, _rows);
+        _rows = default;
         Scratch.Return(ref _picked);
-        _memory = null;
         ForgetPlaces();
     }
 
@@ -271,18 +262,6 @@ internal sealed class ChosenRows(VortexType type) : ChosenValues
         for (int i = 0; i < groups.Length; i++)
         {
             _rows[Place(groups[i])] = start + i;
-        }
-    }
-
-    internal override async ValueTask HoldReadAsync(CancellationToken cancellationToken)
-    {
-        // A fetch of one choice makes room for its columns alone.
-        long more = _store is null ? 0 : More();
-        if (more > 0 && _memory is { } memory)
-        {
-            await memory.TakeInTurnAsync(more, cancellationToken).ConfigureAwait(false);
-            memory.Measure(more);
-            _held += more;
         }
     }
 
@@ -319,25 +298,12 @@ internal sealed class ChosenRows(VortexType type) : ChosenValues
                 _store!.AppendDefault();
             }
 
-            long more = More();
-            if (more > 0)
-            {
-                _memory?.HoldOn(more);
-                _held += more;
-            }
-
-            _missing = _store.Rows - 1;
+            _missing = _store!.Rows - 1;
         }
 
         return _missing;
     }
 
-    /// <summary>The rows appended accepted, and what the store came to hold past what is reserved for it: its buffers, grown by doubling, at most twice its bytes.</summary>
-    private long More()
-    {
-        _store!.Commit();
-        return (2 * _store.CommittedBytes) - _held;
-    }
 }
 
 /// <summary>A column of chosen rows that holds no single value, in a result: the groups' rows gathered from where the fetch kept them.</summary>
@@ -356,23 +322,10 @@ internal sealed class ChosenRowsColumn(string name, VortexType type, IChosenColu
 /// </summary>
 internal static class ChosenFetch
 {
-    /// <summary>The groups whose chosen rows are read at once when memory is short.</summary>
-    private const int LeastAtOnce = 1_024;
-
-    /// <summary>The rows of a batch of <paramref name="batchRows"/> at most whose chosen rows are read alone: as many as the budget leaves the take that reads them.</summary>
-    internal static int Batched(ScanSpec spec, QueryMemory? memory, int batchRows)
-    {
-        int rows = memory is null ? 0 : AggregationEngine.Batched(spec, memory, lanes: 1).Options.BatchRows;
-        return rows > 0 ? Math.Min(rows, batchRows) : batchRows;
-    }
-
     /// <summary>
-    /// How many of the <paramref name="rows"/> left of a batch have their chosen rows read at once: all of them, or a few when
-    /// memory is short, whose texts and lists weigh what no one knows before they are read.
+    /// Fetches the columns of the chosen rows of <paramref name="groups"/> into <paramref name="outcome"/>, all of it in the
+    /// memory the outcome is read in.
     /// </summary>
-    internal static int AtOnce(QueryMemory? memory, int rows) => memory is { IsShort: true } ? Math.Min(rows, LeastAtOnce) : rows;
-
-    /// <summary>Fetches the columns of the chosen rows of <paramref name="groups"/> into <paramref name="outcome"/>.</summary>
     /// <param name="outcome">The aggregation whose slots hold the positions, and where the values go.</param>
     /// <param name="source">The source the pass read.</param>
     /// <param name="spec">The pass's scan, whose options the take keeps; its filter is not applied again, the rows being kept already.</param>
@@ -380,19 +333,13 @@ internal static class ChosenFetch
     /// <param name="groups">The groups whose rows are read.</param>
     /// <param name="cancellationToken">Cancels the take.</param>
     /// <param name="choice">The one choice whose rows are read, by its place in the plan; every one by default.</param>
+    /// <exception cref="VortexMemoryException">There is no room for the rows of so many groups now: some may be read, and are let go with the outcome's.</exception>
     internal static async ValueTask FetchAsync(
         AggregationOutcome outcome, ScanSource source, ScanSpec spec, ScanCounters metrics, BlockSlice<int> groups, CancellationToken cancellationToken, int choice = -1)
     {
         (IAggregateNode Row, int[] Columns)[] choices = choice < 0 ? outcome.Plan.ChosenRows : [outcome.Plan.ChosenRows[choice]];
-
-        // Reserved under the result's memory while the take runs, with the lanes that read it: the blocks the rows are sorted
-        // and read by, and what the take may make of the positions, a long a group and choice, as a dataset's objects each
-        // list their own. The take reads the sorted positions in place.
         int entries = groups.Length * choices.Length;
-        long beside = ((entries < LeastSorted ? 3 : 5) * Blocks.BytesFor<long>(entries)) + (2 * Blocks.BytesFor<int>(entries));
-        int degree = source.Session.DegreeOf(spec.Options.DegreeOfParallelism);
-        QueryMemory? memory = outcome.Memory;
-        using Rereading rereading = await Rereading.BeginAsync(memory, degree, spec, beside, cancellationToken).ConfigureAwait(false);
+        MemoryAccount account = outcome.Account;
         IChosenColumn[] chosen = outcome.Plan.Chosen;
         int most = 0;
         foreach (int group in groups.Span)
@@ -404,34 +351,41 @@ internal static class ChosenFetch
         {
             foreach (int column in columns)
             {
-                outcome.ChosenOf(chosen[column]).EnsureGroups(groups.Span, most, memory, source.Session);
+                outcome.ChosenOf(chosen[column]).EnsureGroups(groups.Span, most, account, source.Session);
             }
+        }
+
+        // On as many lanes as the memory has room for.
+        ScanSpec pass = spec;
+        if (outcome.Room is { } room)
+        {
+            int degree = source.Session.DegreeOf(spec.Options.DegreeOfParallelism);
+            int lanes = room.Work.Lanes(degree, AggregationEngine.LanePages);
+            pass = AggregationEngine.Batched(spec, room.Work, lanes);
+            pass = lanes < degree ? pass with { Options = pass.Options with { DegreeOfParallelism = lanes } } : pass;
         }
 
         // Each row a group chose, with the choice and the group it serves; a group without a row
         // for a choice has the choice's columns left empty.
-        Block<long> positions = Blocks.Rent<long>(entries);
+        Block<long> positions = default;
         Block<long> owners = default;
         Block<int> rowOf = default;
         Block<int> groupOf = default;
         try
         {
-            owners = Blocks.Rent<long>(entries);
-            rowOf = Blocks.Rent<int>(entries);
-            groupOf = Blocks.Rent<int>(entries);
-
-            // On as many lanes as were admitted, the scan's own when that is all it asked for.
-            ScanSpec pass = rereading.Pass;
-            pass = pass with { Options = pass.Options with { DegreeOfParallelism = rereading.Lanes < degree ? rereading.Lanes : spec.Options.DegreeOfParallelism } };
+            positions = Blocks.Rent<long>(account, entries);
+            owners = Blocks.Rent<long>(account, entries);
+            rowOf = Blocks.Rent<int>(account, entries);
+            groupOf = Blocks.Rent<int>(account, entries);
             await ReadChosenAsync(outcome, source, pass, metrics, groups, chosen, choices, positions, owners, rowOf, groupOf, cancellationToken)
                 .ConfigureAwait(false);
         }
         finally
         {
-            Blocks.Return(positions);
-            Blocks.Return(owners);
-            Blocks.Return(rowOf);
-            Blocks.Return(groupOf);
+            Blocks.Return(account, positions);
+            Blocks.Return(account, owners);
+            Blocks.Return(account, rowOf);
+            Blocks.Return(account, groupOf);
         }
     }
 
@@ -476,7 +430,7 @@ internal static class ChosenFetch
         // A take reads its positions in order, each once: the rows sorted, a row two choices share
         // read for both. Each choice lists, in that order, the row of the take it reads and the
         // group it serves.
-        Sort(positions, owners, count);
+        Sort(outcome.Account, positions, owners, count);
         for (int r = 0; r < choices.Length; r++)
         {
             ofChoice[r + 1] += ofChoice[r];
@@ -556,11 +510,6 @@ internal static class ChosenFetch
                 read[r] = until;
             }
 
-            foreach (IChosenColumn column in chosen)
-            {
-                await outcome.ChosenOf(column).HoldReadAsync(cancellationToken).ConfigureAwait(false);
-            }
-
             first += rows;
         }
 
@@ -582,7 +531,7 @@ internal static class ChosenFetch
     /// many passes as the largest position has digits. A position is a row of the source, so two
     /// passes order four million rows; a comparison sort of a million would take ten times longer.
     /// </summary>
-    private static void Sort(Block<long> positions, Block<long> owners, int count)
+    private static void Sort(MemoryAccount account, Block<long> positions, Block<long> owners, int count)
     {
         if (count < LeastSorted)
         {
@@ -598,11 +547,13 @@ internal static class ChosenFetch
 
         Block<long> fromPositions = positions;
         Block<long> fromOwners = owners;
-        Block<long> intoPositions = Blocks.Rent<long>(count);
-        Block<long> intoOwners = Blocks.Rent<long>(count);
+        Block<long> intoPositions = default;
+        Block<long> intoOwners = default;
         Block<int> starts = Blocks.Rent<int>(1 << DigitBits);
         try
         {
+            intoPositions = Blocks.Rent<long>(account, count);
+            intoOwners = Blocks.Rent<long>(account, count);
             for (int shift = 0; shift < 64 && (largest >> shift) > 0; shift += DigitBits)
             {
                 starts.Clear();
@@ -637,8 +588,8 @@ internal static class ChosenFetch
         finally
         {
             // The rented pair is whichever two the passes did not leave the result in.
-            Blocks.Return(fromPositions.SameBytes(positions) ? intoPositions : fromPositions);
-            Blocks.Return(fromOwners.SameBytes(owners) ? intoOwners : fromOwners);
+            Blocks.Return(account, fromPositions.SameBytes(positions) ? intoPositions : fromPositions);
+            Blocks.Return(account, fromOwners.SameBytes(owners) ? intoOwners : fromOwners);
             Blocks.Return(starts);
         }
     }
