@@ -114,6 +114,29 @@ internal sealed class CardinalitySketch : IGroupSketch<CardinalitySketch>
         Set(hash);
     }
 
+    /// <summary>Adds <paramref name="hashes"/>, distinct ones and <see cref="ExactLimit"/> at most: a sketch of no value keeps them in one array.</summary>
+    internal void AddDistinct(ReadOnlySpan<ulong> hashes)
+    {
+        if (_hashes is not { } held || _exact > 0)
+        {
+            foreach (ulong hash in hashes)
+            {
+                Add(hash);
+            }
+
+            return;
+        }
+
+        if (hashes.Length > held.Length)
+        {
+            _hashes = new ulong[Math.Max(4, (int)BitOperations.RoundUpToPowerOf2((uint)hashes.Length))];
+            _held += (long)(_hashes.Length - held.Length) * sizeof(ulong);
+        }
+
+        hashes.CopyTo(_hashes);
+        _exact = hashes.Length;
+    }
+
     /// <summary>Whether the sketch holds every register, its last form: what it holds then grows by no value.</summary>
     internal bool IsDense => _dense is not null;
 
@@ -401,6 +424,32 @@ internal sealed class CardinalitySketch : IGroupSketch<CardinalitySketch>
         }
     }
 
+    /// <summary>The hashes of an exact sketch <see cref="Encode"/> wrote, 8 bytes each; false for one of registers.</summary>
+    /// <exception cref="VortexFormatException">The bytes do not hold a sketch.</exception>
+    internal static bool TryReadExact(ReadOnlySpan<byte> bytes, out ReadOnlySpan<byte> hashes)
+    {
+        hashes = default;
+        if (bytes.IsEmpty)
+        {
+            throw new VortexFormatException("A distinct sketch of no bytes.");
+        }
+
+        if (bytes[0] != ExactForm)
+        {
+            return false;
+        }
+
+        int at = 1;
+        ulong count = Varint.Read64<Errors>(bytes, ref at);
+        if (count > ExactLimit || (ulong)(bytes.Length - at) != count * sizeof(ulong))
+        {
+            throw new VortexFormatException($"A distinct sketch says {count} hashes in {bytes.Length - at} bytes.");
+        }
+
+        hashes = bytes[at..];
+        return true;
+    }
+
     /// <summary>
     /// Merges the sketch <see cref="Encode"/> wrote, as <see cref="Merge"/> merges a sketch: the union of their hashes,
     /// or each register's maximum, so that the sketch holds what adding the values of both would have made it hold.
@@ -408,30 +457,19 @@ internal sealed class CardinalitySketch : IGroupSketch<CardinalitySketch>
     /// <exception cref="VortexFormatException">The bytes do not hold a sketch.</exception>
     public void MergeEncoded(ReadOnlySpan<byte> bytes)
     {
-        if (bytes.IsEmpty)
+        if (TryReadExact(bytes, out ReadOnlySpan<byte> hashes))
         {
-            throw new VortexFormatException("A distinct sketch of no bytes.");
+            for (; !hashes.IsEmpty; hashes = hashes[sizeof(ulong)..])
+            {
+                Add(BinaryPrimitives.ReadUInt64LittleEndian(hashes));
+            }
+
+            return;
         }
 
         int at = 1;
         switch (bytes[0])
         {
-            case ExactForm:
-            {
-                ulong count = Varint.Read64<Errors>(bytes, ref at);
-                if (count > ExactLimit || (ulong)(bytes.Length - at) != count * sizeof(ulong))
-                {
-                    throw new VortexFormatException($"A distinct sketch says {count} hashes in {bytes.Length - at} bytes.");
-                }
-
-                for (; at < bytes.Length; at += sizeof(ulong))
-                {
-                    Add(BinaryPrimitives.ReadUInt64LittleEndian(bytes[at..]));
-                }
-
-                return;
-            }
-
             case SparseForm:
             {
                 ulong count = Varint.Read64<Errors>(bytes, ref at);

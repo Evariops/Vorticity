@@ -12,12 +12,12 @@ using Vorticity.Indexes;
 namespace Vorticity.Aggregating;
 
 /// <summary>
-/// An approximate distinct count per group, over a fixed-seed XXH3-64 of each value's bytes: a group's first distinct
-/// hashes, then a <see cref="CardinalitySketch"/> past them, which spills as its hashes or its set registers.
+/// An approximate distinct count per group, over a fixed-seed XXH3-64 of each value's bytes: a group's distinct hashes, in
+/// the order they came, while a sketch would keep them exactly, then the registers of a <see cref="CardinalitySketch"/>.
 /// </summary>
-internal abstract class CardinalitySlot() : SketchSlot<CardinalitySketch, ulong, long>(FirstHashes)
+internal abstract class CardinalitySlot() : SketchSlot<CardinalitySketch, ulong, long>(FirstHashes, CardinalitySketch.ExactLimit)
 {
-    /// <summary>The distinct hashes a group keeps in line: as many take the least array of a sketch.</summary>
+    /// <summary>The distinct hashes a group keeps in line, before a cell of twice as many.</summary>
     private const int FirstHashes = 4;
 
     /// <summary>What a value may add at most: a register entry, or a hash kept exactly.</summary>
@@ -30,32 +30,42 @@ internal abstract class CardinalitySlot() : SketchSlot<CardinalitySketch, ulong,
     /// <summary>Another table's sketch taken as it is: its arrays are its own, which no account hands out.</summary>
     private protected override bool Adopts(CardinalitySketch sketch) => true;
 
-    private protected override void AddFirsts(CardinalitySketch sketch, ReadOnlySpan<ulong> firsts)
-    {
-        foreach (ulong hash in firsts)
-        {
-            sketch.Add(hash);
-        }
-    }
+    private protected override void AddFirsts(CardinalitySketch sketch, ReadOnlySpan<ulong> firsts) => sketch.AddDistinct(firsts);
 
     private protected override void AddFirst(int group, ulong first) => Add(group, first);
 
     /// <summary>The hashes ascending, as an exact sketch keeps them, with no sketch made.</summary>
     private protected override void EncodeFirsts(ReadOnlySpan<ulong> firsts, ref CardinalitySketch? scratch, IBufferWriter<byte> into)
     {
-        Span<ulong> sorted = stackalloc ulong[FirstHashes];
+        Span<ulong> sorted = stackalloc ulong[CardinalitySketch.ExactLimit];
         sorted = sorted[..firsts.Length];
         firsts.CopyTo(sorted);
         sorted.Sort();
-        into.Advance(CardinalitySketch.EncodeExact(sorted, into.GetSpan(CardinalitySketch.ExactBytes(FirstHashes))));
+        into.Advance(CardinalitySketch.EncodeExact(sorted, into.GetSpan(CardinalitySketch.ExactBytes(sorted.Length))));
     }
 
-    /// <summary>Adds a value's hash to a group's: among its first hashes while it has room for one more, else to its sketch, counting what it grows by.</summary>
+    /// <summary>The hashes of a sketch that keeps them exactly, which the group may keep as well: a table of sketches of few values makes none.</summary>
+    private protected override bool TryAddEncoded(int group, ReadOnlySpan<byte> encoded)
+    {
+        if (!CardinalitySketch.TryReadExact(encoded, out ReadOnlySpan<byte> hashes))
+        {
+            return false;
+        }
+
+        for (; !hashes.IsEmpty; hashes = hashes[sizeof(ulong)..])
+        {
+            Add(group, BinaryPrimitives.ReadUInt64LittleEndian(hashes));
+        }
+
+        return true;
+    }
+
+    /// <summary>Adds a value's hash to a group's: among those it keeps while it may keep one more, else to its sketch, counting what it grows by.</summary>
     private protected void Add(int group, ulong hash)
     {
         ref byte count = ref Counts[group];
         int held = count;
-        if (held != InSketch)
+        if (held <= FirstHashes)
         {
             Span<ulong> firsts = Firsts.Slice(group * FirstHashes, FirstHashes);
             for (int k = 0; k < held; k++)
@@ -72,6 +82,15 @@ internal abstract class CardinalitySlot() : SketchSlot<CardinalitySketch, ulong,
                 count = (byte)(held + 1);
                 return;
             }
+        }
+        else if (held != InSketch && FirstsOf(group).Contains(hash))
+        {
+            return;
+        }
+
+        if (TryKeep(group, hash))
+        {
+            return;
         }
 
         CardinalitySketch sketch = Sketch(group);

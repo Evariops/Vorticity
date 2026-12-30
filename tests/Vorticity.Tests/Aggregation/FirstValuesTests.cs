@@ -1,5 +1,5 @@
-// The first values of a group, which a quantile and an approximate distinct count keep in line rather than in a sketch of
-// the group's own: against the sketches fed the same values, through a step, a merge, a move, a spill and a stream's keep.
+// The first values of a group, which a quantile and an approximate distinct count keep themselves, in line or in a cell,
+// rather than in a sketch of the group's own: against the sketches fed the same values, through a step, a merge, a move, a spill and a stream's keep.
 using System;
 using System.Buffers;
 using System.Collections.Generic;
@@ -42,7 +42,7 @@ public sealed class FirstValuesTests
         },
         static values => values.Count <= 8);
 
-    /// <summary>A distinct count's groups of four distinct values or fewer have no sketch, and every group's state is that of a sketch of its values.</summary>
+    /// <summary>A distinct count's groups of 64 distinct values or fewer have no sketch, and every group's state is that of a sketch of its values.</summary>
     [Fact]
     public void ADistinctCountsFirstHashesAreThoseOfItsSketch() => Same(
         static () => new FixedCardinalitySlot<double>(StorageKind.Primitive),
@@ -56,7 +56,39 @@ public sealed class FirstValuesTests
 
             return (sketch, sketch.Estimate());
         },
-        static values => values.Distinct().Count() <= 4);
+        static values => values.Distinct().Count() <= CardinalitySketch.ExactLimit);
+
+    /// <summary>
+    /// A distinct count of thousands of groups of 5 to 64 values each makes no object of a group's own, and takes its
+    /// blocks back from the pool: a sketch and its arrays each was 200 to 1 200 bytes a group for the collector to follow and to free.
+    /// </summary>
+    [Theory]
+    [InlineData(6)]
+    [InlineData(40)]
+    public void GroupsOfAFewValuesMakeNoObjectOfTheirOwn(int each)
+    {
+        const int Many = 20_000;
+        using QueryMemory memory = new QueryMemory(new QueryMemoryBudget(256 << 20));
+        List<double>[] rows = [.. Enumerable.Range(0, Many).Select(g => (List<double>)[.. Enumerable.Range(0, each).Select(i => (g * 100.0) + i)])];
+        long least = long.MaxValue;
+        for (int round = 0; round < 5; round++)
+        {
+            TableArrays account = new TableArrays(memory);
+            FixedCardinalitySlot<double> slot = new FixedCardinalitySlot<double>(StorageKind.Primitive);
+            slot.Govern(account);
+            slot.EnsureGroups(Many);
+            (CanonicalArena arena, int node, int[] groups) = Batch(new Random(5), rows);
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            slot.StepRows(new BatchInput(1, arena, node, groups.Length, default), groups);
+            least = Math.Min(least, GC.GetAllocatedBytesForCurrentThread() - before);
+            Assert.Equal(each, slot.Result(Many - 1));
+            slot.Release();
+            account.LetGo();
+        }
+
+        // The blocks the pool did not have, which other tests take from it, and nothing a group.
+        Assert.InRange(least, 0, Many * 32);
+    }
 
     private static void Same<TSketch, TFirst, TResult>(
         Func<SketchSlot<TSketch, TFirst, TResult>> make, Func<List<double>, (TSketch Sketch, TResult Answer)> alone, Func<List<double>, bool> inLine)
@@ -67,7 +99,7 @@ public sealed class FirstValuesTests
         using QueryMemory memory = new QueryMemory(new QueryMemoryBudget(256 << 20));
 
         // Two lanes, some groups of one, some of the other, some of both; and a third of none, whose groups come later.
-        List<double>[][] rows = [Values(random, 6), Values(random, 14)];
+        List<double>[][] rows = [Values(random, 6), Values(random, 140)];
         TableArrays[] accounts = [new TableArrays(memory), new TableArrays(memory), new TableArrays(memory)];
         SketchSlot<TSketch, TFirst, TResult>[] lanes = new SketchSlot<TSketch, TFirst, TResult>[2];
         for (int lane = 0; lane < lanes.Length; lane++)
@@ -168,6 +200,13 @@ public sealed class FirstValuesTests
     /// <summary>Every group's values stepped into <paramref name="slot"/>, the rows of all of them shuffled.</summary>
     private static void Step(AggregateSlot slot, Random random, List<double>[] values)
     {
+        (CanonicalArena arena, int node, int[] groups) = Batch(random, values);
+        slot.StepRows(new BatchInput(1, arena, node, groups.Length, default), groups);
+    }
+
+    /// <summary>A batch of every group's values, shuffled, and each row's group.</summary>
+    private static (CanonicalArena Arena, int Node, int[] Groups) Batch(Random random, List<double>[] values)
+    {
         (int Group, double Value)[] rows = [.. values.SelectMany(static (list, group) => list.Select(value => (group, value)))];
         random.Shuffle(rows);
         CanonicalArena arena = new CanonicalArena();
@@ -175,7 +214,7 @@ public sealed class FirstValuesTests
         VortexBuffer buffer = arena.Allocate(rows.Length * sizeof(double), 8, out Span<byte> into);
         MemoryMarshal.AsBytes<double>(rows.Select(static r => r.Value).ToArray()).CopyTo(into);
         int node = arena.AddPrimitive(dtype, rows.Length, Validity.NonNullable, PType.F64, buffer);
-        slot.StepRows(new BatchInput(1, arena, node, rows.Length, default), [.. rows.Select(static r => r.Group)]);
+        return (arena, node, [.. rows.Select(static r => r.Group)]);
     }
 
     private static double Allocated(Func<object> make)
