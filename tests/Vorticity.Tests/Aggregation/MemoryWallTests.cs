@@ -146,6 +146,22 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
         }
     }
 
+    public static TheoryData<string, int, int> CopyCases
+    {
+        get
+        {
+            TheoryData<string, int, int> cases = [];
+            foreach (string question in s_questions.Keys)
+            {
+                cases.Add(question, 1, 1);
+                cases.Add(question, 4, 1);
+                cases.Add(question, 4, 4);
+            }
+
+            return cases;
+        }
+    }
+
     [Theory]
     [MemberData(nameof(Cases))]
     public async Task TenTimesTheRowsHoldNoMore(string question, int degree, int together)
@@ -216,17 +232,11 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
 
     /// <summary>
     /// The same over a file read by copy, as a store's objects are, whose segments the session's cache keeps: they are the
-    /// process's to let go of, and no part of what the question holds.
+    /// process's to let go of, and no part of what the question holds. Every question alone and beside three others: what
+    /// each reads ahead leaves the tables of all four their room, where a quarter of the budget each left them none.
     /// </summary>
     [Theory]
-    [InlineData("numbers", 1, 1)]
-    [InlineData("numbers", 4, 1)]
-    [InlineData("as they stream", 1, 1)]
-    [InlineData("as they stream", 4, 1)]
-    [InlineData("first rows", 4, 1)]
-    [InlineData("first rows as they stream", 1, 1)]
-    [InlineData("texts of the greatest", 4, 1)]
-    [InlineData("texts of the greatest", 4, 4)]
+    [MemberData(nameof(CopyCases))]
     public async Task AFileReadByCopyHoldsNoMore(string question, int degree, int together)
     {
         long held = await PeakAsync(question, degree, together, Budget, files.ManyPath, maps: false);

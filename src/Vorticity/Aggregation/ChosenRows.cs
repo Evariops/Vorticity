@@ -46,6 +46,12 @@ internal abstract class ChosenValues
     /// </summary>
     internal abstract void Read(RecordBatch batch, int node, int first, ReadOnlySpan<int> rows, ReadOnlySpan<int> groups);
 
+    /// <summary>
+    /// Holds what the batch read added, whose values weigh what no one knows before they are read: in turn, between two
+    /// batches of the take, and past the ceiling once nothing else goes on that would make the room.
+    /// </summary>
+    internal virtual ValueTask HoldReadAsync(CancellationToken cancellationToken) => default;
+
     /// <summary>The place of <paramref name="group"/>'s value: the group itself, or its place among a fetch's few groups.</summary>
     protected int Place(int group) => _places is null ? group : _places[group];
 
@@ -262,10 +268,21 @@ internal sealed class ChosenRows(VortexType type) : ChosenValues
 
         int start = _store!.Rows;
         StoreRows.Append(_store, batch.Arena, CanonicalFilter.Apply(batch.Arena, node, _picked.AsSpan(0, groups.Length)), validated: true);
-        Kept();
         for (int i = 0; i < groups.Length; i++)
         {
             _rows[Place(groups[i])] = start + i;
+        }
+    }
+
+    internal override async ValueTask HoldReadAsync(CancellationToken cancellationToken)
+    {
+        // A fetch of one choice makes room for its columns alone.
+        long more = _store is null ? 0 : More();
+        if (more > 0 && _memory is { } memory)
+        {
+            await memory.TakeInTurnAsync(more, cancellationToken).ConfigureAwait(false);
+            memory.Measure(more);
+            _held += more;
         }
     }
 
@@ -302,23 +319,24 @@ internal sealed class ChosenRows(VortexType type) : ChosenValues
                 _store!.AppendDefault();
             }
 
-            Kept();
+            long more = More();
+            if (more > 0)
+            {
+                _memory?.HoldOn(more);
+                _held += more;
+            }
+
             _missing = _store.Rows - 1;
         }
 
         return _missing;
     }
 
-    /// <summary>The rows appended accepted, and what the store holds reserved: its buffers, grown by doubling, at most twice its bytes.</summary>
-    private void Kept()
+    /// <summary>The rows appended accepted, and what the store came to hold past what is reserved for it: its buffers, grown by doubling, at most twice its bytes.</summary>
+    private long More()
     {
         _store!.Commit();
-        long reserved = 2 * _store.CommittedBytes;
-        if (reserved > _held)
-        {
-            _memory?.HoldOn(reserved - _held);
-            _held = reserved;
-        }
+        return (2 * _store.CommittedBytes) - _held;
     }
 }
 
@@ -536,6 +554,11 @@ internal static class ChosenFetch
                 }
 
                 read[r] = until;
+            }
+
+            foreach (IChosenColumn column in chosen)
+            {
+                await outcome.ChosenOf(column).HoldReadAsync(cancellationToken).ConfigureAwait(false);
             }
 
             first += rows;
