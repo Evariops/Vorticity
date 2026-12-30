@@ -715,6 +715,7 @@ internal sealed class PrefixPieces : IDisposable
             {
                 if (TryFill(in step, room, out landing) is { } more)
                 {
+                    room.StandBehind();
                     _isEnded = !more;
                     return more || _table!.Count > First;
                 }

@@ -3261,8 +3261,8 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
 
     /// <summary>
     /// Runs a split on the consumer's flow, in its turn: one a lane left to it, one no lane decoded, or every one of a scan of
-    /// one lane. Refused a block, what the lanes made ready ahead goes, then the consumer waits for all the split lacked, and
-    /// makes it again; a split the memory will never have the room for is cut in two (<see cref="TryCut"/>).
+    /// one lane. Refused a block, what the lanes made ready ahead goes, then what the scan keeps for the splits after it, then the
+    /// consumer waits for all the split lacked, and makes it again; a split the memory will never have the room for is cut in two (<see cref="TryCut"/>).
     /// </summary>
     /// <param name="lane">The split's lane.</param>
     /// <param name="read">Whether the split's segments are to be claimed again: false for a split read and never decoded.</param>
@@ -3299,6 +3299,12 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
                         for (int level = 0; !_room.TryFit() && await makeRoom(level).ConfigureAwait(false); level++)
                         {
                         }
+                    }
+
+                    // It waits holding nothing: what it kept for the splits after this one is read again.
+                    lane.Context.LetKeptGo();
+                    while (!_room.TryFit() && await LetAllGoAsync(lane.Sequence).ConfigureAwait(false))
+                    {
                     }
                 }
 
@@ -3422,7 +3428,7 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
             }
 
             lane.Context.ResetBatch();
-            lane.Context.LetBatchBlocksGo();
+            lane.Context.LetKeptGo();
             lane.Dropped = true;
             any = true;
         }
@@ -3491,14 +3497,14 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
                 Unbind(lane);
                 lane.Parked = false;
                 lane.Context.ResetBatch();
-                lane.Context.LetBatchBlocksGo();
+                lane.Context.LetKeptGo();
                 lane.Dropped = true;
             }
 
             // And the blocks the lanes that hold no split keep for their next batch.
             for (int i = 0; i < lanes.IdleCount; i++)
             {
-                lanes.LaneAt(i).Context.LetBatchBlocksGo();
+                lanes.LaneAt(i).Context.LetKeptGo();
             }
         }
     }

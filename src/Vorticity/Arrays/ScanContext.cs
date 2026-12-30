@@ -600,10 +600,21 @@ internal sealed class ScanContext : IDisposable
     }
 
     /// <summary>
-    /// Gives the pool back the blocks the context kept of its batch before, once that batch is reset: what a job short of
-    /// room has its inputs' idle lanes do, a batch decoded here renting them anew.
+    /// Gives back the blocks the context keeps from one batch to the next, once that batch is reset: those of its arena, of the
+    /// blobs it remembers parsed and of its slices, which the next batch takes anew. What its lane does before it waits for
+    /// memory, holding nothing.
     /// </summary>
-    internal void LetBatchBlocksGo() => _batchCanonical.Reset();
+    internal void LetKeptGo()
+    {
+        _batchCanonical.Reset();
+        if (_memory is { } memory)
+        {
+            memory.Blobs?.Forget();
+            memory.Slice?.Reset();
+            memory.Slicing = false;
+            memory.SliceBuilding = null;
+        }
+    }
 
     /// <summary>
     /// What takes the variant of the chunk a flat layout decodes next as its shredding holds it; null clears it, which the

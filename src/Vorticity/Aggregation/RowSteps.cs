@@ -153,6 +153,7 @@ internal sealed class SteppedRows : IAsyncEnumerator<RecordBatch>
                 _current?.Dispose();
                 _current = await _room.DoAsync(() => Given(batch), _cancellationToken).ConfigureAwait(false);
                 _given += _kept.Count;
+                _room.StandBehind();
                 return true;
             }
         }

@@ -49,6 +49,12 @@ internal class MemoryCeiling
     /// <summary>The bytes the states being laid out will give back.</summary>
     internal long Promised { get; set; }
 
+    /// <summary>
+    /// The page that nobody takes but who lays a state out: without it, states that all begin to at once would each wait for
+    /// the first page of the others. The largest of the works' that began under it.
+    /// </summary>
+    internal long Spare { get; set; }
+
     /// <summary>The works that began under it and did not end, those whose caller reads a batch among them. Under the engine's lock.</summary>
     internal int Works { get; set; }
 
@@ -61,8 +67,11 @@ internal class MemoryCeiling
     /// <summary>Whether anyone lacks room under it, waiting or making some: what is free is theirs. Read without the lock.</summary>
     internal bool IsBusy => Volatile.Read(ref _busy) != 0;
 
-    /// <summary>Whether <paramref name="bytes"/> more fit under it.</summary>
-    internal bool HasRoom(long bytes) => Taken + bytes <= Limit;
+    /// <summary>Whether <paramref name="bytes"/> more fit under it, those of a state being laid out (<see cref="Spare"/>) or not.</summary>
+    internal bool HasRoom(long bytes, bool laysOut) => Lack(bytes, laysOut) <= 0;
+
+    /// <summary>What <paramref name="bytes"/> more lack to fit under it; none or less when they do.</summary>
+    internal long Lack(long bytes, bool laysOut) => Taken + bytes + (laysOut ? 0 : Spare) - Limit;
 
     /// <summary>Whether this ceiling is <paramref name="other"/>, or under it.</summary>
     internal bool IsUnder(MemoryCeiling other)

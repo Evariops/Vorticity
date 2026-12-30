@@ -100,6 +100,21 @@ internal sealed class Room : MemoryHolder, IDisposable
     internal bool IsKept { get; init; }
 
     /// <summary>
+    /// Whether what it holds serves a lane that goes on by another room of the work (<see cref="StandBehind"/>): it gives
+    /// nothing back before that one has its memory, and nobody waits for it to.
+    /// </summary>
+    internal bool IsBehind => Volatile.Read(ref _isBehind);
+
+    private bool _isBehind;
+
+    /// <summary>
+    /// From here to its next attempt (<see cref="FitAsync"/>), the lane goes on by another room of the work, if at all: that of
+    /// who reads the batch it gives, that of the rows it asks for, or that of a scan that reads for it. Said by each step of a
+    /// query whose batches are another step's; not by a scan, whose lane adds them to its state and comes back.
+    /// </summary>
+    internal void StandBehind() => Volatile.Write(ref _isBehind, true);
+
+    /// <summary>
     /// Before an attempt, the first or one that was refused: waits for all the last one lacked. The attempt gave back all it
     /// had taken by then.
     /// </summary>
@@ -111,6 +126,7 @@ internal sealed class Room : MemoryHolder, IDisposable
     {
         long more;
         long over;
+        Volatile.Write(ref _isBehind, false);
         lock (_gate)
         {
             _kept = 0;
@@ -124,7 +140,7 @@ internal sealed class Room : MemoryHolder, IDisposable
         }
 
         LetGo(over);
-        return more <= 0 ? new ValueTask<bool>(true) : WaitAsync(more, cancellationToken);
+        return more <= 0 ? new ValueTask<bool>(true) : WaitAsync(cancellationToken);
     }
 
     /// <summary>
@@ -327,9 +343,18 @@ internal sealed class Room : MemoryHolder, IDisposable
         }
     }
 
-    private async ValueTask<bool> WaitAsync(long more, CancellationToken cancellationToken)
+    private async ValueTask<bool> WaitAsync(CancellationToken cancellationToken)
     {
-        Wanted = more;
+        // What was lent to the last attempt goes back meanwhile: lanes that each kept theirs would wait for one another.
+        long lent;
+        lock (_gate)
+        {
+            lent = Math.Max(0, _credit - _stocked);
+            _credit -= lent;
+            Wanted = Math.Max(Work.PageBytes, Work.InPages(_need) - _out - _credit);
+        }
+
+        LetGo(lent);
         if (!await Engine.TurnAsync(this, laysOut: false, cancellationToken).ConfigureAwait(false))
         {
             return false;

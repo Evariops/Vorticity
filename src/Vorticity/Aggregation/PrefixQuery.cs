@@ -458,6 +458,7 @@ internal sealed class PrefixQuery : ResultQuery
 
                 Blocks.Return(account, kept);
                 kept = default;
+                room.StandBehind();
             }
         }
         finally

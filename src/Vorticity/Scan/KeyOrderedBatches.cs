@@ -811,10 +811,10 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
         private void LetGo()
         {
             Release();
-            _context.LetBatchBlocksGo();
+            _context.LetKeptGo();
             foreach (ScanContext lane in _lanes ?? [])
             {
-                lane.LetBatchBlocksGo();
+                lane.LetKeptGo();
             }
 
             _held.Forget(-1);

@@ -106,8 +106,8 @@ public sealed partial class ListPathsTests
     }
 
     /// <summary>
-    /// Trees whose paths are refused every room they ask for go to the scratch in the middle of one, and the rest of it to
-    /// another table under the same path: the answer is the oracle's, beside an object read as rows or not.
+    /// Trees whose paths have no room go to the scratch in the middle of one, and the rest of it to another table under the
+    /// same path: the answer is the oracle's, beside an object read as rows or not.
     /// </summary>
     [Theory]
     [InlineData(1_000)]
@@ -115,7 +115,7 @@ public sealed partial class ListPathsTests
     public async Task TreesWithNoRoomGoToTheScratch(long from)
     {
         await using MemoryObjectStore store = new MemoryObjectStore();
-        (VortexDataset created, Sample[] rows) = await CreateAsync(store, distinct: 4_000);
+        (VortexDataset created, Sample[] rows) = await CreateAsync(store, mostNodes: 1 << 16, distinct: 20_000, perSlice: 24_000);
         await created.DisposeAsync();
         AssertOracle(rows, "checkout", "cpu", from, 4_000, await AskAsync(1L << 30));
 
@@ -124,13 +124,15 @@ public sealed partial class ListPathsTests
 
         async Task<List<Frame>> AskAsync(long scratch)
         {
-            QueryMemoryBudget budget = Budgets.Of(1L << 20);
+            QueryMemoryBudget budget = Budgets.Of(4L << 20);
+            using IDisposable pressure = Budgets.Press(budget, 2L << 20);
             await using VortexSession session = VortexSession.Create(o =>
             {
                 o.MemoryBudget = budget;
                 o.ScratchBudget = new ScratchBudget(scratch);
             });
             await using VortexDataset dataset = await VortexDataset.OpenAsync(store, new DatasetOptions { Session = session }, Ct);
+            long held = budget.ReservedBytes;
             using InjectedRefusals refusals = InjectedRefusals.Arm(1, seed: 1);
             try
             {
@@ -138,7 +140,7 @@ public sealed partial class ListPathsTests
             }
             finally
             {
-                Assert.Equal(0, budget.ReservedBytes);
+                Assert.Equal(held, budget.ReservedBytes);
             }
         }
     }
@@ -241,7 +243,7 @@ public sealed partial class ListPathsTests
     /// which keep the paths of the stacks by service and type.
     /// </summary>
     private static async Task<(VortexDataset Dataset, Sample[] Rows)> CreateAsync(
-        IObjectStore store, int mostNodes = 1 << 14, int seed = 47, int slices = 4, int rollupFanout = 64, int distinct = 48)
+        IObjectStore store, int mostNodes = 1 << 14, int seed = 47, int slices = 4, int rollupFanout = 64, int distinct = 48, int perSlice = RowsPerSlice)
     {
         VortexDataset dataset = await VortexDataset.CreateAsync(store, Sample.Schema, new DatasetOptions
         {
@@ -282,13 +284,19 @@ public sealed partial class ListPathsTests
                 stack[depth - 1 - d] = $"f{d}.{node % 61}";
             }
 
+            if (distinct > 1_000 && depth > 0)
+            {
+                // As many prefixes as stacks, and more.
+                stack[0] = $"leaf{s}";
+            }
+
             stacks[s] = stack;
         }
 
         List<Sample> rows = [];
         for (int slice = 0; slice < slices; slice++)
         {
-            Sample[] append = new Sample[RowsPerSlice];
+            Sample[] append = new Sample[perSlice];
             for (int i = 0; i < append.Length; i++)
             {
                 append[i] = new Sample(
@@ -296,7 +304,7 @@ public sealed partial class ListPathsTests
             }
 
             // Two appends a slice, which a job merges into an object of its own: an append's object keeps no paths.
-            foreach (Sample[] half in (Sample[][])[append[..(RowsPerSlice / 2)], append[(RowsPerSlice / 2)..]])
+            foreach (Sample[] half in (Sample[][])[append[..(perSlice / 2)], append[(perSlice / 2)..]])
             {
                 await using ObjectDraft draft = dataset.StartObject();
                 await draft.Writer.WriteAsync<Sample>(half, Ct);

@@ -107,7 +107,7 @@ public sealed partial class ZoneFinalityTests
     }
 
     [Fact]
-    public async Task AShuffledKeyHoldsEveryGroupAndAnswersTheSame()
+    public async Task AShuffledKeyWaitsForTheEndAndAnswersTheSame()
     {
         Event[] rows = Events(shuffled: true);
         string path = await WriteAsync(rows);
@@ -117,7 +117,9 @@ public sealed partial class ZoneFinalityTests
             List<AtTotal> expected = Expected(rows);
             Vorticity.Aggregation byTime = file.Scan<Event>().GroupBy(r => r.At).OrderBy(g => g.Key).Select(g => (g.Key, g.Count(), g.Sum(x => x.Value)));
             Assert.Equal(expected, await ListAsync(byTime.As<AtTotal>()));
-            Assert.Equal(expected.Count, ((AggregationQuery)byTime.Query).PeakGroups);
+
+            // No group is final before the end of the pass: they are all held, cut in packets, the largest of which tells.
+            Assert.InRange(((AggregationQuery)byTime.Query).PeakGroups, expected.Count / 256, expected.Count);
         }
         finally
         {

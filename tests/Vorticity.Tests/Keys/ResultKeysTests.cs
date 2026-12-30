@@ -12,7 +12,7 @@ namespace Vorticity.Tests.Keys;
 /// </summary>
 public sealed partial class ResultKeysTests(ResultKeysTests.Entries entries) : IClassFixture<ResultKeysTests.Entries>
 {
-    private const int Rows = 120_000;
+    private const int Rows = 300_000;
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
@@ -36,7 +36,7 @@ public sealed partial class ResultKeysTests(ResultKeysTests.Entries entries) : I
     private async Task WalkAsync<TKey>(Func<Scan<Entry>, KeyCursorBuilder<TKey>> keys)
     {
         await using VortexSession large = Session(Budgets.Of(1L << 30));
-        QueryMemoryBudget little = Budgets.Of(512L << 10);
+        QueryMemoryBudget little = Budgets.Of(4L << 20);
         await using VortexSession small = Session(little);
         await using VortexFile wide = await large.OpenAsync(entries.Path, cancellationToken: Ct);
         await using VortexFile narrow = await small.OpenAsync(entries.Path, cancellationToken: Ct);
@@ -83,7 +83,7 @@ public sealed partial class ResultKeysTests(ResultKeysTests.Entries entries) : I
             }
         }
 
-        Assert.True(little.PeakBytes <= little.CeilingBytes + (640 << 10), $"{little.PeakBytes >> 10} KiB held at most under {little.CeilingBytes >> 10}");
+        Assert.InRange(little.PeakBytes, 1, little.CeilingBytes);
         Assert.Equal(0, little.ReservedBytes);
     }
 

@@ -837,7 +837,7 @@ internal sealed partial class TerminalScan
             }
             catch (VortexMemoryException refused) when (decodes.IsRefused(refused))
             {
-                context.LetBatchBlocksGo();
+                context.LetKeptGo();
             }
         }
 
@@ -1425,7 +1425,7 @@ internal sealed partial class TerminalScan
                     }
                     catch (VortexMemoryException refused) when (decodes.IsRefused(refused))
                     {
-                        context.LetBatchBlocksGo();
+                        context.LetKeptGo();
                     }
                 }
 

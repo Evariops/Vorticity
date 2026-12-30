@@ -462,11 +462,14 @@ internal sealed class PartRows : IAsyncDisposable
                     await TakeAsync(batch, _done, count).ConfigureAwait(false);
                     _done = _done + count < batch.RowCount ? _done + count : 0;
                     _given += count;
+                    _room.StandBehind();
                     return true;
                 }
-                catch (VortexMemoryException) when (_room.IsRefused)
+                catch (VortexMemoryException) when (_room.IsRefused || count > 1)
                 {
-                    // Taken again, once the memory had back what they held and has all they lacked.
+                    // Taken again, once the memory had back what they held and has all they lacked: fewer when it is the read
+                    // of them that has no room beside.
+                    _most = _room.IsRefused ? _most : count / 2;
                     _store.Release();
                     _arena.Reset();
                 }

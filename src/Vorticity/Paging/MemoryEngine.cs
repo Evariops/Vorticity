@@ -22,13 +22,13 @@ namespace Vorticity.Paging;
 /// <para>
 /// There is no clock, no thread and no guess. The engine wakes when a request comes, when a step, a write or a work ends, and
 /// answers under one lock, without ever waiting itself. It always gets on: a step waits for nothing, so it ends; a write waits
-/// for the disk alone; laying a state out waits for writes alone; everything else is at rest, and whoever needs the room can
-/// lay it out. Who gives memory back goes before who asks, and keeps the room of each page it gives for the next one.
+/// for the disk alone; laying a state out waits for writes alone, a page being kept free for it to begin with; everything else
+/// is at rest, and whoever needs the room can lay it out. Who gives memory back goes before who asks, and keeps the room of each page it gives for the next one.
 /// </para>
 /// <para>
 /// Each work is sure of an equal part of half its ceiling, and the rest goes to the oldest first. A state that would
 /// pass half the ceiling is laid out in pages. What cannot go, the batches being decoded or read, keeps to half of it
-/// together.
+/// together; when nobody is left to give any back, it may take more, all but the few pages a state begins with.
 /// </para>
 /// <para>
 /// Ceilings are under one another (<see cref="MemoryCeiling"/>): a request has its room when it has it under each. The
@@ -42,6 +42,9 @@ internal sealed class MemoryEngine
 
     /// <summary>The least page, under 16 MiB of memory.</summary>
     internal const int SmallestPage = 64 << 10;
+
+    /// <summary>The pages that what cannot go to disk leaves to the states in any case: an empty one begins again with them.</summary>
+    private const int StatePages = 4;
 
     /// <summary>The pages a memory is cut in, while they are neither too small nor too large.</summary>
     private const int PagesPerCeiling = 256;
@@ -206,7 +209,7 @@ internal sealed class MemoryEngine
 
         lock (Gate)
         {
-            if (!HasRoom(work, bytes) || (!space.IsGiving && (IsBusy(work) || space.Present + space.Credit + bytes > work.Limit / 2)))
+            if (!HasRoom(work, bytes, space.IsGiving) || (!space.IsGiving && (IsBusy(work) || space.Present + space.Credit + bytes > work.Limit / 2)))
             {
                 return false;
             }
@@ -235,7 +238,7 @@ internal sealed class MemoryEngine
                 return true;
             }
 
-            if (!HasRoom(work, bytes) || IsBusy(work) || PassesHalf(work, bytes) is not null)
+            if (!HasRoom(work, bytes, laysOut: false) || IsBusy(work) || PassesHalf(work, bytes) is not null)
             {
                 return false;
             }
@@ -270,7 +273,7 @@ internal sealed class MemoryEngine
 
         lock (Gate)
         {
-            return HasRoom(room.Work, bytes) && PassesHalf(room.Work, bytes) is null;
+            return HasRoom(room.Work, bytes, laysOut: false) && PassesHalf(room.Work, bytes) is null;
         }
     }
 
@@ -284,7 +287,7 @@ internal sealed class MemoryEngine
 
         lock (Gate)
         {
-            return HasRoom(work, bytes);
+            return HasRoom(work, bytes, laysOut: false);
         }
     }
 
@@ -297,7 +300,7 @@ internal sealed class MemoryEngine
     /// <param name="cancellationToken">Ends the wait; never a layout of another work's state, which goes to its end.</param>
     internal async ValueTask<bool> TurnAsync(MemoryHolder holder, bool laysOut, CancellationToken cancellationToken)
     {
-        Lacking(holder)?.Relieve(holder.Wanted);
+        Lacking(holder, laysOut)?.Relieve(holder.Wanted);
         while (true)
         {
             Waiter waiter = Ask(holder, laysOut);
@@ -520,6 +523,7 @@ internal sealed class MemoryEngine
         for (MemoryCeiling? ceiling = work.Ceiling; ceiling is not null; ceiling = ceiling.Parent)
         {
             ceiling.Works += change;
+            ceiling.Spare = Math.Max(ceiling.Spare, work.PageBytes);
         }
     }
 
@@ -595,18 +599,34 @@ internal sealed class MemoryEngine
         return false;
     }
 
-    private static bool HasRoom(Work work, long bytes) => Short(work, bytes) is null;
+    private static bool HasRoom(Work work, long bytes, bool laysOut) => Short(work, bytes, laysOut) is null;
 
-    /// <summary>The nearest ceiling of <paramref name="work"/> that <paramref name="bytes"/> more would pass.</summary>
-    private static MemoryCeiling? Short(Work work, long bytes)
+    /// <summary>
+    /// The nearest ceiling of <paramref name="work"/> that <paramref name="bytes"/> more would pass; of its spare page too,
+    /// but for who lays a state out (<see cref="MemoryCeiling.Spare"/>).
+    /// </summary>
+    private static MemoryCeiling? Short(Work work, long bytes, bool laysOut)
     {
-        MemoryCeiling? ceiling = work.Ceiling;
-        while (ceiling is not null && ceiling.HasRoom(bytes))
+        // Who asks for nothing lacks nothing, whatever the others hold.
+        MemoryCeiling? ceiling = bytes > 0 ? work.Ceiling : null;
+        while (ceiling is not null && ceiling.HasRoom(bytes, laysOut))
         {
             ceiling = ceiling.Parent;
         }
 
         return ceiling;
+    }
+
+    /// <summary>The most <paramref name="work"/> is ever granted, alone: all but the spare page of its ceilings.</summary>
+    private static long Most(Work work)
+    {
+        long most = long.MaxValue;
+        for (MemoryCeiling? ceiling = work.Ceiling; ceiling is not null; ceiling = ceiling.Parent)
+        {
+            most = Math.Min(most, ceiling.Limit - ceiling.Spare);
+        }
+
+        return most;
     }
 
     /// <summary>The nearest ceiling half of which <paramref name="bytes"/> more that cannot go to disk would pass.</summary>
@@ -621,12 +641,27 @@ internal sealed class MemoryEngine
         return ceiling;
     }
 
+    /// <summary>
+    /// The nearest ceiling where <paramref name="bytes"/> more that cannot go to disk would leave the states less than
+    /// <see cref="StatePages"/> pages, the spare one aside.
+    /// </summary>
+    private static MemoryCeiling? LeavesNoState(Work work, long bytes)
+    {
+        MemoryCeiling? ceiling = work.Ceiling;
+        while (ceiling is not null && ceiling.Fixed + bytes <= ceiling.Limit - ((StatePages + 1) * ceiling.Spare))
+        {
+            ceiling = ceiling.Parent;
+        }
+
+        return ceiling;
+    }
+
     /// <summary>The ceiling <paramref name="holder"/> would lack room under, as things are.</summary>
-    private MemoryCeiling? Lacking(MemoryHolder holder)
+    private MemoryCeiling? Lacking(MemoryHolder holder, bool laysOut)
     {
         lock (Gate)
         {
-            return Short(holder.Work, Needed(holder));
+            return Short(holder.Work, Needed(holder), laysOut);
         }
     }
 
@@ -756,7 +791,7 @@ internal sealed class MemoryEngine
     {
         Workspace space = (Workspace)waiter.Holder;
         long bytes = space.Wanted;
-        if (space.Ended || space.Away != 0 || !HasRoom(space.Work, bytes) || !(waiter.LaysOut || space.TryHold()))
+        if (space.Ended || space.Away != 0 || !HasRoom(space.Work, bytes, waiter.LaysOut) || !(waiter.LaysOut || space.TryHold()))
         {
             return false;
         }
@@ -871,10 +906,11 @@ internal sealed class MemoryEngine
         MemoryHolder holder = waiter.Holder;
         Work work = holder.Work;
         long limit = work.Limit;
+        long most = Most(work);
         Workspace? space = holder as Workspace;
         if (holder is Room room)
         {
-            if (room.Wanted + room.Held > limit)
+            if (room.Wanted + room.Held > most)
             {
                 return Tell(waiter, new Answer(AnswerKind.TooMuch));
             }
@@ -885,6 +921,14 @@ internal sealed class MemoryEngine
                 if (GivesBack(half, room))
                 {
                     // Those who read or decode give back what they hold as they go.
+                    return Verdict.Passed;
+                }
+
+                if (LeavesNoState(work, room.Wanted) is { } full)
+                {
+                    // Granted, no lane could add what it decoded to its state.
+                    waiter.LacksUnder(full);
+                    waiter.StuckPass = _moving > 0 || OthersGoOn(full, work) ? waiter.StuckPass : _pass;
                     return Verdict.Passed;
                 }
             }
@@ -899,25 +943,25 @@ internal sealed class MemoryEngine
 
             // A state that would pass half the ceiling is laid out first, and grows again from an empty one.
             long whole = space.Present + space.Credit + space.Away + space.Wanted;
-            if (space.Wanted > 0 && !waiter.Gives && ((whole > limit / 2 && space.CanGive) || (whole > limit && space.HasMore)))
+            if (space.Wanted > 0 && !waiter.Gives && ((whole > limit / 2 && space.CanGive) || (whole > most && space.HasMore)))
             {
                 return TryLayOut(waiter, space) ? Verdict.Answered : Verdict.Passed;
             }
 
-            if (space.Away + space.Wanted > limit || (whole > limit && !waiter.Gives))
+            if (space.Away + space.Wanted > most || (whole > most && !waiter.Gives))
             {
                 return Tell(waiter, new Answer(AnswerKind.TooMuch));
             }
         }
 
         long need = waiter.LaysOut ? holder.Wanted : Needed(holder);
-        if (Short(work, need) is not { } under)
+        if (Short(work, need, waiter.LaysOut) is not { } under)
         {
             return Grant(waiter, need);
         }
 
         waiter.LacksUnder(under);
-        long lack = under.Taken + need - under.Limit - under.Leaving - (waiter.Gives ? 0 : under.Promised);
+        long lack = under.Lack(need, waiter.LaysOut) - under.Leaving - (waiter.Gives ? 0 : under.Promised);
         if (lack <= 0)
         {
             // What is on its way will do.
@@ -935,7 +979,8 @@ internal sealed class MemoryEngine
 
     /// <summary>
     /// Whether a room under <paramref name="ceiling"/>, other than <paramref name="asker"/>, will give back what it holds
-    /// without this one's help: its lane goes on, it does not wait, and no caller reads what it gave. Or whether a state kept
+    /// without this one's help: its lane goes on, it does not wait, by another room of its work either
+    /// (<see cref="Room.IsBehind"/>), and no caller reads what it gave. Or whether a state kept
     /// in memory will go, its reader going on (<see cref="Workspace.PinnedFor"/>).
     /// </summary>
     private bool GivesBack(MemoryCeiling ceiling, MemoryHolder asker)
@@ -949,7 +994,7 @@ internal sealed class MemoryEngine
 
             foreach (Room room in CollectionsMarshal.AsSpan(work.Rooms))
             {
-                if (room != asker && room.Held > 0 && !room.IsKept && !Waits(room))
+                if (room != asker && room.Held > 0 && !room.IsKept && !room.IsBehind && !Waits(room))
                 {
                     return true;
                 }
@@ -957,7 +1002,7 @@ internal sealed class MemoryEngine
 
             foreach (Workspace space in CollectionsMarshal.AsSpan(work.Spaces))
             {
-                if (space.PinnedFor is { } reader && reader != asker && !reader.Ended && !Waits(reader))
+                if (space.PinnedFor is { } reader && reader != asker && !reader.Ended && reader is not Room { IsBehind: true } && !Waits(reader))
                 {
                     return true;
                 }
@@ -1183,7 +1228,8 @@ internal sealed class MemoryEngine
 
                 if (!space.IsAtRest)
                 {
-                    isHeld = true;
+                    // One being laid out already gives as it can, and may wait for a page itself.
+                    isHeld |= !space.IsGiving;
                 }
                 else if (largest is null || space.Present > largest.Present)
                 {

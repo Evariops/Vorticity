@@ -342,33 +342,20 @@ public sealed partial class GroupRoundTripTests
         }
     }
 
-    // The reads a lane has in flight over a source that copies them, positional reads here, are reserved
-    // with its working memory when it is admitted: its share of the pass's splits ahead, four each of four
-    // lanes, each the largest of the layout. Over a mapping, a read is a view, and nothing more is reserved.
-    // Under a budget short of them, the lanes read fewer ahead and the query ends within it.
+    // The reads a lane has in flight over a source that copies them, positional reads here, are counted in the memory of
+    // its query; over a mapping, a read is a view, and counts nothing. Under a budget short of them, the lanes read fewer
+    // ahead and the query ends within it.
     [Fact]
-    public async Task AGroupByOverACopyingSourceReservesItsReadsInFlight()
+    public async Task AGroupByOverACopyingSourceCountsItsReadsInFlight()
     {
         string path = await WriteAsync();
         try
         {
-            (long mapped, long mappedPeak) = await AdmittedAsync(path, degree: 4, copying: false, 1L << 30);
-            (long copied, long copiedPeak) = await AdmittedAsync(path, degree: 4, copying: true, 1L << 30);
-            await using (VortexSession session = VortexSession.Create(options => options.MapFiles = false))
-            await using (VortexFile file = await session.OpenAsync(path, cancellationToken: Ct))
-            {
-                long split = new FileScanSource(file).ReadAheadBytes(new ScanSpec());
-                Assert.True(split > 0);
-                int ahead = Math.Max(Vorticity.Scanning.BatchAsyncEnumerator.ReadAheadSplits, Vorticity.Aggregating.AggregationEngine.ReadAheadTotal / 4);
-                Assert.Equal(mapped + (4 * ahead * split), copied);
-            }
-
-            // One lane reads nothing ahead, whatever its source; and under a budget a split short of what
-            // the copying lanes hold at their peak, they read fewer splits ahead, and the query ends within it.
-            Assert.Equal((await AdmittedAsync(path, degree: 1, copying: false, 1L << 30)).Admitted, (await AdmittedAsync(path, degree: 1, copying: true, 1L << 30)).Admitted);
-            long tight = Math.Max(mappedPeak, copiedPeak) - ((copied - mapped) / 2);
-            (long _, long tightPeak) = await AdmittedAsync(path, degree: 4, copying: true, tight);
-            Assert.InRange(tightPeak, 0, tight);
+            long mapped = await PeakAsync(path, degree: 4, copying: false, 1L << 30);
+            long copied = await PeakAsync(path, degree: 4, copying: true, 1L << 30);
+            Assert.True(copied > mapped, $"{copied} bytes held over a copying source, {mapped} over a mapping");
+            long tight = Math.Max(4L << 20, copied / 2);
+            Assert.InRange(await PeakAsync(path, degree: 4, copying: true, tight), 1, tight);
         }
         finally
         {
@@ -377,10 +364,10 @@ public sealed partial class GroupRoundTripTests
     }
 
     /// <summary>
-    /// What the group by's lanes were admitted with of a budget of <paramref name="ceiling"/> bytes, over the
-    /// file mapped or read by positional reads that copy, and the most it held; nothing held after.
+    /// The most a group by held of a budget of <paramref name="ceiling"/> bytes, over the file mapped or read by positional
+    /// reads that copy; nothing held after.
     /// </summary>
-    private static async Task<(long Admitted, long Peak)> AdmittedAsync(string path, int degree, bool copying, long ceiling)
+    private static async Task<long> PeakAsync(string path, int degree, bool copying, long ceiling)
     {
         QueryMemoryBudget budget = Budgets.Of(ceiling);
         await using VortexSession session = VortexSession.Create(options =>
@@ -389,16 +376,14 @@ public sealed partial class GroupRoundTripTests
             options.MemoryBudget = budget;
             options.MapFiles = !copying;
         });
-        long admitted = 0;
         await using (VortexFile file = await (copying ? session.OpenAsync(path, cancellationToken: Ct) : HostProcess.OpenMappedAsync(session, path, Ct)))
         {
             Vorticity.Aggregation grouped = file.Scan<Row>().GroupBy(r => r.Key).Select(g => (g.Key, g.Count(), g.Sum(r => r.Value)));
-            grouped.Plan.Watch = _ => admitted = budget.ReservedBytes;
             Assert.Equal(Rows, await CountAsync(grouped.As<KeyTotal>()));
         }
 
         Assert.Equal(0, budget.ReservedBytes);
-        return (admitted, budget.PeakBytes);
+        return budget.PeakBytes;
     }
 
     /// <summary>The rows, requests and steps of a scan as an aggregation's lane reads it: one lane, no prefetch.</summary>

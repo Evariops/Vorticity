@@ -190,6 +190,7 @@ internal sealed class PartLane : IDisposable
                 slate.Build(_columns, outcome, groups.AsSpan(from, rows), _room.Work.BatchBytes);
                 PartSlate built = slate;
                 slate = null;
+                _room.StandBehind();
                 return built;
             }
             catch (VortexMemoryException) when (_room.IsRefused)
@@ -223,9 +224,10 @@ internal sealed class PartLane : IDisposable
                 await ChosenFetch.FetchAsync(outcome, host.Source, _builder.Spec, host.Counters, groups[..rows], cancellationToken).ConfigureAwait(false);
                 return rows;
             }
-            catch (VortexMemoryException) when (_room.IsRefused)
+            catch (VortexMemoryException) when (_room.IsRefused || (cuts && rows > 1))
             {
-                // Read again, once the lane has waited for the room it lacked.
+                // Read again, once the lane has waited for the room it lacked; fewer, when the read has none beside them.
+                rows = _room.IsRefused ? rows : Fewer(rows, cuts);
             }
         }
     }

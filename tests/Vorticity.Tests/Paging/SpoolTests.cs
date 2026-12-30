@@ -89,8 +89,9 @@ public sealed class SpoolTests : IDisposable
             }
         }
 
-        Assert.Equal(3, engine.State.Written);
-        Assert.Equal(3, work.File.Pages);
+        // Of sixteen pages, one is kept for who lays a state out.
+        Assert.Equal(4, engine.State.Written);
+        Assert.Equal(4, work.File.Pages);
         using (Step step = await asks.StepAsync(Token))
         {
             foreach (Block page in rented)
@@ -100,15 +101,15 @@ public sealed class SpoolTests : IDisposable
             }
         }
 
-        // The first nine never left, and are read without the disk.
+        // The first eight never left, and are read without the disk.
         using Workspace reader = work.Open(new TotalsByKey.Nothing());
-        for (int page = 0; page < 9; page++)
+        for (int page = 0; page < 8; page++)
         {
             Assert.Equal(page, await TakeAsync(spool, reader));
-            Assert.Equal(3, work.File.Pages);
+            Assert.Equal(4, work.File.Pages);
         }
 
-        for (int page = 9; page < 12; page++)
+        for (int page = 8; page < 12; page++)
         {
             Assert.Equal(page, await TakeAsync(spool, reader));
         }

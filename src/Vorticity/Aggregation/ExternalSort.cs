@@ -27,8 +27,9 @@ internal readonly record struct SortKey(FieldExpr Field, VortexType Type, bool D
 /// </summary>
 /// <remarks>
 /// The merge holds a chunk of each run, a page of it, and the batch it builds. What it holds of the runs goes back to them when
-/// others need the room, so that a merge waiting for its reader, or for a page, holds up nobody. Runs too many for a page each
-/// within a quarter of the memory are merged by levels first, each level writing the rows once.
+/// others need the room, so that a merge waiting for its reader, or for a page, holds up nobody. Runs too many for a chunk each
+/// within the memory are merged by levels first, each level writing the rows once; and a merge that finds it cannot hold a
+/// chunk of each of its own merges halves of them first.
 /// </remarks>
 internal sealed class ExternalSort : ISpillable, IAsyncDisposable
 {
@@ -434,7 +435,11 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
         }
     }
 
-    /// <summary>The runs a merge reads at once: as many as a quarter of the memory has room for, a page or the longest chunk of each; two at least.</summary>
+    /// <summary>
+    /// The runs a merge reads at once: as many as an eighth of the memory has room for a page or the longest chunk of each,
+    /// which it holds decoded beside its page; two at least. Where a merge starts from, which finds by itself that it reads
+    /// too many (<see cref="Merge.IsTooWide"/>).
+    /// </summary>
     private int FanIn()
     {
         long chunk = _work.PageBytes;
@@ -443,7 +448,7 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
             chunk = Math.Max(chunk, run.Longest);
         }
 
-        return (int)Math.Clamp(_work.Limit / 4 / chunk, 2, int.MaxValue);
+        return (int)Math.Clamp(_work.Limit / 8 / chunk, 2, int.MaxValue);
     }
 
     /// <summary>The rows of <paramref name="runs"/>, every column of them, in one run.</summary>
@@ -453,18 +458,29 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
         Spool pages = _work.NewSpool();
         StructStore shape = NewStore(_dtype, MemoryAccount.Kept);
         using Workspace writing = _work.Open(PassingState.Instance);
-        Merge merge = new Merge(this, runs, isWhole: true, cancellationToken);
-        await using (merge.ConfigureAwait(false))
+        while (true)
         {
-            while (await merge.MoveNextAsync().ConfigureAwait(false))
+            Merge merge = new Merge(this, runs, isWhole: true, cancellationToken);
+            await using (merge.ConfigureAwait(false))
             {
-                RecordBatch batch = merge.Current;
-                for (int written = 0; written < batch.RowCount;)
+                while (await merge.MoveNextAsync().ConfigureAwait(false))
                 {
-                    using Step step = await writing.StepAsync(cancellationToken);
-                    _ = pager.TryWrite(in step, pages, shape, batch.Arena, batch.RootIndex, Numbers.Upto(batch.RowCount), ref written);
+                    RecordBatch batch = merge.Current;
+                    for (int written = 0; written < batch.RowCount;)
+                    {
+                        using Step step = await writing.StepAsync(cancellationToken);
+                        _ = pager.TryWrite(in step, pages, shape, batch.Arena, batch.RootIndex, Numbers.Upto(batch.RowCount), ref written);
+                    }
                 }
             }
+
+            if (!merge.IsTooWide)
+            {
+                break;
+            }
+
+            // The rows left follow those written.
+            runs = await HalvedAsync(runs, cancellationToken).ConfigureAwait(false);
         }
 
         foreach (Run run in runs)
@@ -473,6 +489,15 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
         }
 
         return new Run(pages, pager.Longest);
+    }
+
+    /// <summary>The rows left of <paramref name="runs"/>, more than a merge reads at once, in two runs: each half's merged, in their order.</summary>
+    private async ValueTask<List<Run>> HalvedAsync(List<Run> runs, CancellationToken cancellationToken)
+    {
+        int half = (runs.Count + 1) / 2;
+        Run first = await MergedAsync(runs.GetRange(0, half), cancellationToken).ConfigureAwait(false);
+        Run second = runs.Count - half == 1 ? runs[^1] : await MergedAsync(runs.GetRange(half, runs.Count - half), cancellationToken).ConfigureAwait(false);
+        return [first, second];
     }
 
     /// <summary>
@@ -553,6 +578,7 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
 
                         if (TryNext(store))
                         {
+                            Room.StandBehind();
                             return true;
                         }
 
@@ -567,7 +593,24 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
                 _merge = new Merge(sort, sort._runs, isWhole: false, cancellationToken) { Delivered = _rows };
             }
 
-            return await _merge.MoveNextAsync().ConfigureAwait(false);
+            while (!await _merge.MoveNextAsync().ConfigureAwait(false))
+            {
+                if (!_merge.IsTooWide)
+                {
+                    return false;
+                }
+
+                // The rows left of the runs, half as many of them to read at once.
+                long delivered = _merge.Delivered;
+                await _merge.DisposeAsync().ConfigureAwait(false);
+                List<Run> left = await sort.HalvedAsync(sort._runs, cancellationToken).ConfigureAwait(false);
+                sort._runs.Clear();
+                sort._runs.AddRange(left);
+                _merge = new Merge(sort, sort._runs, isWhole: false, cancellationToken) { Delivered = delivered };
+            }
+
+            Room.StandBehind();
+            return true;
         }
 
         /// <summary>The next rows of <paramref name="store"/> copied into a batch; false when the room has no place for them now.</summary>
@@ -649,10 +692,17 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
     /// time, they were a cut and a copy of each column for nearly every row of a key in no order.
     /// </para>
     /// </remarks>
+
     private sealed class Merge : ISpillable, IAsyncEnumerator<RecordBatch>
     {
         /// <summary>The rows in a row a run gives before its stretch is looked for rather than walked.</summary>
         private const int Stretch = 4;
+
+        /// <summary>
+        /// The times what it holds may go back to the runs between two batches, for others' needs or its own, before it is
+        /// taken for too wide.
+        /// </summary>
+        private const int MostEmptied = 3;
 
         private readonly ExternalSort _sort;
         private readonly bool _isWhole;
@@ -675,6 +725,9 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
 
         // Where each cursor stood as the batch began.
         private readonly int[] _from;
+
+        // The times all it holds went back to the runs since the last batch: its own doing, once nobody else lacks anything.
+        private int _emptied;
 
         private StructStore? _out;
         private readonly CanonicalArena _outArena;
@@ -711,6 +764,12 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
         /// <summary>The rows given so far, those given before the merge among them.</summary>
         internal long Delivered { get; set; }
 
+        /// <summary>
+        /// Whether the merge stopped because the memory does not hold a chunk of each of its runs at once: it gave back what it
+        /// held of them, and fewer are to be merged first.
+        /// </summary>
+        internal bool IsTooWide { get; private set; }
+
         public RecordBatch Current => _current ?? throw new InvalidOperationException("The stream has no current batch.");
 
         [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
@@ -720,6 +779,13 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
             while (true)
             {
                 _cancellationToken.ThrowIfCancellationRequested();
+                if (_emptied > MostEmptied && _cursors.Length > 2)
+                {
+                    await _space.EmptyAsync(_cancellationToken).ConfigureAwait(false);
+                    IsTooWide = true;
+                    return false;
+                }
+
                 if (!await _room.FitAsync(_cancellationToken).ConfigureAwait(false))
                 {
                     _most = Fewer(_room, _most);
@@ -738,6 +804,7 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
 
                         if (TryBuild())
                         {
+                            _emptied = 0;
                             return true;
                         }
                     }
@@ -763,6 +830,7 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
                 }
             }
 
+            _emptied++;
             return true;
         }
 
@@ -832,6 +900,7 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
             _seated = true;
             return true;
         }
+
 
         /// <summary>The next batch; false when the room has no place for it now, the cursors back where they stood.</summary>
         private bool TryBuild()
