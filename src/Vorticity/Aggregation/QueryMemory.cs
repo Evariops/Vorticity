@@ -513,6 +513,9 @@ internal sealed class QueryMemory : IDisposable
     /// <summary>Whether no work of a question goes on beside the piece that asks that would make room for <paramref name="bytes"/> more.</summary>
     internal bool NoneElseGoesOn(long bytes) => _budget.NoneGoesOn(bytes, asking: 1);
 
+    /// <summary>Whether no other question holds memory under its budget nor the process's.</summary>
+    internal bool IsAlone => _budget.ActiveQueries <= 1 && _budget.Root.ActiveQueries <= 1;
+
     /// <summary>Whether no work waits for memory under the query's budget nor the process's: work that comes joins the line otherwise.</summary>
     internal bool LineIsEmpty => _budget.LineIsEmpty;
 

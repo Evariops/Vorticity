@@ -55,13 +55,16 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
             return rows.GroupBy(r => (r.Name, r.Small))
                 .ToDictionary(g => g.Key, g => new PairTotal(g.Key.Name, g.Key.Small, g.Count(), g.Sum(r => r.Value)));
         });
-        await ExactAsync(
+        AggregationRun run = await ExactAsync(
             degree,
             percent,
             "names and smalls",
             file => file.Scan<Row>().GroupBy(r => (r.Name, r.Small)).Select(g => (g.Key.Name, g.Key.Small, g.Count(), g.Sum(x => x.Value))),
             (PairTotal total) => (total.Name, total.Small),
             expected);
+
+        // An emptied table that kept its arrays left the budget no room for the next: 64 rows a run, 16,600 of them.
+        Assert.True(run.SpilledRuns < 1_000, $"{run.SpilledRuns:N0} runs written");
     }
 
     [Theory]
