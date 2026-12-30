@@ -1,4 +1,5 @@
 using System.Threading;
+using Vorticity.Execution;
 
 namespace Vorticity;
 
@@ -25,12 +26,12 @@ internal sealed class MemoryGrant
     internal long Bytes { get; }
 
     /// <summary>Hands the bytes over to a budget the grant funds, which gives them back itself (<see cref="QueryMemoryBudget.CloseGrant"/>): <see cref="Release"/> does nothing after.</summary>
-    internal long TakeOver() => Interlocked.Exchange(ref _bytes, 0);
+    internal long TakeOver() => Atomic.Exchange(ref _bytes, 0);
 
     /// <summary>Gives the bytes back to the budget, once, unless a budget took them over: the reservations that wait for room take their turn then.</summary>
     internal void Release()
     {
-        long bytes = Interlocked.Exchange(ref _bytes, 0);
+        long bytes = Atomic.Exchange(ref _bytes, 0);
         if (bytes > 0)
         {
             Budget.Release(bytes);

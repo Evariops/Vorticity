@@ -1,5 +1,6 @@
 using System;
 using System.Threading;
+using Vorticity.Execution;
 
 namespace Vorticity.Scanning;
 
@@ -25,47 +26,47 @@ internal sealed class ScanCounters
     /// Segments the scan asked its source for: those a batch registered and the scan did not
     /// already hold. A session cache may serve some without a read; this counts the asking.
     /// </summary>
-    public long SegmentRequests => Interlocked.Read(ref _segmentRequests);
+    public long SegmentRequests => Atomic.Read(ref _segmentRequests);
 
     /// <summary>The bytes those requests named.</summary>
-    public long BytesRequested => Interlocked.Read(ref _bytesRequested);
+    public long BytesRequested => Atomic.Read(ref _bytesRequested);
 
     /// <summary>Of the segments asked for, those the session's cache served without a read.</summary>
-    public long CacheHits => Interlocked.Read(ref _cacheHits);
+    public long CacheHits => Atomic.Read(ref _cacheHits);
 
     /// <summary>
     /// Values the flat layout reader materialized: whole nodes, retained chunks, and the rows a
     /// positional take or a live-block decode selected.
     /// </summary>
-    public long ValuesDecoded => Interlocked.Read(ref _valuesDecoded);
+    public long ValuesDecoded => Atomic.Read(ref _valuesDecoded);
 
     /// <summary>
     /// Batches the scan's enumerator produced, empty ones included -- a filtered scan's wrapper
     /// drops the empty ones before the caller sees them, so a caller may count fewer.
     /// </summary>
-    public long Batches => Interlocked.Read(ref _batches);
+    public long Batches => Atomic.Read(ref _batches);
 
     /// <summary>Rows those batches held, after the filter: what the caller received.</summary>
-    public long Rows => Interlocked.Read(ref _rows);
+    public long Rows => Atomic.Read(ref _rows);
 
     /// <summary>
     /// Windows a key-ordered scan walked; zero for a scan in file order. Over a sorted column, those it took before it went on
     /// as one.
     /// </summary>
-    public long Windows => Interlocked.Read(ref _windows);
+    public long Windows => Atomic.Read(ref _windows);
 
     /// <summary>
     /// Splits those windows touched, summed: <see cref="Windows"/> when the key follows file order,
     /// up to one per row when it does not -- the number that says what a key order cost.
     /// </summary>
-    public long WindowSplits => Interlocked.Read(ref _windowSplits);
+    public long WindowSplits => Atomic.Read(ref _windowSplits);
 
     private long _splitsProven;
 
     /// <summary>
     /// Splits the zone maps proved the filter selects whole, delivered without evaluating it.
     /// </summary>
-    public long SplitsProven => Interlocked.Read(ref _splitsProven);
+    public long SplitsProven => Atomic.Read(ref _splitsProven);
 
     private long _residualChunks;
 
@@ -73,9 +74,9 @@ internal sealed class ScanCounters
     /// Chunks of variant columns read for keys their shredding does not hold, decoded through their residual alone: the
     /// keys they shred neither decoded nor put back into their rows.
     /// </summary>
-    public long ResidualChunks => Interlocked.Read(ref _residualChunks);
+    public long ResidualChunks => Atomic.Read(ref _residualChunks);
 
-    internal void AddResidualChunk() => Interlocked.Increment(ref _residualChunks);
+    internal void AddResidualChunk() => Atomic.Increment(ref _residualChunks);
 
     private long _variantSlices;
 
@@ -83,9 +84,9 @@ internal sealed class ScanCounters
     /// Slices of rows a variant shredded into more columns than a slice holds was rebuilt in, each slice's columns decoded
     /// and thrown away before the next: what keeps a wide shredding's read to a slice of its columns at once.
     /// </summary>
-    public long VariantSlices => Interlocked.Read(ref _variantSlices);
+    public long VariantSlices => Atomic.Read(ref _variantSlices);
 
-    internal void AddVariantSlice() => Interlocked.Increment(ref _variantSlices);
+    internal void AddVariantSlice() => Atomic.Increment(ref _variantSlices);
 
     /// <summary>
     /// The range an aggregation answered under <see cref="ScanOptions.AlignWindow"/> when the source grew the one asked:
@@ -126,18 +127,18 @@ internal sealed class ScanCounters
         }
     }
 
-    internal void AddSplitProven() => Interlocked.Increment(ref _splitsProven);
+    internal void AddSplitProven() => Atomic.Increment(ref _splitsProven);
 
     internal void AddWindow(int splits)
     {
-        Interlocked.Increment(ref _windows);
-        Interlocked.Add(ref _windowSplits, splits);
+        Atomic.Increment(ref _windows);
+        Atomic.Add(ref _windowSplits, splits);
     }
 
     internal void AddRequests(long segments, long bytes)
     {
-        Interlocked.Add(ref _segmentRequests, segments);
-        Interlocked.Add(ref _bytesRequested, bytes);
+        Atomic.Add(ref _segmentRequests, segments);
+        Atomic.Add(ref _bytesRequested, bytes);
     }
 
     /// <summary>
@@ -220,16 +221,16 @@ internal sealed class ScanCounters
         int hits = segments.CacheHits;
         if (hits > 0 && metrics is not null)
         {
-            Interlocked.Add(ref metrics._cacheHits, hits);
+            Atomic.Add(ref metrics._cacheHits, hits);
         }
     }
 
-    internal void AddDecoded(long values) => Interlocked.Add(ref _valuesDecoded, values);
+    internal void AddDecoded(long values) => Atomic.Add(ref _valuesDecoded, values);
 
     internal void AddBatch(long rows)
     {
-        Interlocked.Increment(ref _batches);
-        Interlocked.Add(ref _rows, rows);
+        Atomic.Increment(ref _batches);
+        Atomic.Add(ref _rows, rows);
     }
 
     /// <summary>
@@ -238,10 +239,10 @@ internal sealed class ScanCounters
     /// blocks a column of which reached canonical form; for a terminal, the blocks it decoded to
     /// evaluate its filter.
     /// </summary>
-    public long BlocksDecoded => Interlocked.Read(ref _blocksDecoded);
+    public long BlocksDecoded => Atomic.Read(ref _blocksDecoded);
 
     /// <summary>Blocks skipped because a structure proved them empty.</summary>
-    public long BlocksPruned => Interlocked.Read(ref _blocksPruned);
+    public long BlocksPruned => Atomic.Read(ref _blocksPruned);
 
     private long _blocksDecoded;
     private long _blocksPruned;
@@ -250,7 +251,7 @@ internal sealed class ScanCounters
     {
         if (blocks > 0)
         {
-            Interlocked.Add(ref _blocksDecoded, blocks);
+            Atomic.Add(ref _blocksDecoded, blocks);
         }
     }
 
@@ -258,7 +259,7 @@ internal sealed class ScanCounters
     {
         if (blocks > 0)
         {
-            Interlocked.Add(ref _blocksPruned, blocks);
+            Atomic.Add(ref _blocksPruned, blocks);
         }
     }
 

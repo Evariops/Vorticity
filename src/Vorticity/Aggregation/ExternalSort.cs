@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.Compute;
+using Vorticity.Execution;
 using Vorticity.Expressions;
 using Vorticity.IO;
 using Vorticity.Layouts;
@@ -180,7 +181,7 @@ internal sealed class ExternalSort : IAsyncDisposable
     /// </summary>
     internal async ValueTask GiveWayAsync(CancellationToken cancellationToken)
     {
-        if (Volatile.Read(ref _held) is > 0 and long held && held < Math.Min(QueryMemory.Chunk, _runBytes / 2) && !Volatile.Read(ref _worn))
+        if (Atomic.Read(ref _held) is > 0 and long held && held < Math.Min(QueryMemory.Chunk, _runBytes / 2) && !Volatile.Read(ref _worn))
         {
             return;
         }

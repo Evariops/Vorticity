@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Aggregating;
 using Vorticity.Arrays;
+using Vorticity.Execution;
 using Vorticity.Indexes;
 using Vorticity.Layouts;
 using Vorticity.RowEncoding;
@@ -1555,8 +1556,8 @@ internal static partial class DatasetCompactor
         /// <summary>Counts <paramref name="batch"/>, every buffer its nodes hold.</summary>
         internal void Add(RecordBatch batch)
         {
-            Interlocked.Add(ref _bytes, batch.Arena.ByteSize(batch.RootIndex));
-            Interlocked.Add(ref _rows, batch.RowCount);
+            Atomic.Add(ref _bytes, batch.Arena.ByteSize(batch.RootIndex));
+            Atomic.Add(ref _rows, batch.RowCount);
         }
 
         /// <summary>The bytes of a row, over every batch counted; 0 before any row.</summary>
@@ -1564,8 +1565,8 @@ internal static partial class DatasetCompactor
         {
             get
             {
-                long rows = Interlocked.Read(ref _rows);
-                return rows == 0 ? 0 : Interlocked.Read(ref _bytes) / rows;
+                long rows = Atomic.Read(ref _rows);
+                return rows == 0 ? 0 : Atomic.Read(ref _bytes) / rows;
             }
         }
     }

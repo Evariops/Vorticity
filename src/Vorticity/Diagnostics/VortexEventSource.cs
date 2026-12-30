@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics.Tracing;
 using System.Threading;
+using Vorticity.Execution;
 
 namespace Vorticity.Diagnostics;
 
@@ -42,31 +43,31 @@ internal sealed class VortexEventSource : EventSource
     /// <summary>Whether a listener is attached: the one test a hook makes.</summary>
     internal static bool On => Log.IsEnabled();
 
-    internal long SegmentsRequested => Interlocked.Read(ref _segmentsRequested);
+    internal long SegmentsRequested => Atomic.Read(ref _segmentsRequested);
 
-    internal long IndexRunsRead => Interlocked.Read(ref _indexRunsRead);
+    internal long IndexRunsRead => Atomic.Read(ref _indexRunsRead);
 
-    internal long CursorSeeks => Interlocked.Read(ref _cursorSeeks);
+    internal long CursorSeeks => Atomic.Read(ref _cursorSeeks);
 
-    internal long CursorSteps => Interlocked.Read(ref _cursorSteps);
+    internal long CursorSteps => Atomic.Read(ref _cursorSteps);
 
-    internal long CountBlocksProven => Interlocked.Read(ref _countBlocksProven);
+    internal long CountBlocksProven => Atomic.Read(ref _countBlocksProven);
 
-    internal long CountBlocksDecoded => Interlocked.Read(ref _countBlocksDecoded);
+    internal long CountBlocksDecoded => Atomic.Read(ref _countBlocksDecoded);
 
-    internal long ZonesPruned => Interlocked.Read(ref _zonesPruned);
+    internal long ZonesPruned => Atomic.Read(ref _zonesPruned);
 
-    internal long ZonesTotal => Interlocked.Read(ref _zonesTotal);
+    internal long ZonesTotal => Atomic.Read(ref _zonesTotal);
 
-    internal long KeyOrderWindows => Interlocked.Read(ref _keyOrderWindows);
+    internal long KeyOrderWindows => Atomic.Read(ref _keyOrderWindows);
 
     /// <summary>A split registered its segments: <c>segments-requested</c>, <c>bytes-requested</c>.</summary>
     internal static void Requested(long segments, long bytes)
     {
         if (On)
         {
-            Interlocked.Add(ref Log._segmentsRequested, segments);
-            Interlocked.Add(ref Log._bytesRequested, bytes);
+            Atomic.Add(ref Log._segmentsRequested, segments);
+            Atomic.Add(ref Log._bytesRequested, bytes);
         }
     }
 
@@ -75,8 +76,8 @@ internal sealed class VortexEventSource : EventSource
     {
         if (On)
         {
-            Interlocked.Add(ref Log._zonesPruned, pruned);
-            Interlocked.Add(ref Log._zonesTotal, total);
+            Atomic.Add(ref Log._zonesPruned, pruned);
+            Atomic.Add(ref Log._zonesTotal, total);
         }
     }
 
@@ -85,7 +86,7 @@ internal sealed class VortexEventSource : EventSource
     {
         if (On)
         {
-            Interlocked.Add(ref Log._indexRunsRead, segments);
+            Atomic.Add(ref Log._indexRunsRead, segments);
         }
     }
 
@@ -94,7 +95,7 @@ internal sealed class VortexEventSource : EventSource
     {
         if (On)
         {
-            Interlocked.Increment(ref Log._cursorSeeks);
+            Atomic.Increment(ref Log._cursorSeeks);
         }
     }
 
@@ -103,7 +104,7 @@ internal sealed class VortexEventSource : EventSource
     {
         if (On)
         {
-            Interlocked.Increment(ref Log._cursorSteps);
+            Atomic.Increment(ref Log._cursorSteps);
         }
     }
 
@@ -112,8 +113,8 @@ internal sealed class VortexEventSource : EventSource
     {
         if (On)
         {
-            Interlocked.Add(ref Log._countBlocksProven, proven);
-            Interlocked.Add(ref Log._countBlocksDecoded, decoded);
+            Atomic.Add(ref Log._countBlocksProven, proven);
+            Atomic.Add(ref Log._countBlocksDecoded, decoded);
         }
     }
 
@@ -122,8 +123,8 @@ internal sealed class VortexEventSource : EventSource
     {
         if (On)
         {
-            Interlocked.Increment(ref Log._keyOrderWindows);
-            Interlocked.Add(ref Log._keyOrderWindowSplits, splits);
+            Atomic.Increment(ref Log._keyOrderWindows);
+            Atomic.Add(ref Log._keyOrderWindowSplits, splits);
         }
     }
 
@@ -153,7 +154,7 @@ internal sealed class VortexEventSource : EventSource
         _counters =
         [
             Counter("segments-requested", "Segments requested", () => SegmentsRequested),
-            Counter("bytes-requested", "Bytes requested", () => Interlocked.Read(ref _bytesRequested)),
+            Counter("bytes-requested", "Bytes requested", () => Atomic.Read(ref _bytesRequested)),
             Counter("zones-pruned", "Zones pruned", () => ZonesPruned),
             Counter("zones-total", "Zones considered", () => ZonesTotal),
             Counter("index-runs-read", "Index run segments read", () => IndexRunsRead),
@@ -162,7 +163,7 @@ internal sealed class VortexEventSource : EventSource
             Counter("count-blocks-proven", "Count blocks proven", () => CountBlocksProven),
             Counter("count-blocks-decoded", "Count blocks decoded", () => CountBlocksDecoded),
             Counter("key-order-windows", "Key-ordered windows", () => KeyOrderWindows),
-            Counter("key-order-window-splits", "Splits read by key-ordered windows", () => Interlocked.Read(ref _keyOrderWindowSplits)),
+            Counter("key-order-window-splits", "Splits read by key-ordered windows", () => Atomic.Read(ref _keyOrderWindowSplits)),
         ];
     }
 

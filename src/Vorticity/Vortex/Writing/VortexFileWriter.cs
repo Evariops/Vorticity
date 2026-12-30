@@ -136,7 +136,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
 
     bool IChunkLedger.ElementsServe => _elementStatistics;
 
-    void IChunkLedger.ElementsUnserved() => Interlocked.Increment(ref _elementChunksWithoutStatistics);
+    void IChunkLedger.ElementsUnserved() => Atomic.Increment(ref _elementChunksWithoutStatistics);
 
     /// <summary>Whether the chooser prices each column by its bytes alone, as <see cref="CompressionProfile.Smallest"/> asks.</summary>
     private bool _sizeFirst;
@@ -220,7 +220,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     /// holds open (<see cref="OpenBytes"/>), and more what a shredded variant's typed columns and values decode to, beside
     /// the rows a reader puts back together from them (<see cref="ArrayBlobWriter.BlobLease.PastNamed"/>).
     /// </summary>
-    internal long DecodedBytes => Math.Max(0, Interlocked.Read(ref _decodedBytes));
+    internal long DecodedBytes => Math.Max(0, Atomic.Read(ref _decodedBytes));
 
     // Added to as rows are taken, on the flow that hands them over, and taken from as a chunk is written, on the flow
     // that writes the file.
@@ -488,7 +488,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     private void Over()
     {
         _over = null;
-        if (_gatheredCeiling <= 0 || _gathering is not { } gathering || Volatile.Read(ref _gatheredHeld) <= _gatheredCeiling)
+        if (_gatheredCeiling <= 0 || _gathering is not { } gathering || Atomic.Read(ref _gatheredHeld) <= _gatheredCeiling)
         {
             return;
         }
@@ -1919,7 +1919,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
                     lent = true;
                     staging.Rows = block;
                     staging.Bytes = arena.NamedBytes(blocks[b]);
-                    Interlocked.Add(ref _decodedBytes, staging.Bytes);
+                    Atomic.Add(ref _decodedBytes, staging.Bytes);
                     await FlyAsync(cancellationToken).ConfigureAwait(false);
                 }
 
@@ -1936,7 +1936,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
                 if (lent)
                 {
                     // Short of memory, the rows that wait for their chunk make a shorter one, where they would be copied.
-                    if (_own is { } own && own.Lacks(_pendingBytes + Volatile.Read(ref _gatheredHeld)))
+                    if (_own is { } own && own.Lacks(_pendingBytes + Atomic.Read(ref _gatheredHeld)))
                     {
                         await EndShortAsync(cancellationToken).ConfigureAwait(false);
                     }
@@ -2010,7 +2010,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         // Rows that go out without waiting: what they weigh decoded, which the rows staged count as they are staged. Sized
         // once: the size walks every view of the rows' texts, and the write below asks it again.
         long named = arena.NamedBytes(root);
-        Interlocked.Add(ref _decodedBytes, named);
+        Atomic.Add(ref _decodedBytes, named);
         await WriteDecodedAsync(arena, root, rows, seal, cancellationToken, named).ConfigureAwait(false);
     }
 
@@ -2552,7 +2552,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
 
         staging.Rows += map.Rows;
         staging.Bytes += map.Bytes;
-        Interlocked.Add(ref _decodedBytes, map.Bytes);
+        Atomic.Add(ref _decodedBytes, map.Bytes);
         Ledger?.Transfer(map, ref map.FirstRun, staging, ref staging.FirstRun);
         map.Clear();
         if (staging.Rows >= _stagedRows)
@@ -3402,7 +3402,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         staging.Rows += rows;
         long bytes = into.NamedBytes(owned);
         staging.Bytes += bytes;
-        Interlocked.Add(ref _decodedBytes, bytes);
+        Atomic.Add(ref _decodedBytes, bytes);
         return staging;
     }
 
@@ -4688,7 +4688,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         // so a mismatch costs a pass and never a wrong plan.
         if (stats.Stats.Rows != rows)
         {
-            Interlocked.Increment(ref _chunksWithoutStatistics);
+            Atomic.Increment(ref _chunksWithoutStatistics);
         }
 
         // A table plan memory turned off was never expected to serve, and is not a fallback; a
@@ -4697,11 +4697,11 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         {
             if (stats.TableServes(checked((int)rows)))
             {
-                Interlocked.Increment(ref _chunksFromTable);
+                Atomic.Increment(ref _chunksFromTable);
             }
             else
             {
-                Interlocked.Increment(ref _chunksWithoutTable);
+                Atomic.Increment(ref _chunksWithoutTable);
             }
         }
 
@@ -4795,7 +4795,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
             _columns[field].Opens(ArrayBlobWriter.Held(length) + blob.Whole);
             if (blob.PastNamed != 0)
             {
-                Interlocked.Add(ref _decodedBytes, blob.PastNamed);
+                Atomic.Add(ref _decodedBytes, blob.PastNamed);
             }
         }
 
@@ -4907,7 +4907,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         gathering.Blocks += blocks;
         gathering.Bytes += coded ? named : held;
         gathering.Held += held;
-        Interlocked.Add(ref _gatheredHeld, held);
+        Atomic.Add(ref _gatheredHeld, held);
     }
 
     /// <summary>
@@ -4979,7 +4979,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         gathering.Generation++;
         bool measures = gathering.Measures(due);
         gathering.Cut = measures ? gathering.Bytes : 0;
-        Interlocked.Add(ref _gatheredHeld, -gathering.Held);
+        Atomic.Add(ref _gatheredHeld, -gathering.Held);
         gathering.Held = 0;
         gathering.Bytes = 0;
         gathering.Blocks = 0;

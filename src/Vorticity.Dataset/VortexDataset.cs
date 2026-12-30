@@ -6,6 +6,7 @@ using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
+using Vorticity.Execution;
 using Vorticity.Expressions;
 using Vorticity.IO;
 using Vorticity.RowEncoding;
@@ -238,7 +239,7 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
     /// What a row of the dataset weighed decoded in the last merge this handle ran, over the batches its inputs held: what
     /// the next job's plan prices an input's batch by; 0 before any merge measured one.
     /// </summary>
-    internal long DecodedRowBytes => Volatile.Read(ref _decodedRowBytes);
+    internal long DecodedRowBytes => Atomic.Read(ref _decodedRowBytes);
 
     private long _decodedRowBytes;
 
@@ -247,7 +248,7 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
     {
         if (bytes > 0)
         {
-            Volatile.Write(ref _decodedRowBytes, bytes);
+            Atomic.Write(ref _decodedRowBytes, bytes);
         }
     }
 
@@ -255,7 +256,7 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
     /// The bytes a second the last job of this handle that ran to its end read and wrote, its inputs' bytes over its time:
     /// what the next plan bounds a job's bytes by, so that it commits within its share of the retention window; 0 before any.
     /// </summary>
-    internal double JobBytesPerSecond => Volatile.Read(ref _jobBytesPerSecond);
+    internal double JobBytesPerSecond => Atomic.Read(ref _jobBytesPerSecond);
 
     private double _jobBytesPerSecond;
 
@@ -264,7 +265,7 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
     {
         if (bytes > 0 && elapsed > TimeSpan.Zero)
         {
-            Volatile.Write(ref _jobBytesPerSecond, bytes / elapsed.TotalSeconds);
+            Atomic.Write(ref _jobBytesPerSecond, bytes / elapsed.TotalSeconds);
         }
     }
 

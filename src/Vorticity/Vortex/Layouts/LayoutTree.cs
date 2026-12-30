@@ -8,6 +8,7 @@ using System.Threading;
 using Vorticity.Arrays;
 using Vorticity.Arrays.Metadata;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 using Vorticity.Serialization.Schemas;
 using Vorticity.Types;
 
@@ -244,11 +245,11 @@ internal sealed class LayoutTree
                 return FirstZoneLengthUnder(Root);
             }
 
-            long found = Volatile.Read(ref columns.FirstZoneLength);
+            long found = Atomic.Read(ref columns.FirstZoneLength);
             if (found < 0)
             {
                 found = FirstZoneLengthUnder(Root);
-                Volatile.Write(ref columns.FirstZoneLength, found);
+                Atomic.Write(ref columns.FirstZoneLength, found);
             }
 
             return found;
@@ -344,14 +345,14 @@ internal sealed class LayoutTree
     {
         Columns columns = _columns!;
         int tables = Volatile.Read(ref columns.TableBudget);
-        long inspection = Volatile.Read(ref columns.InspectionBudget);
+        long inspection = Atomic.Read(ref columns.InspectionBudget);
         int tablesLeft = tables;
         long inspected;
         LayoutTree column;
         Builder builder = Builder.Take(_source as VortexFile, _source as string[], columns.SegmentCount, _layoutBytes);
         try
         {
-            builder.Limit(Volatile.Read(ref columns.NodeBudget), inspection);
+            builder.Limit(Atomic.Read(ref columns.NodeBudget), inspection);
             builder.Shared = columns;
             LayoutView root = LayoutView.Root(_layoutBytes, ref tablesLeft);
             LayoutParser.ParseColumn(builder, in root, _records[0].DType, slot);

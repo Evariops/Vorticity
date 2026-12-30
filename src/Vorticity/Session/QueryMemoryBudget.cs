@@ -3,6 +3,7 @@ using System.Runtime;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 
 namespace Vorticity;
 
@@ -257,10 +258,10 @@ public sealed class QueryMemoryBudget
     internal bool WasRefused => Volatile.Read(ref _refused) != 0;
 
     /// <summary>The bytes they hold now.</summary>
-    public long ReservedBytes => Volatile.Read(ref _reserved);
+    public long ReservedBytes => Atomic.Read(ref _reserved);
 
     /// <summary>The most bytes they held at once, since the budget was made.</summary>
-    internal long PeakBytes => Volatile.Read(ref _peak);
+    internal long PeakBytes => Atomic.Read(ref _peak);
 
     /// <summary>
     /// The process's budget, which every session shares unless given another. Its limit is the memory
@@ -326,7 +327,7 @@ public sealed class QueryMemoryBudget
         new QueryMemoryBudget(long.MaxValue / 4, this, share: 0, granted: grant.TakeOver()) { Hard = true, CountsPast = countsPast || past, Past = past };
 
     /// <summary>What is left of the grant that funds the budget (<see cref="HardChild(MemoryGrant, bool, bool)"/>): 0 for one no grant funds, or once closed.</summary>
-    internal long GrantLeft => Math.Max(0, Volatile.Read(ref _grantLeft));
+    internal long GrantLeft => Math.Max(0, Atomic.Read(ref _grantLeft));
 
     /// <summary>
     /// Ends the grant that funds the budget, once its work is done: what is left of it goes back to the parent now; what the
@@ -339,7 +340,7 @@ public sealed class QueryMemoryBudget
             return;
         }
 
-        long left = Interlocked.Exchange(ref _grantLeft, -1);
+        long left = Atomic.Exchange(ref _grantLeft, -1);
         if (left > 0)
         {
             _process!.Release(left);
@@ -489,7 +490,7 @@ public sealed class QueryMemoryBudget
     private static long s_began;
 
     /// <summary>The number of a question, or of a job's reservation, that begins: lower than any that begins after.</summary>
-    internal static long Begins() => Interlocked.Increment(ref s_began);
+    internal static long Begins() => Atomic.Increment(ref s_began);
 
     // The process's own: the budgets under it whose lines hold a reservation, served as any budget gives memory back.
     private readonly Lock _toldGate = new Lock();
@@ -573,7 +574,7 @@ public sealed class QueryMemoryBudget
             return Volatile.Read(ref _goingOn) <= asking;
         }
 
-        return (Volatile.Read(ref _goingOn) <= asking || ReservedBytes + Volatile.Read(ref _seen) + bytes <= OwnCeiling)
+        return (Volatile.Read(ref _goingOn) <= asking || ReservedBytes + Atomic.Read(ref _seen) + bytes <= OwnCeiling)
             && (_process.HasRoom(bytes) || _process.NoneGoesOn(bytes, asking));
     }
 
@@ -1000,8 +1001,8 @@ public sealed class QueryMemoryBudget
         get
         {
             Rest rest = Volatile.Read(ref _rest);
-            return (LiveOf(rest), rest.Uncertain, rest.Reclaimable, rest.Pinned, Volatile.Read(ref _pending), Volatile.Read(ref _containerRest),
-                Volatile.Read(ref _measured), Volatile.Read(ref _measuredLow), Volatile.Read(ref _measuredAtCollection));
+            return (LiveOf(rest), rest.Uncertain, rest.Reclaimable, rest.Pinned, Atomic.Read(ref _pending), Atomic.Read(ref _containerRest),
+                Atomic.Read(ref _measured), Atomic.Read(ref _measuredLow), Atomic.Read(ref _measuredAtCollection));
         }
     }
 
@@ -1017,10 +1018,10 @@ public sealed class QueryMemoryBudget
         get
         {
             Rest rest = Volatile.Read(ref _rest);
-            long modelled = LiveOf(rest) + rest.Uncertain + rest.Reclaimable + rest.Pinned + Volatile.Read(ref _pending);
+            long modelled = LiveOf(rest) + rest.Uncertain + rest.Reclaimable + rest.Pinned + Atomic.Read(ref _pending);
             return Volatile.Read(ref _containerTimer) is null || Volatile.Read(ref s_reading) is not { } container
                 ? modelled
-                : Math.Max(modelled, AgainstHeap(Volatile.Read(ref _containerRest), container.Limit, VortexMemory.CollectorBytes));
+                : Math.Max(modelled, AgainstHeap(Atomic.Read(ref _containerRest), container.Limit, VortexMemory.CollectorBytes));
         }
     }
 
@@ -1041,16 +1042,16 @@ public sealed class QueryMemoryBudget
     private static long s_refusals;
 
     /// <summary>The full collections the process's budget asked for since the process started, for the work's room or at rest.</summary>
-    internal static long CollectionsAsked => Interlocked.Read(ref s_collectionsAsked);
+    internal static long CollectionsAsked => Atomic.Read(ref s_collectionsAsked);
 
     /// <summary>Of <see cref="CollectionsAsked"/>, those after which the collector still kept a sixteenth of the ceiling it could give back.</summary>
-    internal static long CollectionsFutile => Interlocked.Read(ref s_collectionsFutile);
+    internal static long CollectionsFutile => Atomic.Read(ref s_collectionsFutile);
 
     /// <summary>The reservations refused to the work since the process started: each a <see cref="VortexMemoryException"/> raised, or a job's step given way.</summary>
-    internal static long Refusals => Interlocked.Read(ref s_refusals);
+    internal static long Refusals => Atomic.Read(ref s_refusals);
 
     /// <summary>Counts one reservation refused to the work, as its refusal is raised: at the rare points where work fails or gives way.</summary>
-    internal static void CountRefusal() => Interlocked.Increment(ref s_refusals);
+    internal static void CountRefusal() => Atomic.Increment(ref s_refusals);
 
     /// <summary>
     /// The process's own: the rest of its memory and its parts, as a refusal's message tells them, so that the reader sees
@@ -1081,7 +1082,7 @@ public sealed class QueryMemoryBudget
 
         if (Volatile.Read(ref s_reading) is { } now)
         {
-            Volatile.Write(ref _containerRest, Math.Max(0, now.WorkingSet - ReservedBytes - HeldMemory.TotalBytes()));
+            Atomic.Write(ref _containerRest, Math.Max(0, now.WorkingSet - ReservedBytes - HeldMemory.TotalBytes()));
         }
     }
 
@@ -1191,12 +1192,12 @@ public sealed class QueryMemoryBudget
                 FillGrant(funded);
             }
 
-            Interlocked.Add(ref _reserved, -bytes);
+            Atomic.Add(ref _reserved, -bytes);
             Refuse();
             return false;
         }
 
-        Raise(Volatile.Read(ref _reserved));
+        Raise(Atomic.Read(ref _reserved));
         return true;
     }
 
@@ -1343,7 +1344,7 @@ public sealed class QueryMemoryBudget
             return false;
         }
 
-        Raise(Interlocked.Add(ref _reserved, bytes));
+        Raise(Atomic.Add(ref _reserved, bytes));
         return true;
     }
 
@@ -1354,7 +1355,7 @@ public sealed class QueryMemoryBudget
     internal void Count(long bytes)
     {
         _process?.Count(bytes);
-        Raise(Interlocked.Add(ref _reserved, bytes));
+        Raise(Atomic.Add(ref _reserved, bytes));
     }
 
     /// <summary>
@@ -1403,15 +1404,15 @@ public sealed class QueryMemoryBudget
     private void TakeKept(long bytes)
     {
         Observe();
-        long held = Interlocked.Add(ref _reserved, bytes);
+        long held = Atomic.Add(ref _reserved, bytes);
         Raise(held);
         long available = Available();
         if (held > available)
         {
-            Interlocked.Increment(ref _keptPastRoom);
+            Atomic.Increment(ref _keptPastRoom);
             if (held > available + (Ceiling / 16))
             {
-                Interlocked.Increment(ref _keptPastMargin);
+                Atomic.Increment(ref _keptPastMargin);
             }
         }
     }
@@ -1420,10 +1421,10 @@ public sealed class QueryMemoryBudget
     private long _keptPastMargin;
 
     /// <summary>The process's own: the blocks the pool kept that work took while the limit left it no room for them (<see cref="TakeKept"/>).</summary>
-    internal long KeptPastRoom => Interlocked.Read(ref _keptPastRoom);
+    internal long KeptPastRoom => Atomic.Read(ref _keptPastRoom);
 
     /// <summary>The process's own: those of <see cref="KeptPastRoom"/> taken while the limit left none within the sixteenth a block may count past: refused, when asked as new memory.</summary>
-    internal long KeptPastMargin => Interlocked.Read(ref _keptPastMargin);
+    internal long KeptPastMargin => Atomic.Read(ref _keptPastMargin);
 
     /// <summary>Whether this budget and the process's would grant <paramref name="bytes"/> more now to a query that holds <paramref name="held"/>, without reserving them.</summary>
     internal bool CanReserve(long bytes, long held = 0, bool yields = false)
@@ -1444,7 +1445,7 @@ public sealed class QueryMemoryBudget
     /// </summary>
     internal bool HasRoom(long bytes)
     {
-        long all = bytes + Volatile.Read(ref _seen);
+        long all = bytes + Atomic.Read(ref _seen);
         return ReservedBytes + all <= (_process is null ? AvailableFor(all) : OwnCeiling) && (_process is null || _process.HasRoom(bytes));
     }
 
@@ -1471,14 +1472,14 @@ public sealed class QueryMemoryBudget
     /// </remarks>
     internal bool TrySee(long bytes)
     {
-        long seen = Interlocked.Add(ref _seen, bytes);
+        long seen = Atomic.Add(ref _seen, bytes);
         if (ReservedBytes + seen <= (_process is null ? AvailableFor(seen) : OwnCeiling) && (_process is null || _process.TrySee(bytes)))
         {
             return true;
         }
 
         // A reservation that looked meanwhile found that much less.
-        _ = Interlocked.Add(ref _seen, -bytes);
+        _ = Atomic.Add(ref _seen, -bytes);
         ServeLines();
         return false;
     }
@@ -1489,7 +1490,7 @@ public sealed class QueryMemoryBudget
     /// </summary>
     internal void Unsee(long bytes)
     {
-        _ = Interlocked.Add(ref _seen, -bytes);
+        _ = Atomic.Add(ref _seen, -bytes);
         _process?.Unsee(bytes);
         ServeLines();
     }
@@ -1502,7 +1503,7 @@ public sealed class QueryMemoryBudget
     /// </summary>
     internal void Release(long bytes)
     {
-        Interlocked.Add(ref _reserved, -bytes);
+        Atomic.Add(ref _reserved, -bytes);
         _process?.Release(bytes);
         ServeLines();
     }
@@ -1520,7 +1521,7 @@ public sealed class QueryMemoryBudget
     /// <summary>Takes up to <paramref name="bytes"/> of what is left of the grant that funds the budget, and returns what it took.</summary>
     private long TakeGrant(long bytes)
     {
-        long left = Volatile.Read(ref _grantLeft);
+        long left = Atomic.Read(ref _grantLeft);
         while (true)
         {
             long take = Math.Min(bytes, left);
@@ -1529,7 +1530,7 @@ public sealed class QueryMemoryBudget
                 return 0;
             }
 
-            long seen = Interlocked.CompareExchange(ref _grantLeft, left - take, left);
+            long seen = Atomic.CompareExchange(ref _grantLeft, left - take, left);
             if (seen == left)
             {
                 return take;
@@ -1542,7 +1543,7 @@ public sealed class QueryMemoryBudget
     /// <summary>Gives back to the grant that funds the budget up to <paramref name="bytes"/> a reservation refused took of it, never past its bytes, and returns what it took back.</summary>
     private long FillGrant(long bytes)
     {
-        long left = Volatile.Read(ref _grantLeft);
+        long left = Atomic.Read(ref _grantLeft);
         while (true)
         {
             // A grant closed (CloseGrant) takes nothing back: its holder gave what was left of it to the parent.
@@ -1552,7 +1553,7 @@ public sealed class QueryMemoryBudget
                 return 0;
             }
 
-            long seen = Interlocked.CompareExchange(ref _grantLeft, left + put, left);
+            long seen = Atomic.CompareExchange(ref _grantLeft, left + put, left);
             if (seen == left)
             {
                 return put;
@@ -1570,10 +1571,10 @@ public sealed class QueryMemoryBudget
     {
         QueryMemoryBudget process = Root;
         process.NoteCollection();
-        long measured = Interlocked.Add(ref process._measured, delta);
+        long measured = Atomic.Add(ref process._measured, delta);
         if (delta < 0)
         {
-            Interlocked.Add(ref process._pending, -delta);
+            Atomic.Add(ref process._pending, -delta);
             process.Lower(measured);
         }
     }
@@ -1600,7 +1601,7 @@ public sealed class QueryMemoryBudget
         {
             if (collections > _notedCollections)
             {
-                _measuredAtCollection = Volatile.Read(ref _measured);
+                _measuredAtCollection = Atomic.Read(ref _measured);
                 Volatile.Write(ref _notedCollections, collections);
             }
         }
@@ -1609,10 +1610,10 @@ public sealed class QueryMemoryBudget
     /// <summary>The bytes measured fell to <paramref name="measured"/>: the fewest since the rest was last read, when they are.</summary>
     private void Lower(long measured)
     {
-        long low = Volatile.Read(ref _measuredLow);
+        long low = Atomic.Read(ref _measuredLow);
         while (measured < low)
         {
-            long seen = Interlocked.CompareExchange(ref _measuredLow, measured, low);
+            long seen = Atomic.CompareExchange(ref _measuredLow, measured, low);
             if (seen == low)
             {
                 return;
@@ -1623,7 +1624,7 @@ public sealed class QueryMemoryBudget
     }
 
     /// <summary>Arrays of <paramref name="bytes"/> the queries' tables replaced with larger ones: in the heap until a collection takes them.</summary>
-    internal void Discard(long bytes) => Interlocked.Add(ref Root._pending, bytes);
+    internal void Discard(long bytes) => Atomic.Add(ref Root._pending, bytes);
 
     /// <summary>
     /// Blocks of <paramref name="bytes"/> the work under the budget gave back: no longer measured, and not let go either. The
@@ -1636,11 +1637,11 @@ public sealed class QueryMemoryBudget
     {
         QueryMemoryBudget process = Root;
         process.NoteCollection();
-        process.Lower(Interlocked.Add(ref process._measured, -bytes));
+        process.Lower(Atomic.Add(ref process._measured, -bytes));
     }
 
     /// <summary>The array of a block of <paramref name="bytes"/> let go to the collector: in the heap until a collection takes it.</summary>
-    internal static void BlockFreed(long bytes) => Interlocked.Add(ref Process._pending, bytes);
+    internal static void BlockFreed(long bytes) => Atomic.Add(ref Process._pending, bytes);
 
     /// <summary>
     /// Whether the process has room for a new slab's <paramref name="free"/> bytes past the piece its rent reserved: the
@@ -1675,7 +1676,7 @@ public sealed class QueryMemoryBudget
     {
         QueryMemoryBudget process = Process;
         process.LetGo(free);
-        Interlocked.Add(ref process._pending, bytes - free);
+        Atomic.Add(ref process._pending, bytes - free);
     }
 
     /// <summary>
@@ -1723,7 +1724,7 @@ public sealed class QueryMemoryBudget
             long fromLive = Math.Min(bytes, rest.Live);
             long fromUncertain = Math.Min(bytes - fromLive, rest.Uncertain);
             Volatile.Write(ref _rest, rest with { Live = rest.Live - fromLive, Uncertain = rest.Uncertain - fromUncertain });
-            Interlocked.Add(ref _pending, bytes);
+            Atomic.Add(ref _pending, bytes);
         }
     }
 
@@ -1732,13 +1733,13 @@ public sealed class QueryMemoryBudget
     /// them back to it when negative. Until the next full collection reads them where they are, the rest no longer counts
     /// them: they are the work's now.
     /// </summary>
-    internal void Reuse(long bytes) => Interlocked.Add(ref _reused, bytes);
+    internal void Reuse(long bytes) => Atomic.Add(ref _reused, bytes);
 
     /// <summary>
     /// What the heap held past the measured work at the last full collection, less what the work took back from the pool
     /// since, and more what it gave back for the pool to keep.
     /// </summary>
-    private long LiveOf(Rest rest) => Math.Max(0, rest.Live - Volatile.Read(ref _reused));
+    private long LiveOf(Rest rest) => Math.Max(0, rest.Live - Atomic.Read(ref _reused));
 
     /// <summary>
     /// What the process's limit leaves the queries past the rest of its memory: the library's blocks are
@@ -1790,9 +1791,9 @@ public sealed class QueryMemoryBudget
             // The fewest bytes measured since the rest was last read, before which no collection it reads now ran: what a
             // reading takes off the heap when it cannot tell what was measured when the collector ran. The window starts
             // again from what is measured now.
-            long measured = Volatile.Read(ref _measured);
-            long low = Math.Min(Interlocked.Exchange(ref _measuredLow, measured), measured);
-            Lower(Volatile.Read(ref _measured));
+            long measured = Atomic.Read(ref _measured);
+            long low = Math.Min(Atomic.Exchange(ref _measuredLow, measured), measured);
+            Lower(Atomic.Read(ref _measured));
 
             // What was measured when the collector ran, when one collection ran since the rest was last read: the measure
             // the first move after it noted (NoteCollection), or the measure now when nothing moved since. And never more
@@ -1826,8 +1827,8 @@ public sealed class QueryMemoryBudget
             GCMemoryInfo info = background.Index > blocking.Index ? background : blocking;
             if (info.Index > rest.FullIndex)
             {
-                Interlocked.Exchange(ref _pending, 0);
-                Interlocked.Exchange(ref _reused, 0);
+                Atomic.Exchange(ref _pending, 0);
+                Atomic.Exchange(ref _reused, 0);
                 // A blocking collection's numbers are those of the moment it ran, the one the measure was noted at. A
                 // background one's are its end's, which no count tells: the fewest measured since the reading before.
                 // The free space between the pinned heap's arrays is committed, and the heap's limit counts it, but no
@@ -1870,7 +1871,7 @@ public sealed class QueryMemoryBudget
     {
         Observe();
         long available = Available();
-        if (ReservedBytes + bytes <= available || Volatile.Read(ref _pending) <= 0)
+        if (ReservedBytes + bytes <= available || Atomic.Read(ref _pending) <= 0)
         {
             return available;
         }
@@ -1878,9 +1879,9 @@ public sealed class QueryMemoryBudget
         lock (_restGate)
         {
             // The fewer measured of before and after the heap is read: what moved meanwhile is let go, and still in the heap.
-            long measured = Volatile.Read(ref _measured);
+            long measured = Atomic.Read(ref _measured);
             long inHeap = GC.GetTotalMemory(forceFullCollection: false);
-            measured = Math.Min(measured, Volatile.Read(ref _measured));
+            measured = Math.Min(measured, Atomic.Read(ref _measured));
             Rest rest = Volatile.Read(ref _rest);
             BoundPending(inHeap - measured - LiveOf(rest) - rest.Uncertain);
         }
@@ -1892,13 +1893,13 @@ public sealed class QueryMemoryBudget
     private long BoundPending(long most)
     {
         most = Math.Max(0, most);
-        long pending = Volatile.Read(ref _pending);
+        long pending = Atomic.Read(ref _pending);
         if (pending <= most)
         {
             return pending;
         }
 
-        Interlocked.Add(ref _pending, most - pending);
+        Atomic.Add(ref _pending, most - pending);
         return most;
     }
 
@@ -1919,7 +1920,7 @@ public sealed class QueryMemoryBudget
         // since, which it takes whatever it keeps: told futile on what the collector kept committed alone, 100 MB, the next
         // never came, while 1.1 GB of slabs let go waited for it, and a job was refused everything (2026-11-16).
         Rest rest = Volatile.Read(ref _rest);
-        long pending = Volatile.Read(ref _pending);
+        long pending = Atomic.Read(ref _pending);
         long reclaimable = rest.Reclaimable + rest.Uncertain + pending;
         long ceiling = Ceiling;
         long live = LiveOf(rest);
@@ -1943,12 +1944,12 @@ public sealed class QueryMemoryBudget
 
         try
         {
-            Interlocked.Increment(ref s_collectionsAsked);
+            Atomic.Increment(ref s_collectionsAsked);
             GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
             Observe();
             if (Volatile.Read(ref _rest).Reclaimable >= ceiling / 16)
             {
-                Interlocked.Increment(ref s_collectionsFutile);
+                Atomic.Increment(ref s_collectionsFutile);
                 Volatile.Write(ref _futile, GC.CollectionCount(2));
             }
 
@@ -2007,7 +2008,7 @@ public sealed class QueryMemoryBudget
     private bool ResidentBinds()
     {
         Rest rest = Volatile.Read(ref _rest);
-        return RestBytes > LiveOf(rest) + rest.Uncertain + rest.Reclaimable + rest.Pinned + Volatile.Read(ref _pending);
+        return RestBytes > LiveOf(rest) + rest.Uncertain + rest.Reclaimable + rest.Pinned + Atomic.Read(ref _pending);
     }
 
     /// <summary>
@@ -2018,7 +2019,7 @@ public sealed class QueryMemoryBudget
     {
         Observe(ended: GC.GetGCMemoryInfo(GCKind.Background).Index > Volatile.Read(ref _rest).FullIndex);
         GCMemoryInfo info = GC.GetGCMemoryInfo();
-        long live = Math.Max(0, GC.GetTotalMemory(forceFullCollection: false) - Volatile.Read(ref _pending));
+        long live = Math.Max(0, GC.GetTotalMemory(forceFullCollection: false) - Atomic.Read(ref _pending));
         return (live, Math.Max(0, info.TotalCommittedBytes - live - PinnedFree(info)));
     }
 
@@ -2043,7 +2044,7 @@ public sealed class QueryMemoryBudget
         LetGo(HeldMemory.GiveBack(long.MaxValue));
         lock (_collecting)
         {
-            Interlocked.Increment(ref s_collectionsAsked);
+            Atomic.Increment(ref s_collectionsAsked);
             GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
             GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
             Observe();
@@ -2059,7 +2060,7 @@ public sealed class QueryMemoryBudget
 
         try
         {
-            Interlocked.Increment(ref s_collectionsAsked);
+            Atomic.Increment(ref s_collectionsAsked);
             GC.Collect(GC.MaxGeneration, mode, blocking, compacting: blocking);
             Observe();
         }
@@ -2071,7 +2072,7 @@ public sealed class QueryMemoryBudget
 
     private bool TryAdd(ref long reserved, long bytes, long ceiling, bool raise = true)
     {
-        long now = Volatile.Read(ref reserved);
+        long now = Atomic.Read(ref reserved);
         while (true)
         {
             if (now + bytes > ceiling)
@@ -2079,7 +2080,7 @@ public sealed class QueryMemoryBudget
                 return false;
             }
 
-            long seen = Interlocked.CompareExchange(ref reserved, now + bytes, now);
+            long seen = Atomic.CompareExchange(ref reserved, now + bytes, now);
             if (seen == now)
             {
                 if (raise)
@@ -2097,10 +2098,10 @@ public sealed class QueryMemoryBudget
     /// <summary>The most bytes held at once, raised to <paramref name="held"/> when it passes it.</summary>
     private void Raise(long held)
     {
-        long peak = Volatile.Read(ref _peak);
+        long peak = Atomic.Read(ref _peak);
         while (held > peak)
         {
-            long seen = Interlocked.CompareExchange(ref _peak, held, peak);
+            long seen = Atomic.CompareExchange(ref _peak, held, peak);
             if (seen == peak)
             {
                 return;

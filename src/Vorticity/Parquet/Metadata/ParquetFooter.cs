@@ -2,6 +2,7 @@ using System;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;
+using Vorticity.Execution;
 using Vorticity.Parquet.Thrift;
 
 namespace Vorticity.Parquet.Metadata;
@@ -327,7 +328,7 @@ internal sealed class ParquetFooter
         // A question asks for a chunk again and again, its pruners and its reads each: 27 times a row group of 8 columns
         // for a filtered count, 104 ns a decode. A plaintext chunk is decoded once where the file's chunks are few.
         int slot = KeptSlot(rowGroup, column);
-        if (slot >= 0 && (Volatile.Read(ref _keptBits![slot >> 6]) & (1UL << slot)) != 0)
+        if (slot >= 0 && (Atomic.Read(ref _keptBits![slot >> 6]) & (1UL << slot)) != 0)
         {
             return _kept![slot];
         }

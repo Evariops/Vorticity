@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 using Vorticity.Indexes;
 using Vorticity.Sealing;
 
@@ -49,7 +50,7 @@ internal sealed class SealedSynopsisCache : ISealedFrameCache
     }
 
     /// <summary>The bytes this object's reader handed to the cache, its trailer and its frames: what it read from the store for the cache.</summary>
-    internal long AdmittedBytes => Interlocked.Read(ref _admitted);
+    internal long AdmittedBytes => Atomic.Read(ref _admitted);
 
     public bool KeepsData => _cache.KeepsData;
 
@@ -60,7 +61,7 @@ internal sealed class SealedSynopsisCache : ISealedFrameCache
         if (!_cache.HoldsSealed(_trailer))
         {
             _cache.AdmitSealed(_uid, _trailer, trailer);
-            Interlocked.Add(ref _admitted, trailer.Length);
+            Atomic.Add(ref _admitted, trailer.Length);
         }
     }
 
@@ -80,7 +81,7 @@ internal sealed class SealedSynopsisCache : ISealedFrameCache
         if (!_cache.HoldsFrame(_uid, cipherOffset, frame.Length))
         {
             _cache.AdmitSealed(_uid, SynopsisCache.FrameNameOf(_uid, cipherOffset, frame.Length), frame);
-            Interlocked.Add(ref _admitted, frame.Length);
+            Atomic.Add(ref _admitted, frame.Length);
         }
     }
 
@@ -88,7 +89,7 @@ internal sealed class SealedSynopsisCache : ISealedFrameCache
     {
         if (_cache.AdmitDataFrame(_uid, cipherOffset, owner, frame))
         {
-            Interlocked.Add(ref _admitted, frame.Length);
+            Atomic.Add(ref _admitted, frame.Length);
         }
     }
 

@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 using Vorticity.Indexes;
 
 namespace Vorticity;
@@ -1040,7 +1041,7 @@ public sealed class SynopsisCache : IAsyncDisposable
             {
                 lock (_gate)
                 {
-                    Interlocked.Increment(ref _failedWrites);
+                    Atomic.Increment(ref _failedWrites);
                 }
             }
         }
@@ -1554,14 +1555,14 @@ public sealed class SynopsisCache : IAsyncDisposable
     /// <summary>Counts a miss: a region the cache did not hold, nor, when it shares a root, another cache of the root.</summary>
     private void Missed()
     {
-        Interlocked.Increment(ref _misses);
+        Atomic.Increment(ref _misses);
         VortexTelemetry.SynopsisMiss();
     }
 
     /// <summary>Counts <paramref name="length"/> bytes served from the directory of another cache of the root, a hit.</summary>
     private void ServedByPeer(int length)
     {
-        Interlocked.Increment(ref _peerHits);
+        Atomic.Increment(ref _peerHits);
         VortexTelemetry.SynopsisPeerHit();
         Served(length);
     }
@@ -1907,7 +1908,7 @@ public sealed class SynopsisCache : IAsyncDisposable
     /// </summary>
     private string[] Peers()
     {
-        if (Environment.TickCount64 - Volatile.Read(ref _peersListed) >= PeersListedMilliseconds)
+        if (Environment.TickCount64 - Atomic.Read(ref _peersListed) >= PeersListedMilliseconds)
         {
             ListPeers();
         }
@@ -1941,7 +1942,7 @@ public sealed class SynopsisCache : IAsyncDisposable
             VortexTelemetry.LetGo(refused, "synopsis.peers");
         }
 
-        Volatile.Write(ref _peersListed, Environment.TickCount64);
+        Atomic.Write(ref _peersListed, Environment.TickCount64);
     }
 
     /// <summary>
@@ -1954,7 +1955,7 @@ public sealed class SynopsisCache : IAsyncDisposable
     private void Served(int length)
     {
         // Counted with no gate: a read the cache serves took it to find its region, and every lane reads.
-        Interlocked.Increment(ref _hits.Value);
+        Atomic.Increment(ref _hits.Value);
         VortexTelemetry.SynopsisHit(length);
     }
 
@@ -1971,7 +1972,7 @@ public sealed class SynopsisCache : IAsyncDisposable
         {
             lock (_gate)
             {
-                Interlocked.Increment(ref _refused);
+                Atomic.Increment(ref _refused);
             }
 
             VortexTelemetry.SynopsisRefusal();
@@ -2276,7 +2277,7 @@ public sealed class SynopsisCache : IAsyncDisposable
     /// <summary>The file name of a sealed object's trailer.</summary>
     internal static string TrailerNameOf(UInt128 uid) => string.Create(CultureInfo.InvariantCulture, $"{uid:x32}-trailer");
 
-    private static long Count(ref long counter) => Interlocked.Read(ref counter);
+    private static long Count(ref long counter) => Atomic.Read(ref counter);
 
     private static string ShardOf(UInt128 uid) => ((byte)uid).ToString("x2", CultureInfo.InvariantCulture);
 
@@ -2464,7 +2465,7 @@ public sealed class SynopsisCache : IAsyncDisposable
             Remove(entry);
             if (corrupt)
             {
-                Interlocked.Increment(ref _corrupt);
+                Atomic.Increment(ref _corrupt);
                 VortexTelemetry.SynopsisCorruption();
             }
         }

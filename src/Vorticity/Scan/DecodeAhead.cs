@@ -1,5 +1,6 @@
 using System;
 using System.Threading;
+using Vorticity.Execution;
 
 namespace Vorticity.Scanning;
 
@@ -29,13 +30,13 @@ internal sealed class DecodeAhead(int most, Func<long, bool> admits)
     /// The decoded bytes of the windows taken and not given back yet, as their scans counted them: what the job's memory
     /// tells from what its inputs must hold (<c>JobMemory.AheadHeld</c>).
     /// </summary>
-    internal long Bytes => Math.Max(0, Interlocked.Read(ref _bytes));
+    internal long Bytes => Math.Max(0, Atomic.Read(ref _bytes));
 
     /// <summary>The windows one input may take past its own, the most the pool holds.</summary>
     internal int PerInput { get; } = most;
 
     /// <summary>The windows taken since the pool was made, for a job's measures and the tests.</summary>
-    internal long Taken => Interlocked.Read(ref _taken);
+    internal long Taken => Atomic.Read(ref _taken);
 
     /// <summary>The windows no input holds now.</summary>
     internal int Free => Volatile.Read(ref _free);
@@ -66,15 +67,15 @@ internal sealed class DecodeAhead(int most, Func<long, bool> admits)
             return false;
         }
 
-        Interlocked.Add(ref _bytes, bytes);
-        Interlocked.Increment(ref _taken);
+        Atomic.Add(ref _bytes, bytes);
+        Atomic.Increment(ref _taken);
         return true;
     }
 
     /// <summary>Gives back <paramref name="windows"/> windows the merge has passed, taken for <paramref name="bytes"/> decoded bytes in all.</summary>
     internal void Give(int windows, long bytes)
     {
-        Interlocked.Add(ref _bytes, -bytes);
+        Atomic.Add(ref _bytes, -bytes);
         Interlocked.Add(ref _free, windows);
     }
 }

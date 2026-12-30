@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 using Vorticity.File;
 using Vorticity.Types;
 
@@ -720,7 +721,7 @@ internal sealed class ArrayDecodeContext
     {
         if (s_sharedChildrenListeners > 0)
         {
-            System.Threading.Interlocked.Increment(ref SharedChildrenDecoded);
+            Atomic.Increment(ref SharedChildrenDecoded);
         }
 
         return DecodeNode(in child, childDType, childLength);

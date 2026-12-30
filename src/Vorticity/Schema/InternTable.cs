@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Threading;
+using Vorticity.Execution;
 
 namespace Vorticity;
 
@@ -16,7 +17,7 @@ internal sealed class InternTable<T>(long budget)
     private long _weight;
 
     /// <summary>What the values kept weigh.</summary>
-    internal long Weight => Interlocked.Read(ref _weight);
+    internal long Weight => Atomic.Read(ref _weight);
 
     /// <summary>The instance equal to <paramref name="value"/> the table keeps; else <paramref name="value"/>, kept when the budget allows.</summary>
     /// <param name="value">The value.</param>
@@ -28,7 +29,7 @@ internal sealed class InternTable<T>(long budget)
             return kept;
         }
 
-        if (Interlocked.Read(ref _weight) + weight > budget)
+        if (Atomic.Read(ref _weight) + weight > budget)
         {
             return value;
         }
@@ -36,7 +37,7 @@ internal sealed class InternTable<T>(long budget)
         kept = _values.GetOrAdd(value, value);
         if (ReferenceEquals(kept, value))
         {
-            Interlocked.Add(ref _weight, weight);
+            Atomic.Add(ref _weight, weight);
         }
 
         return kept;

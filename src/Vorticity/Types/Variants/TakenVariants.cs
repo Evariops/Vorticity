@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Threading;
+using Vorticity.Execution;
 using Vorticity.Layouts;
 using Vorticity.Serialization.Schemas;
 
@@ -37,22 +38,22 @@ internal sealed class VariantTake(VariantShredding plan)
     private long _inexact;
 
     /// <summary>The chunks the inputs handed over as their shreddings hold them, their rows sized and not put back together.</summary>
-    internal long ChunksHeld => Interlocked.Read(ref _held);
+    internal long ChunksHeld => Atomic.Read(ref _held);
 
     /// <summary>
     /// The chunks the inputs set out to take and put back together after all, each decoded twice: those whose shredding the
     /// plan does not take as it lies, a key typed there that the plan leaves, or typed in another class.
     /// </summary>
-    internal long ChunksRefused => Interlocked.Read(ref _refused);
+    internal long ChunksRefused => Atomic.Read(ref _refused);
 
     /// <summary>Of the chunks put back together after all, those taken whole whose rows were not every byte of the rows read: a value reshaped, a key's second value dropped.</summary>
-    internal long ChunksInexact => Interlocked.Read(ref _inexact);
+    internal long ChunksInexact => Atomic.Read(ref _inexact);
 
     /// <summary>A chunk was handed over as its shredding holds it (<see cref="ChunksHeld"/>).</summary>
-    internal void NoteHeld() => Interlocked.Increment(ref _held);
+    internal void NoteHeld() => Atomic.Increment(ref _held);
 
     /// <summary>A chunk the inputs set out to take was put back together after all: not taken as it lies, or, <paramref name="inexact"/>, taken but not byte for byte.</summary>
-    internal void NoteRefused(bool inexact) => Interlocked.Increment(ref inexact ? ref _inexact : ref _refused);
+    internal void NoteRefused(bool inexact) => Atomic.Increment(ref inexact ? ref _inexact : ref _refused);
 
     // The shreddings no window holds now, lent again before another is made: one holds a node for each key of the plan, some
     // four hundred for a log's attributes, and an input decodes a window every couple of thousand rows.

@@ -1,6 +1,7 @@
 using System;
 using System.Threading;
 using System.Threading.Tasks;
+using Vorticity.Execution;
 
 namespace Vorticity;
 
@@ -64,16 +65,16 @@ internal sealed class MemoryReserve
     internal Func<long, bool>? Admits { get; set; }
 
     /// <summary>The bytes reserved and taken by no block yet.</summary>
-    internal long Spare => Math.Max(0, Volatile.Read(ref _spare));
+    internal long Spare => Math.Max(0, Atomic.Read(ref _spare));
 
     /// <summary>The bytes reserved since the reserve was made, for a job's measures and the tests.</summary>
-    internal long Raised => Interlocked.Read(ref _raised);
+    internal long Raised => Atomic.Read(ref _raised);
 
     /// <summary>The reservations not granted at once: work not started ahead, or a step that had the job make room.</summary>
-    internal long HeldBack => Interlocked.Read(ref _heldBack);
+    internal long HeldBack => Atomic.Read(ref _heldBack);
 
     /// <summary>The times a reservation had the job give back what it started ahead.</summary>
-    internal long MadeRoom => Interlocked.Read(ref _madeRoom);
+    internal long MadeRoom => Atomic.Read(ref _madeRoom);
 
     /// <summary>
     /// Reserves <paramref name="bytes"/> more when the budget holds them now; false, and nothing reserved, otherwise. What
@@ -89,7 +90,7 @@ internal sealed class MemoryReserve
 
         if (Admits?.Invoke(bytes) == false || !_budget.CanReserve(bytes) || !_budget.TryReserve(bytes))
         {
-            Interlocked.Increment(ref _heldBack);
+            Atomic.Increment(ref _heldBack);
             return _past && GoesPast(bytes);
         }
 
@@ -119,7 +120,7 @@ internal sealed class MemoryReserve
             return true;
         }
 
-        Interlocked.Increment(ref _heldBack);
+        Atomic.Increment(ref _heldBack);
         if (MakeRoom is not { } makeRoom)
         {
             return GoesPast(bytes);
@@ -132,7 +133,7 @@ internal sealed class MemoryReserve
                 return GoesPast(bytes);
             }
 
-            Interlocked.Increment(ref _madeRoom);
+            Atomic.Increment(ref _madeRoom);
             if (TryGrant(bytes))
             {
                 Reserved(bytes);
@@ -159,13 +160,13 @@ internal sealed class MemoryReserve
 
     private void Reserved(long bytes)
     {
-        Interlocked.Add(ref _pending, bytes);
-        Interlocked.Add(ref _spare, bytes);
-        Interlocked.Add(ref _raised, bytes);
-        long most = Volatile.Read(ref _mostAtOnce);
+        Atomic.Add(ref _pending, bytes);
+        Atomic.Add(ref _spare, bytes);
+        Atomic.Add(ref _raised, bytes);
+        long most = Atomic.Read(ref _mostAtOnce);
         while (bytes > most)
         {
-            long seen = Interlocked.CompareExchange(ref _mostAtOnce, bytes, most);
+            long seen = Atomic.CompareExchange(ref _mostAtOnce, bytes, most);
             if (seen == most)
             {
                 break;
@@ -178,7 +179,7 @@ internal sealed class MemoryReserve
     private long _mostAtOnce;
 
     /// <summary>The most bytes one reservation asked for and was granted: what the heaviest thing the part held whole was read to weigh.</summary>
-    internal long MostAtOnce => Interlocked.Read(ref _mostAtOnce);
+    internal long MostAtOnce => Atomic.Read(ref _mostAtOnce);
 
     /// <summary>
     /// A step that reserved <paramref name="raised"/> in all ended: what no block took of it goes back to the budget, the
@@ -192,11 +193,11 @@ internal sealed class MemoryReserve
         }
 
         _past = false;
-        long pending = Math.Max(0, Interlocked.Add(ref _pending, -raised));
-        long spare = Volatile.Read(ref _spare);
+        long pending = Math.Max(0, Atomic.Add(ref _pending, -raised));
+        long spare = Atomic.Read(ref _spare);
         while (spare > pending)
         {
-            long seen = Interlocked.CompareExchange(ref _spare, pending, spare);
+            long seen = Atomic.CompareExchange(ref _spare, pending, spare);
             if (seen == spare)
             {
                 _budget.Release(spare - pending);
@@ -214,7 +215,7 @@ internal sealed class MemoryReserve
     /// </summary>
     internal long Take(long bytes)
     {
-        long spare = Volatile.Read(ref _spare);
+        long spare = Atomic.Read(ref _spare);
         while (true)
         {
             long take = Math.Min(bytes, spare);
@@ -223,7 +224,7 @@ internal sealed class MemoryReserve
                 return 0;
             }
 
-            long seen = Interlocked.CompareExchange(ref _spare, spare - take, spare);
+            long seen = Atomic.CompareExchange(ref _spare, spare - take, spare);
             if (seen == spare)
             {
                 return take;
@@ -244,15 +245,15 @@ internal sealed class MemoryReserve
     {
         if (bytes > 0)
         {
-            Interlocked.Add(ref _spare, bytes);
+            Atomic.Add(ref _spare, bytes);
         }
     }
 
     /// <summary>Gives back everything reserved and not taken: the part is done.</summary>
     internal void End()
     {
-        Interlocked.Exchange(ref _pending, 0);
-        long spare = Interlocked.Exchange(ref _spare, 0);
+        Atomic.Exchange(ref _pending, 0);
+        long spare = Atomic.Exchange(ref _spare, 0);
         if (spare > 0)
         {
             _budget.Release(spare);

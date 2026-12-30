@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using Vorticity.Execution;
 
 namespace Vorticity.Dataset;
 
@@ -68,12 +69,12 @@ internal sealed class MemoryPageStore : IPageSource, IPageSink
     }
 
     /// <summary>How many pages were read through <see cref="ReadPageAsync"/>.</summary>
-    public long Reads => Interlocked.Read(ref _reads);
+    public long Reads => Atomic.Read(ref _reads);
 
     private long _reads;
 
     /// <summary>Forgets the read count, not the pages.</summary>
-    public void ResetReads() => Interlocked.Exchange(ref _reads, 0);
+    public void ResetReads() => Atomic.Exchange(ref _reads, 0);
 
     /// <inheritdoc/>
     public PageReference WritePage(byte[] page)
@@ -105,7 +106,7 @@ internal sealed class MemoryPageStore : IPageSource, IPageSink
             throw new CommitFormatException($"No page at {reference}.");
         }
 
-        Interlocked.Increment(ref _reads);
+        Atomic.Increment(ref _reads);
         return new ValueTask<ReadOnlyMemory<byte>>(page);
     }
 }

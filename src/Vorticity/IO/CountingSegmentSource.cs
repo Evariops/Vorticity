@@ -2,6 +2,7 @@ using System;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 using Vorticity.Serialization.Schemas;
 
 namespace Vorticity.IO;
@@ -25,20 +26,20 @@ internal sealed class CountingSegmentSource(ISegmentReader inner, bool ownsInner
     private long _bytes;
 
     /// <summary>The rounds asked for: a single read, or a set of ranges read together.</summary>
-    public long Requests => Interlocked.Read(ref _requests);
+    public long Requests => Atomic.Read(ref _requests);
 
     /// <summary>The ranges asked for, across all requests.</summary>
-    public long Ranges => Interlocked.Read(ref _ranges);
+    public long Ranges => Atomic.Read(ref _ranges);
 
     /// <summary>The bytes asked for.</summary>
-    public long Bytes => Interlocked.Read(ref _bytes);
+    public long Bytes => Atomic.Read(ref _bytes);
 
     /// <summary>Sets every count back to zero.</summary>
     public void Reset()
     {
-        Interlocked.Exchange(ref _requests, 0);
-        Interlocked.Exchange(ref _ranges, 0);
-        Interlocked.Exchange(ref _bytes, 0);
+        Atomic.Exchange(ref _requests, 0);
+        Atomic.Exchange(ref _ranges, 0);
+        Atomic.Exchange(ref _bytes, 0);
     }
 
     /// <inheritdoc/>
@@ -93,8 +94,8 @@ internal sealed class CountingSegmentSource(ISegmentReader inner, bool ownsInner
 
     private void Count(int ranges, long bytes)
     {
-        Interlocked.Increment(ref _requests);
-        Interlocked.Add(ref _ranges, ranges);
-        Interlocked.Add(ref _bytes, bytes);
+        Atomic.Increment(ref _requests);
+        Atomic.Add(ref _ranges, ranges);
+        Atomic.Add(ref _bytes, bytes);
     }
 }

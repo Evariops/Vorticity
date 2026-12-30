@@ -1,6 +1,7 @@
 using System;
 using System.Globalization;
 using System.Threading;
+using Vorticity.Execution;
 
 namespace Vorticity;
 
@@ -67,7 +68,7 @@ public static class VortexMemory
         get
         {
             ReadVariable();
-            return Volatile.Read(ref s_limit) is > 0 and long set ? set : null;
+            return Atomic.Read(ref s_limit) is > 0 and long set ? set : null;
         }
     }
 
@@ -78,7 +79,7 @@ public static class VortexMemory
         get
         {
             ReadVariable();
-            return Volatile.Read(ref s_collector);
+            return Atomic.Read(ref s_collector);
         }
     }
 
@@ -186,8 +187,8 @@ public static class VortexMemory
         }
 
         // The collector of a 32-bit process takes no limit once it runs: the library's own work is held to the heap's all the same.
-        Volatile.Write(ref s_collector, IntPtr.Size == sizeof(long) ? Available() : Math.Min(Available(), heap));
-        Volatile.Write(ref s_limit, bytes);
+        Atomic.Write(ref s_collector, IntPtr.Size == sizeof(long) ? Available() : Math.Min(Available(), heap));
+        Atomic.Write(ref s_limit, bytes);
     }
 
     /// <summary>The heap a process held to <paramref name="limit"/> bytes keeps: three quarters of it, what the runtime gives itself in a container.</summary>
@@ -268,7 +269,7 @@ public static class VortexMemory
     internal static ContainerMemory? Read()
     {
         _ = VariableError();
-        long set = Volatile.Read(ref s_limit);
+        long set = Atomic.Read(ref s_limit);
         if (ContainerMemory.Read() is { } container)
         {
             return set <= 0 || container.Limit <= set ? container : container with { Limit = set };

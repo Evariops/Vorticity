@@ -4,6 +4,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
+using Vorticity.Execution;
 
 namespace Vorticity.Buffers;
 
@@ -72,7 +73,7 @@ internal sealed class BlockOwner : SegmentOwner
         if (slab is null)
         {
             GC.SuppressFinalize(this);
-            Interlocked.Add(ref s_ownBytes, Math.Max(capacity, 1));
+            Atomic.Add(ref s_ownBytes, Math.Max(capacity, 1));
         }
 
         _capacity = capacity;
@@ -80,7 +81,7 @@ internal sealed class BlockOwner : SegmentOwner
         _pool = pool;
         _bucketIndex = bucketIndex;
         Buffer = BufferOf(array, offset, length, alignmentExponent);
-        Interlocked.Add(ref s_liveBytes, Math.Max(capacity, 1));
+        Atomic.Add(ref s_liveBytes, Math.Max(capacity, 1));
     }
 
     /// <summary>
@@ -88,13 +89,13 @@ internal sealed class BlockOwner : SegmentOwner
     /// A block of an array of its own its holder drops without giving it back is taken by the collector, and stays counted
     /// here; a piece of a slab leaves the count when the collector finalizes it.
     /// </summary>
-    internal static long LiveBytes => Interlocked.Read(ref s_liveBytes);
+    internal static long LiveBytes => Atomic.Read(ref s_liveBytes);
 
     /// <summary>
     /// The bytes of the blocks alive that are an array of their own: a block past the pools' classes, one a slab could not
     /// be made for, one allocated apart. With the slabs' (<see cref="Slabs.HeldBytes"/>), every pinned byte the library holds.
     /// </summary>
-    internal static long OwnBytes => Interlocked.Read(ref s_ownBytes);
+    internal static long OwnBytes => Atomic.Read(ref s_ownBytes);
 
     /// <summary>
     /// Allocates <paramref name="length"/> bytes aligned to <paramref name="alignment"/>, in an array of their own: for the
@@ -275,7 +276,7 @@ internal sealed class BlockOwner : SegmentOwner
         slabGone = false;
         if (Interlocked.Exchange(ref _array, null) is not null)
         {
-            Interlocked.Add(ref s_liveBytes, -Math.Max(_capacity, 1));
+            Atomic.Add(ref s_liveBytes, -Math.Max(_capacity, 1));
             if (_slab is { } slab)
             {
                 slabGone = Slabs.Give(slab, _offset, _capacity);
@@ -283,7 +284,7 @@ internal sealed class BlockOwner : SegmentOwner
             }
             else
             {
-                Interlocked.Add(ref s_ownBytes, -Math.Max(_capacity, 1));
+                Atomic.Add(ref s_ownBytes, -Math.Max(_capacity, 1));
             }
 
             return true;

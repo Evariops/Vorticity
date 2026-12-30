@@ -4,6 +4,7 @@ using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 using Vorticity.IO;
 using Vorticity.Serialization.Schemas;
 
@@ -89,7 +90,7 @@ internal sealed class ScanSegments : IDisposable
     /// key-ordered walk numbers the zones its key source decodes and the groups of each window in
     /// the order they happen, which is the order their rows are walked in.
     /// </summary>
-    internal long NextTicket() => Interlocked.Increment(ref _tickets);
+    internal long NextTicket() => Atomic.Increment(ref _tickets);
 
     /// <summary>
     /// Fills the unread slots of a batch's registered set from what the scan holds, and claims for

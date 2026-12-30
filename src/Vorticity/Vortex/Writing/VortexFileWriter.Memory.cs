@@ -3,6 +3,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Aggregating;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 
 namespace Vorticity;
 
@@ -95,7 +96,7 @@ public sealed partial class VortexFileWriter
             return bytes;
         }
 
-        if (Volatile.Read(ref _gatheredHeld) + _pendingBytes >= own.WorthWriting)
+        if (Atomic.Read(ref _gatheredHeld) + _pendingBytes >= own.WorthWriting)
         {
             await EndShortAsync(cancellationToken).ConfigureAwait(false);
             await own.MakeRoomAsync().ConfigureAwait(false);

@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.Compute;
+using Vorticity.Execution;
 using Vorticity.Expressions;
 using Vorticity.Keys;
 using Vorticity.Layouts;
@@ -542,7 +543,7 @@ internal sealed partial class TerminalScan
         }
 
         /// <summary>The rows the lanes counted.</summary>
-        internal long Counted => Interlocked.Read(ref _counted);
+        internal long Counted => Atomic.Read(ref _counted);
 
         /// <summary>Whether a lane found a row a count that stops at the first asked for.</summary>
         internal bool Found => Volatile.Read(ref _ended) == 1;
@@ -573,7 +574,7 @@ internal sealed partial class TerminalScan
                 return false;
             }
 
-            Interlocked.Add(ref _counted, rows);
+            Atomic.Add(ref _counted, rows);
             return stopAtFirst && Interlocked.CompareExchange(ref _ended, 1, 0) == 0;
         }
 

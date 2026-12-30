@@ -3,6 +3,7 @@ using System;
 using Vorticity.Arrays;
 using Vorticity.Arrays.Metadata;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 using Vorticity.IO;
 using Vorticity.Serialization.Schemas;
 using Vorticity.Types;
@@ -1289,7 +1290,7 @@ internal sealed class FlatLayoutReader : LayoutReader
     /// a test listens (<see cref="CountRangesAnswered"/>): written by every lane at each such read, its line of cache would be
     /// shared by all of them for an observation no one makes.
     /// </summary>
-    internal static long RangesAnswered => System.Threading.Interlocked.Read(ref s_rangesAnswered);
+    internal static long RangesAnswered => Atomic.Read(ref s_rangesAnswered);
 
     private static long s_rangesAnswered;
 
@@ -1351,7 +1352,7 @@ internal sealed class FlatLayoutReader : LayoutReader
 
             if (s_rangesListeners > 0)
             {
-                System.Threading.Interlocked.Increment(ref s_rangesAnswered);
+                Atomic.Increment(ref s_rangesAnswered);
             }
 
             context.PredicateAnswered = true;

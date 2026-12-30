@@ -1,5 +1,6 @@
 using System;
 using System.Threading;
+using Vorticity.Execution;
 
 namespace Vorticity.Buffers;
 
@@ -37,10 +38,10 @@ internal sealed class InjectedRefusals : IDisposable
     }
 
     /// <summary>The takes asked while armed.</summary>
-    internal long Asked => Interlocked.Read(ref _asked);
+    internal long Asked => Atomic.Read(ref _asked);
 
     /// <summary>The takes refused.</summary>
-    internal long Refused => Interlocked.Read(ref _refused);
+    internal long Refused => Atomic.Read(ref _refused);
 
     /// <summary>
     /// Refuses one take in <paramref name="oneIn"/> of the work this flow runs, until disposed: the draws follow
@@ -81,7 +82,7 @@ internal sealed class InjectedRefusals : IDisposable
 
     private bool Draw()
     {
-        ulong asked = (ulong)Interlocked.Increment(ref _asked);
+        ulong asked = (ulong)Atomic.Increment(ref _asked);
 
         // A mix of the seed and the take's number (splitmix64): the same takes refused for the same seed.
         ulong mixed = (_seed * 0x9E3779B97F4A7C15UL) + (asked * 0xBF58476D1CE4E5B9UL);
@@ -93,7 +94,7 @@ internal sealed class InjectedRefusals : IDisposable
             return false;
         }
 
-        Interlocked.Increment(ref _refused);
+        Atomic.Increment(ref _refused);
         return true;
     }
 }

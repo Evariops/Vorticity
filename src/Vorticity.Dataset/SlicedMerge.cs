@@ -341,7 +341,7 @@ internal sealed class SlicedMerge : IMergedRuns
                 if (run.Retired)
                 {
                     // Every run of the window is taken, and noted by the writers that keep it: it is cited up to here.
-                    Volatile.Write(ref run.Window.CitedUpTo, _ledger.Noted);
+                    Atomic.Write(ref run.Window.CitedUpTo, _ledger.Noted);
                     continue;
                 }
 
@@ -373,7 +373,7 @@ internal sealed class SlicedMerge : IMergedRuns
         while (_started < _count && _started - _slice <= MostAhead && Execution.Lanes.TryTake(_lanes, out long entered))
         {
             // A lane free, but not the room: the slice merges in its turn, and the lane goes back.
-            long price = Math.Max(Price, Volatile.Read(ref _measured));
+            long price = Math.Max(Price, Atomic.Read(ref _measured));
             if (Admits?.Invoke(price + StillToTake(price)) == false)
             {
                 _lanes.Exit(entered);
@@ -451,7 +451,7 @@ internal sealed class SlicedMerge : IMergedRuns
     internal string Report() =>
         string.Create(
             System.Globalization.CultureInfo.InvariantCulture,
-            $"slice {_slice + 1} of {_count}, {PeakAtOnce} at once at most, a slice priced {Price >> 20} MiB and measured {Volatile.Read(ref _measured) >> 20}");
+            $"slice {_slice + 1} of {_count}, {PeakAtOnce} at once at most, a slice priced {Price >> 20} MiB and measured {Atomic.Read(ref _measured) >> 20}");
 
     /// <summary>
     /// What the slices merging may still take: the one taken, merged by the flow, up to <paramref name="price"/>, and each
@@ -482,10 +482,10 @@ internal sealed class SlicedMerge : IMergedRuns
     private void Measured(long held, int open)
     {
         held = held / Math.Max(1, open) * SliceInputs;
-        long seen = Volatile.Read(ref _measured);
+        long seen = Atomic.Read(ref _measured);
         while (held > seen)
         {
-            long was = Interlocked.CompareExchange(ref _measured, held, seen);
+            long was = Atomic.CompareExchange(ref _measured, held, seen);
             if (was == seen)
             {
                 return;

@@ -5,6 +5,7 @@ using System.IO.Pipelines;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
+using Vorticity.Execution;
 using Vorticity.IO;
 
 namespace Vorticity.Dataset;
@@ -387,7 +388,7 @@ public sealed class MemoryObjectStore : IObjectStore
 
     /// <summary>A token no other object of this store has had.</summary>
     private string Token() =>
-        Interlocked.Increment(ref _tokens).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        Atomic.Increment(ref _tokens).ToString(System.Globalization.CultureInfo.InvariantCulture);
 
     /// <summary>The object at <paramref name="key"/>, which must still have <paramref name="ifToken"/> when one is given; null when there is none.</summary>
     private Entry? Find(string key, string? ifToken)

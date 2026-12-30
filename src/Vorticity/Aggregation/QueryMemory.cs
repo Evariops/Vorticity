@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 
 namespace Vorticity.Aggregating;
 
@@ -160,10 +161,10 @@ internal sealed class QueryMemory : IDisposable
         private long _kept;
 
         /// <summary>What the question's blocks hold.</summary>
-        internal long Held => Math.Max(0, Volatile.Read(ref _held));
+        internal long Held => Math.Max(0, Atomic.Read(ref _held));
 
         /// <summary>What the question's blocks reserved past what the question reserved itself.</summary>
-        internal long ReservedPast => Volatile.Read(ref _reserved);
+        internal long ReservedPast => Atomic.Read(ref _reserved);
 
         internal override bool TryTake(long bytes) => TryTake(bytes, kept: false, refuses: false);
 
@@ -176,14 +177,14 @@ internal sealed class QueryMemory : IDisposable
         /// </summary>
         internal bool TryTake(long bytes, bool kept, bool refuses)
         {
-            long held = Interlocked.Add(ref _held, bytes);
+            long held = Atomic.Add(ref _held, bytes);
             if (held < bytes)
             {
                 // Given back: a block rented now is the caller's, counted nowhere.
                 return true;
             }
 
-            long extra = Math.Max(0, held - memory.Held) - Volatile.Read(ref _reserved);
+            long extra = Math.Max(0, held - memory.Held) - Atomic.Read(ref _reserved);
             if (extra <= 0)
             {
                 return true;
@@ -196,7 +197,7 @@ internal sealed class QueryMemory : IDisposable
             {
                 if (refuses)
                 {
-                    Interlocked.Add(ref _held, -bytes);
+                    Atomic.Add(ref _held, -bytes);
                     return false;
                 }
 
@@ -204,13 +205,13 @@ internal sealed class QueryMemory : IDisposable
             }
 
             budget.Measure(extra);
-            Interlocked.Add(ref _reserved, extra);
+            Atomic.Add(ref _reserved, extra);
             return true;
         }
 
         internal override void Give(long bytes)
         {
-            long held = Interlocked.Add(ref _held, -bytes);
+            long held = Atomic.Add(ref _held, -bytes);
             if (held < 0)
             {
                 return;
@@ -226,22 +227,22 @@ internal sealed class QueryMemory : IDisposable
         internal void Keep(long bytes)
         {
             QueryMemoryBudget budget = memory._budget.Root;
-            if (Volatile.Read(ref _held) < 0)
+            if (Atomic.Read(ref _held) < 0)
             {
                 budget.Release(bytes);
                 return;
             }
 
-            Interlocked.Add(ref _kept, bytes);
-            Interlocked.Add(ref _reserved, bytes);
+            Atomic.Add(ref _kept, bytes);
+            Atomic.Add(ref _reserved, bytes);
             budget.Measure(bytes);
         }
 
         /// <summary>What was kept for the question's blocks to come (<see cref="Keep"/>) goes back, but what they drew of it.</summary>
         internal void LetKeptGo()
         {
-            Interlocked.Exchange(ref _kept, 0);
-            if (Volatile.Read(ref _held) is >= 0 and long held)
+            Atomic.Exchange(ref _kept, 0);
+            if (Atomic.Read(ref _held) is >= 0 and long held)
             {
                 GiveBackPast(held);
             }
@@ -250,11 +251,11 @@ internal sealed class QueryMemory : IDisposable
         /// <summary>What the blocks, which hold <paramref name="held"/> bytes, reserved past what they still need is given back.</summary>
         private void GiveBackPast(long held)
         {
-            long need = Math.Max(Volatile.Read(ref _kept), held - memory.Held);
-            long reserved = Volatile.Read(ref _reserved);
+            long need = Math.Max(Atomic.Read(ref _kept), held - memory.Held);
+            long reserved = Atomic.Read(ref _reserved);
             while (reserved > need)
             {
-                long seen = Interlocked.CompareExchange(ref _reserved, need, reserved);
+                long seen = Atomic.CompareExchange(ref _reserved, need, reserved);
                 if (seen == reserved)
                 {
                     memory._budget.Root.Release(reserved - need);
@@ -269,8 +270,8 @@ internal sealed class QueryMemory : IDisposable
         /// <summary>Gives back what the blocks reserved: what comes back after is ignored.</summary>
         internal void Close()
         {
-            Interlocked.Exchange(ref _held, long.MinValue / 2);
-            long reserved = Interlocked.Exchange(ref _reserved, 0);
+            Atomic.Exchange(ref _held, long.MinValue / 2);
+            long reserved = Atomic.Exchange(ref _reserved, 0);
             if (reserved > 0)
             {
                 memory._budget.Root.Release(reserved);
@@ -324,7 +325,7 @@ internal sealed class QueryMemory : IDisposable
     internal static MemoryAccount AccountOf(QueryMemory? memory) => memory?.Account ?? MemoryAccount.Caller;
 
     /// <summary>The bytes the query holds of its budget.</summary>
-    internal long Held => Volatile.Read(ref _held);
+    internal long Held => Atomic.Read(ref _held);
 
     /// <summary>The bytes the query holds of its budget, and its blocks past them of the process's.</summary>
     internal long HeldWhole => Held + (Volatile.Read(ref _account)?.ReservedPast ?? 0);
@@ -339,7 +340,7 @@ internal sealed class QueryMemory : IDisposable
     internal void LetKeptGo() => Volatile.Read(ref _account)?.LetKeptGo();
 
     /// <summary>What the query holds of its budget is another's to give back from now on: how much.</summary>
-    internal long HandOver() => Interlocked.Exchange(ref _held, 0);
+    internal long HandOver() => Atomic.Exchange(ref _held, 0);
 
     /// <summary>The bytes of the blocks its account counts, drawn on what the query reserved or past it.</summary>
     internal long BlocksHeld => Volatile.Read(ref _account)?.Held ?? 0;
@@ -354,7 +355,7 @@ internal sealed class QueryMemory : IDisposable
     internal void First(int change) => Interlocked.Add(ref _first, change);
 
     /// <summary>The most bytes the query held of its budget at once.</summary>
-    internal long Peak => Volatile.Read(ref _peak);
+    internal long Peak => Atomic.Read(ref _peak);
 
     // What a plan keeps for this query alone (the layout of its key's tuples, its long texts numbered once for every lane),
     // dropped with the query: the first owner's in place, any other's in a list made for it.
@@ -422,7 +423,7 @@ internal sealed class QueryMemory : IDisposable
     internal long BatchBytes => Math.Max(1L << 16, Ceiling / 16);
 
     /// <summary>The bytes its tables hold, as last measured: at most what it holds of its budget, which keeps room for their growth.</summary>
-    internal long Measured => Volatile.Read(ref _measured);
+    internal long Measured => Atomic.Read(ref _measured);
 
     /// <summary>Reserves <paramref name="bytes"/> more; false, and nothing reserved, past the budget's ceiling or the process's.</summary>
     internal bool TryGrow(long bytes)
@@ -437,7 +438,7 @@ internal sealed class QueryMemory : IDisposable
             return false;
         }
 
-        Raise(Interlocked.Add(ref _held, bytes));
+        Raise(Atomic.Add(ref _held, bytes));
         return true;
     }
 
@@ -457,7 +458,7 @@ internal sealed class QueryMemory : IDisposable
             return false;
         }
 
-        Raise(Interlocked.Add(ref _held, bytes));
+        Raise(Atomic.Add(ref _held, bytes));
         return true;
     }
 
@@ -529,7 +530,7 @@ internal sealed class QueryMemory : IDisposable
             return false;
         }
 
-        Raise(Interlocked.Add(ref _held, grant.TakeOver()));
+        Raise(Atomic.Add(ref _held, grant.TakeOver()));
         return true;
     }
 
@@ -544,7 +545,7 @@ internal sealed class QueryMemory : IDisposable
             return false;
         }
 
-        Raise(Interlocked.Add(ref _held, bytes));
+        Raise(Atomic.Add(ref _held, bytes));
         return true;
     }
 
@@ -559,7 +560,7 @@ internal sealed class QueryMemory : IDisposable
             return false;
         }
 
-        Raise(Interlocked.Add(ref _held, bytes));
+        Raise(Atomic.Add(ref _held, bytes));
         return true;
     }
 
@@ -593,7 +594,7 @@ internal sealed class QueryMemory : IDisposable
     internal void Count(long bytes)
     {
         _budget.Count(bytes);
-        Raise(Interlocked.Add(ref _held, bytes));
+        Raise(Atomic.Add(ref _held, bytes));
     }
 
     // What the query does now, in one word so that its share of the work that goes on is read and changed at once: 16 bits
@@ -624,10 +625,10 @@ internal sealed class QueryMemory : IDisposable
 
     private void Do(long change)
     {
-        long doing = Volatile.Read(ref _doing);
+        long doing = Atomic.Read(ref _doing);
         while (doing != Closed)
         {
-            long seen = Interlocked.CompareExchange(ref _doing, doing + change, doing);
+            long seen = Atomic.CompareExchange(ref _doing, doing + change, doing);
             if (seen == doing)
             {
                 _budget.GoesOn(GoingOn(doing + change) - GoingOn(doing));
@@ -679,10 +680,10 @@ internal sealed class QueryMemory : IDisposable
     /// <summary>The most bytes held at once, raised to <paramref name="held"/> when it passes it.</summary>
     private void Raise(long held)
     {
-        long peak = Volatile.Read(ref _peak);
+        long peak = Atomic.Read(ref _peak);
         while (held > peak)
         {
-            long seen = Interlocked.CompareExchange(ref _peak, held, peak);
+            long seen = Atomic.CompareExchange(ref _peak, held, peak);
             if (seen == peak)
             {
                 return;
@@ -761,11 +762,11 @@ internal sealed class QueryMemory : IDisposable
     /// </remarks>
     internal void Shrink(long bytes)
     {
-        long held = Volatile.Read(ref _held);
+        long held = Atomic.Read(ref _held);
         while (true)
         {
             long given = Math.Min(bytes, Math.Max(0, held));
-            long seen = Interlocked.CompareExchange(ref _held, held - given, held);
+            long seen = Atomic.CompareExchange(ref _held, held - given, held);
             if (seen != held)
             {
                 held = seen;
@@ -774,8 +775,8 @@ internal sealed class QueryMemory : IDisposable
 
             if (given < bytes)
             {
-                Interlocked.Add(ref _overdrawn, bytes - given);
-                Interlocked.Add(ref s_overdrawn, bytes - given);
+                Atomic.Add(ref _overdrawn, bytes - given);
+                Atomic.Add(ref s_overdrawn, bytes - given);
                 Overdrawn?.Invoke(this, held, bytes);
             }
 
@@ -793,10 +794,10 @@ internal sealed class QueryMemory : IDisposable
     private long _overdrawn;
 
     /// <summary>The bytes this query gave back past what it held: zero, unless a step gives back twice.</summary>
-    internal long Overdraft => Interlocked.Read(ref _overdrawn);
+    internal long Overdraft => Atomic.Read(ref _overdrawn);
 
     /// <summary>The bytes the queries of the process gave back past what they held, since it started: zero, unless a step gives back twice.</summary>
-    internal static long OverdrawnBytes => Interlocked.Read(ref s_overdrawn);
+    internal static long OverdrawnBytes => Atomic.Read(ref s_overdrawn);
 
     /// <summary>
     /// What a tool is told of each time a query gives back more than it holds, the query's memory, the bytes it held and
@@ -809,7 +810,7 @@ internal sealed class QueryMemory : IDisposable
     {
         if (delta != 0)
         {
-            Interlocked.Add(ref _measured, delta);
+            Atomic.Add(ref _measured, delta);
             _budget.Measure(delta);
         }
     }
@@ -837,7 +838,7 @@ internal sealed class QueryMemory : IDisposable
         }
 
         Measure(bytes);
-        Interlocked.Add(ref _beside, bytes);
+        Atomic.Add(ref _beside, bytes);
     }
 
     /// <summary>
@@ -849,7 +850,7 @@ internal sealed class QueryMemory : IDisposable
         // What it holds beside its groups stays, whether the bytes count it (what it holds) or not (a
         // result's own).
         long held = Held;
-        long kept = Math.Max(bytes, Math.Min(held, bytes + Volatile.Read(ref _beside)));
+        long kept = Math.Max(bytes, Math.Min(held, bytes + Atomic.Read(ref _beside)));
         if (held > kept)
         {
             Shrink(held - kept);
@@ -869,19 +870,19 @@ internal sealed class QueryMemory : IDisposable
 
     private void GiveBack()
     {
-        long held = Interlocked.Exchange(ref _held, 0);
+        long held = Atomic.Exchange(ref _held, 0);
         if (held != 0)
         {
             _budget.Release(held);
         }
 
-        long measured = Interlocked.Exchange(ref _measured, 0);
+        long measured = Atomic.Exchange(ref _measured, 0);
         if (measured != 0)
         {
             _budget.Measure(-measured);
         }
 
-        long doing = Interlocked.Exchange(ref _doing, Closed);
+        long doing = Atomic.Exchange(ref _doing, Closed);
         if (GoingOn(doing) is > 0 and int went)
         {
             _budget.GoesOn(-went);

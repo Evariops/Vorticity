@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using Vorticity.Aggregating;
 using Vorticity.Arrays;
 using Vorticity.Compute;
+using Vorticity.Execution;
 using Vorticity.Expressions;
 using Vorticity.Keys;
 using Vorticity.Layouts;
@@ -55,7 +56,7 @@ internal sealed partial class DatasetScanBuilder
                         return Visit.Open;
                     }
 
-                    Interlocked.Add(ref rows, covered);
+                    Atomic.Add(ref rows, covered);
                     RecordCounted();
                     return Visit.Pass;
                 },
@@ -67,7 +68,7 @@ internal sealed partial class DatasetScanBuilder
                         RecordOpen(lease);
                         long counted = await CountOfAsync(lease.File, held, PartOf(ColumnsOf(lease, held.Entry), FieldMask.Empty), stopAtOne: false, stop)
                             .ConfigureAwait(false);
-                        Interlocked.Add(ref rows, counted);
+                        Atomic.Add(ref rows, counted);
                     }
 
                     return false;

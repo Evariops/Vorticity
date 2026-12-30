@@ -1,6 +1,7 @@
 using System;
 using System.Globalization;
 using System.Threading;
+using Vorticity.Execution;
 
 namespace Vorticity.Buffers;
 
@@ -211,7 +212,7 @@ internal class WorkAccount : BudgetAccount, IDisposable
     ~WorkAccount() => Close();
 
     /// <summary>The bytes the work's blocks hold now.</summary>
-    internal long Held => Math.Max(0, Volatile.Read(ref _held));
+    internal long Held => Math.Max(0, Atomic.Read(ref _held));
 
     /// <summary>
     /// What the work reserves in before it takes, at the points where it can wait (<see cref="ReservingAccount"/>); null
@@ -220,14 +221,14 @@ internal class WorkAccount : BudgetAccount, IDisposable
     internal virtual MemoryReserve? Reserve => null;
 
     /// <inheritdoc/>
-    private protected override bool Measures => Volatile.Read(ref _held) >= 0;
+    private protected override bool Measures => Atomic.Read(ref _held) >= 0;
 
     internal override bool TryTake(long bytes) => TryTake(bytes, 0, kept: false);
 
     /// <inheritdoc/>
     internal override bool TryTake(long bytes, long reserved, bool kept)
     {
-        long held = Volatile.Read(ref _held);
+        long held = Atomic.Read(ref _held);
         if (held < 0)
         {
             // Ended: a block rented now is the caller's alone, counted nowhere, as a block given back after the end is.
@@ -249,7 +250,7 @@ internal class WorkAccount : BudgetAccount, IDisposable
         // given back and made again for each such move would hand a reserve's bytes to the budget and ask for them anew.
         while (true)
         {
-            long seen = Interlocked.CompareExchange(ref _held, held + bytes, held);
+            long seen = Atomic.CompareExchange(ref _held, held + bytes, held);
             if (seen == held)
             {
                 return true;
@@ -267,10 +268,10 @@ internal class WorkAccount : BudgetAccount, IDisposable
 
     internal override void Give(long bytes)
     {
-        long held = Volatile.Read(ref _held);
+        long held = Atomic.Read(ref _held);
         while (held >= 0)
         {
-            long seen = Interlocked.CompareExchange(ref _held, held - bytes, held);
+            long seen = Atomic.CompareExchange(ref _held, held - bytes, held);
             if (seen == held)
             {
                 Return(bytes);
@@ -284,7 +285,7 @@ internal class WorkAccount : BudgetAccount, IDisposable
     /// <summary>Gives back everything the work's blocks hold: what comes back after is ignored.</summary>
     internal void Close()
     {
-        long held = Interlocked.Exchange(ref _held, -1);
+        long held = Atomic.Exchange(ref _held, -1);
         if (held > 0)
         {
             Return(held);

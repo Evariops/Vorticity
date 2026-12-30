@@ -3155,7 +3155,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         CloseRaised(lane);
         if (Window.Handover is { } handover)
         {
-            Interlocked.Increment(ref error is ChunkBusyException ? ref handover.ChunkWaits : ref handover.Reruns);
+            Atomic.Increment(ref error is ChunkBusyException ? ref handover.ChunkWaits : ref handover.Reruns);
         }
 
         using (EnterLanes())
@@ -3235,13 +3235,13 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
                     // What it lacked, and twice what was asked before when that is more: a batch heavier than any before
                     // it is then reserved in a few runs whatever it weighs, a block lacked at a time in as many as it has.
                     ask = Math.Max(shortOf.ShortOfRoom, Math.Min(2 * ask, long.MaxValue / 4));
-                    Interlocked.Increment(ref handover.Reruns);
+                    Atomic.Increment(ref handover.Reruns);
                 }
                 catch (ChunkBusyException decoding)
                 {
                     // The chunk another lane decodes: the same room again, once it is published.
                     busy = decoding.Key;
-                    Interlocked.Increment(ref handover.ChunkWaits);
+                    Atomic.Increment(ref handover.ChunkWaits);
                 }
 
                 // The step that threw reset the batch: its segments are claimed again, held as they are by the scan.

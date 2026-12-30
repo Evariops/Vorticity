@@ -9,6 +9,7 @@ using System.Text.Json;
 using System.Text.Unicode;
 using System.Threading;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 
 namespace Vorticity.Types.Variants;
 
@@ -1602,7 +1603,7 @@ internal static class VariantEncoding
             if (keys._misses != 0)
             {
                 keys._misses = 0;
-                Volatile.Write(ref s_seen, 0);
+                Atomic.Write(ref s_seen, 0);
             }
         }
 
@@ -1618,9 +1619,9 @@ internal static class VariantEncoding
             }
 
             ulong hash = XxHash3.HashToUInt64(bytes, occurrences.Length);
-            if (Volatile.Read(ref s_seen) != hash)
+            if (Atomic.Read(ref s_seen) != hash)
             {
-                Volatile.Write(ref s_seen, hash);
+                Atomic.Write(ref s_seen, hash);
                 return;
             }
 

@@ -4,6 +4,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
+using Vorticity.Execution;
 
 namespace Vorticity.Buffers;
 
@@ -58,10 +59,10 @@ internal static class Slabs
     private static long s_pieceBytes;
 
     /// <summary>The bytes of the slabs alive: what the blocks cut from them hold, and what they hold free between them.</summary>
-    internal static long HeldBytes => Interlocked.Read(ref s_heldBytes);
+    internal static long HeldBytes => Atomic.Read(ref s_heldBytes);
 
     /// <summary>The bytes of the pieces cut from the slabs and not given back: the blocks they are.</summary>
-    internal static long PieceBytes => Interlocked.Read(ref s_pieceBytes);
+    internal static long PieceBytes => Atomic.Read(ref s_pieceBytes);
 
     /// <summary>
     /// The bytes the slabs alive hold free between their pieces: what the next blocks are cut from without a new slab, and
@@ -149,8 +150,8 @@ internal static class Slabs
             }
 
             s_slabs.Add(made);
-            Interlocked.Add(ref s_heldBytes, made.Bytes);
-            Interlocked.Add(ref s_pieceBytes, bytes);
+            Atomic.Add(ref s_heldBytes, made.Bytes);
+            Atomic.Add(ref s_pieceBytes, bytes);
             QueryMemoryBudget.SlabMade(made.Bytes - bytes);
             return (made, made.Array, made.Base + (made.TryTake(order) << PageShift), true);
         }
@@ -185,7 +186,7 @@ internal static class Slabs
             if (slab.Holds(order))
             {
                 int page = slab.TryTake(order);
-                Interlocked.Add(ref s_pieceBytes, bytes);
+                Atomic.Add(ref s_pieceBytes, bytes);
                 return (slab, slab.Array, slab.Base + (page << PageShift));
             }
         }
@@ -203,13 +204,13 @@ internal static class Slabs
         bool empty;
         lock (Gate)
         {
-            Interlocked.Add(ref s_pieceBytes, -bytes);
+            Atomic.Add(ref s_pieceBytes, -bytes);
             slab.Give((offset - slab.Base) >> PageShift, BitOperations.Log2((uint)bytes) - PageShift);
             empty = slab.IsEmpty;
             if (empty)
             {
                 s_slabs.Remove(slab);
-                Interlocked.Add(ref s_heldBytes, -slab.Bytes);
+                Atomic.Add(ref s_heldBytes, -slab.Bytes);
             }
         }
 
@@ -260,7 +261,7 @@ internal static class Slabs
             _heads = new int[_orders];
             _next = new int[_pages];
             _previous = new int[_pages];
-            Id = Interlocked.Increment(ref s_made);
+            Id = Atomic.Increment(ref s_made);
             Array = GC.AllocateUninitializedArray<byte>(Regions.ArrayBytes(spanBytes), pinned: true);
             nint address = (nint)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(Array));
             Base = Alignment.LeadOf(address, VortexLimits.MaxAlignment);
@@ -299,7 +300,7 @@ internal static class Slabs
         internal long Id { get; }
 
         /// <summary>The slabs made since the process started: what a bench tells the churn of slabs by.</summary>
-        internal static long Made => Interlocked.Read(ref s_made);
+        internal static long Made => Atomic.Read(ref s_made);
 
         /// <summary>The pages of the pieces handed out and not back, rented or parked.</summary>
         internal int TakenPages => _taken - _past;

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Arrays;
+using Vorticity.Execution;
 using Vorticity.RowEncoding;
 using Vorticity.Scanning;
 using Vorticity.Writing;
@@ -572,7 +573,7 @@ internal sealed class KeyOrderedMerge : IMergedRuns
         }
 
         long copied = ledger.Copied;
-        while (_retired.TryPeek(out Window? oldest) && Volatile.Read(ref oldest.CitedUpTo) <= copied)
+        while (_retired.TryPeek(out Window? oldest) && Atomic.Read(ref oldest.CitedUpTo) <= copied)
         {
             _retired.Dequeue();
             await GiveBackAsync(oldest).ConfigureAwait(false);

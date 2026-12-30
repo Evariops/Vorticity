@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Threading;
+using Vorticity.Execution;
 
 namespace Vorticity.Dataset;
 
@@ -113,14 +114,14 @@ internal static class DatasetTelemetry
     private static long s_retiredHeld;
 
     private static readonly ObservableGauge<long> RetiredHeldGauge = VortexTelemetry.Meter.CreateObservableGauge(
-        "vortex.dataset.retired_held", static () => Interlocked.Read(ref s_retiredHeld), "{item}",
+        "vortex.dataset.retired_held", static () => Atomic.Read(ref s_retiredHeld), "{item}",
         "Open objects and pages the commits of the dataset handles retired that a read of an earlier version still keeps: a count that only grows is a read that never ended, an enumerator of a scan never disposed.");
 
     /// <summary>
     /// Counts <paramref name="items"/> more views or pages a commit retired kept for a read of an earlier version, or fewer
     /// once they go: the gauge reads the sum, whoever listens and whenever it starts.
     /// </summary>
-    internal static void RetiredHeld(long items) => Interlocked.Add(ref s_retiredHeld, items);
+    internal static void RetiredHeld(long items) => Atomic.Add(ref s_retiredHeld, items);
 
     /// <summary>Counts an object read without its key index, which did not decode, once an object.</summary>
     internal static void KeyIndexUnreadable()
