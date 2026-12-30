@@ -46,6 +46,9 @@ internal sealed class HeldLane
     // Within its work, its lane given back for a wait, which the flow, or what ends its wait, takes again once.
     private const int Waits = 2;
 
+    // As Waits, for the disk or for memory: the flow goes on as soon as it has them, and the lane is no other flow's to begin on.
+    private const int Returns = 3;
+
     private readonly LaneBudget _lanes;
     private long _entered;
     private long _since;
@@ -129,6 +132,15 @@ internal sealed class HeldLane
     internal static ValueTask<T> AwaitAsync<T>(ValueTask<T> wait) => wait.IsCompleted || Current is not { } lane ? wait : lane.AsideForAsync(wait);
 
     /// <summary>
+    /// <see cref="AwaitAsync(ValueTask)"/> for a read or a write, after which the flow goes on at once: what waits for a lane
+    /// computes on its own meanwhile, but no work begins one more flow there (<see cref="LaneBudget.HasFree"/>).
+    /// </summary>
+    internal static ValueTask ReturnAsync(ValueTask wait) => wait.IsCompleted || Current is not { } lane ? wait : lane.AsideForAsync(wait, returns: true);
+
+    /// <inheritdoc cref="ReturnAsync(ValueTask)"/>
+    internal static ValueTask<T> ReturnAsync<T>(ValueTask<T> wait) => wait.IsCompleted || Current is not { } lane ? wait : lane.AsideForAsync(wait, returns: true);
+
+    /// <summary>
     /// The current flow's lane given back while it awaits <paramref name="other"/>, until disposed; nothing when that is done, or
     /// for a flow that has none.
     /// </summary>
@@ -140,9 +152,14 @@ internal sealed class HeldLane
     /// <summary>Gives the lane back for good, or until the caller's next step: the flow, or its step, ends.</summary>
     internal void Exit()
     {
-        if (Interlocked.Exchange(ref _state, Out) == Holds)
+        int was = Interlocked.Exchange(ref _state, Out);
+        if (was == Holds)
         {
             _lanes.Exit(_entered);
+        }
+        else if (was == Returns)
+        {
+            _lanes.Returned();
         }
     }
 
@@ -165,11 +182,19 @@ internal sealed class HeldLane
     /// <summary>The flow is to end what it began, whatever the lanes: on one taken whether it is free or not.</summary>
     internal void EnterNow() => Took(_lanes.Retake());
 
-    /// <summary>The flow begins a wait inside its work: its lane goes back until <see cref="Retake"/>. Nothing when it went already.</summary>
-    internal void Leave()
+    /// <summary>
+    /// The flow begins a wait inside its work: its lane goes back until <see cref="Retake"/>, which comes soon when it
+    /// <paramref name="returns"/> (<see cref="ReturnAsync(ValueTask)"/>). Nothing when it went already.
+    /// </summary>
+    internal void Leave(bool returns = false)
     {
-        if (Interlocked.CompareExchange(ref _state, Waits, Holds) == Holds)
+        if (Interlocked.CompareExchange(ref _state, returns ? Returns : Waits, Holds) == Holds)
         {
+            if (returns)
+            {
+                _lanes.Returns();
+            }
+
             _lanes.Exit(_entered);
         }
     }
@@ -180,10 +205,15 @@ internal sealed class HeldLane
     /// </summary>
     internal void Retake()
     {
-        if (Interlocked.CompareExchange(ref _state, Holds, Waits) == Waits)
+        int was = Volatile.Read(ref _state);
+        if (was is Waits or Returns && Interlocked.CompareExchange(ref _state, Holds, was) == was)
         {
             _entered = _lanes.Retake();
             _since = Stopwatch.GetTimestamp();
+            if (was == Returns)
+            {
+                _lanes.Returned();
+            }
         }
     }
 
@@ -208,9 +238,9 @@ internal sealed class HeldLane
         Current is { MustStandAside: true } lane ? lane.StandAsideAsync(cancellationToken) : ValueTask.CompletedTask;
 
     [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder))]
-    private async ValueTask AsideForAsync(ValueTask wait)
+    private async ValueTask AsideForAsync(ValueTask wait, bool returns = false)
     {
-        Leave();
+        Leave(returns);
         try
         {
             await wait.ConfigureAwait(false);
@@ -222,9 +252,9 @@ internal sealed class HeldLane
     }
 
     [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
-    private async ValueTask<T> AsideForAsync<T>(ValueTask<T> wait)
+    private async ValueTask<T> AsideForAsync<T>(ValueTask<T> wait, bool returns = false)
     {
-        Leave();
+        Leave(returns);
         try
         {
             return await wait.ConfigureAwait(false);

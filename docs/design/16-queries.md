@@ -1310,8 +1310,11 @@ next table given back. Meanwhile, and while arrays of their own wait on their st
 past its ceiling whatever an application asks for beyond it.
 
 The lanes a question reads by are those free when it begins, and one more as another work gives it
-back, while ranges are left to take, no work waits for memory and the budget is not short
-(`GrowingLanes`). A lane that comes under pressure turns at its first batch, as one that began late
+back, while ranges are left to take, no work waits for memory, the budget is not short and each lane's
+part of the question's share stays a mebibyte at least (`GrowingLanes`, `QueryMemory.HasRoomForOneMore`).
+A lane given back for a read, a write or a turn for memory is not one of them: its flow is back on it at
+once (`HeldLane.ReturnAsync`). Counted as free, four questions that shared 4 MiB each began four flows
+on four cores, a table each, wrote four times the runs and took 25 times as long. A lane that comes under pressure turns at its first batch, as one that began late
 does.
 
 A lane that runs out of rows without turning merges its table with the others that did not turn

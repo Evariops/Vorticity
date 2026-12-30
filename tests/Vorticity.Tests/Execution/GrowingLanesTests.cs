@@ -29,7 +29,7 @@ public sealed partial class GrowingLanesTests
         int[] runs = new int[1_000];
         int next = -1;
         GrowingLanes work = null!;
-        work = new GrowingLanes(budget, 4, WorkAsync, () => Volatile.Read(ref next) + 1 < runs.Length);
+        work = new GrowingLanes(budget, 4, WorkAsync, _ => Volatile.Read(ref next) + 1 < runs.Length);
         Assert.Equal(1, work.Enter());
         await work.BeginAsync().WaitAsync(Soon, Ct);
         await work.EndedAsync().WaitAsync(Soon, Ct);
@@ -67,7 +67,7 @@ public sealed partial class GrowingLanesTests
         LaneBudget budget = new LaneBudget(3);
         TaskCompletionSource stop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         bool more = false;
-        GrowingLanes work = new GrowingLanes(budget, 2, _ => stop.Task.WaitAsync(Ct), () => more);
+        GrowingLanes work = new GrowingLanes(budget, 2, _ => stop.Task.WaitAsync(Ct), _ => more);
         work.Grow();
         Assert.Equal(0, work.Count);
         more = true;
@@ -95,19 +95,49 @@ public sealed partial class GrowingLanesTests
         Assert.Equal(0, budget.Held);
     }
 
+    /// <summary>
+    /// The lane a flow gave back for a read, a write or its turn for memory is not free to one more flow, which would have it
+    /// and the first on one core: a work that waits for a lane takes it all the same. One given back for any other wait is free.
+    /// </summary>
+    [Fact]
+    public void ALaneItsFlowComesBackToIsNotFree()
+    {
+        LaneBudget budget = new LaneBudget(1);
+        Assert.True(budget.HasFree);
+        Assert.True(budget.TryEnter(out long entered));
+        HeldLane lane = new HeldLane(budget, entered);
+        lane.Leave(returns: true);
+        Assert.Equal(0, budget.Held);
+        Assert.False(budget.HasFree);
+        Assert.True(budget.TryEnter(out long other));
+        budget.Exit(other);
+        lane.Retake();
+        Assert.Equal(1, budget.Held);
+        lane.Leave();
+        Assert.True(budget.HasFree);
+        lane.Retake();
+
+        // A flow that ends before what its read brings leaves nothing behind.
+        lane.Leave(returns: true);
+        lane.Exit();
+        lane.Retake();
+        Assert.Equal(0, budget.Held);
+        Assert.True(budget.HasFree);
+    }
+
     /// <summary>The lanes taken for flows that never began go back with the work, and each of those that did begin with its flow.</summary>
     [Fact]
     public async Task LanesTakenForFlowsThatNeverBeganGoBack()
     {
         LaneBudget budget = new LaneBudget(3);
-        using (GrowingLanes work = new GrowingLanes(budget, 8, static _ => Task.CompletedTask, static () => false))
+        using (GrowingLanes work = new GrowingLanes(budget, 8, static _ => Task.CompletedTask, static _ => false))
         {
             Assert.Equal(4, work.Enter());
             Assert.Equal(3, budget.Held);
         }
 
         Assert.Equal(0, budget.Held);
-        using (GrowingLanes work = new GrowingLanes(budget, 8, static _ => Task.CompletedTask, static () => false))
+        using (GrowingLanes work = new GrowingLanes(budget, 8, static _ => Task.CompletedTask, static _ => false))
         {
             Assert.Equal(4, work.Enter());
             await work.BeginAsync();
@@ -124,7 +154,7 @@ public sealed partial class GrowingLanesTests
     {
         LaneBudget budget = new LaneBudget(2);
         GrowingLanes work = null!;
-        work = new GrowingLanes(budget, 2, WorkAsync, static () => true);
+        work = new GrowingLanes(budget, 2, WorkAsync, static _ => true);
         await work.BeginAsync().WaitAsync(Soon, Ct);
         InvalidDataException thrown = await Assert.ThrowsAsync<InvalidDataException>(() => work.EndedAsync().WaitAsync(Soon, Ct));
         Assert.Equal("the second", thrown.Message);

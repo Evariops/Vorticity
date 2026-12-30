@@ -854,14 +854,14 @@ internal sealed partial class TerminalScan
             // A lane that needs a segment another lane is reading reads what it claimed itself, then waits for the rest.
             while (decodes.Held.Claim(context.Segments, batch, lane))
             {
-                await Execution.HeldLane.AwaitAsync(decodes.Held.ReadOwnAsync(context.Segments, batch, _file.Segments, context.OwnSegments(), _metrics, cancellationToken))
+                await Execution.HeldLane.ReturnAsync(decodes.Held.ReadOwnAsync(context.Segments, batch, _file.Segments, context.OwnSegments(), _metrics, cancellationToken))
                     .ConfigureAwait(false);
                 await Execution.HeldLane.AwaitAsync(lane!.ReadByOthersAsync()).ConfigureAwait(false);
             }
 
             if (ScanCounters.Note(_metrics, context.Segments))
             {
-                await Execution.HeldLane.AwaitAsync(_file.Segments.ReadManyAsync(context.Segments, cancellationToken)).ConfigureAwait(false);
+                await Execution.HeldLane.ReturnAsync(_file.Segments.ReadManyAsync(context.Segments, cancellationToken)).ConfigureAwait(false);
             }
             else
             {

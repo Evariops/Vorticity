@@ -1574,7 +1574,10 @@ public sealed class QueryMemoryBudget
     }
 
     /// <summary>The bytes from which rows, or chunks, that wait to be written are worth writing early (<see cref="Lacks"/>).</summary>
-    internal long WorthWriting => Math.Min(1L << 20, GrantedBytes / 16);
+    internal long WorthWriting => Math.Min(MostWorthWriting, GrantedBytes / 16);
+
+    /// <summary>What is worth writing early under any budget, however large.</summary>
+    internal const long MostWorthWriting = 1L << 20;
 
     /// <summary>
     /// Whether what holds <paramref name="bytes"/> of rows had better write them than gather more: they are worth it, and the

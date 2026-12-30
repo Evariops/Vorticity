@@ -101,7 +101,7 @@ internal sealed class RunWriter
 
         LaneBudget budget = _file.Scope.Lanes!;
         using CancellationTokenSource failed = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        using GrowingLanes crew = _crew = new GrowingLanes(budget, lanes, number => EncodeAsync(number, failed), () => HasMore);
+        using GrowingLanes crew = _crew = new GrowingLanes(budget, lanes, number => EncodeAsync(number, failed), _ => HasMore);
         _ = crew.Enter();
         await crew.BeginAsync().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         await HeldLane.AwaitAsync(new ValueTask(crew.EndedAsync())).ConfigureAwait(false);

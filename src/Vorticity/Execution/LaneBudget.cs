@@ -128,8 +128,22 @@ internal sealed class LaneBudget
     /// </summary>
     internal int PeakHeld => Volatile.Read(ref _read.Peak);
 
-    /// <summary>Whether a lane is free that no work waits for.</summary>
-    internal bool HasFree => Waiting == 0 && Held < Lanes;
+    /// <summary>Whether a lane is free that no work waits for, nor comes back to from the disk or from its turn for memory (<see cref="Returns"/>).</summary>
+    internal bool HasFree => Waiting == 0 && Held + Volatile.Read(ref _counts.Returning) < Lanes;
+
+    /// <summary>
+    /// A flow is about to give its lane back for a wait it goes on at once after, the disk's or memory's: until it did
+    /// (<see cref="Returned"/>), the lane is no other work's to begin one more flow on.
+    /// </summary>
+    /// <remarks>
+    /// Taken for free, the lanes of four questions that read their groups back from the scratch had each question begin its
+    /// four flows on four cores, a table each: under 4 MiB in all, they wrote four times as many runs, read them back in
+    /// twelve times as many reads, and took 25 times as long.
+    /// </remarks>
+    internal void Returns() => Interlocked.Increment(ref _counts.Returning);
+
+    /// <summary>The flow of a <see cref="Returns"/> has its lane again, or ended.</summary>
+    internal void Returned() => Interlocked.Decrement(ref _counts.Returning);
 
     /// <summary>The works that hold no lane and wait for one (<see cref="EnterAsync"/>): the crews' loops give theirs at a claim's end.</summary>
     internal int Waiting => Volatile.Read(ref _read.Waiting);
@@ -561,5 +575,8 @@ internal sealed class LaneBudget
 
         [FieldOffset(96)]
         internal long Taken;
+
+        [FieldOffset(104)]
+        internal int Returning;
     }
 }

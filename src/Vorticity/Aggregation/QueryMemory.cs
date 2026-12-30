@@ -56,6 +56,17 @@ internal sealed class QueryMemory : IDisposable
     /// <summary>Whether its budget, or the process's, has no room left for a piece of memory worth giving back (<see cref="QueryMemoryBudget.WorthWriting"/>).</summary>
     internal bool IsShort => !_budget.HasRoom(_budget.WorthWriting);
 
+    /// <summary>
+    /// Whether one more lane beside the query's <paramref name="lanes"/> has memory to work with: nothing waits for any, the budget
+    /// has room, and each lane's part of the query's share (<see cref="Share"/>) stays worth writing to the scratch.
+    /// </summary>
+    /// <remarks>
+    /// A lane more is a table more. Under 4 MiB that four questions shared, each at four lanes, the tables went to the scratch at
+    /// 500 values each: four times the runs, read back in twelve times the reads.
+    /// </remarks>
+    internal bool HasRoomForOneMore(int lanes) =>
+        LineIsEmpty && !IsShort && Share / (lanes + 1) >= QueryMemoryBudget.MostWorthWriting;
+
     /// <summary>A memory of the same query under the same budget, which outlives this one: that of the rows it sets aside for its reader.</summary>
     internal QueryMemory Beside() => new QueryMemory(_budget, Began);
 

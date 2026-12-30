@@ -525,7 +525,7 @@ internal sealed class MergedParts : ResultParts
         // The flow that completes the channel once they ended: its end and its failure are the channel's, which the reader
         // drains to its completion, and it never throws.
         _workers = new Execution.GrowingLanes(
-            lanes, workers, _ => PublishAsync(built.Writer, token), () => merge.HasMore && memory is { LineIsEmpty: true, IsShort: false });
+            lanes, workers, _ => PublishAsync(built.Writer, token), count => merge.HasMore && memory?.HasRoomForOneMore(count) == true);
         _workers.Begin();
         _ = CompleteAsync(built.Writer);
     }

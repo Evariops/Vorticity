@@ -109,6 +109,26 @@ public sealed class MemoryTurnTests
     /// questions took turns a block at a time, each keeping what it held, and none ended.
     /// </summary>
     [Fact]
+    public void ALaneMoreHasAPartOfTheShareWorthItsTable()
+    {
+        using QueryMemory alone = new QueryMemory(Budget(8 * Mib));
+        Assert.True(alone.HasRoomForOneMore(7));
+        Assert.False(alone.HasRoomForOneMore(8));
+
+        QueryMemoryBudget shared = Budget(8 * Mib);
+        using QueryMemory first = new QueryMemory(shared);
+        using QueryMemory second = new QueryMemory(shared);
+        Assert.True(first.TryGrow(Mib));
+        Assert.True(second.TryGrow(Mib));
+        Assert.True(first.HasRoomForOneMore(3));
+        Assert.False(first.HasRoomForOneMore(4));
+
+        // Nor is there one once the budget has no room, however large the share.
+        Assert.True(first.TryGrow(6 * Mib));
+        Assert.False(first.HasRoomForOneMore(1));
+    }
+
+    [Fact]
     public async Task AnOlderQuestionPassesAYoungerOneThatWaitsAlready()
     {
         QueryMemoryBudget budget = Budget(Mib);

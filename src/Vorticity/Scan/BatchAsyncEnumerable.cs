@@ -1073,7 +1073,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
             // source is not called at all. Issued here rather than by the caller so that it is
             // awaited where it is created: a ValueTask handed across a method boundary to be
             // awaited later is one an exception path can drop unawaited.
-            await Execution.HeldLane.AwaitAsync(ReadAsync(lane.Context.Segments, read)).ConfigureAwait(false);
+            await Execution.HeldLane.ReturnAsync(ReadAsync(lane.Context.Segments, read)).ConfigureAwait(false);
             if (read)
             {
                 _segments.Publish(lane.Context.Segments, lane.Sequence);
@@ -1124,7 +1124,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         }
 
         (Lane lane, ValueTask read) = ahead.TakeOldest();
-        await Execution.HeldLane.AwaitAsync(read).ConfigureAwait(false);
+        await Execution.HeldLane.ReturnAsync(read).ConfigureAwait(false);
         ahead.Settle();
 
         _currentLane = lane;

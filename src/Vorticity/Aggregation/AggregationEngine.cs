@@ -6726,7 +6726,7 @@ internal static class AggregationEngine
         QueryMemory? memory = partitions[0].Memory;
         using Execution.GrowingLanes crew = new Execution.GrowingLanes(
             source.Session.Lanes, partitions.Length, ReadAsync,
-            () => Volatile.Read(ref next[0]) + 1 < ranges.Length && memory is null or { LineIsEmpty: true, IsShort: false });
+            count => Volatile.Read(ref next[0]) + 1 < ranges.Length && memory?.HasRoomForOneMore(count) != false);
         running = crew.Enter();
         metrics.NoteLanes(running);
 

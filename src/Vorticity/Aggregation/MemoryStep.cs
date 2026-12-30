@@ -291,7 +291,7 @@ internal sealed class MemoryStep : IDisposable
         if (Interlocked.Exchange(ref _waiting, 1) == 0)
         {
             _memory.StepWaits(1);
-            _lane?.Leave();
+            _lane?.Leave(returns: true);
         }
     }
 

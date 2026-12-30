@@ -16,8 +16,8 @@ namespace Vorticity.Execution;
 /// <param name="lanes">The session's lanes.</param>
 /// <param name="most">The flows at once at most, the caller's included when it runs one (<see cref="BeginAsync"/>).</param>
 /// <param name="worker">A flow's work, given its number: the caller's is 0.</param>
-/// <param name="grows">Whether the work has a piece left for one more flow, and the memory for it.</param>
-internal sealed class GrowingLanes(LaneBudget lanes, int most, Func<int, Task> worker, Func<bool> grows) : IDisposable
+/// <param name="grows">Whether the work has a piece left for one more flow beside those it is given the number of, and the memory for it.</param>
+internal sealed class GrowingLanes(LaneBudget lanes, int most, Func<int, Task> worker, Func<int, bool> grows) : IDisposable
 {
     private readonly Lock _gate = new Lock();
     private readonly Task[] _flows = new Task[most];
@@ -74,7 +74,8 @@ internal sealed class GrowingLanes(LaneBudget lanes, int most, Func<int, Task> w
     /// </summary>
     internal void Grow()
     {
-        if (Volatile.Read(ref _count) >= most || !lanes.HasFree || !grows())
+        int count = Count;
+        if (count >= most || !lanes.HasFree || !grows(count))
         {
             return;
         }
