@@ -1,230 +1,416 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
-using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Buffers;
+using Vorticity.Execution;
+using Vorticity.Indexes;
+using Vorticity.Paging;
+using Vorticity.Writing;
 
 namespace Vorticity.Aggregating;
 
-/// <summary>
-/// What a table of prefixes asks before it grows: its step holds the growth ahead, which the table's blocks then draw on.
-/// </summary>
-internal sealed class PrefixRoom(QueryMemory memory, MemoryStep step)
+/// <summary>Prefixes in order, in pages, and the bytes of the longest chunk of them.</summary>
+internal readonly record struct PrefixRun(Spool Pages, int Longest);
+
+/// <summary>What folds rows into a lane's table of prefixes, and keeps nodes of it from one row to the next.</summary>
+internal interface IPrefixFolder
 {
-    /// <summary>Whether what comes next goes on without room: nothing would make it, and the table is as small as it gets.</summary>
-    internal bool Past { get; set; }
+    /// <summary>Adds what it kept to <paramref name="table"/>, whose nodes it names no more: the table goes to pages.</summary>
+    void Leave(PrefixTable table);
+}
 
-    /// <summary>Whether <paramref name="growth"/> bytes are held ahead, or need not be; false, and nothing more held, when the table is to be written first.</summary>
-    internal bool For(long growth) =>
-        growth <= step.Ahead || Past || (growth != long.MaxValue && memory.CanGrow(growth - step.Ahead) && step.Holds(growth));
+/// <summary>
+/// A lane's table of prefixes, in a space of its own. Laid out in pages, it leaves its prefixes as a run, in order, and an
+/// empty table takes the rows to come.
+/// </summary>
+internal sealed class PrefixLane : ISpillable, IDisposable
+{
+    private readonly PrefixRuns _runs;
+    private readonly ChunkPager _pager = new ChunkPager();
 
-    /// <summary>What was asked for is folded: what no block drew goes back.</summary>
-    internal void Taken()
+    // The run being written, and the next node of it.
+    private Spool? _run;
+    private int _node;
+    private int _depth;
+
+    // How many tables it laid out.
+    private int _laid;
+
+    /// <summary>An empty lane whose runs go to <paramref name="runs"/>.</summary>
+    internal PrefixLane(PrefixRuns runs)
     {
-        Past = false;
-        if (step.Ahead > 0)
+        _runs = runs;
+        Space = runs.Work.Open(this);
+    }
+
+    /// <summary>What the lane's table is counted in.</summary>
+    internal Workspace Space { get; }
+
+    /// <summary>The lane's table; null while it holds nothing.</summary>
+    internal PrefixTable? Table { get; private set; }
+
+    /// <summary>What folds rows into it now, if anything.</summary>
+    internal IPrefixFolder? Folder { get; set; }
+
+    /// <summary>Has <paramref name="fold"/> fold into the table within steps, as many as it takes to have the room: refused, it goes on from where it was.</summary>
+    internal async ValueTask FoldAsync(Action<PrefixTable> fold, CancellationToken cancellationToken)
+    {
+        while (true)
         {
-            step.GiveBackAhead();
+            using (Step step = await Space.StepAsync(cancellationToken))
+            {
+                if (TryFold(fold, out bool isFull))
+                {
+                    return;
+                }
+
+                if (!isFull)
+                {
+                    continue;
+                }
+            }
+
+            // As many prefixes as a table numbers: they go to pages, for an empty one.
+            await Space.EmptyAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 
-    /// <summary>Waits for <paramref name="growth"/> in turn, for a table too small to be worth writing: past the budget once nothing else would make the room.</summary>
-    internal async ValueTask WaitAsync(long growth, CancellationToken cancellationToken) =>
-        Past = growth == long.MaxValue || !await step.HoldAsync(growth, cancellationToken).ConfigureAwait(false);
-}
-
-/// <summary>A run of a question's prefixes in the scratch: the nodes of a table, a parent before its children, siblings in the order of their elements.</summary>
-/// <param name="File">Its file.</param>
-/// <param name="Start">Where it starts there.</param>
-/// <param name="Bytes">Its bytes.</param>
-internal readonly record struct PrefixRun(SpillFile File, long Start, long Bytes);
-
-/// <summary>A lane's table of prefixes, and the file it writes it to when memory lacks for it.</summary>
-internal sealed class PrefixLane(PrefixRuns runs, int measures, QueryMemory memory)
-{
-    private SpillFile? _file;
-
-    internal PrefixTable Table { get; } = new PrefixTable(measures, memory);
-
-    /// <summary>The table written as a run, then empty, in its first blocks.</summary>
-    internal async ValueTask WriteAsync(CancellationToken cancellationToken)
+    private bool TryFold(Action<PrefixTable> fold, out bool isFull)
     {
-        await runs.WriteAsync(Table, _file ??= runs.NewFile(), cancellationToken).ConfigureAwait(false);
-        Table.Restart();
+        isFull = false;
+        try
+        {
+            fold(Table ??= new PrefixTable(_runs.Measures, Space.Account));
+            return true;
+        }
+        catch (VortexMemoryException) when (Space.IsRefused)
+        {
+            return false;
+        }
+        catch (VortexUnsupportedException) when (Table is { Count: > PrefixTable.FirstNodes })
+        {
+            isFull = true;
+            return false;
+        }
+    }
+
+    /// <summary>Folds in the prefixes of <paramref name="other"/>, a lane whose rows are folded, unless they went to pages: it holds none after.</summary>
+    internal async ValueTask TakeAsync(PrefixLane other, CancellationToken cancellationToken)
+    {
+        using (Step step = await other.Space.StepAsync(cancellationToken))
+        {
+            other.Space.IsPinned = true;
+            other.Space.PinnedFor = Space;
+        }
+
+        if (other.Table is not { } table)
+        {
+            return;
+        }
+
+        int folded = 0;
+        int laid = _laid;
+        await FoldAsync(
+            own =>
+            {
+                if (laid != _laid)
+                {
+                    // The nodes folded so far went to pages: the others follow them, and theirs hold nothing any more.
+                    table.Zero(folded);
+                    folded = 0;
+                    laid = _laid;
+                }
+
+                own.Merge(table, ref folded);
+            },
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Folds in the trees a source kept of some of its rows.</summary>
+    internal async ValueTask TakeAsync(IReadOnlyList<PathAnswered> trees, CancellationToken cancellationToken)
+    {
+        PathNumbers numbers = default;
+        int laid = _laid;
+        foreach (PathAnswered answered in trees)
+        {
+            int folded = 0;
+            await FoldAsync(
+                own =>
+                {
+                    if (laid != _laid)
+                    {
+                        numbers = default;
+                        laid = _laid;
+                    }
+
+                    // From the first node that is in no table yet: those that lead to it are made again.
+                    PathTrees.Fold(own, 0, answered.Counts, answered.Tree, answered.MeasureOf, ref numbers, ref folded);
+                },
+                cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Whether the table holds every prefix there is, and few enough to be kept while its reader comes and goes: it stays in
+    /// memory from then on. Otherwise its prefixes went to pages with the others.
+    /// </summary>
+    internal async ValueTask<bool> StaysAsync(CancellationToken cancellationToken)
+    {
+        await FoldAsync(static _ => { }, cancellationToken).ConfigureAwait(false);
+        long sure = _runs.Work.Sure;
+        using (Step step = await Space.StepAsync(cancellationToken))
+        {
+            if (_runs.Count == 0 && Table is not null && Space.Present <= sure / 2)
+            {
+                Space.IsPinned = true;
+                return true;
+            }
+        }
+
+        await Space.EmptyAsync(cancellationToken).ConfigureAwait(false);
+        return false;
+    }
+
+    /// <inheritdoc/>
+    bool ISpillable.ToPages(in Step step)
+    {
+        if (_run is null)
+        {
+            if (Table is not { } laid)
+            {
+                return true;
+            }
+
+            Folder?.Leave(laid);
+            laid.Link(_runs.Lists);
+            _run = _runs.Work.NewSpool();
+            (_node, _depth) = (0, 0);
+        }
+
+        PrefixTable table = Table!;
+        while (_node >= 0)
+        {
+            if (!_pager.TryBegin(in step, _run))
+            {
+                return false;
+            }
+
+            int records = table.Write(ref _node, ref _depth, _pager.Buffer, step.Space.Work.PageBytes - ChunkPager.Head);
+            _pager.End(in step, _run, records);
+        }
+
+        if (!_pager.TryFinish(in step, _run))
+        {
+            return false;
+        }
+
+        _runs.Add(new PrefixRun(_run, _pager.Longest));
+        _run = null;
+        _laid++;
+        table.Release();
+        Table = null;
+        return true;
+    }
+
+    /// <summary>Lets the table go; the runs are not its own.</summary>
+    public void Dispose()
+    {
+        if (Space.TryHold())
+        {
+            // Nobody lays it out meanwhile: its blocks serve the next query. Otherwise they go with who does.
+            Table?.Release();
+            Table = null;
+            Space.EndHold();
+        }
+
+        Space.Dispose();
     }
 }
 
 /// <summary>
-/// The tables of prefixes a question wrote to the scratch, for want of memory to hold them, read back as one: each a run of
-/// its nodes in the one order every run shares, so that the runs merge a node at a time, and the rows and the sums of a prefix
-/// that several hold add up as it goes by.
+/// The prefixes the lanes of a query laid out in pages: runs of nodes, each a table's, a parent before its children and
+/// the children of one in the order of their elements (<see cref="PrefixTable.Write"/>), merged in that order as they are read
+/// (<see cref="OpenAsync"/>).
 /// </summary>
-/// <remarks>
-/// A node goes to its run with its depth and its element, not its path: the path is that of the nodes before it. Of the nodes
-/// the runs stand on, the deepest comes first, then the one of the least element. Each one's parent is on the path of the node
-/// given last, or is that node: the runs gave every node before it. A deeper one is then below a child of that path which the
-/// others come after.
-/// </remarks>
-internal sealed class PrefixRuns(VortexSessionOptions options, QueryMemory memory, int measures, int lists, int lanes) : IDisposable
+internal sealed class PrefixRuns(Work work, int measures, int lists) : IDisposable
 {
-    /// <summary>The runs merged at once at most: the first of them all is looked for among as many at each node.</summary>
-    private const int MostRuns = 64;
-
-    private readonly SpillScope _scope = new SpillScope(options, memory);
     private readonly Lock _gate = new Lock();
     private List<PrefixRun> _runs = [];
 
-    /// <summary>The runs written and not merged.</summary>
-    internal int Count => _runs.Count;
+    /// <summary>The query whose memory the pages are in, while they are in memory.</summary>
+    internal Work Work => work;
 
-    /// <summary>The runs written, those merged since included.</summary>
-    internal int Written => _scope.Runs;
+    /// <summary>The measures of a node.</summary>
+    internal int Measures => measures;
 
-    /// <summary>
-    /// Whether <paramref name="table"/> is worth writing for the room it gives back: more than half of its first blocks, and
-    /// a lane's part of a sixteenth of the budget. A smaller one waits for its room: written each time others filled the budget,
-    /// it made thousands of runs.
-    /// </summary>
-    internal bool Worth(PrefixTable table) => table.Count > PrefixTable.FirstNodes / 2 && table.Held >= memory.Ceiling / 16 / lanes;
+    /// <summary>The lists an element is of.</summary>
+    internal int Lists => lists;
 
-    internal SpillFile NewFile() => _scope.NewFile();
-
-    /// <summary><paramref name="table"/> written to <paramref name="file"/> as a run: it finds no path after, until it is cleared.</summary>
-    internal async ValueTask WriteAsync(PrefixTable table, SpillFile file, CancellationToken cancellationToken)
+    /// <summary>The runs there are.</summary>
+    internal int Count
     {
-        table.Link(lists);
-        SpillBuffer buffer = SpillBuffer.Writing(memory, lanes);
-        try
+        get
         {
-            long start = file.Length;
-            int depth = 0;
-            for (int node = 0; node >= 0;)
+            lock (_gate)
             {
-                node = table.Write(node, ref depth, buffer);
-                await file.AppendAsync(buffer.Written, cancellationToken).ConfigureAwait(false);
-                buffer.Clear();
+                return _runs.Count;
             }
-
-            Add(new PrefixRun(file, start, file.Length - start));
-        }
-        finally
-        {
-            buffer.Release();
         }
     }
 
-    private void Add(PrefixRun run)
+    /// <summary>The runs laid out so far, those since merged into others among them.</summary>
+    internal int Written { get; private set; }
+
+    /// <summary>Adds a run, a lane's.</summary>
+    internal void Add(PrefixRun run)
     {
         lock (_gate)
         {
             _runs.Add(run);
+            Written++;
         }
-
-        _scope.Ran(run.Bytes);
     }
 
     /// <summary>
-    /// The runs as one, a page of each in memory: merged by levels first, each writing their nodes once, while they are more
-    /// than a quarter of the budget holds a page of, or than there is room for now.
+    /// The merge of the runs, once no lane writes one: of all of them at once, or by levels first when they are more than a
+    /// quarter of the memory has room for, a page or the longest chunk of each.
     /// </summary>
     internal async ValueTask<PrefixMerge> OpenAsync(CancellationToken cancellationToken)
     {
-        int page = SpillBuffer.PageOf(memory, lanes: 2);
-        int most = (int)Math.Clamp(memory.Share / 4 / page, 2, MostRuns);
-        using MemoryStep step = memory.Step();
         while (true)
         {
-            int count = _runs.Count;
-            int merged = await step.HoldRunsAsync(Math.Min(most, count), Blocks.BytesFor<byte>(page), cancellationToken).ConfigureAwait(false);
-            if (merged >= count)
+            long chunk = work.PageBytes;
+            foreach (PrefixRun run in _runs)
             {
-                return new PrefixMerge(_runs, measures, lists, page, memory, step);
+                chunk = Math.Max(chunk, run.Longest);
             }
 
-            await LevelAsync(merged, page, step, cancellationToken).ConfigureAwait(false);
-        }
-    }
+            int most = (int)Math.Clamp(work.Limit / 4 / chunk, 2, int.MaxValue);
+            if (_runs.Count <= most)
+            {
+                return new PrefixMerge(_runs, this);
+            }
 
-    /// <summary>Every <paramref name="most"/> runs merged into one, in a file of the level's own; the files no run is left in gone.</summary>
-    private async ValueTask LevelAsync(int most, int page, MemoryStep step, CancellationToken cancellationToken)
-    {
-        List<PrefixRun> before = _runs;
-        SpillFile file = NewFile();
-        _runs = [];
-        SpillBuffer buffer = SpillBuffer.Writing(memory, lanes);
-        try
-        {
+            List<PrefixRun> before = _runs;
+            List<PrefixRun> merged = [];
             for (int first = 0; first < before.Count; first += most)
             {
-                int count = Math.Min(most, before.Count - first);
-                if (count == 1)
-                {
-                    _runs.Add(before[first]);
-                    continue;
-                }
-
-                long start = file.Length;
-                using (PrefixMerge merge = new PrefixMerge(before.GetRange(first, count), measures, lists, page, memory, step))
-                {
-                    do
-                    {
-                        while (merge.TryNext())
-                        {
-                            PrefixTable.Record(buffer, merge.Depth, merge.Rows, merge.EndingRows, merge.Sums, merge.EndingSums, merge.Element);
-                            if (buffer.Full)
-                            {
-                                await file.AppendAsync(buffer.Written, cancellationToken).ConfigureAwait(false);
-                                buffer.Clear();
-                            }
-                        }
-                    }
-                    while (await merge.FillAsync(cancellationToken).ConfigureAwait(false));
-                }
-
-                if (buffer.Length > 0)
-                {
-                    await file.AppendAsync(buffer.Written, cancellationToken).ConfigureAwait(false);
-                    buffer.Clear();
-                }
-
-                Add(new PrefixRun(file, start, file.Length - start));
+                List<PrefixRun> group = before.GetRange(first, Math.Min(most, before.Count - first));
+                merged.Add(group.Count == 1 ? group[0] : await MergedAsync(group, cancellationToken).ConfigureAwait(false));
             }
-        }
-        finally
-        {
-            buffer.Release();
-        }
 
-        foreach (PrefixRun run in before)
-        {
-            if (!_runs.Exists(left => ReferenceEquals(left.File, run.File)))
-            {
-                run.File.Dispose();
-            }
+            _runs = merged;
+            Written += merged.Count;
         }
     }
 
-    /// <summary>The runs gone, their files with them.</summary>
+    /// <summary>The prefixes of <paramref name="runs"/>, in one run.</summary>
+    private async ValueTask<PrefixRun> MergedAsync(List<PrefixRun> runs, CancellationToken cancellationToken)
+    {
+        Spool pages = work.NewSpool();
+        ChunkPager pager = new ChunkPager();
+        using (PrefixMerge merge = new PrefixMerge(runs, this))
+        {
+            int records = 0;
+            bool isPending = false;
+            for (bool isDone = false; !isDone;)
+            {
+                Task? landing;
+                using (Step step = await merge.Space.StepAsync(cancellationToken))
+                {
+                    isDone = Copy(in step, merge, pager, pages, ref records, ref isPending, out landing);
+                }
+
+                await PrefixMerge.LandAsync(landing, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        foreach (PrefixRun run in runs)
+        {
+            run.Pages.Dispose();
+        }
+
+        return new PrefixRun(pages, pager.Longest);
+    }
+
+    /// <summary>
+    /// Writes the next prefixes of <paramref name="merge"/> in chunks; true once the last is in pages, false when a page is
+    /// refused, or one to read is not in memory yet: it goes on at the next step.
+    /// </summary>
+    private bool Copy(in Step step, PrefixMerge merge, ChunkPager pager, Spool pages, ref int records, ref bool isPending, out Task? landing)
+    {
+        if (!merge.TrySeat(in step, out landing))
+        {
+            return false;
+        }
+
+        int room = work.PageBytes - ChunkPager.Head;
+        while (true)
+        {
+            if (!isPending)
+            {
+                int next = merge.Next(in step, out landing);
+                if (next == ChunkReader.NotNow)
+                {
+                    return false;
+                }
+
+                if (next == 0)
+                {
+                    if (records > 0)
+                    {
+                        pager.End(in step, pages, records);
+                        records = 0;
+                    }
+
+                    return pager.TryFinish(in step, pages);
+                }
+
+                isPending = true;
+            }
+
+            ReadOnlySpan<byte> element = merge.Element(in step);
+            if (records > 0 && pager.Buffer.Length + PrefixTable.RecordBytes(measures) + (long)element.Length > room)
+            {
+                pager.End(in step, pages, records);
+                records = 0;
+            }
+
+            if (records == 0 && !pager.TryBegin(in step, pages))
+            {
+                return false;
+            }
+
+            PrefixTable.Record(pager.Buffer, merge.Depth, merge.Rows, merge.EndingRows, merge.Sums, merge.EndingSums, element);
+            records++;
+            isPending = false;
+        }
+    }
+
+    /// <summary>Lets the runs go.</summary>
     public void Dispose()
     {
+        foreach (PrefixRun run in _runs)
+        {
+            run.Pages.Dispose();
+        }
+
         _runs.Clear();
-        _scope.Dispose();
     }
 }
 
 /// <summary>
-/// Several runs of prefixes read as one (<see cref="PrefixRuns"/>), a node at a time: <see cref="TryNext"/> while the pages
-/// in memory hold the next, <see cref="FillAsync"/> for the page that lacks, until it gives none.
+/// The prefixes of several runs in one order, a parent before its children: the node each run stands on in memory, those of
+/// one prefix added together. Read within the steps of its space; between two, the pages it reads may go back to their runs.
 /// </summary>
-internal sealed class PrefixMerge : IDisposable
+internal sealed class PrefixMerge : ISpillable, IDisposable
 {
     private readonly int _lists;
     private readonly Cursor[] _all;
 
-    // The runs not read to their end, the first ones; and those that stand on the node given last, the first of them to go on.
+    // The runs not ended, the first _live of them; and those that stood on the last prefix, which move on before the next.
     private readonly Cursor[] _cursors;
     private readonly Cursor[] _on;
     private int _live;
@@ -232,15 +418,17 @@ internal sealed class PrefixMerge : IDisposable
     private readonly Int128[] _sums;
     private readonly Int128[] _endingSums;
 
-    internal PrefixMerge(List<PrefixRun> runs, int measures, int lists, int page, QueryMemory memory, MemoryStep step)
+    /// <summary>The merge of <paramref name="runs"/>, laid out by the lanes of <paramref name="of"/>.</summary>
+    internal PrefixMerge(List<PrefixRun> runs, PrefixRuns of)
     {
-        _lists = lists;
-        _sums = new Int128[measures];
-        _endingSums = new Int128[measures];
+        Space = of.Work.Open(this);
+        _lists = of.Lists;
+        _sums = new Int128[of.Measures];
+        _endingSums = new Int128[of.Measures];
         _all = new Cursor[runs.Count];
         for (int r = 0; r < _all.Length; r++)
         {
-            _all[r] = new Cursor(runs[r], Blocks.RentOn<byte>(memory, step, page), PrefixTable.RecordBytes(measures), memory);
+            _all[r] = new Cursor(runs[r].Pages, PrefixTable.RecordBytes(of.Measures));
         }
 
         _cursors = [.. _all];
@@ -249,38 +437,75 @@ internal sealed class PrefixMerge : IDisposable
         _behind = _all.Length;
     }
 
-    /// <summary>The node's depth, the root's 0.</summary>
+    /// <summary>What the pages read are counted in.</summary>
+    internal Workspace Space { get; }
+
+    /// <summary>The elements of the last prefix, the root's none.</summary>
     internal int Depth { get; private set; }
 
-    /// <summary>The rows through the node.</summary>
+    /// <summary>The rows through it.</summary>
     internal long Rows { get; private set; }
 
-    /// <summary>The rows whose lists end at the node.</summary>
+    /// <summary>The rows whose list ends at it.</summary>
     internal long EndingRows { get; private set; }
 
-    /// <summary>The sums of the measures over the rows through the node.</summary>
+    /// <summary>The sum of each measure over the rows through it.</summary>
     internal ReadOnlySpan<Int128> Sums => _sums;
 
-    /// <summary>The sums of the measures over the rows whose lists end at the node.</summary>
+    /// <summary>The sum of each measure over the rows whose list ends at it.</summary>
     internal ReadOnlySpan<Int128> EndingSums => _endingSums;
 
-    /// <summary>The bytes of the node's element, until the next node; none for the root.</summary>
-    internal ReadOnlySpan<byte> Element => _on[0].Element;
+    /// <summary>The last element of the last prefix, until the step ends.</summary>
+    internal ReadOnlySpan<byte> Element(in Step step) => _on[0].Element(in step);
 
-    /// <summary>The next node; false when a run's next one is not in memory, or past the last (<see cref="FillAsync"/>).</summary>
-    internal bool TryNext()
+    /// <summary>Waits for <paramref name="landing"/>, a page on its way to the disk, when there is one.</summary>
+    internal static ValueTask LandAsync(Task? landing, CancellationToken cancellationToken) =>
+        landing is null ? ValueTask.CompletedTask : HeldLane.AwaitAsync(new ValueTask(landing.WaitAsync(cancellationToken)));
+
+    /// <summary>
+    /// First of a step: the pages the runs stand in are in memory. False when one is not: at the next step it is, once
+    /// <paramref name="landing"/> is over when there is one.
+    /// </summary>
+    internal bool TrySeat(in Step step, out Task? landing)
     {
-        for (; _behind > 0; _behind--)
+        landing = null;
+        for (int c = 0; c < _live; c++)
         {
-            if (!_on[_behind - 1].TryNext())
+            if (!_cursors[c].TryStand(in step, out landing))
             {
                 return false;
             }
         }
 
+        return true;
+    }
+
+    /// <summary>
+    /// The next prefix, 1; 0 past the last; <see cref="ChunkReader.NotNow"/> when a run's next page is not in memory: at the
+    /// next step, it is.
+    /// </summary>
+    internal int Next(in Step step, out Task? landing)
+    {
+        landing = null;
+        for (; _behind > 0; _behind--)
+        {
+            Cursor cursor = _on[_behind - 1];
+            int moved = cursor.Move(in step, out landing);
+            if (moved == ChunkReader.NotNow)
+            {
+                return moved;
+            }
+
+            if (moved == 0)
+            {
+                int at = Array.IndexOf(_cursors, cursor, 0, _live);
+                _cursors[at] = _cursors[--_live];
+            }
+        }
+
         if (_live == 0)
         {
-            return false;
+            return 0;
         }
 
         _on[0] = _cursors[0];
@@ -288,7 +513,7 @@ internal sealed class PrefixMerge : IDisposable
         for (int c = 1; c < _live; c++)
         {
             Cursor cursor = _cursors[c];
-            int order = Compare(cursor, _on[0]);
+            int order = Compare(in step, cursor, _on[0]);
             if (order <= 0)
             {
                 same = order < 0 ? 0 : same;
@@ -302,36 +527,20 @@ internal sealed class PrefixMerge : IDisposable
         _endingSums.AsSpan().Clear();
         for (int c = 0; c < same; c++)
         {
-            (long rows, long endingRows) = _on[c].AddTo(_sums, _endingSums);
+            (long rows, long endingRows) = _on[c].AddTo(in step, _sums, _endingSums);
             Rows += rows;
             EndingRows += endingRows;
         }
 
         _behind = same;
-        return true;
+        return 1;
     }
 
-    /// <summary>Reads the page <see cref="TryNext"/> lacked; false once every run is read.</summary>
-    internal async ValueTask<bool> FillAsync(CancellationToken cancellationToken)
-    {
-        if (_behind == 0)
-        {
-            return false;
-        }
-
-        Cursor lacking = _on[_behind - 1];
-        if (!await lacking.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            int at = Array.IndexOf(_cursors, lacking, 0, _live);
-            _cursors[at] = _cursors[--_live];
-            _behind--;
-        }
-
-        return true;
-    }
-
-    /// <summary>The deepest first, then the one of the least element: <see cref="PrefixRuns"/> says why.</summary>
-    private int Compare(Cursor left, Cursor right)
+    /// <summary>
+    /// Which node comes first of two runs': the deeper one, whose siblings and their own are read before the other's parent's
+    /// next, then the first element's.
+    /// </summary>
+    private int Compare(in Step step, Cursor left, Cursor right)
     {
         if (left.Depth != right.Depth)
         {
@@ -339,59 +548,80 @@ internal sealed class PrefixMerge : IDisposable
         }
 
         return left.Lead != right.Lead ? left.Lead.CompareTo(right.Lead)
-            : left.Depth == 0 ? 0 : PrefixTable.CompareElements(left.Element, right.Element, _lists);
+            : left.Depth == 0 ? 0 : PrefixTable.CompareElements(left.Element(in step), right.Element(in step), _lists);
     }
 
-    /// <summary>The pages given back.</summary>
-    public void Dispose()
+    /// <inheritdoc/>
+    bool ISpillable.ToPages(in Step step)
     {
         foreach (Cursor cursor in _all)
         {
-            cursor.Dispose();
+            if (!cursor.TryPutBack(in step))
+            {
+                return false;
+            }
         }
 
-        _live = 0;
-        _behind = 0;
+        return true;
     }
 
-    /// <summary>A run, a page of it in memory, on one of its nodes.</summary>
-    private sealed class Cursor(PrefixRun run, Block<byte> page, int head, QueryMemory memory) : IDisposable
+    /// <summary>Lets the pages read go.</summary>
+    public void Dispose()
     {
-        private Block<byte> _page = page;
-        private long _read;
-        private int _at;
-        private int _held;
+        _live = 0;
+        _behind = 0;
+        Space.Dispose();
+    }
 
-        // The bytes of the node it stands on; 0 once they are passed.
+    /// <summary>
+    /// A run read a chunk at a time: the node it stands on, and where that lies in the chunk, which is the same when the chunk
+    /// went back to the run and came again.
+    /// </summary>
+    private sealed class Cursor(Spool run, int head) : ChunkReader(run)
+    {
+        private int _at;
+
+        // The bytes of the node it stands on, none before the first.
         private int _node;
 
         internal int Depth { get; private set; }
 
+        /// <summary>The first bytes of the node's element, by which most nodes are told apart (<see cref="PrefixTable.Lead"/>).</summary>
         internal ulong Lead { get; private set; }
 
-        internal ReadOnlySpan<byte> Element => _page.AsSpan(_at + head, _node - head);
+        internal ReadOnlySpan<byte> Element(in Step step) => Chunk(in step).Slice(_at + head, _node - head);
 
-        /// <summary>The run's next node; false when its bytes are not all in memory.</summary>
-        internal bool TryNext()
+        /// <summary>Its chunk is in memory, or its run is over; false when it is not yet.</summary>
+        internal bool TryStand(in Step step, out Task? landing) => TryRead(in step, out landing) != NotNow;
+
+        /// <summary>Goes to the next node, 1; 0 past the last; <see cref="ChunkReader.NotNow"/> when its chunk is not in memory.</summary>
+        internal int Move(in Step step, out Task? landing)
         {
-            _at += _node;
-            _node = 0;
-            int bytes = NodeBytes();
-            if (bytes == 0 || bytes > _held - _at)
+            int read = TryRead(in step, out landing);
+            if (read > 0 && _at + _node == Chunk(in step).Length)
             {
-                return false;
+                Done(in step);
+                (_at, _node) = (0, 0);
+                read = TryRead(in step, out landing);
             }
 
-            _node = bytes;
-            Depth = MemoryMarshal.Read<int>(_page.AsSpan(_at, sizeof(int)));
-            Lead = PrefixTable.Lead(Element);
-            return true;
+            if (read <= 0)
+            {
+                return read;
+            }
+
+            _at += _node;
+            ReadOnlySpan<byte> node = Chunk(in step)[_at..];
+            _node = head + MemoryMarshal.Read<int>(node[sizeof(int)..]);
+            Depth = MemoryMarshal.Read<int>(node);
+            Lead = PrefixTable.Lead(node[head.._node]);
+            return 1;
         }
 
-        /// <summary>The node's rows and those that end at it, its sums added to <paramref name="sums"/> and <paramref name="endingSums"/>.</summary>
-        internal (long Rows, long EndingRows) AddTo(Span<Int128> sums, Span<Int128> endingSums)
+        /// <summary>Adds the sums of the node it stands on; its rows, and those that end at it.</summary>
+        internal (long Rows, long EndingRows) AddTo(in Step step, Span<Int128> sums, Span<Int128> endingSums)
         {
-            ReadOnlySpan<byte> node = _page.AsSpan(_at, head);
+            ReadOnlySpan<byte> node = Chunk(in step).Slice(_at, head);
             ReadOnlySpan<Int128> held = MemoryMarshal.Cast<byte, Int128>(node[24..]);
             for (int m = 0; m < sums.Length; m++)
             {
@@ -401,201 +631,196 @@ internal sealed class PrefixMerge : IDisposable
 
             return (MemoryMarshal.Read<long>(node[8..]), MemoryMarshal.Read<long>(node[16..]));
         }
-
-        /// <summary>The bytes of the node at the page's place, 0 when its head is not whole there.</summary>
-        private int NodeBytes() => _held - _at < head ? 0 : head + MemoryMarshal.Read<int>(_page.AsSpan(_at + sizeof(int), sizeof(int)));
-
-        /// <summary>Reads on, the bytes left of the page kept first; false at the run's end.</summary>
-        internal async ValueTask<bool> ReadAsync(CancellationToken cancellationToken)
-        {
-            int left = _held - _at;
-            if (_read == run.Bytes)
-            {
-                return left == 0 ? false : throw new InvalidDataException("A run of prefixes ends in the middle of one.");
-            }
-
-            int needed = Math.Max(NodeBytes(), head);
-            if (needed > _page.Length)
-            {
-                Block<byte> larger = Blocks.RentOn<byte>(memory, (int)Math.Min(Array.MaxLength, BitOperations.RoundUpToPowerOf2((uint)needed)));
-                _page.AsSpan(_at, left).CopyTo(larger);
-                Blocks.Return(memory, _page);
-                _page = larger;
-            }
-            else
-            {
-                _page.AsSpan(_at, left).CopyTo(_page.AsSpan(0, left));
-            }
-
-            int count = (int)Math.Min(_page.Length - left, run.Bytes - _read);
-            _at = 0;
-            _held = left;
-            await run.File.ReadAsync(run.Start + _read, _page.Bytes.AsMemory(left, count), cancellationToken).ConfigureAwait(false);
-            _read += count;
-            _held = left + count;
-            return true;
-        }
-
-        public void Dispose()
-        {
-            Blocks.Return(memory, _page);
-            _page = default;
-            _at = _held = _node = 0;
-        }
     }
 }
 
 /// <summary>
-/// The prefixes of a question a table at a time: the one that holds them all, or, from the runs they were written in, as many
-/// as a part of the budget holds, below the nodes of the path that leads to the first of them.
+/// The prefixes of a query, a table of them at a time for its rows to be built from: the one table that holds them all, or the
+/// runs' merged, cut in tables of a few pages. A table cut from runs begins by the nodes that lead to its first prefix, given
+/// in a table before (<see cref="First"/>).
 /// </summary>
 internal sealed class PrefixPieces : IDisposable
 {
-    /// <summary>The nodes a piece is cut at the fewest, however little memory there is, beside the path that leads to them.</summary>
+    /// <summary>The nodes a table is cut after at least, past those that lead to its first.</summary>
     private const int LeastNodes = 64;
 
-    private readonly QueryMemory _memory;
+    // The pages a table cut from the runs takes, about.
+    private const int PiecePages = 4;
+
+    private readonly PrefixLane? _whole;
     private readonly PrefixRuns? _runs;
+    private readonly Room? _room;
     private PrefixMerge? _merge;
-    private bool _pending;
-    private bool _ended;
+    private PrefixTable? _table;
+    private bool _isPending;
+    private bool _isEnded;
 
-    // The nodes of the path of the node read last, by their depth; and the elements of a path carried from a piece to the next.
+    // The nodes of the path the merge is at, by their depth; and their elements, while the table begins again.
     private ScratchBlock<int> _path;
-    private readonly SpillBuffer _carried;
+    private readonly List<byte[]> _carried = [];
 
-    /// <summary>The one piece <paramref name="table"/> is, which goes with it.</summary>
-    internal PrefixPieces(PrefixTable table, QueryMemory memory)
-    {
-        _memory = memory;
-        _carried = SpillBuffer.Growing(memory);
-        Table = table;
-    }
+    /// <summary>The one table of <paramref name="whole"/>, which stays in memory.</summary>
+    internal PrefixPieces(PrefixLane whole) => _whole = whole;
 
-    /// <summary>The pieces of <paramref name="runs"/>, of <paramref name="measures"/> measures.</summary>
-    internal PrefixPieces(PrefixRuns runs, int measures, QueryMemory memory)
+    /// <summary>The prefixes of <paramref name="runs"/>, merged.</summary>
+    internal PrefixPieces(PrefixRuns runs)
     {
-        _memory = memory;
         _runs = runs;
-        _carried = SpillBuffer.Growing(memory);
-        Table = new PrefixTable(measures, memory);
+        _room = runs.Work.OpenRoom();
     }
 
-    /// <summary>Whether one table holds every prefix.</summary>
-    internal bool Whole => _runs is null;
+    /// <summary>Whether one table holds them all.</summary>
+    internal bool IsWhole => _whole is not null;
 
-    /// <summary>The piece's nodes, from <see cref="First"/> on; those before it lead to them, and are of the piece before.</summary>
-    internal PrefixTable Table { get; }
+    /// <summary>The table read now.</summary>
+    internal PrefixTable Table => _whole?.Table ?? _table!;
 
-    /// <summary>The first node of the piece.</summary>
+    /// <summary>The first node of the table that no table before it gave.</summary>
     internal int First { get; private set; }
 
-    /// <summary>The next piece; false past the last.</summary>
+    /// <summary>Goes to the next table; false past the last.</summary>
     internal async ValueTask<bool> NextAsync(CancellationToken cancellationToken)
     {
-        if (_ended)
+        if (_isEnded)
         {
             return false;
         }
 
         if (_runs is null)
         {
-            _ended = true;
+            _isEnded = true;
             return true;
         }
 
         _merge ??= await _runs.OpenAsync(cancellationToken).ConfigureAwait(false);
-        Carry();
-        long most = _memory.Share / 4;
-        using MemoryStep step = _memory.Step();
-        PrefixRoom room = new PrefixRoom(_memory, step);
-        Table.Step = step;
-        try
-        {
-            do
+        Room room = _room!;
+        await room.DoAsync(
+            () =>
             {
-                while (_pending || _merge.TryNext())
+                Carry();
+                return true;
+            },
+            cancellationToken).ConfigureAwait(false);
+        while (true)
+        {
+            if (!await room.FitAsync(cancellationToken).ConfigureAwait(false))
+            {
+                throw room.TooMuch();
+            }
+
+            Task? landing;
+            using (Step step = await _merge.Space.StepAsync(cancellationToken))
+            {
+                if (TryFill(in step, room, out landing) is { } more)
                 {
-                    long growth = Table.GrowthFor(1, 1, _merge.Element.Length);
-                    if (growth > 0)
-                    {
-                        bool cuts = Table.Count - First >= Math.Max(First, LeastNodes);
-                        if (cuts && (Table.Held + growth > most || !room.For(growth)))
-                        {
-                            _pending = true;
-                            return true;
-                        }
-
-                        if (!room.For(growth))
-                        {
-                            _pending = true;
-                            await room.WaitAsync(growth, cancellationToken).ConfigureAwait(false);
-                        }
-                    }
-
-                    Take();
-                    _pending = false;
-                    if (growth > 0)
-                    {
-                        room.Taken();
-                    }
+                    _isEnded = !more;
+                    return more || _table!.Count > First;
                 }
             }
-            while (await _merge.FillAsync(cancellationToken).ConfigureAwait(false));
-        }
-        finally
-        {
-            Table.Step = null;
-        }
 
-        _ended = true;
-        return Table.Count > First;
+            await PrefixMerge.LandAsync(landing, cancellationToken).ConfigureAwait(false);
+        }
     }
 
-    /// <summary>The table emptied for the next piece, the path that leads to its first node put back.</summary>
+    /// <summary>
+    /// Takes the next prefixes into the table: true once it is full, false once the last is in it; null when a page is not in
+    /// memory yet, or the table has no room to grow for so few nodes: it goes on at the next step.
+    /// </summary>
+    private bool? TryFill(in Step step, Room room, out Task? landing)
+    {
+        PrefixMerge merge = _merge!;
+        PrefixTable table = _table!;
+        if (!merge.TrySeat(in step, out landing))
+        {
+            return null;
+        }
+
+        long most = (long)PiecePages * step.Space.Work.PageBytes;
+        while (true)
+        {
+            if (!_isPending)
+            {
+                int next = merge.Next(in step, out landing);
+                if (next != 1)
+                {
+                    return next == 0 ? false : null;
+                }
+
+                _isPending = true;
+            }
+
+            bool cuts = table.Count - First >= Math.Max(First, LeastNodes);
+            if (cuts && table.Held > most)
+            {
+                return true;
+            }
+
+            try
+            {
+                Take(table, merge, merge.Element(in step));
+                _isPending = false;
+            }
+            catch (VortexMemoryException) when (room.IsRefused)
+            {
+                if (!cuts)
+                {
+                    return null;
+                }
+
+                room.Smaller();
+                return true;
+            }
+        }
+    }
+
+    /// <summary>Begins the table again, by the nodes that lead to the prefix the merge is at.</summary>
     private void Carry()
     {
-        if (!_pending)
+        _table ??= new PrefixTable(_runs!.Measures, _room!.Account);
+        if (!_isPending)
         {
             return;
         }
 
         int depth = _merge!.Depth;
+        if (_carried.Count == 0)
+        {
+            for (int level = 1; level < depth; level++)
+            {
+                _carried.Add(_table.Element(_path[level]).ToArray());
+            }
+        }
+
+        _table.Clear();
+        for (int level = 1; level < depth; level++)
+        {
+            _path[level] = _table.Child(_path[level - 1], _carried[level - 1]);
+        }
+
         _carried.Clear();
-        for (int level = 1; level < depth; level++)
-        {
-            _carried.WriteBytes(Table.Element(_path[level]));
-        }
-
-        Table.Clear();
-        SpillReader elements = new SpillReader(_carried.Span(_carried.Length));
-        for (int level = 1; level < depth; level++)
-        {
-            _path[level] = Table.Child(_path[level - 1], elements.Bytes());
-        }
-
         First = Math.Max(depth, 1);
     }
 
-    /// <summary>The node the runs stand on, in the table.</summary>
-    private void Take()
+    /// <summary>The prefix the merge is at, of last element <paramref name="element"/>, added to the table.</summary>
+    private void Take(PrefixTable table, PrefixMerge merge, ReadOnlySpan<byte> element)
     {
-        PrefixMerge merge = _merge!;
         int depth = merge.Depth;
         Scratch.GrowKeeping(ref _path, depth + 1);
-        int node = depth == 0 ? 0 : Table.Child(_path[depth - 1], merge.Element);
+        int node = depth == 0 ? 0 : table.Child(_path[depth - 1], element);
         _path[depth] = node;
-        Table.Add(node, merge.Rows, merge.Sums, ending: false);
-        Table.Add(node, merge.EndingRows, merge.EndingSums, ending: true);
+        table.Add(node, merge.Rows, merge.Sums, ending: false);
+        table.Add(node, merge.EndingRows, merge.EndingSums, ending: true);
     }
 
+    /// <summary>Lets the merge and its tables go.</summary>
     public void Dispose()
     {
         _merge?.Dispose();
         _merge = null;
-        _ended = true;
+        _isEnded = true;
         Scratch.Return(ref _path);
-        _carried.Release();
-        Table.Release();
+        _table?.Release();
+        _table = null;
+        _room?.Dispose();
     }
 }

@@ -305,39 +305,18 @@ internal static class StoredRows
 }
 
 /// <summary>
-/// What every chunk of rows begins by, and how one that no page holds is cut over several: the first piece after the head,
-/// the others a page each.
-/// </summary>
-internal static class RowChunk
-{
-    /// <summary>The bytes before a chunk: its length, and how many rows it holds.</summary>
-    internal const int Head = 2 * sizeof(int);
-
-    internal static void WriteHead(Span<byte> at, int length, int rows)
-    {
-        MemoryMarshal.Write(at, length);
-        MemoryMarshal.Write(at[sizeof(int)..], rows);
-    }
-}
-
-/// <summary>
 /// Sets rows aside in a queue of pages, in the order they are given: a chunk of them a page, a row no page holds over as many
-/// as it takes. It stops where a page is refused, and goes on from there.
+/// as it takes (<see cref="ChunkPager"/>).
 /// </summary>
 internal sealed class RowPager
 {
-    private readonly SpillBuffer _buffer = new SpillBuffer();
-    private Block _page;
+    private readonly ChunkPager _pager = new ChunkPager();
 
     // The rows a page is expected to take, by what the last one weighed.
     private int _aim = 1_024;
 
-    // A chunk aside, its rows, and how much of it is in pages.
-    private int _rowsAside;
-    private int _copied;
-
     /// <summary>The bytes of the longest chunk so far.</summary>
-    internal int Longest { get; private set; }
+    internal int Longest => _pager.Longest;
 
     /// <summary>
     /// Sets aside in <paramref name="into"/> the <paramref name="rows"/> of <paramref name="node"/>, a node of the type of
@@ -346,233 +325,93 @@ internal sealed class RowPager
     /// <returns><see langword="false"/> when a page is refused, which <paramref name="step"/> then waits for: called again with the same rows, it goes on.</returns>
     internal bool TryWrite(in Step step, Spool into, ColumnStore store, CanonicalArena arena, int node, ReadOnlySpan<int> rows, ref int written)
     {
-        int room = step.Space.Work.PageBytes - RowChunk.Head;
-        while (true)
+        while (written < rows.Length)
         {
-            if (_rowsAside > 0)
-            {
-                if (!TryCopyAside(in step, into))
-                {
-                    return false;
-                }
-
-                written += _rowsAside;
-                _rowsAside = 0;
-            }
-
-            if (written == rows.Length)
-            {
-                step.Return(ref _page);
-                _buffer.Release();
-                return true;
-            }
-
-            if (_page.IsEmpty && !step.TryRentPage(out _page))
+            if (!_pager.TryBegin(in step, into))
             {
                 return false;
             }
 
-            ReadOnlySpan<int> left = rows[written..];
-            int count = Fill(step.Space.ArrayOf(_page), store, arena, node, left, room);
-            int length = _buffer.Length;
-            Longest = Math.Max(Longest, length);
-            if (_buffer.IsAside)
-            {
-                (_rowsAside, _copied) = (count, 0);
-                continue;
-            }
-
-            RowChunk.WriteHead(step.Span(_page), length, count);
-            SetAside(in step, into, RowChunk.Head + length);
+            int count = Fill(in step, store, arena, node, rows[written..]);
+            _pager.End(in step, into, count);
             written += count;
         }
+
+        return _pager.TryFinish(in step, into);
     }
 
-    /// <summary>Writes as many of the <paramref name="rows"/> in <paramref name="page"/> as it takes, about; how many. One it does not take goes aside.</summary>
-    private int Fill(byte[] page, ColumnStore store, CanonicalArena arena, int node, ReadOnlySpan<int> rows, int room)
+    /// <summary>Writes as many of <paramref name="rows"/> in the chunk begun as a page takes, about; how many. One it does not take goes aside.</summary>
+    private int Fill(in Step step, ColumnStore store, CanonicalArena arena, int node, ReadOnlySpan<int> rows)
     {
+        int room = step.Space.Work.PageBytes - ChunkPager.Head;
         int count = Math.Min(_aim, rows.Length);
-        bool grew = false;
+        bool isSized = false;
         while (true)
         {
-            _buffer.Begin(page, RowChunk.Head);
-            StoredRows.Write(_buffer, store, arena, node, rows[..count]);
-            int length = Math.Max(1, _buffer.Length);
+            _pager.BeginAgain(in step);
+            StoredRows.Write(_pager.Buffer, store, arena, node, rows[..count]);
+            int length = Math.Max(1, _pager.Buffer.Length);
 
             // A sixteenth less than its length says, the rows not being all alike.
-            int fitting = (int)Math.Clamp((long)count * room / length * 15 / 16, 1, rows.Length);
-            if (_buffer.IsAside && count > 1)
+            long fitting = Math.Max(1, (long)count * room / length * 15 / 16);
+            if (_pager.Buffer.IsAside && count > 1)
             {
-                count = Math.Min(fitting, count - 1);
-                grew = true;
+                count = (int)Math.Min(fitting, count - 1);
+                isSized = true;
                 continue;
             }
 
-            if (!grew && length < room / 2 && count < rows.Length)
+            if (!isSized && length < room / 2 && count < rows.Length)
             {
-                count = Math.Max(fitting, count + 1);
-                grew = true;
+                count = (int)Math.Min(rows.Length, Math.Max(fitting, count + 1));
+                isSized = true;
                 continue;
             }
 
-            _aim = Math.Max(1, (int)Math.Min(int.MaxValue, (long)count * room / length * 15 / 16));
+            _aim = (int)Math.Min(int.MaxValue, fitting);
             return count;
         }
-    }
-
-    /// <summary>Copies the chunk aside, one row's, over as many pages as it takes.</summary>
-    private bool TryCopyAside(in Step step, Spool into)
-    {
-        ReadOnlySpan<byte> chunk = _buffer.Chunk;
-        while (_copied < chunk.Length)
-        {
-            if (_page.IsEmpty && !step.TryRentPage(out _page))
-            {
-                return false;
-            }
-
-            Span<byte> page = step.Span(_page);
-            int head = _copied == 0 ? RowChunk.Head : 0;
-            if (head > 0)
-            {
-                RowChunk.WriteHead(page, chunk.Length, _rowsAside);
-            }
-
-            int copied = Math.Min(chunk.Length - _copied, page.Length - head);
-            chunk.Slice(_copied, copied).CopyTo(page[head..]);
-            _copied += copied;
-            SetAside(in step, into, head + copied);
-        }
-
-        return true;
-    }
-
-    /// <summary>The page goes to the queue; one less than half full as a block of its size, when there is room for one.</summary>
-    private void SetAside(in Step step, Spool into, int used)
-    {
-        if (used <= _page.Length / 2 && step.TryRentSpare(used, out Block cut))
-        {
-            step.Span(_page)[..used].CopyTo(step.Span(cut));
-            into.Add(in step, ref cut, used);
-            return;
-        }
-
-        into.Add(in step, ref _page, used);
     }
 }
 
 /// <summary>
-/// Reads back what a <see cref="RowPager"/> set aside in a queue, a chunk at a time, all in the steps of one space; what it
-/// had taken and its reader did not read goes back to the front of the queue when the space is to give its room.
+/// Reads back what a <see cref="RowPager"/> set aside in a queue, a chunk at a time, into a store alike.
 /// </summary>
-internal sealed class RowPageReader(Spool run)
+internal sealed class RowPageReader(Spool run) : ChunkReader(run)
 {
-    /// <summary>What <see cref="Read"/> gives when the next chunk is not in memory yet, or has no room there: at another step, it is.</summary>
-    internal const int NotNow = -1;
-
     private readonly SpillBuffer _buffer = new SpillBuffer();
-
-    // The page taken, and the head of the chunk that begins in it; no head read for no row.
-    private Block _page;
-    private int _used;
-    private int _length;
-    private int _rows;
-
-    // A chunk over several pages, put together, and how much of it is there.
-    private Block _whole;
-    private int _copied;
+    private Block _written;
 
     // The bytes of a chunk cut over several pages that are still to go back.
     private int _back;
 
     /// <summary>
-    /// The rows of the next chunk, read into <paramref name="into"/>, emptied first; 0 past the last, or <see cref="NotNow"/>.
-    /// The chunk is the reader's until <see cref="Done"/>: read again, it is the same.
+    /// The rows of the next chunk, read into <paramref name="into"/>, emptied first; 0 past the last, or
+    /// <see cref="ChunkReader.NotNow"/>. The chunk is the reader's until <see cref="ChunkReader.Done"/>: read again, it is the same.
     /// </summary>
     /// <param name="step">The step.</param>
     /// <param name="into">A store like the one the rows were in, counted in the step's space.</param>
     /// <param name="landing">What to wait for before the next step, a page on its way to the disk; null most of the time.</param>
     internal int Read(in Step step, ColumnStore into, out Task? landing)
     {
-        landing = null;
-        while (_rows == 0 || _copied < _length)
+        int rows = TryRead(in step, out landing);
+        if (rows <= 0)
         {
-            if (_page.IsEmpty)
-            {
-                landing = run.TryTake(in step, out SpooledPage next);
-                if (landing is not null)
-                {
-                    return NotNow;
-                }
-
-                if (next.IsNone)
-                {
-                    return _rows == 0 ? 0 : throw new InvalidOperationException("A chunk of rows ends before its last page.");
-                }
-
-                (_page, _used) = (next.Page, next.Used);
-            }
-
-            if (step.Space.Away > 0)
-            {
-                // Read back from the disk before the next step.
-                return NotNow;
-            }
-
-            Span<byte> page = step.Span(_page)[.._used];
-            if (_rows == 0)
-            {
-                _length = MemoryMarshal.Read<int>(page);
-                _rows = MemoryMarshal.Read<int>(page[sizeof(int)..]);
-            }
-
-            int head = _copied == 0 ? RowChunk.Head : 0;
-            if (head + _length <= _used && _copied == 0)
-            {
-                return TryDecode(in step, page.Slice(head, _length), into);
-            }
-
-            if (_whole.IsEmpty && !step.TryRent(_length, out _whole))
-            {
-                return NotNow;
-            }
-
-            page[head..].CopyTo(step.Span(_whole)[_copied..]);
-            _copied += _used - head;
-            step.Return(ref _page);
+            return rows;
         }
 
-        return TryDecode(in step, step.Span(_whole), into);
-    }
-
-    /// <summary>The chunk last read is its reader's: the next one is read next.</summary>
-    internal void Done(in Step step)
-    {
-        step.Return(ref _page);
-        step.Return(ref _whole);
-        _rows = 0;
-        _length = 0;
-        _copied = 0;
-    }
-
-    /// <summary>What was taken of the queue and not read goes back to its front; false when a page is refused.</summary>
-    internal bool TryPutBack(in Step step)
-    {
-        if (!_page.IsEmpty)
+        into.Truncate(0);
+        try
         {
-            // The last page taken, after those a chunk was being put together from.
-            run.PutBack(in step, ref _page, _used);
+            SpillReader reader = new SpillReader(Chunk(in step));
+            StoredRows.Read(ref reader, into, rows);
+            return rows;
         }
-
-        if (!TryPutBack(in step, _whole.IsEmpty ? default : step.Span(_whole), _length, _rows, ref _copied))
+        catch (VortexMemoryException) when (step.Space.IsRefused)
         {
-            return false;
+            into.Truncate(0);
+            return NotNow;
         }
-
-        step.Return(ref _whole);
-        _rows = 0;
-        _length = 0;
-        return true;
     }
 
     /// <summary>
@@ -583,78 +422,31 @@ internal sealed class RowPageReader(Spool run)
     {
         if (_back == 0)
         {
-            if (_page.IsEmpty && !step.TryRentPage(out _page))
+            if (_written.IsEmpty && !step.TryRentPage(out _written))
             {
                 return false;
             }
 
-            _buffer.Begin(step.Space.ArrayOf(_page), RowChunk.Head);
+            _buffer.Begin(step.Space.ArrayOf(_written), ChunkPager.Head);
             StoredRows.Write(_buffer, store, arena, node, rows);
             if (!_buffer.IsAside)
             {
-                RowChunk.WriteHead(step.Span(_page), _buffer.Length, rows.Length);
-                run.PutBack(in step, ref _page, RowChunk.Head + _buffer.Length);
+                ChunkPager.WriteHead(step.Span(_written), _buffer.Length, rows.Length);
+                Run.PutBack(in step, ref _written, ChunkPager.Head + _buffer.Length);
                 _buffer.Release();
                 return true;
             }
 
+            step.Return(ref _written);
             _back = _buffer.Length;
         }
 
-        if (!TryPutBack(in step, _buffer.Chunk, _buffer.Length, rows.Length, ref _back))
+        if (!TryPutBack(in step, _buffer.Chunk, rows.Length, ref _back))
         {
             return false;
         }
 
         _buffer.Release();
         return true;
-    }
-
-    /// <summary>
-    /// The first <paramref name="left"/> bytes of a chunk of <paramref name="length"/>, cut over several pages, go back to the
-    /// front of the queue: the last piece first.
-    /// </summary>
-    private bool TryPutBack(in Step step, ReadOnlySpan<byte> chunk, int length, int rows, ref int left)
-    {
-        int pageBytes = step.Space.Work.PageBytes;
-        int first = pageBytes - RowChunk.Head;
-        while (left > 0)
-        {
-            if (_page.IsEmpty && !step.TryRentPage(out _page))
-            {
-                return false;
-            }
-
-            int from = left <= first ? 0 : first + ((left - first - 1) / pageBytes * pageBytes);
-            int head = from == 0 ? RowChunk.Head : 0;
-            Span<byte> page = step.Span(_page);
-            if (head > 0)
-            {
-                RowChunk.WriteHead(page, length, rows);
-            }
-
-            chunk[from..left].CopyTo(page[head..]);
-            int used = head + left - from;
-            left = from;
-            run.PutBack(in step, ref _page, used);
-        }
-
-        return true;
-    }
-
-    private int TryDecode(in Step step, ReadOnlySpan<byte> chunk, ColumnStore into)
-    {
-        into.Truncate(0);
-        try
-        {
-            SpillReader reader = new SpillReader(chunk);
-            StoredRows.Read(ref reader, into, _rows);
-            return _rows;
-        }
-        catch (VortexMemoryException) when (step.Space.IsRefused)
-        {
-            into.Truncate(0);
-            return NotNow;
-        }
     }
 }

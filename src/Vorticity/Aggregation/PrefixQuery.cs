@@ -8,9 +8,11 @@ using System.Threading.Tasks;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.Compute;
+using Vorticity.Execution;
 using Vorticity.Expressions;
 using Vorticity.Indexes;
 using Vorticity.Layouts;
+using Vorticity.Paging;
 using Vorticity.Scanning;
 using Vorticity.Types;
 using Vorticity.Writing;
@@ -35,9 +37,9 @@ internal sealed record PrefixOrder(IResultNode Aggregate, bool Descending);
 /// key's lists, then each aggregate.
 /// </summary>
 /// <remarks>
-/// A table the budget holds no more is written to the scratch and begun anew (<see cref="PrefixRuns"/>). The prefixes then come
+/// A table the memory has no room for is laid out in pages and begun anew (<see cref="PrefixLane"/>). The prefixes then come
 /// back a piece at a time (<see cref="PrefixPieces"/>), each piece filtered and delivered as the one table is; an order sorts
-/// the groups of every piece on the scratch.
+/// the groups of every piece (<see cref="ExternalSort"/>).
 /// Every aggregate is exact: counts of rows, and sums of integer columns in 128 bits, delivered in 64 and checked. A key of
 /// one to three lists of text, binary or numbers, walked together: a row's lists of one length.
 /// </remarks>
@@ -260,31 +262,20 @@ internal sealed class PrefixQuery : ResultQuery
     }
 
     /// <summary>
-    /// The batches of the query's result: the pass runs when the first is asked for, then the groups are built from its table,
-    /// or from the pieces of the runs it wrote to the scratch.
+    /// The batches of the groups: the rows folded when the first is asked for, then the groups built as they are asked for.
     /// </summary>
     private sealed class PrefixBatches(PrefixQuery query, CancellationToken cancellationToken) : ResultBatches
     {
-        private readonly Delivery _delivery = new Delivery();
-        private QueryMemory? _memory;
+        private WorkOwner? _owner;
         private PrefixRuns? _runs;
+        private PrefixLane? _whole;
         private PrefixPieces? _pieces;
         private IAsyncEnumerator<RecordBatch>? _rows;
         private bool _done;
 
-        private protected override QueryMemory? Memory => _done ? null : _memory;
+        internal override Work? Work => _done ? null : _owner?.Work;
 
         internal override RecordBatch Built => _rows!.Current;
-
-        internal override VortexSession Session => query.Session;
-
-        internal override VortexSchema Schema => query.Schema;
-
-        internal override int BatchRows => PrefixQuery.BatchGroups;
-
-        internal override CancellationToken CancellationToken => cancellationToken;
-
-        internal override IDisposable? Leave() => _delivery.Rows?.Leave();
 
         internal override async ValueTask<bool> BuildAsync()
         {
@@ -298,12 +289,9 @@ internal sealed class PrefixQuery : ResultQuery
                 await RunAsync().ConfigureAwait(false);
             }
 
-            using (_memory!.Runs())
+            if (await _rows!.MoveNextAsync().ConfigureAwait(false))
             {
-                if (await _rows!.MoveNextAsync().ConfigureAwait(false))
-                {
-                    return true;
-                }
+                return true;
             }
 
             await LetGoAsync().ConfigureAwait(false);
@@ -313,15 +301,12 @@ internal sealed class PrefixQuery : ResultQuery
         private async ValueTask RunAsync()
         {
             AggregationHost host = query._host;
-            QueryMemory memory = _memory = QueryMemory.Start(host.Source.Session);
-            int measures = query._measures.Length;
-            PrefixRuns runs = _runs = new PrefixRuns(host.Source.Session.Options, memory, measures, query._lists.Length, query.Degree(host.Spec()));
-            PrefixTable? table;
+            Work work = (_owner = new WorkOwner(QueryMemoryBudget.Start(host.Source.Session))).Work;
+            PrefixRuns runs = _runs = new PrefixRuns(work, query._measures.Length, query._lists.Length);
             host.Begin();
             try
             {
-                using QueryMemory.Doing running = memory.Runs();
-                table = await query.FoldAsync(memory, runs, cancellationToken).ConfigureAwait(false);
+                _whole = await query.FoldAsync(runs, cancellationToken).ConfigureAwait(false);
                 query.LastRuns = runs.Written;
             }
             finally
@@ -329,10 +314,10 @@ internal sealed class PrefixQuery : ResultQuery
                 host.End();
             }
 
-            PrefixPieces pieces = _pieces = table is null ? new PrefixPieces(runs, measures, memory) : new PrefixPieces(table, memory);
-            _rows = (query._order is not null && !pieces.Whole
-                ? query.SortedAsync(pieces, memory, _delivery, cancellationToken)
-                : query.RowsAsync(pieces, memory, _delivery, sorts: false, cancellationToken)).GetAsyncEnumerator(cancellationToken);
+            PrefixPieces pieces = _pieces = _whole is { } whole ? new PrefixPieces(whole) : new PrefixPieces(runs);
+            _rows = (query._order is not null && !pieces.IsWhole
+                ? query.SortedAsync(pieces, work, cancellationToken)
+                : query.RowsAsync(pieces, work, sorts: false, cancellationToken)).GetAsyncEnumerator(cancellationToken);
         }
 
         private protected override async ValueTask LetGoAsync()
@@ -340,56 +325,72 @@ internal sealed class PrefixQuery : ResultQuery
             _done = true;
             if (_rows is { } rows)
             {
+                _rows = null;
                 await rows.DisposeAsync().ConfigureAwait(false);
             }
 
             _pieces?.Dispose();
+            _whole?.Dispose();
             _runs?.Dispose();
-            _memory?.Dispose();
+            _owner?.Dispose();
         }
     }
 
-    /// <summary>What gives the batches of a result, for a reader to be left the last of them.</summary>
-    private sealed class Delivery
+    /// <summary>The columns a batch of groups is built in, and the batch over them: one at a time, its reader's until the next.</summary>
+    private sealed class BatchStore(VortexSchema schema, Room room, VortexSessionOptions options) : IDisposable
     {
-        internal ILeavesBatches? Rows { get; set; }
-    }
-
-    /// <summary>The store the batches of <paramref name="schema"/> are built in under <paramref name="account"/>, one after the other, and the last of them.</summary>
-    private sealed class BatchStore(VortexSchema schema, MemoryAccount account, VortexSessionOptions options) : ILeavesBatches, IDisposable
-    {
-        private CanonicalArena _arena = new CanonicalArena(GroupBatches.ResultNodes(schema.Count), account);
+        private readonly CanonicalArena _arena = new CanonicalArena(GroupBatches.ResultNodes(schema.Count), room.Account);
         private RecordBatch? _batch;
 
-        /// <summary>The columns the next batch is written in.</summary>
-        internal StructStore Columns { get; private set; } = NewColumns(schema, account, options);
+        /// <summary>The rows of a batch at most: fewer once the memory had no room for as many.</summary>
+        private int _most = BatchGroups;
 
-        /// <summary>The <paramref name="rows"/> rows written as the batch whose first is row <paramref name="start"/>, in place of the last.</summary>
-        internal RecordBatch Batch(int rows, long start)
+        /// <summary>The columns.</summary>
+        internal StructStore Columns { get; } = (StructStore)ColumnStores.Create(VortexTypes.ToDType(schema, new DTypeArena()), room.Account, options.Extensions);
+
+        /// <summary>The batch before is its reader's no more.</summary>
+        internal void GiveBack() => _batch?.Dispose();
+
+        /// <summary>
+        /// A batch of the first <paramref name="rows"/> rows <paramref name="build"/> writes, as many as it says it wrote, of
+        /// the first of the result being at <paramref name="start"/>: built again, once the lane has waited for the room, when it
+        /// is refused some.
+        /// </summary>
+        internal async ValueTask<RecordBatch> BuildAsync(int rows, long start, Func<int, int> build, CancellationToken cancellationToken)
         {
-            _batch?.Dispose();
-            _arena.ResetKeepingBlocks();
-            return _batch = RecordBatch.Over(_arena, Columns.Build(_arena, rows), start, _batch);
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                int asked = Math.Min(rows, _most);
+                if (!await room.FitAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    _most = asked == 1 ? throw room.TooMuch() : asked / 2;
+                    room.Smaller();
+                    continue;
+                }
+
+                try
+                {
+                    Columns.Truncate(0);
+                    int built = build(asked);
+                    _arena.ResetKeepingBlocks();
+                    return _batch = RecordBatch.Over(_arena, Columns.Build(_arena, built), start, _batch);
+                }
+                catch (VortexMemoryException) when (room.IsRefused)
+                {
+                    Columns.Release();
+                    _arena.Reset();
+                }
+            }
         }
 
-        public IDisposable? Leave()
-        {
-            LeftBatch left = new LeftBatch(_batch, Columns, _arena);
-            _batch = null;
-            Columns = NewColumns(schema, account, options);
-            _arena = new CanonicalArena(GroupBatches.ResultNodes(schema.Count), account);
-            return left;
-        }
-
+        /// <summary>Lets the batch and its columns go.</summary>
         public void Dispose()
         {
             _batch?.Dispose();
             Columns.Release();
             _arena.Reset();
         }
-
-        private static StructStore NewColumns(VortexSchema schema, MemoryAccount account, VortexSessionOptions options) =>
-            (StructStore)ColumnStores.Create(VortexTypes.ToDType(schema, new DTypeArena()), account, options.Extensions);
     }
 
     /// <summary>
@@ -398,31 +399,35 @@ internal sealed class PrefixQuery : ResultQuery
     /// (<see cref="Sorted"/>).
     /// </summary>
     private async IAsyncEnumerable<RecordBatch> RowsAsync(
-        PrefixPieces pieces, QueryMemory memory, Delivery delivery, bool sorts, [EnumeratorCancellation] CancellationToken cancellationToken)
+        PrefixPieces pieces, Work work, bool sorts, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        MemoryAccount account = QueryMemory.AccountOf(memory);
-        using BatchStore store = new BatchStore(sorts ? Sorted() : _schema, account, _host.Source.Session.Options);
-        delivery.Rows = sorts ? null : store;
+        using Room room = work.OpenRoom();
+        MemoryAccount account = room.Account;
+        using BatchStore store = new BatchStore(sorts ? Sorted() : _schema, room, _host.Source.Session.Options);
         Block<int> kept = default;
-        PrefixTable table = pieces.Table;
         long reach = _order is null || _take > long.MaxValue - _skip ? long.MaxValue : _skip + _take;
         long skip = sorts ? 0 : _skip;
         long take = sorts ? long.MaxValue : _take;
-
-        // The paths of a batch weigh what they are long, however few rows that is.
-        long most = memory.BatchBytes;
         long given = 0;
         try
         {
             while (take > 0 && await pieces.NextAsync(cancellationToken).ConfigureAwait(false))
             {
-                int count = Keep(table, pieces.First, memory, account, ref kept, cancellationToken);
+                PrefixTable table = pieces.Table;
+                (kept, int count) = await room.DoAsync(() => Keep(table, pieces.First, account, cancellationToken), cancellationToken).ConfigureAwait(false);
                 if (_order is not null)
                 {
                     int among = (int)Math.Min(count, reach);
                     if (!sorts || among < count)
                     {
-                        Order(table, kept.AsSpan(0, count), memory, _orderAggregate, _order.Descending, _lists.Length, among, cancellationToken);
+                        (Block<int> ranked, int all) = (kept, count);
+                        _ = await room.DoAsync(
+                            () =>
+                            {
+                                Order(table, ranked.AsSpan(0, all), account, _orderAggregate, _order.Descending, _lists.Length, among, cancellationToken);
+                                return true;
+                            },
+                            cancellationToken).ConfigureAwait(false);
                     }
 
                     count = among;
@@ -434,22 +439,24 @@ internal sealed class PrefixQuery : ResultQuery
                 take -= take == long.MaxValue ? 0 : until - first;
                 while (first < until)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    store.Columns.Truncate(0);
-                    int rows = Build(table, store.Columns, kept.AsSpan(first, Math.Min(BatchGroups, until - first)), most, sorts);
-                    RecordBatch batch = store.Batch(rows, given);
-                    first += rows;
-                    given += rows;
+                    // The paths of a batch weigh what they are long, however few rows that is.
+                    int from = first;
+                    Block<int> nodes = kept;
+                    RecordBatch batch = await store.BuildAsync(
+                        until - first, given, rows => Build(table, store.Columns, nodes.AsSpan(from, rows), work.BatchBytes, sorts), cancellationToken).ConfigureAwait(false);
+                    first += batch.RowCount;
+                    given += batch.RowCount;
                     yield return batch;
+                    store.GiveBack();
                 }
 
-                Blocks.Return(memory, kept);
+                Blocks.Return(account, kept);
                 kept = default;
             }
         }
         finally
         {
-            Blocks.Return(memory, kept);
+            Blocks.Return(account, kept);
         }
     }
 
@@ -470,11 +477,10 @@ internal sealed class PrefixQuery : ResultQuery
     }
 
     /// <summary>
-    /// The groups of <paramref name="pieces"/> in the order asked, sorted on the scratch: ties by depth, then by the hash of the
-    /// path, then as the pieces give them, in the order of their paths, which <see cref="Order"/> ends its ties by.
+    /// The groups of <paramref name="pieces"/>, those of each that can be among the first, sorted by the order over all of
+    /// them, and the window: what one table orders alone.
     /// </summary>
-    private async IAsyncEnumerable<RecordBatch> SortedAsync(
-        PrefixPieces pieces, QueryMemory memory, Delivery delivery, [EnumeratorCancellation] CancellationToken cancellationToken)
+    private async IAsyncEnumerable<RecordBatch> SortedAsync(PrefixPieces pieces, Work work, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         VortexSchema schema = Sorted();
         int columns = _schema.Count;
@@ -491,30 +497,21 @@ internal sealed class PrefixQuery : ResultQuery
             delivered[c] = c;
         }
 
-        ExternalSort sort = new ExternalSort(_host.Source.Session, schema, keys, delivered, memory, GroupBatches.Rows);
+        ExternalSort sort = new ExternalSort(_host.Source.Session, schema, keys, delivered, work, GroupBatches.Rows);
         await using (sort.ConfigureAwait(false))
         {
-            memory.GivesWay = sort.GiveWayAsync;
-            try
+            await foreach (RecordBatch batch in RowsAsync(pieces, work, sorts: true, cancellationToken).ConfigureAwait(false))
             {
-                await foreach (RecordBatch batch in RowsAsync(pieces, memory, delivery, sorts: true, cancellationToken).ConfigureAwait(false))
-                {
-                    await sort.AddAsync(batch, cancellationToken).ConfigureAwait(false);
-                }
-            }
-            finally
-            {
-                memory.GivesWay = null;
+                await sort.AddAsync(batch, cancellationToken).ConfigureAwait(false);
             }
 
             pieces.Dispose();
-            IAsyncEnumerator<RecordBatch> sorted = await sort.SortedAsync(cancellationToken).ConfigureAwait(false);
+            IAsyncEnumerator<RecordBatch> sorted = sort.Sorted(cancellationToken);
             await using (sorted.ConfigureAwait(false))
             {
-                SteppedRows windowed = new SteppedRows(sorted, [new GroupWindow(_skip, _take)], hidden: 0, delivered: null, memory, cancellationToken);
+                SteppedRows windowed = new SteppedRows(sorted, [new GroupWindow(_skip, _take)], hidden: 0, delivered: null, work, cancellationToken);
                 await using (windowed.ConfigureAwait(false))
                 {
-                    delivery.Rows = windowed;
                     while (await windowed.MoveNextAsync().ConfigureAwait(false))
                     {
                         yield return windowed.Current;
@@ -524,7 +521,7 @@ internal sealed class PrefixQuery : ResultQuery
         }
     }
 
-    /// <summary>The runs the last run wrote to the scratch, for want of memory.</summary>
+    /// <summary>The runs the last run laid out in pages, for want of memory.</summary>
     internal int LastRuns { get; private set; }
 
     /// <summary>The objects the last run answered by their trees of paths, with no row read.</summary>
@@ -604,13 +601,14 @@ internal sealed class PrefixQuery : ResultQuery
         _host.Source.Session.DegreeOf(spec.Options.DegreeOfParallelism);
 
     /// <summary>
-    /// The table of every part's rows: the parts folded side by side on the session's lanes, a table a lane, the tables
+    /// The lane whose table holds every prefix: the parts folded side by side on the session's lanes, a table a lane, the tables
     /// merged, and the trees of paths of the objects they answer folded in, those objects' rows left unread. Null when the
-    /// budget does not hold it: every table is then in <paramref name="runs"/>.
+    /// memory does not hold it: every prefix is then in <paramref name="runs"/>.
     /// </summary>
-    private async ValueTask<PrefixTable?> FoldAsync(QueryMemory memory, PrefixRuns runs, CancellationToken cancellationToken)
+    private async ValueTask<PrefixLane?> FoldAsync(PrefixRuns runs, CancellationToken cancellationToken)
     {
-        ScanSpec spec = Spec().Under(memory);
+        Work work = runs.Work;
+        ScanSpec spec = Spec().Under(work);
         VortexSession session = _host.Source.Session;
         int degree = Degree(spec);
         PathAnswer? trees = await TreesAsync(spec, cancellationToken).ConfigureAwait(false);
@@ -621,7 +619,7 @@ internal sealed class PrefixQuery : ResultQuery
         bool cut = false;
         if (trees is { Rows.Count: > 0 })
         {
-            // The rows left to read, a range each, every one read alone; none when the trees answer every object.
+            // The rows a tree answers are read by no part: a source read whole is cut like one read in parts, up to its last row.
             RowRange whole = new RowRange(0, _host.Source.Statistics?.RowBound is long bound and >= 0 ? bound : long.MaxValue);
             ranges = Unanswered(ranges.Length > 0 ? ranges : [whole], trees.Rows);
             cut = true;
@@ -629,23 +627,24 @@ internal sealed class PrefixQuery : ResultQuery
 
         Stack<PrefixLane> free = new Stack<PrefixLane>();
         List<PrefixLane> made = [];
+        PrefixLane? kept = null;
         try
         {
             if (ranges.Length <= 1)
             {
-                PrefixLane alone = new PrefixLane(runs, _measures.Length, memory);
+                PrefixLane alone = new PrefixLane(runs);
                 made.Add(alone);
                 if (!cut || ranges.Length == 1)
                 {
-                    await FoldPartAsync(alone, runs, memory, cut ? spec with { Rows = ranges[0] } : spec, cancellationToken).ConfigureAwait(false);
+                    await FoldPartAsync(alone, cut ? spec with { Rows = ranges[0] } : spec, cancellationToken).ConfigureAwait(false);
                 }
             }
             else
             {
-                // As many lanes as a quarter of the budget holds the first blocks of.
-                int lanes = (int)Math.Clamp(memory.Ceiling / 4 / PrefixTable.FirstBytes(_measures.Length), 1, Math.Min(degree, ranges.Length));
+                // As many lanes as the memory has room for.
+                int lanes = work.Lanes(Math.Min(degree, ranges.Length), AggregationEngine.LanePages);
                 ScanSpec lane = spec with { Options = spec.Options with { DegreeOfParallelism = 1 } };
-                await Execution.Lanes.ForAsync(
+                await Lanes.ForAsync(
                     session.Lanes,
                     ranges.Length,
                     lanes,
@@ -656,14 +655,14 @@ internal sealed class PrefixQuery : ResultQuery
                         {
                             if (!free.TryPop(out own))
                             {
-                                own = new PrefixLane(runs, _measures.Length, memory);
+                                own = new PrefixLane(runs);
                                 made.Add(own);
                             }
                         }
 
                         try
                         {
-                            await FoldPartAsync(own, runs, memory, lane with { Rows = ranges[i] }, token).ConfigureAwait(false);
+                            await FoldPartAsync(own, lane with { Rows = ranges[i] }, token).ConfigureAwait(false);
                         }
                         finally
                         {
@@ -676,137 +675,93 @@ internal sealed class PrefixQuery : ResultQuery
                     cancellationToken).ConfigureAwait(false);
             }
 
-            PrefixTable? merged = await MergeAsync(made, trees, runs, memory, cancellationToken).ConfigureAwait(false);
-            if (merged is not null)
-            {
-                made.Clear();
-            }
-
-            return merged;
+            kept = await MergeAsync(made, trees, runs, cancellationToken).ConfigureAwait(false);
+            return kept;
         }
         finally
         {
             foreach (PrefixLane lane in made)
             {
-                lane.Table.Release();
+                if (lane != kept)
+                {
+                    lane.Dispose();
+                }
             }
         }
     }
 
     /// <summary>
-    /// The lanes' tables folded into the first, each given back as it is, the others' prefixes found in it by their paths, then
-    /// <paramref name="trees"/>. Null once a table is among <paramref name="runs"/>, or when there is no room to go on:
-    /// every one is then.
+    /// The lanes' tables folded into the first, the others' prefixes found in it by their paths, then
+    /// <paramref name="trees"/>; or every one laid out in <paramref name="runs"/>, once one was, or when the others hold more
+    /// than may be kept in memory while the first grows. The first, when its table holds every prefix, and stays in memory.
     /// </summary>
-    private async ValueTask<PrefixTable?> MergeAsync(List<PrefixLane> made, PathAnswer? trees, PrefixRuns runs, QueryMemory memory, CancellationToken cancellationToken)
+    private static async ValueTask<PrefixLane?> MergeAsync(List<PrefixLane> made, PathAnswer? trees, PrefixRuns runs, CancellationToken cancellationToken)
     {
-        using MemoryStep step = memory.Step();
-        PrefixRoom room = new PrefixRoom(memory, step);
         PrefixLane first = made[0];
-        PrefixTable merged = first.Table;
-        merged.Step = step;
-        try
+        long others = 0;
+        for (int lane = 1; lane < made.Count; lane++)
         {
-            while (made.Count > 1)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                PrefixTable next = made[^1].Table;
-                if (runs.Count == 0)
-                {
-                    int folded = merged.Merge(next, room);
-                    if (folded < next.Count)
-                    {
-                        next.Zero(folded);
-                        await first.WriteAsync(cancellationToken).ConfigureAwait(false);
-                    }
-                }
-
-                if (runs.Count > 0)
-                {
-                    await made[^1].WriteAsync(cancellationToken).ConfigureAwait(false);
-                }
-
-                made.RemoveAt(made.Count - 1);
-                next.Release();
-            }
-
-            PathNumbers numbers = default;
-            foreach (PathAnswered answered in trees?.Trees ?? [])
-            {
-                // The emitter's own node is the question's root: its prefixes are the emitter's paths.
-                int nodes = 0;
-                while (true)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    nodes = PathTrees.Fold(merged, 0, answered.Counts, answered.Tree, answered.MeasureOf, ref numbers, nodes, room, out long lacked);
-                    if (nodes == answered.Tree.Count)
-                    {
-                        break;
-                    }
-
-                    if (runs.Worth(merged))
-                    {
-                        await first.WriteAsync(cancellationToken).ConfigureAwait(false);
-                        numbers = default;
-                    }
-                    else
-                    {
-                        await room.WaitAsync(lacked, cancellationToken).ConfigureAwait(false);
-                    }
-                }
-            }
-
-            // Delivered from memory with a number a group, three with an order: from the scratch when there is no room for them.
-            long numbered = Blocks.BytesFor<int>(merged.Count) * (_order is null ? 1 : 4);
-            if (runs.Count == 0 && (numbered <= memory.Ceiling / 64 || memory.CanGrow(numbered)))
-            {
-                return merged;
-            }
-
-            await first.WriteAsync(cancellationToken).ConfigureAwait(false);
-            return null;
+            others += made[lane].Space.Present;
         }
-        finally
+
+        bool joins = runs.Count == 0 && others <= runs.Work.Sure / 2;
+        for (int lane = made.Count - 1; lane > 0; lane--)
         {
-            merged.Step = null;
+            if (joins)
+            {
+                await first.TakeAsync(made[lane], cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await made[lane].Space.EmptyAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            made[lane].Dispose();
+            made.RemoveAt(lane);
         }
+
+        if (trees is not null)
+        {
+            await first.TakeAsync(trees.Trees, cancellationToken).ConfigureAwait(false);
+        }
+
+        return await first.StaysAsync(cancellationToken).ConfigureAwait(false) ? first : null;
     }
 
-    /// <summary>The rows of <paramref name="spec"/> folded into the table of <paramref name="lane"/>, written to the scratch each time there is no room for it to grow.</summary>
-    private async ValueTask FoldPartAsync(PrefixLane lane, PrefixRuns runs, QueryMemory memory, ScanSpec spec, CancellationToken cancellationToken)
+    /// <summary>Folds the rows of <paramref name="spec"/> into the table of <paramref name="lane"/>.</summary>
+    private async ValueTask FoldPartAsync(PrefixLane lane, ScanSpec spec, CancellationToken cancellationToken)
     {
-        using MemoryStep step = memory.Step();
-        PrefixRoom room = new PrefixRoom(memory, step);
-        lane.Table.Step = step;
         Folder folder = new Folder(this);
+        lane.Folder = folder;
         try
         {
             await foreach (RecordBatch batch in _host.Source.Rows.BatchesAsync(spec, _host.Counters).WithCancellation(cancellationToken).ConfigureAwait(false))
             {
-                folder.Open(batch);
-                while (!folder.Fold(lane.Table, batch, room))
-                {
-                    if (runs.Worth(lane.Table))
+                // Begun within a step: the table may be laid out between two, and what the folder keeps of it with it.
+                bool isOpen = false;
+                await lane.FoldAsync(
+                    table =>
                     {
-                        folder.Leave(lane.Table);
-                        await lane.WriteAsync(cancellationToken).ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        await room.WaitAsync(folder.Lacked, cancellationToken).ConfigureAwait(false);
-                    }
-                }
+                        if (!isOpen)
+                        {
+                            folder.Open(batch);
+                            isOpen = true;
+                        }
+
+                        folder.Fold(table, batch);
+                    },
+                    cancellationToken).ConfigureAwait(false);
             }
         }
         finally
         {
-            lane.Table.Step = null;
+            lane.Folder = null;
             folder.Release();
         }
     }
 
     /// <summary>What a lane folds its batches with: the measures of a batch widened to 128 bits, and the bytes of an element of the path.</summary>
-    private sealed class Folder(PrefixQuery query)
+    private sealed class Folder(PrefixQuery query) : IPrefixFolder
     {
         private ScratchBlock<Int128> _values;
 
@@ -858,9 +813,6 @@ internal sealed class PrefixQuery : ResultQuery
         // The row of the batch to read next.
         private int _next;
 
-        /// <summary>The bytes the table lacked the room to grow by, when it told no (<see cref="Fold"/>).</summary>
-        internal long Lacked { get; private set; }
-
         /// <summary>Begins <paramref name="batch"/>, whose rows <see cref="Fold"/> then folds.</summary>
         internal void Open(RecordBatch batch)
         {
@@ -886,11 +838,11 @@ internal sealed class PrefixQuery : ResultQuery
         }
 
         /// <summary>
-        /// Folds each row the batch begun selects into every prefix of its lists; false, <see cref="Lacked"/> told, once
-        /// <paramref name="table"/> has no room to grow. Called again it goes on where it was: with the room, or in another
-        /// table once this one is left (<see cref="Leave"/>).
+        /// Folds each row the batch begun selects into every prefix of its lists. When <paramref name="table"/> is refused the
+        /// memory to grow, called again it goes on where it was: with the room, or in another table once this one is left
+        /// (<see cref="Leave"/>).
         /// </summary>
-        internal bool Fold(PrefixTable table, RecordBatch batch, PrefixRoom room)
+        internal void Fold(PrefixTable table, RecordBatch batch)
         {
             CanonicalArena arena = batch.Arena;
             int rows = batch.RowCount;
@@ -907,31 +859,32 @@ internal sealed class PrefixQuery : ResultQuery
                     continue;
                 }
 
-                if ((_ahead == AheadRows || _elements >= AheadElements) && !FoldAhead(table, room))
+                if (_ahead == AheadRows || _elements >= AheadElements)
                 {
-                    return false;
+                    FoldAhead(table);
                 }
 
                 ReadAhead(r, first.Range(r), lists.Length > 1 ? second.Range(r) : default, lists.Length > 2 ? third.Range(r) : default, in first, in second, in third, lists.Length);
             }
 
-            if (!FoldAhead(table, room))
-            {
-                return false;
-            }
-
+            FoldAhead(table);
             _stack!.CloseTo(table, 0);
-            return true;
         }
 
         /// <summary>
-        /// Leaves <paramref name="table"/>, about to be written and emptied: the open path closed into it, and the rows read
+        /// Leaves <paramref name="table"/>, about to be laid out and emptied: the open path closed into it, and the rows read
         /// ahead read again, their elements known by its numbers.
         /// </summary>
-        internal void Leave(PrefixTable table)
+        public void Leave(PrefixTable table)
         {
-            _stack!.CloseTo(table, 0);
-            _stack.Push(0);
+            if (_stack is not { Levels: > 0 } stack)
+            {
+                // Between two batches, it keeps nothing.
+                return;
+            }
+
+            stack.CloseTo(table, 0);
+            stack.Push(0);
             _next = _ahead > 0 ? _rows[0].Row : _next;
             _ahead = 0;
             _elements = 0;
@@ -1034,14 +987,14 @@ internal sealed class PrefixQuery : ResultQuery
         }
 
         /// <summary>
-        /// Whether <paramref name="table"/> has the room for what the rows read ahead may add to it, or for what they do: looked
+        /// Makes the room in <paramref name="table"/> for what the rows read ahead may add to it, or for what they do: looked
         /// for once there is not for as many nodes as they have elements, most of which it may hold.
         /// </summary>
-        private bool HasRoom(PrefixTable table, PrefixRoom room)
+        private void Reserve(PrefixTable table)
         {
-            if (room.For(table.GrowthFor(_elements, _newElements, _newElements == 0 ? 0 : _new[_newElements - 1].End)))
+            if (table.HasRoom(_elements, _newElements, _newElements == 0 ? 0 : _new[_newElements - 1].End))
             {
-                return true;
+                return;
             }
 
             int lacking = 0;
@@ -1059,22 +1012,18 @@ internal sealed class PrefixQuery : ResultQuery
                 start = end;
             }
 
-            Lacked = table.GrowthFor(table.NotHeld(_hashes.AsSpan(0, _elements)), lacking, bytes);
-            return room.For(Lacked);
+            table.Reserve(table.NotHeld(_hashes.AsSpan(0, _elements)), lacking, bytes);
         }
 
-        /// <summary>Folds the rows read ahead, in their order, each through every prefix of its lists; false, none folded, when the table has no room for them.</summary>
-        private bool FoldAhead(PrefixTable table, PrefixRoom room)
+        /// <summary>Folds the rows read ahead, in their order, each through every prefix of its lists; none when the table is refused the room for them.</summary>
+        private void FoldAhead(PrefixTable table)
         {
             if (_ahead == 0)
             {
-                return true;
+                return;
             }
 
-            if (!HasRoom(table, room))
-            {
-                return false;
-            }
+            Reserve(table);
 
             PathStack stack = _stack!;
             int width = query._measures.Length;
@@ -1113,8 +1062,6 @@ internal sealed class PrefixQuery : ResultQuery
             _ahead = 0;
             _elements = 0;
             _newElements = 0;
-            room.Taken();
-            return true;
         }
 
         /// <summary>An element composed: where its bytes end, the slot it is met at, and its number once the table gave it one.</summary>
@@ -1162,13 +1109,13 @@ internal sealed class PrefixQuery : ResultQuery
 
     /// <summary>
     /// The nodes from <paramref name="start"/> on that the filter on groups keeps, the root, the empty prefix, first, in the
-    /// order the table made them, into <paramref name="kept"/>: their number. The filter is judged a window of nodes at a time,
-    /// over a batch of the aggregates it reads.
+    /// order the table made them, in a block of <paramref name="account"/>, and their number. The filter is judged a window of
+    /// nodes at a time, over a batch of the aggregates it reads.
     /// </summary>
-    private int Keep(PrefixTable table, int start, QueryMemory memory, MemoryAccount account, ref Block<int> kept, CancellationToken cancellationToken)
+    private (Block<int> Kept, int Count) Keep(PrefixTable table, int start, MemoryAccount account, CancellationToken cancellationToken)
     {
         int groups = table.Count;
-        kept = Blocks.RentOn<int>(memory, groups - start);
+        Block<int> kept = Blocks.Rent<int>(account, groups - start);
         if (_filter is null)
         {
             for (int g = start; g < groups; g++)
@@ -1176,7 +1123,7 @@ internal sealed class PrefixQuery : ResultQuery
                 kept[g - start] = g;
             }
 
-            return groups - start;
+            return (kept, groups - start);
         }
 
         VortexField[] fields = new VortexField[_filterFields.Length];
@@ -1189,6 +1136,7 @@ internal sealed class PrefixQuery : ResultQuery
         CanonicalArena arena = new CanonicalArena(GroupBatches.ResultNodes(fields.Length), account);
         FilterEvaluator evaluator = new FilterEvaluator(_filter);
         ScratchBlock<byte> states = default;
+        bool isDone = false;
         try
         {
             Scratch.Grow(ref states, Math.Min(BatchGroups, groups - start));
@@ -1219,10 +1167,16 @@ internal sealed class PrefixQuery : ResultQuery
                 }
             }
 
-            return count;
+            isDone = true;
+            return (kept, count);
         }
         finally
         {
+            if (!isDone)
+            {
+                Blocks.Return(account, kept);
+            }
+
             Scratch.Return(ref states);
             store.Release();
             arena.Reset();
@@ -1235,7 +1189,7 @@ internal sealed class PrefixQuery : ResultQuery
     /// first <paramref name="keep"/> alone are wanted, and alone in their place after it.
     /// </summary>
     internal static void Order(
-        PrefixTable table, Span<int> nodes, QueryMemory memory, PrefixAggregate aggregate, bool descending, int lists, long keep, CancellationToken cancellationToken)
+        PrefixTable table, Span<int> nodes, MemoryAccount account, PrefixAggregate aggregate, bool descending, int lists, long keep, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         Block<long> values = default;
@@ -1243,8 +1197,8 @@ internal sealed class PrefixQuery : ResultQuery
         PathOrder order = new PathOrder(table, lists);
         try
         {
-            values = Blocks.RentOn<long>(memory, table.Count);
-            depths = Blocks.RentOn<int>(memory, table.Count);
+            values = Blocks.Rent<long>(account, table.Count);
+            depths = Blocks.Rent<int>(account, table.Count);
 
             // Each node's depth, a parent made before its children in every table, merged ones too.
             depths[0] = 0;
@@ -1264,7 +1218,7 @@ internal sealed class PrefixQuery : ResultQuery
             NodeOrder nodeOrder = new NodeOrder(table, values, depths, descending, order);
             if (keep <= nodes.Length / HeapShare)
             {
-                _ = GroupSort.TopK(nodes, nodeOrder, (int)keep, memory, cancellationToken);
+                _ = GroupSort.TopK(nodes, nodeOrder, (int)keep, account, cancellationToken);
             }
             else
             {
@@ -1274,8 +1228,8 @@ internal sealed class PrefixQuery : ResultQuery
         finally
         {
             order.Release();
-            Blocks.Return(memory, depths);
-            Blocks.Return(memory, values);
+            Blocks.Return(account, depths);
+            Blocks.Return(account, values);
         }
     }
 

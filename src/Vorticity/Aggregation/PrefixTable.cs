@@ -48,9 +48,9 @@ namespace Vorticity.Aggregating;
 /// all of them first (<see cref="Fetch"/>), and for those of the elements it numbers (<see cref="FetchElements"/>).
 /// </para>
 /// <para>
-/// Every array is a block of the pool under the question's memory, grown by doubling, given back by <see cref="Release"/>. A
-/// question's table is refused none: before the rows that may grow it, its caller asks for what they take
-/// (<see cref="GrowthFor"/>), and writes the table to the scratch when there is no room (<see cref="PrefixRuns"/>).
+/// Every array is a block of the pool counted in the table's account, grown by doubling, given back by <see cref="Release"/>.
+/// Before the rows that may grow it, its caller has it make room for what they take (<see cref="Reserve"/>): refused there, the
+/// table is as it was, and its lane waits for the room, or has it laid out in pages (<see cref="PrefixLane"/>).
 /// </para>
 /// </remarks>
 internal sealed class PrefixTable
@@ -67,8 +67,7 @@ internal sealed class PrefixTable
     /// <summary>The odd number a path's hash is multiplied by to place its node once a table spreads, and an element's always, drawn once a process.</summary>
     private static readonly ulong Odd = ((ulong)Random.Shared.NextInt64() << 1) | 1;
 
-    private readonly QueryMemory? _memory;
-    private readonly MemoryAccount? _account;
+    private readonly MemoryAccount _account;
     private readonly int _measures;
     private readonly int _mostNodes;
     private int _count;
@@ -94,29 +93,16 @@ internal sealed class PrefixTable
     private Block<byte> _bytes;
     private int _used;
 
-    /// <summary>An empty table of <paramref name="measures"/> measures, the root alone, its blocks under <paramref name="memory"/>.</summary>
-    internal PrefixTable(int measures, QueryMemory? memory)
-        : this(measures, memory, null)
-    {
-    }
-
     /// <summary>
-    /// An empty table of <paramref name="measures"/> measures, its blocks counted in <paramref name="account"/>, a writer's,
+    /// An empty table of <paramref name="measures"/> measures, the root alone, its blocks counted in <paramref name="account"/>,
     /// that refuses to grow past <paramref name="mostNodes"/> nodes as it does past <see cref="MostNodes"/>: what a test of
     /// that refusal sets lower.
     /// </summary>
     internal PrefixTable(int measures, MemoryAccount account, int mostNodes = MostNodes)
-        : this(measures, null, account)
     {
-        _mostNodes = mostNodes;
-    }
-
-    private PrefixTable(int measures, QueryMemory? memory, MemoryAccount? account)
-    {
-        _memory = memory;
         _account = account;
         _measures = measures;
-        _mostNodes = MostNodes;
+        _mostNodes = mostNodes;
         Start();
     }
 
@@ -161,67 +147,37 @@ internal sealed class PrefixTable
         EndingSums(0).Clear();
     }
 
-    /// <summary>The table empty, in its first blocks: those it grew into given back.</summary>
-    internal void Restart()
-    {
-        Release();
-        Start();
-    }
-
-    /// <summary>What a question's table draws its blocks on first, while it grows: what the step holds ahead for them.</summary>
-    internal MemoryStep? Step { get; set; }
-
-    /// <summary>The bytes of the blocks of an empty table of <paramref name="measures"/> measures.</summary>
-    internal static long FirstBytes(int measures) =>
-        NodeBytes(FirstNodes, measures) + ElementBytesOf(FirstElements) + Blocks.BytesFor<byte>(32 * FirstElements);
-
-    private static long NodeBytes(int nodes, int measures) =>
-        Blocks.BytesFor<Node>(nodes) + (2 * Blocks.BytesFor<Int128>(Math.Max(1, nodes * measures))) + Blocks.BytesFor<uint>(2 * nodes);
-
-    private static long ElementBytesOf(int elements) => Blocks.BytesFor<ElementRecord>(elements) + Blocks.BytesFor<uint>(2 * elements);
-
     /// <summary>The bytes of the table's blocks.</summary>
-    internal long Held => NodeBytes(_room, _measures) + ElementBytesOf(_elementRoom) + _bytes.Length;
+    internal long Held =>
+        Blocks.BytesFor<Node>(_room) + (2 * Blocks.BytesFor<Int128>(Math.Max(1, _room * _measures))) + Blocks.BytesFor<uint>(2 * _room)
+        + Blocks.BytesFor<ElementRecord>(_elementRoom) + Blocks.BytesFor<uint>(2 * _elementRoom) + _bytes.Length;
+
+    /// <summary>Whether it takes <paramref name="nodes"/> nodes more, and <paramref name="elements"/> elements of <paramref name="bytes"/> bytes, without growing.</summary>
+    internal bool HasRoom(int nodes, int elements, long bytes) =>
+        (long)_count + nodes <= _room && (long)_elementCount + elements <= _elementRoom && _used + bytes <= _bytes.Length;
 
     /// <summary>
-    /// The bytes of the blocks the table rents to take <paramref name="nodes"/> nodes more, and <paramref name="elements"/>
-    /// elements of <paramref name="bytes"/> bytes: every one along the way, those they replace given back since; 0 while its
-    /// blocks have the room, <see cref="long.MaxValue"/> past what a table holds.
+    /// Makes the room for as many (<see cref="HasRoom"/>): refused it, the table holds what it held, and takes them once it is
+    /// asked again.
     /// </summary>
-    internal long GrowthFor(int nodes, int elements, long bytes)
+    /// <exception cref="VortexMemoryException">The account refuses a block.</exception>
+    /// <exception cref="VortexUnsupportedException">A table never holds as many.</exception>
+    internal void Reserve(int nodes, int elements, long bytes)
     {
-        long growth = 0;
-        for (int room = _room; _count + (long)nodes > room; growth += NodeBytes(room, _measures))
+        while ((long)_count + nodes > _room)
         {
-            if (room >= _mostNodes || 2L * room * _measures > Array.MaxLength)
-            {
-                return long.MaxValue;
-            }
-
-            room *= 2;
+            GrowNodes();
         }
 
-        for (int room = _elementRoom; _elementCount + (long)elements > room; growth += ElementBytesOf(room))
+        while ((long)_elementCount + elements > _elementRoom)
         {
-            if (room >= MostNodes)
-            {
-                return long.MaxValue;
-            }
-
-            room *= 2;
+            GrowElements();
         }
 
-        if (_used + bytes > Array.MaxLength)
+        if (_used + bytes > _bytes.Length)
         {
-            return long.MaxValue;
+            _bytes = Grown(_bytes, BytesAfter(_bytes.Length, _used, (int)Math.Min(bytes, Array.MaxLength)), _used);
         }
-
-        for (long length = _bytes.Length; _used + bytes > length; growth += length)
-        {
-            length = Math.Min(Array.MaxLength, 2 * length);
-        }
-
-        return growth;
     }
 
     /// <summary>Whether a node has the path hash <paramref name="hash"/>.</summary>
@@ -544,14 +500,14 @@ internal sealed class PrefixTable
     /// after: the arrays it found its nodes and its elements by hold where each is here.
     /// </summary>
     /// <param name="other">The table folded in.</param>
-    /// <param name="room">What the table asks before it grows; null for one that grows as it must.</param>
-    /// <returns>The nodes folded, the first of the other's: all of them unless the room lacked.</returns>
-    internal int Merge(PrefixTable other, PrefixRoom? room = null)
+    /// <param name="folded">The first of its nodes that are folded already: all of them once it is done. Refused memory in between, it goes on from there.</param>
+    /// <exception cref="VortexMemoryException">The account refuses a block.</exception>
+    internal void Merge(PrefixTable other, ref int folded)
     {
         Span<int> into = MemoryMarshal.Cast<uint, int>(other._slots.AsSpan(0, other._count));
         Span<int> numbers = MemoryMarshal.Cast<uint, int>(other._elementSlots.AsSpan(0, other._elementCount));
         Span<ulong> hashes = stackalloc ulong[MergedNodes];
-        for (int start = 0; start < other._elementCount; start += MergedNodes)
+        for (int start = 0; folded == 0 && start < other._elementCount; start += MergedNodes)
         {
             int end = Math.Min(start + MergedNodes, other._elementCount);
             long bytes = 0;
@@ -561,24 +517,26 @@ internal sealed class PrefixTable
                 bytes += other._elements[element].Length;
             }
 
-            ReadOnlySpan<ulong> asked = hashes[..(end - start)];
-            FetchElements(asked);
-            if (room?.For(GrowthFor(0, asked.Length, bytes)) == false && !room.For(GrowthForElements(other, start, end)))
+            FetchElements(hashes[..(end - start)]);
+            if (!HasRoom(0, end - start, bytes))
             {
-                return 0;
+                ReserveElements(other, start, end);
             }
 
             for (int element = start; element < end; element++)
             {
                 numbers[element] = Number(hashes[element - start], other.ElementBytes(element));
             }
-
-            room?.Taken();
         }
 
-        into[0] = 0;
-        Add(0, other, 0);
-        for (int start = 1; start < other._count; start += MergedNodes)
+        if (folded == 0)
+        {
+            into[0] = 0;
+            Add(0, other, 0);
+            folded = 1;
+        }
+
+        for (int start = folded; start < other._count; start = folded)
         {
             int end = Math.Min(start + MergedNodes, other._count);
             for (int node = start; node < end; node++)
@@ -588,9 +546,9 @@ internal sealed class PrefixTable
 
             ReadOnlySpan<ulong> asked = hashes[..(end - start)];
             Fetch(asked);
-            if (room?.For(GrowthFor(asked.Length, 0, 0)) == false && !room.For(GrowthFor(NotHeld(asked), 0, 0)))
+            if (!HasRoom(asked.Length, 0, 0))
             {
-                return start;
+                Reserve(NotHeld(asked), 0, 0);
             }
 
             for (int node = start; node < end; node++)
@@ -601,14 +559,12 @@ internal sealed class PrefixTable
                 Add(here, other, node);
             }
 
-            room?.Taken();
+            folded = end;
         }
-
-        return other._count;
     }
 
-    /// <summary>What elements [<paramref name="start"/>, <paramref name="end"/>) of <paramref name="other"/> grow the table by, those it holds left out.</summary>
-    private long GrowthForElements(PrefixTable other, int start, int end)
+    /// <summary>Makes the room for elements [<paramref name="start"/>, <paramref name="end"/>) of <paramref name="other"/>, those it holds left out.</summary>
+    private void ReserveElements(PrefixTable other, int start, int end)
     {
         int lacking = 0;
         long bytes = 0;
@@ -621,7 +577,7 @@ internal sealed class PrefixTable
             }
         }
 
-        return GrowthFor(0, lacking, bytes);
+        Reserve(0, lacking, bytes);
     }
 
     /// <summary>How many of <paramref name="hashes"/> are the path hash of no node.</summary>
@@ -697,18 +653,26 @@ internal sealed class PrefixTable
     internal static int RecordBytes(int measures) => (2 * sizeof(int)) + (2 * sizeof(long)) + (2 * measures * 16);
 
     /// <summary>
-    /// Writes the nodes to <paramref name="buffer"/> from <paramref name="node"/>, of <paramref name="depth"/>, until its page
-    /// is full: a parent before its children, siblings in order, once linked (<see cref="Link"/>).
+    /// Writes the nodes from <paramref name="node"/> on in the order of their paths, each a record (<see cref="Record"/>), as
+    /// many as <paramref name="room"/> bytes hold, one at least; how many. The next is at <paramref name="node"/> then,
+    /// <paramref name="depth"/> elements below the root, or -1 past the last.
     /// </summary>
-    /// <returns>The node to go on from, of <paramref name="depth"/> then; -1 past the last.</returns>
-    internal int Write(int node, ref int depth, SpillBuffer buffer)
+    internal int Write(ref int node, ref int depth, SpillBuffer buffer, int room)
     {
         ReadOnlySpan<uint> children = _slots.AsSpan(0, _count);
         ReadOnlySpan<uint> next = _slots.AsSpan(_count, _count);
-        while (node >= 0 && !buffer.Full)
+        int records = 0;
+        while (node >= 0)
         {
             ref readonly Node held = ref _nodes[node];
-            Record(buffer, depth, held.Rows, held.EndingRows, Sums(node), EndingSums(node), node == 0 ? default : ElementBytes(held.Element));
+            ReadOnlySpan<byte> element = node == 0 ? default : ElementBytes(held.Element);
+            if (records > 0 && buffer.Length + RecordBytes(_measures) + (long)element.Length > room)
+            {
+                break;
+            }
+
+            Record(buffer, depth, held.Rows, held.EndingRows, Sums(node), EndingSums(node), element);
+            records++;
             if (children[node] != None)
             {
                 node = (int)children[node];
@@ -725,7 +689,7 @@ internal sealed class PrefixTable
             node = node == 0 ? -1 : (int)next[node];
         }
 
-        return node;
+        return records;
     }
 
     /// <summary>A node's record: its depth, its element's length, its rows and sums, then the element's bytes.</summary>
@@ -785,24 +749,11 @@ internal sealed class PrefixTable
     /// <summary>The nodes of another table asked for at a time, their hashes on the stack.</summary>
     private const int MergedNodes = 256;
 
-    /// <summary>A block under the question's memory, or counted in the writer's account.</summary>
     private Block<T> Rent<T>(int length)
-        where T : unmanaged =>
-        _account is { } account ? Blocks.Rent<T>(account, length) : Blocks.RentOn<T>(_memory, Step, length);
+        where T : unmanaged => Blocks.Rent<T>(_account, length);
 
-    /// <summary>A block <see cref="Rent{T}"/> handed out, given back where it was counted.</summary>
     private void Give<T>(Block<T> block)
-        where T : unmanaged
-    {
-        if (_account is { } account)
-        {
-            Blocks.Return(account, block);
-        }
-        else
-        {
-            Blocks.Return(_memory, block);
-        }
-    }
+        where T : unmanaged => Blocks.Return(_account, block);
 
     private void Add(int here, PrefixTable other, int node)
     {
