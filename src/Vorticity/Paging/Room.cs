@@ -84,6 +84,9 @@ internal sealed class Room : MemoryHolder, IDisposable
         return more <= 0 ? new ValueTask<bool>(true) : WaitAsync(more, cancellationToken);
     }
 
+    /// <summary>The next attempt is another one, smaller than the one refused: it waits for nothing the last one lacked.</summary>
+    internal void Smaller() => Atomic.Write(ref _need, 0);
+
     /// <summary>The attempt that was just refused cannot be cut: the failure that says so.</summary>
     internal VortexMemoryException TooMuch() => Work.TooMuch("block that nothing cuts", Atomic.Read(in _need));
 

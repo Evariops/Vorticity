@@ -1,0 +1,2450 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Numerics;
+using System.Runtime.Intrinsics.X86;
+using System.Threading;
+using System.Threading.Tasks;
+using Vorticity.Arrays;
+using Vorticity.Buffers;
+using Vorticity.Compute;
+using Vorticity.Execution;
+using Vorticity.Expressions;
+using Vorticity.Layouts;
+using Vorticity.Scanning;
+using Vorticity.Types;
+using Vorticity.Paging;
+
+namespace Vorticity.Aggregating;
+/// <summary>
+/// The groups one lane folds its rows into, or one packet's as they are merged: their keys, numbered, and a state of each
+/// aggregate a group. The state of its lane's workspace, which the engine has laid out in pages when memory is short.
+/// </summary>
+/// <remarks>
+/// <para>
+/// A batch is folded in as many steps as it takes. A step first numbers the groups of the rows and makes room for the state
+/// of each, which done twice changes nothing; then folds the aggregates whose states grow with the values they meet, each
+/// over the whole batch; then the others, whose states have their room and cannot be refused any. A step that finds no room
+/// ends there, and the next one begins where it stopped, on the same table or on an empty one: what was folded is not again.
+/// </para>
+/// <para>
+/// Laid out, the table goes to <see cref="Packets"/>, and starts again from an empty one. A group may then be in several
+/// tables, each with a part of its rows; they meet as their packet is merged.
+/// </para>
+/// </remarks>
+internal sealed class AggregationPartition : ISpillable, IDisposable
+{
+    private readonly ColumnShape[] _columns;
+    private readonly int[] _inputs;
+    private readonly int _keyCount;
+    private readonly int[] _nodes;
+
+    // The column each aggregate takes its points in the order of, or -1; null when none does.
+    private readonly int[]? _orders;
+
+    /// <summary>The piece of the source the partition reads now, the range its lane took (<see cref="BatchInput.Piece"/>).</summary>
+    internal int Piece { get; set; }
+
+    // The column of distinct sketches of each distinct count's column a batch of states may hold, named at the first.
+    private byte[]?[]? _distinctColumns;
+
+    // The names of each measure's columns in a batch of states, made at the first batch.
+    private StateNames?[]? _stateNames;
+
+    // The filter of each aggregate, or -1, and the selection of each filter over the batch.
+    private readonly int[] _filterOf;
+    private readonly FilterMasks? _masks;
+    private readonly GroupRanges _ranges = new GroupRanges();
+
+    // The group of each row of a batch, rented from the pool and given back with the partition's groups
+    // (Release): a lane's of 512 KB, made anew by every lane of every query, were 89 % of what a count and
+    // a sum by 10³ keys allocated at fourteen lanes, 7.3 of 8.2 MB a query. The lane's admission counts it
+    // (a batch's scratch).
+    private ScratchBlock<int> _rowGroups;
+    private long _batch;
+
+    // The rows the slots fold together before the next window (AggregationPlan.FoldWindow).
+    private readonly int _window;
+
+    /// <summary>
+    /// The bytes of records past which the slots fold a batch a window at a time: 1 MiB, the private
+    /// second level of cache of a current core. Under it the
+    /// records of every group stay in cache from one slot to the next anyway: in one process, windows
+    /// cost a count and a float mean on ten thousand groups 3 %, records of 640 KiB, and won nothing
+    /// before a hundred thousand.
+    /// </summary>
+    private const long WindowedBytes = 1024 * 1024;
+
+    /// <summary>
+    /// The bytes of records past which a window's records are asked of the caches before its rows are folded
+    /// (<see cref="GroupRecords.Fetch"/>), those of more than <see cref="FoldedWords"/> words: 4 MiB, past the private cache of
+    /// current cores. A float mean by a million values, 32 bytes a group, took 211 ms on one lane and 126 so.
+    /// </summary>
+    private const long FetchedBytes = 4L * 1024 * 1024;
+
+    /// <summary>The words of a record whose fold, a load and a store or two, already leaves the core many rows' misses in flight.</summary>
+    private const int FoldedWords = 2;
+
+    /// <summary>
+    /// The bytes of records past which a state of more than 16 bytes no longer carries the count in its
+    /// pass: the count then folds first, alone, and the heavy pass finds its records in cache. Carried,
+    /// the heavy pass reaches each record first, a miss to memory at the head of a long chain, and holds
+    /// few rows in flight. Measured on 2e7 rows at one lane: a count and a float's mean ×0.78
+    /// at 10⁶ groups (records of 40 MB) and ×0.84 at 10⁷, a count and its deviation ×0.68 at 10⁶; but
+    /// ×1.07 to ×1.09 to 10⁵ (4 to 7 MB of records), which a large last level of cache holds.
+    /// </summary>
+    private const long CarriedBytes = 16L * 1024 * 1024;
+
+    // The source's row the current batch starts at, which a chosen row keeps.
+    private long _startRow;
+
+    // What the partition makes its slots from: made again empty once it wrote them to a spill.
+    private readonly AggregationPlan _plan;
+    private readonly AggregateSlot?[] _settledSlots;
+    private readonly ScanSource? _source;
+
+    // The component of a composite key that streams, its own index, the component group of each
+    // group and of each row of the batch: what tells a group a later row may still join from one
+    // no row to come can.
+    private int _streaming = -1;
+    private GroupKeys? _componentKeys;
+    private readonly GroupRanges _componentRanges = new GroupRanges();
+    private ScratchBlock<int> _componentOf;
+    private ScratchBlock<int> _componentRows;
+
+    // What following the partition of the next range maps its groups and its component's values with.
+    private ScratchBlock<int> _followMap;
+    private ScratchBlock<int> _followComponents;
+
+    // The rows the partition folded, and whether its groups had seen SettledRows each at the batch folded.
+    private long _rowsFolded;
+    private bool _settled = true;
+    // The memory of the state, and what its tables take of it; none for a partition outside a query's memory.
+    private readonly Workspace? _space;
+    private readonly TableArrays? _arrays;
+    private bool _begun;
+    private bool _disposed;
+
+    // The batch a step left unfinished: its rows and its selection as they were readied, the aggregates folded whole, and
+    // whether the batch is folded and only what follows is left.
+    private bool _readied;
+    private int _readiedRows;
+    private Selected _selected;
+    private bool[] _done = [];
+    private bool _foldedWhole;
+    private RecordBatch? _settledBatch;
+
+    // The groups whose component is known (Components).
+    private int _componentsKnown;
+
+    // How the table goes to pages, where, and whether it did.
+    private PacketWriter? _writer;
+    private Packets? _aside;
+    private bool _isLaidOut;
+    private int _depth;
+    private bool _counts;
+    private bool _chunked;
+
+    // The groups its reader has left to take: those alone go to pages then, in that order.
+    private bool _isRead;
+    private Block<int> _rest;
+    private int _restFrom;
+    private int _restTo;
+
+    // The page being absorbed, up to where, and a chunk that lay over several.
+    private Block _page;
+    private int _pageAt;
+    private int _pageUsed;
+    private Block _chunk;
+
+    // The states of the chunk being absorbed, read whole or not, and the group here of each of its groups.
+    private AggregateSlot[]? _chunkSlots;
+    private GroupRecords? _chunkRecords;
+    private bool _chunkRead;
+    private ScratchBlock<int> _chunkGroups;
+
+    // A group of no row: what a group's later chunks write for the aggregates that went whole with its first.
+    private AggregateSlot[]? _none;
+    private GroupRecords? _noRecords;
+
+    /// <summary>
+    /// A partition of <paramref name="plan"/>'s groups: under <paramref name="work"/>, its state a workspace of that work's.
+    /// With <paramref name="streaming"/>, the component of the key whose values close as the rows pass them.
+    /// </summary>
+    internal AggregationPartition(
+        AggregationPlan plan, AggregateSlot?[] settled, ColumnShape[] columns, int[] inputs, bool sorted, int streaming = -1, ScanSource? source = null, KeyFacts? facts = null,
+        GroupKeys? keys = null, Work? work = null)
+    {
+        Work = work;
+        _space = work?.Open(this);
+        _arrays = _space is null ? null : new TableArrays(_space);
+        _plan = plan;
+        _settledSlots = settled;
+        _source = source;
+        _columns = columns;
+        _inputs = inputs;
+        _orders = plan.TakesOrders ? AggregationEngine.OrderOf(plan, columns) : null;
+        _keyCount = plan.Keys.Length;
+        _nodes = new int[columns.Length];
+        _filterOf = plan.Filters.FilterOf;
+        _masks = plan.Filters.Filters.Length > 0 ? new FilterMasks(plan.Filters) : null;
+        _gathers = _masks is null && plan.Chosen.Length == 0 && !plan.Ordered;
+        _window = plan.FoldWindow is int window and > 0 ? window : int.MaxValue;
+        Slots = NewSlots(plan, settled, source, out GroupRecords? records, _arrays);
+        Records = records;
+        _done = new bool[Slots.Length];
+        if (plan.Grouped && keys is null && streaming >= 0 && Few(facts))
+        {
+            foreach (AggregateSlot slot in Slots)
+            {
+                slot.FewGroups();
+            }
+        }
+
+        Keys = keys ?? (plan.Grouped ? plan.CreateKeys(sorted, facts, _arrays) : null);
+        if (streaming >= 0 && _keyCount > 1)
+        {
+            _streaming = streaming;
+            _componentKeys = AggregationPlan.Single(plan.Keys[streaming], sorted: true);
+        }
+    }
+
+    /// <summary>What a batch readied for a fold is read through.</summary>
+    private enum Selected
+    {
+        /// <summary>The rows the batch selects.</summary>
+        AsTheBatch,
+
+        /// <summary>Fewer: those of <see cref="_narrowed"/>.</summary>
+        Narrowed,
+
+        /// <summary>Every row: those selected were gathered.</summary>
+        All,
+    }
+
+    internal AggregationPlan Plan => _plan;
+
+    /// <summary>The work whose memory it takes; null outside a query's memory.</summary>
+    internal Work? Work { get; }
+
+    internal AggregateSlot[] Slots { get; private set; }
+
+    /// <summary>The records the states of a fixed size lie in, a group's side by side; null when no aggregate has one.</summary>
+    internal GroupRecords? Records { get; private set; }
+
+    internal GroupKeys? Keys { get; private set; }
+
+    /// <summary>The lanes of the pass, this one among them.</summary>
+    internal int Lanes { get; init; } = 1;
+
+    /// <summary>Where the lanes of a pass lay their groups out, all in the same packets; null for a table that is not a lane's.</summary>
+    internal Packets? Shared { get; set; }
+
+    /// <summary>The groups it holds.</summary>
+    internal int GroupCount => Keys?.MetGroups ?? 1;
+
+    /// <summary>Whether part of its groups went to pages.</summary>
+    internal bool HasAside => _isLaidOut;
+
+    /// <summary>The rows it folded.</summary>
+    internal long RowsFolded => _rowsFolded;
+
+    /// <summary>The blocks its tables took one after the other as they grew, their bytes, and those they copied.</summary>
+    internal (long Arrays, long Bytes, long Copied) Growth => _arrays is { } arrays ? (arrays.Handed, arrays.HandedBytes, arrays.CopiedBytes) : default;
+
+    /// <summary>The bytes its keys and its states hold.</summary>
+    internal long Footprint => (Keys?.Footprint ?? 0) + (_componentKeys?.Footprint ?? 0) + AggregateSlot.FootprintOf(Slots);
+
+    /// <summary>The bytes of its state, as the engine counts them.</summary>
+    internal long Present => _space?.Present ?? Footprint;
+
+    /// <summary>The key blocks grouped by their runs, by their dictionary's codes and row by row, in every table it had.</summary>
+    internal (long ByRange, long ByCode, long Hashed) Blocks
+    {
+        get
+        {
+            (long range, long code, long hashed) = Keys?.Blocks ?? default;
+            return (range + _pastBlocks.ByRange, code + _pastBlocks.ByCode, hashed + _pastBlocks.Hashed);
+        }
+    }
+
+    private (long ByRange, long ByCode, long Hashed) _pastBlocks;
+
+    /// <summary>
+    /// Whether its state can go to pages: its keys and every aggregate have a form that goes there and comes back, and no order
+    /// keeps its best groups alone. A table of one group goes when its distinct values may be many.
+    /// </summary>
+    internal bool CanLayOut
+    {
+        get
+        {
+            if (Top is not null || _counts || _chunked || _componentKeys is not null || Keys is { Spills: false } || (Keys is null && !CountsPairs))
+            {
+                return false;
+            }
+
+            for (int i = 0; i < Slots.Length; i++)
+            {
+                if (_inputs[i] != Settled && !Slots[i].SpillsStates)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+    }
+
+    /// <summary>Whether an aggregate counts distinct values, which grow without a new group.</summary>
+    internal bool CountsPairs => Array.Exists(Slots, static slot => slot.CountsPairs);
+
+    /// <summary>Folds <paramref name="batch"/>, in as many steps as it takes.</summary>
+    internal async ValueTask ProcessAsync(RecordBatch batch, CancellationToken cancellationToken)
+    {
+        if (_space is null)
+        {
+            Process(batch);
+            return;
+        }
+
+        while (true)
+        {
+            using Step step = await _space.StepAsync(cancellationToken);
+            if (TryProcess(batch))
+            {
+                return;
+            }
+        }
+    }
+
+    /// <summary>
+    /// The rows of a range are folded, those that began at <paramref name="started"/>: the blocks the zones settled past its
+    /// last batch folded too, and the groups an order leaves out dropped.
+    /// </summary>
+    internal async ValueTask EndRangeAsync(long started, CancellationToken cancellationToken)
+    {
+        while (_space is not null)
+        {
+            using Step step = await _space.StepAsync(cancellationToken);
+            if (TryFinish())
+            {
+                break;
+            }
+        }
+
+        if (_space is null)
+        {
+            Finish();
+        }
+
+        ActiveTicks += Stopwatch.GetTimestamp() - started;
+        Ranges++;
+        GroupsAtEnd = Keys?.MetGroups ?? 1;
+    }
+
+    /// <summary>
+    /// Absorbs the groups of packet <paramref name="packet"/>, a chunk after the other: a group met before takes the states of
+    /// the one absorbed.
+    /// </summary>
+    internal async ValueTask AbsorbAsync(Packets of, int packet, CancellationToken cancellationToken)
+    {
+        (Spool? pages, IReadOnlyList<Spool> large) = of.Of(packet);
+        while (pages is not null && await AbsorbNextAsync(pages, one: false, cancellationToken).ConfigureAwait(false))
+        {
+        }
+
+        foreach (Spool spool in large)
+        {
+            while (await AbsorbNextAsync(spool, one: false, cancellationToken).ConfigureAwait(false))
+            {
+            }
+        }
+    }
+
+    /// <summary>
+    /// The next chunk of <paramref name="aside"/>, which a table read laid out in order, in place of the groups held; false past
+    /// the last.
+    /// </summary>
+    internal async ValueTask<bool> NextChunkAsync(Packets aside, CancellationToken cancellationToken)
+    {
+        using (Step step = await _space!.StepAsync(cancellationToken))
+        {
+            _isRead = false;
+            _chunked = true;
+            ReturnTables();
+            Renew();
+            Array.ForEach(Slots, static slot => slot.HoldsCounts());
+        }
+
+        return aside.Of(0).Pages is { } pages && await AbsorbNextAsync(pages, one: true, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Lays out what is left of the table: no row and no group is to come.</summary>
+    internal ValueTask EmptyAsync(CancellationToken cancellationToken) => _space!.EmptyAsync(cancellationToken);
+
+    /// <summary>
+    /// The table stays in memory, read outside any step, until <see cref="Unpin"/>: its groups alone, those of a span no row met
+    /// dropped.
+    /// </summary>
+    internal async ValueTask PinAsync(CancellationToken cancellationToken)
+    {
+        if (_space is null)
+        {
+            return;
+        }
+
+        while (true)
+        {
+            using Step step = await _space.StepAsync(cancellationToken);
+            try
+            {
+                Begin();
+                DropUnmet();
+                _space.IsPinned = true;
+                return;
+            }
+            catch (NoRoomException)
+            {
+                // Dropped at the next step.
+            }
+        }
+    }
+
+    /// <summary>
+    /// The table is read no more until it is pinned again: it may go meanwhile, the groups <paramref name="from"/> to
+    /// <paramref name="to"/> of <paramref name="groups"/>, which are left to read, and no other.
+    /// </summary>
+    internal void Unpin(Block<int> groups, int from, int to)
+    {
+        if (_space is not null)
+        {
+            (_isRead, _rest, _restFrom, _restTo) = (true, groups, from, to);
+            _space.IsPinned = false;
+        }
+    }
+
+    /// <summary>Where the groups that went to pages are, for who reads or merges them from now on; null when none went.</summary>
+    internal Packets? TakeAside()
+    {
+        Packets? aside = _isLaidOut ? _aside : null;
+        _aside = null;
+        _isLaidOut = false;
+        return aside;
+    }
+
+    /// <summary>
+    /// The distinct values are all met: their counts alone are left, which take no memory to speak of. Within a pin or a step.
+    /// </summary>
+    internal void EndCounts()
+    {
+        foreach (AggregateSlot slot in Slots)
+        {
+            if (slot.CountsPairs)
+            {
+                slot.PassDone(last: true);
+            }
+        }
+    }
+
+    /// <summary>A share of the distinct values is met whole: counted, and forgotten for the next. Between two steps of a table that stays.</summary>
+    internal void EndPass()
+    {
+        foreach (AggregateSlot slot in Slots)
+        {
+            if (slot.CountsPairs)
+            {
+                slot.PassDone(last: false);
+            }
+        }
+    }
+
+    /// <summary>
+    /// An empty table of the same groups for a packet of <paramref name="of"/>: one that outgrows the memory is cut by the bits
+    /// of the hash past those. With <paramref name="counts"/>, one that counts share after share of the values, and stays.
+    /// </summary>
+    internal AggregationPartition ForPacket(Packets of, bool counts = false)
+    {
+        AggregationPartition table = Alike();
+        table._depth = of.ByValue ? 0 : of.Depth + of.Bits;
+        table._counts = counts;
+        return table;
+    }
+
+    /// <summary>An empty table that cuts share <paramref name="share"/> of the values of <paramref name="of"/> again.</summary>
+    internal AggregationPartition ForPacket(Packets of, int share)
+    {
+        AggregationPartition table = Alike();
+        HashShare cut = of.ShareOf(share);
+        table._aside = new Packets(Work!, Packets.DeeperBits, cut.Bits, cut.Prefix, byValue: true);
+        return table;
+    }
+
+    /// <summary>What the operators read of the groups it holds, all of them, pinned or within a step.</summary>
+    internal AggregationOutcome Outcome()
+    {
+        int count = Keys?.Count ?? 1;
+        return new AggregationOutcome(_plan, Slots, Keys, AggregationEngine.OrderOfAll(count), count) { Work = Work };
+    }
+
+    /// <summary>
+    /// Takes the groups of <paramref name="other"/>, a lane's that is pinned and read no more, which is let go of. In as many
+    /// steps as it takes.
+    /// </summary>
+    internal async ValueTask MergeAsync(AggregationPartition other, CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            using Step step = await _space!.StepAsync(cancellationToken);
+            if (TryMerge(other))
+            {
+                break;
+            }
+        }
+
+        other.Dispose();
+    }
+
+    /// <summary>Gives everything back: its tables to the pool, and what it holds to the engine.</summary>
+    public void Dispose()
+    {
+        if (_space is not { } space)
+        {
+            Release();
+            return;
+        }
+
+        if (!_disposed && space.TryHold())
+        {
+            // Nobody lays it out meanwhile: its blocks serve the next query. Otherwise they go with who does.
+            _disposed = true;
+            Release();
+            space.EndHold();
+        }
+
+        _disposed = true;
+        space.Dispose();
+    }
+
+    /// <inheritdoc/>
+    bool ISpillable.ToPages(in Step step)
+    {
+        if (_disposed || _writer is not { IsUnderWay: true })
+        {
+            if (_disposed || !CanLayOut || IsEmpty)
+            {
+                return true;
+            }
+
+            if (_isRead && _restFrom >= _restTo)
+            {
+                // Its reader has every group: nothing of it is to come back.
+                Emptied();
+                return true;
+            }
+        }
+
+        _writer ??= new PacketWriter(this);
+        return _writer.Write(in step, _aside ??= NewAside());
+    }
+
+    /// <summary>
+    /// The groups that go to pages, when not all of them do: those left to read, in their order; or those of a span some row
+    /// met. A block of the pool, which the caller gives back.
+    /// </summary>
+    internal Block<int> ToLayOut()
+    {
+        if (_isRead)
+        {
+            Block<int> rest = Buffers.Blocks.Rent<int>(_restTo - _restFrom);
+            _rest.AsSpan(_restFrom, _restTo - _restFrom).CopyTo(rest);
+            return rest;
+        }
+
+        return Keys?.Met(out int count) is { IsDefault: false } met ? met.WithLength(count) : default;
+    }
+
+    /// <summary>The table is laid out: it starts again from an empty one, which hashes its keys.</summary>
+    internal void Emptied()
+    {
+        _isLaidOut = true;
+        (long range, long code, long hashed) = Keys?.Blocks ?? default;
+        _pastBlocks = (_pastBlocks.ByRange + range, _pastBlocks.ByCode + code, _pastBlocks.Hashed + hashed);
+        ReturnTables();
+        Renew();
+    }
+
+    /// <summary>
+    /// How many of <paramref name="groups"/>, from the first on, have fewer distinct values than <paramref name="most"/> bytes
+    /// of them: all, or those before one that goes alone.
+    /// </summary>
+    internal int FirstHeavy(ReadOnlySpan<int> groups, int most)
+    {
+        foreach (AggregateSlot slot in Slots)
+        {
+            if (!slot.CountsPairs)
+            {
+                continue;
+            }
+
+            for (int i = 0; i < groups.Length; i++)
+            {
+                if (slot.PairBytes(groups[i]) > most)
+                {
+                    groups = groups[..i];
+                }
+            }
+        }
+
+        return groups.Length;
+    }
+
+    /// <summary>Writes the keys of <paramref name="groups"/>, then their states, an aggregate after the other: what <see cref="AbsorbAsync"/> takes back.</summary>
+    internal void WriteChunk(ReadOnlySpan<int> groups, SpillBuffer buffer)
+    {
+        Keys?.WriteKeys(groups, buffer);
+        Records?.Write(groups, buffer);
+        for (int i = 0; i < Slots.Length; i++)
+        {
+            if (_inputs[i] != Settled && Slots[i].StateBytes == 0)
+            {
+                Slots[i].WriteStates(groups, buffer);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Writes one group whose distinct values go in several chunks: its key; its other states with <paramref name="states"/>,
+    /// or those of no row; and of the values of <paramref name="share"/>, <paramref name="most"/> bytes an aggregate, from
+    /// where <paramref name="cursors"/> say.
+    /// </summary>
+    /// <returns>Whether values are left, for another chunk.</returns>
+    internal bool WriteSome(int group, SpillBuffer buffer, HashShare share, bool states, int most, Span<long> cursors)
+    {
+        ReadOnlySpan<int> one = [group];
+        Keys?.WriteKeys(one, buffer);
+        if (!states && _none is null)
+        {
+            _none = NewSlots(_plan, _settledSlots, _source, out _noRecords);
+            Array.ForEach(_none, static slot => slot.EnsureGroups(1));
+            _noRecords?.EnsureGroups(1);
+        }
+
+        if (states)
+        {
+            Records?.Write(one, buffer);
+        }
+        else
+        {
+            _noRecords?.Write([0], buffer);
+        }
+
+        bool more = false;
+        for (int i = 0; i < Slots.Length; i++)
+        {
+            if (_inputs[i] == Settled || Slots[i].StateBytes != 0)
+            {
+                continue;
+            }
+
+            if (Slots[i].CountsPairs)
+            {
+                Slots[i].WriteSome(group, buffer, share, most, ref cursors[i]);
+                more |= cursors[i] >= 0;
+            }
+            else if (states)
+            {
+                Slots[i].WriteStates(one, buffer);
+            }
+            else
+            {
+                _none![i].WriteStates([0], buffer);
+            }
+        }
+
+        return more;
+    }
+
+    private bool IsEmpty => _begun ? Keys is { Count: 0 } : true;
+
+    /// <summary>What a table that never goes to pages alone knows before its first step: a table of one group makes its state then.</summary>
+    private void Begin()
+    {
+        if (_begun)
+        {
+            return;
+        }
+
+        if (Keys is null)
+        {
+            for (int i = 0; i < Slots.Length; i++)
+            {
+                if (_inputs[i] != Settled)
+                {
+                    Slots[i].Ungrouped();
+                }
+            }
+
+            foreach (AggregateSlot slot in Slots)
+            {
+                slot.EnsureGroups(1);
+            }
+        }
+
+        _begun = true;
+    }
+
+    private AggregationPartition Alike() =>
+        new AggregationPartition(_plan, _settledSlots, _columns, _inputs, sorted: false, source: _source, keys: Keys?.ForSpill(null), work: Work).Hashed();
+
+    /// <summary>Its keys in the memory of its own state, before it has any.</summary>
+    private AggregationPartition Hashed()
+    {
+        Keys = Keys?.ForSpill(_arrays);
+        return this;
+    }
+
+    private void Renew()
+    {
+        Slots = NewSlots(_plan, _settledSlots, _source, out GroupRecords? records, _arrays);
+        Records = records;
+        Keys = Keys?.ForSpill(_arrays);
+        _begun = false;
+        _twins = null;
+    }
+
+    /// <summary>
+    /// Where the table goes: the lanes' packets; for one being read, its groups in order; for one being merged, packets by the
+    /// bits of the hash past its own, or shares of the values of its groups when these weigh more than a cut of the groups
+    /// could divide.
+    /// </summary>
+    private Packets NewAside()
+    {
+        if (Shared is { } shared)
+        {
+            return shared;
+        }
+
+        if (_isRead)
+        {
+            return new Packets(Work!, bits: 0, isInOrder: true);
+        }
+
+        bool byValue = CountsPairs && (Keys is null || Present / Math.Max(1, Keys.Count) > Work!.PageBytes / 4);
+        return byValue ? new Packets(Work!, Packets.DeeperBits, byValue: true) : new Packets(Work!, Packets.DeeperBits, _depth);
+    }
+
+    private bool TryProcess(RecordBatch batch)
+    {
+        try
+        {
+            Process(batch);
+            return true;
+        }
+        catch (NoRoomException)
+        {
+            return false;
+        }
+    }
+
+    private bool TryFinish()
+    {
+        try
+        {
+            Begin();
+            Finish();
+            return true;
+        }
+        catch (NoRoomException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Absorbs the next page of <paramref name="spool"/>, or with <paramref name="one"/> its next chunk; false past the last.</summary>
+    private async ValueTask<bool> AbsorbNextAsync(Spool spool, bool one, CancellationToken cancellationToken)
+    {
+        if (_page.IsEmpty)
+        {
+            SpooledPage page = await spool.TakeAsync(_space!, cancellationToken).ConfigureAwait(false);
+            if (page.IsNone)
+            {
+                return false;
+            }
+
+            (_page, _pageUsed, _pageAt) = (page.Page, page.Used, 0);
+        }
+
+        while (!_page.IsEmpty)
+        {
+            (int length, int groups) = (0, 0);
+            using (Step step = await _space!.StepAsync(cancellationToken))
+            {
+                if (TryAbsorb(in step, one, out length, out groups) && one)
+                {
+                    return true;
+                }
+            }
+
+            if (length > 0)
+            {
+                await AbsorbLargeAsync(spool, length, groups, cancellationToken).ConfigureAwait(false);
+                if (one)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Absorbs what it can of the page, or one chunk of it; whether one was. A chunk that goes on past the page is left, its
+    /// <paramref name="length"/> and its <paramref name="groups"/> told.
+    /// </summary>
+    private bool TryAbsorb(in Step step, bool one, out int length, out int groups)
+    {
+        bool absorbed = false;
+        length = 0;
+        groups = 0;
+        try
+        {
+            Begin();
+            while (_pageAt < _pageUsed && !(one && absorbed))
+            {
+                ReadOnlySpan<byte> page = step.Span(_page)[_pageAt.._pageUsed];
+                int bytes = MemoryMarshal.Read<int>(page);
+                int count = MemoryMarshal.Read<int>(page[sizeof(int)..]);
+                if (Packets.ChunkHead + (long)bytes > page.Length)
+                {
+                    (length, groups) = (bytes, count);
+                    return absorbed;
+                }
+
+                AbsorbChunk(page.Slice(Packets.ChunkHead, bytes), count);
+                absorbed = true;
+                _pageAt += Packets.ChunkHead + bytes;
+            }
+        }
+        catch (NoRoomException)
+        {
+            return absorbed;
+        }
+
+        if (_pageAt == _pageUsed)
+        {
+            step.Return(ref _page);
+        }
+
+        return absorbed;
+    }
+
+    /// <summary>Absorbs a chunk that lies over several pages, from the one held on: brought together first.</summary>
+    private async ValueTask AbsorbLargeAsync(Spool spool, int length, int groups, CancellationToken cancellationToken)
+    {
+        while (_chunk.IsEmpty)
+        {
+            using Step step = await _space!.StepAsync(cancellationToken);
+            _ = step.TryRent(length, out _chunk);
+        }
+
+        _pageAt += Packets.ChunkHead;
+        for (int at = 0; at < length;)
+        {
+            if (_page.IsEmpty)
+            {
+                SpooledPage page = await spool.TakeAsync(_space!, cancellationToken).ConfigureAwait(false);
+                (_page, _pageUsed, _pageAt) = (page.Page, page.Used, 0);
+            }
+
+            using Step step = await _space!.StepAsync(cancellationToken);
+            int copied = Math.Min(length - at, _pageUsed - _pageAt);
+            step.Span(_page).Slice(_pageAt, copied).CopyTo(step.Span(_chunk)[at..]);
+            at += copied;
+            _pageAt += copied;
+            if (_pageAt == _pageUsed)
+            {
+                step.Return(ref _page);
+            }
+        }
+
+        while (!_chunk.IsEmpty)
+        {
+            using Step step = await _space!.StepAsync(cancellationToken);
+            try
+            {
+                Begin();
+                AbsorbChunk(step.Span(_chunk), groups);
+                step.Return(ref _chunk);
+            }
+            catch (NoRoomException)
+            {
+                // Absorbed at the next step, from where this one stopped.
+            }
+        }
+    }
+
+    /// <summary>
+    /// Merges the <paramref name="count"/> groups <paramref name="bytes"/> hold. Refused room halfway, the same chunk comes
+    /// again: its keys are met again, and the aggregates merged are not a second time.
+    /// </summary>
+    private void AbsorbChunk(ReadOnlySpan<byte> bytes, int count)
+    {
+        SpillReader reader = new SpillReader(bytes);
+        Scratch.Grow(ref _chunkGroups, count);
+        Span<int> into = _chunkGroups.AsSpan(0, count);
+        if (Keys is null)
+        {
+            into.Clear();
+        }
+        else
+        {
+            Keys.ReadKeys(ref reader, into);
+        }
+
+        EnsureGroups(Keys?.Count ?? 1);
+        if (!_chunkRead)
+        {
+            _chunkSlots ??= NewSlots(_plan, _settledSlots, _source, out _chunkRecords, _arrays);
+            AggregateSlot[] read = _chunkSlots;
+            _chunkRecords?.Read(ref reader, count);
+            for (int i = 0; i < read.Length; i++)
+            {
+                if (_inputs[i] != Settled && read[i].StateBytes == 0)
+                {
+                    read[i].Clear();
+                    if (_chunked)
+                    {
+                        read[i].HoldsCounts();
+                    }
+
+                    read[i].ReadStates(ref reader, count);
+                }
+            }
+
+            _chunkRead = true;
+        }
+
+        MergeStates(_chunkSlots!, Numbers.Upto(count), into);
+        _chunkRead = false;
+    }
+
+    private bool TryMerge(AggregationPartition other)
+    {
+        try
+        {
+            Begin();
+            int count = other.Keys?.Count ?? 1;
+            Scratch.Grow(ref _followMap, count);
+            Span<int> map = _followMap.AsSpan(0, count);
+            int[]? numbers = null;
+            ReadOnlySpan<int> all = Numbers.Upto(count, ref numbers);
+            if (Keys is null)
+            {
+                map[0] = 0;
+            }
+            else
+            {
+                other.Keys!.MergeInto(Keys, all, map);
+            }
+
+            EnsureGroups(Keys?.Count ?? 1);
+            MergeStates(other.Slots, all, map);
+            _pastBlocks = (_pastBlocks.ByRange + other._pastBlocks.ByRange, _pastBlocks.ByCode + other._pastBlocks.ByCode, _pastBlocks.Hashed + other._pastBlocks.Hashed);
+            return true;
+        }
+        catch (NoRoomException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Merges the states of groups <paramref name="from"/> of <paramref name="other"/> into <paramref name="into"/>: those that
+    /// grow first, each marked once merged, for the next attempt to pass over.
+    /// </summary>
+    private void MergeStates(AggregateSlot[] other, ReadOnlySpan<int> from, ReadOnlySpan<int> into)
+    {
+        for (int i = 0; i < Slots.Length; i++)
+        {
+            if (_inputs[i] != Settled && Slots[i].Grows && !_done[i])
+            {
+                int merged = Slots[i].Folded;
+                Slots[i].MergeFrom(other[i], from[merged..], into[merged..]);
+                Slots[i].Folded = 0;
+                _done[i] = true;
+            }
+        }
+
+        for (int i = 0; i < Slots.Length; i++)
+        {
+            if (_inputs[i] != Settled && !Slots[i].Grows)
+            {
+                Slots[i].MergeFrom(other[i], from, into);
+            }
+        }
+
+        _done.AsSpan().Clear();
+    }
+
+    /// <summary>Room for the state of every group, each seeded; done twice, nothing more.</summary>
+    private void EnsureGroups(int groups)
+    {
+        foreach (AggregateSlot slot in Slots)
+        {
+            slot.EnsureGroups(groups);
+        }
+    }
+    /// <summary>The rows past which the first of them tell how many values a key has.</summary>
+    internal const long JudgedRows = 65_536;
+    /// <summary>
+    /// The groups, nulls included, the statistics bound the key of a streaming group by to at most for
+    /// its slots to take the shape of few groups (<see cref="AggregateSlot.FewGroups"/>): a distinct
+    /// count's set by group, which costs an object and 32 slots a group where pairs cost none, and which
+    /// the groups a batch closes leave to those it opens. Measured at one lane, the distinct users of each
+    /// of 365 days over 20M visits took 155 ms in sets, 221 in pairs. A group by that
+    /// waits for the end of its pass keeps pairs: on a key of 10³ values over 4M rows, a thousand sets a
+    /// lane, each doubling from 32 slots, took ×1.05 the pairs' time at one lane and ×2.2 at fourteen,
+    /// their arrays a third of a gigabyte a query.
+    /// </summary>
+    internal const long FewGroups = 4_096;
+    /// <summary>Whether the statistics bound every column of the key, and their product, nulls included, to <see cref="FewGroups"/> at most.</summary>
+    private static bool Few(KeyFacts? facts)
+    {
+        if (facts is not { } known || known.Bounds.Length == 0)
+        {
+            return false;
+        }
+
+        long groups = 1;
+        foreach (KeyBounds? bounds in known.Bounds)
+        {
+            if (bounds is not { } span || span.Max < span.Min || (ulong)(span.Max - span.Min) >= FewGroups)
+            {
+                return false;
+            }
+
+            groups *= span.Max - span.Min + 2;
+            if (groups > FewGroups)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+    /// <summary>
+    /// The values of a uniform key whose <paramref name="rows"/> draws made <paramref name="groups"/>
+    /// distinct ones: the <c>K</c> of <c>groups = K (1 − e^(−rows / K))</c>, found by halving its range;
+    /// infinite when every row made a group. A key whose rows favour some values reads as fewer.
+    /// </summary>
+    internal static double EstimatedValues(long rows, long groups)
+    {
+        if (groups >= rows)
+        {
+            return double.PositiveInfinity;
+        }
+
+        double low = groups;
+        double high = (double)rows * rows;
+        for (int step = 0; step < 64 && high - low > 1; step++)
+        {
+            double middle = Math.Sqrt(low * high);
+            if (middle * -double.ExpM1(-rows / middle) < groups)
+            {
+                low = middle;
+            }
+            else
+            {
+                high = middle;
+            }
+        }
+
+        return low;
+    }
+    private void RentRowGroups(int rows)
+    {
+        GiveBackRowGroups();
+        _rowGroups = ScratchBlock<int>.Rent((int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(rows, 16)));
+    }
+    /// <summary>The groups of the rows given back to the pool, once nothing folds into the partition.</summary>
+    private void GiveBackRowGroups() => Scratch.Return(ref _rowGroups);
+    /// <summary>
+    /// Lets go of the groups and of what folded them: every block of the pool goes back to it, for the next query. The
+    /// partition is read no more.
+    /// </summary>
+    internal void Release()
+    {
+        ReturnTables();
+        Keys = null;
+        Slots = [];
+        Records = null;
+        _chunkRecords?.Release();
+        foreach (AggregateSlot slot in _chunkSlots ?? [])
+        {
+            if (Array.IndexOf(_settledSlots, slot) < 0)
+            {
+                slot.Release();
+            }
+        }
+
+        _chunkSlots = null;
+        _arrays?.LetGo();
+        GiveBackRowGroups();
+        LetFiltersGo();
+        Scratch.Return(ref _narrowed);
+        Scratch.Return(ref _keptRows);
+        Scratch.Return(ref _gatheredFrom);
+        Scratch.Return(ref _componentOf);
+        Scratch.Return(ref _componentRows);
+        Scratch.Return(ref _followMap);
+        Scratch.Return(ref _followComponents);
+        Scratch.Return(ref _chunkGroups);
+        _ranges.Release();
+        _componentRanges.Release();
+    }
+    /// <summary>
+    /// The arrays of the lane's keys, records and slots back to the pool in the middle of the pass, its groups written to the
+    /// scratch or held by another, for the tables made after them: but for the settled slots, which every lane shares.
+    /// </summary>
+    /// <remarks>
+    /// Their bytes alone given back, the arrays went to the collector: 32 group bys by texts under 1 GiB made 4 GiB of them
+    /// again, each a table that had just been let go.
+    /// </remarks>
+    private void ReturnTables()
+    {
+        Keys?.Release();
+        Records?.Release();
+        for (int i = 0; i < Slots.Length; i++)
+        {
+            if (!ReferenceEquals(Slots[i], _settledSlots[i]))
+            {
+                Slots[i].Release();
+            }
+        }
+    }
+    /// <summary>A slot for each aggregate of the plan: the settled one, or a new one.</summary>
+    internal static AggregateSlot[] NewSlots(AggregationPlan plan, AggregateSlot?[] settled, ScanSource? source) =>
+        NewSlots(plan, settled, source, out _);
+    /// <summary>
+    /// The arrays of slots <see cref="NewSlots(AggregationPlan, AggregateSlot?[], ScanSource?, out GroupRecords?, TableArrays?, RecordLayout?)"/>
+    /// made on an account, back to it: the records they share, once, and what each keeps of its own.
+    /// </summary>
+    internal static void ReleaseSlots(AggregateSlot[] slots)
+    {
+        GroupRecords? released = null;
+        foreach (AggregateSlot slot in slots)
+        {
+            if (slot.Bound is { } records && !ReferenceEquals(records, released))
+            {
+                records.Release();
+                released = records;
+            }
+
+            slot.Release();
+        }
+    }
+    /// <summary>
+    /// A slot for each aggregate of the plan, the settled one or a new one, the new ones whose states
+    /// hold no reference sharing <paramref name="records"/>, a record a group, laid out as
+    /// <paramref name="layout"/> says when the caller knows it already: a core's, the same for each of
+    /// its sub-tables, whose four objects each made again.
+    /// </summary>
+    internal static AggregateSlot[] NewSlots(
+        AggregationPlan plan, AggregateSlot?[] settled, ScanSource? source, out GroupRecords? records, TableArrays? account = null, RecordLayout? layout = null)
+    {
+        AggregateSlot[] slots = new AggregateSlot[settled.Length];
+        for (int i = 0; i < settled.Length; i++)
+        {
+            if (settled[i] is { } answer)
+            {
+                slots[i] = answer;
+                continue;
+            }
+
+            slots[i] = plan.Aggregates[i].Create(source, plan.MeanRead[i]);
+            if (account is not null)
+            {
+                slots[i].Govern(account);
+            }
+        }
+
+        records = null;
+        if ((layout ?? RecordLayout.Of(slots)) is { } laid)
+        {
+            records = new GroupRecords(laid, account);
+            for (int i = 0; i < slots.Length; i++)
+            {
+                if (laid.Offsets[i] >= 0)
+                {
+                    slots[i].Bind(records, laid.Offsets[i]);
+                }
+            }
+        }
+
+        return slots;
+    }
+    /// <summary>The time the partition's passes took, in <see cref="Stopwatch"/> ticks: the lane's active time.</summary>
+    internal long ActiveTicks { get; set; }
+    /// <summary>The ranges of rows the partition read.</summary>
+    internal int Ranges { get; set; }
+    /// <summary>The partition's groups when its last pass ended, before any merge.</summary>
+    internal int GroupsAtEnd { get; set; }
+    /// <summary>
+    /// The group of the last row read whose key is not null, or -1: the group a key that streams
+    /// keeps open; on a composite key, the group of the streaming component's value. Read
+    /// <see cref="Backward"/>, the group of the batch's first such row, its smallest key.
+    /// </summary>
+    internal int LastValueGroup { get; private set; } = -1;
+    /// <summary>
+    /// Whether the batches come last one first, each in file order, on a key sorted ascending: the
+    /// group a batch leaves open is then that of its first row, whose key the batches before it in
+    /// the file may still hold.
+    /// </summary>
+    internal bool Backward { get; init; }
+    /// <summary>The value of the streaming component a group holds, as the number <see cref="LastValueGroup"/> is: the group itself on a key of one column.</summary>
+    internal int ComponentOf(int group) => _componentKeys is null ? group : _componentOf[group];
+    /// <summary>Appends the value of the streaming component the open groups hold to <paramref name="store"/>.</summary>
+    internal void AppendOpen(Writing.ColumnStore store) => (_componentKeys ?? Keys!).Append(0, store, [LastValueGroup]);
+    /// <summary>The number of the streaming component's null, or -1.</summary>
+    internal int ComponentNull => (_componentKeys ?? Keys!).NullNumber;
+    /// <summary>
+    /// Keeps the groups <paramref name="groups"/> alone, keys and states, numbered again from 0 in
+    /// their order, the indexes keeping their size: a top's best groups.
+    /// </summary>
+    internal void Keep(ReadOnlySpan<int> groups) => Keep(groups, carry: false);
+    /// <summary>
+    /// <see cref="Keep(ReadOnlySpan{int})"/> for a stream once it has delivered the groups it closed, the
+    /// indexes making room for as many groups as those brought (<see cref="GroupKeys.Carry"/>).
+    /// </summary>
+    internal void Carry(ReadOnlySpan<int> groups) => Keep(groups, carry: true);
+    private void Keep(ReadOnlySpan<int> groups, bool carry)
+    {
+        if (_componentKeys is not null)
+        {
+            // The values of the component the kept groups hold, kept too and numbered again.
+            Span<int> components = stackalloc int[2];
+            int count = 0;
+            foreach (int group in groups)
+            {
+                int component = _componentOf[group];
+                if (components[..count].IndexOf(component) < 0)
+                {
+                    if (count == components.Length)
+                    {
+                        throw new InvalidOperationException("A streaming group by keeps the groups of one value of its component and of its null.");
+                    }
+
+                    components[count++] = component;
+                }
+            }
+
+            components[..count].Sort();
+            if (carry)
+            {
+                _componentKeys.Carry(components[..count]);
+            }
+            else
+            {
+                _componentKeys.Keep(components[..count]);
+            }
+            for (int i = 0; i < groups.Length; i++)
+            {
+                _componentOf[i] = components[..count].IndexOf(_componentOf[groups[i]]);
+            }
+
+            _componentsKnown = groups.Length;
+            LastValueGroup = components[..count].IndexOf(LastValueGroup);
+        }
+        else
+        {
+            LastValueGroup = groups.IndexOf(LastValueGroup);
+        }
+
+        // The first and the last group of a range are kept, all of them: their new numbers ascend as their old ones did.
+        for (int i = 0; i < _edges.Count; i++)
+        {
+            _edges[i] = groups.BinarySearch(_edges[i]);
+        }
+
+        // Of the one value a stream keeps and the null, neither comes before the other.
+        Front = -1;
+
+        if (carry)
+        {
+            Keys!.Carry(groups);
+        }
+        else
+        {
+            Keys!.Keep(groups);
+        }
+
+        Records?.Keep(groups);
+        foreach (AggregateSlot slot in Slots)
+        {
+            slot.Keep(groups);
+        }
+    }
+    /// <summary>
+    /// Hands the partition the blocks the zone maps settled within <paramref name="rows"/>, its
+    /// own: each is folded when the rows before it are, before the batch after it, or at the end.
+    /// </summary>
+    internal void Settle(ZoneSettling settling, RowRange rows)
+    {
+        _settling = settling;
+        (_settledNext, _settledEnd) = settling.Within(rows);
+    }
+    /// <summary>The first groups of an order on the key the query takes, which the partition keeps alone as it goes; null to keep every group.</summary>
+    internal KeyTop? Top
+    {
+        get => _top;
+        init
+        {
+            _top = value;
+            _opening = value is { Closed: true };
+        }
+    }
+    private readonly KeyTop? _top;
+    // On a top of closed groups: whether the range the partition reads has met no value yet, whose first group is then one a
+    // range before may hold rows of; the first and the last group of each range it met, ascending; those and the ones open
+    // at the last batch's end (OpenGroups); and the rows folded when it last judged its groups.
+    private bool _opening;
+    private readonly List<int> _edges = [];
+    private readonly List<int> _open = [];
+    private long _judgedAt;
+    /// <summary>The rows folded since a top of closed groups last judged them.</summary>
+    internal long RowsSinceTrim => _rowsFolded - _judgedAt;
+    /// <summary>The groups a top of closed groups judged and kept, the first ones: those from there on it has not judged.</summary>
+    internal int JudgedGroups { get; private set; }
+    /// <summary>
+    /// Keeps the groups <paramref name="kept"/> alone, ascending, which a top of closed groups judged, and the open ones. The
+    /// one the last batch ended in is judged once it closes: the last numbered, unless a range began or ended in it.
+    /// </summary>
+    internal void Judged(ReadOnlySpan<int> kept)
+    {
+        Keep(kept, carry: true);
+        JudgedGroups = LastValueGroup < 0 || _edges.BinarySearch(LastValueGroup) >= 0 ? kept.Length : LastValueGroup;
+        _judgedAt = _rowsFolded;
+    }
+    /// <summary>
+    /// The groups of a sorted key whose rows other ranges may hold, or the next batch, ascending: the first and the last of
+    /// each range read, the one the last batch ended in, and the null.
+    /// </summary>
+    internal ReadOnlySpan<int> OpenGroups()
+    {
+        _open.Clear();
+        _open.AddRange(_edges);
+        Mark(_open, LastValueGroup);
+        Mark(_open, Keys!.NullNumber);
+        return System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_open);
+    }
+    /// <summary>Puts <paramref name="group"/> in its place among <paramref name="groups"/>, ascending, when it is a group and is not there yet.</summary>
+    private static void Mark(List<int> groups, int group)
+    {
+        int at = group < 0 ? 0 : groups.BinarySearch(group);
+        if (at < 0)
+        {
+            groups.Insert(~at, group);
+        }
+    }
+    /// <summary>
+    /// Whether a key numbered by value may number its span whole (<see cref="GroupKeys.NumberWhole"/>): a
+    /// lane of a group by's pass, whose groups no one reads before its rows are folded but through
+    /// <see cref="DropUnmet"/>; never with a top, the core or a key that streams.
+    /// </summary>
+    internal bool NumbersWhole { get; init; }
+    // Whether the partition judged at its first batch whether its key numbers its span whole.
+    private bool _wholeJudged;
+    /// <summary>
+    /// The rows the partition folds with the other lanes', every one of the source's, when no filter leaves any out and it may
+    /// number whole a span past the private cache (<see cref="NumberDense"/>); -1 for never.
+    /// </summary>
+    internal long DenseRows { get; init; } = -1;
+    // Whether the partition judged whether its key's span is dense enough to be numbered whole.
+    private bool _denseJudged;
+    /// <summary>Whether the first rows had the partition number whole a span past the private cache.</summary>
+    internal bool NumberedDense { get; private set; }
+    /// <summary>
+    /// The share of its key's span, one row in so many values, a lane alone judges its density by, <see cref="JudgedRows"/>
+    /// rows at least: were every value it will ever meet among them, the states of the span would be sixteen times theirs.
+    /// </summary>
+    private const int DenseJudgedShare = 16;
+    /// <summary>
+    /// The share of a span its rows must be expected to meet for it to be numbered whole: what as many uniform rows as
+    /// values meet, 63 %, and a little less, so that the states of the values never met stay fewer than the others'.
+    /// </summary>
+    private const double MetShare = 0.6;
+    /// <summary>
+    /// The groups a row the lanes' spans numbered whole may hold among them: past it, going over every lane's span to merge
+    /// them outweighs the rows each lane folds, and their tables, a span a lane, what the lanes would hold of their own rows.
+    /// </summary>
+    private const int DenseGroupsPerRow = 4;
+    /// <summary>
+    /// Numbers whole the span of a key numbered by value, once the first rows say that most of its values will be met: past
+    /// the private cache, a row otherwise misses it twice, for its number in the table of groups and for its record, and the
+    /// tables of keys and states double as groups come, each time copied. Judged on the values the rows met, not on the span
+    /// and the rows alone: ten thousand identifiers spread over ten million values would take the states of ten million.
+    /// </summary>
+    /// <remarks>
+    /// Only where <see cref="GroupKeys.NumberWhole"/> could: the groups' states in their records, no top, core nor component. Every row
+    /// is to be folded, so that the values met by the first rows foretell those met by all. And only when the memory has room
+    /// for the tables at their full length.
+    /// </remarks>
+    private void NumberDense()
+    {
+        if (DenseRows < 0 || Top is not null || _componentKeys is not null || RecordBytes() is not (>= 0 and long bytes)
+            || Keys is not { NumberedByValue: true, ValueSpan: { } known } keys || (Lanes > 1 && known.Span * (ulong)Lanes > (ulong)DenseRows * DenseGroupsPerRow))
+        {
+            _denseJudged = true;
+            return;
+        }
+
+        if ((ulong)_rowsFolded < known.Span / DenseJudgedShare)
+        {
+            return;
+        }
+
+        _denseJudged = true;
+        double values = Math.Min(known.Span, EstimatedValues(_rowsFolded, keys.MetGroups));
+        double met = values * -double.ExpM1(-DenseRows / values);
+        if (met < known.Span * MetShare)
+        {
+            return;
+        }
+
+        // Every table it moves to is in hand before the first moves: none is refused halfway.
+        if (_space is { } space && !space.TryStock(((long)known.Span + 1) * (bytes + keys.EntryBytes + sizeof(ulong))))
+        {
+            return;
+        }
+
+        int groups = keys.Count;
+        if (!keys.TryNumberDense(out Block<int> numbers))
+        {
+            return;
+        }
+
+        try
+        {
+            ReadOnlySpan<int> moved = numbers.AsSpan(0, groups);
+            Records?.Renumber(moved, keys.Count);
+            LastValueGroup = LastValueGroup < 0 ? -1 : moved[LastValueGroup];
+            NumberedDense = true;
+            foreach (AggregateSlot slot in Slots)
+            {
+                slot.EnsureGroups(keys.Count);
+            }
+        }
+        finally
+        {
+            Buffers.Blocks.Return(numbers);
+        }
+    }
+    /// <summary>
+    /// The bytes of a group's record, or -1 when a slot keeps its states apart. The groups no row met are
+    /// dropped by a keep, which moves the records within their array, but a set of values a group to
+    /// arrays beside the old: a distinct count by a thousand values numbered whole, three in ten never
+    /// met, held 47 MB at its peak at one lane rather than 29.
+    /// </summary>
+    private long RecordBytes()
+    {
+        for (int i = 0; i < Slots.Length; i++)
+        {
+            if (_inputs[i] != Settled && Slots[i].StateBytes == 0)
+            {
+                return -1;
+            }
+        }
+
+        return (long)(Records?.Layout.Stride ?? 0) * sizeof(ulong);
+    }
+    /// <summary>
+    /// The groups of a span numbered whole that no row met, dropped, keys and states: before anyone else
+    /// reads the partition's groups, at the end of its lane, or when it turns to the core or writes its
+    /// table to the scratch. Its key numbers values as they first come from then on.
+    /// </summary>
+    internal void DropUnmet()
+    {
+        if (Keys?.Met(out int count) is { IsDefault: false } met)
+        {
+            Keep(met.AsSpan(0, count));
+            GroupsAtEnd = count;
+            Buffers.Blocks.Return(met);
+        }
+    }
+    /// <summary>
+    /// The lane folds no more rows: the group of each row back to the pool now, where it went
+    /// back with the partition's release, which the partition a merge in series keeps as the result
+    /// never has: the next query's lane made another, half a megabyte.
+    /// </summary>
+    internal void FoldsNoMore()
+    {
+        GiveBackRowGroups();
+        LetFiltersGo();
+    }
+    // The filters a top of closed groups passes its groups through, by operator, with what they read them into: made once
+    // for every judging of the lane, where each made another.
+    private GroupSelection.GroupFilterRun?[] _filters = [];
+    /// <summary>The lane's own run of <paramref name="filter"/>, the operator <paramref name="at"/> of <paramref name="query"/>.</summary>
+    internal GroupSelection.GroupFilterRun FilterRun(AggregationQuery query, int at, GroupFilter filter)
+    {
+        if (_filters.Length == 0)
+        {
+            _filters = new GroupSelection.GroupFilterRun?[query.Operators.Length];
+        }
+
+        return _filters[at] ??= new GroupSelection.GroupFilterRun(query, filter, Work?.Own.Account ?? MemoryAccount.Kept);
+    }
+    private void LetFiltersGo()
+    {
+        foreach (GroupSelection.GroupFilterRun? run in _filters)
+        {
+            run?.Dispose();
+        }
+
+        _filters = [];
+    }
+    /// <summary>The groups the partition held at most when its top trimmed them.</summary>
+    internal int PeakGroups { get; set; }
+    /// <summary>Those of them the top counted among the groups its lanes held, at the end of a range before.</summary>
+    internal int PeakCounted { get; set; }
+    /// <summary>The worst of the groups the top kept at its last trim, which no row past it joins; -1 before.</summary>
+    internal int TopFrontier { get; set; } = -1;
+    /// <summary>
+    /// The key a row's value must reach to join a top on a column's extreme (<see cref="ValueFrontier"/>):
+    /// that of the worst value the top kept at the lane's last trim, or the tighter edge the lanes share,
+    /// taken before each fold; null before either.
+    /// </summary>
+    internal long? TopEdge { get; set; }
+    // The batch's selection less the rows past the top's frontier.
+    private ScratchBlock<ulong> _narrowed;
+    // The rows a filter kept of the batch folded, the nodes its columns were gathered from, and whether they are gathered: not
+    // for a slot that keeps a row by its place in the source, nor for one an aggregate's own filter reads the batch for.
+    private ScratchBlock<int> _keptRows;
+    private ScratchBlock<int> _gatheredFrom;
+    private readonly bool _gathers;
+    /// <summary>Folds the settled blocks no batch came after: what the end of the rows leaves.</summary>
+    internal void Finish()
+    {
+        FoldSettled(long.MaxValue);
+        Top?.Trim(this, final: true);
+        if (Top is { Closed: true })
+        {
+            // The range's last group stays open, and the next range's first will be.
+            Mark(_edges, LastValueGroup);
+            _opening = true;
+        }
+    }
+    /// <summary>Folds <paramref name="batch"/>, or goes on with it: within a step, when the partition has a memory.</summary>
+    /// <exception cref="NoRoomException">The step found no room: the same batch is folded again at the next one, from where this one stopped.</exception>
+    internal void Process(RecordBatch batch)
+    {
+        Begin();
+        if (batch.CarriesStates)
+        {
+            ProcessStates(batch);
+            return;
+        }
+
+        if (!_foldedWhole)
+        {
+            if (_settling is not null)
+            {
+                FoldSettled(batch.StartRow);
+                if (_settledNext < _settledEnd && _settling.Start(_settledNext) < batch.StartRow + batch.RowCount)
+                {
+                    throw new InvalidOperationException("A block the zone maps settled lies in a batch the scan read.");
+                }
+            }
+
+            TakeSharedEdge();
+            Fold(batch);
+            _foldedWhole = true;
+        }
+
+        Top?.Trim(this, final: false);
+        _foldedWhole = false;
+    }
+    /// <summary>
+    /// Folds a batch of states (<see cref="RecordBatch.CarriesStates"/>), which only a pass that asked
+    /// for them (<see cref="StateRequest"/>) is sent: its key columns, read through the functions the rows'
+    /// are, by the names a batch of states gives them (<see cref="StateRequest.KeyField"/>), give each row
+    /// its group, and each slot folds its aggregate's states, a row standing for the rows of the data it
+    /// counts, to the bits those rows would have given.
+    /// </summary>
+    private void ProcessStates(RecordBatch batch)
+    {
+        int rows = batch.RowCount;
+        if (rows == 0 || batch.SelectedRows == 0)
+        {
+            return;
+        }
+
+        if (_componentKeys is not null || _settling is not null || Top is not null || _masks is not null)
+        {
+            throw new InvalidOperationException("A batch of states reached a pass that streams, settles, takes a top or filters an aggregate, which asks for none.");
+        }
+
+        // The key table numbers its groups as they come: numbering them by value is judged on a first
+        // batch of rows, which this pass may never see first.
+        _wholeJudged = true;
+        CanonicalArena arena = batch.Arena;
+        int root = batch.RootIndex;
+        ReadOnlySpan<ulong> selection = batch.SelectionWords;
+        if (_rowGroups.Length < rows)
+        {
+            RentRowGroups(rows);
+        }
+
+        Span<int> groups = _rowGroups.AsSpan(0, rows);
+        if (Keys is null)
+        {
+            groups.Clear();
+        }
+        else
+        {
+            for (int c = 0; c < _keyCount; c++)
+            {
+                // A partial's keys are as the functions gave them, under names of their places.
+                FieldExpr key = batch.KeysApplied ? StateRequest.PartialField(c) : StateRequest.KeyField(_columns[c].Field);
+                int node = FilterEvaluator.Resolve(arena, root, key, rows);
+                while (arena.RecordRef(node).Kind == CanonicalKind.Extension)
+                {
+                    node = arena.GetNode(node).StorageIndex;
+                }
+
+                _nodes[c] = node;
+            }
+
+            _ranges.Clear();
+            if (Keys.Assign(arena, _nodes.AsSpan(0, _keyCount), rows, selection, _rowGroups, _ranges))
+            {
+                for (int r = 0; r < _ranges.Count; r++)
+                {
+                    groups[_ranges.StartAt(r).._ranges.EndAt(r)].Fill(_ranges.GroupAt(r));
+                }
+            }
+        }
+
+        int count = Keys?.Count ?? 1;
+        EnsureGroups(count);
+
+        ReadOnlySpan<long> stood = StateColumn(arena, root, StateNames.Rows);
+        if (!_readied)
+        {
+            _batch++;
+            _startRow = batch.StartRow;
+            _readied = true;
+        }
+
+        // Those whose states grow first: refused room, the others are folded once, at the end.
+        for (int at = 0; at < 2 * Slots.Length; at++)
+        {
+            int i = at % Slots.Length;
+            if (_inputs[i] == Settled || Slots[i].Grows != at < Slots.Length || _done[i])
+            {
+                continue;
+            }
+
+            if (StateRequest.FoldsValues(_plan.Aggregates[i].Kind))
+            {
+                // A table of sketches holds the sketch of the column's values in each row, in place of the column, which
+                // an approximate count merges.
+                int column = _inputs[i];
+                _distinctColumns ??= new byte[]?[Slots.Length];
+                byte[] sketches = _distinctColumns[i] ??= StateNames.DistinctOf(StateRequest.NameOf(_columns[column].Field));
+                if (Sketched(arena, root, sketches, stood, out StateInput distinct))
+                {
+                    if (_plan.Aggregates[i].Kind != AggregateKind.ApproximateCountDistinct || !Slots[i].StepStates(in distinct, selection, groups))
+                    {
+                        throw new InvalidOperationException($"A batch of distinct sketches reached the aggregate {_plan.Aggregates[i].Kind}, which folds none.");
+                    }
+
+                    Folded(i);
+                    continue;
+                }
+
+                // A distinct count folds the column the states are keyed by, a value a row of states: the values the
+                // rows hold, each met once or more, which a distinct count does not tell apart.
+                int node = FilterEvaluator.Resolve(arena, root, StateRequest.KeyField(_columns[column].Field), rows);
+                while (arena.RecordRef(node).Kind == CanonicalKind.Extension)
+                {
+                    node = arena.GetNode(node).StorageIndex;
+                }
+
+                _nodes[column] = node;
+                Slots[i].StepRows(Input(_batch, arena, i, rows, selection).Window(Slots[i].Folded, rows), groups);
+                Folded(i);
+                continue;
+            }
+
+            StateNames? names = null;
+            if (_plan.Aggregates[i].Input is { } measured)
+            {
+                _stateNames ??= new StateNames?[Slots.Length];
+                names = _stateNames[i] ??= new StateNames(StateRequest.NameOf(measured.Field));
+            }
+
+            StateInput input = StatesOf(arena, root, names, stood, sketched: _plan.Aggregates[i].Kind is AggregateKind.Distribution or AggregateKind.Quantile);
+            if (!Slots[i].StepStates(in input, selection, groups))
+            {
+                throw new InvalidOperationException($"A batch of states reached the aggregate {_plan.Aggregates[i].Kind}, which folds none.");
+            }
+
+            Folded(i);
+        }
+
+        _rowsFolded += rows;
+        Unready();
+    }
+    /// <summary>
+    /// The group of each of the first <paramref name="rows"/> rows of the last batch of states the partition folded: what an
+    /// estimate sums by stratum beside the states the partition merges.
+    /// </summary>
+    internal ReadOnlySpan<int> StateGroups(int rows) => _rowGroups.AsSpan(0, rows);
+    /// <summary>
+    /// The states of the aggregate whose measure's columns <paramref name="names"/> names in a batch of states, and with
+    /// <paramref name="sketched"/>, a distribution's, its sketches; the rows alone for a count of rows.
+    /// </summary>
+    private static StateInput StatesOf(CanonicalArena arena, int root, StateNames? names, ReadOnlySpan<long> rows, bool sketched)
+    {
+        if (names is null)
+        {
+            return new StateInput { Rows = rows };
+        }
+
+        CanonicalNode batch = arena.GetNode(root);
+        bool floats = batch.DType.IndexOfField(names.FloatSums[0]) >= 0;
+
+        // The columns MeasureLayout.Names lists, found one at a time by their names in UTF-8, made once for the partition.
+        byte[][] sum = floats ? names.FloatSums : names.IntegerSums;
+
+        // A table of sketches holds each measure's besides its states, a binary column of them, which a distribution alone
+        // looks for.
+        StateInput sketches = default;
+        bool sketch = sketched && Sketched(arena, root, names.Sketch, rows, out sketches);
+        return new StateInput
+        {
+            Rows = rows,
+            Values = StateColumn(arena, root, names.Values),
+            Sum0 = StateColumn(arena, root, sum[0]),
+            Sum1 = StateColumn(arena, root, sum[1]),
+            Sum2 = floats ? StateColumn(arena, root, sum[2]) : default,
+            Sum3 = floats ? StateColumn(arena, root, sum[3]) : default,
+            Sum4 = floats ? StateColumn(arena, root, sum[4]) : default,
+            Least = StateColumn(arena, root, names.Least),
+            Greatest = StateColumn(arena, root, names.Greatest),
+            Floats = floats,
+            SketchViews = sketch ? sketches.SketchViews : default,
+            SketchData = sketch ? sketches.SketchData : default,
+        };
+    }
+    /// <summary>
+    /// The sketches of the binary column <paramref name="name"/> of a batch of states, beside the rows each row of states
+    /// stands for, when the batch holds the column.
+    /// </summary>
+    private static bool Sketched(CanonicalArena arena, int root, ReadOnlySpan<byte> name, ReadOnlySpan<long> rows, out StateInput sketches)
+    {
+        CanonicalNode batch = arena.GetNode(root);
+        int field = batch.DType.IndexOfField(name);
+        if (field < 0)
+        {
+            sketches = default;
+            return false;
+        }
+
+        CanonicalNode column = arena.GetNode(EncodedForms.Canonical(arena, batch.GetFieldIndex(field)));
+        if (column.Kind != CanonicalKind.VarBinView)
+        {
+            throw new InvalidOperationException($"The column '{System.Text.Encoding.UTF8.GetString(name)}' of a batch of states is not binary.");
+        }
+
+        sketches = new StateInput { Rows = rows, SketchViews = column.Views.Span, SketchData = column.DataBuffers };
+        return true;
+    }
+    /// <summary>The 64-bit integers of the field <paramref name="name"/> of a batch of states.</summary>
+    private static ReadOnlySpan<long> StateColumn(CanonicalArena arena, int root, ReadOnlySpan<byte> name)
+    {
+        CanonicalNode batch = arena.GetNode(root);
+        int field = batch.DType.IndexOfField(name);
+        if (field < 0)
+        {
+            throw new InvalidOperationException($"A batch of states holds no column '{System.Text.Encoding.UTF8.GetString(name)}'.");
+        }
+
+        CanonicalNode column = arena.GetNode(batch.GetFieldIndex(field));
+        if (column.Kind != CanonicalKind.Primitive || column.PType != PType.I64)
+        {
+            throw new InvalidOperationException($"The column '{System.Text.Encoding.UTF8.GetString(name)}' of a batch of states is not 64-bit integers.");
+        }
+
+        return column.Values.Cast<long>();
+    }
+    /// <summary>Aggregate <paramref name="slot"/> has folded the batch whole: a next attempt passes over it.</summary>
+    private void Folded(int slot)
+    {
+        Slots[slot].Folded = 0;
+        _done[slot] = true;
+    }
+
+    /// <summary>The batch is folded: the next one is readied anew.</summary>
+    private void Unready()
+    {
+        _readied = false;
+        _done.AsSpan().Clear();
+    }
+
+    private void FoldSettled(long before)
+    {
+        ZoneSettling? settling = _settling;
+        while (settling is not null && _settledNext < _settledEnd && settling.Start(_settledNext) < before)
+        {
+            _settledScratch ??= settling.NewScratch(Work?.Own.Account ?? MemoryAccount.Kept);
+            TakeSharedEdge();
+            Fold(_settledBatch ??= settling.Batch(_settledNext, _settledScratch));
+            _settledBatch = null;
+            _settledNext++;
+        }
+    }
+    /// <summary>
+    /// Narrows the next fold by the edge the lanes share where it is tighter than this lane's, before
+    /// the lane's first trim too; the trim sets the lane's own again.
+    /// </summary>
+    /// <remarks>
+    /// Taken before the fold rather than in it: there, the two nullable edges took registers from the
+    /// fold's whole loop, and a group by with no top lost 5 % to them on one lane, a count by a pair of
+    /// integers 7.35 to 7.78 ms.
+    /// </remarks>
+    private void TakeSharedEdge()
+    {
+        if (Top?.SharedEdge is long shared && (TopEdge is not long own || shared < own))
+        {
+            TopEdge = shared;
+        }
+    }
+    private void Fold(RecordBatch batch)
+    {
+        int rows = batch.RowCount;
+        if (rows == 0 || batch.SelectedRows == 0)
+        {
+            return;
+        }
+
+        if (!_readied && !Ready(batch))
+        {
+            return;
+        }
+
+        rows = _readiedRows;
+        long number = _batch;
+        CanonicalArena arena = batch.Arena;
+        ReadOnlySpan<ulong> selection = _selected switch
+        {
+            Selected.Narrowed => _narrowed.AsSpan(0, (rows + 63) >> 6),
+            Selected.All => default,
+            _ => batch.SelectionWords,
+        };
+
+        if (Keys is null)
+        {
+            FoldOne(number, arena, rows, selection);
+            _rowsFolded += rows;
+            Unready();
+            return;
+        }
+
+        // A key numbered by value over a span whose records fit the private cache numbers it whole from
+        // the first row: a row's group is its value less the least once every value is met.
+        if (NumbersWhole && !_wholeJudged)
+        {
+            _wholeJudged = true;
+            if (Top is null && _componentKeys is null && RecordBytes() is long bytes and >= 0)
+            {
+                Keys.NumberWhole(bytes);
+            }
+        }
+
+        // A span past that cache, which a lane alone meets nearly whole, once its first rows say so.
+        if (!_denseJudged && _rowsFolded >= JudgedRows)
+        {
+            NumberDense();
+        }
+
+        // A question of the keys alone asks the group of no row.
+        if (Slots.Length == 0 && _componentKeys is null && _streaming < 0 && Top is null
+            && Keys.TryMeet(arena, _nodes.AsSpan(0, _keyCount), rows, selection))
+        {
+            _rowsFolded += rows;
+            Unready();
+            return;
+        }
+
+        if (_rowGroups.Length < rows)
+        {
+            RentRowGroups(rows);
+        }
+
+        _ranges.Clear();
+        bool ranged = Keys.Assign(arena, _nodes.AsSpan(0, _keyCount), rows, selection, _rowGroups, _ranges);
+        int groups = Keys.Count;
+        if (ranged && _componentKeys is not null)
+        {
+            // The component each group holds is read row by row: a composite key's ranges spread first.
+            Span<int> fill = _rowGroups.AsSpan(0, rows);
+            for (int r = 0; r < _ranges.Count; r++)
+            {
+                fill[_ranges.StartAt(r).._ranges.EndAt(r)].Fill(_ranges.GroupAt(r));
+            }
+        }
+
+        if (_opening && ValueGroup(first: true, ranged, rows, selection) is >= 0 and int opened)
+        {
+            Mark(_edges, opened);
+            _opening = false;
+        }
+
+        LastValueGroup = _componentKeys is null
+            ? LastValue(ranged, rows, selection, LastValueGroup)
+            : Components(arena, rows, selection, groups);
+
+        _settled = _rowsFolded + rows >= SettledRows * (long)groups;
+        EnsureGroups(groups);
+        bool filled = FoldGrowing(number, arena, rows, selection, ranged);
+        if (!ranged)
+        {
+            // The slots fold the batch a window at a time: the window's groups and values, and the
+            // records of its groups, stay in the first level of cache from one slot to the next.
+            // Records that all fit a private cache stay there whatever the slot, and the batch is
+            // folded whole: a window would cost its calls for nothing.
+            ReadOnlySpan<int> rowGroups = _rowGroups.AsSpan(0, rows);
+            long recordBytes = Records is { } records ? (long)groups * records.Layout.Stride * sizeof(ulong) : 0;
+            int window = recordBytes > WindowedBytes ? _window : rows;
+            (int count, int carrier) = CountCarrier(recordBytes > CarriedBytes);
+            bool fetched = recordBytes > FetchedBytes && selection.IsEmpty && Records!.Layout.Stride > FoldedWords;
+            for (int start = 0; start < rows; start += window)
+            {
+                int end = Math.Min(rows, start + window);
+
+                // The count rides on a fixed slot's pass when both fold the window's every row into one
+                // record: a row's record reached once for both. With no slot
+                // to carry it, it folds first, alone: past the cache, its short pass brings the window's
+                // records in, many rows in flight, for the heavy passes after it.
+                bool carried = carrier >= 0 && Folds(count)
+                    && Slots[carrier].StepRowsCounted(Input(number, arena, carrier, rows, selection).Window(start, end), rowGroups, Slots[count]);
+                int first = carrier < 0 && count >= 0 && Folds(count) ? count : -1;
+                if (first >= 0)
+                {
+                    Slots[first].StepRows(Input(number, arena, first, rows, selection).Window(start, end), rowGroups);
+                }
+                else if (fetched)
+                {
+                    Records!.Fetch(rowGroups[start..end]);
+                }
+
+                // A slot and its twin, the same aggregate over another column, fold in one pass when they can.
+                ulong paired = 0;
+                for (int i = 0; i < Slots.Length; i++)
+                {
+                    if (i == first || Slots[i].Grows || !Folds(i) || (carried && (i == count || i == carrier)) || (i < 64 && ((paired >> i) & 1) != 0))
+                    {
+                        continue;
+                    }
+
+                    BatchInput input = Input(number, arena, i, rows, selection).Window(start, end);
+                    int twin = TwinOf(i);
+                    if (twin >= 0 && twin != first && Folds(twin) && !(carried && (twin == count || twin == carrier))
+                        && Slots[i].StepRowsPaired(input, rowGroups, Slots[twin], Input(number, arena, twin, rows, selection).Window(start, end)))
+                    {
+                        paired |= 1UL << twin;
+                        continue;
+                    }
+
+                    Slots[i].StepRows(input, rowGroups);
+                }
+            }
+
+            _rowsFolded += rows;
+            Unready();
+            return;
+        }
+
+        // An aggregate folds a batch's ranges in one call. Ranges this short, a key in runs of
+        // seven rows, are folded row by row by an aggregate a range costs more than its rows.
+        bool shortRanges = (long)_ranges.Count * ShortRange > batch.SelectedRows;
+        for (int i = 0; i < Slots.Length; i++)
+        {
+            if (Slots[i].Grows || !Folds(i))
+            {
+                continue;
+            }
+
+            AggregateSlot slot = Slots[i];
+            BatchInput input = Input(number, arena, i, rows, selection);
+            if (!shortRanges || slot.FoldsRanges(input))
+            {
+                slot.StepRanges(input, _ranges);
+                continue;
+            }
+
+            if (!filled)
+            {
+                Span<int> fill = _rowGroups.AsSpan(0, rows);
+                for (int r = 0; r < _ranges.Count; r++)
+                {
+                    fill[_ranges.StartAt(r).._ranges.EndAt(r)].Fill(_ranges.GroupAt(r));
+                }
+
+                filled = true;
+            }
+
+            slot.StepRows(input, _rowGroups.AsSpan(0, rows));
+        }
+
+        _rowsFolded += rows;
+        Unready();
+    }
+    /// <summary>
+    /// Readies a batch for its fold, once however many steps it takes: the nodes of its columns, the rows an order cannot use
+    /// left out, those selected gathered, the filters of the aggregates read. False when no row is left.
+    /// </summary>
+    private bool Ready(RecordBatch batch)
+    {
+        int rows = batch.RowCount;
+        _selected = Selected.AsTheBatch;
+        _batch++;
+        _startRow = batch.StartRow;
+        CanonicalArena arena = batch.Arena;
+        int root = batch.RootIndex;
+        ReadOnlySpan<ulong> selection = batch.SelectionWords;
+        for (int c = 0; c < _columns.Length; c++)
+        {
+            int node = FilterEvaluator.Resolve(arena, root, _columns[c].Field, rows);
+            while (arena.RecordRef(node).Kind == CanonicalKind.Extension)
+            {
+                node = arena.GetNode(node).StorageIndex;
+            }
+
+            _nodes[c] = node;
+        }
+
+        // A row whose key lies past the worst of the top's groups is not grouped, nor folded.
+        if (TopFrontier >= 0)
+        {
+            int words = (rows + 63) >> 6;
+            Scratch.Grow(ref _narrowed, words);
+            if (Keys!.Narrow(arena, _nodes.AsSpan(0, _keyCount), rows, selection, TopFrontier, Top!.Descending, _narrowed))
+            {
+                selection = _narrowed.AsSpan(0, words);
+                _selected = Selected.Narrowed;
+                if (selection.IndexOfAnyExcept(0UL) < 0)
+                {
+                    return false;
+                }
+            }
+        }
+
+        // On a column's extreme, a row whose value falls short of the worst the top kept changes none
+        // of its groups, nor makes one: the extreme is the query's one aggregate.
+        if (TopEdge is long edge)
+        {
+            int words = (rows + 63) >> 6;
+            Scratch.Grow(ref _narrowed, words);
+            int input = _inputs[0];
+            if (ValueFrontier.Narrow(arena, _nodes[input], _columns[input], rows, selection, edge, Top!.Descending, _narrowed))
+            {
+                selection = _narrowed.AsSpan(0, words);
+                _selected = Selected.Narrowed;
+                if (selection.IndexOfAnyExcept(0UL) < 0)
+                {
+                    return false;
+                }
+            }
+        }
+
+        // The kernels of a batch without a selection take a vector of rows at a time, those of one with a selection a row at
+        // a time: the rows kept are gathered once, for every slot to read them side by side.
+        if (Keys is not null && !selection.IsEmpty && _gathers)
+        {
+            rows = Gathered(arena, rows, ref selection);
+            _selected = selection.IsEmpty ? Selected.All : _selected;
+        }
+
+        _masks?.Evaluate(arena, root, rows, selection);
+        _readiedRows = rows;
+        _readied = true;
+        return true;
+    }
+
+    /// <summary>Folds the rows into the one group there is: the aggregates that grow first.</summary>
+    private void FoldOne(long number, CanonicalArena arena, int rows, ReadOnlySpan<ulong> selection)
+    {
+        for (int at = 0; at < 2 * Slots.Length; at++)
+        {
+            int i = at % Slots.Length;
+            if (_inputs[i] != Settled && Slots[i].Grows == at < Slots.Length && !_done[i] && Folds(i))
+            {
+                Slots[i].StepRange(Input(number, arena, i, rows, selection), Slots[i].Folded, rows, 0);
+                Folded(i);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Folds the aggregates whose states grow with the values they meet, each over the whole batch; one a step was refused room
+    /// for goes on from the row it stopped at. Whether each row's group is written for all of them.
+    /// </summary>
+    private bool FoldGrowing(long number, CanonicalArena arena, int rows, ReadOnlySpan<ulong> selection, bool ranged)
+    {
+        bool filled = !ranged || _componentKeys is not null;
+        for (int i = 0; i < Slots.Length; i++)
+        {
+            if (!Slots[i].Grows || _done[i] || !Folds(i))
+            {
+                continue;
+            }
+
+            BatchInput input = Input(number, arena, i, rows, selection);
+            if (ranged && Slots[i].Folded == 0 && ((long)_ranges.Count * ShortRange <= rows || Slots[i].FoldsRanges(input)))
+            {
+                Slots[i].StepRanges(input, _ranges);
+                Folded(i);
+                continue;
+            }
+
+            if (!filled)
+            {
+                Span<int> fill = _rowGroups.AsSpan(0, rows);
+                for (int r = 0; r < _ranges.Count; r++)
+                {
+                    fill[_ranges.StartAt(r).._ranges.EndAt(r)].Fill(_ranges.GroupAt(r));
+                }
+
+                filled = true;
+            }
+
+            Slots[i].StepRows(input.Window(Slots[i].Folded, rows), _rowGroups.AsSpan(0, rows));
+            Folded(i);
+        }
+
+        return filled;
+    }
+    /// <summary>
+    /// The batch's columns over its selected rows alone, side by side; as they were when one has a form a gather
+    /// would have to spread.
+    /// </summary>
+    /// <returns>The rows to fold: those selected, <paramref name="selection"/> then empty, or the batch's.</returns>
+    private int Gathered(CanonicalArena arena, int rows, ref ReadOnlySpan<ulong> selection)
+    {
+        int columns = _columns.Length;
+        for (int c = 0; c < columns; c++)
+        {
+            if (arena.RecordRef(_nodes[c]).Kind is not (CanonicalKind.Primitive or CanonicalKind.Decimal or CanonicalKind.VarBinView
+                or CanonicalKind.Dictionary or CanonicalKind.Bool or CanonicalKind.Constant))
+            {
+                return rows;
+            }
+        }
+
+        Scratch.Grow(ref _keptRows, rows);
+        int kept = Compute.RowIndices.FromBits(System.Runtime.InteropServices.MemoryMarshal.AsBytes(selection), 0, default, 0, allValid: true, rows, _keptRows.AsSpan(0, rows));
+        if (kept == rows)
+        {
+            // Every row is kept: the columns are side by side as they are.
+            selection = default;
+            return rows;
+        }
+
+        ReadOnlySpan<int> indices = _keptRows.AsSpan(0, kept);
+        ReadOnlySpan<ulong> mask = Compute.MaskFilter.IsAccelerated && kept * 8L >= rows ? selection : default;
+        Scratch.Grow(ref _gatheredFrom, columns);
+        _nodes.AsSpan(0, columns).CopyTo(_gatheredFrom);
+        try
+        {
+            for (int c = 0; c < columns; c++)
+            {
+                int node = _gatheredFrom[c];
+                int same = _gatheredFrom.AsSpan(0, c).IndexOf(node);
+                _nodes[c] = same >= 0 ? _nodes[same] : Compute.CanonicalFilter.Apply(arena, node, indices, mask);
+            }
+        }
+        catch (VortexMemoryException)
+        {
+            // The lane has no room for the rows apart: they are read where they are.
+            _gatheredFrom.AsSpan(0, columns).CopyTo(_nodes);
+            return rows;
+        }
+
+        selection = default;
+        return kept;
+    }
+    /// <summary>
+    /// The value of the streaming component each new group holds, and the last one read that is
+    /// not null: the component's own index assigns every row, and a group takes the value of the
+    /// row that made it.
+    /// </summary>
+    private int Components(CanonicalArena arena, int rows, ReadOnlySpan<ulong> selection, int groups)
+    {
+        GroupKeys components = _componentKeys!;
+        Scratch.Grow(ref _componentRows, rows);
+        _componentRanges.Clear();
+        if (components.Assign(arena, _nodes.AsSpan(_streaming, 1), rows, selection, _componentRows, _componentRanges))
+        {
+            Span<int> rowComponents = _componentRows.AsSpan(0, rows);
+            for (int r = 0; r < _componentRanges.Count; r++)
+            {
+                rowComponents[_componentRanges.StartAt(r).._componentRanges.EndAt(r)].Fill(_componentRanges.GroupAt(r));
+            }
+        }
+
+        Scratch.GrowKeeping(ref _componentOf, groups);
+        if (groups > _componentsKnown)
+        {
+            _componentOf.AsSpan(_componentsKnown, groups - _componentsKnown).Fill(-1);
+            _componentsKnown = groups;
+        }
+
+        int nullComponent = components.NullNumber;
+        int last = LastValueGroup;
+        int first = -1;
+        RowCursor cursor = new RowCursor(selection, 0, rows);
+        while (cursor.Next(out int row))
+        {
+            int group = _rowGroups[row];
+            int component = _componentRows[row];
+            if (_componentOf[group] < 0)
+            {
+                _componentOf[group] = component;
+            }
+
+            if (component != nullComponent)
+            {
+                last = component;
+                first = first < 0 ? component : first;
+            }
+        }
+
+        int open = Backward ? first : last;
+        return open < 0 || nullComponent == open ? LastValueGroup : open;
+    }
+    /// <summary>The group of the batch's last selected row whose key is not null, its first when read <see cref="Backward"/>; <paramref name="previous"/> when every one is null.</summary>
+    private int LastValue(bool ranged, int rows, ReadOnlySpan<ulong> selection, int previous) =>
+        ValueGroup(first: Backward, ranged, rows, selection) is >= 0 and int group ? group : previous;
+    /// <summary>The group of the batch's <paramref name="first"/> selected row whose key is not null, or of its last; -1 when every one is null.</summary>
+    private int ValueGroup(bool first, bool ranged, int rows, ReadOnlySpan<ulong> selection)
+    {
+        int nullGroup = Keys!.NullNumber;
+        if (ranged)
+        {
+            for (int at = 0; at < _ranges.Count; at++)
+            {
+                int r = first ? at : _ranges.Count - 1 - at;
+                if (_ranges.GroupAt(r) != nullGroup)
+                {
+                    return _ranges.GroupAt(r);
+                }
+            }
+
+            return -1;
+        }
+
+        for (int at = 0; at < rows; at++)
+        {
+            int row = first ? at : rows - 1 - at;
+            if ((selection.IsEmpty || ((selection[row >> 6] >> (row & 63)) & 1) != 0) && _rowGroups[row] != nullGroup)
+            {
+                return _rowGroups[row];
+            }
+        }
+
+        return -1;
+    }
+    // The groups kept open at the front of a range that a later one's meet (AbsorbOpen).
+    /// <summary>The group the last value of an earlier range became here, when it was new; -1 for none.</summary>
+    internal int Front { get; private set; } = -1;
+    /// <summary>
+    /// <see cref="AbsorbPast"/> on a sorted key of one column, whose groups go out in the order of their rows:
+    /// <paramref name="earlier"/> holds the last value met and the null alone. A value this partition did not meet comes
+    /// before every one it did, and takes the last number: <see cref="Front"/> tells it.
+    /// </summary>
+    internal void AbsorbOpen(AggregationPartition earlier, ref int[]? numbers)
+    {
+        int before = Keys!.Count;
+        int[] map = MergeFrom(earlier, ref numbers, apart: null);
+        if (earlier.LastValueGroup is >= 0 and int open)
+        {
+            Front = map[open] >= before ? map[open] : -1;
+            LastValueGroup = LastValueGroup < 0 ? map[open] : LastValueGroup;
+        }
+    }
+    /// <summary>
+    /// Folds in the partition of the range of rows after this one's, as its batches would have been
+    /// folded: its groups mapped onto this one's by key, the new ones numbered after, in the order
+    /// they were met; the streaming component of each, and the last value met, carried over.
+    /// </summary>
+    /// <param name="next">The partition of the next range.</param>
+    /// <param name="numbers">The numbers of the groups of a partition past those every thread shares (<see cref="Numbers"/>), the caller's.</param>
+    internal void Follow(AggregationPartition next, ref int[]? numbers)
+    {
+        int before = Keys!.Count;
+        Scratch.Grow(ref _followMap, next.Keys!.Count);
+        Span<int> map = _followMap.AsSpan(0, next.Keys.Count);
+        ReadOnlySpan<int> all = Numbers.Upto(map.Length, ref numbers);
+        next.Keys.MergeInto(Keys, all, map);
+        for (int i = 0; i < Slots.Length; i++)
+        {
+            Slots[i].EnsureGroups(Keys.Count);
+            if (_inputs[i] != Settled)
+            {
+                Slots[i].MergeFrom(next.Slots[i], all, map);
+            }
+        }
+
+        if (_componentKeys is null)
+        {
+            LastValueGroup = next.LastValueGroup >= 0 ? map[next.LastValueGroup] : LastValueGroup;
+            return;
+        }
+
+        // The values of the streaming component the new groups hold, in this partition's numbers.
+        Scratch.Grow(ref _followComponents, next._componentKeys!.Count);
+        Span<int> components = _followComponents.AsSpan(0, next._componentKeys.Count);
+        next._componentKeys.MergeInto(_componentKeys, Numbers.Upto(components.Length, ref numbers), components);
+        Scratch.GrowKeeping(ref _componentOf, Keys.Count);
+        for (int g = 0; g < map.Length; g++)
+        {
+            if (map[g] >= before)
+            {
+                _componentOf[map[g]] = components[next._componentOf[g]];
+            }
+        }
+
+        LastValueGroup = next.LastValueGroup >= 0 ? components[next.LastValueGroup] : LastValueGroup;
+    }
+    /// <summary>Folds another partition into this one, its groups mapped onto this one's by key.</summary>
+    /// <param name="other">The partition folded in.</param>
+    /// <param name="numbers">The numbers of the groups of a partition past those every thread shares (<see cref="Numbers"/>), the caller's.</param>
+    /// <param name="apart">The slots left to merge apart, by parts of their pairs (<see cref="IPairedSlot"/>); null for none.</param>
+    /// <returns>The map of the other's groups onto this one's.</returns>
+    internal int[] MergeFrom(AggregationPartition other, ref int[]? numbers, bool[]? apart) =>
+        MergeFrom(other, ref numbers, apart, kept: true)!;
+    /// <summary>
+    /// <see cref="MergeFrom(AggregationPartition, ref int[], bool[])"/> for a caller that keeps no map: the
+    /// map rented from the pool and given back, where every lane merged in series made one.
+    /// </summary>
+    internal void MergeFrom(AggregationPartition other, ref int[]? numbers) => MergeFrom(other, ref numbers, apart: null, kept: false);
+    private int[]? MergeFrom(AggregationPartition other, ref int[]? numbers, bool[]? apart, bool kept)
+    {
+        // The map the caller keeps is its own; one it does not, a block of the pool.
+        int count = Keys is null ? 1 : other.Keys!.Count;
+        int[]? owned = kept ? new int[count] : null;
+        Block<int> rented = owned is null ? Buffers.Blocks.Rent<int>(count) : default;
+        Span<int> map = owned is not null ? owned : rented.AsSpan();
+        if (Keys is null)
+        {
+            map[0] = 0;
+        }
+        else
+        {
+            other.Keys!.MergeInto(Keys, Numbers.Upto(count, ref numbers), map);
+            foreach (AggregateSlot slot in Slots)
+            {
+                slot.EnsureGroups(Keys.Count);
+            }
+        }
+
+        ReadOnlySpan<int> all = Numbers.Upto(count, ref numbers);
+        for (int i = 0; i < Slots.Length; i++)
+        {
+            if (_inputs[i] != Settled && (apart is null || !apart[i]))
+            {
+                Slots[i].MergeFrom(other.Slots[i], all, map);
+            }
+        }
+
+        Buffers.Blocks.Return(rented);
+        return owned;
+    }
+    /// <summary>The input of an aggregate settled before the scan, which is never stepped.</summary>
+    internal const int Settled = -2;
+    /// <summary>
+    /// The rows a range of one group must average for its batch to be folded a range at a time:
+    /// below, the call per aggregate and per range outweighs the rows it folds, and the batch is
+    /// folded row by row instead.
+    /// </summary>
+    internal const int ShortRange = 64;
+    /// <summary>The aggregate's input over the batch: its column, and the rows the scan kept, or those its filter keeps of them.</summary>
+    private BatchInput Input(long number, CanonicalArena arena, int slot, int rows, ReadOnlySpan<ulong> selection)
+    {
+        int column = _inputs[slot];
+        int filter = _filterOf[slot];
+        int order = _orders is null ? -1 : _orders[slot];
+        return new BatchInput(
+            number, arena, column >= 0 ? _nodes[column] : -1, rows, filter < 0 ? selection : _masks!.Selection(filter), _startRow, _settled,
+            order >= 0 ? _nodes[order] : -1, Piece);
+    }
+    /// <summary>Whether the aggregate has rows of the batch to fold: none when its filter keeps none.</summary>
+    private bool Folds(int slot) => _filterOf[slot] < 0 || !_masks!.KeepsNone(_filterOf[slot]);
+    // Each slot's twin (TwinOf), made at the first batch.
+    private int[]? _twins;
+    /// <summary>
+    /// The slot that folds in <paramref name="slot"/>'s pass (<see cref="AggregateSlot.StepRowsPaired"/>), or
+    /// -1: the next one of the same type, the same aggregate over another column, both unfiltered, their
+    /// states in the same records, among the first 64 slots; each slot the twin of one at most.
+    /// </summary>
+    private int TwinOf(int slot)
+    {
+        if (_twins is null)
+        {
+            int[] twins = new int[Slots.Length];
+            twins.AsSpan().Fill(-1);
+            ulong taken = 0;
+            for (int i = 0; i < Math.Min(Slots.Length, 64); i++)
+            {
+                if (((taken >> i) & 1) != 0 || _inputs[i] == Settled || _filterOf[i] >= 0 || Slots[i].Bound is not { } records)
+                {
+                    continue;
+                }
+
+                for (int j = i + 1; j < Math.Min(Slots.Length, 64); j++)
+                {
+                    if (((taken >> j) & 1) == 0 && _inputs[j] != Settled && _filterOf[j] < 0 && Slots[j].GetType() == Slots[i].GetType()
+                        && ReferenceEquals(Slots[j].Bound, records))
+                    {
+                        twins[i] = j;
+                        taken |= (1UL << i) | (1UL << j);
+                        break;
+                    }
+                }
+            }
+
+            _twins = twins;
+        }
+
+        return _twins[slot];
+    }
+    /// <summary>
+    /// The slot of a count of rows in the records, unfiltered, and the fixed slot that can carry it in its
+    /// own pass: unfiltered too, its state in the same record, and when <paramref name="large"/> records
+    /// pass the cache, a state of 16 bytes at most (<see cref="CarriedBytes"/>). The carrier is -1 when no
+    /// slot can; both are when there is no such count.
+    /// </summary>
+    private (int Count, int Carrier) CountCarrier(bool large)
+    {
+        int count = Array.FindIndex(Slots, slot => slot is CountSlot<uint> or CountSlot<long>);
+        if (count < 0 || _filterOf[count] >= 0 || Slots[count].Bound is not { } records)
+        {
+            return (-1, -1);
+        }
+
+        for (int i = 0; i < Slots.Length; i++)
+        {
+            if (i != count && _filterOf[i] < 0 && Slots[i].CarriesCount && ReferenceEquals(Slots[i].Bound, records)
+                && (!large || Slots[i].StateBytes <= 16))
+            {
+                return (count, i);
+            }
+        }
+
+        return (count, -1);
+    }
+}
