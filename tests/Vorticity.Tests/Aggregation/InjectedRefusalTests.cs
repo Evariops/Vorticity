@@ -83,6 +83,60 @@ public sealed partial class InjectedRefusalTests
     }
 
     /// <summary>
+    /// A heap that runs out as a part's groups are read back from the scratch, on an object no budget counts, has the part give
+    /// back what it holds and start again, as a budget that refuses it does: the group by failed by an
+    /// <see cref="OutOfMemoryException"/>, one of 320 that ran 32 at once in a gibibyte.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task APartReadBackStartsAgainOnceTheHeapRunsOut(int degree)
+    {
+        string path = await WriteAsync();
+        try
+        {
+            string expected = await RunAsync(degree, path, NamesAsync, refusals: null);
+            long refused = 0;
+            for (int seed = 0; seed < 6; seed++)
+            {
+                QueryMemoryBudget budget = new QueryMemoryBudget(1L << 20);
+                string scratch = TestScratch.Create("vorticity-refused-");
+                try
+                {
+                    using InjectedRefusals refusals = InjectedRefusals.Arm(1_000, seed, heap: true);
+                    Assert.Equal(expected, await RunAsync(degree, path, NamesAsync, refusals, budget, scratch));
+                    refused += refusals.HeapFailed;
+                    Assert.Equal(0, budget.ReservedBytes);
+                    Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
+                }
+                finally
+                {
+                    Directory.Delete(scratch, recursive: true);
+                }
+            }
+
+            Assert.True(refused > 0, "the heap never ran out: no part was read back");
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+
+        static async Task<string> NamesAsync(VortexFile file)
+        {
+            List<string> answers = [];
+            await foreach (NameTotal total in file.Scan<Row>().GroupBy(r => r.Name).Select(g => (g.Key, g.Count(), g.Sum(r => r.Value)))
+                .As<NameTotal>().ToRecordsAsync(Ct))
+            {
+                answers.Add($"{total.Name} {total.Count} {total.Total}");
+            }
+
+            answers.Sort(StringComparer.Ordinal);
+            return string.Join('\n', answers);
+        }
+    }
+
+    /// <summary>
     /// The query run unrefused, then under twenty seeds of refusals one take in <paramref name="oneIn"/>: each run gives the
     /// same answer, or a <see cref="VortexMemoryException"/> when it <paramref name="mayBeRefused"/>, reserves nothing once it
     /// ended, and leaves its scratch empty.

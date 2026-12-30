@@ -954,7 +954,8 @@ internal sealed class RunMerge(
     /// would make the room, it keeps half its hashes and leaves the others to a part of their own (<see cref="Halve"/>), a
     /// part of a section's when a section's are too many, read with the section's others and kept apart from them. One group
     /// that outweighs the budget by its distinct values is merged in four times as many passes, and so on, each a read of
-    /// the part's runs that keeps a share of the values alone (<see cref="PairPass"/>).
+    /// the part's runs that keeps a share of the values alone (<see cref="PairPass"/>). A heap that runs out refuses it as
+    /// the budget does.
     /// </summary>
     /// <remarks>
     /// Halves make the part's tables smaller, passes its tables and the distinct pairs of the section it reads, neither the
@@ -980,10 +981,26 @@ internal sealed class RunMerge(
             {
                 return await MergeAsync(SpanOf(part), passes, step, attempt, cancellationToken).ConfigureAwait(false);
             }
-            catch (VortexMemoryException refused) when (refused.Asked > 0)
+            catch (OutOfMemoryException failure) when (past)
+            {
+                throw memory.HeapExceeded("group by", 0, again: false, failure);
+            }
+            catch (Exception failure) when (failure is OutOfMemoryException or VortexMemoryException { Asked: > 0 })
             {
                 ahead?.Release();
-                step.Refused(attempt.Held, refused.Asked);
+                long asked = memory.Ceiling;
+                if (failure is VortexMemoryException refused)
+                {
+                    asked = refused.Asked;
+                }
+                else
+                {
+                    // The heap ran out on an object of its own, a section's states: no count tells what it lacks, and the whole
+                    // budget is asked for, as for a block (QueryMemory.HeapExceeded).
+                    QueryMemoryBudget.Process.MakeRoom();
+                }
+
+                step.Refused(attempt.Held, asked);
                 if (await step.RoomAsync(step.Asked, cancellationToken).ConfigureAwait(false))
                 {
                     continue;
@@ -1241,6 +1258,7 @@ internal sealed class RunMerge(
                 keys.ReadKeys(ref reader, into);
             }
 
+            InjectedRefusals.FailHeap();
             AggregateSlot[] read = AggregationPartition.NewSlots(plan, settled, source, out GroupRecords? records, attempt.Reading);
             try
             {
