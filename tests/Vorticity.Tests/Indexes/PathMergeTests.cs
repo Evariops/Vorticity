@@ -5,6 +5,7 @@
 using System;
 using System.Collections.Generic;
 using Vorticity.Aggregating;
+using Vorticity.Buffers;
 using Vorticity.Indexes;
 using Vorticity.Writing;
 using Xunit;
@@ -67,7 +68,7 @@ public sealed class PathMergeTests
     /// <summary>A child's region: the emitter "wide" with 40 paths of one element named by the child, "narrow" with three shared ones.</summary>
     private static byte[] Region(int child)
     {
-        PrefixTable table = new PrefixTable(measures: 1, memory: null);
+        PrefixTable table = new PrefixTable(measures: 1, MemoryAccount.Kept);
         try
         {
             Int128[] one = [1];

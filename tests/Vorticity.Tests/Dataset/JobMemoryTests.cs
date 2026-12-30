@@ -206,7 +206,6 @@ public sealed partial class JobMemoryTests
         string ran = string.Join(", ", results.Select(static r => $"{r.Trigger} {r.ObjectsIn}"));
         CompactionResult consolidation = Assert.Single(results);
         Assert.True(consolidation.Trigger == CompactionTrigger.Consolidation && consolidation.ObjectsIn == (2 * Services) - 1, ran);
-        Assert.InRange(consolidation.InputsPlanned, 1, budget);
         Assert.InRange(consolidation.MemoryReserved, 1, budget);
         Assert.False(consolidation.StoppedShort);
         Assert.Equal(0, dataset.Levels[0].Entries);

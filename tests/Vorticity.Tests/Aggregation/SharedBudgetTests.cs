@@ -14,7 +14,7 @@ namespace Vorticity.Tests.Aggregation;
 /// The budgets a host shares among sessions, and the process's beneath them. They reserve against the
 /// process's own budget, which every query of the process shares: they run alone.
 /// </summary>
-[Collection(nameof(CorePressureCollection))]
+[Collection(nameof(MemoryPeaksCollection))]
 [Trait("Category", "RunsAlone")]
 public sealed partial class SharedBudgetTests
 {
@@ -23,27 +23,18 @@ public sealed partial class SharedBudgetTests
     {
         // Each budget's ceiling is the whole of what the process leaves its queries: together they pass
         // it, and the process's own count refuses what would pass it, whichever budget asks. A parent of
-        // a fixed ceiling stands for the process: the process's own moves with what the rest of it
-        // holds, and under the full suite, read while the heap held other tests' garbage, the collection
-        // the process's budget runs before it refuses gave back more than a quarter of it, and the
-        // second budget's reservation passed (2026-10-09).
+        // a fixed ceiling stands for the process, whose own moves with what the rest of it holds.
         long ceiling = 64L << 20;
-        QueryMemoryBudget process = Budgets.Of(ceiling);
+        QueryMemoryBudget process = Budgets.Of(ceiling, process: null);
         QueryMemoryBudget first = Budgets.Of(ceiling, process);
         QueryMemoryBudget second = Budgets.Of(ceiling, process);
-        QueryMemory one = new QueryMemory(first);
-        QueryMemory other = new QueryMemory(second);
-        try
+        using (TestMemory one = new TestMemory(first))
+        using (TestMemory other = new TestMemory(second))
         {
-            Assert.True(one.TryGrow(ceiling / 2));
-            Assert.False(other.TryGrow(ceiling / 2 + (ceiling / 4)));
+            Assert.True(one.Account.TryTake(ceiling / 4));
+            Assert.False(other.Account.TryTake(ceiling / 2));
             Assert.Equal(0, second.ReservedBytes);
-            Assert.True(other.TryGrow(ceiling / 4));
-        }
-        finally
-        {
-            one.Dispose();
-            other.Dispose();
+            Assert.True(other.Account.TryTake(ceiling / 4));
         }
 
         Assert.Equal(0, first.ReservedBytes);
@@ -69,19 +60,15 @@ public sealed partial class SharedBudgetTests
             VortexFile gone = await leaving.OpenAsync(path, cancellationToken: Ct);
             Assert.Equal(100_000, (await gone.Scan<Row>().GroupBy(r => r.Key).Select(g => g.Count()).ToListAsync(Ct)).Count);
 
-            // A query of the staying session in flight, its groups held, while the other is disposed:
-            // delivered whole, its reservation stays as it is while its reader waits, where parts merged
-            // and built in the background would change it.
+            // A query of the staying session in flight, its groups held, while the other is disposed.
             Aggregation<long> sums = kept.Scan<Row>().GroupBy(r => r.Key).Select(g => g.Sum(x => x.Value));
-            sums.Plan.CoreParted = false;
             await using ValueEnumerator<long> reading = sums.GetAsyncEnumerator(Ct);
             Assert.True(await reading.MoveNextAsync());
-            long held = budget.ReservedBytes;
-            Assert.True(held > 0);
+            Assert.True(budget.ReservedBytes > 0);
             await gone.DisposeAsync();
             await leaving.DisposeAsync();
             Assert.Equal(256L << 20, budget.CeilingBytes);
-            Assert.Equal(held, budget.ReservedBytes);
+            Assert.True(budget.ReservedBytes > 0);
             int read = 1;
             while (await reading.MoveNextAsync())
             {
@@ -102,7 +89,7 @@ public sealed partial class SharedBudgetTests
     public async Task ASmallQueryBesideABigOneUnderPressureEndsAndSoDoesTheBigOne()
     {
         // A big query whose lanes' tables its budget cannot hold, and a small one beside it under the
-        // same budget: the small one keeps its share, the big one ends in the core.
+        // same budget: both end.
         string big = await WriteAsync(100_000, 1_200_000);
         string small = await WriteAsync(1_000, 50_000);
         try
@@ -162,13 +149,13 @@ public sealed partial class SharedBudgetTests
     [Fact]
     public void WhatWasLetGoNeverCountsPastWhatTheHeapHolds()
     {
-        QueryMemoryBudget process = Budgets.Of(64L << 30, process: null);
+        QueryMemoryBudget process = QueryMemoryBudget.Process;
         GC.Collect(0, GCCollectionMode.Forced, blocking: true);
-        Assert.True(process.CanReserve(1));
+        Assert.True(process.Ceiling.HasRoom(1, laysOut: false));
         long before = process.CeilingBytes;
         LetGo128();
         GC.Collect(0, GCCollectionMode.Forced, blocking: true);
-        Assert.True(process.CanReserve(64 * 1024), $"{process.CeilingBytes:N0} bytes left to the queries, {before:N0} before");
+        Assert.True(process.Ceiling.HasRoom(64 * 1024, laysOut: false), $"{process.CeilingBytes:N0} bytes left to the queries, {before:N0} before");
         Assert.True(process.CeilingBytes >= before / 2, $"{process.CeilingBytes:N0} bytes left to the queries, {before:N0} before");
     }
 
@@ -185,15 +172,15 @@ public sealed partial class SharedBudgetTests
             held[i] = new object();
         }
 
-        QueryMemoryBudget process = Budgets.Of(64L << 30, process: null);
+        QueryMemoryBudget process = QueryMemoryBudget.Process;
         GC.Collect(0, GCCollectionMode.Forced, blocking: true);
-        Assert.True(process.CanReserve(1));
+        Assert.True(process.Ceiling.HasRoom(1, laysOut: false));
         long before = process.CeilingBytes;
         for (int turn = 0; turn < 5; turn++)
         {
             LetGo128();
             GC.Collect(2, GCCollectionMode.Forced, blocking: false);
-            Assert.True(process.CanReserve(64 * 1024), $"{process.CeilingBytes:N0} bytes left to the queries, {before:N0} before");
+            Assert.True(process.Ceiling.HasRoom(64 * 1024, laysOut: false), $"{process.CeilingBytes:N0} bytes left to the queries, {before:N0} before");
             Assert.True(process.CeilingBytes >= before / 2, $"{process.CeilingBytes:N0} bytes left to the queries, {before:N0} before");
         }
 
@@ -222,24 +209,24 @@ public sealed partial class SharedBudgetTests
     {
         const int Bytes = 64 << 20;
         QueryMemoryBudget process = QueryMemoryBudget.Process;
-        using QueryMemory memory = new QueryMemory(process);
-        Assert.True(Blocks.TryRent(memory, Bytes, out Block<byte> block));
-        Blocks.Return(memory, block);
+        using TestMemory memory = new TestMemory(process);
+        Assert.True(Blocks.TryRent(memory.Account, Bytes, out Block<byte> block));
+        Blocks.Return(memory.Account, block);
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
-        Assert.True(process.CanReserve(1));
+        Assert.True(process.Ceiling.HasRoom(1, laysOut: false));
         long before = process.RestParts.Heap.Rest;
         for (int i = 0; i < 64; i++)
         {
-            Assert.True(Blocks.TryRent(memory, Bytes, out block));
+            Assert.True(Blocks.TryRent(memory.Account, Bytes, out block));
             if (collects && i % 16 == 0)
             {
                 GC.Collect(i % 32 == 0 ? 0 : 1, GCCollectionMode.Forced, blocking: true);
             }
 
-            Blocks.Return(memory, block);
+            Blocks.Return(memory.Account, block);
         }
 
-        Assert.True(process.CanReserve(1));
+        Assert.True(process.Ceiling.HasRoom(1, laysOut: false));
         long after = process.RestParts.Heap.Rest;
         Assert.True(after <= before + (2L * Bytes), $"{after:N0} bytes the rest's, {before:N0} before: {process.RestParts}");
     }
@@ -251,23 +238,23 @@ public sealed partial class SharedBudgetTests
         const int Bytes = 48 << 20;
         const int Count = 12;
         QueryMemoryBudget process = QueryMemoryBudget.Process;
-        using QueryMemory memory = new QueryMemory(process);
+        using TestMemory memory = new TestMemory(process);
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
-        Assert.True(process.CanReserve(1));
+        Assert.True(process.Ceiling.HasRoom(1, laysOut: false));
         long before = process.RestParts.Heap.Rest;
         Block<byte>[] blocks = new Block<byte>[Count];
         for (int i = 0; i < Count; i++)
         {
-            Assert.True(Blocks.TryRent(memory, Bytes, out blocks[i]));
+            Assert.True(Blocks.TryRent(memory.Account, Bytes, out blocks[i]));
         }
 
         foreach (Block<byte> block in blocks)
         {
-            Blocks.Return(memory, block);
+            Blocks.Return(memory.Account, block);
         }
 
         Assert.True(ProcessHeap.Kept >= (long)Bytes * Count);
-        Assert.True(process.CanReserve(1));
+        Assert.True(process.Ceiling.HasRoom(1, laysOut: false));
         long after = process.RestParts.Heap.Rest;
         Assert.True(after <= before + (4L * Bytes), $"{after:N0} bytes the rest's, {before:N0} before: {process.RestParts}");
     }

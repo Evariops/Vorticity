@@ -17,10 +17,9 @@ public sealed class NeverRefusedTests(MemoryWallTests.Files files) : IClassFixtu
     /// The takes refused, one in so many of those within the budget's ceiling, and of those past it too, as in a process with
     /// no room of its own: under a budget that holds every question, then under one that few fit in.
     /// </summary>
-    private static readonly (int OneIn, bool Past, long Budget)[] s_draws =
+    private static readonly (int OneIn, long Budget)[] s_draws =
     [
-        (2, false, 1L << 30), (7, false, 1L << 30), (2, true, 1L << 30), (50, true, 1L << 30),
-        (3, false, 4L << 20), (3, true, 4L << 20), (20, true, 4L << 20),
+        (2, 1L << 30), (7, 1L << 30), (50, 1L << 30), (2, 4L << 20), (3, 4L << 20), (20, 4L << 20),
     ];
 
     /// <summary>What the wall's questions leave out: rows as they are, some of them, the last ones first.</summary>
@@ -58,13 +57,13 @@ public sealed class NeverRefusedTests(MemoryWallTests.Files files) : IClassFixtu
         long refused = 0;
         for (int seed = 0; seed < s_draws.Length; seed++)
         {
-            (int oneIn, bool past, long bytes) = s_draws[seed];
-            string draw = $"one in {oneIn}{(past ? ", past the ceiling too" : "")}, seed {seed}, under {bytes >> 20} MiB";
+            (int oneIn, long bytes) = s_draws[seed];
+            string draw = $"one in {oneIn}, seed {seed}, under {bytes >> 20} MiB";
             QueryMemoryBudget budget = Budgets.Of(bytes);
             string scratch = TestScratch.Create("vorticity-never-refused-");
             try
             {
-                using InjectedRefusals refusals = InjectedRefusals.Arm(oneIn, seed, past);
+                using InjectedRefusals refusals = InjectedRefusals.Arm(oneIn, seed);
                 long answer = await AskAsync(ask, degree, budget, scratch);
                 refused += refusals.Refused;
                 if (answer != expected)
@@ -109,7 +108,7 @@ public sealed class NeverRefusedTests(MemoryWallTests.Files files) : IClassFixtu
                 options.MemoryBudget = budget;
             });
             await using VortexFile file = await session.OpenAsync(files.FewPath, cancellationToken: Ct);
-            using InjectedRefusals refusals = InjectedRefusals.Arm(200, seed, past: true);
+            using InjectedRefusals refusals = InjectedRefusals.Arm(200, seed);
             Assert.All(await Task.WhenAll(Enumerable.Range(0, Together).Select(_ => Task.Run(() => ask(file), Ct))), answer => Assert.Equal(expected, answer));
             Assert.True(budget.PeakBytes <= MemoryWallTests.Budget, $"seed {seed}: {budget.PeakBytes >> 10} KiB held at the peak, under {MemoryWallTests.Budget >> 10}");
             Assert.Equal(0, budget.ReservedBytes);

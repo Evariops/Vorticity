@@ -11,14 +11,12 @@ using Xunit;
 namespace Vorticity.Tests.Aggregation;
 
 /// <summary>
-/// The spill of the lanes' tables: a group by whose budget cannot hold its lanes' tables, on keys or
-/// states the core cannot take (a text, a composite holding one, a text's extremes, distinct counts),
-/// writes each table to the scratch when the budget holds it no more, then reads the runs back part by
-/// part, exact, every reservation and every file given back; and a key of six columns as its tuple, which
-/// the core takes and spills by its parts. Budgets are set against the result: what one lane holds once it
-/// has met every row.
+/// The spill of the lanes' tables: a group by whose budget cannot hold them, by a text, a composite, a tuple of six columns,
+/// of a text's extremes or of distinct counts, writes them to the scratch when the budget holds them no more, then reads
+/// them back packet by packet, exact, everything held and every file given back. Budgets are set against the result: what
+/// one lane holds once it has met every row.
 /// </summary>
-[Collection(nameof(CorePressureCollection))]
+[Collection(nameof(MemoryPeaksCollection))]
 [Trait("Category", "RunsAlone")]
 public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shared>
 {
@@ -27,7 +25,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
     /// <summary>What the rows of the theories share: see <see cref="SharedAsync"/>.</summary>
     private static readonly ConcurrentDictionary<string, Lazy<Task<object>>> s_shared = new(StringComparer.Ordinal);
 
-    public static TheoryData<int, int> Budgets => new TheoryData<int, int>
+    public static TheoryData<int, int> Shares => new TheoryData<int, int>
     {
         { 1, 200 },
         { 1, 50 },
@@ -39,14 +37,14 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
     };
 
     [Theory]
-    [MemberData(nameof(Budgets))]
+    [MemberData(nameof(Shares))]
     public async Task ATextKeySpillsAndEndsExact(int degree, int percent)
     {
         await ExactAsync(degree, percent, "names", Names, (NameTotal total) => total.Name, await NameTotalsAsync());
     }
 
     [Theory]
-    [MemberData(nameof(Budgets))]
+    [MemberData(nameof(Shares))]
     public async Task ATextAndAnIntegerSpillAndEndExact(int degree, int percent)
     {
         Dictionary<(string, int), PairTotal> expected = await SharedAsync("names and smalls", async () =>
@@ -55,16 +53,13 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
             return rows.GroupBy(r => (r.Name, r.Small))
                 .ToDictionary(g => g.Key, g => new PairTotal(g.Key.Name, g.Key.Small, g.Count(), g.Sum(r => r.Value)));
         });
-        AggregationRun run = await ExactAsync(
+        await ExactAsync(
             degree,
             percent,
             "names and smalls",
             file => file.Scan<Row>().GroupBy(r => (r.Name, r.Small)).Select(g => (g.Key.Name, g.Key.Small, g.Count(), g.Sum(x => x.Value))),
             (PairTotal total) => (total.Name, total.Small),
             expected);
-
-        // An emptied table that kept its arrays left the budget no room for the next: 64 rows a run, 16,600 of them.
-        Assert.True(run.SpilledRuns < 1_000, $"{run.SpilledRuns:N0} runs written");
     }
 
     [Theory]
@@ -96,19 +91,14 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
     [InlineData(14, 10)]
     public async Task AKeyOfSixValuesSpillsAsItsTuplesAndEndsExact(int degree, int percent)
     {
-        // The same six columns as the tuple of their values, a key of 64 bytes the core takes: the governor
-        // turns to the core, whose parts go to the scratch and come back.
-        AggregationRun run = await ExactAsync(
+        // The same six columns as the tuple of their values, a key of 64 bytes.
+        await ExactAsync(
             degree,
             percent,
             "six columns",
             SixColumns,
             (SixCount count) => (count.Name, count.Key, count.Small, count.Text, count.Wide, count.Value),
             await SixCountsAsync());
-        if (percent <= 50)
-        {
-            Assert.NotNull(run.Core);
-        }
     }
 
     /// <summary>A count by six columns: two texts and four integers.</summary>
@@ -301,7 +291,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
     }
 
     [Theory]
-    [MemberData(nameof(Budgets))]
+    [MemberData(nameof(Shares))]
     public async Task ATextsExtremesByAnIntegerSpillAndEndExact(int degree, int percent)
     {
         Dictionary<int, KeyTexts> expected = await SharedAsync("texts' extremes by key", async () =>
@@ -321,7 +311,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
     }
 
     [Theory]
-    [MemberData(nameof(Budgets))]
+    [MemberData(nameof(Shares))]
     public async Task ADistinctCountByAnIntegerSpillsAndEndsExact(int degree, int percent)
     {
         Dictionary<int, KeyCount> expected = await SharedAsync("distinct values by key", async () =>
@@ -429,45 +419,6 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
     }
 
     /// <summary>
-    /// A budget that writes many small runs and merges them in many parts: the runs are gathered as they come and before they
-    /// are merged, each byte read three times at the most, a page of the budget at a time rather than the stretch a part of
-    /// every run takes, many times smaller.
-    /// </summary>
-    [Fact]
-    public async Task ManySmallRunsAreGatheredBeforeTheyAreMerged()
-    {
-        (string path, Row[] rows) = await Fixture.Async;
-        Dictionary<string, TextTotal> expected = rows.GroupBy(r => r.Text).ToDictionary(g => g.Key, g => new TextTotal(g.Key, g.Count(), g.Sum(r => r.Value)));
-        string scratch = TestScratch.Create("vorticity-group-spill-");
-        try
-        {
-            QueryMemoryBudget budget = Budgets.Of(1L << 20, QueryMemoryBudget.Process);
-            await using VortexSession session = Session(1, budget, scratch);
-            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
-            Vorticity.Aggregation grouped = file.Scan<Row>().GroupBy(r => r.Text).Select(g => (g.Key, g.Count(), g.Sum(x => x.Value)));
-            Dictionary<string, TextTotal> read = [];
-            await foreach (TextTotal total in grouped.As<TextTotal>().ToRecordsAsync(Ct))
-            {
-                read.Add(total.Text, total);
-            }
-
-            Assert.Equal(expected, read);
-            AggregationRun run = grouped.Plan.LastRun!;
-            long page = budget.CeilingBytes / 64;
-            long stretch = run.SpilledBytes / Math.Max(1, (long)run.SpilledRuns * run.MergeParts);
-            Assert.True(run.SpilledRuns > 8 && run.MergeParts > 8, $"{run.SpilledRuns} runs in {run.MergeParts} parts");
-            Assert.True(8 * stretch < page, $"{run.SpilledBytes} bytes in {run.SpilledRuns} runs and {run.MergeParts} parts");
-            Assert.True(10 * run.SpillReads * page <= 11 * run.SpillReadBytes, $"{run.SpillReads} reads of {run.SpillReadBytes} bytes, {page} a page");
-            Assert.InRange(run.SpillReadBytes, 2 * run.SpilledBytes, 3 * run.SpilledBytes);
-            Assert.Equal(0, budget.ReservedBytes);
-        }
-        finally
-        {
-            Directory.Delete(scratch, recursive: true);
-        }
-    }
-
-    /// <summary>
     /// The arrays of a table written to the scratch, and of a part refused memory as it is read back, go back to the pool: a
     /// question whose groups spill, beside another that holds memory, makes few of them again once one like it ran. Left to the
     /// collector, they were made anew for each run.
@@ -483,7 +434,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
             QueryMemoryBudget budget = Budgets.Of(2L << 20);
             await using VortexSession session = Session(1, budget, scratch);
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
-            using QueryMemory another = new QueryMemory(budget);
+            using TestMemory another = new TestMemory(budget);
             long least = long.MaxValue;
             for (int round = 0; round < 4; round++)
             {
@@ -499,7 +450,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
                 }
 
                 Assert.Equal(groups, read);
-                Assert.True(grouped.Plan.LastRun!.SpilledRuns > 8, $"{grouped.Plan.LastRun.SpilledRuns} runs");
+                Assert.True(grouped.Plan.LastSpilledBytes > 0, "no page written");
                 least = Math.Min(least, GC.GetTotalAllocatedBytes(precise: true) - before);
             }
 
@@ -509,50 +460,6 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
         finally
         {
             Directory.Delete(scratch, recursive: true);
-        }
-    }
-
-    [Fact]
-    public async Task LanesThatEachMeetMostKeysRetireAndWriteNothing()
-    {
-        // The texts, 50 000 values over 1.2M rows, each lane of 14 meeting most of them. Under three, four
-        // and six times what one lane holds at its peak, the lanes that cannot grow merge into one table
-        // and retire, and nothing goes to the scratch; without that, they spill. Measured from 1.5 to 14
-        // times on 2026-10-09: retiring wrote nothing from 2.5 up, 0 to 4 runs at 2 and 22 at 1.5, where
-        // the shared table's doubling did not fit; without it, 25 to 67 runs at every one. A single budget
-        // at 2.5 sat on that edge, and its unit, one lane's peak, moves with what a lane holds beside its
-        // groups. At four, the shared table sat at its growth point as the last lanes merged and went to
-        // the scratch five times, until it filled tighter rather than doubled (WideKeyTable.Squeeze).
-        (string path, Row[] rows) = await Fixture.Async;
-        Dictionary<string, TextTotal> expected = rows.GroupBy(r => r.Text).ToDictionary(g => g.Key, g => new TextTotal(g.Key, g.Count(), g.Sum(r => r.Value)));
-        Func<VortexFile, Vorticity.Aggregation> query = file => file.Scan<Row>().GroupBy(r => r.Text).Select(g => (g.Key, g.Count(), g.Sum(x => x.Value)));
-        long result = await PeakAsync<TextTotal>(path, query);
-        foreach ((int tenths, bool retire) in ((int, bool)[])[(30, true), (40, true), (60, true), (40, false)])
-        {
-            string scratch = TestScratch.Create("vorticity-group-spill-");
-            try
-            {
-                QueryMemoryBudget budget = Budgets.Of(result / 10 * tenths);
-                await using VortexSession session = Session(14, budget, scratch);
-                await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
-                Vorticity.Aggregation grouped = query(file);
-                grouped.Plan.LanesRetire = retire;
-                Dictionary<string, TextTotal> read = [];
-                await foreach (TextTotal total in grouped.As<TextTotal>().ToRecordsAsync(Ct))
-                {
-                    read.Add(total.Text, total);
-                }
-
-                Assert.Equal(expected, read);
-                int runs = grouped.Plan.LastRun!.SpilledRuns;
-                Assert.True(retire ? runs == 0 : runs > 0, $"{runs} runs under {tenths} tenths of one lane's peak, retiring {retire}");
-                Assert.Equal(0, budget.ReservedBytes);
-                Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
-            }
-            finally
-            {
-                Directory.Delete(scratch, recursive: true);
-            }
         }
     }
 
@@ -645,13 +552,12 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
     }
 
     /// <summary>
-    /// Fewer values than a run has sections, long enough to pass the budget: the sections no value falls in hold no byte of
-    /// the run, and each value is told once.
+    /// Fewer values than there are packets, long enough to pass the budget: each value is told once.
     /// </summary>
     [Theory]
     [InlineData(100)]
     [InlineData(1_000)]
-    public async Task ADistinctOfAFewLongTextsSpillsSectionsThatHoldNothing(int values)
+    public async Task ADistinctOfAFewLongTextsSpillsAndTellsEachOnce(int values)
     {
         Named[] rows = new Named[8_000];
         for (int row = 0; row < rows.Length; row++)
@@ -674,13 +580,11 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
             await using VortexSession session = Session(1, budget, scratch);
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             Aggregation<string?> names = file.Scan<Named>().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.Name).Distinct();
-            AggregationPartition[] watched = [];
-            ((DistinctQuery)names.Query).Plan.Watch = partitions => watched = partitions;
             List<string?> read = await names.ToListAsync(Ct);
             HashSet<string?> expected = [.. rows.Select(r => r.Name)];
             Assert.Equal(expected.Count, read.Count);
             Assert.True(expected.SetEquals(read));
-            Assert.True(Assert.Single(watched).Evicted, $"nothing spilled under {budget.CeilingBytes:N0} bytes of a peak of {budget.PeakBytes:N0}");
+            Assert.True(((DistinctQuery)names.Query).Plan.LastSpilledBytes > 0, $"nothing spilled under {budget.CeilingBytes:N0} bytes of a peak of {budget.PeakBytes:N0}");
             Assert.Equal(0, budget.ReservedBytes);
             Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
         }
@@ -734,7 +638,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
         string scratch = TestScratch.Create("vorticity-group-spill-");
         try
         {
-            QueryMemoryBudget budget = Budgets.Of(result / 10) { BoundsAsProcess = true };
+            QueryMemoryBudget budget = Budgets.Of(result / 10);
             await using VortexSession session = Session(4, budget, scratch);
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             await Assert.ThrowsAsync<VortexMemoryException>(async () =>
@@ -886,7 +790,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
                 bits.Add(price.Name, (BitConverter.DoubleToInt64Bits(price.Sum), BitConverter.DoubleToInt64Bits(price.Mean ?? double.NaN)));
             }
 
-            Assert.True(scratch is null || grouped.Plan.LastRun!.SpilledRuns > 0, "no run written");
+            Assert.True(scratch is null || grouped.Plan.LastSpilledBytes > 0, "no page written");
             return bits;
         }
     }
@@ -917,7 +821,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
             }
 
             Assert.Equal(expected, read);
-            Assert.True(ordered.Plan.LastRun!.SpilledRuns > 0, "no run written");
+            Assert.True(ordered.Plan.LastSpilledBytes > 0, "no page written");
             Assert.Equal(0, budget.ReservedBytes);
             Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
         }
@@ -956,7 +860,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
             }
 
             Assert.Equal(expected, read);
-            Assert.True(ordered.Plan.LastRun!.SpilledRuns > 0, "no run written");
+            Assert.True(ordered.Plan.LastSpilledBytes > 0, "no page written");
             Assert.InRange(ordered.Plan.LastSortedGroups, 125, kept.Length / 4);
             Assert.Equal(0, budget.ReservedBytes);
             Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
@@ -986,7 +890,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
                 break;
             }
 
-            Assert.True(grouped.Plan.LastRun!.SpilledRuns > 0, "no run written");
+            Assert.True(grouped.Plan.LastSpilledBytes > 0, "no page written");
             Assert.Equal(0, budget.ReservedBytes);
             Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
         }
@@ -1058,7 +962,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
                 }
 
                 Assert.Equal(expected, read);
-                Assert.True(grouped.Plan.LastRun!.SpilledRuns > 0, "no run written");
+                Assert.True(grouped.Plan.LastSpilledBytes > 0, "no page written");
             }
         }
         finally
@@ -1136,11 +1040,10 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
     /// <summary>
     /// The query under a budget of <paramref name="percent"/> of its result, at <paramref name="degree"/>:
     /// every group's answer, written to the scratch under half and a tenth of it, nothing at one lane under
-    /// twice it; the peak of the lanes' tables within 6 % of the ceiling, nothing reserved and no file left
-    /// after. The run, for what the test checks more. <paramref name="name"/> names the query, whose peak
-    /// the rows of a theory share.
+    /// twice it; the ceiling never passed, nothing held and no file left after. <paramref name="name"/> names the query, whose
+    /// peak the rows of a theory share.
     /// </summary>
-    private static async Task<AggregationRun> ExactAsync<TResult, TKey>(
+    private static async Task ExactAsync<TResult, TKey>(
         int degree, int percent, string name, Func<VortexFile, Vorticity.Aggregation> query, Func<TResult, TKey> keyOf, Dictionary<TKey, TResult> expected)
         where TResult : IVortexRecord<TResult>
         where TKey : notnull
@@ -1155,43 +1058,30 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             Vorticity.Aggregation grouped = query(file);
             Dictionary<TKey, TResult> read = [];
-            long overdrawn = QueryMemory.OverdrawnBytes;
             await foreach (TResult record in grouped.As<TResult>().ToRecordsAsync(Ct))
             {
                 read.Add(keyOf(record), record);
             }
 
-            // No step gave back what the query no longer held: the spill's parts were given back twice, and the budget
-            // counted less than the query held until it ended. The class runs alone, so the process's count is its own.
-            Assert.Equal(overdrawn, QueryMemory.OverdrawnBytes);
             Assert.Equal(expected.Count, read.Count);
             foreach ((TKey key, TResult answer) in expected)
             {
                 Assert.Equal(answer, read[key]);
             }
 
-            // The lanes' runs, or the core's parts when the governor turned to it.
-            AggregationRun run = grouped.Plan.LastRun!;
-            int runs = run.SpilledRuns + (run.Core?.SpilledParts ?? 0);
+            long written = grouped.Plan.LastSpilledBytes;
             if (percent <= 50)
             {
-                Assert.True(runs > 0, $"no run written under {budget.CeilingBytes:N0} bytes of {result:N0}");
+                Assert.True(written > 0, $"no page written under {budget.CeilingBytes:N0} bytes of {result:N0}");
             }
             else if (degree == 1)
             {
-                Assert.Equal(0, runs);
+                Assert.Equal(0, written);
             }
 
-            // The lanes' tables keep within their budget; the core, under pressure, takes past it what a
-            // stack asks more, and gives everything back (CorePressureTests).
-            if (run.Core is null)
-            {
-                Assert.True(budget.PeakBytes <= budget.CeilingBytes, $"peak {budget.PeakBytes:N0} of {budget.CeilingBytes:N0}");
-            }
-
+            Assert.InRange(budget.PeakBytes, 1, budget.CeilingBytes);
             Assert.Equal(0, budget.ReservedBytes);
             Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
-            return run;
         }
         finally
         {

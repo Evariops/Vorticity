@@ -140,12 +140,13 @@ public sealed class DistinctBitsTests
         Assert.Equal(expected, Walked(own.All()));
 
         // Group 3 of the other into group 6, then again: nothing new.
-        long added = own.MergeGroup(other, 3, 6);
+        long already = counts[6];
+        own.MergeGroup(other, 3, 6, counts);
         int before = expected.Count;
         expected.UnionWith(theirs.Where(pair => pair.Item1 == 3).Select(pair => (6, pair.Item2)));
-        Assert.Equal(expected.Count - before, added);
-        Assert.Equal(0, own.MergeGroup(other, 3, 6));
-        counts[6] += added;
+        Assert.Equal(expected.Count - before, counts[6] - already);
+        own.MergeGroup(other, 3, 6, counts);
+        Assert.Equal(expected.Count - before, counts[6] - already);
         Assert.Equal(expected, Walked(own.All()));
         for (int group = 0; group < 7; group++)
         {
@@ -194,54 +195,12 @@ public sealed class DistinctBitsTests
         }
 
         Assert.Equal(step == 1, pairs.Bits is not null);
-        pairs.Renumber(numbers);
+        Assert.True(pairs.TryRenumber(numbers));
         Assert.Equal(200, pairs.Count);
         for (int i = 0; i < 200; i++)
         {
             Assert.False(pairs.Add(i % 4, i));
             Assert.True(pairs.Add((i + 1) % 4, i));
-        }
-    }
-
-    // Lanes of bits, of pairs and of none, over spans that meet or not, merged at once by groups or by the pairs' parts, their
-    // values their own or numbers each lane gave.
-    [Theory]
-    [InlineData(1, 1, false)]
-    [InlineData(1, 7_919, false)]
-    [InlineData(7_919, 7_919, false)]
-    [InlineData(1, 100_000_007, false)]
-    [InlineData(1, 1, true)]
-    [InlineData(100_000_007, 100_000_007, false)]
-    public async Task EveryLanesPairsCountOnceAGroup(int step, int otherStep, bool numbered)
-    {
-        const int Groups = 50;
-        const int Values = 12_000;
-        Random random = new Random(8);
-        DistinctPairs<int>[] lanes = new DistinctPairs<int>[5];
-        int[][] maps = new int[lanes.Length][];
-        int[][] numbers = new int[lanes.Length][];
-        HashSet<(int, int)> expected = [];
-        for (int p = 0; p < lanes.Length; p++)
-        {
-            DistinctPairs<int> lane = lanes[p] = new DistinctPairs<int>();
-            int[] map = maps[p] = [.. Enumerable.Range(0, Groups).OrderBy(_ => random.Next()).Take(p == 0 ? 0 : Groups - p)];
-            int[] number = numbers[p] = [.. Enumerable.Range(0, Values).OrderBy(_ => random.Next())];
-            lane.EnsureGroups(map.Length);
-            for (int i = 0; i < (p == 0 ? 0 : 9_000); i++)
-            {
-                int group = random.Next(map.Length);
-                int value = numbered ? random.Next(Values) : unchecked(random.Next(p * 900, (p * 900) + 2_000) * (p % 2 == 0 ? step : otherStep));
-                lane.Add(group, value);
-                expected.Add((map[group], numbered ? number[value] : value));
-            }
-        }
-
-        Block<long> counts = Blocks.Allocate<long>(Groups);
-        await PairedParts.CountAsync(
-            lanes, numbered ? numbers : null, Values, maps, Groups, 8, new Spread(new LaneBudget(4), 4), null, counts, TestContext.Current.CancellationToken);
-        for (int group = 0; group < Groups; group++)
-        {
-            Assert.Equal(expected.Count(pair => pair.Item1 == group), counts[group]);
         }
     }
 
@@ -252,7 +211,7 @@ public sealed class DistinctBitsTests
     [InlineData(1, 1_000_003)]
     [InlineData(1_000_003, 1)]
     [InlineData(300, 300)]
-    public async Task ASlotOfOneGroupCountsEachValueOnce(long step, long otherStep)
+    public void ASlotOfOneGroupCountsEachValueOnce(long step, long otherStep)
     {
         Random random = new Random(9);
         FixedDistinctSlot<long>[] lanes = new FixedDistinctSlot<long>[3];
@@ -270,7 +229,6 @@ public sealed class DistinctBitsTests
             }
 
             Assert.Equal(own.Count, lane.Result(0));
-            Assert.Equal(own.Count, lane.Pairs);
             all.UnionWith(own);
         }
 
@@ -281,8 +239,6 @@ public sealed class DistinctBitsTests
         }
 
         Assert.Equal(all.Count, series.Result(0));
-        await lanes[0].MergeInPartsAsync(lanes, [[0], [0], [0]], 1, 8, new Spread(new LaneBudget(4), 4), null, TestContext.Current.CancellationToken);
-        Assert.Equal(all.Count, lanes[0].Result(0));
     }
 
     private static void Step(FixedDistinctSlot<long> slot, int batch, long[] values, ulong[] kept, bool byRows = false)
@@ -302,17 +258,14 @@ public sealed class DistinctBitsTests
         }
     }
 
-    // The values a budget refuses go to the scratch as bits do, a part of them at a time; read back, and those of the lanes
-    // that hold a set with them, each counts once.
+    // The values of lanes, some of which hold bits and some a set, written a share of them after the other and read back: each
+    // counts once, whichever lanes held it.
     [Theory]
     [InlineData(1, 1)]
     [InlineData(1, 1_000_003)]
-    public async Task BitsSpilledCountWithTheSetsSpilled(long step, long otherStep)
+    public void SharesOfBitsAndOfSetsCountOnce(long step, long otherStep)
     {
         Random random = new Random(10);
-        string scratch = TestScratch.Create("vorticity-distinct-bits-");
-        using QueryMemory memory = new QueryMemory(Budgets.Of(64 << 20));
-        using SpillScope scope = new SpillScope(new VortexSessionOptions { ScratchDirectory = scratch }, memory);
         FixedDistinctSlot<long>[] lanes = [Ungrouped(), Ungrouped()];
         HashSet<long> all = [];
         for (int batch = 1; batch <= 30; batch++)
@@ -322,55 +275,28 @@ public sealed class DistinctBitsTests
                 long[] values = [.. Enumerable.Range(0, 3_000).Select(_ => random.Next(-20_000, 60_000) * (p == 0 ? step : otherStep))];
                 Step(lanes[p], batch, values, []);
                 all.UnionWith(values);
-                if (batch % 13 == 0)
-                {
-                    SpillBuffer page = SpillBuffer.Writing(memory);
-                    await lanes[p].SpillAsync(scope, page, TestContext.Current.CancellationToken);
-                    page.Release();
-                }
             }
         }
 
-        await lanes[0].MergeSpilledAsync(lanes, scope, new Spread(new LaneBudget(4), 4), memory, TestContext.Current.CancellationToken);
-        Assert.Equal(all.Count, lanes[0].Result(0));
-    }
-
-    // Eight lanes under one megabyte, each with values in the scratch already and others held as bits: written out before the
-    // parts are merged, they leave the parts the room they reserved to be written, a quarter of a megabyte a lane.
-    [Fact]
-    public async Task LanesThatWriteTheirBitsLeaveTheMergeItsRoom()
-    {
-        Random random = new Random(12);
-        string scratch = TestScratch.Create("vorticity-distinct-room-");
-        using QueryMemory memory = new QueryMemory(Budgets.Of(1 << 20));
-        using SpillScope scope = new SpillScope(new VortexSessionOptions { ScratchDirectory = scratch }, memory);
-        FixedDistinctSlot<long>[] lanes = new FixedDistinctSlot<long>[8];
-        TableArrays[] accounts = new TableArrays[lanes.Length];
-        HashSet<long> all = [];
-        for (int p = 0; p < lanes.Length; p++)
+        FixedDistinctSlot<long> read = Ungrouped();
+        for (int share = 0; share < 8; share++)
         {
-            FixedDistinctSlot<long> lane = lanes[p] = Ungrouped();
-            lane.Govern(accounts[p] = new TableArrays(memory) { Overdraws = true });
-            for (int batch = 1; batch <= 20; batch++)
+            foreach (FixedDistinctSlot<long> lane in lanes)
             {
-                long[] values = [.. Enumerable.Range(0, 3_000).Select(_ => (long)random.Next(60_000))];
-                Step(lane, batch, values, []);
-                all.UnionWith(values);
-                if (batch == 10)
+                for (long cursor = 0; cursor >= 0;)
                 {
-                    SpillBuffer page = SpillBuffer.Writing(memory);
-                    await lane.SpillAsync(scope, page, TestContext.Current.CancellationToken);
-                    page.Release();
+                    SpillBuffer chunk = new SpillBuffer();
+                    lane.WriteSome(0, chunk, new HashShare(share, Bits: 3), most: 16 << 10, ref cursor);
+                    SpillReader reader = new SpillReader(chunk.Chunk);
+                    read.ReadStates(ref reader, 1);
+                    chunk.Release();
                 }
             }
 
-            accounts[p].GiveBackAhead();
+            read.PassDone(last: share == 7);
         }
 
-        Assert.InRange(memory.Held, 1, memory.Ceiling / 4);
-        await lanes[0].MergeSpilledAsync(lanes, scope, new Spread(new LaneBudget(4), 4), memory, TestContext.Current.CancellationToken);
-        Assert.Equal(all.Count, lanes[0].Result(0));
-        Assert.InRange(memory.Held, 0, memory.Ceiling / 4);
+        Assert.Equal(all.Count, read.Result(0));
     }
 
     private static FixedDistinctSlot<long> Ungrouped()

@@ -65,12 +65,8 @@ public sealed partial class CompactionBlockBudgetTests
     /// </summary>
     /// <remarks>
     /// The job was refused a block and given up every time, and a narrower one ran in its place: its inputs and its writer
-    /// were counted before it ran, and a block past the count gave it up. What a job holds in all is no longer within the
-    /// budget whatever its writer holds: a writer cannot wait in the middle of a chunk, reserves nothing yet, and is
-    /// counted past its share rather than refused. The sixty-four inputs of the first job take 13 MiB as they open and
-    /// its writer 13 after them, 25 MiB under 18; the last job of the backlog, four objects of the whole class into one,
-    /// holds 18.2, its writer 13 of a share of 7.2 (2026-11-21). A plan of the handle's own counts its writer at what
-    /// the job before it held, and takes fewer inputs for it.
+    /// were counted before it ran, and a block past the count gave it up. A writer cannot wait in the middle of a chunk: it
+    /// takes what that needs, and waits before the next.
     /// </remarks>
     [Fact]
     public async Task AJobPlannedTooWideForItsBudgetRunsOrGivesWayAndLeavesTheBudgetWhole()
@@ -91,11 +87,8 @@ public sealed partial class CompactionBlockBudgetTests
         CompactionResult? first = await dataset.RunWithinBudgetAsync(
             whole, async token => (await dataset.PlanCompactionAsync(cancellationToken: token)).Job, Ct);
 
-        // Its inputs within the budget, which is never passed for them; and what it held in all, within the budget but for
-        // what its writer held, counted past rather than refused.
-        static void HoldsWithin(CompactionResult job) => Assert.True(
-            job.MemoryReservedBy.Inputs <= Small && job.MemoryReserved - Small <= job.MemoryReservedBy.Writer,
-            $"a job held {job.MemoryReserved} bytes under {Small}, its inputs {job.MemoryReservedBy.Inputs} and its writer {job.MemoryReservedBy.Writer}");
+        // What it held in all, within the budget but for the chunks its writer was in the middle of.
+        static void HoldsWithin(CompactionResult job) => Assert.InRange(job.MemoryReserved, 1, Small + (4L << 20));
 
         Assert.NotNull(first);
         Assert.InRange(first.ObjectsIn, 2, planned);

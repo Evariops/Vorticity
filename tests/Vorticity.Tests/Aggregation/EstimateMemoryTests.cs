@@ -124,17 +124,17 @@ public sealed partial class EstimateMemoryTests
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: ct);
             using CancellationTokenSource done = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
-            // Another question asks for more than there will ever be room for, again and again: what the estimate has not read
-            // is in its way.
-            using QueryMemory other = new QueryMemory(budget);
-            Assert.True(other.TryGrow(2L << 20));
+            // Little of the budget is left, and another question asks for most of it, again and again: what the estimate has
+            // not read is in its way.
+            using IDisposable pressure = Budgets.Press(budget, 100L << 20);
+            using TestMemory other = new TestMemory(budget);
             Task pressing = Task.Run(
                 async () =>
                 {
-                    using MemoryStep step = other.Step();
                     while (!done.IsCancellationRequested)
                     {
-                        Assert.Null(await budget.TurnAsync(127L << 20, step, gives: 0, ct));
+                        await other.HoldAsync(20L << 20, ct);
+                        other.Account.Give(20L << 20);
                         await Task.Yield();
                     }
                 },
@@ -154,7 +154,7 @@ public sealed partial class EstimateMemoryTests
             await done.CancelAsync();
             await pressing;
             Assert.Equal((hits.Length, hits.Length, hits.Sum(static h => h.Bytes)), (users, rows, bytes));
-            Assert.Equal(other.Held, budget.ReservedBytes);
+            Assert.Equal(0, other.Held);
         }
         finally
         {

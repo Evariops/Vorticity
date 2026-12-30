@@ -13,7 +13,7 @@ namespace Vorticity.Tests.Aggregation;
 /// reservation and every file given back. Budgets are set against the result: what one lane holds of
 /// it once it has met every row.
 /// </summary>
-[Collection(nameof(CorePressureCollection))]
+[Collection(nameof(MemoryPeaksCollection))]
 [Trait("Category", "RunsAlone")]
 public sealed partial class LaneSpillTests
 {

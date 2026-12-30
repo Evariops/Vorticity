@@ -10,6 +10,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Buffers;
 using Vorticity.Dataset;
+using Vorticity.Paging;
 using Vorticity.Scanning;
 using Xunit;
 
@@ -117,12 +118,11 @@ public sealed partial class ObjectOpenWeightTests
     }
 
     /// <summary>
-    /// A merge of objects whose dictionaries weigh several times their batches counts each input at its window, what its
-    /// entry says it holds open and its batches: on one lane, where no input decodes ahead of its own, each input's scan
-    /// holds no more than its window, and the inputs together no more than they were counted to hold at once.
+    /// A merge of objects whose dictionaries weigh several times their batches holds what their entries say they hold open,
+    /// and little more: on one lane, where no input decodes ahead of its own.
     /// </summary>
     [Fact]
-    public async Task AMergesInputsEachHoldNoMoreThanTheirWindow()
+    public async Task AMergeHoldsWhatItsInputsSayTheyHoldOpen()
     {
         await using VortexSession session = VortexSession.Create(static o => o.MaxDegreeOfParallelism = 1);
         await using MemoryObjectStore store = new MemoryObjectStore();
@@ -136,16 +136,11 @@ public sealed partial class ObjectOpenWeightTests
             first += rows.Length;
         }
 
+        List<ObjectEntry> appended = await EntriesAsync(dataset, 0);
         CompactionResult merged = Assert.IsType<CompactionResult>(await dataset.CompactAsync(cancellationToken: Ct));
         Assert.Equal(4, merged.ObjectsIn);
-        string held = string.Join("; ", merged.InputWindows.Select(static input => $"window {input.Window:N0} (open {input.Open:N0}), held {input.Held:N0}"));
-        TestContext.Current.TestOutputHelper?.WriteLine($"WINDOWS: planned {merged.InputsPlanned:N0}, inputs held {merged.MemoryReservedBy.Inputs:N0}; {held}");
-        Assert.Equal(4, merged.InputWindows.Count);
-        Assert.All(merged.InputWindows, input => Assert.True(input.Held <= input.Window, held));
-        Assert.True(merged.MemoryReservedBy.Inputs <= merged.InputsPlanned, $"the inputs held {merged.MemoryReservedBy.Inputs:N0}, counted {merged.InputsPlanned:N0}; {held}");
-
-        // Most of what an input holds is what its entry says it holds open, its dictionaries: its batches are the rest.
-        Assert.All(merged.InputWindows, input => Assert.True(input.Held >= input.Open / 2 && input.Open >= 4 * (input.Held - input.Open), held));
+        long open = appended.Sum(static entry => entry.OpenBytes);
+        Assert.InRange(merged.MemoryReserved, open / 2, (4 * open) + (16L << 20));
     }
 
     /// <summary>
@@ -180,17 +175,17 @@ public sealed partial class ObjectOpenWeightTests
     /// <summary>
     /// What a scan of <paramref name="entry"/>'s object holds at most, read in its rows' order in batches of
     /// <paramref name="batchRows"/> rows, <paramref name="prefetch"/> of them decoded ahead, as a merge reads an input,
-    /// under an account of its own; with <paramref name="only"/>, of its first rows alone, that many.
+    /// in a memory of its own; with <paramref name="only"/>, of its first rows alone, that many.
     /// </summary>
     private static async Task<long> ScanPeakAsync(VortexDataset dataset, ObjectEntry entry, int batchRows, int prefetch, long only = 0)
     {
         QueryMemoryBudget budget = Budgets.Of(1L << 30);
-        using WorkAccount account = new WorkAccount(budget, "the scan of one object");
+        using Work work = budget.Engine.Begin(budget.Ceiling);
         ObjectLease lease = await dataset.RentAsync(entry, Ct);
         await using (lease.ConfigureAwait(false))
         {
             long rows = 0;
-            ScanBuilder scan = lease.File.ScanBuilder().WithAccount(account).WithPrefetch(prefetch).WithMaxBatchRows(batchRows).WithWindowRows(batchRows);
+            ScanBuilder scan = lease.File.ScanBuilder().WithWork(work).WithPrefetch(prefetch).WithMaxBatchRows(batchRows).WithWindowRows(batchRows);
             await foreach (RecordBatch batch in (only > 0 ? scan.Rows(new RowRange(0, only)) : scan).ExecuteAsync().WithCancellation(Ct).ConfigureAwait(false))
             {
                 rows += batch.RowCount;

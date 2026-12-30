@@ -12,6 +12,7 @@ using Vorticity.Aggregating;
 using Vorticity.Arrays;
 using Vorticity.Dataset;
 using Vorticity.Layouts;
+using Vorticity.Paging;
 using Xunit;
 
 namespace Vorticity.Tests.Dataset;
@@ -73,7 +74,7 @@ public sealed partial class TakenCopiesTests
         Assert.Equal(taken, sequences);
     }
 
-    /// <summary>A take that is a step of a question counts the copies it reads ahead in that question's account.</summary>
+    /// <summary>A take that is a step of a question counts the copies it reads ahead in that question's memory.</summary>
     [Fact]
     public async Task ATakeCountsItsCopiesInItsQuestion()
     {
@@ -81,11 +82,12 @@ public sealed partial class TakenCopiesTests
         await using VortexDataset dataset = await CreateAsync(store, objects: 4, rowsEach: 2_048);
         long[] taken = [.. Enumerable.Range(0, 4).Select(o => (long)(o * 2_048) + 11)];
 
-        using QueryMemory memory = QueryMemory.Start(dataset.Session);
+        using Work question = QueryMemoryBudget.Start(dataset.Session);
         int batches = 0;
-        await foreach (RecordBatch batch in dataset.ScanBuilder().OfMemory(memory, memory.Account).Take(taken).ExecuteAsync(Ct))
+        await foreach (RecordBatch batch in dataset.ScanBuilder().OfWork(question).Take(taken).ExecuteAsync(Ct))
         {
-            Assert.Same(memory.Account, batch.Arena.Account);
+            Assert.False(batch.IsDisposed);
+            Assert.True(question.Taken > 0, "the batch is counted nowhere");
             batches++;
         }
 

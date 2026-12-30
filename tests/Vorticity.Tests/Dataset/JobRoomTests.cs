@@ -1,7 +1,7 @@
-// What a compaction job's input reserves before it takes it, and what its merge does when a reservation it cannot go on
-// without is not granted: it ends at the key it reached, and the job commits what it merged.
+// What a compaction job's input does when it lacks room for its next batch, and what its merge does when there will never be
+// any: it ends at the key it reached, and the job commits what it merged.
 //
-// THE ORACLES: a scan that reserves delivers the rows a scan that reserves nothing delivers, whatever it had to wait for;
+// THE ORACLES: a scan delivers every row of its object, whatever it had to wait for;
 // and a dataset whose consolidation ended short of room part way holds, once the rest is consolidated, the rows it was
 // appended, each once.
 using System;
@@ -11,12 +11,13 @@ using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Buffers;
 using Vorticity.Dataset;
+using Vorticity.Paging;
 using Vorticity.Scanning;
 using Xunit;
 
 namespace Vorticity.Tests.Dataset;
 
-public sealed partial class JobReserveTests
+public sealed partial class JobRoomTests
 {
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
@@ -44,40 +45,9 @@ public sealed partial class JobReserveTests
     private const int HeavyRows = 1_000;
 
     /// <summary>
-    /// A scan that reserves in its consumer's reserve reserves what a read of a chunk decodes whole before it decodes it,
-    /// at what the chunk's header says: under a budget that holds it, the scan runs no split again, delivers every row,
-    /// and leaves nothing reserved.
-    /// </summary>
-    [Fact]
-    public async Task AnInputReservesWhatAChunkDecodesWholeBeforeItDecodesIt()
-    {
-        await using VortexSession session = VortexSession.Create(static o => o.MaxDegreeOfParallelism = 1);
-        await using MemoryObjectStore store = new MemoryObjectStore();
-        await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Line.Schema, Options(session), Ct);
-        ObjectEntry entry = await AppendHeavyAsync(dataset, rows: 40_000);
-
-        QueryMemoryBudget budget = Budgets.Of(1L << 30);
-        MemoryReserve reserve = new MemoryReserve(budget);
-        (long rows, BatchHandover handover, long peak) = await ScanAsync(dataset, entry, budget, reserve);
-
-        Assert.Equal(entry.Rows, rows);
-        Assert.Equal(0, handover.Reruns);
-        Assert.Equal(0, reserve.MadeRoom);
-        Assert.Equal(0, reserve.HeldBack);
-
-        // The dictionary's values, a megabyte and more in a block of two, and its views: reserved at once, before they were
-        // decoded, where a read's segments and a batch each ask for far less.
-        long values = Texts.Sum(static text => (long)text.Length);
-        Assert.True(reserve.MostAtOnce >= values, $"the scan reserved {reserve.MostAtOnce:N0} bytes at once at most for a dictionary of {values:N0}");
-        Assert.True(peak >= values, $"the scan held {peak:N0} bytes for a dictionary of {values:N0}");
-        Assert.Equal(0, reserve.Spare);
-        Assert.Equal(0, budget.ReservedBytes);
-    }
-
-    /// <summary>
-    /// A scan whose reserve does not hold what a chunk decodes whole asks its consumer's job to make room, on the
-    /// consumer's flow, and runs its split again once the room is there: other work holds the budget but a mebibyte until
-    /// the scan asks, and gives it back then. The scan delivers every row, the split run again and no more.
+    /// A scan that lacks the room for what a chunk decodes whole asks its consumer's job to give some back, on the consumer's
+    /// flow, and makes its split again once the room is there: others hold the budget but two mebibytes until the scan asks,
+    /// and give it back then. The scan delivers every row.
     /// </summary>
     [Fact]
     public async Task AnInputShortOfRoomHasItsJobMakeRoomAndRunsItsSplitAgain()
@@ -88,39 +58,31 @@ public sealed partial class JobReserveTests
         ObjectEntry entry = await AppendHeavyAsync(dataset, rows: 40_000);
 
         QueryMemoryBudget budget = Budgets.Of(64L << 20);
-        long held = budget.GrantedBytes - (1L << 20);
-        Assert.True(budget.TryReserve(held));
+        IDisposable? others = Budgets.Press(budget, budget.CeilingBytes - (2L << 20));
         int asked = 0;
-        MemoryReserve reserve = new MemoryReserve(budget)
+        (long rows, BatchHandover handover) = await ScanAsync(dataset, entry, budget, level =>
         {
-            MakeRoom = level =>
+            // What the job gives back at its first level: here, what the others held, once.
+            if (level > 0 || Interlocked.Exchange(ref others, null) is not { } held)
             {
-                // What the job gives back at its first level: here, the other work's bytes, once.
-                if (level > 0 || Interlocked.Exchange(ref held, 0) is not (> 0 and long bytes))
-                {
-                    return new ValueTask<bool>(false);
-                }
+                return new ValueTask<bool>(false);
+            }
 
-                asked++;
-                budget.Release(bytes);
-                return new ValueTask<bool>(true);
-            },
-        };
-
-        (long rows, BatchHandover handover, _) = await ScanAsync(dataset, entry, budget, reserve);
+            asked++;
+            held.Dispose();
+            return new ValueTask<bool>(true);
+        });
 
         Assert.Equal(entry.Rows, rows);
         Assert.Equal(1, asked);
-        Assert.True(reserve.MadeRoom >= 1, "no reservation had the job make room");
         Assert.InRange(handover.Reruns, 1, 8);
-        Assert.Equal(0, reserve.Spare);
         Assert.Equal(0, budget.ReservedBytes);
     }
 
     /// <summary>
-    /// A scan whose reserve does not hold what it cannot go on without, its consumer's job having nothing left to give
-    /// back, tells its consumer so on the consumer's flow, naming its reserve and the bytes it asked for: the consumer's
-    /// merge ends there. Nothing is left reserved.
+    /// A scan that will never have the room it cannot go on without, its consumer's job having nothing left to give back,
+    /// tells its consumer so on the consumer's flow, and how much it needed: the consumer's merge ends there. It holds nothing
+    /// any more.
     /// </summary>
     [Fact]
     public async Task AnInputShortOfRoomWithNothingLeftToGiveBackTellsItsConsumer()
@@ -130,17 +92,12 @@ public sealed partial class JobReserveTests
         await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Line.Schema, Options(session), Ct);
         ObjectEntry entry = await AppendHeavyAsync(dataset, rows: 40_000);
 
-        // A mebibyte: the dictionary's two do not fit, and no level gives anything back.
-        QueryMemoryBudget budget = Budgets.Of(1L << 20);
-        MemoryReserve reserve = new MemoryReserve(budget) { MakeRoom = static _ => new ValueTask<bool>(false) };
-
-        ReserveExhaustedException stop = await Assert.ThrowsAsync<ReserveExhaustedException>(
-            async () => await ScanAsync(dataset, entry, budget, reserve));
-
-        Assert.Same(reserve, stop.Reserve);
-        Assert.True(stop.Bytes > 0);
-        Assert.Equal(0, reserve.Spare);
-        Assert.Equal(0, budget.ReservedBytes);
+        // Two mebibytes for good: the dictionary's two do not fit, and no level gives anything back.
+        QueryMemoryBudget budget = Budgets.Of(64L << 20);
+        using IDisposable others = Budgets.Press(budget, budget.CeilingBytes - (2L << 20));
+        await Assert.ThrowsAsync<VortexMemoryException>(
+            async () => await ScanAsync(dataset, entry, budget, static _ => new ValueTask<bool>(false)));
+        Assert.Equal(budget.CeilingBytes - (2L << 20), budget.ReservedBytes);
     }
 
     /// <summary>
@@ -188,11 +145,10 @@ public sealed partial class JobReserveTests
 
         Assert.NotNull(stopped);
         TestContext.Current.TestOutputHelper?.WriteLine(
-            $"STOPPED: {stopped.ObjectsIn} -> {stopped.ObjectsOut} objects, {stopped.Rows:N0} rows, by {stopped.StoppedBy}; reserves {stopped.Reserves}; held {stopped.MemoryReserved:N0} (inputs {stopped.MemoryReservedBy.Inputs:N0}, writer {stopped.MemoryReservedBy.Writer:N0})");
+            $"STOPPED: {stopped.ObjectsIn} -> {stopped.ObjectsOut} objects, {stopped.Rows:N0} rows, by {stopped.StoppedBy}; held {stopped.MemoryReserved:N0}");
         Assert.True(stopped.StoppedShort, "the consolidation ran to its end under a budget its third input does not fit");
         Assert.Equal(OperationOutcome.Applied, stopped.Outcome);
         Assert.True(stopped.Piece);
-        Assert.True(stopped.Reserves.MadeRoom >= 1, "the job gave nothing back before its merge ended");
 
         // The first object whole, and the second's services 100 to 200: every row below the third object's first key.
         string firstOfHeavy = "svc-200";
@@ -397,44 +353,6 @@ public sealed partial class JobReserveTests
     }
 
     /// <summary>
-    /// A job's writer rents under an account that takes first from what the writer reserved before a copy it counted: the
-    /// bytes reserved are counted once, a block past them asks the budget for the rest alone, and what was reserved and
-    /// no block took goes back once the copy is done.
-    /// </summary>
-    [Fact]
-    public void AWritersAccountTakesFirstFromWhatItReserved()
-    {
-        QueryMemoryBudget budget = Budgets.Of(64L << 20);
-        MemoryReserve reserve = new MemoryReserve(budget);
-        using ReservingAccount account = new ReservingAccount(budget, "writer", reserve);
-        Assert.Same(reserve, account.Reserve);
-
-        Assert.True(reserve.TryRaise(1L << 20));
-        Assert.Equal(1L << 20, budget.ReservedBytes);
-
-        // Within what was reserved: counted once.
-        Assert.True(account.TryTake(600_000));
-        Assert.Equal(1L << 20, budget.ReservedBytes);
-        Assert.Equal((1L << 20) - 600_000, reserve.Spare);
-
-        // Past it: what is left of the reserve, and the rest asked of the budget.
-        Assert.True(account.TryTake(600_000));
-        Assert.Equal(1_200_000, budget.ReservedBytes);
-        Assert.Equal(0, reserve.Spare);
-        reserve.Close(1L << 20);
-        Assert.Equal(1_200_000, budget.ReservedBytes);
-
-        // A copy that took less than was reserved for it gives the rest back.
-        Assert.True(reserve.TryRaise(1L << 20));
-        Assert.True(account.TryTake(100_000));
-        reserve.Close(1L << 20);
-        Assert.Equal(1_300_000, budget.ReservedBytes);
-
-        account.Give(1_300_000);
-        Assert.Equal(0, budget.ReservedBytes);
-    }
-
-    /// <summary>
     /// The consolidation of what a merge ended short of room left in level 0 leaves an object that merge wrote at its
     /// size as it is: the handle that committed it keeps the key it ends at, past which every row left lies
     /// (<see cref="VortexDataset.NoteTakenThrough"/>), where the rows' sparse index tells where they start to a granule
@@ -482,36 +400,28 @@ public sealed partial class JobReserveTests
     }
 
     /// <summary>
-    /// The rows of <paramref name="entry"/>'s object read as a merge reads an input, its batches handed over, under an
-    /// account that takes from <paramref name="reserve"/> in <paramref name="budget"/>: how many, what the scan handed
-    /// them over through, and the most the budget held.
+    /// The rows of <paramref name="entry"/>'s object read as a merge reads an input, its batches handed over, in the memory of
+    /// a work under <paramref name="budget"/> whose job gives back what <paramref name="makeRoom"/> does: how many, and what
+    /// the scan handed them over through.
     /// </summary>
-    private static async Task<(long Rows, BatchHandover Handover, long Peak)> ScanAsync(
-        VortexDataset dataset, ObjectEntry entry, QueryMemoryBudget budget, MemoryReserve reserve)
+    private static async Task<(long Rows, BatchHandover Handover)> ScanAsync(
+        VortexDataset dataset, ObjectEntry entry, QueryMemoryBudget budget, Func<int, ValueTask<bool>> makeRoom)
     {
-        BatchHandover handover = new BatchHandover { Reserve = reserve };
-        using WorkAccount work = new WorkAccount(budget, "the scan of one input");
-        CountedAccount account = new CountedAccount(work, reserve);
+        BatchHandover handover = new BatchHandover { MakeRoom = makeRoom };
+        using Work work = budget.Engine.Begin(budget.Ceiling);
         long rows = 0;
-        try
+        ObjectLease lease = await dataset.RentAsync(entry, Ct);
+        await using (lease.ConfigureAwait(false))
         {
-            ObjectLease lease = await dataset.RentAsync(entry, Ct);
-            await using (lease.ConfigureAwait(false))
+            ScanBuilder scan = lease.File.ScanBuilder().WithWork(work).WithPrefetch(1).WithConsumerLane()
+                .WithMaxBatchRows(1_024).WithWindowRows(1_024).WithHandover(handover);
+            await foreach (RecordBatch batch in scan.ExecuteAsync().WithCancellation(Ct).ConfigureAwait(false))
             {
-                ScanBuilder scan = lease.File.ScanBuilder().WithAccount(account).WithPrefetch(1).WithConsumerLane()
-                    .WithMaxBatchRows(1_024).WithWindowRows(1_024).WithHandover(handover);
-                await foreach (RecordBatch batch in scan.ExecuteAsync().WithCancellation(Ct).ConfigureAwait(false))
-                {
-                    rows += batch.RowCount;
-                }
+                rows += batch.RowCount;
             }
         }
-        finally
-        {
-            reserve.End();
-        }
 
-        return (rows, handover, budget.PeakBytes);
+        return (rows, handover);
     }
 
     /// <summary>An object of <paramref name="rows"/> rows that name the long messages, appended, and its entry.</summary>

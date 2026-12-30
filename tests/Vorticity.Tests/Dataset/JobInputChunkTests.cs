@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.Dataset;
+using Vorticity.Paging;
 using Vorticity.Scanning;
 using Vorticity.Tests.Scan;
 using Xunit;
@@ -35,7 +36,7 @@ public sealed partial class JobInputChunkTests
 
     /// <summary>
     /// An input read as a merge reads it, six batches decoded ahead on lanes of the session's: the lanes reach the chunk's
-    /// dictionary at once, and a scan that reserves its memory decodes it once all the same, as many children decoded
+    /// dictionary at once, and the scan decodes it once all the same, as many children decoded
     /// whole as on one lane, in every scan. A lane that met another's decode had its split run again once the dictionary
     /// was published, where it decoded a copy of its own, held beside the other's.
     /// </summary>
@@ -62,63 +63,45 @@ public sealed partial class JobInputChunkTests
         ObjectEntry entry = Assert.Single(entries);
 
         // On one lane, a child a read decodes whole is decoded once: the count the lanes side by side are held to.
-        (long rows, long alone, _) = await ScanAsync(dataset, entry, ahead: 0, reserves: true);
+        (long rows, long alone, _) = await ScanAsync(dataset, entry, ahead: 0);
         Assert.Equal(entry.Rows, rows);
         Assert.True(alone >= 1, "the object holds no child a read decodes whole");
 
         long waits = 0;
         for (int round = 0; round < Rounds; round++)
         {
-            (rows, long decoded, long met) = await ScanAsync(dataset, entry, ahead: 6, reserves: true);
+            (rows, long decoded, long met) = await ScanAsync(dataset, entry, ahead: 6);
             Assert.Equal(entry.Rows, rows);
             Assert.Equal(alone, decoded);
             waits += met;
         }
 
-        // What a scan that reserves nothing does at the same lanes, told and not held: which lanes meet is a race.
-        long copies = 0;
-        for (int round = 0; round < Rounds; round++)
-        {
-            (rows, long decoded, _) = await ScanAsync(dataset, entry, ahead: 6, reserves: false);
-            Assert.Equal(entry.Rows, rows);
-            copies += decoded - alone;
-        }
-
         TestContext.Current.TestOutputHelper?.WriteLine(
-            $"CHUNK WAITS: {alone} children decoded whole on one lane; on lanes that reserve, as many in each of {Rounds} scans, {waits} splits run again after another lane's decode; on lanes that reserve nothing, {copies} copies decoded past them in {Rounds} scans");
+            $"CHUNK WAITS: {alone} children decoded whole on one lane; on several, as many in each of {Rounds} scans, {waits} splits run again after another lane's decode");
     }
 
     /// <summary>
     /// The rows of <paramref name="entry"/>'s object read as a merge reads an input, <paramref name="ahead"/> batches
-    /// decoded ahead, its batches handed over; under a reserve when it <paramref name="reserves"/>. How many rows, how many
-    /// children a read decodes whole were decoded, and how many splits met a chunk another lane was decoding.
+    /// decoded ahead, its batches handed over. How many rows, how many children a read decodes whole were decoded, and how
+    /// many splits met a chunk another lane was decoding.
     /// </summary>
-    private static async Task<(long Rows, long Decoded, long Met)> ScanAsync(VortexDataset dataset, ObjectEntry entry, int ahead, bool reserves)
+    private static async Task<(long Rows, long Decoded, long Met)> ScanAsync(VortexDataset dataset, ObjectEntry entry, int ahead)
     {
         QueryMemoryBudget budget = Budgets.Of(1L << 30);
-        MemoryReserve? reserve = reserves ? new MemoryReserve(budget) : null;
-        BatchHandover handover = new BatchHandover { Reserve = reserve };
-        using WorkAccount work = new WorkAccount(budget, "the scan of one input");
-        CountedAccount account = new CountedAccount(work, reserve);
+        BatchHandover handover = new BatchHandover();
+        using Work work = budget.Engine.Begin(budget.Ceiling);
         using CanonicalArena.Listening listening = ArrayDecodeContext.CountSharedChildren();
         long before = Interlocked.Read(ref ArrayDecodeContext.SharedChildrenDecoded);
         long rows = 0;
-        try
+        ObjectLease lease = await dataset.RentAsync(entry, Ct);
+        await using (lease.ConfigureAwait(false))
         {
-            ObjectLease lease = await dataset.RentAsync(entry, Ct);
-            await using (lease.ConfigureAwait(false))
+            ScanBuilder scan = lease.File.ScanBuilder().WithWork(work).WithPrefetch(ahead).WithConsumerLane()
+                .WithMaxBatchRows(1_024).WithWindowRows(1_024).WithHandover(handover);
+            await foreach (RecordBatch batch in scan.ExecuteAsync().WithCancellation(Ct).ConfigureAwait(false))
             {
-                ScanBuilder scan = lease.File.ScanBuilder().WithAccount(account).WithPrefetch(ahead).WithConsumerLane()
-                    .WithMaxBatchRows(1_024).WithWindowRows(1_024).WithHandover(handover);
-                await foreach (RecordBatch batch in scan.ExecuteAsync().WithCancellation(Ct).ConfigureAwait(false))
-                {
-                    rows += batch.RowCount;
-                }
+                rows += batch.RowCount;
             }
-        }
-        finally
-        {
-            reserve?.End();
         }
 
         return (rows, Interlocked.Read(ref ArrayDecodeContext.SharedChildrenDecoded) - before, Interlocked.Read(ref handover.ChunkWaits));

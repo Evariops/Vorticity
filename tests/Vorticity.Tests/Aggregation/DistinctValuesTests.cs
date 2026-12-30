@@ -153,38 +153,6 @@ public sealed partial class DistinctValuesTests
         Assert.False(few.Add(19_999 * 7_919L));
     }
 
-    [Fact]
-    public void ASlotOfOneGroupReservesTheValuesItsFirstRowsForetell()
-    {
-        // 65 536 rows of a column of a million values, too far apart for a bit each: about 63 500 distinct, which foretell
-        // 865 000 over two million rows. The set takes them at once, and grows no more.
-        long[] column = new long[2_000_000];
-        for (int row = 0; row < column.Length; row++)
-        {
-            column[row] = (long)((((ulong)row * 0x9E37_79B9_7F4A_7C15UL) >> 20) % 1_000_000) * 7_919;
-        }
-
-        CanonicalArena arena = new CanonicalArena();
-        try
-        {
-            FixedDistinctSlot<long> slot = new FixedDistinctSlot<long>(StorageKind.Primitive);
-            slot.Ungrouped();
-            slot.EnsureGroups(1);
-            slot.StepRange(Input(arena, column.AsSpan(0, 65_536), 1), 0, 65_536, 0);
-            slot.Foretell(65_536, column.Length, groups: 1, memory: null, lanes: 1, whole: true);
-            long reserved = slot.Footprint;
-            Assert.True(reserved >= DistinctValues<long>.FootprintOf(800_000), $"{reserved} bytes reserved");
-
-            slot.StepRange(Input(arena, column.AsSpan(65_536), 2), 0, column.Length - 65_536, 0);
-            Assert.Equal(column.Distinct().Count(), slot.Result(0));
-            Assert.Equal(reserved, slot.Footprint);
-        }
-        finally
-        {
-            arena.Reset();
-        }
-    }
-
     [Theory]
     [InlineData(2, 2_047)]
     [InlineData(8, 2_047)]
@@ -212,13 +180,19 @@ public sealed partial class DistinctValuesTests
         }
 
         all.Remove(0);
-        Dictionary<int, int> expected = all.GroupBy(v => DistinctValues<long>.PartOf(v, bits)).ToDictionary(g => g.Key, g => g.Count());
+        Dictionary<int, int> expected = all.GroupBy(v => (int)(DistinctValues<long>.Hash(v) >> (64 - bits))).ToDictionary(g => g.Key, g => g.Count());
+        long[] values = new long[perLane];
         for (int part = 0; part < parts; part++)
         {
-            DistinctValues<long> distinct = new DistinctValues<long>(skip: bits);
+            DistinctValues<long> distinct = new DistinctValues<long>();
+            distinct.Skip(bits);
             foreach (DistinctValues<long> lane in lanes)
             {
-                distinct.AddPart(lane, part, bits);
+                long at = 0;
+                while (at >= 0 && lane.CopyShare(new HashShare(part, bits), ref at, values) is > 0 and int copied)
+                {
+                    distinct.AddMany(values.AsSpan(0, copied));
+                }
             }
 
             Assert.Equal(expected.GetValueOrDefault(part), distinct.Count);

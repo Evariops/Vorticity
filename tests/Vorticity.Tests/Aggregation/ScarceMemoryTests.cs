@@ -148,7 +148,7 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
     [Theory]
     [MemberData(nameof(Limits))]
     public Task QuestionsThatShareALimitNoneMayPassAnswer(string question, int degree, int mib) =>
-        AnswerAsync(question, degree, Budgets.Of(long.MaxValue / 4, Budgets.Of((long)mib << 20) { BoundsAsProcess = true }));
+        AnswerAsync(question, degree, Budgets.Of(long.MaxValue / 4, Budgets.Of((long)mib << 20, process: null)));
 
     public static TheoryData<string, int> Alone
     {
@@ -166,18 +166,17 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
     }
 
     /// <summary>
-    /// A question alone under a limit the rest of the process holds whole, from before its first row to after its last: it has
-    /// no room at any time, nothing would make any, and it answers with the least each of its pieces takes.
+    /// A question alone under a limit the rest of the process holds all but 4 MiB of, from before its first row to after its
+    /// last: nothing would make room, and it answers with that.
     /// </summary>
     [Theory]
     [MemberData(nameof(Alone))]
-    public async Task AQuestionAnswersThoughOthersHoldTheWholeLimit(string question, int degree)
+    public async Task AQuestionAnswersThoughOthersHoldNearlyAllOfTheLimit(string question, int degree)
     {
-        QueryMemoryBudget limit = Budgets.Of(48L << 20) { BoundsAsProcess = true };
-        limit.Count(48L << 20);
+        QueryMemoryBudget limit = Budgets.Of(48L << 20, process: null);
+        using IDisposable others = Budgets.Press(limit, 44L << 20);
         await AnswerAsync(question, degree, Budgets.Of(long.MaxValue / 4, limit), together: 1);
-        Assert.Equal(48L << 20, limit.ReservedBytes);
-        limit.Release(48L << 20);
+        Assert.Equal(44L << 20, limit.ReservedBytes);
     }
 
     /// <summary>
@@ -188,20 +187,28 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
     [MemberData(nameof(Falling))]
     public async Task QuestionsWhoseLimitFallsUnderWhatTheyHoldAnswer(string question, int degree, int mib)
     {
-        QueryMemoryBudget limit = Budgets.Of((long)mib << 20) { BoundsAsProcess = true };
+        QueryMemoryBudget limit = Budgets.Of((long)mib << 20, process: null);
         QueryMemoryBudget budget = Budgets.Of(long.MaxValue / 4, limit);
         long rest = limit.CeilingBytes / 3;
-        int fell = 0;
-        budget.ServeFault = () =>
+        using CancellationTokenSource answered = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        Task<IDisposable?> falls = Task.Run(async () =>
         {
-            if (Interlocked.Exchange(ref fell, 1) == 0)
+            while (limit.Engine.State.Waits == 0)
             {
-                limit.Count(rest);
-            }
-        };
+                if (answered.IsCancellationRequested)
+                {
+                    return null;
+                }
 
+                await Task.Yield();
+            }
+
+            return Budgets.Press(limit, rest);
+        });
         await AnswerAsync(question, degree, budget);
-        Assert.Equal(fell * rest, limit.ReservedBytes);
+        await answered.CancelAsync();
+        using IDisposable? fell = await falls;
+        Assert.Equal(fell is null ? 0 : rest, limit.ReservedBytes);
     }
 
     private async Task AnswerAsync(string question, int degree, QueryMemoryBudget budget, int together = Together)

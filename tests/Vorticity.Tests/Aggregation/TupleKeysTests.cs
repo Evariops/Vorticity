@@ -20,19 +20,16 @@ public sealed partial class TupleKeysTests
 {
     private const int Rows = 60_000;
 
-    public static TheoryData<int, bool, bool> Cases => new TheoryData<int, bool, bool>
+    public static TheoryData<int, bool> Cases => new TheoryData<int, bool>
     {
-        { 1, false, false },
-        { 4, true, false },
-        { 14, false, false },
-        { 1, false, true },
-        { 4, true, true },
-        { 14, false, true },
+        { 1, false },
+        { 4, true },
+        { 14, false },
     };
 
     [Theory]
     [MemberData(nameof(Cases))]
-    public async Task ATupleKeyGroupsAsItsValues(int degree, bool filtered, bool core)
+    public async Task ATupleKeyGroupsAsItsValues(int degree, bool filtered)
     {
         Row[] rows = MakeRows();
         string path = await WriteAsync(rows);
@@ -47,20 +44,20 @@ public sealed partial class TupleKeysTests
             AssertGroups(
                 kept.GroupBy(r => (r.Name, r.Code, r.Int, r.Long, r.Short, r.Tiny))
                     .Select(g => $"{Text(g.Key.Name)}|{g.Key.Code}|{g.Key.Int}|{Text(g.Key.Long)}|{Text(g.Key.Short)}|{g.Key.Tiny}|{g.Count()}|{g.Sum(r => r.Value)}"),
-                (await ListAsync<Six>(Scan().GroupBy(r => (r.Name, r.Code, r.Int, r.Long, r.Short, r.Tiny)).Select(g => (g.Key.Name, g.Key.Code, g.Key.Int, g.Key.Long, g.Key.Short, g.Key.Tiny, g.Count(), g.Sum(r => r.Value))), core))
+                (await ListAsync<Six>(Scan().GroupBy(r => (r.Name, r.Code, r.Int, r.Long, r.Short, r.Tiny)).Select(g => (g.Key.Name, g.Key.Code, g.Key.Int, g.Key.Long, g.Key.Short, g.Key.Tiny, g.Count(), g.Sum(r => r.Value)))))
                     .Select(g => $"{Text(g.Name)}|{g.Code}|{g.Int}|{Text(g.Long)}|{Text(g.Short)}|{g.Tiny}|{g.Count}|{g.Sum}"));
 
             // Eight integers, every width, signed and not, the high bit of the unsigned ones set.
             AssertGroups(
                 kept.GroupBy(r => (r.Tiny, r.Byte, r.Short, r.UShort, r.Int, r.UInt, r.Long, r.ULong))
                     .Select(g => $"{g.Key.Tiny}|{g.Key.Byte}|{Text(g.Key.Short)}|{g.Key.UShort}|{g.Key.Int}|{g.Key.UInt}|{Text(g.Key.Long)}|{g.Key.ULong}|{g.Count()}"),
-                (await ListAsync<Eight>(Scan().GroupBy(r => (r.Tiny, r.Byte, r.Short, r.UShort, r.Int, r.UInt, r.Long, r.ULong)).Select(g => (g.Key.Tiny, g.Key.Byte, g.Key.Short, g.Key.UShort, g.Key.Int, g.Key.UInt, g.Key.Long, g.Key.ULong, g.Count())), core))
+                (await ListAsync<Eight>(Scan().GroupBy(r => (r.Tiny, r.Byte, r.Short, r.UShort, r.Int, r.UInt, r.Long, r.ULong)).Select(g => (g.Key.Tiny, g.Key.Byte, g.Key.Short, g.Key.UShort, g.Key.Int, g.Key.UInt, g.Key.Long, g.Key.ULong, g.Count()))))
                     .Select(g => $"{g.Tiny}|{g.Byte}|{Text(g.Short)}|{g.UShort}|{g.Int}|{g.UInt}|{Text(g.Long)}|{g.ULong}|{g.Count}"));
 
             // Three texts, one always longer than a word: every lane numbers the long ones alike.
             AssertGroups(
                 kept.GroupBy(r => (r.Name, r.Code, r.Label, r.Byte, r.UShort)).Select(g => $"{Text(g.Key.Name)}|{g.Key.Code}|{g.Key.Label}|{g.Key.Byte}|{g.Key.UShort}|{g.Count()}"),
-                (await ListAsync<Texts>(Scan().GroupBy(r => (r.Name, r.Code, r.Label, r.Byte, r.UShort)).Select(g => (g.Key.Name, g.Key.Code, g.Key.Label, g.Key.Byte, g.Key.UShort, g.Count())), core))
+                (await ListAsync<Texts>(Scan().GroupBy(r => (r.Name, r.Code, r.Label, r.Byte, r.UShort)).Select(g => (g.Key.Name, g.Key.Code, g.Key.Label, g.Key.Byte, g.Key.UShort, g.Count()))))
                     .Select(g => $"{Text(g.Name)}|{g.Code}|{g.Label}|{g.Byte}|{g.UShort}|{g.Count}"));
         }
         finally
@@ -70,10 +67,8 @@ public sealed partial class TupleKeysTests
     }
 
     // The key's columns come back in order, each as its column orders it, nulls last both ways.
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ATupleKeyOrdersByItsComponents(bool core)
+    [Fact]
+    public async Task ATupleKeyOrdersByItsComponents()
     {
         Row[] rows = MakeRows();
         string path = await WriteAsync(rows);
@@ -84,8 +79,7 @@ public sealed partial class TupleKeysTests
             List<Six> ordered = await ListAsync<Six>(
                 file.Scan<Row>().GroupBy(r => (r.Name, r.Code, r.Int, r.Long, r.Short, r.Tiny))
                     .OrderBy(g => g.Key.Name).ThenByDescending(g => g.Key.Long).ThenBy(g => g.Key.Code).ThenBy(g => g.Key.Int).ThenByDescending(g => g.Key.Short).ThenBy(g => g.Key.Tiny)
-                    .Select(g => (g.Key.Name, g.Key.Code, g.Key.Int, g.Key.Long, g.Key.Short, g.Key.Tiny, g.Count(), g.Sum(r => r.Value))),
-                core);
+                    .Select(g => (g.Key.Name, g.Key.Code, g.Key.Int, g.Key.Long, g.Key.Short, g.Key.Tiny, g.Count(), g.Sum(r => r.Value))));
             Comparer<string?> texts = Comparer<string?>.Create((a, b) => a is null || b is null ? (a is null).CompareTo(b is null) : string.CompareOrdinal(a, b));
             Comparer<long?> longsDown = Comparer<long?>.Create((a, b) => a is null || b is null ? (a is null).CompareTo(b is null) : b.Value.CompareTo(a.Value));
             Comparer<short?> shortsDown = Comparer<short?>.Create((a, b) => a is null || b is null ? (a is null).CompareTo(b is null) : b.Value.CompareTo(a.Value));
@@ -103,10 +97,10 @@ public sealed partial class TupleKeysTests
         }
     }
 
-    // A run numbers its long texts once for all its lanes, the 30 labels and the 80 long names, under its
-    // memory, which it gives back with its result.
+    // A key whose texts are too long for their tuples, 30 labels and 80 names: the lanes tell each alike, whichever met it
+    // first, and all of it is given back with the result.
     [Fact]
-    public async Task ARunNumbersItsLongTextsOnceForAllItsLanes()
+    public async Task LongTextsAreTheSameKeysOnEveryLane()
     {
         Row[] rows = MakeRows();
         string path = await WriteAsync(rows);
@@ -122,9 +116,6 @@ public sealed partial class TupleKeysTests
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             Vorticity.Aggregation grouped = file.Scan<Row>().GroupBy(r => (r.Name, r.Code, r.Label, r.Byte, r.UShort))
                 .Select(g => (g.Key.Name, g.Key.Code, g.Key.Label, g.Key.Byte, g.Key.UShort, g.Count()));
-            grouped.Plan.CoreOnNew = false;
-            TupleLayout[] layouts = [];
-            grouped.Plan.Watch = partitions => layouts = [.. partitions.Select(partition => ((TupleKeys)partition.Keys!).Layout)];
             long groups = 0;
             await foreach (Texts group in grouped.As<Texts>().ToRecordsAsync(Ct))
             {
@@ -132,9 +123,7 @@ public sealed partial class TupleKeysTests
             }
 
             Assert.Equal(rows.GroupBy(r => (r.Name, r.Code, r.Label, r.Byte, r.UShort)).Count(), groups);
-            Assert.True(layouts.Length > 1, $"{layouts.Length} lanes");
-            Assert.Single(layouts.Distinct());
-            Assert.Equal(110, layouts[0].LongTexts);
+            Assert.True(grouped.Plan.LastRun!.Lanes.Length > 1, "one lane");
             Assert.Equal(0, budget.ReservedBytes);
         }
         finally
@@ -154,12 +143,10 @@ public sealed partial class TupleKeysTests
             await using VortexFile file = await VortexFile.OpenAsync(path, Ct);
             List<WithReal> real = await ListAsync<WithReal>(
                 file.Scan<Row>().GroupBy(r => (r.Name, r.Code, r.Int, r.Tiny, r.Real)).Select(g => (g.Key.Name, g.Key.Code, g.Key.Int, g.Key.Tiny, g.Key.Real, g.Count())),
-                core: false,
                 typeof(PackedKeys<PackedTuple>));
             Assert.Equal(rows.GroupBy(r => (r.Name, r.Code, r.Int, r.Tiny, r.Real)).Count(), real.Count);
             List<FourTexts> four = await ListAsync<FourTexts>(
                 file.Scan<Row>().GroupBy(r => (r.Name, r.Code, r.Label, r.Note, r.Byte)).Select(g => (g.Key.Name, g.Key.Code, g.Key.Label, g.Key.Note, g.Key.Byte, g.Count())),
-                core: false,
                 typeof(PackedKeys<PackedTuple>));
             Assert.Equal(rows.GroupBy(r => (r.Name, r.Code, r.Label, r.Note, r.Byte)).Count(), four.Count);
         }
@@ -178,46 +165,22 @@ public sealed partial class TupleKeysTests
     }
 
     /// <summary>
-    /// The groups: in the core, its caches tiny so that every batch flushes and its tables split, when
-    /// <paramref name="core"/>; in the lanes' tables of <paramref name="keys"/> (tuples by default) otherwise.
+    /// The groups, in the lanes' tables of <paramref name="keys"/>, tuples by default.
     /// </summary>
-    private static async Task<List<T>> ListAsync<T>(Vorticity.Aggregation grouped, bool core, Type? keys = null)
+    private static async Task<List<T>> ListAsync<T>(Vorticity.Aggregation grouped, Type? keys = null)
         where T : IVortexRecord<T>
     {
         AggregationPlan plan = grouped.Plan;
         GroupKeys?[] lanes = [];
-        if (core)
-        {
-            plan.Core = true;
-            plan.CoreLanes = 1;
-            plan.CoreCapacity = 96;
-            plan.CoreFloor = 16;
-            plan.CoreTableGroups = 40;
-            plan.CoreBatchEntries = 8;
-        }
-        else
-        {
-            plan.CoreOnNew = false;
-            plan.Watch = partitions => lanes = [.. partitions.Select(partition => partition.Keys)];
-        }
-
+        plan.Watch = partitions => lanes = [.. partitions.Select(partition => partition.Keys)];
         List<T> list = [];
         await foreach (T group in grouped.As<T>().ToRecordsAsync(Ct))
         {
             list.Add(group);
         }
 
-        if (core)
-        {
-            Assert.NotNull(plan.LastRun!.Core);
-        }
-        else
-        {
-            Assert.Null(plan.LastRun!.Core);
-            Assert.NotEmpty(lanes);
-            Assert.All(lanes, partitionKeys => Assert.IsType(keys ?? typeof(TupleKeys), partitionKeys));
-        }
-
+        Assert.NotEmpty(lanes);
+        Assert.All(lanes, partitionKeys => Assert.IsType(keys ?? typeof(TupleKeys), partitionKeys));
         return list;
     }
 

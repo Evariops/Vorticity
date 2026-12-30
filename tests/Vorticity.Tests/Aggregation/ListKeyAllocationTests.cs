@@ -145,7 +145,6 @@ public sealed partial class ListKeyAllocationTests
             }
         }
 
-        Assert.Null(query.Plan.LastRun!.Core);
         return rows;
     }
 

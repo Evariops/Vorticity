@@ -71,27 +71,20 @@ public sealed class HeapWithoutRoomTests
         }
 
         Blocks.Trim();
-        using QueryMemory memory = new QueryMemory(Budgets.Of(4L << 30));
+        using TestMemory memory = new TestMemory(Budgets.Of(4L << 30));
         long before = memory.Held;
 
-        // A piece of work that may start again asks for the whole budget, which sends it to smaller parts or to wait for its
-        // turn alone; one that goes past its budget already fails.
-        foreach (bool past in new[] { false, true })
-        {
-            TableArrays account = new TableArrays(memory) { Overdraws = past };
-            VortexMemoryException refused = Assert.Throws<VortexMemoryException>(() => account.Rent<byte>(filled * Mib, zeroed: false));
-            Assert.IsType<OutOfMemoryException>(refused.InnerException);
-            Assert.Equal(past ? 0 : memory.Ceiling, refused.Asked);
-            Assert.Equal((long)filled * Mib, account.Refused);
-            account.LetGo();
-            Assert.Equal(before, memory.Held);
-        }
-
-        Assert.False(Blocks.TryRent(memory, filled * Mib, out Block<byte> none));
+        // A table that its budget has room for, and the heap has not.
+        TableArrays account = new TableArrays(memory.Space);
+        VortexMemoryException refused = Assert.Throws<VortexMemoryException>(() => account.Rent<byte>(filled * Mib, zeroed: false));
+        Assert.IsType<OutOfMemoryException>(refused.InnerException);
+        account.LetGo();
+        Assert.Equal(before, memory.Held);
+        Assert.False(Blocks.TryRent(memory.Account, filled * Mib, out Block<byte> none));
         Assert.True(none.IsEmpty);
         Assert.Equal(before, memory.Held);
-        Assert.True(Blocks.TryRent(memory, 8 * Mib, out Block<byte> some));
-        Blocks.Return(memory, some);
+        Assert.True(Blocks.TryRent(memory.Account, 8 * Mib, out Block<byte> some));
+        Blocks.Return(memory.Account, some);
         GC.KeepAlive(blocks);
         Console.WriteLine($"ENDED {filled} MiB");
     }

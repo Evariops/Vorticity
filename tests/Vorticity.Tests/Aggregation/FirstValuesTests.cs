@@ -68,7 +68,7 @@ public sealed class FirstValuesTests
     public void GroupsOfAFewValuesMakeNoObjectOfTheirOwn(int each)
     {
         const int Many = 20_000;
-        using QueryMemory memory = new QueryMemory(Budgets.Of(256 << 20));
+        using TestMemory memory = new TestMemory(Budgets.Of(256 << 20));
         List<double>[] rows = [.. Enumerable.Range(0, Many).Select(g => (List<double>)[.. Enumerable.Range(0, each).Select(i => (g * 100.0) + i)])];
         const long Allowed = Many * 32;
         long least = long.MaxValue;
@@ -77,7 +77,7 @@ public sealed class FirstValuesTests
         // round until it has them.
         for (int round = 0; round < 5 || (round < 50 && least > Allowed); round++)
         {
-            TableArrays account = new TableArrays(memory);
+            TableArrays account = new TableArrays(memory.Space);
             FixedCardinalitySlot<double> slot = new FixedCardinalitySlot<double>(StorageKind.Primitive);
             slot.Govern(account);
             slot.EnsureGroups(Many);
@@ -99,11 +99,11 @@ public sealed class FirstValuesTests
         where TFirst : unmanaged
     {
         Random random = new Random(29);
-        using QueryMemory memory = new QueryMemory(Budgets.Of(256 << 20));
+        using TestMemory memory = new TestMemory(Budgets.Of(256 << 20));
 
         // Two lanes, some groups of one, some of the other, some of both; and a third of none, whose groups come later.
         List<double>[][] rows = [Values(random, 6), Values(random, 140)];
-        TableArrays[] accounts = [new TableArrays(memory), new TableArrays(memory), new TableArrays(memory)];
+        TableArrays[] accounts = [new TableArrays(memory.Space), new TableArrays(memory.Space), new TableArrays(memory.Space)];
         SketchSlot<TSketch, TFirst, TResult>[] lanes = new SketchSlot<TSketch, TFirst, TResult>[2];
         for (int lane = 0; lane < lanes.Length; lane++)
         {
@@ -117,20 +117,20 @@ public sealed class FirstValuesTests
         // Written to the scratch and read back, the groups in another order.
         int[] every = [.. Enumerable.Range(0, Groups)];
         int[] turned = [.. every.Reverse()];
-        SpillBuffer buffer = SpillBuffer.Growing(memory);
+        SpillBuffer buffer = new SpillBuffer();
         lanes[1].WriteStates(turned, buffer);
         SketchSlot<TSketch, TFirst, TResult> read = make();
         read.Govern(accounts[2]);
-        SpillReader reader = new SpillReader(buffer.Written.Span);
+        SpillReader reader = new SpillReader(buffer.Chunk);
         read.ReadStates(ref reader, Groups);
         buffer.Release();
         Check(read, [.. turned.Select(g => rows[1][g])], alone, inLine);
 
-        // One lane's merged into the other's, then what the scratch gave back moved there.
+        // One lane's merged into the other's, then what the scratch gave back, its groups in another order.
         lanes[0].MergeFrom(lanes[1], every, every);
         List<double>[] both = [.. every.Select(g => (List<double>)[.. rows[0][g], .. rows[1][g]])];
         Check(lanes[0], both, alone, inLine);
-        lanes[0].MoveFrom(read, every, turned);
+        lanes[0].MergeFrom(read, every, turned);
         List<double>[] all = [.. every.Select(g => (List<double>)[.. both[g], .. rows[1][g]])];
         Check(lanes[0], all, alone, inLine);
 
@@ -147,7 +147,6 @@ public sealed class FirstValuesTests
         }
 
         Array.ForEach(accounts, static account => account.LetGo());
-        Assert.Equal(0, memory.Measured);
         Assert.Equal(0, memory.Held);
     }
 

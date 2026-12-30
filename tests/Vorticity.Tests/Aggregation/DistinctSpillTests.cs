@@ -10,23 +10,14 @@ using Xunit;
 namespace Vorticity.Tests.Aggregation;
 
 /// <summary>
-/// A <c>Distinct</c> on several lanes through the core: each value told as
-/// it enters its part's set, once, as the rows come, whatever the degree; the same values as on the
-/// reader's thread alone; under a budget that spills, the values of a part evicted told once it comes
-/// back, against the runs it wrote; every reservation and every file given back, read to its end or not.
+/// A <c>Distinct</c> of many values on several lanes: each value once, whatever the degree; under a budget that spills, those
+/// written to the scratch told once they come back; everything held and every file given back, read to its end or not.
 /// </summary>
-[Collection(nameof(CorePressureCollection))]
+[Collection(nameof(MemoryPeaksCollection))]
 [Trait("Category", "RunsAlone")]
-public sealed partial class DistinctCoreTests
+public sealed partial class DistinctSpillTests
 {
     private const int Values = 150_000;
-
-    /// <summary>The values of <paramref name="keys"/> on the core's path from the first row: so few values, judged from the first rows, would be the reader's thread's.</summary>
-    private static Aggregation<long?> OnCore(Aggregation<long?> keys)
-    {
-        ((DistinctQuery)keys.Query).Plan.DistinctLanesFrom = long.MaxValue;
-        return keys;
-    }
 
     [Theory]
     [InlineData(1)]
@@ -40,22 +31,17 @@ public sealed partial class DistinctCoreTests
             await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = degree);
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             HashSet<long?> expected = [.. rows.Select(r => r.Key)];
-            Aggregation<long?> keys = OnCore(file.Scan<Row>().With(new ScanOptions { BatchRows = 4_096 }).Select(r => r.Key).Distinct());
+            Aggregation<long?> keys = file.Scan<Row>().With(new ScanOptions { BatchRows = 4_096 }).Select(r => r.Key).Distinct();
             List<long?> read = await keys.ToListAsync(Ct);
             Assert.Equal(expected.Count, read.Count);
             Assert.True(expected.SetEquals(read));
 
-            // On several lanes the core told them, its parts applied by bursts as the rows came.
-            CoreRun? core = ((DistinctQuery)keys.Query).LastCore;
-            Assert.Equal(degree > 1, core is not null);
-            Assert.True(degree == 1 || core!.Bursts > 0, $"{core}");
-
-            // A pair of columns travels as its word; a skip passes over the first values told.
+            // A pair of columns; a skip passes over the first values told.
             HashSet<(long?, int)> pairs = [.. rows.Select(r => (r.Key, r.Small))];
             List<KeySmall> pairsRead = await ListAsync(file.Scan<Row>().Select(r => (r.Key, r.Small)).Distinct().As<KeySmall>());
             Assert.Equal(pairs.Count, pairsRead.Count);
             Assert.True(pairs.SetEquals(pairsRead.Select(p => (p.Key, p.Small))));
-            List<long?> skipped = await OnCore(file.Scan<Row>().Select(r => r.Key).Distinct().Skip(1_000)).ToListAsync(Ct);
+            List<long?> skipped = await file.Scan<Row>().Select(r => r.Key).Distinct().Skip(1_000).ToListAsync(Ct);
             Assert.Equal(expected.Count - 1_000, skipped.Count);
             Assert.Equal(skipped.Count, skipped.Distinct().Count());
             Assert.True(skipped.All(expected.Contains));
@@ -85,12 +71,12 @@ public sealed partial class DistinctCoreTests
             });
 
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
-            Aggregation<long?> keys = OnCore(file.Scan<Row>().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.Key).Distinct());
+            Aggregation<long?> keys = file.Scan<Row>().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.Key).Distinct();
             List<long?> read = await keys.ToListAsync(Ct);
             HashSet<long?> expected = [.. rows.Select(r => r.Key)];
             Assert.Equal(expected.Count, read.Count);
             Assert.True(expected.SetEquals(read));
-            Assert.True(((DistinctQuery)keys.Query).LastCore?.SpilledParts > 0, $"no part spilled under {budget.CeilingBytes:N0} bytes of {peak:N0}");
+            Assert.True(((DistinctQuery)keys.Query).Plan.LastSpilledBytes > 0, $"no page written under {budget.CeilingBytes:N0} bytes of {peak:N0}");
             Assert.Equal(0, budget.ReservedBytes);
             Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
         }
@@ -101,13 +87,12 @@ public sealed partial class DistinctCoreTests
         }
     }
 
-    // Half the values in the first half of the rows, the other half met for the first time after: a part
-    // spilled in the first half makes the second's new values in memory, in silence, and they are told
-    // once it comes back. Three passes, the spills falling where the lanes' timing puts them.
+    // Half the values in the first half of the rows, the other half met for the first time after, beside those of the first
+    // that lie on the scratch by then. Three passes, the spills falling where the lanes' timing puts them.
     [Theory]
     [InlineData(4)]
     [InlineData(14)]
-    public async Task ValuesMetAfterTheirPartSpilledAreToldOnce(int degree)
+    public async Task ValuesMetAfterOthersSpilledAreToldOnce(int degree)
     {
         Row[] rows = new Row[4 * Values];
         for (int row = 0; row < rows.Length; row++)
@@ -116,7 +101,7 @@ public sealed partial class DistinctCoreTests
             rows[row] = new Row((row < rows.Length / 2 ? value : value + (Values / 2)) * 1_000_003L, row % 7);
         }
 
-        string path = Path.Combine(AppContext.BaseDirectory, "distinct-core", $"halves-{Environment.ProcessId}-{Guid.NewGuid():N}.vortex");
+        string path = Path.Combine(AppContext.BaseDirectory, "distinct-spill", $"halves-{Environment.ProcessId}-{Guid.NewGuid():N}.vortex");
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         await using (VortexFileWriter writer = VortexSession.Default.CreateWriter<Row>(path))
         {
@@ -140,11 +125,11 @@ public sealed partial class DistinctCoreTests
                 });
 
                 await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
-                Aggregation<long?> keys = OnCore(file.Scan<Row>().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.Key).Distinct());
+                Aggregation<long?> keys = file.Scan<Row>().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.Key).Distinct();
                 List<long?> read = await keys.ToListAsync(Ct);
                 Assert.Equal(expected.Count, read.Count);
                 Assert.True(expected.SetEquals(read));
-                Assert.True(((DistinctQuery)keys.Query).LastCore?.SpilledParts > 0, $"no part spilled under {budget.CeilingBytes:N0} bytes of {peak:N0}");
+                Assert.True(((DistinctQuery)keys.Query).Plan.LastSpilledBytes > 0, $"no page written under {budget.CeilingBytes:N0} bytes of {peak:N0}");
                 Assert.Equal(0, budget.ReservedBytes);
             }
         }
@@ -169,7 +154,7 @@ public sealed partial class DistinctCoreTests
             });
 
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
-            await foreach (long? _ in OnCore(file.Scan<Row>().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.Key).Distinct()).WithCancellation(Ct))
+            await foreach (long? _ in file.Scan<Row>().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.Key).Distinct().WithCancellation(Ct))
             {
                 break;
             }
@@ -183,13 +168,13 @@ public sealed partial class DistinctCoreTests
     }
 
     /// <summary>
-    /// A reader slower than the appliers, the batches it may have waiting bounded to 64 KiB: the appliers wait for it
-    /// rather than pile the result up in the channel, uncounted; each value told once, every tranche given back.
+    /// A reader slower than the lanes: they wait for it rather than pile the result up; each value told once, everything held
+    /// given back.
     /// </summary>
     [Theory]
     [InlineData(4)]
     [InlineData(14)]
-    public async Task AReaderSlowerThanTheAppliersHoldsThemToTheirBound(int degree)
+    public async Task AReaderSlowerThanTheLanesIsWaitedFor(int degree)
     {
         (Row[] rows, string path) = await WriteAsync();
         try
@@ -202,10 +187,7 @@ public sealed partial class DistinctCoreTests
             });
 
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
-            const long Bound = 64 << 10;
-            Aggregation<long?> keys = OnCore(file.Scan<Row>().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.Key).Distinct());
-            DistinctQuery query = (DistinctQuery)keys.Query;
-            query.Plan.EmittedBytes = Bound;
+            Aggregation<long?> keys = file.Scan<Row>().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.Key).Distinct();
             HashSet<long?> read = [];
             int count = 0;
             await foreach (long? key in keys.WithCancellation(Ct))
@@ -218,44 +200,6 @@ public sealed partial class DistinctCoreTests
             }
 
             Assert.True(read.SetEquals(rows.Select(r => r.Key)));
-            Assert.NotNull(query.LastCore);
-
-            // A batch is 1,024 values of eight bytes and their validity; each applier may pass the bound by one.
-            Assert.InRange(query.PeakEmitted, 1, Bound + (degree * (16L << 10)));
-            Assert.Equal(0, budget.ReservedBytes);
-        }
-        finally
-        {
-            System.IO.File.Delete(path);
-        }
-    }
-
-    /// <summary>A reader that stops while the appliers wait for it to read: the pass stops, every tranche given back.</summary>
-    [Fact]
-    public async Task AReaderThatStopsWhileTheAppliersWaitStopsThePass()
-    {
-        (_, string path) = await WriteAsync();
-        try
-        {
-            QueryMemoryBudget budget = Budgets.Of(1L << 30);
-            await using VortexSession session = VortexSession.Create(options =>
-            {
-                options.MaxDegreeOfParallelism = 14;
-                options.MemoryBudget = budget;
-            });
-
-            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
-            Aggregation<long?> keys = OnCore(file.Scan<Row>().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.Key).Distinct());
-            DistinctQuery query = (DistinctQuery)keys.Query;
-            query.Plan.EmittedBytes = 16 << 10;
-            await foreach (long? _ in keys.WithCancellation(Ct))
-            {
-                // The appliers fill the bound meanwhile, then wait.
-                await Task.Delay(50, Ct);
-                break;
-            }
-
-            Assert.InRange(query.PeakEmitted, 1, (16 << 10) + (14 * (16L << 10)));
             Assert.Equal(0, budget.ReservedBytes);
         }
         finally
@@ -275,7 +219,7 @@ public sealed partial class DistinctCoreTests
         });
 
         await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
-        await OnCore(file.Scan<Row>().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.Key).Distinct()).ToListAsync(Ct);
+        await file.Scan<Row>().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.Key).Distinct().ToListAsync(Ct);
         return large.PeakBytes;
     }
 
@@ -304,7 +248,7 @@ public sealed partial class DistinctCoreTests
             rows[row] = new Row(key, row % 7);
         }
 
-        string path = Path.Combine(AppContext.BaseDirectory, "distinct-core", $"rows-{Environment.ProcessId}-{Guid.NewGuid():N}.vortex");
+        string path = Path.Combine(AppContext.BaseDirectory, "distinct-spill", $"rows-{Environment.ProcessId}-{Guid.NewGuid():N}.vortex");
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         await using (VortexFileWriter writer = VortexSession.Default.CreateWriter<Row>(path))
         {

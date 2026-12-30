@@ -109,24 +109,21 @@ public sealed partial class DirectPagesTests
         }
     }
 
-    // Lanes that number one span by value merge in parts cut by value, each part numbered by value over
-    // its run of the span: the same groups as hashed parts, the null group
-    // among them, whatever the parts.
+    // Lanes that number one span by value merge in packets cut by value, each numbered by value over its run of the span:
+    // the same groups as hashed packets, the null group among them, whatever the lanes.
     [Theory]
     [InlineData(2)]
-    [InlineData(8)]
-    [InlineData(64)]
-    public async Task AMergeInPartsCutsTheSpanByValue(int parts)
+    [InlineData(4)]
+    [InlineData(14)]
+    public async Task AMergeInPacketsCutsTheSpanByValue(int degree)
     {
         Row[] rows = MakeRows(span: 300_000);
         string path = await WriteAsync(rows);
         try
         {
-            await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = 4);
+            await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = degree);
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             Vorticity.Aggregation grouped = file.Scan<Row>().GroupBy(r => r.Key).Select(g => (g.Key, g.Count(), g.Sum(r => r.Value)));
-            grouped.Plan.MergeInParts = true;
-            grouped.Plan.MergeParts = parts;
             GroupKeys?[] lanes = [];
             grouped.Plan.Watch = partitions => lanes = [.. partitions.Select(partition => partition.Keys)];
             List<Total> totals = [];

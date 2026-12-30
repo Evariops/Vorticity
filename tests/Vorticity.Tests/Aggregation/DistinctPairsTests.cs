@@ -32,7 +32,7 @@ public sealed partial class DistinctPairsTests
         {
             for (int group = 0; group < 1_000; group++)
             {
-                int home = DistinctPairs<long>.HomeOf(group, value * 7_919, Length);
+                int home = (int)(DistinctPairs<long>.Spread(group, value * 7_919) >> (64 - 19));
                 int at = home;
                 while (taken[at])
                 {
@@ -55,9 +55,11 @@ public sealed partial class DistinctPairsTests
         target.EnsureGroups(2);
 
         // Groups 3 and 7 of the source into groups 0 and 1, group 7 twice: its pairs are there already.
-        Assert.Equal(50, target.MergeGroup(source, from: 3, into: 0));
-        Assert.Equal(50, target.MergeGroup(source, from: 7, into: 1));
-        Assert.Equal(0, target.MergeGroup(source, from: 7, into: 1));
+        long[] counts = new long[2];
+        target.MergeGroup(source, from: 3, into: 0, counts);
+        target.MergeGroup(source, from: 7, into: 1, counts);
+        target.MergeGroup(source, from: 7, into: 1, counts);
+        Assert.Equal([50, 50], counts);
         Assert.Equal(100, target.Count);
         Assert.False(target.Add(0, Value(3, 0)));
         Assert.True(target.Add(0, Value(7, 0)));
@@ -76,48 +78,6 @@ public sealed partial class DistinctPairsTests
         Assert.Equal(120, target.Count);
     }
 
-    /// <summary>
-    /// The first rows of a count to come foretell pairs that bits hold for less than a table: they are bits from there, for
-    /// values past those the first rows met too, and count what a table counts. A memory without room for them, or rows
-    /// that will give no more pairs, leaves the table.
-    /// </summary>
-    [Theory]
-    [InlineData(4_000_000, 1L << 30, true)]
-    [InlineData(4_000_000, 1L << 20, false)]
-    [InlineData(70_000, 1L << 30, false)]
-    public void TheFirstRowsOfACountChooseTheFormOfItsPairs(long expected, long budget, bool bits)
-    {
-        const int Groups = 100;
-        const int First = 65_536;
-        using QueryMemory memory = new QueryMemory(Budgets.Of(budget));
-        DistinctPairs<int> pairs = new DistinctPairs<int>();
-        pairs.EnsureGroups(Groups);
-        HashSet<(int Group, int Value)> met = [];
-        for (int row = 0; row < First; row++)
-        {
-            Add(row, 1_000_000);
-        }
-
-        Assert.Null(pairs.Bits);
-        pairs.Foretell(First, expected, Groups, memory, lanes: 1);
-        Assert.Equal(bits, pairs.Bits is not null);
-        Assert.Equal(met.Count, pairs.Count);
-        for (int row = First; row < 2 * First; row++)
-        {
-            Add(row, 1_040_000);
-        }
-
-        Assert.Equal(bits, pairs.Bits is not null);
-        Assert.Equal(met.Count, pairs.Count);
-
-        void Add(int row, int span)
-        {
-            ulong mix = (ulong)row * 0x9E37_79B9_7F4A_7C15UL;
-            (int Group, int Value) pair = ((int)((mix >> 50) % Groups), (int)((mix >> 20) % (ulong)span));
-            Assert.Equal(met.Add(pair), pairs.Add(pair.Group, pair.Value));
-        }
-    }
-
     [Fact]
     public void KeepingGroupsKeepsTheirPairsUnderTheirNewNumbers()
     {
@@ -130,10 +90,10 @@ public sealed partial class DistinctPairsTests
     }
 
     [Theory]
-    [InlineData(4, true)]
-    [InlineData(4, false)]
-    [InlineData(14, true)]
-    public async Task AGroupByCountsEachValueOnceAGroupWhateverItsMerge(int degree, bool inParts)
+    [InlineData(1)]
+    [InlineData(4)]
+    [InlineData(14)]
+    public async Task AGroupByCountsEachValueOnceAGroupWhateverItsLanes(int degree)
     {
         Row[] rows = Rows_(sorted: false);
         string path = await WriteAsync(rows);
@@ -144,8 +104,6 @@ public sealed partial class DistinctPairsTests
             Vorticity.Aggregation query = file.Scan<Row>()
                 .GroupBy(r => r.Key)
                 .Select(g => (g.Key, g.CountDistinct(x => x.Value), g.CountDistinct(x => x.Text)));
-            query.Plan.MergeInParts = inParts;
-            query.Plan.MergeParts = inParts ? 64 : null;
             Dictionary<int, KeyCounts> got = (await ListAsync(query.As<KeyCounts>())).ToDictionary(c => c.Key);
             Assert.Equal(Expected(rows), got);
         }
@@ -155,9 +113,7 @@ public sealed partial class DistinctPairsTests
         }
     }
 
-    // Sixty thousand groups and one that holds most of the pairs, a dominant customer's: merged in series, the lanes' pairs
-    // go by parts, which a cut by group would leave lopsided, the dominant group's part on one worker; cut by the pairs'
-    // hash instead, each value still counts once a group.
+    // Sixty thousand groups and one that holds most of the pairs, a dominant customer's: each value counts once a group.
     [Theory]
     [InlineData(2)]
     [InlineData(4)]
@@ -182,7 +138,6 @@ public sealed partial class DistinctPairsTests
             Vorticity.Aggregation query = file.Scan<Row>()
                 .GroupBy(r => r.Key)
                 .Select(g => (g.Key, g.CountDistinct(x => x.Value), g.CountDistinct(x => x.Text)));
-            query.Plan.MergeInParts = false;
             Dictionary<int, KeyCounts> got = (await ListAsync(query.As<KeyCounts>())).ToDictionary(c => c.Key);
             Assert.Equal(Expected(rows), got);
             Assert.True(got[7].Values > Rows / 4, $"group 7 holds {got[7].Values} values");
@@ -194,13 +149,12 @@ public sealed partial class DistinctPairsTests
     }
 
     // A group that holds half the rows' distinct values, under the whole budget and under a fifth and a tenth of the group
-    // by's peak. A spill cuts its parts by group, and the one group's pairs go whole to one part: once the budget does not
-    // hold them, that part is merged in passes, each counting a share of the values, and each value still counts once a
-    // group; the budget is whole again and no file is left.
+    // by's peak. The one group's pairs lie in one packet: once the budget does not hold them, they are counted a share of the
+    // values after the other, and each value still counts once a group; the budget is whole again and no file is left.
     [Theory]
     [InlineData(2)]
     [InlineData(4)]
-    public async Task AGroupWhosePairsPassTheBudgetIsCountedInPasses(int degree)
+    public async Task AGroupWhosePairsPassTheBudgetIsCountedShareAfterShare(int degree)
     {
         Row[] rows = Rows_(sorted: false);
         for (int row = 0; row < rows.Length; row += 2)
@@ -227,7 +181,6 @@ public sealed partial class DistinctPairsTests
                     .With(new ScanOptions { BatchRows = 4_096 })
                     .GroupBy(r => r.Key)
                     .Select(g => (g.Key, g.CountDistinct(x => x.Value), g.CountDistinct(x => x.Text)));
-                query.Plan.MergeInParts = false;
                 Assert.Equal(Expected(rows), (await ListAsync(query.As<KeyCounts>())).ToDictionary(c => c.Key));
                 if (share == 1)
                 {
@@ -235,12 +188,8 @@ public sealed partial class DistinctPairsTests
                 }
                 else
                 {
-                    // A fifth holds them in one pass when the lanes happen to have written the rest: under the budget, but for
-                    // the pages of the scratch and those each lane has begun.
-                    long most = budget.CeilingBytes;
-                    Assert.True(
-                        query.Plan.LastRun?.MergePasses > 1 || (share == 5 && budget.PeakBytes <= most),
-                        $"one pass under {budget.CeilingBytes:N0} bytes of {peak:N0}, {budget.PeakBytes:N0} held at once");
+                    Assert.True(query.Plan.LastSpilledBytes > 0, $"no page written under {budget.CeilingBytes:N0} bytes of {peak:N0}");
+                    Assert.InRange(budget.PeakBytes, 1, budget.CeilingBytes);
                 }
 
                 Assert.Equal(0, budget.ReservedBytes);
@@ -255,12 +204,12 @@ public sealed partial class DistinctPairsTests
         }
     }
 
-    // The dominant group again, its values far apart, a sum beside its distinct count and the plan as it comes: a part merged
-    // in passes merges the sum in its first pass alone, each value counted once a group and each row summed once.
+    // The dominant group again, its values far apart, a sum beside its distinct count: read back a share of its values after
+    // the other, the group's sum comes with the first alone, each value counted once a group and each row summed once.
     [Theory]
     [InlineData(1)]
     [InlineData(4)]
-    public async Task ASumBesideADistinctCountMergedInPassesIsTakenOnce(int degree)
+    public async Task ASumBesideADistinctCountTakenInSharesIsTakenOnce(int degree)
     {
         Row[] rows = Rows_(sorted: false);
         for (int row = 0; row < rows.Length; row += 2)
@@ -297,7 +246,8 @@ public sealed partial class DistinctPairsTests
                 }
                 else
                 {
-                    Assert.True(query.Plan.LastRun?.MergePasses > 1, $"one pass under {budget.CeilingBytes:N0} bytes of {peak:N0}, {budget.PeakBytes:N0} held at once");
+                    Assert.True(query.Plan.LastSpilledBytes > 0, $"no page written under {budget.CeilingBytes:N0} bytes of {peak:N0}");
+                    Assert.InRange(budget.PeakBytes, 1, budget.CeilingBytes);
                 }
 
                 Assert.Equal(0, budget.ReservedBytes);
@@ -310,16 +260,6 @@ public sealed partial class DistinctPairsTests
             Directory.Delete(scratch, recursive: true);
             System.IO.File.Delete(path);
         }
-    }
-
-    [Fact]
-    public void PartsOneOfWhichHoldsMoreThanTwiceTheAverageAreLopsided()
-    {
-        // Two lanes over four parts: 100 pairs in all, an average part of 25.
-        Assert.False(PairedParts.Lopsided([[0, 10, 20, 30, 40], [0, 15, 30, 45, 60]], 4));
-        Assert.False(PairedParts.Lopsided([[0, 25, 30, 35, 40], [0, 25, 40, 50, 60]], 4));
-        Assert.True(PairedParts.Lopsided([[0, 26, 30, 35, 40], [0, 25, 40, 50, 60]], 4));
-        Assert.True(PairedParts.Lopsided([[0, 0, 0, 40, 40], [0, 0, 0, 60, 60]], 4));
     }
 
     [Theory]
@@ -390,18 +330,17 @@ public sealed partial class DistinctPairsTests
     }
 
     [Theory]
-    [InlineData(1, true, false)]
-    [InlineData(4, true, false)]
-    [InlineData(14, true, false)]
-    [InlineData(1, false, false)]
-    [InlineData(4, false, true)]
-    [InlineData(14, false, false)]
-    public async Task AKeyOfFewGroupsCountsEachValueOnceAGroupWhetherItStreamsOrNot(int degree, bool sorted, bool inParts)
+    [InlineData(1, true)]
+    [InlineData(4, true)]
+    [InlineData(14, true)]
+    [InlineData(1, false)]
+    [InlineData(4, false)]
+    [InlineData(14, false)]
+    public async Task AKeyOfFewGroupsCountsEachValueOnceAGroupWhetherItStreamsOrNot(int degree, bool sorted)
     {
         // Two hundred keys the statistics bound. Sorted, the group by streams: each group's values in a
         // set of its own, the sets of the groups a batch closes taken again by those it opens, and the
-        // ranges of several lanes followed one into the other. In no order, pairs, merged in series or by
-        // parts. The value of zero bits, which no slot holds, every NaN and both zeros of a float, which
+        // ranges of several lanes followed one into the other. In no order, pairs, merged in packets. The value of zero bits, which no slot holds, every NaN and both zeros of a float, which
         // a count takes as one value each.
         const int rows = 200_000;
         Reading[] readings = new Reading[rows];
@@ -431,12 +370,6 @@ public sealed partial class DistinctPairsTests
             Vorticity.Aggregation query = file.Scan<Reading>()
                 .GroupBy(r => r.Key)
                 .Select(g => (g.Key, g.CountDistinct(x => x.Value), g.CountDistinct(x => x.Real)));
-            if (inParts)
-            {
-                query.Plan.MergeInParts = true;
-                query.Plan.MergeParts = 64;
-            }
-
             Dictionary<int, KeyReals> got = (await ListAsync(query.As<KeyReals>())).ToDictionary(c => c.Key);
             Dictionary<int, KeyReals> expected = readings.GroupBy(r => r.Key).ToDictionary(
                 g => g.Key,

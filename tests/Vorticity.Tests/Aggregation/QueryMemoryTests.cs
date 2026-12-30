@@ -6,61 +6,31 @@ using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Aggregating;
 using Vorticity.Buffers;
+using Vorticity.Paging;
 using Xunit;
 
 namespace Vorticity.Tests.Aggregation;
 
 /// <summary>
-/// The memory a query holds, under its session's budget: a group by past it
-/// fails with a <see cref="VortexMemoryException"/> that names it, and gives back everything it held,
-/// at one lane and at fourteen; under it, it runs and gives its memory back when its groups are merged;
-/// sessions that share a budget share its ceiling.
+/// The memory a query holds, under its session's budget: it gives everything back once it ends, answered, stopped or
+/// failed, at one lane and at fourteen; sessions that share a budget share its ceiling.
 /// </summary>
 public sealed partial class QueryMemoryTests
 {
     private const int Rows = 400_000;
-
-    /// <summary>
-    /// A question alone cuts its work by its budget's ceiling; beside others that hold memory under it, by as much of it as each
-    /// of them, or of the process's when that leaves less; and by what it holds already.
-    /// </summary>
-    [Fact]
-    public void AQuestionCutsItsWorkByItsShareOfTheBudget()
-    {
-        QueryMemoryBudget process = Budgets.Of(64L << 20, QueryMemoryBudget.Process) { BoundsAsProcess = true };
-        QueryMemoryBudget budget = Budgets.Of(32L << 20, process);
-        using QueryMemory one = new QueryMemory(budget);
-        Assert.Equal(32L << 20, one.Share);
-        Assert.Equal(32L << 20, one.Room);
-        Assert.Equal(2L << 20, one.BatchBytes);
-        using (QueryMemory second = new QueryMemory(budget))
-        {
-            Assert.Equal(16L << 20, one.Share);
-            Assert.True(one.TryGrow(12L << 20));
-            Assert.Equal(4L << 20, one.Room);
-            Assert.Equal(16L << 20, second.Room);
-            Assert.True(one.TryGrow(4L << 20));
-            Assert.Equal(1L << 20, one.Room);
-            Assert.Equal(1L << 20, one.BatchBytes);
-        }
-
-        QueryMemory[] beside = [.. Enumerable.Range(0, 7).Select(_ => new QueryMemory(process))];
-        Assert.Equal(8L << 20, one.Share);
-        Array.ForEach(beside, static memory => memory.Dispose());
-        Assert.Equal(32L << 20, one.Share);
-    }
 
     [Fact]
     public void WhatAnOwnerKeepsForAQueryIsMadeOnceAndIsTheOwnersAlone()
     {
         // The layout of a group by's tuples is kept this way, the same for each lane of a run, where a weak table keyed by
         // the run made a finalizable container a plan.
-        using QueryMemory memory = new QueryMemory(Budgets.Of(1 << 20));
+        QueryMemoryBudget budget = Budgets.Of(4 << 20);
+        using Work memory = budget.Engine.Begin(budget.Ceiling);
         object first = new object();
         object second = new object();
         object third = new object();
         int made = 0;
-        Func<object, QueryMemory, object> make = (owner, kept) =>
+        Func<object, Work, object> make = (owner, kept) =>
         {
             made++;
             Assert.Same(memory, kept);
@@ -79,106 +49,14 @@ public sealed partial class QueryMemoryTests
         Assert.Same(third, ((List<object>)ofThird)[0]);
 
         // Each query its own.
-        using QueryMemory other = new QueryMemory(Budgets.Of(1 << 20));
-        Func<object, QueryMemory, object> makeOther = (owner, kept) =>
+        using Work other = budget.Engine.Begin(budget.Ceiling);
+        Func<object, Work, object> makeOther = (owner, kept) =>
         {
             made++;
             return new List<object> { owner };
         };
         Assert.NotSame(ofFirst, other.StateOf(first, makeOther));
         Assert.Equal(4, made);
-    }
-
-    /// <summary>
-    /// A query gives back what it holds at most: past that, the bytes were given back already, and the budget keeps
-    /// counting what the query holds. The core's small batch, under a page, is neither counted when it is rented nor when
-    /// it is dropped; given back all the same, a core under pressure gave back half a megabyte more than it held.
-    /// </summary>
-    [Fact]
-    public void AQueryGivesBackNoMoreThanItHolds()
-    {
-        QueryMemoryBudget budget = Budgets.Of(1 << 20);
-        using QueryMemory memory = new QueryMemory(budget);
-        Assert.True(memory.TryGrow(10_000));
-        memory.Shrink(4_000);
-        memory.Shrink(10_000);
-        Assert.Equal(0, memory.Held);
-        Assert.Equal(0, budget.ReservedBytes);
-        Assert.Equal(4_000, memory.Overdraft);
-
-        using QueryMemory core = new QueryMemory(budget);
-        TableArrays account = TableArrays.OfCore(core);
-        Block<ulong> small = account.Rent<ulong>(255, zeroed: false, overdraw: true);
-        Block<ulong> large = account.Rent<ulong>(1_024, zeroed: false, overdraw: true);
-        Assert.Equal(8_192, core.Held);
-        account.Drop(small);
-        account.Drop(large);
-        Assert.Equal(0, core.Held);
-        Assert.Equal(0, core.Overdraft);
-        Assert.Equal(0, budget.ReservedBytes);
-    }
-
-    /// <summary>A group by that has nothing to write aside, alone under its budget: past it rather than failed, the process having the room.</summary>
-    [Fact]
-    public async Task AGroupByThatCannotSpillGoesPastItsBudgetAlone()
-    {
-        string path = await WriteAsync();
-        try
-        {
-            QueryMemoryBudget budget = Budgets.Of(2 << 20);
-            await using VortexSession session = VortexSession.Create(options =>
-            {
-                options.MaxDegreeOfParallelism = 1;
-                options.MemoryBudget = budget;
-            });
-
-            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
-            Aggregation<long> sums = file.Scan<Row>().GroupBy(r => r.Key).Select(g => g.Sum(x => x.Value));
-            sums.Plan.CoreSpills = false;
-            sums.Plan.LanesSpill = false;
-            Assert.Equal(Keys, (await sums.ToListAsync(Ct)).Count);
-            Assert.True(budget.PeakBytes > budget.CeilingBytes);
-            Assert.Equal(0, budget.ReservedBytes);
-        }
-        finally
-        {
-            System.IO.File.Delete(path);
-        }
-    }
-
-    [Theory]
-    [InlineData(1)]
-    [InlineData(14)]
-    public async Task AGroupByPastTheProcessFailsAndGivesEverythingBack(int degree)
-    {
-        string path = await WriteAsync();
-        try
-        {
-            QueryMemoryBudget budget = Budgets.Of(2 << 20) { BoundsAsProcess = true };
-            await using VortexSession session = VortexSession.Create(options =>
-            {
-                options.MaxDegreeOfParallelism = degree;
-                options.MemoryBudget = budget;
-            });
-
-            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
-
-            // The refusal the spill otherwise replaces (SpillTests): the spill switched off, and the core under pressure, which
-            // delivers its parts one at a time and may end without ever holding every group.
-            Aggregation<long> sums = file.Scan<Row>().GroupBy(r => r.Key).Select(g => g.Sum(x => x.Value));
-            sums.Plan.CoreUnderPressure = false;
-            sums.Plan.CoreSpills = false;
-            sums.Plan.LanesSpill = false;
-            VortexMemoryException failure = await Assert.ThrowsAsync<VortexMemoryException>(async () => await sums.ToListAsync(Ct));
-
-            Assert.Contains("group by", failure.Message, StringComparison.Ordinal);
-            Assert.Contains("2,097,152", failure.Message, StringComparison.Ordinal);
-            Assert.Equal(0, budget.ReservedBytes);
-        }
-        finally
-        {
-            System.IO.File.Delete(path);
-        }
     }
 
     [Theory]
@@ -191,7 +69,7 @@ public sealed partial class QueryMemoryTests
         string path = await WriteAsync();
         try
         {
-            QueryMemoryBudget budget = Budgets.Of(1 << 20);
+            QueryMemoryBudget budget = Budgets.Of(4 << 20);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = degree;
@@ -237,130 +115,6 @@ public sealed partial class QueryMemoryTests
     }
 
     [Fact]
-    public void ASmallQueryBesideABigOneKeepsItsShare()
-    {
-        // Two queries under 64 MiB, a share of 32 each once the budget is seven eighths full (56 MiB):
-        // the big one may grow past its share below that threshold, not past it, where its lanes turn to
-        // the core first; the small one may grow within its share. A reservation itself is never refused
-        // for the share: without a way to give memory back, the refusal would fail a query that fits.
-        const long MiB = 1 << 20;
-        QueryMemoryBudget budget = Budgets.Of(64 * MiB);
-        QueryMemory big = new QueryMemory(budget);
-        QueryMemory small = new QueryMemory(budget);
-        Assert.Equal(2, budget.ActiveQueries);
-        Assert.True(big.TryGrow(40 * MiB));
-        Assert.True(big.CanGrow(10 * MiB));
-        Assert.True(big.TryGrow(10 * MiB));
-        Assert.False(big.CanGrow(8 * MiB));
-        Assert.True(small.CanGrow(8 * MiB));
-        Assert.True(small.TryGrow(8 * MiB));
-        Assert.Equal(58 * MiB, budget.ReservedBytes);
-
-        // Alone again, the big one's share is the whole ceiling.
-        small.Dispose();
-        Assert.Equal(1, budget.ActiveQueries);
-        Assert.True(big.CanGrow(6 * MiB));
-        Assert.True(big.TryGrow(6 * MiB));
-        big.Dispose();
-        Assert.Equal(0, budget.ReservedBytes);
-        Assert.Equal(0, budget.ActiveQueries);
-    }
-
-    /// <summary>
-    /// A budget is a wall: what the work that goes on takes without asking, to end a batch begun or to write its groups to the
-    /// scratch, is kept aside of the ceiling, and what asks is told no before it.
-    /// </summary>
-    [Theory]
-    [InlineData(1, 0)]
-    [InlineData(4, 1024)]
-    [InlineData(256, 8704)]
-    public void ABudgetKeepsAsideWhatIsTakenWithoutAsking(int mebibytes, int mostKibibytes)
-    {
-        QueryMemoryBudget budget = Budgets.Of((long)mebibytes << 20);
-        long aside = budget.CeilingBytes - budget.GrantedBytes;
-        Assert.Equal((long)mebibytes << 20, budget.CeilingBytes);
-        Assert.Equal(Math.Min((long)mostKibibytes << 10, (512L << 10) + (Environment.ProcessorCount * (128L << 10))), aside);
-        using QueryMemory memory = new QueryMemory(budget);
-        Assert.Equal(budget.GrantedBytes, memory.Ceiling);
-        Assert.False(memory.TryGrow(budget.GrantedBytes + 1));
-        Assert.True(memory.TryGrow(budget.GrantedBytes));
-        Assert.False(memory.TryGrow(1));
-        memory.HoldOn(aside);
-        Assert.Equal(budget.CeilingBytes, budget.PeakBytes);
-        memory.LetGo(aside);
-    }
-
-    [Fact]
-    public async Task AMergeKeepsTheRoomItReservedUntilItEnds()
-    {
-        // The table the retired lanes share reserves what a merge grows it by before the merge starts:
-        // the merge's arrays come out of it, and what its tables give back meanwhile stays with it, so
-        // the other lanes, which go on folding, cannot take that room. Checked and not reserved, the room
-        // went to them, and the merge's doubling went past the budget: 8 % past it on CI, a distinct count
-        // at four lanes under a tenth of what one lane holds alone.
-        const long MiB = 1 << 20;
-        QueryMemoryBudget budget = Budgets.Of(8 * MiB);
-        using (QueryMemory memory = new QueryMemory(budget))
-        {
-            TableArrays shared = new TableArrays(memory);
-            Assert.False(await shared.ReserveAheadAsync(9 * MiB, null, Ct));
-            Assert.Equal(0, memory.Held);
-            Assert.True(await shared.ReserveAheadAsync(6 * MiB, null, Ct));
-
-            // A table of the merge doubles: its new block from the reservation, its old one back to it.
-            Block<long> table = shared.Rent<long>(64 * 1024, zeroed: false);
-            TableArrays.Resize(shared, ref table, 128 * 1024);
-            Assert.Equal(6 * MiB, memory.Held);
-            Assert.False(memory.TryGrow(3 * MiB));
-
-            // What the merge made apart from its blocks, its sketches, comes out of the reservation too: no more than is left.
-            Assert.Equal(2 * MiB, shared.TakeAhead(2 * MiB));
-            Assert.Equal(3 * MiB, shared.TakeAhead(9 * MiB));
-            Assert.Equal(6 * MiB, memory.Held);
-            Assert.False(memory.TryGrow(3 * MiB));
-            memory.Shrink(3 * MiB);
-
-            // The merge over, what it did not use is given back, and what its table holds stays.
-            Assert.True(await shared.ReserveAheadAsync(2 * MiB, null, Ct));
-            shared.GiveBackAhead();
-            Assert.Equal(3 * MiB, memory.Held);
-            Assert.Equal(0, shared.TakeAhead(1));
-            Assert.True(memory.TryGrow(3 * MiB));
-            memory.Shrink(5 * MiB);
-            shared.LetGo();
-        }
-
-        Assert.Equal(0, budget.ReservedBytes);
-        Assert.Equal(6 * MiB, budget.PeakBytes);
-    }
-
-    /// <summary>A merge waits for the room another lane folds a batch by, until that batch is done, and is told no at once where the budget has none.</summary>
-    [Fact]
-    public async Task AMergeWaitsForTheRoomALaneFoldsBy()
-    {
-        const long MiB = 1 << 20;
-        QueryMemoryBudget budget = Budgets.Of(8 * MiB);
-        using (QueryMemory memory = new QueryMemory(budget))
-        {
-            using MemoryStep folding = memory.Step();
-            using MemoryStep merging = memory.Step();
-            TableArrays shared = new TableArrays(memory);
-            Assert.True(folding.Sees(4 * MiB));
-            Assert.False(await shared.ReserveAheadAsync(9 * MiB, merging, Ct));
-            Task<bool> reserving = shared.ReserveAheadAsync(6 * MiB, merging, Ct).AsTask();
-            Assert.False(reserving.IsCompleted, "the merge took the room a lane folds by");
-            Assert.Equal(0, memory.Held);
-            folding.GiveBackAhead();
-            Assert.True(await reserving.WaitAsync(Eventually.Patience, Ct));
-            Assert.Equal(6 * MiB, memory.Held);
-            shared.GiveBackAhead();
-        }
-
-        Assert.Equal(0, budget.ReservedBytes);
-        Assert.Equal(6 * MiB, budget.PeakBytes);
-    }
-
-    [Fact]
     public async Task AThousandQueriesLeaveTheirBudgetsAtZero()
     {
         const int rows = 20_000;
@@ -381,8 +135,8 @@ public sealed partial class QueryMemoryTests
         try
         {
             QueryMemoryBudget budget = Budgets.Of(1L << 30);
-            QueryMemoryBudget tiny = Budgets.Of(1 << 16);
-            QueryMemoryBudget process = Budgets.Of(1 << 16) { BoundsAsProcess = true };
+            QueryMemoryBudget tiny = Budgets.Of(512 << 10);
+            QueryMemoryBudget process = Budgets.Of(512 << 10);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 4;
@@ -390,7 +144,11 @@ public sealed partial class QueryMemoryTests
             });
 
             await using VortexSession spilling = VortexSession.Create(options => options.MemoryBudget = tiny);
-            await using VortexSession refusing = VortexSession.Create(options => options.MemoryBudget = process);
+            await using VortexSession refusing = VortexSession.Create(options =>
+            {
+                options.MemoryBudget = process;
+                options.ScratchBudget = new ScratchBudget(1);
+            });
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             await using VortexFile spilled = await spilling.OpenAsync(path, cancellationToken: Ct);
             await using VortexFile refused = await refusing.OpenAsync(path, cancellationToken: Ct);
@@ -418,11 +176,9 @@ public sealed partial class QueryMemoryTests
 
                 if (query % 10 == 0)
                 {
-                    // Every tenth, a query a process of that size refuses, the spill switched off: everything it took
-                    // given back; and the same query spilling under a budget of it, exact.
+                    // Every tenth, a query that must write to a scratch that takes nothing: it fails, everything it took
+                    // given back; and the same query with a scratch, exact.
                     Aggregation<long> counts = refused.Scan<Row>().GroupBy(r => r.Key).Select(g => g.Count());
-                    counts.Plan.CoreSpills = false;
-                    counts.Plan.LanesSpill = false;
                     await Assert.ThrowsAsync<VortexMemoryException>(async () => await counts.ToListAsync(Ct));
                     failures++;
                     Assert.Equal(5_000, (await spilled.Scan<Row>().GroupBy(r => r.Key).Select(g => g.Count()).ToListAsync(Ct)).Count);
@@ -485,9 +241,8 @@ public sealed partial class QueryMemoryTests
             Assert.Equal(Keys, (await shuffled.Scan<Row>().Select(r => r.Key).Distinct().ToListAsync(Ct)).Count);
             Assert.Equal(0, budget.ReservedBytes);
 
-            // Past a budget too small for its index, the distinct on the reader's thread writes it to the scratch and reads it
-            // back a part at a time; on several lanes, the core spills its parts. Both end exact.
-            QueryMemoryBudget small = Budgets.Of(2 << 20);
+            // Past a budget too small for its index, the distinct writes it to the scratch and reads it back a packet at a time.
+            QueryMemoryBudget small = Budgets.Of(4 << 20);
             await using VortexSession tight = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = degree;
@@ -506,43 +261,6 @@ public sealed partial class QueryMemoryTests
     }
 
     [Theory]
-    [InlineData(64, 4, 4)]
-    [InlineData(20, 4, 1)]
-    [InlineData(16, 4, 0)]
-    [InlineData(15, 2, 3)]
-    [InlineData(5, 1, 2)]
-    [InlineData(1, 1, 0)]
-    public void AdmissionReservesTheReadsAheadAndDropsThemBeforeTheLanes(int mebibytes, int lanes, int ahead)
-    {
-        // Lanes of a megabyte of working memory each, over a source that copies splits of a quarter of a
-        // megabyte: four splits ahead each of four lanes, their share of sixteen, then one fewer at a time
-        // down to none, before the lanes are halved; the lanes left read their share again as far as they
-        // fit, two lanes three of their eight under 15 MiB, a lane alone its two past a quarter of the
-        // ceiling. A source that reads in place reserves none and reads its share.
-        const long Split = 256 * 1024;
-        QueryMemoryBudget budget = Budgets.Of((long)mebibytes << 20, QueryMemoryBudget.Process);
-        using (QueryMemory memory = new QueryMemory(budget))
-        {
-            int admittedLanes = 4;
-            Assert.True(AggregationEngine.TryAdmit(memory, ref admittedLanes, 0, 0, Split, roundTrips: false, out int admitted, out _));
-            Assert.Equal(lanes, admittedLanes);
-            Assert.Equal(ahead, admitted);
-            Assert.Equal(lanes * ((1L << 20) + (ahead * Split)), memory.Held);
-        }
-
-        using (QueryMemory memory = new QueryMemory(Budgets.Of(64L << 20)))
-        {
-            int admittedLanes = 4;
-            Assert.True(AggregationEngine.TryAdmit(memory, ref admittedLanes, 0, 0, splitBytes: 0, roundTrips: false, out int inPlace, out _));
-            Assert.Equal(4, admittedLanes);
-            Assert.Equal(4, inPlace);
-            Assert.Equal(4L << 20, memory.Held);
-        }
-
-        Assert.Equal(0, budget.ReservedBytes);
-    }
-
-    [Theory]
     [InlineData(2)]
     [InlineData(3)]
     [InlineData(4)]
@@ -552,10 +270,7 @@ public sealed partial class QueryMemoryTests
     {
         // A sorted key of 40 values, each with 10 000 values of its own: a distinct count by it streams,
         // on several lanes by ranges side by side, each holding every group of its rows until it goes out,
-        // which no range can spill. Under a few times what one lane holds, the budget admits one lane, which
-        // streams its groups out as they close, or a few ranges; a set the stream takes from a range moves
-        // from one count to the other, and once a range is refused, the rest of the rows stream on one
-        // lane. Under two and three times, the ranges failed; the query ends exact.
+        // under a few times what one lane holds: the query ends exact.
         Row[] rows = new Row[Rows];
         for (int row = 0; row < Rows; row++)
         {
@@ -585,7 +300,7 @@ public sealed partial class QueryMemoryTests
                 await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
                 List<KeyCount> counts = await file.Scan<Row>().GroupBy(r => r.Key).Select(g => (g.Key, g.CountDistinct(x => x.Value))).As<KeyCount>().ToRecordsAsync(Ct).ToListAsync(Ct);
                 Assert.Equal(Enumerable.Range(0, Rows / 10_000).Select(k => new KeyCount(k, 10_000)), counts);
-                Assert.True(budget.PeakBytes <= budget.CeilingBytes * 106 / 100, $"peak {budget.PeakBytes:N0} of {budget.CeilingBytes:N0}");
+                Assert.True(budget.PeakBytes <= budget.CeilingBytes, $"peak {budget.PeakBytes:N0} of {budget.CeilingBytes:N0}");
                 Assert.Equal(0, budget.ReservedBytes);
                 alone = budget.PeakBytes;
             }
@@ -867,26 +582,6 @@ public sealed partial class QueryMemoryTests
                 Task.Run(async () => (long)(await b.Scan<Row>().GroupBy(r => r.Key).Select(g => g.Count()).ToListAsync(Ct)).Count, Ct));
             Assert.Equal([Keys, Keys], counts);
             Assert.Equal(0, budget.ReservedBytes);
-
-            // As a process too small for either query, the spill switched off: each fails apart, and the budget is
-            // whole after both.
-            QueryMemoryBudget small = Budgets.Of(1 << 20) { BoundsAsProcess = true };
-            await using VortexSession third = VortexSession.Create(options =>
-            {
-                options.MaxDegreeOfParallelism = 1;
-                options.MemoryBudget = small;
-            });
-
-            await using VortexFile c = await third.OpenAsync(path, cancellationToken: Ct);
-            for (int query = 0; query < 2; query++)
-            {
-                Aggregation<long> counted = c.Scan<Row>().GroupBy(r => r.Key).Select(g => g.Count());
-                counted.Plan.CoreSpills = false;
-                counted.Plan.LanesSpill = false;
-                await Assert.ThrowsAsync<VortexMemoryException>(async () => await counted.ToListAsync(Ct));
-            }
-
-            Assert.Equal(0, small.ReservedBytes);
         }
         finally
         {
@@ -895,11 +590,11 @@ public sealed partial class QueryMemoryTests
     }
 
     [Fact]
-    public void ABudgetTakesAPositiveCeiling()
+    public void ABudgetTakesFourMebibytesAtLeast()
     {
-        Assert.Throws<ArgumentOutOfRangeException>(() => Budgets.Of(0));
-        Assert.Throws<ArgumentOutOfRangeException>(() => Budgets.Of(-1));
-        Assert.Equal(1L << 20, Budgets.Of(1 << 20).CeilingBytes);
+        Assert.Throws<ArgumentOutOfRangeException>(() => new QueryMemoryBudget(-1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new QueryMemoryBudget((4L << 20) - 1));
+        Assert.Equal(4L << 20, new QueryMemoryBudget(4L << 20).CeilingBytes);
     }
 
     /// <summary>The distinct keys of the rows: three hundred thousand, past a megabyte or two of any table.</summary>

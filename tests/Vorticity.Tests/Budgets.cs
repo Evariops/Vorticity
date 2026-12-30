@@ -16,7 +16,14 @@ internal static class Budgets
     internal static QueryMemoryBudget Of(long bytes) =>
         bytes >= QueryMemoryBudget.LeastBytes
             ? new QueryMemoryBudget(bytes)
-            : new QueryMemoryBudget(bytes, (int)BitOperations.RoundUpToPowerOf2((ulong)Math.Max(1_024, bytes / 256)));
+            : Apart(bytes);
+
+    /// <summary>A budget of <paramref name="bytes"/> under <paramref name="process"/>, which stands for the process's; apart from any without it.</summary>
+    internal static QueryMemoryBudget Of(long bytes, QueryMemoryBudget? process) => process is null ? Apart(bytes) : new QueryMemoryBudget(bytes, process);
+
+    /// <summary>A budget of <paramref name="bytes"/> that no other bounds, cut in 256 pages, of a mebibyte at most.</summary>
+    private static QueryMemoryBudget Apart(long bytes) =>
+        new QueryMemoryBudget(bytes, (int)BitOperations.RoundUpToPowerOf2((ulong)Math.Clamp(bytes / 256, 1_024, 1 << 20)));
 
     /// <summary>
     /// Holds <paramref name="bytes"/> of <paramref name="budget"/> until disposed, as a query that gives nothing back would:

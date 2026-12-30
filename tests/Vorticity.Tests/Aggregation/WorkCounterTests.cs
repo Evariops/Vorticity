@@ -34,7 +34,6 @@ public sealed partial class WorkCounterTests
         "count and sum by 10^6 values: result 1501672601, rows 300000, lanes 1, lane groups 259343, arrays 36 of 12566576 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, peak 12566640 B",
         "count and sum by an ordered key: result 1501672601, rows 300000, lanes 1, lane groups 1, arrays 15 of 2097200 B, copied 0 B, blocks 4/0/0, merge 0 parts 0 entries, peak 2883696 B",
         "count and sum by a strided long: result 1501672601, rows 300000, lanes 1, lane groups 259147, arrays 79 of 27797228 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, peak 18729564 B",
-        "count and sum by 10^6 values, the core: result 1501672601, rows 300000, lanes 1, lane groups 37176, arrays 73 of 18380564 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, core: flushes 2 of 267855, bypassed 0, applied 267855 made 259343",
         "distinct count by 10^5 values: result 299955, rows 300000, lanes 1, lane groups 95013, arrays 71 of 14789712 B, copied 2098432 B, blocks 0/0/4, merge 0 parts 0 entries, peak 10469376 B",
         "distinct values of 10^6: result 129508936719, rows 0, lanes 0, lane groups 0, arrays 0 of 0 B, copied 0 B, blocks 0/0/0, merge  parts 0 entries, peak 0 B",
         "count by a text: result 200000, rows 200000, lanes 1, lane groups 49081, arrays 50 of 7730472 B, copied 1833792 B, blocks 0/12/1, merge 0 parts 0 entries, peak 6029368 B",
@@ -124,7 +123,6 @@ public sealed partial class WorkCounterTests
         yield return ("count and sum by 10^6 values", file => TotalAsync(file, s => s.K6), SpreadAsync);
         yield return ("count and sum by an ordered key", file => TotalAsync(file, s => s.Ordered), SpreadAsync);
         yield return ("count and sum by a strided long", StridedAsync, SpreadAsync);
-        yield return ("count and sum by 10^6 values, the core", file => TotalAsync(file, s => s.K6, core: true), SpreadAsync);
         yield return ("distinct count by 10^5 values", DistinctByKeyAsync, SpreadAsync);
         yield return ("distinct values of 10^6", DistinctAsync, SpreadAsync);
         yield return ("count by a text", UrlsAsync, PagesAsync);
@@ -134,15 +132,9 @@ public sealed partial class WorkCounterTests
         yield return ("distinct users by day", UsersByDayAsync, VisitsAsync);
     }
 
-    private static async Task<(long, AggregationPlan)> TotalAsync(VortexFile file, Func<Probe<Spread>, Sym<int>> key, bool core = false)
+    private static async Task<(long, AggregationPlan)> TotalAsync(VortexFile file, Func<Probe<Spread>, Sym<int>> key)
     {
         Vorticity.Aggregation query = file.Scan<Spread>().GroupBy(key).Select(g => (g.Key, g.Count(), g.Sum(s => s.Value)));
-        if (core)
-        {
-            query.Plan.Core = true;
-            query.Plan.CoreLanes = 1;
-        }
-
         long rows = 0;
         await foreach (KeyTotal total in query.As<KeyTotal>().ToRecordsAsync(Ct))
         {
@@ -257,20 +249,7 @@ public sealed partial class WorkCounterTests
         line.Append(CultureInfo.InvariantCulture, $"{name}: result {result}, rows {counts.Rows}, lanes {counts.Lanes}, lane groups {counts.LaneGroups}, ");
         line.Append(CultureInfo.InvariantCulture, $"arrays {counts.Arrays} of {counts.ArrayBytes} B, copied {counts.Copied} B, blocks {range}/{code}/{hashed}, ");
         line.Append(CultureInfo.InvariantCulture, $"merge {plan.LastRun?.MergeParts} parts {counts.MergeEntries} entries");
-
-        // The core's parts are the top bits of a hash under a seed drawn once a process: how many
-        // entries each part takes, so the batches the lanes fill, the bursts, the splits and the peak
-        // they bring, change from one process to the next. What its lanes fold, empty and apply does not.
-        if (plan.LastRun?.Core is { } core)
-        {
-            line.Append(CultureInfo.InvariantCulture, $", core: flushes {core.Flushes} of {core.FlushedGroups}, bypassed {core.BypassedRows}, ");
-            line.Append(CultureInfo.InvariantCulture, $"applied {core.AppliedEntries} made {core.MadeGroups}");
-        }
-        else
-        {
-            line.Append(CultureInfo.InvariantCulture, $", peak {plan.LastPeakBytes} B");
-        }
-
+        line.Append(CultureInfo.InvariantCulture, $", peak {plan.LastPeakBytes} B");
         return line.ToString();
     }
 
@@ -294,8 +273,7 @@ public sealed partial class WorkCounterTests
                 copied += lane.CopiedBytes;
             }
 
-            // A lane on the core folds apart from its cache the rows it bypasses it with.
-            return new Counts(rows + (run.Core?.BypassedRows ?? 0), run.Lanes.Length, groups, arrays, bytes, copied, run.MergeEntries);
+            return new Counts(rows, run.Lanes.Length, groups, arrays, bytes, copied, run.MergeEntries);
         }
     }
 

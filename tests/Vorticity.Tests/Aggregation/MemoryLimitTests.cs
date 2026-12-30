@@ -162,7 +162,7 @@ public sealed partial class MemoryLimitTests
             }
 
             Assert.Equal(Appends * Rows, groups);
-            Assert.True(grouped.Plan.LastRun!.SpilledRuns + (grouped.Plan.LastRun.Core?.SpilledParts ?? 0) > 0, "no run written");
+            Assert.True(grouped.Plan.LastSpilledBytes > 0, "no page written");
         }
         finally
         {

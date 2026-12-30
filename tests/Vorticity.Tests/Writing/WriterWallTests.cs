@@ -65,8 +65,8 @@ public sealed partial class WriterWallTests
     public void AContextGivenBackHoldsNoBlock()
     {
         QueryMemoryBudget budget = Budgets.Of(8L << 20);
-        using WorkAccount work = new WorkAccount(budget, "a writer");
-        ScanContext context = TransitContexts.Rent(work);
+        using TestMemory work = new TestMemory(budget);
+        ScanContext context = TransitContexts.Rent(work.Account);
         _ = context.Canonical.Allocate(1 << 20, 64);
         Assert.True(work.Held >= 1 << 20, $"{work.Held} bytes counted");
         TransitContexts.Return(context);
@@ -81,12 +81,11 @@ public sealed partial class WriterWallTests
     public async Task ABudgetHeldWholeByAnotherFailsNoWriter(int degree, int writers)
     {
         QueryMemoryBudget budget = Budgets.Of(8L << 20);
-        using QueryMemory other = new QueryMemory(budget);
-        Assert.True(other.TryGrow(budget.GrantedBytes));
+        using IDisposable other = Budgets.Press(budget, budget.CeilingBytes);
         await WriteAllAsync(budget, degree, writers, Few);
         long past = budget.PeakBytes - budget.CeilingBytes;
         Assert.True(past <= Floor(writers) + Encoding(degree), $"{writers} at {degree}: {past >> 10} KiB held past a budget another holds whole, under {(Floor(writers) + Encoding(degree)) >> 10}");
-        Assert.Equal(budget.GrantedBytes, budget.ReservedBytes);
+        Assert.Equal(budget.CeilingBytes, budget.ReservedBytes);
     }
 
     /// <summary>
@@ -106,7 +105,7 @@ public sealed partial class WriterWallTests
             {
                 string path = Path.Combine(directory, $"{calls}.vortex");
                 QueryMemoryBudget budget = Budgets.Of(8L << 20);
-                using QueryMemory other = new QueryMemory(budget);
+                IDisposable? other = null;
                 await using VortexSession session = VortexSession.Create(o =>
                 {
                     o.JobMemoryBudget = budget;
@@ -120,12 +119,13 @@ public sealed partial class WriterWallTests
                     }
 
                     int before = writer.GroupsCutShort;
-                    other.HoldOn(budget.CeilingBytes);
+                    other = Budgets.Press(budget, budget.CeilingBytes);
                     await writer.CompleteAsync(Ct);
                     cut += writer.GroupsCutShort - before;
                 }
 
                 Assert.Equal(budget.CeilingBytes, budget.ReservedBytes);
+                other?.Dispose();
                 await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
                 Assert.Equal(
                     (calls * CallRows, Enumerable.Range(0, calls * CallRows).Sum(static i => Of(i).Number)),
@@ -149,10 +149,7 @@ public sealed partial class WriterWallTests
     public async Task AParquetWriterEndsItsRowGroupsSooner(int degree, bool held)
     {
         QueryMemoryBudget budget = Budgets.Of(8L << 20);
-        if (held)
-        {
-            Assert.True(budget.TryReserve(budget.GrantedBytes));
-        }
+        using IDisposable? other = held ? Budgets.Press(budget, budget.CeilingBytes) : null;
 
         string directory = TestScratch.Create("vorticity-writes-");
         try
@@ -180,7 +177,7 @@ public sealed partial class WriterWallTests
             }
 
             long past = budget.PeakBytes - budget.CeilingBytes;
-            Assert.Equal(held ? budget.GrantedBytes : 0, budget.ReservedBytes);
+            Assert.Equal(held ? budget.CeilingBytes : 0, budget.ReservedBytes);
             await using VortexSession reading = VortexSession.Create(static _ => { });
             await using ParquetFile file = await reading.OpenParquetAsync(path, cancellationToken: Ct);
             Assert.Equal((Many, Enumerable.Range(0, Many).Sum(static i => Of(i).Number)), (await file.Scan<Line>().CountAsync(Ct), await file.Scan<Line>().SumAsync(l => l.Number, Ct)));

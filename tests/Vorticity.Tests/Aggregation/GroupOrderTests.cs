@@ -370,15 +370,15 @@ public sealed partial class GroupOrderTests
         }
 
         Block<int> positions = Positions(Count);
-        using (QueryMemory tight = new QueryMemory(Budgets.Of(64 << 10)))
+        using (TestMemory tight = new TestMemory(Budgets.Of(64 << 10)))
         {
-            Assert.False(GroupSort.TrySortByKeys(positions, Count, [ValuesOrder.Over<long>(Copied(values), Count, false, null)], tight, ct));
+            Assert.False(GroupSort.TrySortByKeys(positions, Count, [ValuesOrder.Over<long>(Copied(values), Count, false, MemoryAccount.Kept)], tight.Account, ct));
             Assert.Equal(Enumerable.Range(0, Count), positions.AsSpan().ToArray());
             Assert.Equal(0, tight.Held);
         }
 
-        using QueryMemory ample = new QueryMemory(Budgets.Of(64 << 20));
-        Assert.True(GroupSort.TrySortByKeys(positions, Count, [ValuesOrder.Over<long>(Copied(values), Count, false, null)], ample, ct));
+        using TestMemory ample = new TestMemory(Budgets.Of(64 << 20));
+        Assert.True(GroupSort.TrySortByKeys(positions, Count, [ValuesOrder.Over<long>(Copied(values), Count, false, MemoryAccount.Kept)], ample.Account, ct));
         Assert.Equal(Enumerable.Range(0, Count).OrderBy(i => values[i]), positions.AsSpan().ToArray());
         Assert.Equal(0, ample.Held);
     }
@@ -475,9 +475,9 @@ public sealed partial class GroupOrderTests
         {
             Comparer<T> expected = descending ? Comparer<T>.Create((a, b) => a is null || b is null ? ascending.Compare(a, b) : ascending.Compare(b, a)) : ascending;
             int[] ranked = [.. Enumerable.Range(0, values.Length).OrderBy(i => values[i], expected)];
-            Block<long> keys = ValuesOrder.Rent<T>(memory: null, values.Length);
+            Block<long> keys = ValuesOrder.Rent<T>(MemoryAccount.Kept, values.Length);
             values.CopyTo(ValuesOrder.Values<T>(keys, values.Length));
-            ColumnOrder order = ValuesOrder.Over<T>(keys, values.Length, descending, memory: null);
+            ColumnOrder order = ValuesOrder.Over<T>(keys, values.Length, descending, MemoryAccount.Kept);
             try
             {
                 int[] sorted = [.. Enumerable.Range(0, values.Length)];
@@ -486,7 +486,7 @@ public sealed partial class GroupOrderTests
                 for (int keep = 1; keep < values.Length; keep++)
                 {
                     Block<int> held = Positions(values.Length);
-                    (int before, int tied) = order.TopTied(held, values.Length, keep, memory: null, Ct);
+                    (int before, int tied) = order.TopTied(held, values.Length, keep, MemoryAccount.Kept, Ct);
                     int[] positions = held.AsSpan().ToArray();
                     T last = values[ranked[keep - 1]];
                     Assert.Equal(values.Count(v => expected.Compare(v, last) < 0), before);

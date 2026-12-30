@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Aggregating;
 using Vorticity.Buffers;
+using Vorticity.Paging;
 using Xunit;
 
 namespace Vorticity.Tests.Aggregation;
@@ -45,7 +46,8 @@ public sealed class KeptBlocksGiveWayTests
     {
         Assert.SkipWhen(Environment.GetEnvironmentVariable(Child) is null, "The child of KeptBlocksGiveWayToBlocksOfOtherSizes, under a capped heap.");
 
-        using QueryMemory memory = new QueryMemory(QueryMemoryBudget.Process);
+        using Work question = QueryMemoryBudget.Process.Engine.Begin(QueryMemoryBudget.Process.Ceiling);
+        MemoryAccount memory = question.OpenRoom().Owing;
         foreach (int size in (int[])[20, 28, 40, 56, 20])
         {
             Block<byte>[] blocks = new Block<byte>[280 / size];

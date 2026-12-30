@@ -86,8 +86,7 @@ public sealed partial class PackedKeysTests
             Assert.Equal(
                 rows.GroupBy(r => (r.Small, r.Name)).Select(g => new SmallName(g.Key.Small, g.Key.Name, g.Count(), g.Sum(r => r.Value))).OrderBy(g => $"{g.Small:D4}|{g.Name}"),
                 (await ListAsync(byName.As<SmallName>())).OrderBy(g => $"{g.Small:D4}|{g.Name}"));
-            AggregationRun run = byName.Plan.LastRun!;
-            Assert.True(run.SpilledRuns + (run.Core?.SpilledParts ?? 0) > 0, $"nothing spilled under {budget.CeilingBytes:N0} bytes");
+            Assert.True(byName.Plan.LastSpilledBytes > 0, $"nothing spilled under {budget.CeilingBytes:N0} bytes");
 
             Vorticity.Aggregation byFlag = file.Scan<Item>().GroupBy(r => (r.Small, r.Name, r.Flag)).Select(g => (g.Key.Small, g.Key.Name, g.Key.Flag, g.Count()));
             Assert.Equal(

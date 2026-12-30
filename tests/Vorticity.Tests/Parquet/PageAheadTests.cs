@@ -143,7 +143,7 @@ public sealed class PageAheadTests : IDisposable
         await using VortexSession session = VortexSession.Create(options =>
         {
             options.MaxDegreeOfParallelism = 4;
-            options.MemoryBudget = Budgets.Of(ceiling, Budgets.Of(1L << 30, null)) { Hard = true };
+            options.MemoryBudget = Budgets.Of(ceiling, Budgets.Of(1L << 30, null));
         });
         await using ParquetFile file = await session.OpenParquetAsync(_path, null, Ct);
         await Assert.ThrowsAsync<VortexMemoryException>(async () =>

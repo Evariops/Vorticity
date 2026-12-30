@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using Vorticity.Aggregating;
 using Vorticity.Buffers;
 using Vorticity.Expressions;
+using Vorticity.Paging;
 using Vorticity.Scanning;
 using Xunit;
 
@@ -146,7 +147,7 @@ public sealed partial class ExternalSortTests
             for (int seed = 0; seed < 4; seed++)
             {
                 List<long> sorted = [];
-                using (QueryMemory memory = QueryMemory.Start(session))
+                using (Work memory = QueryMemoryBudget.Start(session))
                 {
                     SortKey key = new SortKey(new ColumnFieldExpr("Value"), file.Schema[2].Type, Descending: false);
                     await using ExternalSort sort = new ExternalSort(session, file.Schema, [key], [0], memory, batchRows: 4_096);
@@ -157,16 +158,14 @@ public sealed partial class ExternalSortTests
                         using InjectedRefusals adding = InjectedRefusals.Arm(budgetBytes < 1 << 30 ? oneIn : int.MaxValue, seed + (100 * batches++));
                         await sort.AddAsync(batch, Ct);
                         refusals += adding.Refused;
-                        Assert.True(memory.Measured >= 0, $"{memory.Measured:N0} bytes measured");
                     }
 
                     using InjectedRefusals delivering = InjectedRefusals.Arm(oneIn, seed);
-                    await using IAsyncEnumerator<RecordBatch> ordered = await sort.SortedAsync(Ct);
+                    await using IAsyncEnumerator<RecordBatch> ordered = sort.SortedAsync(Ct);
                     Assert.Equal(budgetBytes < 1 << 30, Directory.EnumerateFileSystemEntries(scratch).Any());
                     while (await ordered.MoveNextAsync())
                     {
                         sorted.AddRange(ordered.Current.Column(0).AsPrimitive<long>().Values);
-                        Assert.True(memory.Measured >= 0, $"{memory.Measured:N0} bytes measured");
                     }
 
                     refusals += delivering.Refused;
@@ -187,13 +186,13 @@ public sealed partial class ExternalSortTests
     }
 
     /// <summary>
-    /// A sort whose query waits for memory holds none: its rows are written as a run, and the blocks they lay in go back,
-    /// those a run written before left it too, however few rows came since.
+    /// A sort laid out in pages holds no block of its own: its rows are a run, and the blocks they lay in go back, those a
+    /// run laid out before left it too, however few rows came since.
     /// </summary>
     [Theory]
     [InlineData(1 << 30, false)]
     [InlineData(4 << 20, true)]
-    public async Task ASortWhoseQueryWaitsForMemoryHoldsNoBlock(int budgetBytes, bool wrote)
+    public async Task ASortLaidOutInPagesHoldsNoBlock(int budgetBytes, bool wrote)
     {
         Row[] rows = Rows_()[..60_000];
         string path = await WriteAsync(rows);
@@ -207,7 +206,7 @@ public sealed partial class ExternalSortTests
             });
 
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
-            using QueryMemory memory = QueryMemory.Start(session);
+            using Work memory = QueryMemoryBudget.Start(session);
             SortKey key = new SortKey(new ColumnFieldExpr("Id"), file.Schema[0].Type, Descending: true);
             await using ExternalSort sort = new ExternalSort(session, file.Schema, [key], [0], memory, batchRows: 4_096);
             await foreach (RecordBatch batch in file.ScanSource.Rows.BatchesAsync(new ScanSpec(), new ScanCounters()).WithCancellation(Ct))
@@ -216,14 +215,13 @@ public sealed partial class ExternalSortTests
             }
 
             Assert.Equal(wrote, Directory.EnumerateFileSystemEntries(scratch).Any());
-            Assert.True(memory.BlocksHeld > 0);
-            await sort.GiveWayAsync(Ct);
-            Assert.Equal(0, memory.BlocksHeld);
-            Assert.Equal(0, memory.Held);
-            Assert.Equal(0, memory.Measured);
+            Workspace held = Assert.Single(memory.Spaces);
+            Assert.True(held.Present > 0);
+            await held.EmptyAsync(Ct);
+            Assert.Equal(0, held.Present);
 
             List<long> sorted = [];
-            await using IAsyncEnumerator<RecordBatch> ordered = await sort.SortedAsync(Ct);
+            await using IAsyncEnumerator<RecordBatch> ordered = sort.SortedAsync(Ct);
             while (await ordered.MoveNextAsync())
             {
                 sorted.AddRange(ordered.Current.Column(0).AsPrimitive<long>().Values);

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO.Hashing;
 using Vorticity.Aggregating;
+using Vorticity.Buffers;
 using Xunit;
 
 namespace Vorticity.Tests.Aggregation;
@@ -38,7 +39,7 @@ public sealed class PrefixTableTests
             }
         }
 
-        PrefixTable table = new PrefixTable(measures: 1, memory: null);
+        PrefixTable table = new PrefixTable(measures: 1, MemoryAccount.Kept);
         try
         {
             for (int i = 0; i < built.Count; i++)
@@ -66,7 +67,7 @@ public sealed class PrefixTableTests
     [Fact]
     public void PathsOfNoDesignLeaveTheTableAsItIs()
     {
-        PrefixTable table = new PrefixTable(measures: 1, memory: null);
+        PrefixTable table = new PrefixTable(measures: 1, MemoryAccount.Kept);
         try
         {
             byte[] element = new byte[8];
@@ -188,14 +189,15 @@ public sealed class PrefixTableTests
     [Fact]
     public void TablesMergedHoldThePathsOfBothUnderTheHashesTheirElementsGive()
     {
-        PrefixTable left = new PrefixTable(measures: 1, memory: null);
-        PrefixTable right = new PrefixTable(measures: 1, memory: null);
+        PrefixTable left = new PrefixTable(measures: 1, MemoryAccount.Kept);
+        PrefixTable right = new PrefixTable(measures: 1, MemoryAccount.Kept);
         try
         {
             Dictionary<(int, int), long> expected = [];
             Fold(left, from: 0, to: 40_000, step: 1);
             Fold(right, from: 60_000, to: 20_000, step: -1);
-            left.Merge(right);
+            int folded = 0;
+            left.Merge(right, ref folded);
             Assert.Equal(1 + 60_000 / 100 + 1 + expected.Count, left.Count);
             byte[] element = new byte[4];
             foreach (((int first, int second), long rows) in expected)
@@ -240,8 +242,8 @@ public sealed class PrefixTableTests
     [Fact]
     public void AnElementMetUnderManyParentsIsHeldOnce()
     {
-        PrefixTable table = new PrefixTable(measures: 1, memory: null);
-        PrefixTable other = new PrefixTable(measures: 1, memory: null);
+        PrefixTable table = new PrefixTable(measures: 1, MemoryAccount.Kept);
+        PrefixTable other = new PrefixTable(measures: 1, MemoryAccount.Kept);
         try
         {
             byte[] element = new byte[8];
@@ -265,7 +267,8 @@ public sealed class PrefixTableTests
             Assert.Equal(1, other.Child(0, element));
             BitConverter.TryWriteBytes(element, 999L);
             Assert.Equal(2, other.Child(0, element));
-            table.Merge(other);
+            int folded = 0;
+            table.Merge(other, ref folded);
             Assert.Equal(1_001, table.Elements);
             Assert.Equal(1 + 1_000 + 50_000 + 1, table.Count);
         }
@@ -283,7 +286,7 @@ public sealed class PrefixTableTests
     [Fact]
     public void ElementsOfEveryLengthAreToldApart()
     {
-        PrefixTable table = new PrefixTable(measures: 0, memory: null);
+        PrefixTable table = new PrefixTable(measures: 0, MemoryAccount.Kept);
         try
         {
             byte[] bytes = new byte[600];

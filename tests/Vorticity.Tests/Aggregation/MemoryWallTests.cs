@@ -215,10 +215,9 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
             await Task.Yield();
         }
 
-        using (QueryMemory other = new QueryMemory(budget))
-        using (MemoryStep step = other.Step())
+        using (TestMemory other = new TestMemory(budget))
         {
-            Assert.True(await step.HoldAsync(Budget, Ct).AsTask().WaitAsync(TimeSpan.FromSeconds(10), Ct));
+            await other.HoldAsync(Budget / 4, Ct).WaitAsync(TimeSpan.FromSeconds(10), Ct);
         }
 
         foreach (long entered in held)

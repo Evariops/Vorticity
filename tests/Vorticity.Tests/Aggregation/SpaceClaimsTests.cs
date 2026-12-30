@@ -2,7 +2,7 @@
 // and counts nothing, the others count, a claim another budget refused is given back, and the writer's file gone gives
 // back every byte it claimed.
 using System.IO;
-using Vorticity.Aggregating;
+using Vorticity.Paging;
 using Xunit;
 
 namespace Vorticity.Tests.Aggregation;
@@ -13,7 +13,7 @@ public sealed class SpaceClaimsTests
     public void AClaimPastTheFreeSpaceIsRefusedAndTheOthersAreCounted()
     {
         string directory = Path.GetTempPath();
-        long? space = GroupCore.Free(directory);
+        long? space = DiskSpace.Free(directory);
         Assert.SkipWhen(space is null, $"The free space of {directory} cannot be read here.");
         long free = space!.Value;
         SpaceClaims claims = default;

@@ -24,9 +24,11 @@ public sealed partial class DatasetJobBudgetTests
     public async Task AnAppendTheJobsBudgetRefusesWritesItsPartsSoonerAndHoldsTheSameRows()
     {
         (long roomy, List<Row> wide) = await AppendAsync(jobs: null);
-        (long tight, List<Row> narrow) = await AppendAsync(jobs: Budgets.Of(1));
+        QueryMemoryBudget nothing = Budgets.Of(4L << 20);
+        using IDisposable others = Budgets.Press(nothing, 4L << 20);
+        (long tight, List<Row> narrow) = await AppendAsync(jobs: nothing);
         Assert.Equal(6, roomy);
-        Assert.True(tight > roomy, $"{tight} objects under a budget of a byte, {roomy} under the process's jobs' share");
+        Assert.True(tight > roomy, $"{tight} objects under a budget others hold whole, {roomy} under the process's jobs' share");
         Assert.Equal(wide.OrderBy(static row => row.Sequence), narrow.OrderBy(static row => row.Sequence));
     }
 
@@ -45,11 +47,7 @@ public sealed partial class DatasetJobBudgetTests
         const int Rows = 600_000;
         const int CallRows = 10_000;
         QueryMemoryBudget jobs = Budgets.Of(8L << 20);
-        if (held)
-        {
-            Assert.True(jobs.TryReserve(jobs.GrantedBytes));
-        }
-
+        using IDisposable? others = held ? Budgets.Press(jobs, jobs.CeilingBytes) : null;
         await using MemoryObjectStore store = new MemoryObjectStore();
         await using VortexSession session = VortexSession.Create(options =>
         {
@@ -80,7 +78,7 @@ public sealed partial class DatasetJobBudgetTests
         }
 
         long past = jobs.PeakBytes - jobs.CeilingBytes;
-        Assert.Equal(held ? jobs.GrantedBytes : 0, jobs.ReservedBytes);
+        Assert.Equal(held ? jobs.CeilingBytes : 0, jobs.ReservedBytes);
         Assert.True(await dataset.ScanBuilder().ObjectsAsync(Ct).CountAsync(Ct) > 6);
         Assert.Equal((Rows, Rows * (Rows - 1L) / 2), (await dataset.Scan<Row>().CountAsync(Ct), await dataset.Scan<Row>().SumAsync(r => r.Sequence, Ct)));
         long most = held ? 6L << 20 : 0;
@@ -97,9 +95,10 @@ public sealed partial class DatasetJobBudgetTests
     {
         List<Doc> wide = await ConsolidateAsync(jobs: null);
         List<Doc> narrow = await ConsolidateAsync(jobs: Budgets.Of(24L << 20));
-        QueryMemoryBudget nothing = Budgets.Of(1);
+        QueryMemoryBudget nothing = Budgets.Of(4L << 20);
+        using IDisposable others = Budgets.Press(nothing, 4L << 20);
         List<Doc> past = await ConsolidateAsync(nothing);
-        Assert.Equal(0, nothing.ReservedBytes);
+        Assert.Equal(4L << 20, nothing.ReservedBytes);
         Assert.Equal(wide.Count, narrow.Count);
         Assert.Equal(wide.Count, past.Count);
         for (int i = 0; i < wide.Count; i++)
@@ -135,12 +134,12 @@ public sealed partial class DatasetJobBudgetTests
         }
 
         // Another work holds all but a mebibyte, which measures an input but holds no job.
-        long held = jobs.GrantedBytes - (1L << 20);
-        Assert.True(jobs.TryReserve(held));
+        using TestMemory other = new TestMemory(jobs);
+        Assert.True(other.Room.Owing.TryTake(jobs.CeilingBytes - (1L << 20)));
         Task<IReadOnlyList<CompactionResult>> consolidating = dataset.ConsolidateAsync(Ct).AsTask();
         await Task.Delay(500, Ct);
         Assert.False(consolidating.IsCompleted, "the job did not wait for the memory");
-        jobs.Release(held);
+        other.Dispose();
 
         IReadOnlyList<CompactionResult> results = await consolidating.WaitAsync(TimeSpan.FromSeconds(60), Ct);
         Assert.Single(results);

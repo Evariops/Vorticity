@@ -103,7 +103,7 @@ public sealed partial class StreamGivenOverTests(StreamGivenOverTests.Written wr
     }
 
     private static bool Spilled(Vorticity.Aggregation query) =>
-        ((AggregationQuery)query.Query).Plan.LastRun is { } run && run.SpilledRuns + (run.Core?.SpilledParts ?? 0) > 0;
+        ((AggregationQuery)query.Query).Plan.LastSpilledBytes > 0;
 
     private static VortexSession Session(int degree, long budget) => VortexSession.Create(options =>
     {

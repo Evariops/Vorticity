@@ -11,16 +11,12 @@ using Xunit;
 namespace Vorticity.Tests.Aggregation;
 
 /// <summary>
-/// A <c>Distinct</c> whose rows are met on several lanes, each with an index of its own (<see cref="DistinctLanes"/>): the
-/// values, their order and the window over them those of the rows read in order on one thread, whatever the degree, the key
-/// and the file; the lanes taken only where they spare the reader its rows; every reservation and every file given back.
+/// A <c>Distinct</c> whose rows are met on several lanes, each with an index of its own: each value once, whatever the
+/// degree, the key, the file and the memory; everything held and every file given back.
 /// </summary>
 public sealed partial class DistinctLanesTests
 {
     private const int Count = 120_000;
-
-    // The rows from which lanes are asked for here: the first 2 500 rows say whether they are.
-    private const int LanesFrom = 20_000;
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
@@ -38,26 +34,25 @@ public sealed partial class DistinctLanesTests
     [InlineData(1, true)]
     [InlineData(2, true)]
     [InlineData(4, true)]
-    public async Task TheValuesComeInTheOrderOfTheirRowsWhateverTheDegree(int degree, bool parquet)
+    public async Task EachValueComesOnceWhateverTheDegree(int degree, bool parquet)
     {
         Row[] rows = Rows();
         await using Files files = await Files.WriteAsync(rows, parquet, degree);
         Func<Scan<Row>> scan = files.Scan;
-        bool lanes = degree > 1;
-        await SameAsync(rows.Select(r => r.City), scan().Select(r => r.City).Distinct(), lanes);
-        await SameAsync(rows.Select(r => r.Sparse), scan().Select(r => r.Sparse).Distinct(), lanes);
-        await SameAsync(rows.Select(r => r.Url), scan().Select(r => r.Url).Distinct(), lanes);
-        await SameAsync(rows.Select(r => r.Small), scan().Select(r => r.Small).Distinct(), lanes);
-        await SameAsync(rows.Select(r => r.Amount), scan().Select(r => r.Amount).Distinct(), lanes);
-        await SameAsync(rows.Select(r => r.Wide), scan().Select(r => r.Wide).Distinct(), lanes);
-        await SameAsync(rows.Select(r => r.Flag), scan().Select(r => r.Flag).Distinct(), lanes);
+        await SameAsync(rows.Select(r => r.City), scan().Select(r => r.City).Distinct());
+        await SameAsync(rows.Select(r => r.Sparse), scan().Select(r => r.Sparse).Distinct());
+        await SameAsync(rows.Select(r => r.Url), scan().Select(r => r.Url).Distinct());
+        await SameAsync(rows.Select(r => r.Small), scan().Select(r => r.Small).Distinct());
+        await SameAsync(rows.Select(r => r.Amount), scan().Select(r => r.Amount).Distinct());
+        await SameAsync(rows.Select(r => r.Wide), scan().Select(r => r.Wide).Distinct());
+        await SameAsync(rows.Select(r => r.Flag), scan().Select(r => r.Flag).Distinct());
 
-        // A column whose first rows hold few values and whose last hold a new one each: the order holds all the same.
-        await SameAsync(rows.Select(r => r.Late), scan().Select(r => r.Late).Distinct(), lanes);
+        // A column whose first rows hold few values and whose last hold a new one each.
+        await SameAsync(rows.Select(r => r.Late), scan().Select(r => r.Late).Distinct());
 
         // The rows a filter keeps, and a value no kept row holds left out.
-        await SameAsync(rows.Where(r => r.Small != 3 && r.Id % 2 == 0).Select(r => r.City), scan().Where(r => r.Small != 3 && r.Flag == false).Select(r => r.City).Distinct(), lanes);
-        await SameAsync(rows.Where(r => r.Small == 3).Select(r => r.Sparse), scan().Where(r => r.Small == 3).Select(r => r.Sparse).Distinct(), lanes);
+        await SameAsync(rows.Where(r => r.Small != 3 && r.Id % 2 == 0).Select(r => r.City), scan().Where(r => r.Small != 3 && r.Flag == false).Select(r => r.City).Distinct());
+        await SameAsync(rows.Where(r => r.Small == 3).Select(r => r.Sparse), scan().Where(r => r.Small == 3).Select(r => r.Sparse).Distinct());
 
         Scan<CitySmall> pairs = scan().Select(r => (r.City, r.Small)).Distinct().As<CitySmall>();
         List<CitySmall> read = [];
@@ -66,7 +61,7 @@ public sealed partial class DistinctLanesTests
             read.Add(pair);
         }
 
-        Assert.Equal(rows.Select(r => new CitySmall(r.City, r.Small)).Distinct(), read);
+        AreSame(rows.Select(r => new CitySmall(r.City, r.Small)), read);
     }
 
     [Theory]
@@ -75,69 +70,60 @@ public sealed partial class DistinctLanesTests
     [InlineData(2_999, 1)]
     [InlineData(2_990, 100)]
     [InlineData(5_000, 10)]
-    public async Task AWindowTakesTheValuesItsPlaceHolds(int skip, int take)
+    public async Task AWindowTakesAsManyValuesAsItsPlaceHolds(int skip, int take)
     {
         Row[] rows = Rows();
         await using Files files = await Files.WriteAsync(rows, parquet: false, degree: 4);
         List<string> urls = [.. rows.Select(r => r.Url).Distinct()];
         Aggregation<string> window = files.Scan().Select(r => r.Url).Distinct().Skip(skip).Take(take);
-        ((DistinctQuery)window.Query).Plan.DistinctLanesFrom = LanesFrom;
-        Assert.Equal(urls.Skip(skip).Take(take), await window.ToListAsync(Ct));
+        AreAmong(urls, Math.Clamp(urls.Count - skip, 0, take), await window.ToListAsync(Ct));
 
         Aggregation<string> tail = files.Scan().Select(r => r.Url).Distinct().Skip(skip);
-        ((DistinctQuery)tail.Query).Plan.DistinctLanesFrom = LanesFrom;
-        Assert.Equal(urls.Skip(skip), await tail.ToListAsync(Ct));
+        AreAmong(urls, Math.Max(0, urls.Count - skip), await tail.ToListAsync(Ct));
     }
 
     /// <summary>
-    /// Rows that start past the file's first, asked for or left by a filter whose first zones hold none: the filter is judged
-    /// by the first rows read, not by those before them, and the lanes are taken as over a whole file.
+    /// Rows that start past the file's first, asked for or left by a filter whose first zones hold none.
     /// </summary>
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task RowsThatStartPastTheFirstTakeTheLanes(bool parquet)
+    public async Task RowsThatStartPastTheFirstGiveTheirValuesAlone(bool parquet)
     {
         Row[] rows = Rows();
         await using Files files = await Files.WriteAsync(rows, parquet, degree: 4);
-        await SameAsync(rows[40_000..].Select(r => r.City), files.Scan().Rows(new RowRange(40_000, Count)).Select(r => r.City).Distinct(), lanes: true);
-        await SameAsync(rows[90_001..].Select(r => r.City), files.Scan().Rows(new RowRange(90_001, Count)).Select(r => r.City).Distinct(), lanes: true);
+        await SameAsync(rows[40_000..].Select(r => r.City), files.Scan().Rows(new RowRange(40_000, Count)).Select(r => r.City).Distinct());
+        await SameAsync(rows[90_001..].Select(r => r.City), files.Scan().Rows(new RowRange(90_001, Count)).Select(r => r.City).Distinct());
 
-        // The row groups a Parquet file leaves out are rows of its first range, which show nothing: the reader's thread reads on.
-        await SameAsync(rows[50_000..].Select(r => r.City), files.Scan().Where(r => r.Id >= 50_000).Select(r => r.City).Distinct(), lanes: !parquet);
-        await SameAsync(rows[50_000..90_000].Select(r => r.City), files.Scan().Where(r => r.Id >= 50_000 && r.Id < 90_000).Select(r => r.City).Distinct(), lanes: !parquet);
+        await SameAsync(rows[50_000..].Select(r => r.City), files.Scan().Where(r => r.Id >= 50_000).Select(r => r.City).Distinct());
+        await SameAsync(rows[50_000..90_000].Select(r => r.City), files.Scan().Where(r => r.Id >= 50_000 && r.Id < 90_000).Select(r => r.City).Distinct());
 
-        // No row left, and too few: read by the reader's thread.
-        await SameAsync([], files.Scan().Where(r => r.Id >= Count).Select(r => r.City).Distinct(), lanes: false);
-        await SameAsync(rows[(Count - 3_000)..].Select(r => r.City), files.Scan().Where(r => r.Id >= Count - 3_000).Select(r => r.City).Distinct(), lanes: false);
+        // No row left, and a few.
+        await SameAsync([], files.Scan().Where(r => r.Id >= Count).Select(r => r.City).Distinct());
+        await SameAsync(rows[(Count - 3_000)..].Select(r => r.City), files.Scan().Where(r => r.Id >= Count - 3_000).Select(r => r.City).Distinct());
     }
 
-    /// <summary>A new value a row spares the reader nothing: read on its thread, or by the core when the key is one it takes.</summary>
+    /// <summary>A new value a row: as many values as rows.</summary>
     [Fact]
-    public async Task AColumnOfNewValuesTakesNoLanes()
+    public async Task AColumnOfNewValuesGivesThemAll()
     {
         Row[] rows = Rows();
         await using Files files = await Files.WriteAsync(rows, parquet: false, degree: 4);
-        await SameAsync(rows.Select(r => r.Name), files.Scan().Select(r => r.Name).Distinct(), lanes: false);
+        await SameAsync(rows.Select(r => r.Name), files.Scan().Select(r => r.Name).Distinct());
         Aggregation<long> keys = files.Scan().Select(r => r.Key).Distinct();
-        DistinctQuery query = (DistinctQuery)keys.Query;
-        query.Plan.DistinctLanesFrom = LanesFrom;
         List<long> read = await keys.ToListAsync(Ct);
-        Assert.Equal(0, query.LastLanes);
-        Assert.NotNull(query.LastCore);
         Assert.Equal(rows.Length, read.Count);
         Assert.True(rows.Select(r => r.Key).ToHashSet().SetEquals(read));
     }
 
     /// <summary>Under budgets from what the values take down to what one lane does: the same values, and nothing held at the end.</summary>
     [Theory]
-    [InlineData(1L << 20)]
-    [InlineData(3L << 20)]
+    [InlineData(4L << 20)]
     [InlineData(6L << 20)]
     [InlineData(12L << 20)]
     [InlineData(24L << 20)]
     [InlineData(1L << 30)]
-    public async Task ABudgetTheLanesPassLeavesTheRowsToTheReader(long bytes)
+    public async Task WhateverTheBudgetTheValuesAreTheSame(long bytes)
     {
         Row[] rows = Rows();
         string scratch = TestScratch.Create("vorticity-distinct-lanes-");
@@ -146,13 +132,11 @@ public sealed partial class DistinctLanesTests
         {
             await using Files files = await Files.WriteAsync(rows, parquet: false, degree: 4, budget, scratch);
             Aggregation<string> urls = files.Scan().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.Url).Distinct();
-            ((DistinctQuery)urls.Query).Plan.DistinctLanesFrom = LanesFrom;
             List<string> read = await urls.ToListAsync(Ct);
             Assert.Equal(rows.Select(r => r.Url).Distinct().Count(), read.Count);
             Assert.True(rows.Select(r => r.Url).ToHashSet().SetEquals(read));
 
             Aggregation<int?> late = files.Scan().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.Late).Distinct();
-            ((DistinctQuery)late.Query).Plan.DistinctLanesFrom = LanesFrom;
             List<int?> lates = await late.ToListAsync(Ct);
             Assert.Equal(rows.Select(r => r.Late).Distinct().Count(), lates.Count);
             Assert.True(rows.Select(r => r.Late).ToHashSet().SetEquals(lates));
@@ -166,13 +150,13 @@ public sealed partial class DistinctLanesTests
     }
 
     /// <summary>
-    /// First rows of a few short values, then 40 000 long ones, more than the budget holds: the lanes the first rows call for
-    /// are let go once the values pass it, and the reader's thread reads the rest, its index going to the scratch.
+    /// First rows of a few short values, then 40 000 long ones, more than the budget holds: they go to the scratch, and each
+    /// comes once.
     /// </summary>
     [Theory]
     [InlineData(4L << 20)]
     [InlineData(6L << 20)]
-    public async Task LanesTheBudgetEndsLeaveTheRestToTheReader(long bytes)
+    public async Task ValuesPastTheBudgetGoToTheScratchAndComeOnce(long bytes)
     {
         Row[] rows = Rows();
         string scratch = TestScratch.Create("vorticity-distinct-lanes-");
@@ -182,12 +166,8 @@ public sealed partial class DistinctLanesTests
             await using Files files = await Files.WriteAsync(rows, parquet: false, degree: 4, budget, scratch);
             Aggregation<string> names = files.Scan().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.LateName).Distinct();
             DistinctQuery query = (DistinctQuery)names.Query;
-            query.Plan.DistinctLanesFrom = LanesFrom;
-            AggregationPartition[] watched = [];
-            query.Plan.Watch = partitions => watched = partitions;
             List<string> read = await names.ToListAsync(Ct);
-            Assert.True(query.LastLanes > 1, "no lanes taken");
-            Assert.True(Assert.Single(watched).Evicted, "nothing spilled");
+            Assert.True(query.Plan.LastSpilledBytes > 0, "nothing spilled");
             Assert.Equal(rows.Select(r => r.LateName).Distinct().Count(), read.Count);
             Assert.True(rows.Select(r => r.LateName).ToHashSet().SetEquals(read));
             Assert.Equal(0, budget.ReservedBytes);
@@ -207,7 +187,6 @@ public sealed partial class DistinctLanesTests
         QueryMemoryBudget budget = Budgets.Of(1L << 30);
         await using Files files = await Files.WriteAsync(Rows(), parquet: false, degree: 4, budget);
         Aggregation<string> urls = files.Scan().Select(r => r.Url).Distinct();
-        ((DistinctQuery)urls.Query).Plan.DistinctLanesFrom = LanesFrom;
         int read = 0;
         await foreach (string _ in urls.WithCancellation(Ct))
         {
@@ -220,38 +199,21 @@ public sealed partial class DistinctLanesTests
         Assert.Equal(0, budget.ReservedBytes);
     }
 
-    [Theory]
-    [InlineData(1)]
-    [InlineData(100)]
-    [InlineData(10_000)]
-    [InlineData(200_000)]
-    public void TheValuesOfAColumnAreJudgedFromItsFirstRows(int values)
+    private static async Task SameAsync<T>(IEnumerable<T> expected, Aggregation<T> values) => AreSame(expected, await values.ToListAsync(Ct));
+
+    /// <summary>The values of <paramref name="rows"/>, each once, in any order.</summary>
+    private static void AreSame<T>(IEnumerable<T> rows, List<T> read)
     {
-        const int Read = 65_536;
-        Random random = new Random(values);
-        HashSet<int> met = [];
-        for (int row = 0; row < Read; row++)
-        {
-            met.Add(random.Next(values));
-        }
-
-        double judged = DistinctLanes.Values(Read, met.Count);
-        Assert.InRange(judged, values * 0.95, (values * 1.05) + 1);
-        Assert.Equal(double.PositiveInfinity, DistinctLanes.RowsBefore(judged, (2 * values) + 2));
-        if (values > 100)
-        {
-            Assert.InRange(DistinctLanes.RowsBefore(judged, met.Count), Read * 0.95, Read * 1.05);
-        }
-
-        Assert.True(DistinctLanes.Values(Read, Read) > 1e15);
+        HashSet<T> expected = [.. rows];
+        AreAmong([.. expected], expected.Count, read);
     }
 
-    private static async Task SameAsync<T>(IEnumerable<T> expected, Aggregation<T> values, bool lanes)
+    /// <summary><paramref name="count"/> of <paramref name="values"/>, whichever, each once.</summary>
+    private static void AreAmong<T>(List<T> values, int count, List<T> read)
     {
-        DistinctQuery query = (DistinctQuery)values.Query;
-        query.Plan.DistinctLanesFrom = LanesFrom;
-        Assert.Equal(expected.Distinct(), await values.ToListAsync(Ct));
-        Assert.Equal(lanes, query.LastLanes > 1);
+        Assert.Equal(count, read.Count);
+        Assert.Equal(count, read.ToHashSet().Count);
+        Assert.Empty(read.Except(values));
     }
 
     /// <summary>

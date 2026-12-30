@@ -272,11 +272,10 @@ public sealed partial class GrowthTests
                     });
                     await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
                     Vorticity.Aggregation growths = Growths(file);
-                    growths.Plan.LanesRetire = false;
                     Check(await ListAsync(growths.As<Grown>()));
                     Assert.Equal(0, budget.ReservedBytes);
                     AggregationPlan plan = growths.Plan;
-                    Assert.True(plan.LastRun!.SpilledRuns > 0, $"at {percent} %, nothing spilled");
+                    Assert.True(plan.LastSpilledBytes > 0, $"at {percent} %, nothing spilled");
                     Assert.True(plan.LastGroupsReadAgain > 0, $"at {percent} %, no group read again");
                 }
                 finally

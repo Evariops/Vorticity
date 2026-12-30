@@ -87,31 +87,6 @@ public sealed partial class LateRowsTests(LateRowsTests.Trades trades) : IClassF
         Assert.Equal(0, budget.ReservedBytes);
     }
 
-    /// <summary>A core's workers build parts as its pass ends, before anyone reads the result: they take the form the reader gathers.</summary>
-    [Fact]
-    public async Task APartBuiltBeforeTheResultIsReadTakesItsForm()
-    {
-        await using VortexSession session = Session(4, Budgets.Of(1L << 30));
-        await using VortexFile file = await session.OpenAsync(trades.Path, cancellationToken: Ct);
-        Vorticity.Aggregation firsts = file.Scan<Trade>().GroupBy(t => t.Symbol).Select(g => (g.Key, g.First().Note, g.First().Price));
-        firsts.Plan.Core = true;
-        firsts.Plan.CoreLanes = 2;
-        AggregationQuery query = (AggregationQuery)firsts.Query;
-        PartBuilder builder = new PartBuilder(query, 8_192);
-        (AggregationOutcome outcome, _, _) = await query.Host.RunAsync(query, builder, Ct);
-        PartResult part = (await outcome.Parts!.NextAsync(Ct))!;
-        PartSlate slate = part.Slates[0];
-        int columns = slate.Arena.GetNode(slate.Root).FieldCount;
-        builder.Give(part);
-        await outcome.Parts.StopAsync();
-        outcome.Delivered();
-
-        // The key, and the place of the row both columns are read from.
-        Assert.Equal(2, columns);
-        Assert.Equal(2, builder.Rows()!.PartSchema.Count);
-        builder.Release();
-    }
-
     /// <summary>A window without an order takes as many groups, whichever, each with its own row; the parts past it are not built.</summary>
     [Theory]
     [InlineData(1)]

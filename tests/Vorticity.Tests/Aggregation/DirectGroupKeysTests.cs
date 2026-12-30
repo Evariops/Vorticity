@@ -88,13 +88,13 @@ public sealed partial class DirectGroupKeysTests
         AssertGroupedAs(keys, [3, -5, 9, 0], [0, 1, 2, 3]);
         Assert.Equal(4, keys.NullGroup());
 
-        Assert.True(keys.TryNumberDense(out Block<int> numbers));
+        Assert.True(keys.TryNumberDense(null, out Block<int> numbers));
         Assert.Equal([8, 0, 11, 5, 12], numbers.AsSpan(0, 5).ToArray());
         Blocks.Return(numbers);
         Assert.Equal((13, 5), (keys.Count, keys.MetGroups));
         Assert.Equal(12, keys.NullGroup());
         AssertGroupedAs(keys, [9, 3, 1, -5, 20, 0], [11, 8, 6, 0, 13, 5]);
-        Assert.False(keys.TryNumberDense(out _));
+        Assert.False(keys.TryNumberDense(null, out _));
 
         Block<int> met = keys.Met(out int count);
         Assert.Equal([0, 5, 6, 8, 11, 12, 13], met.AsSpan(0, count).ToArray());
@@ -118,7 +118,7 @@ public sealed partial class DirectGroupKeysTests
 
         // Met once more, so that the next rows are looked for in the pages before they are taken for new values.
         AssertGroupedAs(keys, odd, [.. Enumerable.Range(0, odd.Length)]);
-        Assert.True(keys.TryNumberDense(out Block<int> numbers));
+        Assert.True(keys.TryNumberDense(null, out Block<int> numbers));
         Blocks.Return(numbers);
         Block<int> met = keys.Met(out int count);
         keys.Keep(met.AsSpan(0, count));
@@ -128,47 +128,6 @@ public sealed partial class DirectGroupKeysTests
         AssertGroupedAs(keys, odd, [.. odd.Select(value => value / 2)]);
         int[] even = [.. Enumerable.Range(0, Span / 2).Select(i => 2 * i)];
         AssertGroupedAs(keys, even, [.. Enumerable.Range(odd.Length, even.Length)]);
-    }
-
-    // Two lanes that number one span whole, each with a null and a value past the bounds: the second's groups past the span are
-    // found in the first's by their keys, its values are met there under the same numbers, a run of words at a time, and the
-    // groups kept are those either lane met.
-    [Fact]
-    public void ASpanTwoLanesNumberIsMergedByItsNumbers()
-    {
-        FixedKeys<int>[] lanes = [new FixedKeys<int>(Shape(VortexType.Int32), sorted: false, new KeyBounds(0, 199)), new FixedKeys<int>(Shape(VortexType.Int32), sorted: false, new KeyBounds(0, 199))];
-        int[][] values = [[3, 70, 500, 199, 64], [70, 0, 600, 130, 500, 63]];
-        for (int lane = 0; lane < 2; lane++)
-        {
-            Assert.False(lanes[lane].HoldsSpan);
-            AssertGroupedAs(lanes[lane], values[lane], [.. Enumerable.Range(0, values[lane].Length)]);
-            Assert.Equal(values[lane].Length, lanes[lane].NullGroup());
-            Assert.True(lanes[lane].TryNumberDense(out Block<int> moved));
-            Blocks.Return(moved);
-            Assert.True(lanes[lane].HoldsSpan);
-        }
-
-        int[] numbers = new int[256];
-        Assert.Equal(2, lanes[0].TakeMet(lanes[1], 1, 2, numbers) + 1);
-        Assert.Equal(70, numbers[0]);
-        Assert.Equal(2, lanes[0].TakeMet(lanes[1], 0, 1, numbers));
-        Assert.Equal([0, 63], numbers[..2]);
-        Assert.Equal(1, lanes[0].TakeMet(lanes[1], 2, 5, numbers));
-        Assert.Equal(130, numbers[0]);
-
-        // The first's groups past the span: 500, then its null; the second's: 600, 500, then its null.
-        lanes[0].TakeRest(lanes[1], out int[] groups, out int[] into);
-        Assert.Equal([200, 201, 202], groups);
-        Assert.Equal([202, 200, 201], into);
-
-        Assert.Equal(10, lanes[0].MetGroups);
-        Block<int> met = lanes[0].Met(out int count);
-        Assert.Equal([0, 3, 63, 64, 70, 130, 199, 200, 201, 202], met.AsSpan(0, count).ToArray());
-        lanes[0].Keep(met.AsSpan(0, count));
-        Blocks.Return(met);
-        Assert.False(lanes[0].HoldsSpan);
-        AssertGroupedAs(lanes[0], [600, 130, 0, 199, 500, 63, 1], [9, 5, 0, 6, 7, 2, 10]);
-        Assert.Equal(8, lanes[0].NullGroup());
     }
 
     // 600 000 rows over a span of 300 000 values, a null in seventeen among them, on lanes that each number the span whole: the
@@ -267,52 +226,6 @@ public sealed partial class DirectGroupKeysTests
 
         static Vorticity.Aggregation Ordered(OrderedGroupedScan<DenseReading, Sym<int?>> groups) =>
             groups.Select(g => (g.Key, g.Count(), g.Sum(r => r.Value), g.Min(r => r.Value), g.Max(r => r.Price), g.Average(r => r.Price)));
-    }
-
-    // Lanes that number one span whole, a value in five on no row, and the query turned to the core as the first of them runs
-    // out of rows: the others end while those that did are merged, and none brings the values no row met. Asked thirty times,
-    // the lanes ending in another order each: about half of them held such values when a lane was merged as it ended. And a
-    // lane told ended holds the groups of its rows no more: the one that merges it gives back all it holds.
-    [Fact]
-    public async Task LanesThatEndWhileOthersAreMergedBringOnlyTheValuesMet()
-    {
-        Random random = new Random(12);
-        DenseReading[] rows = new DenseReading[600_000];
-        for (int i = 0; i < rows.Length; i++)
-        {
-            int key = random.Next(60_000);
-            rows[i] = new DenseReading(key % 5 == 3 ? key - 1 : key, 0, random.Next(-1_000, 1_000), random.NextDouble());
-        }
-
-        string path = await WriteAsync(rows);
-        try
-        {
-            SparseTotal[] expected = [.. rows.GroupBy(r => r.Dense).Select(g => new SparseTotal(g.Key, g.Count(), g.Sum(r => r.Value))).OrderBy(t => t.Sparse)];
-            await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = 4);
-            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
-            for (int round = 0; round < 30; round++)
-            {
-                Vorticity.Aggregation totals = file.Scan<DenseReading>().GroupBy(r => r.Dense).Select(g => (g.Key, g.Count(), g.Sum(r => r.Value)));
-                totals.Plan.Core = false;
-                totals.Plan.CoreUnderPressure = true;
-                bool held = false;
-                totals.Plan.WatchEnd = lane =>
-                {
-                    // Asked for, the core is made, and the lanes that end from then on merge their tables, this one's first.
-                    _ = lane.Pressure!.Core;
-                    if (lane.HoldsRowGroups)
-                    {
-                        Volatile.Write(ref held, true);
-                    }
-                };
-                Assert.Equal(expected, (await ListAsync(totals.As<SparseTotal>())).OrderBy(t => t.Sparse));
-                Assert.False(held);
-            }
-        }
-        finally
-        {
-            System.IO.File.Delete(path);
-        }
     }
 
     // 400 000 rows over a span of 300 000 values, past the private cache, a null in seventeen among them: a lane alone numbers

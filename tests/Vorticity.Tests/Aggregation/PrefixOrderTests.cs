@@ -1,6 +1,7 @@
 using System;
 using System.Linq;
 using Vorticity.Aggregating;
+using Vorticity.Buffers;
 using Xunit;
 
 namespace Vorticity.Tests.Aggregation;
@@ -22,7 +23,7 @@ public sealed class PrefixOrderTests
     [InlineData(true)]
     public void AWindowHoldsTheFirstNodesOfTheWholeOrder(bool descending)
     {
-        PrefixTable table = new PrefixTable(measures: 1, memory: null);
+        PrefixTable table = new PrefixTable(measures: 1, MemoryAccount.Kept);
         try
         {
             Random random = new Random(41);
@@ -35,7 +36,7 @@ public sealed class PrefixOrderTests
                 table.Add(nodes[i], rows: 1, [random.Next(50)], ending: true);
             }
 
-            using QueryMemory memory = new QueryMemory(Budgets.Of(16 * Mib, QueryMemoryBudget.Process));
+            using TestMemory memory = new TestMemory(Budgets.Of(16 * Mib, QueryMemoryBudget.Process));
             int[] whole = Ordered(nodes.Length);
             foreach (int keep in (int[])[0, 1, 2, 63, 100, 624, 625, 626, 4_999])
             {
@@ -47,7 +48,7 @@ public sealed class PrefixOrderTests
             int[] Ordered(int keep)
             {
                 int[] ordered = [.. nodes];
-                PrefixQuery.Order(table, ordered, memory, new PrefixAggregate(0, Ending: false), descending, lists: 1, keep, TestContext.Current.CancellationToken);
+                PrefixQuery.Order(table, ordered, memory.Account, new PrefixAggregate(0, Ending: false), descending, lists: 1, keep, TestContext.Current.CancellationToken);
                 return ordered;
             }
         }
@@ -62,7 +63,7 @@ public sealed class PrefixOrderTests
     {
         // 131 071 nodes and the root: the values take a block of 1 MiB, the depths one of 512 KiB, and the budget of
         // 1.25 MiB holds the first alone.
-        PrefixTable table = new PrefixTable(measures: 1, memory: null);
+        PrefixTable table = new PrefixTable(measures: 1, MemoryAccount.Kept);
         try
         {
             byte[] element = new byte[8];
@@ -74,13 +75,12 @@ public sealed class PrefixOrderTests
             }
 
             QueryMemoryBudget budget = Budgets.Of(5 * Mib / 4, QueryMemoryBudget.Process);
-            using QueryMemory memory = new QueryMemory(budget);
+            using TestMemory memory = new TestMemory(budget);
             int[] ordered = [.. nodes];
             PrefixQuery.Order(
-                table, ordered, memory, new PrefixAggregate(0, Ending: false), descending: true, lists: 1, keep: long.MaxValue, TestContext.Current.CancellationToken);
+                table, ordered, memory.Account, new PrefixAggregate(0, Ending: false), descending: true, lists: 1, keep: long.MaxValue, TestContext.Current.CancellationToken);
             Assert.Equal(nodes, Enumerable.Order(ordered));
             Assert.True(budget.PeakBytes > 5 * Mib / 4, $"{budget.PeakBytes:N0} bytes held at most");
-            Assert.Equal(0, memory.Measured);
             Assert.Equal(0, memory.Held);
         }
         finally

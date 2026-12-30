@@ -34,7 +34,6 @@ public sealed partial class GroupPlanTests
             Assert.Equal(2, plan.Aggregates);
             Assert.Equal(GroupOrdering.None, plan.Order);
             Assert.Equal(4, plan.Degree);
-            Assert.False(plan.Core);
 
             GroupPlan top = (await file.Scan<Row>().GroupBy(r => r.Key).OrderByDescending(g => g.Count()).Take(10).Select(g => g.Key).ExplainAsync(analyze: true, Ct)).Grouping!;
             Assert.Equal(GroupOrdering.Top, top.Order);
@@ -89,29 +88,12 @@ public sealed partial class GroupPlanTests
             Assert.Equal(10_000, (await counts.ToListAsync(Ct)).Count);
             GroupMetrics grouping = counts.Metrics.Grouping!;
             Assert.Equal(10_000, grouping.Groups);
-            Assert.Equal(10_000, grouping.PeakGroups);
+            Assert.InRange(grouping.PeakGroups, 1, 10_000);
             Assert.True(grouping.PeakBytes > 0);
             Assert.True(grouping.Lanes >= 1);
-            Assert.False(grouping.Core);
-            Assert.Equal(0, grouping.Bursts);
             Assert.True(grouping.KeyBlocksByRange + grouping.KeyBlocksByCode + grouping.KeyBlocksHashed > 0);
             Assert.True(grouping.TimeToFirstBatch > TimeSpan.Zero);
-            Assert.Equal(0, grouping.SpilledParts);
-
-            // The core, asked for at four lanes: the plan says its cache and α, the statistics its work.
-            Aggregation<long> held = file.Scan<Row>().GroupBy(r => r.Key).Select(g => g.Count());
-            held.Plan.Core = true;
-            held.Plan.CoreLanes = 1;
-            held.Plan.CoreCapacity = 256;
-            GroupPlan plan = (await held.ExplainAsync(analyze: true, Ct)).Grouping!;
-            Assert.True(plan.Core);
-            Assert.Equal(256, plan.CacheCapacity);
-            Assert.True(plan.Alpha >= 1);
-            Assert.Equal(10_000, (await held.ToListAsync(Ct)).Count);
-            GroupMetrics core = held.Metrics.Grouping!;
-            Assert.True(core.Core);
-            Assert.True(core.CacheEvictions > 0);
-            Assert.True(core.Tables > 0);
+            Assert.Equal(0, grouping.SpilledBytes);
         }
         finally
         {

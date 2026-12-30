@@ -88,6 +88,13 @@ public sealed class QueryMemoryBudget
         Ceiling = new MemoryCeiling(ceilingBytes, Process.Ceiling);
     }
 
+    /// <summary>A budget of <paramref name="ceilingBytes"/> under <paramref name="above"/>, which stands for the process's in tests.</summary>
+    internal QueryMemoryBudget(long ceilingBytes, QueryMemoryBudget above)
+    {
+        Engine = above.Engine;
+        Ceiling = new MemoryCeiling(ceilingBytes, above.Ceiling);
+    }
+
     /// <summary>A budget apart from the process's, of pages of <paramref name="pageBytes"/>: for tests, whose memories are small.</summary>
     internal QueryMemoryBudget(long ceilingBytes, int pageBytes)
     {

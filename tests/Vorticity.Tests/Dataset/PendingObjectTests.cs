@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Dataset;
 using Vorticity.IO;
+using Vorticity.Paging;
 using Xunit;
 
 namespace Vorticity.Tests.Dataset;
@@ -77,7 +78,9 @@ public sealed class PendingObjectTests
         CancellationToken ct = TestContext.Current.CancellationToken;
         await using MemoryObjectStore store = new MemoryObjectStore();
         QueryMemoryBudget budget = Budgets.Of(8 << 20, QueryMemoryBudget.Process);
-        await using PendingObject pending = new PendingObject(store, "data/large.vortex", budget, streamedFrom: 1 << 10, bound: -1);
+        using Work work = budget.Engine.Begin(budget.Ceiling);
+        using WriterMemory memory = new WriterMemory(work);
+        await using PendingObject pending = new PendingObject(store, "data/large.vortex", memory, streamedFrom: 1 << 10, bound: -1);
         byte[] data = new byte[32 << 20];
         new Random(5).NextBytes(data);
         await pending.WriteAsync(data, ct);
@@ -101,8 +104,10 @@ public sealed class PendingObjectTests
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         await using MemoryObjectStore store = new MemoryObjectStore();
-        QueryMemoryBudget budget = Budgets.Of(8 << 20, QueryMemoryBudget.Process) { Hard = true };
-        await using PendingObject pending = new PendingObject(store, "data/tail.vortex", budget, streamedFrom: 1 << 10, bound: -1);
+        QueryMemoryBudget budget = Budgets.Of(8 << 20, QueryMemoryBudget.Process);
+        using Work work = budget.Engine.Begin(budget.Ceiling);
+        using WriterMemory memory = new WriterMemory(work);
+        await using PendingObject pending = new PendingObject(store, "data/tail.vortex", memory, streamedFrom: 1 << 10, bound: -1);
         await pending.WriteAsync(new byte[2 << 10], ct);
         Assert.True(pending.IsStreamed);
 
@@ -130,7 +135,8 @@ public sealed class PendingObjectTests
         CancellationToken ct = TestContext.Current.CancellationToken;
         await using MemoryObjectStore inner = new MemoryObjectStore();
         SendsUntilCancelled store = new SendsUntilCancelled(inner);
-        await using PendingObject pending = new PendingObject(store, "data/slow.vortex", QueryMemoryBudget.Process, streamedFrom: 1 << 10, bound: -1);
+        using WriterMemory memory = WriterMemory.OfProcess();
+        await using PendingObject pending = new PendingObject(store, "data/slow.vortex", memory, streamedFrom: 1 << 10, bound: -1);
         await pending.WriteAsync(new byte[64 << 10], ct);
 
         using CancellationTokenSource cancel = CancellationTokenSource.CreateLinkedTokenSource(ct);

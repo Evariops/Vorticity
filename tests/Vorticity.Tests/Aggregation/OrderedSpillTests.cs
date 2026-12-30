@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Aggregating;
+using Vorticity.Paging;
 using Xunit;
 
 namespace Vorticity.Tests.Aggregation;
@@ -41,12 +42,11 @@ public sealed class OrderedSpillTests
                 options.MemoryBudget = budget;
                 options.ScratchDirectory = scratch;
             });
-            QueryMemory memory = QueryMemory.Start(session);
             Random random = new Random(count + lanes);
             long[] expected = new long[count];
-            using (SpillScope scope = new SpillScope(session.Options, memory))
+            using (Work work = QueryMemoryBudget.Start(session))
             {
-                OrderedSpill<long, Ascending>[] each = [.. Enumerable.Range(0, lanes).Select(_ => new OrderedSpill<long, Ascending>(memory, scope, bytes / 2 / lanes))];
+                OrderedSpill<long, Ascending>[] each = [.. Enumerable.Range(0, lanes).Select(_ => new OrderedSpill<long, Ascending>(work))];
                 int added = 0;
                 for (int batch = 0; added < count; batch++)
                 {
@@ -56,20 +56,13 @@ public sealed class OrderedSpillTests
                         expected[i] = random.Next(50_000);
                     }
 
-                    OrderedSpill<long, Ascending> spill = each[batch % lanes];
-                    if (!spill.TryAdd(rows, out _))
-                    {
-                        await spill.WriteAsync(rows, Ct);
-                        Assert.True(spill.TryAdd(rows, out _));
-                    }
-
-                    expected.AsSpan(added, rows).CopyTo(spill.Block.AsSpan(spill.Held - rows, rows));
+                    await AddAsync(each[batch % lanes], expected.AsMemory(added, rows));
                     added += rows;
                 }
 
-                Assert.Equal(spills, scope.Runs > 0);
+                Assert.Equal(spills, work.File.WrittenBytes > 0);
                 List<long> read = [];
-                using (OrderedEntries<long, Ascending> entries = await OrderedEntries<long, Ascending>.OpenAsync(each, memory, scope, Ct))
+                using (OrderedEntries<long, Ascending> entries = await OrderedEntries<long, Ascending>.OpenAsync(each, work, Ct))
                 {
                     while (await entries.NextAsync(Ct))
                     {
@@ -87,7 +80,7 @@ public sealed class OrderedSpillTests
                     spill.Dispose();
                 }
 
-                Assert.Equal(0, memory.Held);
+                Assert.Equal(0, work.Taken);
             }
 
             Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
@@ -96,6 +89,23 @@ public sealed class OrderedSpillTests
         finally
         {
             Directory.Delete(scratch, recursive: true);
+        }
+    }
+
+    /// <summary>Adds <paramref name="entries"/> within a step, made again once it has the room it was refused.</summary>
+    private static async Task AddAsync(OrderedSpill<long, Ascending> spill, ReadOnlyMemory<long> entries)
+    {
+        while (true)
+        {
+            using Step step = await spill.Space!.StepAsync(Ct);
+            try
+            {
+                entries.Span.CopyTo(spill.Add(entries.Length));
+                return;
+            }
+            catch (VortexMemoryException) when (spill.Space.IsRefused)
+            {
+            }
         }
     }
 }

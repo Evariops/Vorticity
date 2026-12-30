@@ -75,7 +75,6 @@ public sealed class BytesDistinctSlotTests
 
         Assert.Equal(all.Count, rows.Result(0));
         Assert.Equal(all.Count, one.Result(0));
-        Assert.Equal(all.Count, one.Pairs);
     }
 
     // A stream lets go of its groups batch after batch, and with them the values no group kept holds: the slot holds at most
@@ -107,7 +106,8 @@ public sealed class BytesDistinctSlotTests
 
         Assert.InRange(most, 1, 1_500_000);
         slot.Keep([]);
-        Assert.Equal(0, slot.Pairs);
+        slot.EnsureGroups(1);
+        Assert.Equal(0, slot.Result(0));
     }
 
     [Theory]
@@ -133,21 +133,30 @@ public sealed class BytesDistinctSlotTests
             Assert.Equal(Of(expected, group).Count, left.Result(group));
         }
 
-        // Written and read back whole, then in three passes, each counting its share.
-        SpillBuffer run = SpillBuffer.Writing(memory: null);
-        left.WriteStates([3, 29, 0], run);
+        // Written and read back whole, then a share of the values after the other, each pass counting its own.
+        int[] written = [3, 29, 0];
+        SpillBuffer run = new SpillBuffer();
+        left.WriteStates(written, run);
         BytesDistinctSlot read = new BytesDistinctSlot();
-        SpillReader reader = new SpillReader(run.Written.Span);
+        SpillReader reader = new SpillReader(run.Chunk);
         read.ReadStates(ref reader, 3);
         BytesDistinctSlot passes = new BytesDistinctSlot();
-        for (int pass = 0; pass < 3; pass++)
+        for (int pass = 0; pass < 4; pass++)
         {
-            SpillReader again = new SpillReader(run.Written.Span);
-            passes.ReadStates(ref again, 3, new PairPass(pass, 3));
-            passes.PassDone(last: pass == 2);
+            SpillBuffer share = new SpillBuffer();
+            foreach (int group in written)
+            {
+                long cursor = 0;
+                left.WriteSome(group, share, new HashShare(pass, Bits: 2), int.MaxValue, ref cursor);
+                Assert.True(cursor < 0, "values are left of a chunk of any length");
+            }
+
+            SpillReader again = new SpillReader(share.Chunk);
+            passes.ReadStates(ref again, 3);
+            passes.PassDone(last: pass == 3);
+            share.Release();
         }
 
-        int[] written = [3, 29, 0];
         for (int i = 0; i < written.Length; i++)
         {
             Assert.Equal(Of(expected, written[i]).Count, read.Result(i));
