@@ -248,7 +248,7 @@ internal sealed class PartRows : IAsyncDisposable
         await LetStagesGoAsync().ConfigureAwait(false);
         Sorted = sorted;
         _stages.Add(sort);
-        IAsyncEnumerator<RecordBatch> inOrder = sort.Sorted(cancellationToken);
+        IAsyncEnumerator<RecordBatch> inOrder = sort.SortedAsync(cancellationToken);
         _stages.Add(inOrder);
         return inOrder;
     }
@@ -571,14 +571,14 @@ internal sealed class PartRows : IAsyncDisposable
         {
         }
 
-        internal override void StepRange(in BatchInput input, int start, int end, int group) => throw Folded();
+        internal override void StepRange(in BatchInput input, int start, int end, int group) => throw NotFolded();
 
-        internal override void StepRows(in BatchInput input, ReadOnlySpan<int> groups) => throw Folded();
+        internal override void StepRows(in BatchInput input, ReadOnlySpan<int> groups) => throw NotFolded();
 
-        internal override void MergeFrom(AggregateSlot other, ReadOnlySpan<int> from, ReadOnlySpan<int> into) => throw Folded();
+        internal override void MergeFrom(AggregateSlot other, ReadOnlySpan<int> from, ReadOnlySpan<int> into) => throw NotFolded();
 
-        internal override void Keep(ReadOnlySpan<int> groups) => throw Folded();
+        internal override void Keep(ReadOnlySpan<int> groups) => throw NotFolded();
 
-        private static InvalidOperationException Folded() => new InvalidOperationException("Positions read back are not folded again.");
+        private static InvalidOperationException NotFolded() => new InvalidOperationException("Positions read back are not folded again.");
     }
 }

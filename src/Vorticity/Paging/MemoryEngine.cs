@@ -926,7 +926,7 @@ internal sealed class MemoryEngine
     /// <summary>
     /// Whether a room under <paramref name="ceiling"/>, other than <paramref name="asker"/>, will give back what it holds
     /// without this one's help: its lane goes on, it does not wait, and no caller reads what it gave. Or whether a state kept
-    /// in memory will go, its reader going on (<see cref="Workspace.PinFor"/>).
+    /// in memory will go, its reader going on (<see cref="Workspace.PinnedFor"/>).
     /// </summary>
     private bool GivesBack(MemoryCeiling ceiling, MemoryHolder asker)
     {

@@ -169,7 +169,7 @@ internal sealed class Spool : MemoryHolder, IDisposable
     /// page, none once the spool is empty, read back before its next step if it lies on disk
     /// (<see cref="Workspace.Away"/>). Or what completes once the page, on its way to the disk, lands there: it is asked for again then.
     /// </summary>
-    internal Task? TryTake(in Step step, out SpooledPage page) => Next(step.Space, out page)?.Task;
+    internal Task? TryTakeAsync(in Step step, out SpooledPage page) => Next(step.Space, out page)?.Task;
 
     /// <summary>Gives every page back, wherever it lies; one under way to the disk, once it lands.</summary>
     public void Dispose()

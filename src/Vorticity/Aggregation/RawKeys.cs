@@ -145,7 +145,6 @@ internal sealed class RawKeys<TWord> : GroupKeys
     private ScratchBlock<TWord> _words;
 
     // Every word a group of its own, no slot looked up (Appending); the account a sub-table's arrays come from (ForTable).
-    private readonly bool _appending;
     private readonly TableArrays _account;
 
     internal RawKeys(RawLayout layout, TableArrays? account = null)

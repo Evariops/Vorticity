@@ -507,7 +507,7 @@ internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
     }
 
     /// <summary>
-    /// <see cref="AddAll{TValue}"/> over integers of 64 bits, a loop of its own: the generic one converted each value
+    /// <see cref="AddAll{TValue}(ReadOnlySpan{TValue})"/> over integers of 64 bits, a loop of its own: the generic one converted each value
     /// through a call, its result through memory, and its locals spilled where a slot inlined it, 39 % of a percentile's
     /// fold waiting on one reload (2026-11-02). Past that, eight values a step at 512 bits while all lie in the dense
     /// window, their buckets found together and counted one by one; the first that does not ends the step's block.

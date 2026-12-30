@@ -174,7 +174,7 @@ internal sealed class TopKeep : IAsyncDisposable
         }
 
         List<long> places = [];
-        IAsyncEnumerator<RecordBatch> sorted = _sort.Sorted(cancellationToken);
+        IAsyncEnumerator<RecordBatch> sorted = _sort.SortedAsync(cancellationToken);
         await using (sorted.ConfigureAwait(false))
         {
             while (places.Count < _keep && await sorted.MoveNextAsync().ConfigureAwait(false))

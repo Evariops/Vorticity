@@ -88,7 +88,7 @@ internal sealed class PacketParts : ResultParts
     private readonly Lane _own;
     private readonly List<Lane> _lanes = [];
     private readonly ChannelReader<PartSlate>? _built;
-    private readonly Task _running;
+    private Begun<int> _running;
     private long _groups;
     private bool _stopped;
 
@@ -120,7 +120,6 @@ internal sealed class PacketParts : ResultParts
         int beside = Math.Min(lanes, _left.Count) - 1;
         if (beside <= 0)
         {
-            _running = Task.CompletedTask;
             return;
         }
 
@@ -132,7 +131,7 @@ internal sealed class PacketParts : ResultParts
         }
 
         Task[] running = Lanes.Start(budget, beside, lane => new ValueTask(PublishAsync(_lanes[lane], built.Writer)));
-        _running = CompleteAsync(running, built.Writer);
+        _running.Keep(CompleteAsync(running, built.Writer));
     }
 
     internal override async ValueTask<PartSlate?> NextAsync(CancellationToken cancellationToken)
@@ -173,7 +172,11 @@ internal sealed class PacketParts : ResultParts
             }
         }
 
-        await _running.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        if (_running.IsHeld)
+        {
+            await _running.TakeAsync().ConfigureAwait(false);
+        }
+
         await _own.DisposeAsync().ConfigureAwait(false);
         foreach (Lane lane in _lanes)
         {
@@ -193,7 +196,7 @@ internal sealed class PacketParts : ResultParts
         }
         catch (Exception failure) when (failure is not OutOfMemoryException)
         {
-            Diagnostics.VortexTelemetry.LetGo(failure, "aggregation.release");
+            VortexTelemetry.LetGo(failure, "aggregation.release");
             return false;
         }
     }
@@ -222,7 +225,7 @@ internal sealed class PacketParts : ResultParts
         }
     }
 
-    private async Task CompleteAsync(Task[] lanes, ChannelWriter<PartSlate> writer)
+    private async ValueTask<int> CompleteAsync(Task[] lanes, ChannelWriter<PartSlate> writer)
     {
         Exception? failure = null;
         try
@@ -235,6 +238,7 @@ internal sealed class PacketParts : ResultParts
         }
 
         writer.TryComplete(failure);
+        return 0;
     }
 
     /// <summary>The next table, merged; null when no packet is left to take.</summary>
@@ -437,10 +441,10 @@ internal sealed class PacketParts : ResultParts
 
         public async ValueTask DisposeAsync()
         {
-            if (_rows is { } rows)
+            if (_rows is not null)
             {
+                await _rows.DisposeAsync().ConfigureAwait(false);
                 _rows = null;
-                await rows.DisposeAsync().ConfigureAwait(false);
             }
 
             builds.Dispose();

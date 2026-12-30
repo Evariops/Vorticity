@@ -67,7 +67,7 @@ internal sealed class AggregationOutcome
     /// tests' <see cref="AggregationPlan.ShuffledOrder"/>, in one the process's seed and their count draw, the same for two
     /// identical queries of a process.
     /// </summary>
-    /// <exception cref="VortexMemoryException">The room has no place for the order now (<see cref="Paging.Room.DoAsync"/>).</exception>
+    /// <exception cref="VortexMemoryException">The room has no place for the order now (<see cref="Paging.Room.IsRefused"/>).</exception>
     internal static AggregationOutcome Of(AggregationPlan plan, AggregateSlot[] slots, GroupKeys? keys, Room? room)
     {
         int count = keys?.Count ?? 1;
@@ -86,7 +86,7 @@ internal sealed class AggregationOutcome
     }
 
     /// <summary><paramref name="groups"/> of a table, in that order: those a stream closed.</summary>
-    /// <exception cref="VortexMemoryException">The room has no place for them now (<see cref="Paging.Room.DoAsync"/>).</exception>
+    /// <exception cref="VortexMemoryException">The room has no place for them now (<see cref="Paging.Room.IsRefused"/>).</exception>
     internal static AggregationOutcome Of(AggregationPlan plan, AggregateSlot[] slots, GroupKeys? keys, Room? room, ReadOnlySpan<int> groups)
     {
         Block<int> order = Blocks.Rent<int>(room?.Account ?? MemoryAccount.Kept, Math.Max(1, groups.Length));

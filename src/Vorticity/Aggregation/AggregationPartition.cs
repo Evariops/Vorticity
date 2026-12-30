@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics.X86;
 using System.Threading;
 using System.Threading.Tasks;
@@ -11,9 +12,9 @@ using Vorticity.Compute;
 using Vorticity.Execution;
 using Vorticity.Expressions;
 using Vorticity.Layouts;
+using Vorticity.Paging;
 using Vorticity.Scanning;
 using Vorticity.Types;
-using Vorticity.Paging;
 
 namespace Vorticity.Aggregating;
 /// <summary>
@@ -119,6 +120,18 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     // The rows the partition folded, and whether its groups had seen SettledRows each at the batch folded.
     private long _rowsFolded;
     private bool _settled = true;
+
+    /// <summary>
+    /// The rows a group has seen, on the mean, past which its extremes rarely move: the k-th value is a
+    /// new maximum one time in k, which a branch predicts past a few dozen.
+    /// </summary>
+    private const int SettledRows = 32;
+
+    // The blocks the zone maps settled in the partition's rows, the next to fold and the end.
+    private ZoneSettling? _settling;
+    private int _settledNext;
+    private int _settledEnd;
+    private ZoneSettling.Scratch? _settledScratch;
 
     // The memory of the state, and what its tables take of it; none for a partition outside a query's memory.
     private readonly Workspace? _space;
@@ -408,7 +421,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     internal ValueTask EmptyAsync(CancellationToken cancellationToken) => _space!.EmptyAsync(cancellationToken);
 
     /// <summary>
-    /// The table stays in memory, read outside any step, until <see cref="Unpin"/>: its groups alone, those of a span no row met
+    /// The table stays in memory, read outside any step, until <see cref="Unpin()"/>: its groups alone, those of a span no row met
     /// dropped. By <paramref name="reader"/>, its lane's room or the state it goes to, that lane waits for memory meanwhile.
     /// </summary>
     internal async ValueTask PinAsync(CancellationToken cancellationToken, MemoryHolder? reader = null)

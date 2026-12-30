@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 using Vorticity.Paging;
 
 namespace Vorticity.Aggregating;
@@ -480,7 +481,7 @@ internal sealed class OrderedEntries<T, TOrder> : ISpillable, IDisposable
 
             if (_rented.IsEmpty)
             {
-                landing = _run!.TryTake(in step, out SpooledPage next);
+                landing = _run!.TryTakeAsync(in step, out SpooledPage next);
                 if (landing is not null)
                 {
                     return false;

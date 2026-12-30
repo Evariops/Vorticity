@@ -273,6 +273,7 @@ internal sealed class PartLane : IDisposable
         }
 
         _columns = null;
+        _room.Dispose();
     }
 
     private void LetIdleGo()

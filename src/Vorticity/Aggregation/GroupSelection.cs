@@ -197,7 +197,7 @@ internal static class GroupSelection
         query.Plan.LastTopChunks = chunks;
         return chunks > 1
             ? outcome.Room!.DoAsync(token => TopInChunksAsync(query, outcome, order, groups, count, (int)keep, chunks, token), cancellationToken)
-            : outcome.Room!.DoAsync(() => Order(query, outcome, order, groups, count, keep, cancellationToken), cancellationToken);
+            : outcome.Room!.DoAsync(() => InOrder(query, outcome, order, groups, count, keep, cancellationToken), cancellationToken);
     }
 
     /// <summary>A copy of <paramref name="groups"/> in a block of the pool; none for none.</summary>
@@ -319,7 +319,7 @@ internal static class GroupSelection
                 at += n;
             }
 
-            return Order(query, outcome, order, best, candidates, keep, cancellationToken);
+            return InOrder(query, outcome, order, best, candidates, keep, cancellationToken);
         }
         finally
         {
@@ -339,7 +339,7 @@ internal static class GroupSelection
         try
         {
             groups.AsSpan(first, length).CopyTo(chunk);
-            return Order(query, outcome, order, chunk, length, keep, cancellationToken);
+            return InOrder(query, outcome, order, chunk, length, keep, cancellationToken);
         }
         finally
         {
@@ -360,7 +360,7 @@ internal static class GroupSelection
     /// copy a million keys to keep a hundred.
     /// </remarks>
     /// <exception cref="VortexMemoryException">The outcome's account refuses a block: all the ranking took went back.</exception>
-    internal static (Block<int> Groups, int Count) Order(
+    internal static (Block<int> Groups, int Count) InOrder(
         AggregationQuery query, AggregationOutcome outcome, GroupOrder order, Block<int> groups, int count, long keep, CancellationToken cancellationToken)
     {
         ColumnShape[] keys = query.Keys;

@@ -294,7 +294,7 @@ internal sealed class PrefixQuery : ResultQuery
                 return true;
             }
 
-            await LetGoAsync().ConfigureAwait(false);
+            await StopAsync().ConfigureAwait(false);
             return false;
         }
 
@@ -320,13 +320,19 @@ internal sealed class PrefixQuery : ResultQuery
                 : query.RowsAsync(pieces, work, sorts: false, cancellationToken)).GetAsyncEnumerator(cancellationToken);
         }
 
-        private protected override async ValueTask LetGoAsync()
+        public override ValueTask DisposeAsync()
+        {
+            ReaderIsDone();
+            return StopAsync();
+        }
+
+        private async ValueTask StopAsync()
         {
             _done = true;
-            if (_rows is { } rows)
+            if (_rows is not null)
             {
+                await _rows.DisposeAsync().ConfigureAwait(false);
                 _rows = null;
-                await rows.DisposeAsync().ConfigureAwait(false);
             }
 
             _pieces?.Dispose();
@@ -396,7 +402,7 @@ internal sealed class PrefixQuery : ResultQuery
     /// <summary>
     /// The groups of <paramref name="pieces"/> the filter keeps, in the order asked and its window when one table holds them;
     /// or, when <paramref name="sorts"/>, those of each piece that can be among the first of the order, with what they sort by
-    /// (<see cref="Sorted"/>).
+    /// (<see cref="SortedAsync"/>).
     /// </summary>
     private async IAsyncEnumerable<RecordBatch> RowsAsync(
         PrefixPieces pieces, Work work, bool sorts, [EnumeratorCancellation] CancellationToken cancellationToken)
@@ -506,7 +512,7 @@ internal sealed class PrefixQuery : ResultQuery
             }
 
             pieces.Dispose();
-            IAsyncEnumerator<RecordBatch> sorted = sort.Sorted(cancellationToken);
+            IAsyncEnumerator<RecordBatch> sorted = sort.SortedAsync(cancellationToken);
             await using (sorted.ConfigureAwait(false))
             {
                 SteppedRows windowed = new SteppedRows(sorted, [new GroupWindow(_skip, _take)], hidden: 0, delivered: null, work, cancellationToken);

@@ -115,7 +115,7 @@ internal sealed class ResultKeySource : KeySource, ISpillable
             await using (sort.ConfigureAwait(false))
             {
                 await GatherAsync(batches, column, new Slices(kind, schema, session), sort, cancellationToken).ConfigureAwait(false);
-                IAsyncEnumerator<RecordBatch> sorted = sort.Sorted(cancellationToken);
+                IAsyncEnumerator<RecordBatch> sorted = sort.SortedAsync(cancellationToken);
                 await using (sorted.ConfigureAwait(false))
                 {
                     await source.FillAsync(sorted, cancellationToken).ConfigureAwait(false);

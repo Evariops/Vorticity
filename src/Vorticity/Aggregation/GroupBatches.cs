@@ -320,7 +320,11 @@ internal sealed class GroupBatches : ResultBatches
         : _sorted is not null ? NextSortedAsync()
         : NextPartAsync();
 
-    private protected override ValueTask LetGoAsync() => EndAsync();
+    public override ValueTask DisposeAsync()
+    {
+        ReaderIsDone();
+        return EndAsync();
+    }
 
     /// <summary>Runs the pass, then gives the first batch.</summary>
     [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
@@ -453,10 +457,10 @@ internal sealed class GroupBatches : ResultBatches
         GiveBack();
         _cut?.Reset();
         _sorted = null;
-        if (_rows is { } rows)
+        if (_rows is not null)
         {
+            await _rows.DisposeAsync().ConfigureAwait(false);
             _rows = null;
-            await rows.DisposeAsync().ConfigureAwait(false);
         }
 
         if (_parts is { } parts)
@@ -464,10 +468,10 @@ internal sealed class GroupBatches : ResultBatches
             await parts.StopAsync().ConfigureAwait(false);
         }
 
-        if (_owner is { } owner)
+        if (_owner is not null)
         {
-            _query.Plan.Ended(owner.Work);
-            owner.Dispose();
+            _query.Plan.Ended(_owner.Work);
+            _owner.Dispose();
         }
     }
 

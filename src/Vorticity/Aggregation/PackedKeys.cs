@@ -104,7 +104,6 @@ internal sealed class PackedKeys<TKey> : GroupKeys
 
     /// <param name="shapes">The key's columns.</param>
     /// <param name="facts">What the statistics say of them.</param>
-    /// <param name="shared">The indexes of the columns, shared by the parts of a parallel merge; fresh ones when null.</param>
     /// <param name="account">The lane's account its tables and its columns' indexes grow from; null for tables nothing counts.</param>
     internal PackedKeys(ColumnShape[] shapes, KeyFacts? facts, TableArrays? account = null)
     {

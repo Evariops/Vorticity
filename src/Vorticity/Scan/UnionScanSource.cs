@@ -408,7 +408,7 @@ internal sealed class UnionScanSource : ScanSource, IRowsCapability, IStatistics
                 await sort.AddAsync(batch, cancellationToken).ConfigureAwait(false);
             }
 
-            IAsyncEnumerator<RecordBatch> sorted = sort.Sorted(cancellationToken);
+            IAsyncEnumerator<RecordBatch> sorted = sort.SortedAsync(cancellationToken);
             try
             {
                 while (await sorted.MoveNextAsync().ConfigureAwait(false))

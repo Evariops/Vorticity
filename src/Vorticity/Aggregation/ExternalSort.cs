@@ -191,7 +191,7 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
     }
 
     /// <summary>The rows in order, a batch of the delivered columns at a time, once the last is gathered. The sort is disposed of after it.</summary>
-    internal IAsyncEnumerator<RecordBatch> Sorted(CancellationToken cancellationToken)
+    internal IAsyncEnumerator<RecordBatch> SortedAsync(CancellationToken cancellationToken)
     {
         _room ??= _work.OpenRoom();
         return new SortedRows(this, cancellationToken);
@@ -514,7 +514,6 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
     /// </summary>
     private sealed class SortedRows(ExternalSort sort, CancellationToken cancellationToken) : IAsyncEnumerator<RecordBatch>
     {
-        private readonly Room _room = sort._room!;
         private readonly CanonicalArena _gathered = new CanonicalArena(64, sort._room!.Account);
         private StructStore? _out;
         private CanonicalArena? _outArena;
@@ -523,6 +522,9 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
         private long _rows;
         private int _most = int.MaxValue;
         private Merge? _merge;
+
+        // The sort's.
+        private Room Room => sort._room!;
 
         public RecordBatch Current => _merge?.Current ?? _current ?? throw new InvalidOperationException("The stream has no current batch.");
 
@@ -534,9 +536,9 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
             while (_merge is null)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (!await _room.FitAsync(cancellationToken).ConfigureAwait(false))
+                if (!await Room.FitAsync(cancellationToken).ConfigureAwait(false))
                 {
-                    _most = Fewer(_room, _most);
+                    _most = Fewer(Room, _most);
                     continue;
                 }
 
@@ -579,9 +581,9 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
                 sort.Rank(_gathered, root, rows).Dispose();
                 int count = Math.Min(Math.Min(_most, sort.GivenRows), rows - sort._given);
                 int gathered = CanonicalFilter.Apply(_gathered, root, sort._positions.AsSpan(sort._given, count));
-                _out ??= sort.NewStore(sort._deliveredType, _room.Account);
-                _outArena ??= new CanonicalArena(64, _room.Account);
-                _cut ??= new CanonicalArena(64, _room.Account);
+                _out ??= sort.NewStore(sort._deliveredType, Room.Account);
+                _outArena ??= new CanonicalArena(64, Room.Account);
+                _cut ??= new CanonicalArena(64, Room.Account);
                 _out.Truncate(0);
                 sort.Append(_out, _gathered, gathered, 0, count, _cut);
                 _outArena.ResetKeepingBlocks();
@@ -590,7 +592,7 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
                 _rows += count;
                 return true;
             }
-            catch (VortexMemoryException) when (_room.IsRefused)
+            catch (VortexMemoryException) when (Room.IsRefused)
             {
                 LetBatchGo();
                 return false;
@@ -634,7 +636,7 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
 
     /// <summary>
     /// The runs merged: a cursor a run, a chunk of it at a time, in a tree of losers by the row each stands on, ties to the
-    /// earlier run. The delivered columns, or with <paramref name="isWhole"/> every column, for a run of a level of the merge.
+    /// earlier run. The delivered columns, or with <see cref="_isWhole"/> every column, for a run of a level of the merge.
     /// </summary>
     /// <remarks>
     /// <para>

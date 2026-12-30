@@ -1188,6 +1188,17 @@ public sealed partial class VortexFileWriter
     }
 
     /// <summary>
+    /// Has the chunks in emission end, the oldest first, each column's in their order, while there is no room for
+    /// <paramref name="bytes"/> the writer is about to take, a chunk's copy as it leaves for its emission: on the flow that
+    /// drives the writer, the one place where it can wait.
+    /// </summary>
+    /// <remarks>
+    /// Once nothing is left in emission the writer goes on all the same, on what it holds at least.
+    /// </remarks>
+    private ValueTask RoomAsync(long bytes) =>
+        _emissions is null || _memory.Room.HasRoomFor(bytes) ? ValueTask.CompletedTask : EmissionsEndAsync(bytes);
+
+    /// <summary>
     /// Waits for the chunks in emission to end, none written before its place in the file: what a writer short of room does
     /// once its blocks in flight landed (<see cref="LandAsync"/>), and what a job short of it asks of its writer, for the rows
     /// and the workspaces their compression holds.
@@ -1196,13 +1207,20 @@ public sealed partial class VortexFileWriter
     /// A wait changes nothing of the file: a chunk's blob is written at a point of the rows' own order
     /// (<see cref="LandEmissionAsync"/>), whenever its emission ended.
     /// </remarks>
-    internal async ValueTask EmissionsEndAsync()
+    internal ValueTask EmissionsEndAsync() => _emissions is null ? ValueTask.CompletedTask : EmissionsEndAsync(long.MaxValue);
+
+    /// <summary>The chunks in emission end until there is room for <paramref name="bytes"/>, or all of them.</summary>
+    private async ValueTask EmissionsEndAsync(long bytes)
     {
         for (int field = 0; _emissions is not null && field < _emissions.Length; field++)
         {
             for (int i = 0; _emissions[field] is { } chunks && i < chunks.Count; i++)
             {
                 await EmittedAsync(chunks[i]).ConfigureAwait(false);
+                if (bytes != long.MaxValue && _memory.Room.HasRoomFor(bytes))
+                {
+                    return;
+                }
             }
         }
     }

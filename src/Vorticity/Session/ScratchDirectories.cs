@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using Vorticity.Aggregating;
 using Vorticity.Diagnostics;
+using Vorticity.Paging;
 
 namespace Vorticity;
 

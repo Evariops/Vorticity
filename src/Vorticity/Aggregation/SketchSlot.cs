@@ -94,6 +94,9 @@ internal abstract class SketchSlot<TSketch, TFirst, TResult> : AggregateSlot<TRe
     private long _told;
     private TableArrays _account = TableArrays.Uncounted;
 
+    /// <summary>What the states take their memory from.</summary>
+    private protected TableArrays Account => _account;
+
     // Of the group a merge is at, the first values already added; and the sketch of a row of states, decoded and not merged
     // whole yet.
     private int _added;

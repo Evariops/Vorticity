@@ -356,7 +356,7 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
                     await _sort.AddAsync(_kept.Current, _cancellationToken).ConfigureAwait(false);
                 }
 
-                _sorted = _sort.Sorted(_cancellationToken);
+                _sorted = _sort.SortedAsync(_cancellationToken);
             }
 
             bool more = await _sorted.MoveNextAsync().ConfigureAwait(false);

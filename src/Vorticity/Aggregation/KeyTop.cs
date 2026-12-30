@@ -303,7 +303,7 @@ internal sealed class KeyTop
                 }
 
                 AggregationOutcome outcome = new AggregationOutcome(_query.Plan, partition.Slots, keys, default);
-                (Block<int> best, int keptCount) = GroupSelection.Order(_query, outcome, _order, groups, count, _keep, CancellationToken.None);
+                (Block<int> best, int keptCount) = GroupSelection.InOrder(_query, outcome, _order, groups, count, _keep, CancellationToken.None);
 
                 // In the order they were met, as the groups of a lane are numbered; the worst kept,
                 // numbered again with them, is the frontier no later row past it joins; on an extreme,
@@ -363,7 +363,7 @@ internal sealed class KeyTop
             ReadOnlySpan<int> left = groups.AsSpan(0, closed);
             if (closed > _ceiling)
             {
-                (best, int ranked) = GroupSelection.Order(_query, outcome, _order!, groups, closed, _keep, CancellationToken.None);
+                (best, int ranked) = GroupSelection.InOrder(_query, outcome, _order!, groups, closed, _keep, CancellationToken.None);
                 left = best.AsSpan(0, ranked);
                 if (Edge(outcome, best[ranked - 1]) is long edge)
                 {

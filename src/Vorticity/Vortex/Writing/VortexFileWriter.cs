@@ -4467,8 +4467,8 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
                     {
                         await LandEmissionsAsync(field, cancellationToken, keep: EmissionDepth - 1).ConfigureAwait(false);
 
-                        // The chunk's nodes are copied into one as it leaves, what the column gathered once more: reserved
-                        // first, the chunks in emission ending while the writer's share does not hold it.
+                        // The chunk's nodes are copied into one as it leaves, what the column gathered once more: lent
+                        // first, the chunks in emission ending while there is no room for it.
                         await RoomAsync(CopiedLeaving(gathering)).ConfigureAwait(false);
                         StartEmission(Detach(field, gathering, raised: _memory.Raise(CopiedLeaving(gathering))));
                     }
@@ -4980,7 +4980,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
             {
                 if (gathering[field] is { Rows: > 0 } column)
                 {
-                    // Every column leaves at once only while the writer's share holds them: otherwise those that left
+                    // Every column leaves at once only while there is room for them: otherwise those that left
                     // before end first, and the columns are compressed a few at a time, written in their order all the same.
                     await RoomAsync(CopiedLeaving(column)).ConfigureAwait(false);
                     StartEmission(Detach(field, column, due: false, raised: _memory.Raise(CopiedLeaving(column))));

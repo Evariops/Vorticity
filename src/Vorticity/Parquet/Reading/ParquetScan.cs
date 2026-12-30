@@ -76,7 +76,7 @@ internal sealed class ParquetScan : IAsyncEnumerator<RecordBatch>, IFilteredBatc
 
             try
             {
-                _batches ??= Begin();
+                _batches ??= BeginAsync();
                 if (!await _batches.MoveNextAsync().ConfigureAwait(false))
                 {
                     return false;
@@ -116,7 +116,7 @@ internal sealed class ParquetScan : IAsyncEnumerator<RecordBatch>, IFilteredBatc
     }
 
     /// <summary>The batches from the first row not delivered on.</summary>
-    private ParquetBatches Begin()
+    private ParquetBatches BeginAsync()
     {
         long start = _spec.Rows?.Start ?? 0;
         ScanSpec left = _next == start ? _spec : _spec with { Rows = new RowRange(_next, Math.Max(_next, _spec.Rows?.End ?? _file.RowCount)) };

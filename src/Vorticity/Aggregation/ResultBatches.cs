@@ -33,8 +33,8 @@ internal abstract class ResultBatches : IAsyncEnumerator<RecordBatch>
     /// <summary>Builds the next batch, the one before it given back; false past the last.</summary>
     internal abstract ValueTask<bool> BuildAsync();
 
-    /// <summary>Lets go of everything the stream holds, however far it was read.</summary>
-    private protected abstract ValueTask LetGoAsync();
+    /// <summary>Lets go of everything the stream holds, however far it was read, once its reader is done with it (<see cref="ReaderIsDone"/>).</summary>
+    public abstract ValueTask DisposeAsync();
 
     /// <inheritdoc/>
     [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
@@ -52,12 +52,11 @@ internal abstract class ResultBatches : IAsyncEnumerator<RecordBatch>
         return true;
     }
 
-    /// <inheritdoc/>
-    public ValueTask DisposeAsync()
+    /// <summary>The reader holds no batch any more: first of all as the stream is let go of.</summary>
+    private protected void ReaderIsDone()
     {
         ComeBack();
         _given = null;
-        return LetGoAsync();
     }
 
     private void ComeBack()

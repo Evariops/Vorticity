@@ -167,7 +167,7 @@ internal class ChunkReader(Spool run)
         {
             if (_page.IsEmpty)
             {
-                landing = Run.TryTake(in step, out SpooledPage next);
+                landing = Run.TryTakeAsync(in step, out SpooledPage next);
                 if (landing is not null)
                 {
                     return NotNow;

@@ -265,14 +265,16 @@ internal sealed class StreamingGroupBatches : ResultBatches
         }
     }
 
-    private protected override async ValueTask LetGoAsync()
+    public override async ValueTask DisposeAsync()
     {
-        if (_rest is { } rest)
+        ReaderIsDone();
+        if (_rest is not null)
         {
-            await rest.DisposeAsync().ConfigureAwait(false);
+            await _rest.DisposeAsync().ConfigureAwait(false);
         }
 
         await EndAsync().ConfigureAwait(false);
+        _current?.Dispose();
     }
 
     /// <summary>The batch of <paramref name="slate"/> is the current one.</summary>
@@ -561,7 +563,7 @@ internal sealed class StreamingGroupBatches : ResultBatches
             plan.LastGroups += _mark.Groups;
             plan.Held(_peakGroups);
             plan.LastPeakBytes = Math.Max(plan.LastPeakBytes, _peakBytes);
-            End();
+            Close();
         }
 
         return any;
@@ -572,13 +574,13 @@ internal sealed class StreamingGroupBatches : ResultBatches
     {
         if (!_done)
         {
-            End();
+            Close();
             await StopAsync().ConfigureAwait(false);
         }
     }
 
     /// <summary>The scan's claim given back.</summary>
-    private void End()
+    private void Close()
     {
         _done = true;
         if (_begun)
@@ -591,22 +593,22 @@ internal sealed class StreamingGroupBatches : ResultBatches
     private async ValueTask StopAsync()
     {
         GiveBack();
-        if (_ranges is { } ranges)
+        if (_ranges is not null)
         {
+            await _ranges.DisposeAsync().ConfigureAwait(false);
             _ranges = null;
-            await ranges.DisposeAsync().ConfigureAwait(false);
         }
 
-        if (_inner is { } inner)
+        if (_inner is not null)
         {
+            await _inner.DisposeAsync().ConfigureAwait(false);
             _inner = null;
-            await inner.DisposeAsync().ConfigureAwait(false);
         }
 
-        if (_rows is { } rows)
+        if (_rows is not null)
         {
+            await _rows.DisposeAsync().ConfigureAwait(false);
             _rows = null;
-            await rows.DisposeAsync().ConfigureAwait(false);
         }
 
         _table?.Dispose();
@@ -617,11 +619,11 @@ internal sealed class StreamingGroupBatches : ResultBatches
         _lane = null;
         Scratch.Return(ref _closed);
         Scratch.Return(ref _open);
-        if (_owner is { } owner)
+        if (_owner is not null)
         {
+            _query.Plan.Ended(_owner.Work);
+            _owner.Dispose();
             _owner = null;
-            _query.Plan.Ended(owner.Work);
-            owner.Dispose();
         }
     }
 

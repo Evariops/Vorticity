@@ -225,6 +225,8 @@ internal sealed class PrefixLane : ISpillable, IDisposable
             Space.EndHold();
         }
 
+        // A run its lane did not end.
+        _run?.Dispose();
         Space.Dispose();
     }
 }

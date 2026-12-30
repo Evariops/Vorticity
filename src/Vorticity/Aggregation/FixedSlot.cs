@@ -1320,7 +1320,7 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>
     internal override void ReadStates(ref SpillReader reader, int count)
     {
         EnsureGroups(count);
-        Span<TValue> some = stackalloc TValue[Gathering];
+        scoped Span<TValue> some = stackalloc TValue[Gathering];
         for (int group = 0; group < count; group++)
         {
             if (_counted)
@@ -1331,10 +1331,10 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>
 
             for (int left = reader.Read<int>(); left > 0;)
             {
-                Span<TValue> read = some[..Math.Min(left, some.Length)];
-                reader.Read(read);
-                AddMany(group, read);
-                left -= read.Length;
+                int read = Math.Min(left, some.Length);
+                reader.Bytes(read * Unsafe.SizeOf<TValue>()).CopyTo(MemoryMarshal.AsBytes(some));
+                AddMany(group, some[..read]);
+                left -= read;
             }
         }
     }

@@ -46,7 +46,7 @@ internal readonly ref struct Step : IDisposable
     internal bool TryRent(int bytes, out Block block) => _space.TryRent(bytes, clears: true, out block);
 
     /// <summary>
-    /// A page, its bytes left as they are: the one size that can be set aside (<see cref="Spool.Add"/>). False as
+    /// A page, its bytes left as they are: the one size that can be set aside (<see cref="Spool"/>). False as
     /// <see cref="TryRent"/>. Who just gave a full page to a spool gets the room of it back, before anyone else.
     /// </summary>
     internal bool TryRentPage(out Block page) => _space.TryRent(_space.Work.PageBytes, clears: false, out page);

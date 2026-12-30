@@ -305,7 +305,7 @@ internal sealed partial class TerminalScan
     /// </remarks>
     private long LargestReadAhead(SplitPlan plan, Block<RowRange> splits, int count, BlockMask? live, Indexes.VariantKeyReads? keys)
     {
-        using LentContext lent = new LentContext(Rent(live));
+        using LentContext lent = new LentContext(Rent(live, MemoryAccount.Kept));
         SegmentRequestSet requests = lent.Context.Segments;
         (requests.VariantKeys, requests.ZoneKeys, requests.Granules) = (keys, null, null);
         long largest = Largest(requests, plan, splits, count);

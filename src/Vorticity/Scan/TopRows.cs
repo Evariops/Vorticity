@@ -94,7 +94,7 @@ internal static class TopRows
                 await sort.AddAsync(batch.Arena, batch.Arena.AddStruct(dtype, rows, Validity.NonNullable, nodes), cancellationToken).ConfigureAwait(false);
             }
 
-            IAsyncEnumerator<RecordBatch> sorted = sort.Sorted(cancellationToken);
+            IAsyncEnumerator<RecordBatch> sorted = sort.SortedAsync(cancellationToken);
             await using (sorted.ConfigureAwait(false))
             {
                 while (await sorted.MoveNextAsync().ConfigureAwait(false))
