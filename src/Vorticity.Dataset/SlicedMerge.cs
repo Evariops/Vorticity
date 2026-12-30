@@ -28,9 +28,8 @@ namespace Vorticity.Dataset;
 /// merged ahead or not, and its objects are the same bytes.
 /// </para>
 /// <para>
-/// Each slice counts what its blocks hold apart (<see cref="CountedAccount"/>). The slices ahead start once the slice taken
-/// gave its first run, its inputs open: what it holds then prices them, and a slice ahead keeps runs waiting while it holds
-/// no more than it was admitted at, then merges a run as the taking flow takes one.
+/// The slices ahead start once the slice taken gave its first run, its inputs open, while there is room for what a slice is
+/// counted at. A slice ahead keeps runs waiting while nobody waits for memory, then merges as the taking flow takes them.
 /// </para>
 /// </remarks>
 internal sealed class SlicedMerge : IMergedRuns
@@ -39,7 +38,7 @@ internal sealed class SlicedMerge : IMergedRuns
     private const int MostWaiting = 16_384;
 
     private readonly int _count;
-    private readonly Func<int, Action<KeyOrderedMerge.Window>?, MemoryAccount?, KeyOrderedMerge> _merge;
+    private readonly Func<int, Action<KeyOrderedMerge.Window>?, KeyOrderedMerge> _merge;
     private readonly RunLedger _ledger;
     private readonly LaneBudget _lanes;
     private readonly CancellationTokenSource _stop;
@@ -48,23 +47,20 @@ internal sealed class SlicedMerge : IMergedRuns
     private int _slice = -1;
     private int _started;
     private KeyOrderedMerge? _inline;
-    private CountedAccount? _inlineAccount;
     private Ahead? _taking;
     private bool _aheadStarted;
-    private long _measured;
     private Run _run;
     private bool _disposed;
 
     /// <param name="count">The slices, two at least.</param>
     /// <param name="merge">
-    /// The merge of a slice, with what it calls as it moves past a window, for a slice merged ahead, and the account its
-    /// inputs rent under, null for the job's inputs' own.
+    /// The merge of a slice, with what it calls as it moves past a window, for a slice merged ahead.
     /// </param>
     /// <param name="ledger">The runs the job's writers keep in the inputs' batches.</param>
     /// <param name="lanes">The session's lanes the slices ahead merge on.</param>
     /// <param name="cancellationToken">Stops the slices ahead.</param>
     internal SlicedMerge(
-        int count, Func<int, Action<KeyOrderedMerge.Window>?, MemoryAccount?, KeyOrderedMerge> merge, RunLedger ledger, LaneBudget lanes, CancellationToken cancellationToken)
+        int count, Func<int, Action<KeyOrderedMerge.Window>?, KeyOrderedMerge> merge, RunLedger ledger, LaneBudget lanes, CancellationToken cancellationToken)
     {
         _count = count;
         _merge = merge;
@@ -77,53 +73,17 @@ internal sealed class SlicedMerge : IMergedRuns
     /// <summary>The slices merged ahead on lanes of their own, rather than by the taking flow.</summary>
     internal int SlicesAhead { get; private set; }
 
-    /// <summary>
-    /// What the slices past the one being taken hold of the job's inputs' blocks now, each as its account counts it: what
-    /// the job's memory tells from what the slice taken must hold (<see cref="JobMemory.AheadHeld"/>). Read from any
-    /// flow, as an admission reads it: a slice that starts or ends meanwhile is counted or not.
-    /// </summary>
-    internal long AheadHeld
-    {
-        get
-        {
-            long held = 0;
-            for (int slice = Math.Max(Volatile.Read(ref _slice), -1) + 1; slice < _ahead.Length; slice++)
-            {
-                held += Volatile.Read(ref _ahead[slice])?.Account?.Held ?? 0;
-            }
-
-            return held;
-        }
-    }
-
     /// <summary>The most slices merging at once, the one being taken and those ahead of it: 1 when none merged ahead.</summary>
     internal int PeakAtOnce { get; private set; } = 1;
 
     /// <summary>How many slices ahead of the one being taken may merge at once: as many as the room for their inputs holds.</summary>
     internal int MostAhead { get; init; } = int.MaxValue;
 
-    /// <summary>
-    /// Whether the job's memory admits one more slice merged ahead now, given what it and the slices ahead merging may still
-    /// take past what they hold, each up to what it was admitted at; null for always. A slice not admitted merges in its turn.
-    /// </summary>
-    /// <remarks>
-    /// Admitted one after another as a slice starts, before any opened its inputs, slices took room the first had not filled
-    /// yet, and their inputs together passed the budget: what a slice ahead may still take counts until it is taken.
-    /// </remarks>
-    internal Func<long, bool>? Admits { get; init; }
+    /// <summary>Whether there is room to merge one more slice ahead now; null for always. A slice not started merges in its turn.</summary>
+    internal Func<bool>? HasRoom { get; init; }
 
-    /// <summary>
-    /// What a slice is priced at before one was measured: its inputs open at their batches. A slice ahead is admitted at
-    /// this or at what a slice held at its first run, an input open times <see cref="SliceInputs"/>, whichever is more, and
-    /// keeps runs waiting up to it.
-    /// </summary>
-    internal long Price { get; init; }
-
-    /// <summary>The most inputs a slice reads, which what an input open held at a slice's first run is counted by.</summary>
-    internal int SliceInputs { get; init; } = 1;
-
-    /// <summary>The account of the job's inputs, in which each slice's own counts (<see cref="CountedAccount"/>); null for none.</summary>
-    internal MemoryAccount? Inputs { get; init; }
+    /// <summary>Whether anyone waits for memory, while which a slice ahead keeps no more runs waiting; null for never.</summary>
+    internal Func<bool>? IsShort { get; init; }
 
     /// <summary>
     /// Has the writers copy the runs they keep of the inputs and have not handed through yet, the rows of the block they
@@ -136,7 +96,7 @@ internal sealed class SlicedMerge : IMergedRuns
     /// Has the job give back, on the flow that takes the runs, what it started ahead at the level asked
     /// (<see cref="JobMemory.MakeRoomAsync"/>); false once no such level is left. What a slice merged ahead asks through
     /// its runs once it is the one taken (<see cref="AskRoomAsync"/>): its own flow drives neither the writers nor the
-    /// slices beside it. Null for a job that reserves nothing.
+    /// slices beside it. Null for a merge whose caller holds nothing else.
     /// </summary>
     internal Func<int, ValueTask<bool>>? MakeRoom { get; init; }
 
@@ -153,8 +113,8 @@ internal sealed class SlicedMerge : IMergedRuns
     /// The slice the flow merges itself is judged by its merge. One merged ahead, too: the stop is its own, its merge
     /// ended there, and every run it gave was taken first (<see cref="TakeAsync"/>).
     /// </remarks>
-    public StopVerdict Stopped(ReserveExhaustedException stop, KeyTest below) =>
-        (_inline ?? _taking?.Merge)?.Stopped(stop, below) ?? StopVerdict.Not("no slice was being merged");
+    public StopVerdict Stopped(KeyTest below) =>
+        (_inline ?? _taking?.Merge)?.Stopped(below) ?? StopVerdict.Not("no slice was being merged");
 
     /// <inheritdoc/>
     public async ValueTask GiveBackAsync(int level)
@@ -182,8 +142,8 @@ internal sealed class SlicedMerge : IMergedRuns
     }
 
     /// <summary>
-    /// What an input of slice <paramref name="slice"/>, merged ahead, asks when its reserve does not hold what it cannot go
-    /// on without: the flow that takes the runs has the job give back what it started ahead at <paramref name="level"/>,
+    /// What an input of slice <paramref name="slice"/>, merged ahead, asks when it lacks room for what it cannot go on
+    /// without: the flow that takes the runs has the job give back what it started ahead at <paramref name="level"/>,
     /// once it takes this slice and comes to the runs it gave before it asked, and the slice's merge then gives back its
     /// own (<see cref="KeyOrderedMerge.GiveBackAsync(int)"/>). A slice not taken yet waits there, holding what it holds: it is
     /// work ahead, which the slice taken has the job give up when it is itself short of room. On the slice's own flow.
@@ -267,10 +227,9 @@ internal sealed class SlicedMerge : IMergedRuns
             {
                 if (await merge.MoveNextAsync().ConfigureAwait(false))
                 {
-                    // Its first run: what it holds by input open prices the slices ahead, which start now.
+                    // Its first run, its inputs open: the slices ahead start now.
                     if (!_aheadStarted)
                     {
-                        Measured(_inlineAccount?.Held ?? 0, merge.MostOpen);
                         StartAhead();
                     }
 
@@ -316,8 +275,7 @@ internal sealed class SlicedMerge : IMergedRuns
             }
             else
             {
-                _inlineAccount = Inputs is null ? null : new CountedAccount(Inputs);
-                _inline = _merge(_slice, null, _inlineAccount);
+                _inline = _merge(_slice, null);
             }
         }
     }
@@ -363,8 +321,8 @@ internal sealed class SlicedMerge : IMergedRuns
     }
 
     /// <summary>
-    /// Starts the slices past the one being taken on lanes free now, as many as the room admits at the price of a slice:
-    /// once the slice taken gave its first run.
+    /// Starts the slices past the one being taken on lanes free now, while there is room for another: once the slice taken
+    /// gave its first run.
     /// </summary>
     private void StartAhead()
     {
@@ -373,15 +331,14 @@ internal sealed class SlicedMerge : IMergedRuns
         while (_started < _count && _started - _slice <= MostAhead && Execution.Lanes.TryTake(_lanes, out long entered))
         {
             // A lane free, but not the room: the slice merges in its turn, and the lane goes back.
-            long price = Math.Max(Price, Atomic.Read(ref _measured));
-            if (Admits?.Invoke(price + StillToTake(price)) == false)
+            if (HasRoom?.Invoke() == false)
             {
                 _lanes.Exit(entered);
                 return;
             }
 
             int slice = _started++;
-            Ahead ahead = new Ahead(Inputs is null ? null : new CountedAccount(Inputs), price);
+            Ahead ahead = new Ahead();
             _ahead[slice] = ahead;
             SlicesAhead++;
             PeakAtOnce = Math.Max(PeakAtOnce, _started - _slice);
@@ -402,16 +359,15 @@ internal sealed class SlicedMerge : IMergedRuns
     }
 
     /// <summary>
-    /// Merges slice <paramref name="slice"/> ahead, on the lane taken for it, its runs into <paramref name="ahead"/>: while it
-    /// holds no more than it was admitted at, up to <see cref="MostWaiting"/> of them; past it, a run as the flow takes one.
+    /// Merges slice <paramref name="slice"/> ahead, on the lane taken for it, its runs into <paramref name="ahead"/>: up to
+    /// <see cref="MostWaiting"/> of them, or half of those that wait while someone lacks memory.
     /// </summary>
     private async Task MergeAheadAsync(int slice, Ahead ahead)
     {
         ChannelWriter<Run> writer = ahead.Runs.Writer;
         try
         {
-            KeyOrderedMerge merge = ahead.Merge = _merge(slice, window => writer.TryWrite(new Run(window, 0, 0, Retired: true)), ahead.Account);
-            bool first = true;
+            KeyOrderedMerge merge = ahead.Merge = _merge(slice, window => writer.TryWrite(new Run(window, 0, 0, Retired: true)));
             while (await merge.MoveNextAsync().ConfigureAwait(false))
             {
                 _stop.Token.ThrowIfCancellationRequested();
@@ -422,15 +378,8 @@ internal sealed class SlicedMerge : IMergedRuns
 
                 (KeyOrderedMerge.Window window, int row) = merge.CurrentWindow;
                 writer.TryWrite(new Run(window, row, merge.CurrentRows, Retired: false));
-                long held = ahead.Account?.Held ?? 0;
-                if (first)
-                {
-                    first = false;
-                    Measured(held, merge.MostOpen);
-                }
-
                 int waiting = Interlocked.Increment(ref ahead.Waiting);
-                if (waiting >= MostWaiting || held > ahead.Admitted)
+                if (waiting >= MostWaiting || IsShort?.Invoke() == true)
                 {
                     await Execution.HeldLane.AwaitAsync(new ValueTask(ahead.WaitForRoomAsync(waiting / 2, _stop.Token))).ConfigureAwait(false);
                 }
@@ -447,53 +396,11 @@ internal sealed class SlicedMerge : IMergedRuns
         }
     }
 
-    /// <summary>How far the merge came, the most slices merging at once, and what a slice was priced and measured at: for a job's activity.</summary>
+    /// <summary>How far the merge came, and the most slices merging at once: for a job's activity.</summary>
     internal string Report() =>
         string.Create(
             System.Globalization.CultureInfo.InvariantCulture,
-            $"slice {_slice + 1} of {_count}, {PeakAtOnce} at once at most, a slice priced {Price >> 20} MiB and measured {Atomic.Read(ref _measured) >> 20}");
-
-    /// <summary>
-    /// What the slices merging may still take: the one taken, merged by the flow, up to <paramref name="price"/>, and each
-    /// merged ahead, the one taken among them, up to what it was admitted at.
-    /// </summary>
-    /// <remarks>
-    /// Its inputs open as its keys reach them: the slice taken held 16 MiB at its first run, its 23 inputs not all open, two
-    /// slices ahead were admitted at 152 MiB each, and the job's inputs reached 663 MiB, which gave it up (2026-11-18).
-    /// </remarks>
-    private long StillToTake(long price)
-    {
-        long still = _inline is not null ? Math.Max(0, price - (_inlineAccount?.Held ?? 0)) : 0;
-        for (int slice = Math.Max(_slice, 0); slice < _started; slice++)
-        {
-            if (_ahead[slice] is { } ahead)
-            {
-                still += Math.Max(0, ahead.Admitted - (ahead.Account?.Held ?? 0));
-            }
-        }
-
-        return still;
-    }
-
-    /// <summary>
-    /// Keeps what a slice held at its first run, <paramref name="held"/> over <paramref name="open"/> inputs open, as a
-    /// slice's price, its <see cref="SliceInputs"/> inputs counted at that, when it is the most one measured.
-    /// </summary>
-    private void Measured(long held, int open)
-    {
-        held = held / Math.Max(1, open) * SliceInputs;
-        long seen = Atomic.Read(ref _measured);
-        while (held > seen)
-        {
-            long was = Atomic.CompareExchange(ref _measured, held, seen);
-            if (was == seen)
-            {
-                return;
-            }
-
-            seen = was;
-        }
-    }
+            $"slice {_slice + 1} of {_count}, {PeakAtOnce} at once at most");
 
     /// <summary>Disposes the merges of the slices taken whose runs the writers have all copied, giving their windows back.</summary>
     private async ValueTask DrainAsync()
@@ -572,23 +479,14 @@ internal sealed class SlicedMerge : IMergedRuns
         internal static Run Asking(int level) => new Run(null!, 0, 0, Retired: false, Asks: level + 1);
     }
 
-    /// <summary>
-    /// A slice merged ahead: the account its blocks count in, <paramref name="account"/>, what it was admitted at,
-    /// <paramref name="admitted"/>, its merge, its runs waiting, and its end.
-    /// </summary>
-    private sealed class Ahead(CountedAccount? account, long admitted)
+    /// <summary>A slice merged ahead: its merge, its runs waiting, and its end.</summary>
+    private sealed class Ahead
     {
         private TaskCompletionSource? _room;
 
         internal Channel<Run> Runs { get; } = Channel.CreateUnbounded<Run>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
 
         internal KeyOrderedMerge? Merge;
-
-        /// <summary>What its blocks hold, counted apart; null when the merge counts none.</summary>
-        internal CountedAccount? Account => account;
-
-        /// <summary>The bytes it was admitted at, up to which it keeps runs waiting.</summary>
-        internal long Admitted => admitted;
 
         /// <summary>Released once its merge ended and its lane went back.</summary>
         internal SemaphoreSlim Done { get; } = new SemaphoreSlim(0, 1);

@@ -3293,6 +3293,13 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
                 if (_room.IsRefused)
                 {
                     _room.DropAhead();
+                    if (handover?.MakeRoom is { } makeRoom)
+                    {
+                        // What its consumer can do without goes before the scan waits for anyone else.
+                        for (int level = 0; !_room.TryFit() && await makeRoom(level).ConfigureAwait(false); level++)
+                        {
+                        }
+                    }
                 }
 
                 if (!await _room.FitAsync(_token).ConfigureAwait(false))
@@ -3305,7 +3312,13 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
 
                     if (!TryCut(lane))
                     {
-                        throw _room.TooMuch();
+                        if (handover is not { GoesPast: true })
+                        {
+                            _ = handover is null ? 0 : handover.Needed = _room.Need;
+                            throw _room.TooMuch();
+                        }
+
+                        lane.Context.Account = _room.Owing;
                     }
 
                     _room.Smaller();
@@ -3444,6 +3457,9 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
         _restOf = lane.Sequence;
         return true;
     }
+
+    /// <summary>Lets go of the splits decoded ahead of the consumer, on its flow: what it gives back when it lacks room itself.</summary>
+    internal void DropAhead() => _room.DropAhead();
 
     /// <summary>
     /// Lets go of the batches read or decoded ahead of the consumer and not delivered, for whoever lacks room: each is made

@@ -60,9 +60,9 @@ internal readonly record struct StopVerdict(bool Clean, string Why, ObjectEntry?
 internal interface IMergedRuns : IMergedRun, IAsyncDisposable
 {
     /// <summary>Moves to the next run.</summary>
-    /// <exception cref="ReserveExhaustedException">
-    /// An input of the merge could not reserve what it needs to go on, the job having given back all it started ahead:
-    /// the merge ends at the key it reached, every run it gave before taken by its caller.
+    /// <exception cref="VortexMemoryException">
+    /// There will never be the room an input of the merge needs to go on, the job having given back all it started ahead: the
+    /// merge ends at the key it reached, every run it gave before taken by its caller.
     /// </exception>
     ValueTask<bool> MoveNextAsync();
 
@@ -70,13 +70,13 @@ internal interface IMergedRuns : IMergedRun, IAsyncDisposable
     long CurrentInput { get; }
 
     /// <summary>
-    /// How the merge, ended by <paramref name="stop"/>, stands toward the last key it gave, <paramref name="below"/>
+    /// How the merge, ended for want of room, stands toward the last key it gave, <paramref name="below"/>
     /// telling a key that last one lies strictly below: whether every row it has yet to give lies past it, its outputs
     /// then ending on a whole key and the rows left in its inputs starting at another. A stop as an input is opened is
     /// judged by the input's bound; one as an input takes its next batch, by what every other input holds next, the one
     /// key left unknown being read in the input's file (<see cref="StopVerdict.NextOf"/>).
     /// </summary>
-    StopVerdict Stopped(ReserveExhaustedException stop, KeyTest below);
+    StopVerdict Stopped(KeyTest below);
 
     /// <summary>
     /// Gives back what the merge keeps past what it needs to go on, at <paramref name="level"/> of what a job short of

@@ -128,6 +128,42 @@ internal sealed class Room : MemoryHolder, IDisposable
     }
 
     /// <summary>
+    /// <see cref="FitAsync"/> without waiting: whether the next attempt has all the last one lacked now. What a lane asks
+    /// between two things it gives back itself, before it waits for others.
+    /// </summary>
+    internal bool TryFit()
+    {
+        long more;
+        lock (_gate)
+        {
+            _kept = 0;
+            more = _need == 0 ? 0 : Work.InPages(_need) - _out - _credit;
+            if (more <= 0)
+            {
+                Atomic.Write(ref _need, 0);
+                return true;
+            }
+        }
+
+        if (!Engine.TryTake(this, more))
+        {
+            return false;
+        }
+
+        lock (_gate)
+        {
+            _credit += more;
+            _kept = _out + _credit;
+            Atomic.Write(ref _need, 0);
+        }
+
+        return true;
+    }
+
+    /// <summary>What the attempt that was refused needs in all; 0 when none was.</summary>
+    internal long Need => Atomic.Read(in _need);
+
+    /// <summary>
     /// What <paramref name="attempt"/> gives, which takes its blocks from <see cref="Account"/> and gives back all it took when
     /// it is refused one: made again once the lane has waited for all it lacked.
     /// </summary>

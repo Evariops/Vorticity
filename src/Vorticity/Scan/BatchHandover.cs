@@ -1,4 +1,5 @@
 using System;
+using System.Threading.Tasks;
 
 namespace Vorticity.Scanning;
 
@@ -56,6 +57,19 @@ internal sealed class BatchHandover
     /// for before a split of the scan was measured: from then on, what the heaviest measured held.
     /// </summary>
     internal long WindowBytes;
+
+    /// <summary>
+    /// Has the consumer give back what it holds past what it needs to go on, at a level from 0, for a split the scan runs on
+    /// the consumer's flow and has no room for; false once it has nothing left to give back. Null for a consumer that holds
+    /// nothing else.
+    /// </summary>
+    internal Func<int, ValueTask<bool>>? MakeRoom { get; init; }
+
+    /// <summary>Whether a split the memory will never have the room for is run all the same, its consumer unable to do with less.</summary>
+    internal bool GoesPast { get; init; }
+
+    /// <summary>What the split the scan ended on needed in all, more than there would ever be; 0 for a scan that lacked nothing.</summary>
+    internal long Needed;
 
     /// <summary>The splits of the scan run again for room there was not when they first asked.</summary>
     internal long Reruns;
