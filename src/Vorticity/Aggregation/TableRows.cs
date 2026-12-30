@@ -103,16 +103,17 @@ internal sealed class TableRows : IAsyncDisposable
                 continue;
             }
 
+            if (!await PinAsync(cancellationToken).ConfigureAwait(false))
+            {
+                continue;
+            }
+
             if (_given == _count)
             {
                 // A table is read once; pages may hold more.
                 LetSelectionGo();
+                _table.Unpin(default, 0, 0);
                 _read = true;
-                continue;
-            }
-
-            if (!await PinAsync(cancellationToken).ConfigureAwait(false))
-            {
                 continue;
             }
 
@@ -132,9 +133,12 @@ internal sealed class TableRows : IAsyncDisposable
     /// <summary>Lets the table go, and what is left of it in pages.</summary>
     public ValueTask DisposeAsync()
     {
-        LetSelectionGo();
+        if (_table.TryEnd())
+        {
+            LetSelectionGo();
+        }
+
         _aside?.LetGo(0);
-        _table.Dispose();
         return ValueTask.CompletedTask;
     }
 
@@ -147,9 +151,9 @@ internal sealed class TableRows : IAsyncDisposable
             return true;
         }
 
+        LetSelectionGo();
         _table.Unpin(default, 0, 0);
         _aside = aside;
-        LetSelectionGo();
         return false;
     }
 

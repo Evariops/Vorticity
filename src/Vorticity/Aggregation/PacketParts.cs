@@ -289,17 +289,17 @@ internal sealed class PacketParts : ResultParts
         {
             await table.AbsorbAsync(of, packet, cancellationToken).ConfigureAwait(false);
             of.LetGo(packet);
-            if (table.HasAside)
+            await table.PinAsync(cancellationToken).ConfigureAwait(false);
+            bool isWhole = !table.HasAside;
+            merged = isWhole && table.GroupCount > 0 ? table : null;
+            table.Unpin();
+            if (isWhole)
             {
-                await table.EmptyAsync(cancellationToken).ConfigureAwait(false);
-            }
-
-            if (table.TakeAside() is not { } aside)
-            {
-                merged = table.GroupCount > 0 ? table : null;
                 return merged;
             }
 
+            await table.EmptyAsync(cancellationToken).ConfigureAwait(false);
+            Packets aside = table.TakeAside()!;
             if (aside.ByValue)
             {
                 merged = await CountAsync(_kind, aside, cancellationToken).ConfigureAwait(false);
@@ -345,6 +345,7 @@ internal sealed class PacketParts : ResultParts
                 await CountAsync(kind, counted, shares, share, cancellationToken).ConfigureAwait(false);
             }
 
+            await counted.EndPassAsync(last: true, cancellationToken).ConfigureAwait(false);
             done = true;
             return counted;
         }
@@ -362,9 +363,10 @@ internal sealed class PacketParts : ResultParts
     {
         if (shares.BytesOf(share) <= counted.Work!.Limit / 16 || shares.Depth + shares.Bits > MostDepth)
         {
+            counted.ShareFrom(shares.Depth + shares.Bits);
             await counted.AbsorbAsync(shares, share, cancellationToken).ConfigureAwait(false);
             shares.LetGo(share);
-            counted.EndPass();
+            await counted.EndPassAsync(last: false, cancellationToken).ConfigureAwait(false);
             return;
         }
 

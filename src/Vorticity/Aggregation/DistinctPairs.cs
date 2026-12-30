@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.CompilerServices;
 using Vorticity.Buffers;
+using Vorticity.Paging;
 using Vorticity.Writing;
 
 namespace Vorticity.Aggregating;
@@ -26,9 +27,8 @@ namespace Vorticity.Aggregating;
 /// weigh more than they; bits, made a table when they are asked to cover more than its pairs would take.
 /// </para>
 /// <para>
-/// Pairs nearly all new, more of them than a private cache holds, are neither while their rows come: laid as they came
-/// (<see cref="LaidPairs{TValue}"/>, <see cref="TryLay"/>), they are counted once the last is read, or made a table
-/// (<see cref="Settle"/>) by whatever reads them before.
+/// It grows before a pair goes in, never after: refused room (<see cref="NoRoomException"/>), it holds the pairs it held, and
+/// the same rows come again.
 /// </para>
 /// </remarks>
 internal sealed class DistinctPairs<TValue>
@@ -37,39 +37,23 @@ internal sealed class DistinctPairs<TValue>
     // The bits that hold the pairs; null when the table below does.
     private DistinctBits? _bits;
 
-    // The pairs as their rows gave them, counted at no group yet; null when the table below holds them, or the bits.
-    private LaidPairs<TValue>? _laid;
-
-    // Whether bits may hold them: a table of its own caller's, which reads the pairs by their numbers, says no.
-    private readonly bool _packs;
-
     // The groups there are.
     private int _groups;
 
-    // The first blocks made at their size, as a table's first arrays were: given back, they join the pool; a table never
-    // released leaves them to the collector, never taking the pool's for good.
-    private Block<Pair> _pairs = Blocks.Allocate<Pair>(FirstPairs);
+    // No block before the first pair: a table of none takes nothing.
+    private Block<Pair> _pairs;
 
     // A pair's number plus one, read only where its slot's tag agrees: a power of two of them, at most half full.
-    private Block<int> _slots = Blocks.Allocate<int>(2 * FirstPairs);
+    private Block<int> _slots;
 
     // Each slot's tag, 0 for none: its top bit set over the top seven bits of the pair's hash, read
     // first, so that a new pair finds its free slot without reading the pairs its chain passes.
-    private Block<byte> _tags = Blocks.Allocate<byte>(2 * FirstPairs);
+    private Block<byte> _tags;
 
     // Each group's last pair, its number plus one, 0 for a group with none.
     private Block<int> _first;
 
     private int _count;
-
-    // The pairs bits may weigh as much as, whatever those met: twice those the first rows foretold (Foretell); 0 before.
-    private long _foretold;
-
-    // The blocks the last Keep moved the pairs out of, which the next moves them into (Keep).
-    private Block<Pair> _sparePairs;
-    private Block<int> _spareSlots;
-    private Block<byte> _spareTags;
-    private Block<int> _spareFirst;
 
     // The account its blocks grow under, the query's memory's.
     private TableArrays _account = TableArrays.Uncounted;
@@ -77,14 +61,8 @@ internal sealed class DistinctPairs<TValue>
     /// <summary>The pairs a new table takes before it doubles.</summary>
     private const int FirstPairs = 16;
 
-    /// <summary>No pair yet. They never become bits when <paramref name="packs"/> is false, for a caller that reads them by their numbers.</summary>
-    internal DistinctPairs(bool packs = true) => _packs = packs && IntegerValues.Are<TValue>();
-
     /// <summary>Whether bits hold the pairs, which then have no numbers (<see cref="Unpack()"/>).</summary>
     internal DistinctBits? Bits => _bits;
-
-    /// <summary>The pairs laid as their rows gave them (<see cref="TryLay"/>), which no count tells yet; null when each is held once.</summary>
-    internal LaidPairs<TValue>? Laid => _laid;
 
     /// <summary>The account the pairs' blocks grow under from now on; none counts nothing.</summary>
     internal void Govern(TableArrays? account) => _account = account ?? TableArrays.Uncounted;
@@ -92,224 +70,36 @@ internal sealed class DistinctPairs<TValue>
     /// <summary>Gives the pairs' blocks back to their account: the pairs are let go, and read no more.</summary>
     internal void Release()
     {
-        Give(_pairs, _slots, _tags, _first);
-        Give(_sparePairs, _spareSlots, _spareTags, _spareFirst);
-        _pairs = default;
-        _slots = default;
-        _tags = default;
-        _first = default;
-        _sparePairs = default;
-        _spareSlots = default;
-        _spareTags = default;
-        _spareFirst = default;
-        _count = 0;
-        _foretold = 0;
+        LetGoTable();
         _bits?.Release();
         _bits = null;
-        _laid?.Release();
-        _laid = null;
     }
 
-    /// <summary>
-    /// Makes bits of the pairs that <paramref name="rows"/> rows gave, when those that <paramref name="expected"/> rows will
-    /// give, as a uniform column's would (<see cref="AggregationPartition.ForetoldValues"/>), in
-    /// <paramref name="groups"/> groups, are to weigh half of what those bits do at least, and <paramref name="memory"/>
-    /// grants the bits on each of <paramref name="lanes"/> lanes.
-    /// </summary>
-    /// <remarks>
-    /// Judged on the pairs met alone, a table gave way to bits once it weighed as much: a count of a million users by a
-    /// hundred values placed half a million pairs by their hashes first, and on four lanes every one of each lane's.
-    /// </remarks>
-    internal void Foretell(long rows, long expected, long groups, QueryMemory? memory, int lanes)
-    {
-        if (!_packs || _bits is not null || _laid is not null || _count == 0 || groups > int.MaxValue)
-        {
-            return;
-        }
+    /// <summary>The pairs held.</summary>
+    internal long Count => _bits?.Count ?? _count;
 
-        long pairs = AggregationPartition.ForetoldValues(rows, _count, expected);
-        (long least, long most) = Extremes();
-        long bytes = DistinctBits.BytesFor((int)Math.Max(groups, _groups), least, most);
-        if (bytes > BytesOf(2 * pairs) || (memory is not null && !memory.CanGrow(bytes * lanes)))
-        {
-            return;
-        }
-
-        _foretold = 2 * pairs;
-        if (!Pack())
-        {
-            _foretold = 0;
-        }
-    }
-
-    /// <summary>The pairs foretold from which they are laid: those whose table no private cache holds.</summary>
-    private const long LaidFrom = 1 << 17;
-
-    /// <summary>The pairs foretold for each group at least for lanes to lay them: the groups' keys are then merged in series.</summary>
-    private const int PairsPerGroup = 16;
-
-    /// <summary>The pairs a lane lays at most, half those an <see cref="int"/> numbers: past them they are held each once.</summary>
-    private const long MostLaid = 1 << 30;
-
-    /// <summary>
-    /// Lays the pairs that <paramref name="rows"/> rows gave, and those of the rows to come, when what those
-    /// <paramref name="expected"/> rows will give, as a uniform column's would, is a pair for every
-    /// <see cref="LaidPairs{TValue}.RowsPerPair"/> rows at least and more than a cache holds, and <paramref name="memory"/>
-    /// grants the rows twice, laid then made distinct, on each of <paramref name="lanes"/> lanes, whose groups are then few
-    /// for their pairs. The counts of the pairs met, in <paramref name="counts"/>, go back to zero: nothing reads them before
-    /// the pairs are counted (<see cref="PairedParts.CountAsync"/>) or made a table (<see cref="Settle"/>).
-    /// </summary>
-    internal void TryLay(long rows, long expected, long groups, QueryMemory? memory, int lanes, Span<long> counts)
-    {
-        if (_bits is not null || _laid is not null || _count == 0)
-        {
-            return;
-        }
-
-        long pairs = AggregationPartition.ForetoldValues(rows, _count, expected);
-        if (pairs < LaidFrom || expected > Math.Min(MostLaid, LaidPairs<TValue>.RowsPerPair * pairs) || (lanes > 1 && groups > pairs / PairsPerGroup)
-            || (memory is not null && !memory.CanGrow(2 * LaidPairs<TValue>.BytesOf(expected) * lanes)))
-        {
-            return;
-        }
-
-        LaidPairs<TValue> laid = new LaidPairs<TValue>(_account);
-        foreach (ref readonly Pair pair in _pairs.AsSpan(0, _count))
-        {
-            laid.Add(pair.Group, new ReadOnlySpan<TValue>(in pair.Value));
-        }
-
-        if (laid.Repeats())
-        {
-            laid.Release();
-            return;
-        }
-
-        LetGoTable();
-        counts.Clear();
-        _laid = laid;
-    }
-
-    /// <summary>
-    /// The pairs laid made a table of them, each new one counted at its group in <paramref name="counts"/>; nothing for pairs
-    /// held each once. Taken past the query's budget where it does not hold it, as <see cref="Unpack()"/> takes its own.
-    /// </summary>
-    internal void Settle(Span<long> counts)
-    {
-        if (_laid is not { } laid)
-        {
-            return;
-        }
-
-        _laid = null;
-        MakeTable(checked((int)laid.Count));
-        laid.Into(this, counts);
-        laid.Release();
-    }
-
-    /// <summary>
-    /// Every pair of <paramref name="source"/>, whose group <c>g</c> is group <c>map[g]</c> here, merged into these when either
-    /// holds them laid: laid here from then on, with those these held, <paramref name="counts"/> back to zero as
-    /// <see cref="TryLay"/> leaves them. False, and nothing merged, when neither does. The slabs <paramref name="source"/> laid
-    /// change hands, or are given back as they are read when its values take <paramref name="numbers"/>: a table of each was
-    /// made first, past the budget, where merging is to give memory back.
-    /// </summary>
-    internal bool TryMergeLaid(DistinctPairs<TValue> source, ReadOnlySpan<int> map, ReadOnlySpan<int> numbers, Span<long> counts)
-    {
-        if (_laid is null && source._laid is null)
-        {
-            return false;
-        }
-
-        if (_laid is not { } laid)
-        {
-            laid = new LaidPairs<TValue>(_account);
-            Walk own = All();
-            while (own.Next(out int group, out TValue value))
-            {
-                laid.Add(group, new ReadOnlySpan<TValue>(in value));
-            }
-
-            LetGoTable();
-            _bits?.Release();
-            _bits = null;
-            counts.Clear();
-            _laid = laid;
-        }
-
-        if (source._laid is { } theirs)
-        {
-            if (numbers.IsEmpty)
-            {
-                laid.Take(theirs, map);
-            }
-            else
-            {
-                theirs.Drain(laid, map, numbers);
-            }
-
-            return true;
-        }
-
-        Walk walk = source.All();
-        while (walk.Next(out int group, out TValue value))
-        {
-            TValue number = numbers.IsEmpty ? value : IntegerValues.Of<TValue>(numbers[(int)IntegerValues.AsLong(value)]);
-            laid.Add(map[group], new ReadOnlySpan<TValue>(in number));
-        }
-
-        return true;
-    }
-
-    /// <summary>
-    /// Makes the pairs ready to be walked group by group (<see cref="Of"/>) once every one is met, with nothing taken: those
-    /// laid put in the order of their groups where they lie, a pair met twice in two of their slabs walked twice.
-    /// </summary>
-    internal void Order() => _laid?.Order();
-
-    /// <summary>The pairs held; those laid, each as many times as rows gave it.</summary>
-    internal long Count => _laid?.Count ?? _bits?.Count ?? _count;
-
-    /// <summary>
-    /// The bytes the pairs, of <paramref name="groups"/> new groups at most, would take more were <paramref name="more"/> new
-    /// ones to come, of values from <paramref name="least"/> to <paramref name="most"/>: the bits' new block, when those are
-    /// given or bits hold the pairs, a value past their span not foreseen when they are not; or the table's.
-    /// </summary>
-    internal long GrowthFor(int groups, int more, long least = long.MaxValue, long most = long.MinValue)
-    {
-        if (_laid is { } laid)
-        {
-            return laid.GrowthFor(more);
-        }
-
-        if (_bits is not null || (_packs && _count == 0 && least <= most))
-        {
-            DistinctBits bits = _bits ?? new DistinctBits(_account);
-            long bytes = bits.GrowthFor((int)Math.Min((long)_groups + groups, int.MaxValue), least, most);
-            return bytes <= BytesOf(Math.Max(Math.Max(bits.Count, _foretold), more)) ? bytes : BytesOf(bits.Count + more);
-        }
-
-        return GrowthFor(more);
-    }
-
-    /// <summary>The bytes the table's pairs and their slots, at most half full, would take more were <paramref name="more"/> new pairs to come.</summary>
-    private long GrowthFor(int more) =>
-        TableGrowth.Of(_count, more, _pairs.Length, _pairs.Length, Unsafe.SizeOf<Pair>()) + TableGrowth.Of(_count, more, _tags.Length, _tags.Length / 2, sizeof(byte) + sizeof(int));
-
-    /// <summary>The bytes of the pairs, the slots and the groups' chains, at their capacity, and of the arrays kept for the next <see cref="Keep"/>; or the bits'.</summary>
+    /// <summary>The bytes of the pairs, the slots and the groups' chains, at their capacity; or the bits'.</summary>
     internal long Footprint =>
-        (_bits?.Footprint ?? 0) + (_laid?.Footprint ?? 0)
-        + ((long)(_pairs.Length + _sparePairs.Length) * Unsafe.SizeOf<Pair>())
-        + ((long)(_slots.Length + _first.Length + _spareSlots.Length + _spareFirst.Length) * sizeof(int))
-        + _tags.Length + _spareTags.Length;
+        (_bits?.Footprint ?? 0) + ((long)_pairs.Length * Unsafe.SizeOf<Pair>()) + ((long)(_slots.Length + _first.Length) * sizeof(int)) + _tags.Length;
 
     /// <summary>Tells the pairs there are <paramref name="groups"/> groups at least from now on.</summary>
-    internal void EnsureGroups(int groups) => _groups = Math.Max(_groups, groups);
+    internal void EnsureGroups(int groups)
+    {
+        _groups = Math.Max(_groups, groups);
+        if (!_tags.IsDefault)
+        {
+            EnsureChains();
+        }
+    }
 
-    /// <summary>Makes room for the chain of every group.</summary>
+    /// <summary>Makes the first table, and room for the chain of every group.</summary>
     private void EnsureChains()
     {
-        if (_groups > _first.Length)
+        if (_tags.IsDefault)
+        {
+            MakeTable(0);
+        }
+        else if (_groups > _first.Length)
         {
             TableArrays.Resize(_account, ref _first, Scratch.Capacity(_groups, _first.Length));
         }
@@ -317,16 +107,11 @@ internal sealed class DistinctPairs<TValue>
 
     /// <summary>
     /// Adds the pair (<paramref name="group"/>, <paramref name="value"/>), of a group there is (<see cref="EnsureGroups"/>);
-    /// whether it was new, false for a pair laid, which is counted later.
+    /// whether it was new.
     /// </summary>
+    /// <exception cref="NoRoomException">The table is to grow, and has no room to: the pair is not in it.</exception>
     internal bool Add(int group, TValue value)
     {
-        if (_laid is { } laid)
-        {
-            laid.Add(group, new ReadOnlySpan<TValue>(in value));
-            return false;
-        }
-
         if (_bits is { } bits)
         {
             long at = IntegerValues.AsLong(value);
@@ -337,7 +122,7 @@ internal sealed class DistinctPairs<TValue>
         }
 
         EnsureChains();
-        return Add(group, value, chained: true);
+        return Insert(group, value);
     }
 
     /// <summary>
@@ -346,13 +131,6 @@ internal sealed class DistinctPairs<TValue>
     internal void AddMany(ReadOnlySpan<int> groups, ReadOnlySpan<TValue> values, Span<long> counts)
     {
         values = values[..groups.Length];
-        if (_laid is { } laid)
-        {
-            laid.Add(groups, values);
-            Judge(laid, counts);
-            return;
-        }
-
         if (Takes(values))
         {
             _bits!.Add(groups, values, counts);
@@ -362,7 +140,7 @@ internal sealed class DistinctPairs<TValue>
         EnsureChains();
         for (int i = 0; i < groups.Length; i++)
         {
-            if (Add(groups[i], values[i], chained: true))
+            if (Insert(groups[i], values[i]))
             {
                 counts[groups[i]]++;
             }
@@ -379,13 +157,6 @@ internal sealed class DistinctPairs<TValue>
     /// <summary>Adds <paramref name="values"/> to <paramref name="group"/>, those that were new counted there in <paramref name="counts"/>.</summary>
     internal void AddMany(int group, ReadOnlySpan<TValue> values, Span<long> counts)
     {
-        if (_laid is { } laid)
-        {
-            laid.Add(group, values);
-            Judge(laid, counts);
-            return;
-        }
-
         if (Takes(values))
         {
             counts[group] += _bits!.Add(group, values);
@@ -395,21 +166,12 @@ internal sealed class DistinctPairs<TValue>
         EnsureChains();
         for (int i = 0; i < values.Length; i++)
         {
-            counts[group] += Add(group, values[i], chained: true) ? 1 : 0;
+            counts[group] += Insert(group, values[i]) ? 1 : 0;
             if (_bits is not null)
             {
                 AddMany(group, values[(i + 1)..], counts);
                 return;
             }
-        }
-    }
-
-    /// <summary>The pairs laid made a table when they repeat after all (<see cref="LaidPairs{TValue}.Repeats"/>), or are too many to lay.</summary>
-    private void Judge(LaidPairs<TValue> laid, Span<long> counts)
-    {
-        if (laid.Count >= MostLaid || laid.Repeats())
-        {
-            Settle(counts);
         }
     }
 
@@ -438,7 +200,7 @@ internal sealed class DistinctPairs<TValue>
     private bool Covers(long least, long most, long pairs)
     {
         DistinctBits bits = _bits ?? new DistinctBits(_account);
-        if (bits.TryCover(_groups, least, most, BytesOf(Math.Max(pairs, _foretold))))
+        if (bits.TryCover(_groups, least, most, BytesOf(pairs)))
         {
             _bits = bits;
             return true;
@@ -479,7 +241,7 @@ internal sealed class DistinctPairs<TValue>
     /// </summary>
     private bool Pack()
     {
-        if (!_packs || _groups == 0)
+        if (!IntegerValues.Are<TValue>() || _groups == 0)
         {
             return false;
         }
@@ -487,7 +249,7 @@ internal sealed class DistinctPairs<TValue>
         ReadOnlySpan<Pair> pairs = _pairs.AsSpan(0, _count);
         (long least, long most) = Extremes();
         DistinctBits bits = new DistinctBits(_account);
-        if (!bits.TryCover(_groups, least, most, BytesOf(Math.Max(_count, _foretold))))
+        if (!bits.TryCover(_groups, least, most, BytesOf(_count)))
         {
             return false;
         }
@@ -505,45 +267,30 @@ internal sealed class DistinctPairs<TValue>
     /// <summary>The table's blocks given back, the bits or the pairs laid holding its pairs.</summary>
     private void LetGoTable()
     {
-        Give(_pairs, _slots, _tags, _first);
-        Give(_sparePairs, _spareSlots, _spareTags, _spareFirst);
+        _account.Return(_pairs);
+        _account.Return(_slots);
+        _account.Return(_tags);
+        _account.Return(_first);
         _pairs = default;
         _slots = default;
         _tags = default;
         _first = default;
-        _sparePairs = default;
-        _spareSlots = default;
-        _spareTags = default;
-        _spareFirst = default;
         _count = 0;
     }
 
-    /// <summary>The blocks of a table of <paramref name="count"/> pairs, none in it yet, taken past the query's budget where it does not hold them.</summary>
+    /// <summary>
+    /// Makes an empty table that <paramref name="count"/> pairs, and one more, enter without growing it: all of it, or, refused
+    /// room, none.
+    /// </summary>
     private void MakeTable(int count)
     {
-        int length = Math.Max(2 * FirstPairs, (int)System.Numerics.BitOperations.RoundUpToPowerOf2((2 * (uint)count) + 1));
-        _pairs = _account.Rent<Pair>(length / 2, zeroed: false, overdraw: true);
-        _slots = _account.Rent<int>(length, zeroed: false, overdraw: true);
-        _tags = _account.Rent<byte>(length, zeroed: true, overdraw: true);
-        _first = _account.Rent<int>(Scratch.Capacity(Math.Max(1, _groups), 0), zeroed: true, overdraw: true);
-    }
-
-    /// <summary>
-    /// The pairs as a table of them (<see cref="Unpack()"/>), each integer value <c>v</c> become <c>numbers[v]</c> when
-    /// <paramref name="numbers"/> is given: read by their numbers from then on, found by none of their slots.
-    /// </summary>
-    internal void Unpack(ReadOnlySpan<int> numbers)
-    {
-        Unpack();
-        if (numbers.IsEmpty)
-        {
-            return;
-        }
-
-        foreach (ref Pair pair in _pairs.AsSpan(0, _count))
-        {
-            pair.Value = IntegerValues.Of<TValue>(numbers[(int)IntegerValues.AsLong(pair.Value)]);
-        }
+        int length = Math.Max(2 * FirstPairs, (int)System.Numerics.BitOperations.RoundUpToPowerOf2((2 * (uint)count) + 2));
+        int chains = Scratch.Capacity(Math.Max(1, _groups), 0);
+        _account.Ahead(Blocks.BytesFor<Pair>(length / 2) + Blocks.BytesFor<int>(length) + Blocks.BytesFor<byte>(length) + Blocks.BytesFor<int>(chains));
+        _pairs = _account.Rent<Pair>(length / 2, zeroed: false);
+        _slots = _account.Rent<int>(length, zeroed: false);
+        _tags = _account.Rent<byte>(length, zeroed: true);
+        _first = _account.Rent<int>(chains, zeroed: true);
     }
 
     /// <summary>
@@ -563,20 +310,14 @@ internal sealed class DistinctPairs<TValue>
         _bits = null;
         while (walk.Next(out int group, out TValue value))
         {
-            Add(group, value, chained: true);
+            Insert(group, value);
         }
 
         bits.Release();
     }
 
-    /// <summary>
-    /// Adds the pair (<paramref name="group"/>, <paramref name="value"/>) to a table that only counts them, its groups' chains
-    /// not kept: no room for them asked (<see cref="EnsureGroups"/>), and no pair of it walked by its group after; whether it
-    /// was new.
-    /// </summary>
-    internal bool AddCounted(int group, TValue value) => Add(group, value, chained: false);
-
-    private bool Add(int group, TValue value, bool chained)
+    /// <summary>Adds the pair to the table, which grows first when it is to: refused room, it holds what it held.</summary>
+    private bool Insert(int group, TValue value)
     {
         // The tags first: a new pair, every row of a count of
         // distinct values that are distinct, reads no pair of its chain, each a miss to memory.
@@ -607,30 +348,36 @@ internal sealed class DistinctPairs<TValue>
             at = (at + 1) & mask;
         }
 
+        if ((_count + 1) * 2 > tags.Length)
+        {
+            // Bits may hold them all in less; or a table of twice the slots, where the pair has another home.
+            if (Pack())
+            {
+                return Add(group, value);
+            }
+
+            Rehash(GroupKeys.Doubled(tags.Length));
+            tags = _tags;
+            mask = tags.Length - 1;
+            shift = Shift(tags.Length);
+            tag = Tag(spread, shift);
+            at = (int)(spread >> shift);
+            while (tags[at] != 0)
+            {
+                at = (at + 1) & mask;
+            }
+        }
+
         if (_count == pairs.Length)
         {
             TableArrays.Resize(_account, ref _pairs, GroupKeys.Doubled(_count));
             pairs = _pairs;
         }
 
-        if (chained)
-        {
-            pairs[_count] = new Pair { Value = value, Group = group, Next = _first[group] };
-            _first[group] = ++_count;
-        }
-        else
-        {
-            pairs[_count] = new Pair { Value = value, Group = group };
-            ++_count;
-        }
-
+        pairs[_count] = new Pair { Value = value, Group = group, Next = _first[group] };
+        _first[group] = ++_count;
         tags[at] = tag;
         _slots[at] = _count;
-        if (_count * 2 > tags.Length && !(chained && Pack()))
-        {
-            Rehash(GroupKeys.Doubled(tags.Length));
-        }
-
         return true;
     }
 
@@ -646,9 +393,6 @@ internal sealed class DistinctPairs<TValue>
     /// <summary>The shift that leaves a product's home among <paramref name="length"/> slots, a power of two.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int Shift(int length) => 64 - System.Numerics.BitOperations.Log2((uint)length);
-
-    /// <summary>The slot the pair (<paramref name="group"/>, <paramref name="value"/>) starts from among <paramref name="length"/>, a power of two.</summary>
-    internal static int HomeOf(int group, TValue value, int length) => (int)(Spread(group, value) >> Shift(length));
 
     /// <summary>The pair's hash times <see cref="Spreading"/>: its home is the top bits, its tag the seven below.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -682,29 +426,29 @@ internal sealed class DistinctPairs<TValue>
         }
     }
 
-    /// <summary>Adds the pairs of group <paramref name="from"/> of <paramref name="other"/> as group <paramref name="into"/>, its own alone read.</summary>
-    /// <returns>The pairs that were new.</returns>
-    internal long MergeGroup(DistinctPairs<TValue> other, int from, int into)
+    /// <summary>Adds the pairs of group <paramref name="from"/> of <paramref name="other"/> as group <paramref name="into"/>, its own alone read; each new one counted.</summary>
+    internal void MergeGroup(DistinctPairs<TValue> other, int from, int into, Span<long> counts)
     {
         if (Joins(other))
         {
-            return _bits!.AddRow(other._bits!, from, into);
+            counts[into] += _bits!.AddRow(other._bits!, from, into);
+            return;
         }
 
-        long added = 0;
         Walk walk = other.Of(from);
         while (walk.Next(out _, out TValue value))
         {
-            added += Add(into, value) ? 1 : 0;
+            if (Add(into, value))
+            {
+                counts[into]++;
+            }
         }
-
-        return added;
     }
 
     /// <summary>Whether bits hold the pairs of both, these ones covering every value of <paramref name="other"/>'s.</summary>
     private bool Joins(DistinctPairs<TValue> other)
     {
-        if (!_packs || other._bits is not { Count: > 0 } theirs || (_bits is null && _count > 0))
+        if (!IntegerValues.Are<TValue>() || other._bits is not { Count: > 0 } theirs || (_bits is null && _count > 0))
         {
             return false;
         }
@@ -712,34 +456,44 @@ internal sealed class DistinctPairs<TValue>
         return Covers(theirs.Least, theirs.Most, Math.Max(Count, theirs.Count));
     }
 
-    /// <summary>Adds the values of group <paramref name="from"/> to <paramref name="set"/>, its own alone read; the values that were new.</summary>
-    internal long AddTo(DistinctValues<TValue> set, int from)
+    /// <summary>Adds the values of group <paramref name="from"/> to <paramref name="set"/>.</summary>
+    internal void AddTo(DistinctValues<TValue> set, int from)
     {
-        long added = 0;
         Walk walk = Of(from);
         while (walk.Next(out _, out TValue value))
         {
-            added += set.Add(value) ? 1 : 0;
+            _ = set.Add(value);
         }
-
-        return added;
     }
 
-    /// <summary>Writes the values of group <paramref name="group"/> that <paramref name="share"/> keeps, its own alone read; the values written.</summary>
-    internal int WriteGroup(int group, SpillBuffer buffer, PairPass share)
+    /// <summary>
+    /// Copies into <paramref name="into"/>, 64 values long at least, those of <paramref name="group"/> that
+    /// <paramref name="share"/> holds, from where <paramref name="at"/> left them: 0 to begin, -1 once the last is copied.
+    /// </summary>
+    /// <returns>The values copied.</returns>
+    internal int CopyShare(int group, HashShare share, ref long at, Span<TValue> into)
     {
-        int written = 0;
-        Walk walk = Of(group);
-        while (walk.Next(out _, out TValue value))
+        if (_bits is { } bits)
         {
-            if (share.Whole || share.Keeps(PairPass.Of(value)))
-            {
-                buffer.Write(value);
-                written++;
-            }
+            return bits.CopyShare(group, share, ref at, into);
         }
 
-        return written;
+        Block<Pair> pairs = _pairs;
+        int number = at > 0 ? (int)at : group < _first.Length ? _first[group] : 0;
+        int copied = 0;
+        while (number != 0 && copied < into.Length)
+        {
+            ref readonly Pair pair = ref pairs[number - 1];
+            if (share.Bits == 0 || share.Holds(DistinctValues<TValue>.Hash(pair.Value)))
+            {
+                into[copied++] = pair.Value;
+            }
+
+            number = pair.Next;
+        }
+
+        at = number == 0 ? -1 : number;
+        return copied;
     }
 
     /// <summary>Every pair, in the order they lie.</summary>
@@ -768,23 +522,9 @@ internal sealed class DistinctPairs<TValue>
         // What is left of the word read last, and its index, or a pair's number.
         private ulong _word;
         private int _at;
-
-        // Pairs laid, in the order of their groups (Order): the slab read, and what is left of it from the group's on.
-        private readonly LaidPairs<TValue>? _laid;
-        private int _slab;
-        private ReadOnlySpan<LaidPairs<TValue>.Entry> _rest;
-
         internal Walk(DistinctPairs<TValue> of, int group)
         {
             _chain = group >= 0;
-            if (of._laid is { } laid)
-            {
-                _laid = _chain ? laid : throw new InvalidOperationException("Pairs laid as their rows gave them are walked group by group, or once they are made a table.");
-                _group = group;
-                _slab = -1;
-                return;
-            }
-
             if (of._bits is { } bits)
             {
                 _bits = true;
@@ -810,11 +550,6 @@ internal sealed class DistinctPairs<TValue>
 
             if ((uint)_at >= (uint)_pairs.Length)
             {
-                if (_laid is not null)
-                {
-                    return NextLaid(_laid, out group, out value);
-                }
-
                 group = 0;
                 value = default;
                 return false;
@@ -824,26 +559,6 @@ internal sealed class DistinctPairs<TValue>
             group = pair.Group;
             value = pair.Value;
             _at = _chain ? pair.Next - 1 : _at + 1;
-            return true;
-        }
-
-        private bool NextLaid(LaidPairs<TValue> laid, out int group, out TValue value)
-        {
-            group = _group;
-            while (_rest.IsEmpty || _rest[0].Group != _group)
-            {
-                if (++_slab >= laid.Slabs)
-                {
-                    _rest = default;
-                    value = default;
-                    return false;
-                }
-
-                _rest = laid.From(_slab, _group);
-            }
-
-            value = _rest[0].Value;
-            _rest = _rest[1..];
             return true;
         }
 
@@ -869,60 +584,6 @@ internal sealed class DistinctPairs<TValue>
         }
     }
 
-    /// <summary>The group of pair <paramref name="number"/> of a table of them (<see cref="Unpack()"/>).</summary>
-    internal int GroupAt(int number) => _pairs[number].Group;
-
-    /// <summary>The value of pair <paramref name="number"/> of a table of them (<see cref="Unpack()"/>).</summary>
-    internal TValue ValueAt(int number) => _pairs[number].Value;
-
-    /// <summary>
-    /// Every integer value <c>v</c> held become <c>numbers[v]</c>, its pair found again: numbers of values kept of others,
-    /// each lesser than or equal to the one it had, no two alike.
-    /// </summary>
-    internal void Renumber(ReadOnlySpan<int> numbers)
-    {
-        if (_bits is { Low: 0 } bits)
-        {
-            ScratchBlock<ulong> row = default;
-            Scratch.Grow(ref row, bits.Stride);
-            bits.Renumber(numbers, row.AsSpan(0, bits.Stride));
-            Scratch.Return(ref row);
-            return;
-        }
-
-        Unpack(numbers);
-        Rehash(_tags.Length);
-    }
-
-    /// <summary>
-    /// Each pair's part, into <paramref name="partOf"/>, of <see cref="Count"/> entries: the top bits past
-    /// <paramref name="shift"/> of its hash under its group's target <c>map[g]</c>, so that the same pair in every lane falls
-    /// in one part; or, with <paramref name="byGroup"/>, of its group's target alone, every pair of a group from every lane
-    /// in one part, which owns the group (<see cref="PairedParts.CutAsync"/>).
-    /// </summary>
-    /// <returns>Where each part's pairs start once placed, then the end.</returns>
-    internal int[] PartsOf(ReadOnlySpan<int> map, int shift, int parts, bool byGroup, Span<int> partOf)
-    {
-        int[] starts = new int[parts + 1];
-        Block<Pair> pairs = _pairs;
-        for (int number = 0; number < _count; number++)
-        {
-            int target = map[pairs[number].Group];
-            int part = byGroup
-                ? (int)(((ulong)(uint)target * Spreading) >> shift)
-                : (int)(DistinctEntry<TValue>.Hash(target, pairs[number].Value) >> shift);
-            partOf[number] = part;
-            starts[part + 1]++;
-        }
-
-        for (int part = 0; part < parts; part++)
-        {
-            starts[part + 1] += starts[part];
-        }
-
-        return starts;
-    }
-
     /// <summary>
     /// Forgets every pair, the arrays kept at their length and the spares a <see cref="Keep"/> left given
     /// back: a table emptied into a spill, which the next fills to the same size.
@@ -930,133 +591,125 @@ internal sealed class DistinctPairs<TValue>
     internal void Clear()
     {
         _groups = 0;
-        if (_laid is not null)
-        {
-            // What was laid is let go: the rows to come are held each once, in a table of their own.
-            _laid.Release();
-            _laid = null;
-            MakeTable(0);
-            return;
-        }
-
         if (_bits is { } bits)
         {
             bits.Clear();
             return;
         }
 
-        Give(_sparePairs, _spareSlots, _spareTags, _spareFirst);
-        _sparePairs = default;
-        _spareSlots = default;
-        _spareTags = default;
-        _spareFirst = default;
         _tags.Clear();
         _first.Clear();
         _count = 0;
     }
 
     /// <summary>
-    /// Keeps the pairs of <paramref name="groups"/> alone, group <c>groups[i]</c> becoming group
-    /// <c>i</c>: their chains read, and nothing else, into arrays their size.
+    /// Keeps the pairs of <paramref name="groups"/> alone, group <c>groups[i]</c> becoming group <c>i</c>, in the blocks they
+    /// are in: it takes nothing, and is never refused.
     /// </summary>
+    /// <remarks>
+    /// The blocks keep the size they reached: a streaming group by keeps its open groups a batch at a time, and fitted to them,
+    /// the slots and the pairs grew back by doubling every batch, a third of the cycles of the distinct users of each of 365
+    /// days. Blocks new at every batch cost those 365 days 850 MiB of the large object heap, and a fifth of its time.
+    /// </remarks>
     internal void Keep(ReadOnlySpan<int> groups)
     {
-        int there = _groups;
         _groups = groups.Length;
-        if (_laid is { } laid)
-        {
-            laid.Keep(groups, there);
-            return;
-        }
-
         if (_bits is { } bits)
         {
             bits.Keep(groups);
             return;
         }
 
-        Block<Pair> pairs = _pairs;
+        // The chains' heads tell for a while each group's new number plus one, or 0 for one that goes.
         Block<int> first = _first;
-        int kept = 0;
-        foreach (int group in groups)
-        {
-            for (int number = group < first.Length ? first[group] : 0; number != 0; number = pairs[number - 1].Next)
-            {
-                kept++;
-            }
-        }
-
-        // The arrays keep the size they reached: a streaming group by keeps its open groups a batch at a
-        // time, and fitted to them, the slots and the pairs grew back by doubling every batch, a third of
-        // the cycles of the distinct users of each of 365 days. Their
-        // bytes stay those of the most pairs held at once. The pairs move into the arrays the Keep before
-        // moved them out of, and leave theirs to the next: arrays new at every batch cost those 365 days
-        // 850 MiB of the large object heap and 77 full collections a query at one lane, and a fifth of
-        // its time (232 ms against 185).
-        Block<int> slots = _slots;
-        Block<byte> tags = _tags;
-        int length = (int)Math.Max(Math.Max(32, System.Numerics.BitOperations.RoundUpToPowerOf2((uint)(2 * kept + 1))), slots.Length);
-        _pairs = Spare(ref _sparePairs, Math.Max(16, Math.Max(kept, pairs.Length)), exact: false, zeroed: false);
-        _slots = Spare(ref _spareSlots, length, exact: true, zeroed: false);
-        _tags = Spare(ref _spareTags, length, exact: true, zeroed: true);
-        _first = Spare(ref _spareFirst, Math.Max(16, groups.Length), exact: false, zeroed: true);
-        _count = 0;
+        first.Clear();
         for (int i = 0; i < groups.Length; i++)
         {
-            for (int number = groups[i] < first.Length ? first[groups[i]] : 0; number != 0; number = pairs[number - 1].Next)
+            if (groups[i] < first.Length)
             {
-                Add(i, pairs[number - 1].Value);
+                first[groups[i]] = i + 1;
             }
         }
 
-        _sparePairs = pairs;
-        _spareSlots = slots;
-        _spareTags = tags;
-        _spareFirst = first;
+        Block<Pair> pairs = _pairs;
+        int kept = 0;
+        for (int number = 0; number < _count; number++)
+        {
+            int group = first[pairs[number].Group];
+            if (group > 0)
+            {
+                pairs[kept++] = new Pair { Value = pairs[number].Value, Group = group - 1 };
+            }
+        }
+
+        _count = kept;
+        Reindex();
     }
 
     /// <summary>
-    /// The block kept for <paramref name="length"/> elements, that length exactly when <paramref name="exact"/>
-    /// or at least, zeroed when <paramref name="zeroed"/>; a new one, zeroed, when it does not fit, the kept
-    /// one given back. A slot is read only where its tag is set: the slots are not zeroed.
+    /// The value <c>v</c> of every pair becomes <c>numbers[v]</c>, which keeps two values two, in the blocks they are in: values
+    /// that are numbers of others, most of them forgotten. False, and nothing done, for bits that do not begin at 0.
     /// </summary>
-    private Block<T> Spare<T>(ref Block<T> spare, int length, bool exact, bool zeroed)
-        where T : unmanaged
+    internal bool TryRenumber(ReadOnlySpan<int> numbers)
     {
-        Block<T> block = spare;
-        spare = default;
-        if (exact ? block.Length == length : block.Length >= length)
+        if (_bits is { } bits)
         {
-            if (zeroed)
+            if (bits.Low != 0)
             {
-                block.Clear();
+                return false;
             }
 
-            return block;
+            ScratchBlock<ulong> row = default;
+            Scratch.Grow(ref row, bits.Stride);
+            bits.Renumber(numbers, row.AsSpan(0, bits.Stride));
+            Scratch.Return(ref row);
+            return true;
         }
 
-        _account.Return(block);
-        return _account.Rent<T>(length, zeroed: true);
+        foreach (ref Pair pair in _pairs.AsSpan(0, _count))
+        {
+            pair.Value = IntegerValues.Of<TValue>(numbers[(int)IntegerValues.AsLong(pair.Value)]);
+        }
+
+        Reindex();
+        return true;
     }
 
-    /// <summary>Gives a set of the pairs' blocks back to their account.</summary>
-    private void Give(Block<Pair> pairs, Block<int> slots, Block<byte> tags, Block<int> first)
+    /// <summary>The slots, the tags and the chains made again from the pairs, in the blocks they are in.</summary>
+    private void Reindex()
     {
-        _account.Return(pairs);
-        _account.Return(slots);
-        _account.Return(tags);
-        _account.Return(first);
+        _tags.Clear();
+        _first.Clear();
+        Block<Pair> pairs = _pairs;
+        Block<int> first = _first;
+        for (int number = 0; number < _count; number++)
+        {
+            ref Pair pair = ref pairs[number];
+            pair.Next = first[pair.Group];
+            first[pair.Group] = number + 1;
+        }
+
+        Place(_slots, _tags);
     }
 
     /// <summary>The slots at <paramref name="length"/>, a power of two, every pair placed again.</summary>
     private void Rehash(int length)
     {
-        Block<int> old = _slots;
-        Block<byte> oldTags = _tags;
+        _account.Ahead(Blocks.BytesFor<byte>(length) + Blocks.BytesFor<int>(length));
         Block<byte> tags = _account.Rent<byte>(length, zeroed: true);
         Block<int> slots = _account.Rent<int>(length, zeroed: false);
-        int mask = length - 1;
-        int shift = Shift(length);
+        Place(slots, tags);
+        _account.Return(_slots);
+        _account.Return(_tags);
+        _slots = slots;
+        _tags = tags;
+    }
+
+    /// <summary>Every pair at its home, or the first free slot past it, in <paramref name="slots"/> whose <paramref name="tags"/> are clear.</summary>
+    private void Place(Block<int> slots, Block<byte> tags)
+    {
+        int mask = tags.Length - 1;
+        int shift = Shift(tags.Length);
         Block<Pair> pairs = _pairs;
         for (int number = 0; number < _count; number++)
         {
@@ -1070,11 +723,6 @@ internal sealed class DistinctPairs<TValue>
             tags[at] = Tag(spread, shift);
             slots[at] = number + 1;
         }
-
-        _slots = slots;
-        _tags = tags;
-        _account.Return(old);
-        _account.Return(oldTags);
     }
 
     /// <summary>A value, the group that saw it, and the number plus one of that group's pair before it.</summary>
@@ -1084,38 +732,4 @@ internal sealed class DistinctPairs<TValue>
         public int Group;
         public int Next;
     }
-}
-
-/// <summary>
-/// One of the passes a merge of spilled distinct pairs takes when a part's pairs do not fit its budget at once: pass
-/// <see cref="Pass"/> of <see cref="Passes"/> keeps the values whose hash falls in its share, the same share for every
-/// group and every run, so that each (group, value) pair is counted in one pass alone and a group's count is the sum of
-/// the passes'. One pass keeps every value.
-/// </summary>
-internal readonly record struct PairPass(int Pass, int Passes)
-{
-    // A seed of its own, so that the values a pass keeps do not gather in the homes of a table their pairs fill.
-    private const ulong Seed = 0x6A09_E667_F3BC_C909UL;
-
-    /// <summary>The one pass of a merge whose pairs fit: every value.</summary>
-    internal static PairPass All => new PairPass(0, 1);
-
-    /// <summary>Whether the merge takes one pass, which keeps every value.</summary>
-    internal bool Whole => Passes == 1;
-
-    /// <summary>Whether the pass keeps the value of hash <paramref name="hash"/> (<see cref="Of{TValue}"/>, <see cref="Of(ReadOnlySpan{byte})"/>).</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal bool Keeps(ulong hash) => (int)(((hash >> 32) * (ulong)(uint)Passes) >> 32) == Pass;
-
-    /// <summary>The hash a pass is chosen by, of a fixed-width value.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static ulong Of<TValue>(TValue value)
-        where TValue : unmanaged
-    {
-        (ulong low, ulong high) = KeyWords.Of(value);
-        return KeyHash.SeededMix(KeyHash.Fold(low, high), Seed);
-    }
-
-    /// <summary>The hash a pass is chosen by, of a value of bytes.</summary>
-    internal static ulong Of(ReadOnlySpan<byte> value) => KeyHash.SeededMix(KeyHash.Bytes(value), Seed);
 }

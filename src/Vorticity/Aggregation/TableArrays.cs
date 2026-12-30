@@ -49,6 +49,9 @@ internal sealed class TableArrays
     /// <summary>The state's memory; null for an account that counts nothing.</summary>
     internal Workspace? Space => _space;
 
+    /// <summary>The query's work the blocks are counted in; null for tables nothing counts.</summary>
+    internal Work? Work => _space?.Work;
+
     /// <summary>The bytes its tables hold.</summary>
     internal long Out { get; private set; }
 
@@ -150,6 +153,24 @@ internal sealed class TableArrays
         arrays.Copied((long)copied * Unsafe.SizeOf<T>());
         arrays.Disown(array);
         array = grown;
+    }
+
+    /// <summary>
+    /// Room for <paramref name="bytes"/> in blocks rented next, all of them or none: for blocks that go together, of which a
+    /// refusal in between would leave some.
+    /// </summary>
+    /// <exception cref="NoRoomException">There is none: nothing was taken.</exception>
+    internal void Ahead(long bytes)
+    {
+        if (_space is { } space)
+        {
+            if (!space.TryTake(bytes))
+            {
+                throw new NoRoomException(bytes);
+            }
+
+            space.Give(bytes);
+        }
     }
 
     /// <summary>Counts <paramref name="bytes"/> the tables hold in objects of their own, outside any block or array of theirs.</summary>

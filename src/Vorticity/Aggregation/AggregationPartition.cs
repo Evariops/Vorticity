@@ -144,6 +144,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     private bool _isLaidOut;
     private int _depth;
     private bool _counts;
+    private int _shared;
     private bool _chunked;
 
     // The groups its reader has left to take: those alone go to pages then, in that order.
@@ -374,7 +375,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             _chunked = true;
             ReturnTables();
             Renew();
-            Array.ForEach(Slots, static slot => slot.HoldsCounts());
+            Array.ForEach(Slots, static slot => slot.PassDone(last: true));
         }
 
         return aside.Of(0).Pages is { } pages && await AbsorbNextAsync(pages, one: true, cancellationToken).ConfigureAwait(false);
@@ -434,7 +435,10 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         }
     }
 
-    /// <summary>Where the groups that went to pages are, for who reads or merges them from now on; null when none went.</summary>
+    /// <summary>
+    /// Where the groups that went to pages are, for who reads or merges them from now on; null when none went. Of a table that
+    /// is pinned, or empty: another may be on its way there.
+    /// </summary>
     internal Packets? TakeAside()
     {
         Packets? aside = _isLaidOut ? _aside : null;
@@ -443,30 +447,31 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         return aside;
     }
 
+
     /// <summary>
-    /// The distinct values are all met: their counts alone are left, which take no memory to speak of. Within a pin or a step.
+    /// The distinct values of one share are counted, and forgotten; after the <paramref name="last"/> share, the counts are all
+    /// that is left of them.
     /// </summary>
-    internal void EndCounts()
+    internal async ValueTask EndPassAsync(bool last, CancellationToken cancellationToken)
+    {
+        using Step step = await _space!.StepAsync(cancellationToken);
+        Begin();
+        EndPass(last);
+    }
+
+    private void EndPass(bool last)
     {
         foreach (AggregateSlot slot in Slots)
         {
-            if (slot.CountsPairs)
-            {
-                slot.PassDone(last: true);
-            }
+            slot.PassDone(last);
         }
     }
 
-    /// <summary>A share of the distinct values is met whole: counted, and forgotten for the next. Between two steps of a table that stays.</summary>
-    internal void EndPass()
+    /// <summary>The values to come are those of one share of <paramref name="bits"/> bits. Of a table that holds none.</summary>
+    internal void ShareFrom(int bits)
     {
-        foreach (AggregateSlot slot in Slots)
-        {
-            if (slot.CountsPairs)
-            {
-                slot.PassDone(last: false);
-            }
-        }
+        _shared = bits;
+        Array.ForEach(Slots, slot => slot.ShareFrom(bits));
     }
 
     /// <summary>
@@ -487,6 +492,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         AggregationPartition table = Alike();
         HashShare cut = of.ShareOf(share);
         table._aside = new Packets(Work!, Packets.DeeperBits, cut.Bits, cut.Prefix, byValue: true);
+        table.ShareFrom(cut.Bits);
         return table;
     }
 
@@ -512,24 +518,31 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     }
 
     /// <summary>Gives everything back: its tables to the pool, and what it holds to the engine.</summary>
-    public void Dispose()
+    public void Dispose() => _ = TryEnd();
+
+    /// <summary>
+    /// <see cref="Dispose"/>; false when it is being laid out meanwhile: the groups its reader chose are still read then, and
+    /// their block goes back to no pool.
+    /// </summary>
+    internal bool TryEnd()
     {
         if (_space is not { } space)
         {
             Release();
-            return;
+            return true;
         }
 
-        if (!_disposed && space.TryHold())
+        bool atRest = !_disposed && space.TryHold();
+        _disposed = true;
+        if (atRest)
         {
             // Nobody lays it out meanwhile: its blocks serve the next query. Otherwise they go with who does.
-            _disposed = true;
             Release();
             space.EndHold();
         }
 
-        _disposed = true;
         space.Dispose();
+        return atRest;
     }
 
     /// <inheritdoc/>
@@ -547,6 +560,12 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
                 // Its reader has every group: nothing of it is to come back.
                 Emptied();
                 return true;
+            }
+
+            if (_isRead)
+            {
+                // Its groups are complete: of the distinct values, the counts are all its reader wants.
+                EndPass(last: true);
             }
         }
 
@@ -710,9 +729,20 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         return this;
     }
 
+    /// <summary>
+    /// Empty tables in the place of those that went. A batch, or a merge, may be halfway: what the states that count how far
+    /// they went took of it went with them, and the new ones go on from there.
+    /// </summary>
     private void Renew()
     {
+        AggregateSlot[] gone = Slots;
         Slots = NewSlots(_plan, _settledSlots, _source, out GroupRecords? records, _arrays);
+        for (int i = 0; i < gone.Length; i++)
+        {
+            Slots[i].Folded = gone[i].Folded;
+            Slots[i].ShareFrom(_shared);
+        }
+
         Records = records;
         Keys = Keys?.ForSpill(_arrays);
         _begun = false;
@@ -922,7 +952,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
                     read[i].Clear();
                     if (_chunked)
                     {
-                        read[i].HoldsCounts();
+                        read[i].PassDone(last: true);
                     }
 
                     read[i].ReadStates(ref reader, count);

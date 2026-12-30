@@ -154,7 +154,7 @@ internal sealed class Packets
 /// </summary>
 internal readonly record struct HashShare(long Prefix, int Bits)
 {
-    /// <summary>Every value.</summary>
+    /// <summary>Every value there is.</summary>
     internal static HashShare All => default;
 
     /// <summary>Whether the share holds a value of hash <paramref name="hash"/>.</summary>

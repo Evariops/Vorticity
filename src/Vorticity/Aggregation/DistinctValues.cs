@@ -3,6 +3,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics.X86;
 using Vorticity.Buffers;
+using Vorticity.Paging;
 using Vorticity.Writing;
 
 namespace Vorticity.Aggregating;
@@ -20,12 +21,13 @@ namespace Vorticity.Aggregating;
 /// float lies as one pattern of bits per value, every NaN and both zeros made one, so that values a
 /// count takes as equal are equal bit for bit. The slots probe linearly from a home among the top bits
 /// of the value's hash, under seeds no column can aim at, at most half full: a run of homes is a run of
-/// slots, which a doubling copies in order and a part of a parallel merge walks in every lane's table.
+/// slots, which a doubling copies in order, and which holds the values of a share (<see cref="CopyShare"/>). It grows before a
+/// value goes in: refused room (<see cref="NoRoomException"/>), it holds the values it held.
 /// </remarks>
 internal sealed class DistinctValues<TValue>
     where TValue : unmanaged, IEquatable<TValue>
 {
-    // The values, a power of two of slots at most half full.
+    // The values, a power of two of slots at most half full; none before the first value.
     private Block<TValue> _slots;
 
     // The values in the slots.
@@ -34,8 +36,8 @@ internal sealed class DistinctValues<TValue>
     // Whether the value whose bits are all zero was seen, which takes no slot.
     private bool _zero;
 
-    // The top bits of the hash every value shares, a part's of a parallel merge, which a home skips.
-    private readonly int _skip;
+    // The top bits of the hash every value shares, those of a share alone, which a home skips.
+    private int _skip;
 
     // The account the slots grow under, the query's memory's.
     private TableArrays _account = TableArrays.Uncounted;
@@ -44,32 +46,22 @@ internal sealed class DistinctValues<TValue>
     private readonly KeyHash.PairSeeds _seeds = KeyHash.Seeds;
 
     /// <summary>
-    /// Values whose slots take <paramref name="capacity"/> before they double, the top
-    /// <paramref name="skip"/> bits of every hash the same: a part's (<see cref="AddPart"/>), whose homes,
-    /// from the bits below, spread over the slots, where the top bits would have put them all in one
-    /// run, a part's share of the slots, and probing would have walked it to its end.
+    /// The values to come share the top <paramref name="bits"/> bits of their hash: a share's, whose homes, from the bits below,
+    /// spread over the slots, where the top bits would have put them all in one run. Of a table that holds none.
     /// </summary>
-    internal DistinctValues(int capacity = 0, int skip = 0)
-    {
-        // Made at its size, as the first array was: given back, it joins the pool.
-        _slots = Blocks.Allocate<TValue>(Length(capacity));
-        _skip = skip;
-    }
+    internal void Skip(int bits) => _skip = Count == 0 ? bits : throw new InvalidOperationException("The values held lie where the bits before put them.");
 
-    /// <summary>The bytes of the slots that take <paramref name="capacity"/> values before they double.</summary>
-    internal static long FootprintOf(int capacity) => (long)Length(capacity) * Unsafe.SizeOf<TValue>();
-
-    /// <summary>
-    /// Makes the slots take <paramref name="capacity"/> values before they double, the values held placed again; past the
-    /// query's budget when <paramref name="overdraw"/>, for a lane that writes the set to its scratch next.
-    /// </summary>
-    internal void Reserve(int capacity, bool overdraw = false)
+    /// <summary>Makes the slots take <paramref name="capacity"/> values before they double, the values held placed again.</summary>
+    internal void Reserve(int capacity)
     {
         if (Length(capacity) > _slots.Length)
         {
-            Rehash(Length(capacity), overdraw);
+            Rehash(Length(capacity));
         }
     }
+
+    /// <summary>The bytes of the slots that take <paramref name="capacity"/> values.</summary>
+    internal static long FootprintOf(int capacity) => (long)Length(capacity) * Unsafe.SizeOf<TValue>();
 
     /// <summary>The least and the greatest value held, integers, one at least.</summary>
     internal (long Least, long Most) Extremes()
@@ -109,14 +101,6 @@ internal sealed class DistinctValues<TValue>
     /// <summary>The account the slots grow under from now on; none counts nothing.</summary>
     internal void Govern(TableArrays? account) => _account = account ?? TableArrays.Uncounted;
 
-    /// <summary>The set moved to another lane's slot: its slots handed from its account to <paramref name="account"/>, which they grow under from now on.</summary>
-    internal void MoveTo(TableArrays? account)
-    {
-        TableArrays to = account ?? TableArrays.Uncounted;
-        _account.Hand(_slots, to);
-        _account = to;
-    }
-
     /// <summary>The values held.</summary>
     internal long Count => _count + (_zero ? 1 : 0);
 
@@ -125,14 +109,6 @@ internal sealed class DistinctValues<TValue>
 
     /// <summary>The bytes of the slots, at their capacity.</summary>
     internal long Footprint => (long)_slots.Length * Unsafe.SizeOf<TValue>();
-
-    /// <summary>The bytes of the slots <paramref name="values"/> more values could make it take beside the ones it holds: 0 when they cannot make it double.</summary>
-    internal long GrowthFor(int values) =>
-        (_count + (long)values) * 2 > _slots.Length ? FootprintOf((int)Math.Min(_count + (long)values, int.MaxValue / 4)) : 0;
-
-    /// <summary><see cref="GrowthFor(int)"/> for the values of <paramref name="other"/> (<see cref="MergeAll"/>), more than those held: the slots taken for those come first.</summary>
-    internal long GrowthFor(DistinctValues<TValue> other) =>
-        GrowthFor(other._count) is > 0 and long all ? all + (other._count > _count ? FootprintOf(other._count) : 0) : 0;
 
     /// <summary>Gives the slots back to their account: the values are let go, and read no more.</summary>
     internal void Release()
@@ -151,19 +127,21 @@ internal sealed class DistinctValues<TValue>
         _zero = false;
     }
 
-    /// <summary>Adds every value held to <paramref name="pairs"/> as group <paramref name="group"/>'s; the pairs that were new.</summary>
-    internal int AddTo(DistinctPairs<TValue> pairs, int group)
+    /// <summary>Adds the values to <paramref name="pairs"/> as <paramref name="group"/>'s, each new one counted.</summary>
+    internal void AddTo(DistinctPairs<TValue> pairs, int group, Span<long> counts)
     {
-        int added = _zero && pairs.Add(group, default) ? 1 : 0;
+        if (_zero && pairs.Add(group, default))
+        {
+            counts[group]++;
+        }
+
         foreach (TValue value in _slots)
         {
             if (!IsFree(value) && pairs.Add(group, value))
             {
-                added++;
+                counts[group]++;
             }
         }
-
-        return added;
     }
 
     /// <summary>Adds <paramref name="value"/>; whether it was new.</summary>
@@ -266,86 +244,57 @@ internal sealed class DistinctValues<TValue>
         return added;
     }
 
-    /// <summary>Adds those of <paramref name="values"/>, as a set held them, whose hash <paramref name="span"/> holds.</summary>
-    internal void AddOf(ReadOnlySpan<TValue> values, HashSpan span)
-    {
-        foreach (TValue value in values)
-        {
-            ulong hash = HashOf(value);
-            if (span.Holds(hash))
-            {
-                _ = Insert(value, hash);
-            }
-        }
-    }
+    // The slots of a stretch are read a block at a time, the blocks in an order that scatters them: this many slots, and the
+    // odd number a block's place is multiplied by.
+    private const int BlockSlots = 64;
+    private const int Scattering = 0x61C8_8647;
 
     /// <summary>
-    /// Adds the values of <paramref name="lane"/> of part <paramref name="part"/> of
-    /// <c>2^<paramref name="bits"/></c>, the top bits of their hash, <paramref name="bits"/> at least one:
-    /// those of a run of homes, which lie from its first slot to the first free slot past its last. The
-    /// lane's homes are the top bits (no <c>skip</c>); these values', the bits below
-    /// <paramref name="bits"/> (a <c>skip</c> of <paramref name="bits"/>).
+    /// Copies into <paramref name="into"/> the values of <paramref name="share"/> from where <paramref name="at"/> left them, 0
+    /// to begin: a run of homes, a stretch of the slots, then the values probing took past it. <paramref name="at"/> is -1 once
+    /// the last is copied.
     /// </summary>
-    internal void AddPart(DistinctValues<TValue> lane, int part, int bits)
-    {
-        Block<TValue> slots = lane._slots;
-        int mask = slots.Length - 1;
-        int laneBits = BitOperations.Log2((uint)slots.Length);
-        int from = laneBits >= bits ? part << (laneBits - bits) : part >> (bits - laneBits);
-        int to = laneBits >= bits ? (part + 1) << (laneBits - bits) : from + 1;
-        int shift = 64 - bits;
-        for (int at = from; at < to; at++)
-        {
-            if (!IsFree(slots[at]))
-            {
-                AddOfPart(slots[at], part, shift);
-            }
-        }
-
-        // Past the run, the values of its homes that probing took further, the run of the last part
-        // going on from the first slot: a table at most half full leaves a free slot before the run's.
-        for (int at = to & mask; !IsFree(slots[at]); at = (at + 1) & mask)
-        {
-            AddOfPart(slots[at], part, shift);
-        }
-    }
-
-    /// <summary>The cursor of <see cref="CopyPart"/> past a part's last value.</summary>
-    internal const int PartDone = int.MaxValue;
-
-    /// <summary>
-    /// Copies the values of part <paramref name="part"/> of <c>2^<paramref name="bits"/></c>, the top bits
-    /// of their hash, into <paramref name="into"/>, as they lie, walked as <see cref="AddPart"/> walks
-    /// them: a run of homes, a stretch of the slots, then the values probing took past it. The set takes
-    /// its homes from the top bits, no <c>skip</c>. The value of zero bits, which no slot holds, is not
-    /// among them. <paramref name="at"/> is the slot to read next, -1 to start, <see cref="PartDone"/>
-    /// once the part is copied: a part copied a page at a time.
-    /// </summary>
+    /// <remarks>
+    /// Not in the order of the slots, which is that of the hashes: the first of them, added to a table that grows with them,
+    /// would all have their homes in its first slots, and each would walk past the ones before.
+    /// </remarks>
     /// <returns>The values copied.</returns>
-    internal int CopyPart(int part, int bits, ref int at, Span<TValue> into)
+    internal int CopyShare(HashShare share, ref long at, Span<TValue> into)
     {
         Block<TValue> slots = _slots;
-        int mask = slots.Length - 1;
-        int laneBits = BitOperations.Log2((uint)slots.Length);
-        int from = laneBits >= bits ? part << (laneBits - bits) : part >> (bits - laneBits);
-        int to = laneBits >= bits ? (part + 1) << (laneBits - bits) : from + 1;
-        int shift = 64 - bits;
         int copied = 0;
-        at = Math.Max(at, from);
+        if (at == 0 && _zero && share.Holds(HashOf(default)))
+        {
+            into[copied++] = default;
+        }
+
+        if (slots.IsDefault)
+        {
+            at = -1;
+            return copied;
+        }
+
+        int mask = slots.Length - 1;
+        int slotBits = BitOperations.Log2((uint)slots.Length);
+        int bits = share.Bits - _skip;
+        long part = share.Prefix & ((1L << bits) - 1);
+        long from = slotBits >= bits ? part << (slotBits - bits) : part >> (bits - slotBits);
+        long length = slotBits >= bits ? 1L << (slotBits - bits) : 1;
+        long blocks = Math.Max(1, length / BlockSlots);
         while (copied < into.Length)
         {
-            // Within the run of homes a free slot is passed; past it, it ends the part. A table at most
-            // half full leaves one before the walk comes round to the run again.
-            TValue value = slots[at & mask];
+            long offset = at < length && blocks > 1 ? (((at / BlockSlots * Scattering) & (blocks - 1)) * BlockSlots) + (at % BlockSlots) : at;
+            TValue value = slots[(int)((from + offset) & mask)];
             if (IsFree(value))
             {
-                if (at >= to)
+                // Past the stretch, a free slot ends the values probing took there.
+                if (at >= length)
                 {
-                    at = PartDone;
+                    at = -1;
                     break;
                 }
             }
-            else if ((int)(HashOf(value) >> shift) == part)
+            else if (share.Holds(HashOf(value)))
             {
                 into[copied++] = value;
             }
@@ -356,47 +305,46 @@ internal sealed class DistinctValues<TValue>
         return copied;
     }
 
-    /// <summary>Adds <paramref name="value"/>, not the free one, when the top bits past <paramref name="shift"/> of its hash are <paramref name="part"/>.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void AddOfPart(TValue value, int part, int shift)
-    {
-        ulong hash = HashOf(value);
-        if ((int)(hash >> shift) == part)
-        {
-            Insert(value, hash);
-        }
-    }
-
     /// <summary>Adds <paramref name="value"/>, not the free one, of hash <paramref name="hash"/>; whether it was new.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool Insert(TValue value, ulong hash)
     {
-        Block<TValue> slots = _slots;
-        int mask = slots.Length - 1;
-        int at = Home(hash, Shift(slots.Length));
+        if (_slots.IsDefault)
+        {
+            Rehash(Length(0));
+        }
+
         while (true)
         {
-            TValue seen = slots[at];
-            if (IsFree(seen))
+            Block<TValue> slots = _slots;
+            int mask = slots.Length - 1;
+            int at = Home(hash, Shift(slots.Length));
+            while (true)
             {
-                break;
+                TValue seen = slots[at];
+                if (IsFree(seen))
+                {
+                    break;
+                }
+
+                if (Same(seen, value))
+                {
+                    return false;
+                }
+
+                at = (at + 1) & mask;
             }
 
-            if (Same(seen, value))
+            if ((_count + 1) * 2 <= slots.Length)
             {
-                return false;
+                slots[at] = value;
+                _count++;
+                return true;
             }
 
-            at = (at + 1) & mask;
-        }
-
-        slots[at] = value;
-        if (++_count * 2 > slots.Length)
-        {
+            // More slots first, where the value has another home.
             Rehash(GroupKeys.Doubled(slots.Length));
         }
-
-        return true;
     }
 
     /// <summary>
@@ -404,10 +352,10 @@ internal sealed class DistinctValues<TValue>
     /// old slots hold them: by home but for the values of the last homes that probing took to the first
     /// slots, so that the new slots fill from their first to their last, as the old ones are read.
     /// </summary>
-    private void Rehash(int length, bool overdraw = false)
+    private void Rehash(int length)
     {
         Block<TValue> old = _slots;
-        Block<TValue> slots = _account.Rent<TValue>(length, zeroed: true, overdraw);
+        Block<TValue> slots = _account.Rent<TValue>(length, zeroed: true);
         int mask = length - 1;
         int shift = Shift(length);
         foreach (TValue value in old)
@@ -427,9 +375,6 @@ internal sealed class DistinctValues<TValue>
         _slots = slots;
         _account.Return(old);
     }
-
-    /// <summary>The part of <c>2^<paramref name="bits"/></c> that <paramref name="value"/>, not the free one, falls in.</summary>
-    internal static int PartOf(TValue value, int bits) => (int)(Hash(Canonical(value)) >> (64 - bits));
 
     /// <summary>The most slots a value lies past its home: the longest walk of a probe.</summary>
     internal int Farthest()
@@ -461,10 +406,11 @@ internal sealed class DistinctValues<TValue>
 
     /// <summary>
     /// A value's hash, under seeds drawn once a process: the top bits of a product the fold of its words
-    /// went into, which hang on every bit of the value.
+    /// went into, which hang on every bit of the value. The one the shares of a group's values are told by, whichever table
+    /// holds them.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static ulong Hash(TValue value)
+    internal static ulong Hash(TValue value)
     {
         (ulong low, ulong high) = KeyWords.Of(value);
         return KeyHash.Pair(low, high, 0);

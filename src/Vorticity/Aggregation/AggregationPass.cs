@@ -26,12 +26,17 @@ internal sealed class AggregationPass : IDisposable
     /// <summary>The bits of the most packets a pass that never lacked memory lays its groups out in.</summary>
     private const int MostBits = 6;
 
-    private readonly AggregationPartition?[] _tables;
+    private AggregationPartition?[] _tables;
     private readonly AggregationPlan _plan;
     private readonly VortexSession _session;
     private readonly Work _work;
     private readonly long _ended;
+    private readonly int _lanes = 1;
     private Packets _packets;
+
+    // A table like the lanes', empty, once their groups are in packets.
+    private AggregationPartition? _kind;
+    private bool _kindTaken;
 
     /// <summary>A pass nothing was read for: <paramref name="answer"/> is what the statistics say.</summary>
     internal AggregationPass(AggregationOutcome answer, VortexSession session, Work work)
@@ -49,6 +54,7 @@ internal sealed class AggregationPass : IDisposable
     {
         _plan = plan;
         _tables = [.. tables];
+        _lanes = tables.Length;
         _packets = packets;
         _session = session;
         _work = work;
@@ -73,70 +79,21 @@ internal sealed class AggregationPass : IDisposable
     /// <summary>What the statistics answered, when nothing was read.</summary>
     internal AggregationOutcome? Answer { get; }
 
-    /// <summary>The one table that holds every group, the caller's from now on: an aggregation's without a key, or a few groups'.</summary>
-    /// <exception cref="InvalidOperationException">The groups are many, or some went to pages: they are read a packet at a time (<see cref="PartsAsync"/>).</exception>
-    internal async ValueTask<AggregationPartition> JoinAsync(CancellationToken cancellationToken)
+    /// <summary>The table of the one group of an aggregation without a key, pinned, the caller's from now on.</summary>
+    internal async ValueTask<AggregationPartition> OneAsync(CancellationToken cancellationToken)
     {
-        if (_tables.Length > 1 && !StaysWhole())
+        while (true)
         {
-            if (_tables[0]!.Keys is not null)
+            AggregationPartition table = await JoinAsync(cancellationToken).ConfigureAwait(false) ?? await CountAsync(cancellationToken).ConfigureAwait(false);
+            await table.PinAsync(cancellationToken).ConfigureAwait(false);
+            if (!table.HasAside)
             {
-                throw new InvalidOperationException("The groups of a key are read a packet at a time.");
+                return table;
             }
 
-            return await CountAsync(cancellationToken).ConfigureAwait(false);
-        }
-
-        if (_tables.Length == 1 && _tables[0]!.HasAside)
-        {
-            return await CountAsync(cancellationToken).ConfigureAwait(false);
-        }
-
-        // Into the largest of them, those that hold nothing left out.
-        int into = 0;
-        for (int lane = 1; lane < _tables.Length; lane++)
-        {
-            into = _tables[lane]!.Present > _tables[into]!.Present ? lane : into;
-        }
-
-        AggregationPartition joined = Taken(into);
-        bool done = false;
-        try
-        {
-            long entries = 0;
-            for (int lane = 0; lane < _tables.Length; lane++)
-            {
-                if (_tables[lane] is not { } other)
-                {
-                    continue;
-                }
-
-                await other.PinAsync(cancellationToken).ConfigureAwait(false);
-                entries += other.RowsFolded > 0 ? other.GroupCount : 0;
-                if (other.RowsFolded > 0)
-                {
-                    await joined.MergeAsync(other, cancellationToken).ConfigureAwait(false);
-                }
-                else
-                {
-                    other.Dispose();
-                }
-
-                _tables[lane] = null;
-            }
-
-            _plan.LastRun = _plan.LastRun! with { MergeTicks = Stopwatch.GetTimestamp() - _ended, MergeEntries = entries };
-            _plan.LastGroups = joined.GroupCount;
-            _plan.Held(joined.GroupCount);
-            done = true;
-            return joined;
-        }
-        finally
-        {
-            if (!done)
-            {
-                joined.Dispose();
-            }
+            // Its values went to pages before it was read.
+            _tables = [table];
+            table.Unpin();
         }
     }
 
@@ -148,14 +105,92 @@ internal sealed class AggregationPass : IDisposable
             return new AnswerParts(answer, new PartLane(builder, _work, whole: true));
         }
 
-        bool grouped = _tables[0]!.Keys is not null;
-        if (!grouped || StaysWhole())
+        AggregationPartition? table = await JoinAsync(cancellationToken).ConfigureAwait(false);
+        if (table is null)
         {
-            return await WholeAsync(await JoinAsync(cancellationToken).ConfigureAwait(false), builder, cancellationToken).ConfigureAwait(false);
+            if (!_packets.ByValue)
+            {
+                return Packed(_kind!, builder, cancellationToken);
+            }
+
+            table = await CountAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        await LayOutAsync(cancellationToken).ConfigureAwait(false);
-        return Packed(_tables[0]!.Alike(), builder, cancellationToken);
+        return await WholeAsync(table, builder, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// One table of every group, the lanes' few put in the largest of them, the caller's from now on; null when they are many,
+    /// or some went to pages: then all of them did (<see cref="_packets"/>).
+    /// </summary>
+    private async ValueTask<AggregationPartition?> JoinAsync(CancellationToken cancellationToken)
+    {
+        // Pinned, so that what is said of each stays true.
+        foreach (AggregationPartition? table in _tables)
+        {
+            await table!.PinAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        if (!StaysWhole())
+        {
+            await LayOutAsync(cancellationToken).ConfigureAwait(false);
+            return null;
+        }
+
+        int into = 0;
+        for (int lane = 1; lane < _tables.Length; lane++)
+        {
+            into = _tables[lane]!.Present > _tables[into]!.Present ? lane : into;
+        }
+
+        AggregationPartition joined = _tables[into]!;
+        _tables[into] = null;
+        bool done = false;
+        try
+        {
+            // It may go while it takes the others', which then follow it: a merge goes on where it was.
+            joined.Unpin();
+            long entries = 0;
+            for (int lane = 0; lane < _tables.Length; lane++)
+            {
+                if (_tables[lane] is not { } other)
+                {
+                    continue;
+                }
+
+                if (other.RowsFolded > 0)
+                {
+                    entries += other.GroupCount;
+                    await joined.MergeAsync(other, cancellationToken).ConfigureAwait(false);
+                }
+
+                other.Dispose();
+                _tables[lane] = null;
+            }
+
+            _plan.LastRun = _plan.LastRun! with { MergeTicks = Stopwatch.GetTimestamp() - _ended, MergeEntries = entries };
+            await joined.PinAsync(cancellationToken).ConfigureAwait(false);
+            bool isWhole = !joined.HasAside;
+            _plan.LastGroups = joined.GroupCount;
+            _plan.Held(joined.GroupCount);
+            joined.Unpin();
+            done = isWhole;
+            if (!isWhole)
+            {
+                await joined.EmptyAsync(cancellationToken).ConfigureAwait(false);
+                _packets = joined.TakeAside()!;
+                _kind = joined.Alike();
+            }
+
+            return isWhole ? joined : null;
+        }
+        finally
+        {
+            if (!done)
+            {
+                joined.Dispose();
+            }
+        }
     }
 
     /// <summary>
@@ -210,11 +245,16 @@ internal sealed class AggregationPass : IDisposable
         {
             table?.Dispose();
         }
+
+        if (!_kindTaken)
+        {
+            _kind?.Dispose();
+        }
     }
 
     /// <summary>
     /// Whether one table is to hold every group: one lane's alone, those of lanes that hold few of them, or those that cannot
-    /// be laid out in pages. Not once some of them were.
+    /// be laid out in pages. Not once some of them were. Of tables that are pinned.
     /// </summary>
     private bool StaysWhole()
     {
@@ -243,8 +283,10 @@ internal sealed class AggregationPass : IDisposable
 
     private ResultParts Packed(AggregationPartition kind, PartBuilder builder, CancellationToken cancellationToken)
     {
-        int lanes = _work.Lanes(Math.Max(_tables.Length, 1), AggregationEngine.LanePages);
+        _kindTaken |= ReferenceEquals(kind, _kind);
+        int lanes = _work.Lanes(_lanes, AggregationEngine.LanePages);
         _plan.LastRun = _plan.LastRun! with { MergeParts = _packets.Count };
+        _plan.LastGroups = 0;
         return new PacketParts(kind, _packets, builder, lanes, _session.Lanes, _ended, cancellationToken);
     }
 
@@ -261,6 +303,7 @@ internal sealed class AggregationPass : IDisposable
             entries += table.GroupsAtEnd;
         }
 
+        _kind ??= _tables[0]!.Alike();
         if (!begun && _tables[0]!.Keys is not null)
         {
             int bits = Math.Clamp(BitOperations.Log2((ulong)Math.Max(1, groups / PacketGroups)) + 1, 1, MostBits);
@@ -271,13 +314,23 @@ internal sealed class AggregationPass : IDisposable
             }
         }
 
+        // From here on another may ask one to go: where they all go is settled.
+        foreach (AggregationPartition? table in _tables)
+        {
+            table!.Unpin();
+        }
+
         _plan.LastRun = _plan.LastRun! with { MergeEntries = entries };
         await Lanes.ForAsync(
             _session.Lanes, _tables.Length, _tables.Length, (lane, token) => _tables[lane]!.EmptyAsync(token), cancellationToken).ConfigureAwait(false);
         foreach (AggregationPartition? table in _tables)
         {
-            _ = table!.TakeAside();
+            // Of tables that are not the lanes', packets of their own: there is one, then.
+            _packets = table!.TakeAside() ?? _packets;
+            table.Dispose();
         }
+
+        _tables = [];
     }
 
     /// <summary>
@@ -286,9 +339,8 @@ internal sealed class AggregationPass : IDisposable
     /// </summary>
     private async ValueTask<AggregationPartition> CountAsync(CancellationToken cancellationToken)
     {
-        await LayOutAsync(cancellationToken).ConfigureAwait(false);
-        AggregationPartition kind = _tables[0]!;
-        AggregationPartition?[] counted = new AggregationPartition?[_work.Lanes(Math.Min(_tables.Length, _packets.Count), AggregationEngine.LanePages)];
+        AggregationPartition kind = _kind!;
+        AggregationPartition?[] counted = new AggregationPartition?[_work.Lanes(Math.Min(_lanes, _packets.Count), AggregationEngine.LanePages)];
         int[] next = [-1];
         try
         {
@@ -303,7 +355,7 @@ internal sealed class AggregationPass : IDisposable
                         await PacketParts.CountAsync(kind, table, _packets, share, token).ConfigureAwait(false);
                     }
 
-                    table.EndCounts();
+                    await table.EndPassAsync(last: true, token).ConfigureAwait(false);
                 },
                 cancellationToken).ConfigureAwait(false);
             AggregationPartition first = counted[0]!;
@@ -330,12 +382,5 @@ internal sealed class AggregationPass : IDisposable
                 table?.Dispose();
             }
         }
-    }
-
-    private AggregationPartition Taken(int lane)
-    {
-        AggregationPartition table = _tables[lane]!;
-        _tables[lane] = null;
-        return table;
     }
 }

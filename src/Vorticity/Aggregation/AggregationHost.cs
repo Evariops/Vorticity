@@ -50,8 +50,7 @@ internal abstract class AggregationHost
             AggregationPartition? table = null;
             if (pass.Answer is not { } outcome)
             {
-                table = await pass.JoinAsync(cancellationToken).ConfigureAwait(false);
-                await table.PinAsync(cancellationToken).ConfigureAwait(false);
+                table = await pass.OneAsync(cancellationToken).ConfigureAwait(false);
                 outcome = table.Outcome(work.OpenRoom());
             }
 

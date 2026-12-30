@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 using Vorticity.Buffers;
+using Vorticity.Paging;
 
 namespace Vorticity.Aggregating;
 
@@ -55,6 +56,9 @@ internal sealed class ByteKeyTable
     /// <summary>The bytes of the first page at first, which doubles up to a page.</summary>
     private const int FirstBytes = 1024;
 
+    /// <summary>The slots of the first keys.</summary>
+    private const int FirstSlots = 32;
+
     /// <summary>The bits a key's position drops in its place: positions are multiples of four.</summary>
     private const int UnitBits = 2;
 
@@ -74,67 +78,11 @@ internal sealed class ByteKeyTable
     // The lane's account its blocks are rented under, the query's memory's.
     private readonly TableArrays _account;
 
-    /// <summary>A table whose blocks are rented under <paramref name="account"/>, which reserves each before it comes; under none, uncounted.</summary>
-    internal ByteKeyTable(TableArrays? account = null)
-    {
-        _account = account ?? TableArrays.Uncounted;
-
-        // The first blocks made at their size, uncounted, as a table's first arrays were made outside its account: given
-        // back, they join the pool; a table never released leaves them to the collector, never taking the pool's.
-        _pages[0] = Blocks.Allocate<byte>(FirstBytes).Bytes;
-        _places = Blocks.Allocate<uint>(16);
-        _hashes = Blocks.Allocate<ulong>(16);
-        _slots = Blocks.Allocate<Slot>(32);
-    }
+    /// <summary>A table whose blocks are rented under <paramref name="account"/>, none before the first key; under none, uncounted.</summary>
+    internal ByteKeyTable(TableArrays? account = null) => _account = account ?? TableArrays.Uncounted;
 
     /// <summary>The number of distinct keys.</summary>
     internal int Count { get; private set; }
-
-    /// <summary>
-    /// The bytes the table would take more were <paramref name="more"/> new keys to come: its slots, at most
-    /// half full, its places and hashes, and the pages their bytes take, at the mean of the keys it holds,
-    /// past what its pages hold: the first page doubles up to a page, and those after it come whole.
-    /// </summary>
-    internal long GrowthFor(int more)
-    {
-        long bytes = TableGrowth.Of(Count, more, _slots.Length, _slots.Length / 2, Unsafe.SizeOf<Slot>())
-            + TableGrowth.Of(Count, more, _places.Length, _places.Length, sizeof(uint) + sizeof(ulong));
-        long held = 0;
-        foreach (byte[]? page in _pages)
-        {
-            held += page?.Length ?? 0;
-        }
-
-        long mean = Count > 0 ? (_used / Count) + 1 : 64;
-        long needed = _used + (more * mean);
-        if (needed <= held)
-        {
-            return bytes;
-        }
-
-        // Asked as a whole page, a table of a hundred names held to a megabyte was refused at each batch.
-        return held >= PageBytes
-            ? bytes + RoundToPage(needed - held)
-            : bytes + (needed <= PageBytes ? (long)BitOperations.RoundUpToPowerOf2((ulong)Math.Max(needed, 2 * held)) : RoundToPage(needed));
-    }
-
-    /// <summary>The bytes a table of <paramref name="keys"/> keys holds, of <paramref name="bytes"/> bytes with their lengths: its slots, half full, its places and hashes, and its pages.</summary>
-    internal static long BytesFor(long keys, long bytes) =>
-        bytes + (keys * (sizeof(int) + sizeof(uint) + sizeof(ulong))) + ((long)BitOperations.RoundUpToPowerOf2((ulong)Math.Max(32, 2 * keys)) * Unsafe.SizeOf<Slot>());
-
-    /// <summary>
-    /// Room for <paramref name="keys"/> keys at once: the slots, which place every key again as they double, and where
-    /// <paramref name="held"/> of them lie, which are copied in their order. Their bytes take their pages as they come.
-    /// </summary>
-    internal void Reserve(int keys, int held)
-    {
-        Grow(held);
-        int slots = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(32, 2 * keys));
-        if (_slots.Length < slots)
-        {
-            Rehash(NewSlots(slots));
-        }
-    }
 
     /// <summary>Whether a key landed far enough from its own slot for the table to take a seed.</summary>
     internal bool Reseeded => _seed != 0;
@@ -158,8 +106,14 @@ internal sealed class ByteKeyTable
     internal int GetOrAdd(ReadOnlySpan<byte> key, out bool added) => GetOrAdd(key, MergeHash.Of(key, MergeHash.Seed), out added);
 
     /// <summary>The number of <paramref name="key"/>, whose hash under <see cref="MergeHash.Seed"/> is <paramref name="hash"/>; added when it is new.</summary>
+    /// <exception cref="NoRoomException">The table is to grow, and has no room to: the key is not in it.</exception>
     internal int GetOrAdd(ReadOnlySpan<byte> key, ulong hash, out bool added)
     {
+        if (_slots.IsDefault)
+        {
+            Rehash(NewSlots(FirstSlots));
+        }
+
         if (_seed != 0)
         {
             hash = XxHash3.HashToUInt64(key, _seed);
@@ -196,14 +150,21 @@ internal sealed class ByteKeyTable
         }
 
         int number = Count;
+        if ((number + 1) * 2 > _slots.Length)
+        {
+            // More slots first, where the key has another home.
+            Rehash(NewSlots(GroupKeys.Doubled(_slots.Length)));
+            mask = _slots.Length - 1;
+            at = (int)hash & mask;
+            while (_slots[at].Place != 0)
+            {
+                at = (at + 1) & mask;
+            }
+        }
+
         Append(key, hash);
         _slots[at] = new Slot { Half = half, Place = _places[number] };
         added = true;
-        if (Count * 2 > _slots.Length)
-        {
-            Rehash(NewSlots(GroupKeys.Doubled(_slots.Length)));
-        }
-
         return number;
     }
 
@@ -228,6 +189,12 @@ internal sealed class ByteKeyTable
     internal void FindAtHome(ReadOnlySpan<ulong> hashes, BytesBlock keys, int first, ReadOnlySpan<ulong> validity, Span<int> numbers)
     {
         numbers = numbers[..hashes.Length];
+        if (Count == 0)
+        {
+            numbers.Fill(-1);
+            return;
+        }
+
         Places(hashes, numbers);
         for (int i = 0; i < numbers.Length; i++)
         {
@@ -307,6 +274,12 @@ internal sealed class ByteKeyTable
     internal void FindAtHome(ReadOnlySpan<ulong> hashes, BytesBlock keys, ReadOnlySpan<int> rows, Span<int> numbers)
     {
         numbers = numbers[..hashes.Length];
+        if (Count == 0)
+        {
+            numbers.Fill(-1);
+            return;
+        }
+
         Places(hashes, numbers);
         for (int i = 0; i < numbers.Length; i++)
         {
@@ -370,7 +343,7 @@ internal sealed class ByteKeyTable
                 }
             }
 
-            if (_seed != 0)
+            if (_seed != 0 || Count == 0)
             {
                 found.Clear();
             }
@@ -647,7 +620,7 @@ internal sealed class ByteKeyTable
         int end = (int)(at & (PageBytes - 1)) + length;
         if (page is null)
         {
-            page = _pages[index] = Take(PageBytes);
+            page = _pages[index] = Take(index == 0 ? Math.Max(FirstBytes, end) : PageBytes);
         }
         else if (page.Length < end)
         {
@@ -673,17 +646,23 @@ internal sealed class ByteKeyTable
     /// <summary>Room for <paramref name="count"/> numbers.</summary>
     private void Grow(int count)
     {
+        // Each against its own length: refused between the two, the second is still to grow.
         if (count > _places.Length)
         {
-            int grown = Math.Max(count, GroupKeys.Doubled(_places.Length));
-            TableArrays.Resize(_account, ref _places, grown);
-            TableArrays.Resize(_account, ref _hashes, grown);
+            TableArrays.Resize(_account, ref _places, Scratch.Capacity(Math.Max(16, count), _places.Length));
+        }
+
+        if (count > _hashes.Length)
+        {
+            TableArrays.Resize(_account, ref _hashes, Scratch.Capacity(Math.Max(16, count), _hashes.Length));
         }
     }
 
     /// <summary>Hashes every key again under a seed of the table's own.</summary>
     private void Reseed()
     {
+        // The slots first: refused them, the keys lie where the hash they have put them.
+        Block<Slot> slots = NewSlots(_slots.Length);
         _seed = Random.Shared.NextInt64(1, long.MaxValue);
         for (int index = 0; index < Count; index++)
         {
@@ -693,7 +672,7 @@ internal sealed class ByteKeyTable
             }
         }
 
-        Rehash(NewSlots(_slots.Length));
+        Rehash(slots);
     }
 
     /// <summary>Empty slots, rented under the table's account.</summary>
