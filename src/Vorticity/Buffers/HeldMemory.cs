@@ -41,6 +41,9 @@ internal interface IHeldMemory
     /// <summary>The bytes it holds now.</summary>
     long HeldBytes { get; }
 
+    /// <summary>Whether it is a pool, whose bytes are room for the next blocks as they are, and which tells the process's heap itself what it lets go of.</summary>
+    bool Pools => false;
+
     /// <summary>
     /// Lets go of up to <paramref name="bytes"/> of what it keeps of <paramref name="kind"/>, above that kind's floor: the
     /// bytes let go, none when it keeps nothing of the kind.
@@ -101,14 +104,14 @@ internal static class HeldMemory
 
     /// <summary>
     /// Gives back up to <paramref name="bytes"/> of the memory kept above its floors, kind after kind in the order of
-    /// <see cref="KeptKind"/>: the bytes let go, which the next collection takes. The blocks a holder lets go return to the
-    /// pool, which would keep them: they go too.
+    /// <see cref="KeptKind"/>, to <paramref name="last"/>: the bytes let go, which the next collection takes. The blocks a
+    /// holder lets go return to the pool, which would keep them: they go too.
     /// </summary>
-    internal static long GiveBack(long bytes)
+    internal static long GiveBack(long bytes, KeptKind last = KeptKind.Memos)
     {
         long given = 0;
         bool cachesGave = false;
-        for (KeptKind kind = KeptKind.Blocks; kind <= KeptKind.Memos && given < bytes; kind++)
+        for (KeptKind kind = KeptKind.Blocks; kind <= last && given < bytes; kind++)
         {
             long before = given;
             foreach (KeyValuePair<IHeldMemory, object?> pair in Holders)
@@ -139,21 +142,60 @@ internal static class HeldMemory
         return given;
     }
 
+    /// <summary>
+    /// Has what is kept outside the pools give them <paramref name="bytes"/>, above its floors: the contexts and the arenas
+    /// kept for the next scan first, whose blocks no one counts, then the caches in the order of <see cref="KeptKind"/>. What
+    /// the pools keep is the work's room at once, without a collection.
+    /// </summary>
+    internal static void GiveToPools(long bytes)
+    {
+        long before = ProcessHeap.Kept;
+        foreach (KeyValuePair<IHeldMemory, object?> pair in Holders)
+        {
+            if (!pair.Key.Pools)
+            {
+                pair.Key.GiveBack(KeptKind.Blocks, long.MaxValue);
+            }
+        }
+
+        long given = 0;
+        for (KeptKind kind = KeptKind.Segments; kind <= KeptKind.Memos && ProcessHeap.Kept - before < bytes && given < bytes; kind++)
+        {
+            foreach (KeyValuePair<IHeldMemory, object?> pair in Holders)
+            {
+                given += pair.Key.GiveBack(kind, bytes - given);
+                if (given >= bytes)
+                {
+                    break;
+                }
+            }
+        }
+
+        TellObjects(given, before);
+    }
+
+    /// <summary>
+    /// The caches let go of <paramref name="given"/> bytes: what of them reached no pool, which kept <paramref name="kept"/>
+    /// before, was no block, and waits for a collection.
+    /// </summary>
+    private static void TellObjects(long given, long kept)
+    {
+        long objects = given - Math.Max(0, ProcessHeap.Kept - kept);
+        if (objects > 0)
+        {
+            ProcessHeap.LetGo(objects);
+        }
+    }
+
     /// <summary>Has every holder let go of what nothing took since it was last asked (<see cref="IHeldMemory.LetGoUnused"/>).</summary>
-    /// <remarks>
-    /// What they let go was live at the last full collection, so the process's budget still reads it so: it is told, as it
-    /// is of what <see cref="GiveBack"/> lets go, or it would refuse a reservation over bytes that only a collection it
-    /// does not ask for would take back.
-    /// </remarks>
     internal static void LetGoUnused(bool collection)
     {
-        long let = 0;
         foreach (KeyValuePair<IHeldMemory, object?> pair in Holders)
         {
             IHeldMemory holder = pair.Key;
             try
             {
-                let += holder.LetGoUnused(collection);
+                holder.LetGoUnused(collection);
             }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
@@ -162,8 +204,6 @@ internal static class HeldMemory
                 VortexEventSource.Log.UpkeepFailed(holder.Holder, e.ToString());
             }
         }
-
-        QueryMemoryBudget.Process.LetGoKept(let);
     }
 
     /// <summary>The bytes each kind of holder holds now, and how many holders of each kind there are.</summary>

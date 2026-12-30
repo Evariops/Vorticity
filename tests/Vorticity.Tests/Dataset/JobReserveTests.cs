@@ -88,7 +88,7 @@ public sealed partial class JobReserveTests
         ObjectEntry entry = await AppendHeavyAsync(dataset, rows: 40_000);
 
         QueryMemoryBudget budget = new QueryMemoryBudget(64L << 20);
-        long held = budget.CeilingBytes - (1L << 20);
+        long held = budget.GrantedBytes - (1L << 20);
         Assert.True(budget.TryReserve(held));
         int asked = 0;
         MemoryReserve reserve = new MemoryReserve(budget)

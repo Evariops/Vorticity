@@ -111,8 +111,7 @@ public sealed class NeverRefusedTests(MemoryWallTests.Files files) : IClassFixtu
             await using VortexFile file = await session.OpenAsync(files.FewPath, cancellationToken: Ct);
             using InjectedRefusals refusals = InjectedRefusals.Arm(200, seed, past: true);
             Assert.All(await Task.WhenAll(Enumerable.Range(0, Together).Select(_ => Task.Run(() => ask(file), Ct))), answer => Assert.Equal(expected, answer));
-            long most = MemoryWallTests.Budget + MemoryWallTests.Floor(Lanes * Together);
-            Assert.True(budget.PeakBytes <= most, $"seed {seed}: {budget.PeakBytes >> 10} KiB held at the peak, under {most >> 10}");
+            Assert.True(budget.PeakBytes <= MemoryWallTests.Budget, $"seed {seed}: {budget.PeakBytes >> 10} KiB held at the peak, under {MemoryWallTests.Budget >> 10}");
             Assert.Equal(0, budget.ReservedBytes);
         }
     }

@@ -138,8 +138,7 @@ public sealed class HeapAtRestTests
             block.Release();
         }
 
-        // As the registry's timer does, which tells the budget what it has the pool let go of.
-        QueryMemoryBudget.Process.LetGoKept(HeldMemory.GiveBack(long.MaxValue));
+        _ = HeldMemory.GiveBack(long.MaxValue);
         long before = QueryMemoryBudget.Process.HeapNow().Spare;
         long asked = QueryMemoryBudget.CollectionsAsked;
         Assert.True(before >= HeapAtRest.LeastSpareBytes, $"{before} bytes held for nothing");

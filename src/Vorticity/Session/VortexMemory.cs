@@ -275,8 +275,14 @@ public static class VortexMemory
             return set <= 0 || container.Limit <= set ? container : container with { Limit = set };
         }
 
-        return Weigh(set, set > 0 ? Environment.WorkingSet : 0, MachineMemory.Read());
+        return Weigh(set, set > 0 ? ResidentBytes() : 0, MachineMemory.Read());
     }
+
+    /// <summary>
+    /// The bytes of the machine's memory the process holds of its own now: what it wrote to and the system left it, without the
+    /// pages of the files it maps, which the system takes back as it needs them, where it tells them apart.
+    /// </summary>
+    internal static long ResidentBytes() => MachineMemory.ReadOwn() ?? Environment.WorkingSet;
 
     /// <summary>
     /// What holds a process outside a container: the limit <paramref name="set"/>, 0 for none, against which it holds

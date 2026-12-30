@@ -27,7 +27,7 @@ public sealed partial class QueryMemoryTests
     [Fact]
     public void AQuestionCutsItsWorkByItsShareOfTheBudget()
     {
-        QueryMemoryBudget process = new QueryMemoryBudget(64L << 20) { BoundsAsProcess = true };
+        QueryMemoryBudget process = new QueryMemoryBudget(64L << 20, QueryMemoryBudget.Process) { BoundsAsProcess = true };
         QueryMemoryBudget budget = new QueryMemoryBudget(32L << 20, process);
         using QueryMemory one = new QueryMemory(budget);
         Assert.Equal(32L << 20, one.Share);
@@ -267,45 +267,27 @@ public sealed partial class QueryMemoryTests
     }
 
     /// <summary>
-    /// The lanes of a big query passed the ceiling: a small one still takes what its steps cannot do without, up to its part
-    /// of the eighth kept for the queries within their share, 64 MiB / 8 / 2. A thousand groups to order failed on 4 KiB.
+    /// A budget is a wall: what the work that goes on takes without asking, to end a batch begun or to write its groups to the
+    /// scratch, is kept aside of the ceiling, and what asks is told no before it.
     /// </summary>
-    [Fact]
-    public void ASmallQueryKeepsItsPartWhenABigOnePassedTheCeiling()
+    [Theory]
+    [InlineData(1, 0)]
+    [InlineData(4, 1024)]
+    [InlineData(256, 8704)]
+    public void ABudgetKeepsAsideWhatIsTakenWithoutAsking(int mebibytes, int mostKibibytes)
     {
-        const int MiB = 1 << 20;
-        QueryMemoryBudget budget = new QueryMemoryBudget(64 * MiB);
-        QueryMemory big = new QueryMemory(budget);
-        QueryMemory small = new QueryMemory(budget);
-        Assert.True(big.TryGrow(60 * MiB));
-        big.Force(10 * MiB);
-
-        // A step with a way of its own is refused, and takes it.
-        Assert.False(small.TryGrow(MiB));
-        Assert.False(Blocks.TryRent(small, MiB, out Block<byte> _));
-
-        // A step without one is granted, to the last byte of the part and no further.
-        Block<byte> block = Blocks.Rent<byte>(small, MiB, "test");
-        Assert.True(small.TryGrowNeeded(MiB));
-        Assert.True(small.TryGrowNeeded(2 * MiB));
-        Assert.Equal(4 * MiB, small.Held);
-        Assert.Equal(74 * MiB, budget.ReservedBytes);
-        Assert.False(small.TryGrowNeeded(1));
-        Assert.Throws<VortexMemoryException>(() => Blocks.Rent<byte>(small, MiB, "test"));
-
-        // The big one holds more than its part: nothing more past the ceiling.
-        Assert.False(big.TryGrowNeeded(1));
-        Blocks.Return(small, block);
-        Assert.Equal(3 * MiB, small.Held);
-        small.Dispose();
-
-        // Alone, a query has the whole ceiling, which no other took.
-        using QueryMemory alone = new QueryMemory(new QueryMemoryBudget(64 * MiB));
-        Assert.True(alone.TryGrow(64 * MiB));
-        Assert.False(alone.TryGrowNeeded(1));
-        big.Dispose();
-        Assert.Equal(0, budget.ReservedBytes);
-        Assert.Equal(0, budget.ActiveQueries);
+        QueryMemoryBudget budget = new QueryMemoryBudget((long)mebibytes << 20);
+        long aside = budget.CeilingBytes - budget.GrantedBytes;
+        Assert.Equal((long)mebibytes << 20, budget.CeilingBytes);
+        Assert.Equal(Math.Min((long)mostKibibytes << 10, (512L << 10) + (Environment.ProcessorCount * (128L << 10))), aside);
+        using QueryMemory memory = new QueryMemory(budget);
+        Assert.Equal(budget.GrantedBytes, memory.Ceiling);
+        Assert.False(memory.TryGrow(budget.GrantedBytes + 1));
+        Assert.True(memory.TryGrow(budget.GrantedBytes));
+        Assert.False(memory.TryGrow(1));
+        memory.HoldOn(aside);
+        Assert.Equal(budget.CeilingBytes, budget.PeakBytes);
+        memory.LetGo(aside);
     }
 
     [Fact]
@@ -538,7 +520,7 @@ public sealed partial class QueryMemoryTests
         // fit, two lanes three of their eight under 15 MiB, a lane alone its two past a quarter of the
         // ceiling. A source that reads in place reserves none and reads its share.
         const long Split = 256 * 1024;
-        QueryMemoryBudget budget = new QueryMemoryBudget((long)mebibytes << 20);
+        QueryMemoryBudget budget = new QueryMemoryBudget((long)mebibytes << 20, QueryMemoryBudget.Process);
         using (QueryMemory memory = new QueryMemory(budget))
         {
             int admittedLanes = 4;

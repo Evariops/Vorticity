@@ -61,9 +61,9 @@ read as UTF-8 spans ([text-columns.md](text-columns.md)).
 
 The client-side top ten reads the whole file and materialises a million rows to keep ten. The pushed
 version asks the file first. `MaxAsync` is answered from the file's statistics without a read, and a
-filter on that answer materialises only the 2 500 rows that hold it. When the key is sorted there is
-a third way, `OrderBy` on it, which delivers the batches in key order so that the first rows are the
-answer ([keys-in-order.md](keys-in-order.md)).
+filter on that answer materialises only the 2 500 rows that hold it. The third way is the shortest:
+`OrderByDescending`, then a `Select` and its `Take(10)`, reads the column alone, then the ten rows
+([keys-in-order.md](keys-in-order.md#the-first-rows-of-any-column)).
 
 ## Watch out
 

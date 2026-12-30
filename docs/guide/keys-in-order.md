@@ -137,6 +137,23 @@ ordered scan: source SortedColumn, 1 run, 1000000 entries, descending True
   123 batches
 ```
 
+### The first rows of any column
+
+A window of the rows needs no key source. `OrderBy` or `OrderByDescending`, then a `Select` and its `Take`, reads any
+column that has an order:
+
+```csharp
+Projection hottest = file.Scan<Reading>()
+    .OrderByDescending(r => r.Celsius).Select(r => (r.Day, r.City, r.Celsius)).Take(10);
+```
+
+The column of the order is read alone, the zones that hold the best values first, and what they give leaves most of the
+others out. The other columns are then read at the rows of the window. On 20 million rows of nine columns, the ten greatest
+of a random column take 37 ms on one core and 9 ms on 16.
+
+Without a `Take`, the order needs a key source: ordering every row of a column that has none would hold the file in memory,
+so the scan throws `VortexUnsupportedException`.
+
 A null key comes last in both directions. An aggregation ignores the order and gives the same answer
 either way, and [aggregates.md](aggregates.md) explains what order a group by returns.
 

@@ -134,7 +134,7 @@ internal static class Slabs
             // the slab was made and outside the gate, eight workers that each made a slab of 64 MiB for a block of 32 passed
             // their reservations together, and the heap held to 1 GiB ran out (2026-11-29, vortex-queries --micro churn).
             int span = SpanFor(bytes);
-            if (!QueryMemoryBudget.SlabRoom(span - bytes))
+            if (!QueryMemoryBudget.SlabRoom(span, bytes))
             {
                 return null;
             }
@@ -152,7 +152,7 @@ internal static class Slabs
             s_slabs.Add(made);
             Atomic.Add(ref s_heldBytes, made.Bytes);
             Atomic.Add(ref s_pieceBytes, bytes);
-            QueryMemoryBudget.SlabMade(made.Bytes - bytes);
+            ProcessHeap.Allocated(made.Bytes);
             return (made, made.Array, made.Base + (made.TryTake(order) << PageShift), true);
         }
     }
@@ -198,7 +198,7 @@ internal static class Slabs
     /// Gives back the piece of <paramref name="bytes"/> at <paramref name="offset"/> in <paramref name="slab"/>: a slab
     /// whose pieces all came back is let go, its region free for the collector to take.
     /// </summary>
-    /// <returns>Whether the slab was let go: the caller says what that gives the collector, once.</returns>
+    /// <returns>Whether the slab was let go.</returns>
     internal static bool Give(Slab slab, int offset, int bytes)
     {
         bool empty;
@@ -211,6 +211,7 @@ internal static class Slabs
             {
                 s_slabs.Remove(slab);
                 Atomic.Add(ref s_heldBytes, -slab.Bytes);
+                ProcessHeap.LetGo(slab.Bytes);
             }
         }
 

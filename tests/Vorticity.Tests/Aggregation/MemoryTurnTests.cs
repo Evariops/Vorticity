@@ -238,10 +238,10 @@ public sealed class MemoryTurnTests
     [Fact]
     public async Task AQuestionUnderAnotherLimitIsNotToldToGiveBack()
     {
-        QueryMemoryBudget limit = new QueryMemoryBudget(Mib) { BoundsAsProcess = true };
+        QueryMemoryBudget limit = new QueryMemoryBudget(Mib, QueryMemoryBudget.Process) { BoundsAsProcess = true };
         QueryMemoryBudget under = new QueryMemoryBudget(8 * Mib, limit);
         QueryMemoryBudget beside = new QueryMemoryBudget(8 * Mib, limit);
-        QueryMemoryBudget apart = new QueryMemoryBudget(Mib);
+        QueryMemoryBudget apart = new QueryMemoryBudget(Mib, QueryMemoryBudget.Process);
         using QueryMemory oldest = new QueryMemory(under);
         using QueryMemory younger = new QueryMemory(beside);
         using QueryMemory goingOn = new QueryMemory(apart);

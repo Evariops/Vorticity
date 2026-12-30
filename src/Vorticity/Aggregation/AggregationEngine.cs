@@ -1351,11 +1351,11 @@ internal sealed class AggregationPartition
                 PairPass of = new PairPass(share, shares);
                 SpillRun run = share == 0
                     ? await SpillRun.WriteAsync(
-                        runs.File, count, sections => keys.Sections(sections), (placed, start, held, buffer) => WriteSection(placed.AsSpan(start, held), buffer, of, most),
+                        runs.File, count, keys.Sections, (placed, buffer) => WriteSection(placed, buffer, of, most),
                         heads: true, memory, Lanes, cancellationToken).ConfigureAwait(false)
                     : await SpillRun.WriteAsync(
                         runs.File, heavy.Length, sections => SectionsOf(keys, heavy, sections),
-                        (placed, start, held, buffer) => WriteSection(Array.ConvertAll(placed[start..(start + held)], at => heavy[at]), buffer, of, most),
+                        (placed, buffer) => WriteSection(Array.ConvertAll(placed.ToArray(), at => heavy[at]), buffer, of, most),
                         heads: true, memory, Lanes, cancellationToken).ConfigureAwait(false);
                 runs.Add(run);
                 _spill.Ran(run.Bytes);
@@ -2272,7 +2272,7 @@ internal sealed class AggregationPartition
             // past the budget each array is counted as it comes. The first groups of an order that weigh on the budget by
             // themselves go no further: the question is asked again of every group, which go to the scratch.
             if (!await step.RoomAsync(most, cancellationToken).ConfigureAwait(false) && Top is not null && (_plan.LanesSpill || _plan.CoreSpills)
-                && TableBytes > Memory!.Ceiling / 16)
+                && TableBytes > MostOfTop)
             {
                 throw TopRefused(most);
             }
@@ -2297,6 +2297,13 @@ internal sealed class AggregationPartition
 
         _arrays!.Relieved();
     }
+
+    /// <summary>
+    /// What a lane's first groups of an order may weigh for it to go on past the budget: a sixteenth of the ceiling, and of its
+    /// question's share a quarter among its lanes. Of the ceiling alone, the sixteen lanes of four questions went past it by
+    /// half.
+    /// </summary>
+    private long MostOfTop => Math.Min(Memory!.Ceiling / 16, Memory.Share / (4 * Math.Max(1, Lanes)));
 
     /// <summary>The refusal of the first groups of an order, which has the question asked again without them.</summary>
     private VortexMemoryException TopRefused(long asked)
@@ -3872,8 +3879,7 @@ internal sealed class AggregationPartition
     /// as they come; the others are read here, until every
     /// table grows from an account. Twice, because a table doubles within a batch, before the next
     /// reading: its new arrays are reserved before they come, the old ones beside them only for the
-    /// copy, a moment no reading sees. What the groups hold is measured too: grown, the arrays they
-    /// replaced stay in the heap until a collection, as much as they grew by when they doubled. Past
+    /// copy, a moment no reading sees. What the groups hold is measured too. Past
     /// the budget, the query fails, its memory given back as it unwinds.
     /// </summary>
     /// <param name="memory">The query's memory.</param>
@@ -3886,11 +3892,6 @@ internal sealed class AggregationPartition
         long footprint = OutsideAccount;
         if (footprint != Measured)
         {
-            if (Measured > 0 && footprint > Measured)
-            {
-                memory.Discard(Math.Min(Measured, footprint - Measured));
-            }
-
             memory.Measure(footprint - Measured);
             Measured = footprint;
         }
@@ -3913,7 +3914,7 @@ internal sealed class AggregationPartition
         if (!memory.TryGrow(grow))
         {
             // The megabyte ahead may be what does not fit: the need alone, before failing.
-            if (!(grow == need ? memory.TryGrowPart(need) : memory.TryGrowNeeded(need)))
+            if (grow == need || !memory.TryGrow(need))
             {
                 // A lane on the core folds a batch into its cache before it measures it: a batch of new
                 // groups past the cache's capacity, at most, which the next flush empties. It is counted
@@ -5527,12 +5528,20 @@ internal static class AggregationEngine
         // thinly that each one's batch of new groups outgrows its share, and lanes that spill would
         // write a run a batch. Lanes whose tables spill, their batches of new groups a sixteenth of it:
         // what they take past the budget before they write their tables (Batched).
-        while (lanes > 1 && (4 * lanes * laneBytes > memory.Ceiling || 16L * lanes * Math.Max(batchRows, 1_024) * spilledRow > memory.Ceiling))
+        // What they read ahead, a quarter of what the questions under the budget may each count on: four questions whose reads
+        // took a quarter of the ceiling each left their tables none of it, and wrote a run of a hundred values a batch.
+        long share = Math.Min(memory.Ceiling, memory.Share);
+        while (lanes > 1)
         {
-            if (splitBytes > 0 && ahead > 0 && 4 * lanes * laneBytes > memory.Ceiling)
+            if (splitBytes > 0 && ahead > 0 && 4 * lanes * laneBytes > share)
             {
                 laneBytes = working + (splitBytes * --ahead);
                 continue;
+            }
+
+            if (4 * lanes * laneBytes <= memory.Ceiling && 16L * lanes * Math.Max(batchRows, 1_024) * spilledRow <= memory.Ceiling)
+            {
+                break;
             }
 
             lanes = Math.Max(1, lanes / 2);

@@ -148,13 +148,13 @@ public sealed class BlocksTests
         QueryMemoryBudget budget = new QueryMemoryBudget(64L << 20);
         using QueryMemory memory = new QueryMemory(budget);
 
-        Block<long> block = Blocks.Rent<long>(memory, 1000, "a test");
+        Assert.True(Blocks.TryRent(memory, 1000, out Block<long> block));
         Assert.Equal(8192, memory.Held);
         Blocks.Return(memory, block);
         Assert.Equal(0, memory.Held);
 
         // Under a page, nothing is counted.
-        Block<long> small = Blocks.Rent<long>(memory, 10, "a test");
+        Assert.True(Blocks.TryRent(memory, 10, out Block<long> small));
         Assert.Equal(0, memory.Held);
         Blocks.Return(memory, small);
     }
@@ -168,7 +168,6 @@ public sealed class BlocksTests
         Assert.False(Blocks.TryRent(memory, 1 << 20, out Block<long> block));
         Assert.True(block.IsEmpty);
         Assert.Equal(0, memory.Held);
-        Assert.Throws<VortexMemoryException>(() => Blocks.Rent<long>(memory, 1 << 20, "a test"));
     }
 
     /// <summary>

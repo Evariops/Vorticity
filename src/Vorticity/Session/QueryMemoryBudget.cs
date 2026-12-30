@@ -20,9 +20,11 @@ namespace Vorticity;
 /// A query reserves in its budget, and the budget in the process's: the sum of the ceilings the host
 /// sets may pass its limits, the process's ceiling stays the last guard. A query that needs more than
 /// its budget has left writes what it can to the scratch and waits for what the others give back, the
-/// first to begin first; once none of them goes on, it goes past the budget, within the process's
-/// limit. What can do neither fails with a <see cref="VortexMemoryException"/>, everything it held
-/// given back.
+/// first to begin first; once none of them goes on, it goes on by what the budget keeps aside of its
+/// ceiling for that, an eighth of a megabyte for each core and half of one more, a quarter of the
+/// ceiling at most, and nothing of its first megabyte. Only what no work can cut goes past the ceiling,
+/// one text larger than it, within the process's limit. What can do neither fails with a <see cref="VortexMemoryException"/>, everything
+/// it held given back.
 /// </para>
 /// <para>
 /// The budget belongs to the host: a session disposed leaves it to the sessions that share it. What a
@@ -31,14 +33,6 @@ namespace Vorticity;
 /// </remarks>
 public sealed class QueryMemoryBudget
 {
-    /// <summary>
-    /// The share of the ceiling, one in this many, within which the reservations have the memory kept let go of that much
-    /// above its floors before they need it, and the least a reservation short of room has it let go of. A quarter, an
-    /// eighth and a sixteenth compacted the backlog bench in 53 to 56 s under 2 GiB, at a peak resident of 1 174, 1 191 and
-    /// 1 368 MiB (2026-11-16).
-    /// </summary>
-    private const int KeptMarginShare = 8;
-
     /// <summary>
     /// The share of a container's limit, one in this many, the process keeps as a margin: what the container uses past
     /// its last reading, a timer's period at most. What no reservation and no holder of kept memory counted grew by 155 MiB
@@ -70,9 +64,10 @@ public sealed class QueryMemoryBudget
     // The budget this one reserves in too: the process's, or a parent's of a fixed ceiling; null for the process's own.
     private readonly QueryMemoryBudget? _process;
 
-    // The host's ceiling; the process's limit, less a margin, for the process's own. What its queries
-    // hold, the most they held at once, and the queries that hold memory under it now.
+    // The host's ceiling, less what is kept aside of it (AsideOf); the process's limit, less a margin, for the process's
+    // own. What its queries hold, the most they held at once, and the queries that hold memory under it now.
     private readonly long _ceiling;
+    private readonly long _aside;
     private long _reserved;
     private long _peak;
     private int _active;
@@ -97,63 +92,42 @@ public sealed class QueryMemoryBudget
     private Waiter? _lastWaiter;
     private int _waiting;
 
-    // The process's own: the bytes the queries' tables hold, as last measured; the rest of the
-    // process, read after the last full collection; what the queries let go since, still in the heap;
-    // whether a collection is being asked for, and the full collection after which the last one asked
-    // for left the collector holding what it held.
-    private long _measured;
-    private Rest _rest = new Rest(-1, -1, -1, -1, 0, 0, 0, 0);
-    private long _pending;
-
-    // The fewest bytes measured since the rest was last read from a collection: never more than what was measured when the
-    // collector ran, which happened since. The heap a collection read, less what is measured when the budget reads it, left
-    // the rest out by what the queries took between the two: 145 MiB in the heap, 227 measured by then, a rest read as none,
-    // and eight queries under a heap held to 512 MiB were granted what the next collection found taken (2026-11-16).
-    // What a reading falls back on when it cannot tell what was measured when the collector ran: several collections since
-    // the rest was last read, or a background one, whose numbers are its end's (_measuredAtCollection).
-    private long _measuredLow;
-
-    // What the work measured when the collector last ran: the measure as the first move after that collection found it,
-    // nothing having moved in between, and the count of collections of any generation it saw then (NoteCollection); -1
-    // before any is noted. The fewest bytes measured since the reading before, taken off the heap instead, counted as
-    // the rest's the blocks a job took back since its low: a low of 210 MiB between two slices of a consolidation, 361 to
-    // 481 MiB measured at the collection, 201 MiB of rest too many, and a process that left its work 127 MiB counted
-    // itself 138 MiB past its ceiling 20 ms later; a lane of the job's writer was refused a block (2026-11-22).
-    private readonly Lock _noteGate = new Lock();
-    private long _measuredAtCollection;
-    private int _notedCollections = -1;
-
-    // Taken by every writer of the rest: a give-back that wrote the rest it read before a collection's was read put the
-    // collection's number back, and the next reservation read the same collection again, its let go and its reuse lost.
-    private readonly object _restGate = new object();
-
-    // The bytes measured work took back since the last full collection from what the pool keeps, parked or free in its slabs,
-    // less those it gave back for the pool to keep: the rest's no more, or the rest's again when below zero. Read as none
-    // below zero, the blocks a writer gave back went uncounted until the next collection, and a writer under a limit of 1 GiB
-    // was granted a block of 64 MiB the heap had no room for, beside 252 MiB of them (2026-11-16).
-    private long _reused;
+    // The process's own: its heap, past the work and what the pools keep.
+    private readonly ProcessHeap? _heap;
 
     // Held by the thread that asks for a collection, while it runs: another that finds it taken waits on it, as it would on
     // the collection itself, and reserves against what the collection left.
     private readonly Lock _collecting = new Lock();
+    // The process's own: the full collection asked for that took too little, after which none is asked for before another ran.
     private int _futile = -1;
 
-    // The count of collections at which the reservations nearing the ceiling last had the memory kept let go of a share.
-    private int _keptGivenAt = -1;
-
-    // The process's own: what its container used, or its machine outside one, past what the registry knows, at
+    // The process's own: what its container used, or its machine outside one, past the process's heap, at
     // its last reading; and the timer that reads it again, made once something holds the process.
-    private long _containerRest;
+    private long _beside;
     private Timer? _containerTimer;
 
     /// <summary>A budget under which the queries of its sessions hold <paramref name="ceilingBytes"/> at most, together.</summary>
     /// <param name="ceilingBytes">The bytes they may hold at once.</param>
     /// <exception cref="ArgumentOutOfRangeException">The ceiling is not positive.</exception>
     public QueryMemoryBudget(long ceilingBytes)
-        : this(ceilingBytes, Process)
+        : this(ceilingBytes - AsideOf(ceilingBytes), Process)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(ceilingBytes);
+        _aside = AsideOf(ceilingBytes);
     }
+
+    /// <summary>
+    /// What a host's budget of <paramref name="ceilingBytes"/> keeps aside of them, granted to no work that asks: what the work
+    /// that goes on takes without asking, to end a batch begun or to write its groups to the scratch (<see cref="Force"/>,
+    /// <see cref="Count"/>). A page of 128 KiB for each core, whose lane has one batch begun, and 512 KiB for the scratch's; a
+    /// quarter of a small budget at most, and nothing of its first megabyte, which a question of a few groups lives on.
+    /// </summary>
+    /// <remarks>
+    /// Taken past the ceiling, those pages had eight lanes under a budget of 4 MiB hold 4.6: a budget is what the process gives
+    /// its questions, and what they hold stays within it.
+    /// </remarks>
+    private static long AsideOf(long ceilingBytes) =>
+        Math.Clamp(ceilingBytes - (1L << 20), 0, Math.Min(Math.Max(0, ceilingBytes / 4), (512L << 10) + (Environment.ProcessorCount * (128L << 10))));
 
     /// <summary>
     /// A budget under <paramref name="process"/> rather than the process's own, or the process's own when
@@ -178,6 +152,7 @@ public sealed class QueryMemoryBudget
     {
         _ceiling = ceilingBytes;
         _process = process;
+        _heap = process is null ? new ProcessHeap() : null;
         _share = share;
         _granted = granted;
         _grantLeft = granted;
@@ -239,22 +214,25 @@ public sealed class QueryMemoryBudget
     /// The bytes the queries under the budget may hold at once: the host's ceiling; for the process's
     /// own, what its limit leaves past the rest of its memory, which moves as the process does.
     /// </summary>
-    public long CeilingBytes => _process is null ? Available() : OwnCeiling;
+    public long CeilingBytes => _process is null ? Available() : OwnCeiling + _aside;
 
-    /// <summary>What the queries under the budget may hold at once as things stand: its ceiling, or the process's when that is less.</summary>
-    internal long LeastCeiling => _process is null ? CeilingBytes : Math.Min(CeilingBytes, _process.LeastCeiling);
+    /// <summary>What the budget grants the work that asks: its ceiling less what it keeps aside of it (<see cref="AsideOf"/>).</summary>
+    internal long GrantedBytes => _process is null ? Available() : OwnCeiling;
+
+    /// <summary>What the queries under the budget may be granted as things stand: by it, or by the process's when that is less.</summary>
+    internal long LeastCeiling => _process is null ? GrantedBytes : Math.Min(GrantedBytes, _process.LeastCeiling);
 
     /// <summary>What each query under the budget may count on: as much as each of the others that hold memory under it, or under the process's when that is less.</summary>
     internal long LeastShare
     {
         get
         {
-            long share = CeilingBytes / Math.Max(1, ActiveQueries);
+            long share = GrantedBytes / Math.Max(1, ActiveQueries);
             return _process is null ? share : Math.Min(share, _process.LeastShare);
         }
     }
 
-    /// <summary>A child's own ceiling: its share of the process's limit as it stands, or the one it was given.</summary>
+    /// <summary>What a child grants at most: its share of the process's limit as it stands, or the ceiling it was given less what it keeps aside.</summary>
     private long OwnCeiling => _share > 0 ? ProcessLimit() / _share : _ceiling;
 
     /// <summary>
@@ -712,7 +690,7 @@ public sealed class QueryMemoryBudget
                                 continue;
                             }
 
-                            granted = granted || (alone && (TryTake(head.Bytes, kept: false) || (Root.CollectResident() && TryTake(head.Bytes, kept: false))));
+                            granted = granted || (alone && (TryTake(head.Bytes, kept: false) || (Root.ReadAgain() && TryTake(head.Bytes, kept: false))));
                             if (alone)
                             {
                                 alone = !granted && !AsksToGive(head, among: null);
@@ -1140,46 +1118,31 @@ public sealed class QueryMemoryBudget
     }
 
     /// <summary>
-    /// The process's own: the parts <see cref="RestBytes"/> is made of, as last read. What its heap held past the measured
-    /// work at the last full collection, less what the work took back from the pool since; what a collection of the
-    /// youngest generations saw held past that; what the collector kept committed past its heap, which a collection gives
-    /// back; what the pinned heap held free between its arrays, which none does; what the work let go since; what a
-    /// container uses past what the registry knows; then the bytes the work measures now, the fewest it measured since the
-    /// rest was last read, and what it measured when the collector last ran. For a tool that tells which part of the rest
-    /// moves (<c>vortex-queries --memory-timeline</c>), and for the memory report.
+    /// The process's own: the parts of the rest of its memory as its heap holds them now (<see cref="ProcessHeap.Parts"/>), and
+    /// what its container uses past that heap. For the memory report, and for a tool that tells which part of the
+    /// rest moves (<c>vortex-queries --memory-timeline</c>).
     /// </summary>
-    internal (long Live, long Uncertain, long Reclaimable, long PinnedFree, long Pending, long Container, long Measured, long MeasuredLow, long MeasuredAtCollection) RestParts
-    {
-        get
-        {
-            Rest rest = Volatile.Read(ref _rest);
-            return (LiveOf(rest), rest.Uncertain, rest.Reclaimable, rest.Pinned, Atomic.Read(ref _pending), Atomic.Read(ref _containerRest),
-                Atomic.Read(ref _measured), Atomic.Read(ref _measuredLow), Atomic.Read(ref _measuredAtCollection));
-        }
-    }
+    internal (ProcessHeap.Parts Heap, long Container) RestParts => (Root._heap!.Read(), Atomic.Read(ref Root._beside));
+
+    /// <summary>The process's own: the bytes its work measures now.</summary>
+    internal long MeasuredBytes => Root._heap!.Measured;
 
     /// <summary>
-    /// The rest of the process's memory: what its heap held past the queries' tables at the last full
-    /// collection, what the collector kept committed past its heap, the free space between the pinned heap's
-    /// arrays, which the heap's limit counts, and what the queries let go since; or what the container uses past
-    /// what the registry knows, the machine outside one, when that is more, which the collector's model does not see
-    /// whole: what the native allocator and the runtime keep, and the machine's other programs.
+    /// The rest of the process's memory, past its work and what its pools keep for it: what its heap holds
+    /// (<see cref="ProcessHeap"/>), and what its container uses past that heap, or the machine outside one, which the
+    /// collector does not see: what the native allocator and the runtime keep, and the machine's other programs.
     /// </summary>
-    internal long RestBytes
-    {
-        get
-        {
-            Rest rest = Volatile.Read(ref _rest);
-            long modelled = LiveOf(rest) + rest.Uncertain + rest.Reclaimable + rest.Pinned + Atomic.Read(ref _pending);
-            return Volatile.Read(ref _containerTimer) is null || Volatile.Read(ref s_reading) is not { } container
-                ? modelled
-                : Math.Max(modelled, AgainstHeap(Atomic.Read(ref _containerRest), container.Limit, VortexMemory.CollectorBytes));
-        }
-    }
+    internal long RestBytes => _heap!.Read().Rest + BesideBytes;
+
+    /// <summary>What is used beside the process's heap that counts against its limit (<see cref="AgainstHeap"/>).</summary>
+    private long BesideBytes =>
+        Volatile.Read(ref _containerTimer) is null || Volatile.Read(ref s_reading) is not { } container
+            ? 0
+            : AgainstHeap(Atomic.Read(ref _beside), container.Limit, VortexMemory.CollectorBytes);
 
     /// <summary>
-    /// The part of <paramref name="rest"/>, what a container of <paramref name="limit"/> bytes uses past what the registry
-    /// knows, that counts against the process's limit when the collector may commit <paramref name="collector"/> bytes. All
+    /// The part of <paramref name="rest"/>, what a container of <paramref name="limit"/> bytes uses past the process's
+    /// heap, that counts against the process's limit when the collector may commit <paramref name="collector"/> bytes. All
     /// of it when the heap is the container's share. Held to less, by a limit of its own or by the addresses of a 32-bit
     /// process, the heap leaves the container room, which the rest takes first: weighed whole against a heap of 2 GiB, the
     /// 2 GiB that everything in a container of 16 used left the questions none.
@@ -1211,10 +1174,10 @@ public sealed class QueryMemoryBudget
     /// </summary>
     internal string RestText()
     {
-        (long live, long uncertain, long reclaimable, long pinnedFree, long pending, long container, _, _, _) = RestParts;
+        (ProcessHeap.Parts heap, long container) = RestParts;
         return string.Create(
             System.Globalization.CultureInfo.InvariantCulture,
-            $"{RestBytes:N0}: {live:N0} live, {uncertain:N0} grown since the last full collection, {reclaimable:N0} the collector keeps committed and free, {pinnedFree:N0} free between the arrays of the pinned heap, which no collection gives back, {pending:N0} let go and not yet collected; or {container:N0} its container or its machine uses past what the library knows, other programs included, when that is more");
+            $"{RestBytes:N0}: {heap.Live:N0} live, {heap.Uncertain:N0} grown since the last full collection, {heap.PinnedFree:N0} free between the arrays of the pinned heap, which no collection gives back, {heap.Pending:N0} let go and not yet collected, and {container:N0} its container or its machine uses past the process's heap, other programs included; {heap.Reclaimable:N0} the collector keeps committed and free, which the next blocks take");
     }
 
     /// <summary>The bytes the work under the budget may hold: the host's ceiling; for the process's own, its limit as last read.</summary>
@@ -1222,8 +1185,7 @@ public sealed class QueryMemoryBudget
 
     /// <summary>
     /// Reads the process's memory again, a container's or what the machine has left outside one, and what is used past
-    /// what the registry knows: the reservations, and the memory kept (<see cref="HeldMemory"/>). On the budget's timer, and
-    /// after a collection the budget asked for.
+    /// the process's heap. On the budget's timer, and after a collection the budget asked for.
     /// </summary>
     private void ReadContainer()
     {
@@ -1234,9 +1196,21 @@ public sealed class QueryMemoryBudget
 
         if (Volatile.Read(ref s_reading) is { } now)
         {
-            Atomic.Write(ref _containerRest, Math.Max(0, now.WorkingSet - ReservedBytes - HeldMemory.TotalBytes()));
+            _heap!.Observe();
+            Atomic.Write(ref _beside, BesideHeap(now.WorkingSet, _heap.Committed, VortexMemory.ResidentBytes()));
         }
     }
+
+    /// <summary>
+    /// What is used beside the process's heap of the <paramref name="used"/> bytes its container or its machine counts: all but
+    /// the heap's <paramref name="committed"/>, of which no more are the machine's than the <paramref name="resident"/> bytes
+    /// the process holds.
+    /// </summary>
+    /// <remarks>
+    /// Taken off whole, blocks committed that no one had written to yet hid as much of what the other programs held: of 256 MiB
+    /// one took, 88 were counted.
+    /// </remarks>
+    internal static long BesideHeap(long used, long committed, long resident) => Math.Max(0, used - Math.Min(committed, resident));
 
     /// <summary>The queries that hold memory under the budget now, those of its sessions; every query of the process, for the process's own.</summary>
     internal int ActiveQueries => Volatile.Read(ref _active);
@@ -1257,9 +1231,8 @@ public sealed class QueryMemoryBudget
 
     /// <summary>
     /// Reserves <paramref name="bytes"/> under this budget and the process's; false, and nothing reserved,
-    /// when either would pass its ceiling. Short of room, the memory kept lets go of what it holds above its
-    /// floors, in the registry's order (<see cref="HeldMemory.GiveBack"/>), for the collection that follows to
-    /// take it; and the reservations nearing the ceiling have it let go of a share before they get there.
+    /// when either would pass its ceiling. What the pools keep is room for it; short of that, the caches give the pools what
+    /// they hold above their floors (<see cref="HeldMemory.GiveToPools"/>), and a collection takes what was let go.
     /// </summary>
     /// <remarks>
     /// With <paramref name="kept"/>, the bytes are those of a block the pool kept, parked or free in a slab alive
@@ -1295,18 +1268,12 @@ public sealed class QueryMemoryBudget
                 return true;
             }
 
-            long available = AvailableFor(bytes);
-            if (TryAdd(ref _reserved, bytes, available))
+            if (TryAdd(ref _reserved, bytes, AvailableFor(bytes)))
             {
-                GiveBackNear(available);
                 return true;
             }
 
-            // What the reservation lacks, no more: what the memory kept lets go reaches the heap only at the collection that
-            // follows, and the work's next rents make again what it held. An eighth of the ceiling a time, a host at its ceiling
-            // made 4,884 slabs and asked for 795 collections in 8 s; what was lacking, 1,785 and 300, and it answered 48 % more
-            // (2026-11-29, vortex-queries --micro churn, 8 workers of 384 MiB under 4 GiB, server collector).
-            LetGo(HeldMemory.GiveBack(bytes));
+            HeldMemory.GiveToPools(bytes);
             if (TryAdd(ref _reserved, bytes, Available()))
             {
                 return true;
@@ -1319,7 +1286,7 @@ public sealed class QueryMemoryBudget
 
             // No collection would help, by the state read now: one another thread observed since may have left room the
             // reads above did not see.
-            Observe();
+            _heap!.Observe();
             return TryAdd(ref _reserved, bytes, Available());
         }
 
@@ -1384,20 +1351,12 @@ public sealed class QueryMemoryBudget
         }
 
         BlockPool pool = MemoryAccount.Pool;
-        long over = soft.ReservedBytes + pool.ParkedBytes - soft.CeilingBytes - PoolSlackBytes;
+        long over = soft.ReservedBytes + pool.ParkedBytes - soft.GrantedBytes - PoolSlackBytes;
         if (over > 0)
         {
-            Process.LetGoKept(pool.GiveBack(KeptKind.Blocks, over));
+            _ = pool.GiveBack(KeptKind.Blocks, over);
         }
     }
-
-    /// <summary>
-    /// Tells the process's budget of <paramref name="bytes"/> the memory kept let go of outside its own asking: a sweep of the
-    /// registry of kept memory, the pool trimmed under a hard budget, an outsized block replaced. They were live at the last
-    /// full collection, so the rest still reads them so until it is told, and would refuse a reservation over bytes that
-    /// only a collection it then does not ask for takes back.
-    /// </summary>
-    internal void LetGoKept(long bytes) => LetGo(bytes);
 
     /// <summary>Notes a reservation refused, once: a job reads it to tell its own failure from another's.</summary>
     private void Refuse()
@@ -1424,21 +1383,6 @@ public sealed class QueryMemoryBudget
         return active <= 1
             || (ReservedBytes + bytes <= ceiling - (ceiling / 8) && !(yields && Volatile.Read(ref _waiting) > 0))
             || held + bytes <= ceiling / active;
-    }
-
-    /// <summary>
-    /// What each query holds without fail beside others: its part of the last eighth of the ceiling, the one the threshold
-    /// keeps for the queries within their share (<see cref="Fair"/>). The lanes of the others may have taken it past the
-    /// ceiling (<see cref="Force"/>); a query within its part takes it past the ceiling then, by an eighth for them all. Zero
-    /// for a query alone, whose memory no other took.
-    /// </summary>
-    internal long PartOfTheLastEighth
-    {
-        get
-        {
-            int active = Volatile.Read(ref _active);
-            return active <= 1 ? 0 : Math.Max(0, CeilingBytes) / 8 / active;
-        }
     }
 
     /// <summary>
@@ -1543,8 +1487,7 @@ public sealed class QueryMemoryBudget
 
     /// <summary>
     /// The process's own: counts <paramref name="bytes"/> of a block the pool kept, parked or free in a slab alive, without
-    /// weighing them against the rest of the process's memory. The rest holds them already: the block's account takes them
-    /// out of it once the block is its work's (<see cref="Reuse"/>), and the heap holds what it held. Refused there, a
+    /// weighing them against the rest of the process's memory: the heap holds what it held. Refused there, a
     /// block of a few kilobytes failed a compaction's writer in the middle of a chunk under a pool that kept 505 MiB,
     /// 464 of them free in its slabs (2026-11-21).
     /// </summary>
@@ -1555,7 +1498,7 @@ public sealed class QueryMemoryBudget
     /// </remarks>
     private void TakeKept(long bytes)
     {
-        Observe();
+        _heap!.Observe();
         long held = Atomic.Add(ref _reserved, bytes);
         Raise(held);
         long available = Available();
@@ -1583,7 +1526,14 @@ public sealed class QueryMemoryBudget
     {
         if (_process is null)
         {
+            // Told no over what a collection takes, the work that asks would keep to its slower way for good: what it does not
+            // reserve asks for no collection.
             long available = AvailableFor(bytes);
+            if (ReservedBytes + bytes > available)
+            {
+                available = Collect(bytes) ?? available;
+            }
+
             return ReservedBytes + bytes <= available && Fair(bytes, held, available, yields);
         }
 
@@ -1620,7 +1570,7 @@ public sealed class QueryMemoryBudget
     }
 
     /// <summary>The bytes from which rows, or chunks, that wait to be written are worth writing early (<see cref="Lacks"/>).</summary>
-    internal long WorthWriting => Math.Min(1L << 20, CeilingBytes / 16);
+    internal long WorthWriting => Math.Min(1L << 20, GrantedBytes / 16);
 
     /// <summary>
     /// Whether what holds <paramref name="bytes"/> of rows had better write them than gather more: they are worth it, and the
@@ -1733,183 +1683,135 @@ public sealed class QueryMemoryBudget
         }
     }
 
+    /// <summary>The work holds <paramref name="delta"/> bytes more, or less: no longer the rest of the process's, or the rest's or the pools' again.</summary>
+    internal void Measure(long delta) => Root._heap!.Measure(delta);
+
     /// <summary>
-    /// The queries' tables hold <paramref name="delta"/> bytes more, or less: what they let go stays in
-    /// the heap, the rest of the process's memory, until a collection takes it.
+    /// Whether the process has room for a new slab of <paramref name="span"/> bytes, of which <paramref name="piece"/> are
+    /// reserved, beside all it reserved and what the slabs hold free. Asked under the gate that makes slabs one at a time,
+    /// before the slab is made.
     /// </summary>
-    internal void Measure(long delta)
+    internal static bool SlabRoom(long span, long piece)
     {
-        QueryMemoryBudget process = Root;
-        process.NoteCollection();
-        long measured = Atomic.Add(ref process._measured, delta);
-        if (delta < 0)
-        {
-            Atomic.Add(ref process._pending, -delta);
-            process.Lower(measured);
-        }
+        QueryMemoryBudget process = Process;
+        process._heap!.Observe();
+        return process.ReservedBytes + process.RestBytes + Slabs.FreeBytes + span - piece <= process.Ceiling;
     }
 
     /// <summary>
-    /// The process's own, before its measure moves: when a collection ran since the measure last moved, what the work
-    /// measures now is what it measured when the collector ran, and is noted with the count of collections
-    /// (<see cref="Observe"/> takes it off the heap that collection read). One read of the collections' count a move; the
-    /// note is written once a collection, by the first move after it.
+    /// Has the pools let go of what they keep before <paramref name="bytes"/> are allocated that no block kept serves, when the
+    /// heap would hold more than the process's limit with them: the blocks kept are the work's room, and give way to the ones
+    /// it takes. Then a collection takes what was let go, once it is worth one.
     /// </summary>
     /// <remarks>
-    /// To within one move: a lane the collector stopped between this reading of the count and its move adds, once it runs
-    /// again, bytes the note that another lane then writes counts as measured at the collection.
+    /// What the collector keeps committed and free serves the next blocks, but not all of them: its regions come in kinds, by
+    /// the size of what they hold. Under a limit of 1 GiB it held 690 to 753 MiB committed of the 768 it may, 460 to 560 of
+    /// them in use, and refused a block it had the bytes for. So before what it holds may come within a sixteenth of its own
+    /// limit, which the process's small objects live on, one collection compacts, for it to hand back what it keeps free.
     /// </remarks>
-    private void NoteCollection()
+    /// <param name="bytes">The bytes about to be allocated, which the other threads see from here to the <see cref="Way"/>'s end.</param>
+    internal static Way MakeWay(long bytes)
     {
-        int collections = GC.CollectionCount(0);
-        if (collections == Volatile.Read(ref _notedCollections))
+        Way way = new Way(bytes);
+        QueryMemoryBudget process = Process;
+        process._heap!.Observe();
+        if (process.PassesLimit())
         {
-            return;
+            process.LetPoolsGo();
         }
 
-        lock (_noteGate)
+        if (process.NearsHeapLimit())
         {
-            if (collections > _notedCollections)
+            process.LeaveHeapLimit();
+        }
+
+        return way;
+    }
+
+    /// <summary>The bytes of a block that others give way to, announced until it is allocated, or not after all.</summary>
+    internal readonly struct Way : IDisposable
+    {
+        private readonly long _bytes;
+
+        internal Way(long bytes)
+        {
+            _bytes = bytes;
+            ProcessHeap.Announce(bytes);
+        }
+
+        public void Dispose() => ProcessHeap.Announce(-_bytes);
+    }
+
+    /// <summary>Whether the heap passes the process's limit with the blocks about to be allocated.</summary>
+    private bool PassesLimit() => _heap!.InUse + ProcessHeap.Coming > Ceiling;
+
+    /// <summary>
+    /// Whether the blocks about to be allocated may bring what the collector holds committed within a sixteenth of its limit,
+    /// where a collection may take it back from.
+    /// </summary>
+    private bool NearsHeapLimit()
+    {
+        long limit = VortexMemory.CollectorBytes;
+        return _heap!.MostCommitted > limit - (limit / 16) && _heap.Spared + _heap.AllocatedSince >= limit / 16;
+    }
+
+    /// <summary>
+    /// The collections that leave the collector room under its limit. One of the youngest objects first, once the process has
+    /// allocated a sixteenth of the limit since the last: it takes most of them, and tells what is committed. Then one that
+    /// compacts, for the collector to hand back what it keeps free, when that is as much.
+    /// </summary>
+    private void LeaveHeapLimit()
+    {
+        long worth = VortexMemory.CollectorBytes / 16;
+        lock (_collecting)
+        {
+            _heap!.Observe();
+            if (NearsHeapLimit() && _heap.AllocatedSince >= worth)
             {
-                _measuredAtCollection = Atomic.Read(ref _measured);
-                Volatile.Write(ref _notedCollections, collections);
+                Atomic.Increment(ref s_collectionsAsked);
+                GC.Collect(0, GCCollectionMode.Forced, blocking: true);
+                _heap.Observe();
+            }
+
+            if (NearsHeapLimit() && _heap.Spared >= worth)
+            {
+                Atomic.Increment(ref s_collectionsAsked);
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                _heap.Observe();
             }
         }
     }
 
-    /// <summary>The bytes measured fell to <paramref name="measured"/>: the fewest since the rest was last read, when they are.</summary>
-    private void Lower(long measured)
+    private void LetPoolsGo()
     {
-        long low = Atomic.Read(ref _measuredLow);
-        while (measured < low)
+        _heap!.HoldToHeap();
+        long worth = Ceiling / 16;
+        long over = _heap.InUse + ProcessHeap.Coming - Ceiling - _heap.Read().Pending;
+        if (over > 0)
         {
-            long seen = Atomic.CompareExchange(ref _measuredLow, measured, low);
-            if (seen == low)
+            _ = HeldMemory.GiveBack(Math.Max(over, worth), KeptKind.Blocks);
+        }
+
+        if (!WorthCollecting())
+        {
+            return;
+        }
+
+        // Behind the one under way, which may leave the room: gone on meanwhile, the threads that did not wait were refused by
+        // a heap at its limit.
+        lock (_collecting)
+        {
+            _heap.Observe();
+            if (WorthCollecting())
             {
-                return;
+                Atomic.Increment(ref s_collectionsAsked);
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: false);
+                _heap.Observe();
             }
-
-            low = seen;
-        }
-    }
-
-    /// <summary>Arrays of <paramref name="bytes"/> the queries' tables replaced with larger ones: in the heap until a collection takes them.</summary>
-    internal void Discard(long bytes) => Atomic.Add(ref Root._pending, bytes);
-
-    /// <summary>
-    /// Blocks of <paramref name="bytes"/> the work under the budget gave back: no longer measured, and not let go either. The
-    /// pool keeps them for the next rent, and what the pool keeps is part of the rest of the process, which the next
-    /// observation reads in the heap; a block the pool lets go reaches the collector apart (<see cref="BlockFreed"/>).
-    /// Counted as let go, each block a job rents and gives back again counted once more: 3.8 GB of rest were reckoned for a
-    /// process of 1.4 GB, after a compaction under a limit of 4 GiB, and the next job was refused a block.
-    /// </summary>
-    internal void Returned(long bytes)
-    {
-        QueryMemoryBudget process = Root;
-        process.NoteCollection();
-        process.Lower(Atomic.Add(ref process._measured, -bytes));
-    }
-
-    /// <summary>The array of a block of <paramref name="bytes"/> let go to the collector: in the heap until a collection takes it.</summary>
-    internal static void BlockFreed(long bytes) => Atomic.Add(ref Process._pending, bytes);
-
-    /// <summary>
-    /// Whether the process has room for a new slab's <paramref name="free"/> bytes past the piece its rent reserved: the
-    /// bound a reservation forced past the ceiling has (<see cref="Force"/>). Asked under the gate that makes slabs one at a
-    /// time, before the slab is made.
-    /// </summary>
-    internal static bool SlabRoom(long free)
-    {
-        QueryMemoryBudget process = Process;
-        process.Observe();
-        return process.ReservedBytes + process.RestBytes + free <= process.Ceiling;
-    }
-
-    /// <summary>
-    /// A slab made for a rent, <paramref name="free"/> of its bytes past the rented piece: in the heap from now on and measured
-    /// by no work, the rest's as the blocks the pool keeps are, which the pieces cut from it later take back. Unknown until the
-    /// next full collection, the room of the slabs made since was taken back from a rest that never held it: a writer under a
-    /// limit of 1 GiB was granted a block of 64 MiB, the rest read at 52 MiB in a heap holding 161 past the work (2026-11-16).
-    /// </summary>
-    internal static void SlabMade(long free)
-    {
-        QueryMemoryBudget process = Process;
-        process.Observe();
-        process.Reuse(-free);
-    }
-
-    /// <summary>
-    /// A slab of <paramref name="bytes"/> let go with its last piece, a rented one given back: its free bytes,
-    /// <paramref name="free"/>, the rest of the process's until now, and all of it in the heap until a collection takes it.
-    /// </summary>
-    internal static void SlabFreed(long free, long bytes)
-    {
-        QueryMemoryBudget process = Process;
-        process.LetGo(free);
-        Atomic.Add(ref process._pending, bytes - free);
-    }
-
-    /// <summary>
-    /// Once the reservations come within <see cref="KeptMarginShare"/> of what the limit leaves, has the memory kept let go
-    /// of that share above its floors, before a reservation finds no room: once a collection at most, which the rest read
-    /// after the next sees.
-    /// </summary>
-    private void GiveBackNear(long available)
-    {
-        long margin = Ceiling / KeptMarginShare;
-        if (ReservedBytes <= available - margin)
-        {
-            return;
         }
 
-        int collections = GC.CollectionCount(GC.MaxGeneration);
-        if (Volatile.Read(ref _keptGivenAt) == collections || Interlocked.Exchange(ref _keptGivenAt, collections) == collections)
-        {
-            return;
-        }
-
-        LetGo(HeldMemory.GiveBack(margin));
+        bool WorthCollecting() => PassesLimit() && _heap!.Read().Pending >= worth;
     }
-
-    /// <summary>
-    /// The memory kept let go of <paramref name="bytes"/>: no longer live, which the last full collection read it as, and
-    /// in the heap until a collection takes it, as what the queries let go is.
-    /// </summary>
-    private void LetGo(long bytes)
-    {
-        if (bytes <= 0)
-        {
-            return;
-        }
-
-        // A full collection done and not read yet drops what was let go before it: read now, it keeps these bytes.
-        Observe();
-
-        // Out of what the rest read in the heap, as it lived at the last full collection and as it grew since: taken from the
-        // first alone, the bytes the uncertain part held stayed counted there as well as let go, and the budget read 1.2 GB
-        // let go beside 726 MB uncertain in a heap of 1.5 GiB, and refused a job everything (2026-11-16).
-        lock (_restGate)
-        {
-            Rest rest = Volatile.Read(ref _rest);
-            long fromLive = Math.Min(bytes, rest.Live);
-            long fromUncertain = Math.Min(bytes - fromLive, rest.Uncertain);
-            Volatile.Write(ref _rest, rest with { Live = rest.Live - fromLive, Uncertain = rest.Uncertain - fromUncertain });
-            Atomic.Add(ref _pending, bytes);
-        }
-    }
-
-    /// <summary>
-    /// The process's own: work that measures its blocks took <paramref name="bytes"/> back from what the pool kept, or gave
-    /// them back to it when negative. Until the next full collection reads them where they are, the rest no longer counts
-    /// them: they are the work's now.
-    /// </summary>
-    internal void Reuse(long bytes) => Atomic.Add(ref _reused, bytes);
-
-    /// <summary>
-    /// What the heap held past the measured work at the last full collection, less what the work took back from the pool
-    /// since, and more what it gave back for the pool to keep.
-    /// </summary>
-    private long LiveOf(Rest rest) => Math.Max(0, rest.Live - Atomic.Read(ref _reused));
 
     /// <summary>
     /// What the process's limit leaves the queries past the rest of its memory: the library's blocks are
@@ -1917,185 +1819,48 @@ public sealed class QueryMemoryBudget
     /// </summary>
     private long Available() => Math.Max(0, Ceiling - RestBytes);
 
-    /// <summary>
-    /// The rest of the process, read again after each full collection, in two parts. What its heap
-    /// held past the queries' tables: the host's memory, the runtime's, the scans' buffers, what a
-    /// caller still holds of a result. What the collector kept committed past its heap: the regions
-    /// it freed and keeps for what comes next, which a collection that gives them back returns
-    /// (300 MiB of them after eight queries at once under 512 MiB, 85 MiB live). What the queries let go before the collection, it took; what they let go since counts
-    /// with the rest until the next. What the slabs hold free between their pieces counts with it too: it is room for the
-    /// pool's next blocks only, never for the arrays a query's tables grow, and counted as room, eight queries under a heap
-    /// held to 512 MiB ran it out of memory (2026-11-16).
-    /// </summary>
-    /// <remarks>
-    /// Between two collections, a counter read; once a collection, the collector's state, read from
-    /// the full collection itself: one of the youngest generations after it would count the large
-    /// arrays let go since as live. What the heap holds at a collection of the youngest generations,
-    /// past the queries' tables and what they let go, is the uncertain part: the host's growth since
-    /// the last full collection, and the garbage the oldest generation keeps, which only a full one
-    /// tells apart. Before the first full collection, it is all the process knows. It counts with the
-    /// rest, and as what a collection may give back (<see cref="Collect"/>).
-    /// </remarks>
-    /// <param name="ended">
-    /// Whether a background collection ended that a reading made while it ran could not tell, and that no count tells: read
-    /// then whatever the counts say.
-    /// </param>
-    private void Observe(bool ended = false)
-    {
-        Rest seen = Volatile.Read(ref _rest);
-        if (!ended && GC.CollectionCount(2) == seen.Collections && GC.CollectionCount(0) == seen.Ephemeral)
-        {
-            return;
-        }
-
-        lock (_restGate)
-        {
-            Rest rest = Volatile.Read(ref _rest);
-            int full = GC.CollectionCount(2);
-            int any = GC.CollectionCount(0);
-            if (!ended && full == rest.Collections && any == rest.Ephemeral)
-            {
-                return;
-            }
-
-            // The fewest bytes measured since the rest was last read, before which no collection it reads now ran: what a
-            // reading takes off the heap when it cannot tell what was measured when the collector ran. The window starts
-            // again from what is measured now.
-            long measured = Atomic.Read(ref _measured);
-            long low = Math.Min(Atomic.Exchange(ref _measuredLow, measured), measured);
-            Lower(Atomic.Read(ref _measured));
-
-            // What was measured when the collector ran, when one collection ran since the rest was last read: the measure
-            // the first move after it noted (NoteCollection), or the measure now when nothing moved since. And never more
-            // than the measure now: a block given back since the collection is the pool's again, and the rest's. The
-            // blocks a job gave back and took again before the collection are the work's, and no longer read as the rest's.
-            long at = low;
-            if (any - rest.Ephemeral == 1)
-            {
-                lock (_noteGate)
-                {
-                    if (any > _notedCollections)
-                    {
-                        _measuredAtCollection = measured;
-                        Volatile.Write(ref _notedCollections, any);
-                    }
-
-                    if (any == _notedCollections)
-                    {
-                        at = Math.Min(_measuredAtCollection, measured);
-                    }
-                }
-            }
-
-            // A full collection is read once it is done. A background one is counted from its start, and the collector tells
-            // the one before's memory until it ends: read as the new one's, the let go and the reuse since were dropped, the
-            // room of four slabs made since among them, and the collection, marked read, was never read once done. A writer
-            // under a limit of 1 GiB was granted a block of 64 MiB in a heap that held 108 MiB more than the rest said
-            // (2026-11-16).
-            GCMemoryInfo blocking = GC.GetGCMemoryInfo(GCKind.FullBlocking);
-            GCMemoryInfo background = GC.GetGCMemoryInfo(GCKind.Background);
-            GCMemoryInfo info = background.Index > blocking.Index ? background : blocking;
-            if (info.Index > rest.FullIndex)
-            {
-                Atomic.Exchange(ref _pending, 0);
-                Atomic.Exchange(ref _reused, 0);
-                // A blocking collection's numbers are those of the moment it ran, the one the measure was noted at. A
-                // background one's are its end's, which no count tells: the fewest measured since the reading before.
-                // The free space between the pinned heap's arrays is committed, and the heap's limit counts it, but no
-                // collection gives it back: the pinned heap is never compacted. Counted with the rest, it no longer asks for
-                // a collection (Collect): a host that kept 2.5 GB of it had the budget ask for a full collection, blocking
-                // and compacting, each time a reservation found no room, and each gave back nothing (2026-11-24).
-                long inUse = info.HeapSizeBytes - info.FragmentedBytes;
-                long taken = full != rest.Collections && !info.Concurrent ? at : low;
-                long pinnedFree = PinnedFree(info);
-                rest = new Rest(full, any, info.Index, info.Index, Math.Max(0, inUse - taken), 0, Math.Max(0, info.TotalCommittedBytes - inUse - pinnedFree), pinnedFree);
-            }
-
-            // What the queries let go is in the heap or already taken: never more than the heap holds past what lived at the
-            // last full collection and what the tables hold. Bytes given back that the heap never held, a lane's working
-            // memory admitted and its reads ahead, counted all the same, and 15.7 GB of them piled up between two full
-            // collections at 16 clients under a gen0 budget of 128 MiB, for a heap of 1.3 GB: the queries were left nothing,
-            // and a query was refused the 64 KiB of a lane (2026-11-08). A collection read before is not read again.
-            GCMemoryInfo ephemeral = GC.GetGCMemoryInfo(GCKind.Ephemeral);
-            if (ephemeral.Index > rest.Read)
-            {
-                long inHeap = ephemeral.HeapSizeBytes - ephemeral.FragmentedBytes - at;
-                long live = LiveOf(rest);
-                rest = rest with { Read = ephemeral.Index, Uncertain = Math.Max(0, inHeap - BoundPending(inHeap - live) - live) };
-            }
-
-            Volatile.Write(ref _rest, rest with { Collections = full, Ephemeral = any });
-        }
-    }
 
     /// <summary>
     /// What the limit leaves the queries, read for <paramref name="bytes"/> more. Short of room for them, what was let go is
-    /// first held to what the heap can hold of it now, past the measured work and the rest.
+    /// first held to what the heap can hold of it now (<see cref="ProcessHeap.HoldToHeap"/>).
     /// </summary>
-    /// <remarks>
-    /// Between two collections, and for as long as a background one runs, whose memory the collector tells once it ends, what
-    /// is let go adds up with nothing to bound it: 128 GiB of it under a heap of 430 MB left the queries nothing (2026-12-27).
-    /// Read when room lacks alone: the collector adds its heaps up to tell it.
-    /// </remarks>
     private long AvailableFor(long bytes)
     {
-        Observe();
+        _heap!.Observe();
         long available = Available();
-        if (ReservedBytes + bytes <= available || Atomic.Read(ref _pending) <= 0)
+        if (ReservedBytes + bytes <= available)
         {
             return available;
         }
 
-        lock (_restGate)
-        {
-            // The fewer measured of before and after the heap is read: what moved meanwhile is let go, and still in the heap.
-            long measured = Atomic.Read(ref _measured);
-            long inHeap = GC.GetTotalMemory(forceFullCollection: false);
-            measured = Math.Min(measured, Atomic.Read(ref _measured));
-            Rest rest = Volatile.Read(ref _rest);
-            BoundPending(inHeap - measured - LiveOf(rest) - rest.Uncertain);
-        }
-
+        _heap.HoldToHeap();
         return Available();
     }
 
-    /// <summary>What the queries let go and no collection took yet, no more of it than <paramref name="most"/> from now on.</summary>
-    private long BoundPending(long most)
-    {
-        most = Math.Max(0, most);
-        long pending = Atomic.Read(ref _pending);
-        if (pending <= most)
-        {
-            return pending;
-        }
-
-        Atomic.Add(ref _pending, most - pending);
-        return most;
-    }
-
     /// <summary>
-    /// The collection that gives back what the collector keeps committed past its heap and takes what
-    /// the queries let go, when that is what stands between the reservations and <paramref name="bytes"/>
-    /// more, and is worth a sixteenth of the ceiling at least: the ceiling to reserve against after it,
-    /// or null when no collection would help. The free space between the pinned heap's arrays is no part of
-    /// it, which no collection gives back. Each such collection gives back that much, which the
-    /// queries must let go again before the next: a refusal fails a whole query, a collection does not.
-    /// One whose collector kept what it held is not asked for again before the collector runs a full
-    /// collection of its own. A thread that finds one under way waits for it, which every thread that
-    /// allocates does anyway, and reserves against what it left.
+    /// The collection that takes what the queries let go, when that is what stands between the reservations and
+    /// <paramref name="bytes"/> more, and is worth a sixteenth of the ceiling at least: the ceiling to reserve against after
+    /// it, or null when no collection would help. What the collector keeps committed and free after it is no part of that:
+    /// the next blocks take it. Nor is the free space between the pinned heap's arrays, which no collection gives back. Each
+    /// such collection takes that much, which the queries must let go again before the next. One that took less is not asked
+    /// for again before the collector runs a full collection of its own. A thread that finds one under way waits for it,
+    /// which every thread that allocates does anyway, and reserves against what it left.
     /// </summary>
+    /// <remarks>
+    /// It does not compact: compacting, for the collector to hand back what it keeps free, one took 30 ms where one that
+    /// only frees takes 3, and thirty-two questions at once under 1 GiB asked for seven a second.
+    /// </remarks>
     private long? Collect(long bytes)
     {
-        // A collection whose collector kept what it held is not asked for again, unless a sixteenth of the ceiling was let go
-        // since, which it takes whatever it keeps: told futile on what the collector kept committed alone, 100 MB, the next
-        // never came, while 1.1 GB of slabs let go waited for it, and a job was refused everything (2026-11-16).
-        Rest rest = Volatile.Read(ref _rest);
-        long pending = Atomic.Read(ref _pending);
-        long reclaimable = rest.Reclaimable + rest.Uncertain + pending;
-        long ceiling = Ceiling;
-        long live = LiveOf(rest);
-        bool futile = GC.CollectionCount(2) == Volatile.Read(ref _futile) && pending < ceiling / 16;
-        if (reclaimable < Math.Max(bytes, ceiling / 16) || ReservedBytes + bytes > ceiling - live || futile)
+        ProcessHeap.Parts heap = _heap!.Read();
+        long worth = Ceiling / 16;
+        long garbage = heap.Uncertain + heap.Pending + heap.Grown;
+
+        // One that took too little is asked for again all the same once a sixteenth of the ceiling was let go since, which it
+        // takes: told futile on what it left, the next never came, while 1.1 GB of slabs let go waited for it, and a job was
+        // refused everything (2026-11-16).
+        bool futile = GC.CollectionCount(2) == Volatile.Read(ref _futile) && heap.Pending < worth;
+        if (garbage < Math.Max(bytes, worth) || ReservedBytes + bytes > Available() + garbage || futile)
         {
             return null;
         }
@@ -2108,25 +1873,20 @@ public sealed class QueryMemoryBudget
             // ended, and let go at once.
             _collecting.Enter();
             _collecting.Exit();
-            Observe();
+            _heap.Observe();
             return Available();
         }
 
         try
         {
             Atomic.Increment(ref s_collectionsAsked);
-            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-            Observe();
-            if (Volatile.Read(ref _rest).Reclaimable >= ceiling / 16)
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: false);
+            _heap.Observe();
+            ProcessHeap.Parts left = _heap.Read();
+            if (garbage - left.Uncertain - left.Pending - left.Grown < worth)
             {
                 Atomic.Increment(ref s_collectionsFutile);
                 Volatile.Write(ref _futile, GC.CollectionCount(2));
-            }
-
-            // What the collection gave back, as the container counts it: read now rather than at the timer's next turn.
-            if (Volatile.Read(ref _containerTimer) is not null)
-            {
-                ReadContainer();
             }
         }
         finally
@@ -2137,61 +1897,27 @@ public sealed class QueryMemoryBudget
         return Available();
     }
 
-    // The full collection after which the process held resident what it does (CollectResident).
-    private int _residentAt = -1;
-
     /// <summary>
-    /// The process's own, for the first of a line when nothing else goes on: what the process holds resident past what the
-    /// registry knows read again, and, when it still leaves the work less than the heap's own numbers do, the collection
-    /// that hands back what the collector keeps free. False when neither is in the way, or none ran since the last one asked
-    /// so: nothing would change.
+    /// The process's own, for the first of a line when nothing else goes on: what its container uses past its heap read
+    /// again, a second at most after the last reading. Whether that leaves the work more.
     /// </summary>
-    /// <remarks>
-    /// Read once a second, after a burst it held for the rest of the process 580 MiB the collector had free: under a limit
-    /// of 1 GiB the budget left its questions nothing, all of them waiting, and the first of them failed on 128 KiB.
-    /// </remarks>
-    private bool CollectResident()
+    private bool ReadAgain()
     {
-        if (Volatile.Read(ref _containerTimer) is null || !ResidentBinds())
+        if (Volatile.Read(ref _containerTimer) is null)
         {
             return false;
         }
 
+        long before = Atomic.Read(ref _beside);
         ReadContainer();
-        if (!ResidentBinds())
-        {
-            return true;
-        }
-
-        if (GC.CollectionCount(2) == Volatile.Read(ref _residentAt))
-        {
-            return false;
-        }
-
-        CollectUnlessUnderWay(GCCollectionMode.Aggressive, blocking: true);
-        ReadContainer();
-        Volatile.Write(ref _residentAt, GC.CollectionCount(2));
-        return true;
-    }
-
-    /// <summary>Whether what the process holds resident leaves its work less than what its heap was read to hold.</summary>
-    private bool ResidentBinds()
-    {
-        Rest rest = Volatile.Read(ref _rest);
-        return RestBytes > LiveOf(rest) + rest.Uncertain + rest.Reclaimable + rest.Pinned + Atomic.Read(ref _pending);
+        return Atomic.Read(ref _beside) < before;
     }
 
     /// <summary>
-    /// The process's own: what lives in the heap now as far as it knows, what the queries and the memory kept let go since the
-    /// last full collection left out, and what the collector holds committed past that, but for the holes of the pinned heap.
+    /// The process's own: what lives in the heap now as far as it knows, and what the collector holds committed past that, but
+    /// for the holes of the pinned heap (<see cref="ProcessHeap.Now"/>).
     /// </summary>
-    internal (long Live, long Spare) HeapNow()
-    {
-        Observe(ended: GC.GetGCMemoryInfo(GCKind.Background).Index > Volatile.Read(ref _rest).FullIndex);
-        GCMemoryInfo info = GC.GetGCMemoryInfo();
-        long live = Math.Max(0, GC.GetTotalMemory(forceFullCollection: false) - Atomic.Read(ref _pending));
-        return (live, Math.Max(0, info.TotalCommittedBytes - live - PinnedFree(info)));
-    }
+    internal (long Live, long Spare) HeapNow() => _heap!.Now();
 
     /// <summary>
     /// The full collection that hands back what the heap of a process at rest holds for nothing (<see cref="HeapAtRest"/>);
@@ -2211,13 +1937,13 @@ public sealed class QueryMemoryBudget
     /// </summary>
     internal void MakeRoom()
     {
-        LetGo(HeldMemory.GiveBack(long.MaxValue));
+        _ = HeldMemory.GiveBack(long.MaxValue);
         lock (_collecting)
         {
             Atomic.Increment(ref s_collectionsAsked);
             GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
             GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-            Observe();
+            _heap!.Observe();
         }
     }
 
@@ -2232,7 +1958,7 @@ public sealed class QueryMemoryBudget
         {
             Atomic.Increment(ref s_collectionsAsked);
             GC.Collect(GC.MaxGeneration, mode, blocking, compacting: blocking);
-            Observe();
+            _heap!.Observe();
         }
         finally
         {
@@ -2297,23 +2023,5 @@ public sealed class QueryMemoryBudget
         }
 
         return Math.Max(limit, 64L << 20);
-    }
-
-    /// <summary>
-    /// The rest of the process as read after a full collection: the counts of full collections and of collections of any
-    /// generation when it was last read; the index of the full collection it was read from, and of the last collection
-    /// of any kind; what its heap held past the queries' tables, and what a collection of the youngest generations since
-    /// saw held past that; what the collector kept committed past its heap.
-    /// </summary>
-    private sealed record Rest(int Collections, int Ephemeral, long FullIndex, long Read, long Live, long Uncertain, long Reclaimable, long Pinned);
-
-    /// <summary>The generation of the pinned heap in <see cref="GCMemoryInfo.GenerationInfo"/>: the three generations, then the large objects' heap, then it.</summary>
-    private const int PinnedGeneration = 4;
-
-    /// <summary>The bytes the pinned heap held free between its arrays when <paramref name="info"/>'s collection ended.</summary>
-    internal static long PinnedFree(GCMemoryInfo info)
-    {
-        ReadOnlySpan<GCGenerationInfo> generations = info.GenerationInfo;
-        return generations.Length > PinnedGeneration ? Math.Max(0, generations[PinnedGeneration].FragmentationAfterBytes) : 0;
     }
 }

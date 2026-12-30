@@ -249,14 +249,17 @@ public sealed partial class Scan<TRecord>
         return this;
     }
 
-    /// <summary>Delivers the rows in the ascending order of <paramref name="key"/>, from its key source: a column the statistics say is sorted, or a sorted-runs index.</summary>
+    /// <summary>
+    /// Delivers the rows in the ascending order of <paramref name="key"/>, from its key source: a column the statistics say is
+    /// sorted, or a sorted-runs index. A window of them, a <c>Select</c> and its <c>Take</c>, needs none.
+    /// </summary>
     /// <typeparam name="TKey">The key column's type.</typeparam>
     /// <param name="key">The key column.</param>
     /// <returns>This scan.</returns>
     /// <remarks>A null key comes last; <c>orderby r.Key</c> in a query is this.</remarks>
     public Scan<TRecord> OrderBy<TKey>(Func<Probe<TRecord>, Sym<TKey>> key) => Ordered(key, descending: false);
 
-    /// <summary>Delivers the rows in the descending order of <paramref name="key"/>, from its key source.</summary>
+    /// <summary>Delivers the rows in the descending order of <paramref name="key"/>, from its key source; a window of them needs none (<see cref="OrderBy{TKey}"/>).</summary>
     /// <typeparam name="TKey">The key column's type.</typeparam>
     /// <param name="key">The key column.</param>
     /// <returns>This scan.</returns>

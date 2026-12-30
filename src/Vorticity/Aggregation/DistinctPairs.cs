@@ -901,7 +901,7 @@ internal sealed class DistinctPairs<TValue>
     /// in one part, which owns the group (<see cref="PairedParts.CutAsync"/>).
     /// </summary>
     /// <returns>Where each part's pairs start once placed, then the end.</returns>
-    internal int[] PartsOf(ReadOnlySpan<int> map, int shift, int parts, bool byGroup, int[] partOf)
+    internal int[] PartsOf(ReadOnlySpan<int> map, int shift, int parts, bool byGroup, Span<int> partOf)
     {
         int[] starts = new int[parts + 1];
         Block<Pair> pairs = _pairs;

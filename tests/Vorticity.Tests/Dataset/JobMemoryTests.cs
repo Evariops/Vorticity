@@ -247,7 +247,7 @@ public sealed partial class JobMemoryTests
 
         // A budget whose inputs' part, three fifths, holds two appends open and not three.
         long budget = (window * 21) / 5;
-        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = new QueryMemoryBudget(budget));
+        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = new QueryMemoryBudget(budget, QueryMemoryBudget.Process));
         await using VortexDataset dataset = await VortexDataset.OpenAsync(store, options with { Session = session }, Ct);
         IReadOnlyList<CompactionResult> results = await dataset.ConsolidateAsync(Ct);
 

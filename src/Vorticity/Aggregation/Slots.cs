@@ -707,10 +707,11 @@ internal static class PairedParts
     /// </summary>
     /// <returns>
     /// Each lane's pairs' numbers part after part and where each part starts, whether they are cut by group, and the bytes
-    /// held in <paramref name="memory"/> for them, which the caller lets go once the parts are counted.
+    /// held in <paramref name="memory"/> for them, which the caller lets go once the parts are counted, the blocks given back
+    /// (<see cref="Return"/>).
     /// </returns>
-    internal static async Task<((int[] Placed, int[] Starts)[] Cuts, bool ByGroup, long Held)> CutAsync(
-        int[] pairs, Func<int, bool, int[], int[]> partsOf, int groups, int parts, Execution.Spread degree, QueryMemory? memory,
+    internal static async Task<((Block<int> Placed, int[] Starts)[] Cuts, bool ByGroup, long Held)> CutAsync(
+        int[] pairs, Func<int, bool, Block<int>, int[]> partsOf, int groups, int parts, Execution.Spread degree, QueryMemory? memory,
         CancellationToken cancellationToken)
     {
         int lanes = pairs.Length;
@@ -727,10 +728,10 @@ internal static class PairedParts
         try
         {
             bool byGroup = groups >= parts * GroupsPerPart;
-            int[][] partOf = new int[lanes][];
+            Block<int>[] partOf = new Block<int>[lanes];
             int[][] starts = new int[lanes][];
             await SideBySide.RunAsync(
-                lanes, p => starts[p] = partsOf(p, byGroup, partOf[p] = GC.AllocateUninitializedArray<int>(pairs[p])), degree, cancellationToken)
+                lanes, p => starts[p] = partsOf(p, byGroup, partOf[p] = Blocks.Rent<int>(pairs[p])), degree, cancellationToken)
                 .ConfigureAwait(false);
             if (byGroup && Lopsided(starts, parts))
             {
@@ -738,8 +739,9 @@ internal static class PairedParts
                 await SideBySide.RunAsync(lanes, p => starts[p] = partsOf(p, false, partOf[p]), degree, cancellationToken).ConfigureAwait(false);
             }
 
-            (int[] Placed, int[] Starts)[] cuts = new (int[], int[])[lanes];
+            (Block<int> Placed, int[] Starts)[] cuts = new (Block<int>, int[])[lanes];
             await SideBySide.RunAsync(lanes, p => cuts[p] = (Place(partOf[p], starts[p]), starts[p]), degree, cancellationToken).ConfigureAwait(false);
+            Array.ForEach(partOf, Blocks.Return);
             return (cuts, byGroup, memory is null ? 0 : held);
         }
         catch
@@ -817,9 +819,9 @@ internal static class PairedParts
 
         await SideBySide.RunAsync(all.Length, p => all[p].Unpack(numbers?[p]), degree, cancellationToken).ConfigureAwait(false);
         int shift = 64 - BitOperations.Log2((uint)parts);
-        ((int[] Placed, int[] Starts)[] cuts, bool byGroup, long cut) = await CutAsync(
+        ((Block<int> Placed, int[] Starts)[] cuts, bool byGroup, long cut) = await CutAsync(
             Array.ConvertAll(all, static lane => (int)lane.Count),
-            (p, group, partOf) => all[p].PartsOf(maps[p], shift, parts, group, partOf),
+            (p, group, partOf) => all[p].PartsOf(maps[p], shift, parts, group, partOf.AsSpan()),
             groups,
             parts,
             degree,
@@ -844,7 +846,7 @@ internal static class PairedParts
                     {
                         for (int p = 0; p < all.Length; p++)
                         {
-                            (int[] placed, int[] starts) = cuts[p];
+                            (Block<int> placed, int[] starts) = cuts[p];
                             int[] map = maps[p];
                             DistinctPairs<TValue> lane = all[p];
                             for (int i = starts[part]; i < starts[part + 1]; i++)
@@ -880,6 +882,7 @@ internal static class PairedParts
                 tables.Return(count);
             }
 
+            Return(cuts);
             memory?.LetGo(cut);
         }
     }
@@ -1012,6 +1015,9 @@ internal static class PairedParts
         }
     }
 
+    /// <summary>Gives back the blocks <see cref="CutAsync"/> made, once read.</summary>
+    internal static void Return((Block<int> Placed, int[] Starts)[] cuts) => Array.ForEach(cuts, static cut => Blocks.Return(cut.Placed));
+
     /// <summary>
     /// Whether every lane's pairs, as <paramref name="starts"/> place them in <paramref name="parts"/> parts, leave one part
     /// more than twice the average part's: cut by group, a group that holds a large share of the pairs puts them all in
@@ -1038,10 +1044,10 @@ internal static class PairedParts
     }
 
     /// <summary>The pairs' numbers, part after part, as <paramref name="partOf"/> and <paramref name="starts"/> place them.</summary>
-    private static int[] Place(int[] partOf, int[] starts)
+    private static Block<int> Place(Block<int> partOf, int[] starts)
     {
         int[] next = starts[..^1];
-        int[] placed = GC.AllocateUninitializedArray<int>(partOf.Length);
+        Block<int> placed = Blocks.Rent<int>(partOf.Length);
         for (int number = 0; number < partOf.Length; number++)
         {
             placed[next[partOf[number]]++] = number;

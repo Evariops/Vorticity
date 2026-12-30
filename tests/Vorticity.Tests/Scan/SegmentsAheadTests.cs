@@ -350,21 +350,51 @@ public sealed partial class SegmentsAheadTests
     /// <summary>A store whose reads fail, some of them, once told so.</summary>
     private sealed class FailingStore(IObjectStore inner) : ForwardingStore(inner)
     {
+        private readonly Lock _gate = new Lock();
+        private readonly List<(long Start, long End)> _refused = [];
         private int _after = int.MaxValue;
         private int _failures;
 
-        /// <summary>Has the reads past the next <paramref name="after"/> fail, <paramref name="failures"/> of them.</summary>
+        /// <summary>
+        /// Has the reads past the next <paramref name="after"/> fail, <paramref name="failures"/> of them, each of bytes of its
+        /// own: a lane that reads again what a read ahead failed on gets it. Every read when they are <see cref="int.MaxValue"/>.
+        /// </summary>
         internal void Fail(int after, int failures)
         {
             _failures = failures;
             Volatile.Write(ref _after, after);
         }
 
+        private bool Refuses(long start, long end)
+        {
+            if (Volatile.Read(ref _after) == int.MaxValue || Interlocked.Decrement(ref _after) >= 0)
+            {
+                return false;
+            }
+
+            lock (_gate)
+            {
+                if (_failures == int.MaxValue)
+                {
+                    return true;
+                }
+
+                if (_failures == 0 || _refused.Exists(range => start < range.End && range.Start < end))
+                {
+                    return false;
+                }
+
+                _failures--;
+                _refused.Add((start, end));
+                return true;
+            }
+        }
+
         public override async ValueTask<ObjectRead> ReadAsync(
             string key, long offset, Memory<byte> destination, string? ifToken, CancellationToken cancellationToken)
         {
             await Task.Yield();
-            if (Volatile.Read(ref _after) != int.MaxValue && Interlocked.Decrement(ref _after) < 0 && Interlocked.Decrement(ref _failures) >= 0)
+            if (Refuses(offset, offset + destination.Length))
             {
                 throw new System.IO.IOException(string.Create(CultureInfo.InvariantCulture, $"The store refused the read at {offset}."));
             }

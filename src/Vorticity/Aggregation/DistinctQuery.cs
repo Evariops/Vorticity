@@ -973,7 +973,7 @@ internal sealed class DistinctBatches : ResultBatches
         return _query.Plan.CoreDistinct && _streaming < 0 && _query.Take == long.MaxValue
             && Degree(source, projection.SourceSpec(keepEncodings: false, out _)) > 1
             && _query.Plan.CreateKeys(sorted: false, facts: null).EntryBytes != 0
-            && !Bounded(AggregationEngine.Facts(source, _query.Keys), QueryMemoryBudget.Of(source.Session).CeilingBytes);
+            && !Bounded(AggregationEngine.Facts(source, _query.Keys), QueryMemoryBudget.Of(source.Session).GrantedBytes);
     }
 
     /// <summary>

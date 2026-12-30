@@ -558,7 +558,7 @@ public sealed partial class WideKeyTableTests
             // stack asks more, and gives everything back (CorePressureTests).
             if (totals.Plan.LastRun.Core is null)
             {
-                Assert.True(budget.PeakBytes <= budget.CeilingBytes * 106 / 100, $"peak {budget.PeakBytes:N0} of {budget.CeilingBytes:N0}");
+                Assert.True(budget.PeakBytes <= budget.CeilingBytes, $"peak {budget.PeakBytes:N0} of {budget.CeilingBytes:N0}");
             }
 
             Assert.Equal(0, budget.ReservedBytes);

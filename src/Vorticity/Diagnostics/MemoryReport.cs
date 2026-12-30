@@ -36,16 +36,17 @@ public sealed record MemoryReport
     /// <summary>The bytes kept for the next operations, by holder: <c>pool</c>, <c>segments</c>, <c>datasets</c>.</summary>
     public IReadOnlyDictionary<string, long> RetainedByHolder { get; init; } = new Dictionary<string, long>();
 
-    /// <summary>The rest of the process, as the library measures it: what is neither reserved nor its own.</summary>
+    /// <summary>The rest of the process, as the library measures it: what neither its work holds nor its pool keeps for it.</summary>
     public long RestBytes { get; init; }
 
     /// <summary>
-    /// The parts of the rest, as last read: <c>live</c>, what the heap held past the work at the last full collection;
-    /// <c>uncertain</c>, what it grew by since; <c>reclaimable</c>, what the collector keeps committed and free, which a
-    /// collection gives back; <c>pinned_free</c>, the free space between the arrays of the pinned heap, which none does;
-    /// <c>pending</c>, what the work let go and no collection took yet; <c>container</c>, what the container uses past
-    /// what the library knows, or the machine outside one, its other programs included: the rest is that when it is more
-    /// than the other parts together.
+    /// The parts of the rest, as last read: <c>live</c>, what lives in the heap past the work and the pool;
+    /// <c>uncertain</c>, what the heap grew by since the last full collection that the library did not allocate;
+    /// <c>pinned_free</c>, the free space between the arrays of the pinned heap, which no collection gives back;
+    /// <c>pending</c>, what the work let go and no collection took yet; <c>container</c>, what the container uses past the
+    /// process's heap, or the machine outside one, its other programs included: all of it, of which what the heap's own limit
+    /// leaves the container does not count. And <c>reclaimable</c>, what the collector keeps committed and free, no part of
+    /// the rest: the next blocks take it.
     /// </summary>
     public IReadOnlyDictionary<string, long> RestByPart { get; init; } = new Dictionary<string, long>();
 
@@ -104,8 +105,12 @@ public sealed record MemoryReport
     /// <summary>The parts of the process's rest, by the names the report and the gauge tag them with.</summary>
     internal static (string Part, long Bytes)[] RestParts()
     {
-        (long live, long uncertain, long reclaimable, long pinnedFree, long pending, long container, _, _, _) = QueryMemoryBudget.Process.RestParts;
-        return [("live", live), ("uncertain", uncertain), ("reclaimable", reclaimable), ("pinned_free", pinnedFree), ("pending", pending), ("container", container)];
+        (ProcessHeap.Parts heap, long container) = QueryMemoryBudget.Process.RestParts;
+        return
+        [
+            ("live", heap.Live), ("uncertain", heap.Uncertain), ("reclaimable", heap.Reclaimable), ("pinned_free", heap.PinnedFree),
+            ("pending", heap.Pending), ("container", container),
+        ];
     }
 
     /// <summary>The pinned bytes the library holds: its slabs, and its blocks that are an array of their own.</summary>

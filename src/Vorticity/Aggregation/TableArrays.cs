@@ -31,8 +31,8 @@ namespace Vorticity.Aggregating;
 internal sealed class TableArrays
 {
     /// <summary>
-    /// The least block an account counts in its query's memory, a page: a table's first blocks are smaller, and go
-    /// uncounted both ways.
+    /// The least block an account counts in its query's memory by itself, a page: a table's first blocks are smaller, and go
+    /// uncounted both ways, but for the core's, whose thousand parts hold ten of them each (<see cref="CountSmall"/>).
     /// </summary>
     internal const long LeastCounted = 4096;
 
@@ -78,6 +78,11 @@ internal sealed class TableArrays
     // Whether the bytes out of an account that is not a lane's are counted, to be given back at once: a step's, one flow's.
     private bool _whole;
 
+    // Whether the account counts together the blocks under a page: the bytes of those its tables hold, and those counted.
+    private bool _sumsSmall;
+    private long _small;
+    private long _smallCounted;
+
     // A lane's small blocks its tables gave back, which no query's memory counts.
     private byte[]?[]? _spares;
     private long _spareBytes;
@@ -100,7 +105,7 @@ internal sealed class TableArrays
     internal static TableArrays Uncounted { get; } = new TableArrays(memory: null, lane: false);
 
     /// <summary>The core's account under its query's <paramref name="memory"/>; uncounted when there is none.</summary>
-    internal static TableArrays OfCore(QueryMemory? memory) => memory is null ? Uncounted : new TableArrays(memory, lane: false);
+    internal static TableArrays OfCore(QueryMemory? memory) => memory is null ? Uncounted : new TableArrays(memory, lane: false) { _sumsSmall = true };
 
     /// <summary>
     /// The account the tables of a merge's parts grow under, side by side: a core's, each block reserved exactly under
@@ -288,6 +293,7 @@ internal sealed class TableArrays
 
         long bytes = (long)length * Unsafe.SizeOf<T>();
         Count(bytes, overdraw: false);
+        ProcessHeap.Allocated(bytes);
         try
         {
             return new T[length];
@@ -310,7 +316,12 @@ internal sealed class TableArrays
     }
 
     /// <summary>An array <see cref="Own{T}"/> made, let go to the collector, its bytes given back to the query's memory.</summary>
-    internal void Disown<T>(T[] array) => Uncount((long)array.Length * Unsafe.SizeOf<T>());
+    internal void Disown<T>(T[] array)
+    {
+        long bytes = (long)array.Length * Unsafe.SizeOf<T>();
+        Uncount(bytes);
+        ProcessHeap.LetGo(bytes);
+    }
 
     /// <summary>
     /// <paramref name="array"/>, an array of references the table owns, grown or shrunk to <paramref name="length"/>, its
@@ -413,9 +424,9 @@ internal sealed class TableArrays
         // Given back all the same, the small batches a core applied gave back hundreds of bytes each that the query never
         // reserved, and a core under pressure gave back half a megabyte more than it held.
         long bytes = (long)block.Length * Unsafe.SizeOf<T>();
-        if (!_forgotten && bytes >= LeastCounted)
+        if (!_forgotten)
         {
-            Leave(bytes);
+            Leave(bytes >= LeastCounted ? bytes : UncountSmall(bytes));
         }
 
         Blocks.Return(block);
@@ -549,8 +560,14 @@ internal sealed class TableArrays
             return;
         }
 
-        if (_memory is not { } memory || _forgotten || bytes < LeastCounted)
+        if (_memory is not { } memory || _forgotten)
         {
+            return;
+        }
+
+        if (bytes < LeastCounted)
+        {
+            CountSmall(bytes, overdraw, lane);
             return;
         }
 
@@ -572,7 +589,7 @@ internal sealed class TableArrays
             }
         }
 
-        if (!held && !((lane ?? Step) is { } step ? step.TryGrow(bytes) : memory.TryGrowNeeded(bytes)))
+        if (!held && !((lane ?? Step) is { } step ? step.TryGrow(bytes) : memory.TryGrow(bytes)))
         {
             if (!overdraw && !Overdraws && Pressure is not { Owed: true })
             {
@@ -587,6 +604,73 @@ internal sealed class TableArrays
         if (_whole)
         {
             _out += bytes;
+        }
+    }
+
+    /// <summary>What the small blocks of an account are counted by, together: 64 KiB of them.</summary>
+    private const long SmallStep = 16 * LeastCounted;
+
+    /// <summary>
+    /// A block under a page the core's tables take, counted with the others: a step of them at a time, as one block. Counted
+    /// nowhere, those of a thousand parts of a few dozen groups held 10 MiB under a budget of 4.
+    /// </summary>
+    private void CountSmall(long bytes, bool overdraw, MemoryStep? lane)
+    {
+        if (!_sumsSmall)
+        {
+            return;
+        }
+
+        long more;
+        lock (_gate!)
+        {
+            _small += bytes;
+            more = _small - _smallCounted;
+            if (more < SmallStep)
+            {
+                return;
+            }
+
+            more -= more % LeastCounted;
+            _smallCounted += more;
+        }
+
+        try
+        {
+            Count(more, overdraw, lane);
+        }
+        catch (VortexMemoryException)
+        {
+            lock (_gate)
+            {
+                _small -= bytes;
+                _smallCounted -= more;
+            }
+
+            throw;
+        }
+    }
+
+    /// <summary>The bytes of a small block given back that leave the query's count, a step of them and more at a time, or all of them with the last: 0 for none.</summary>
+    private long UncountSmall(long bytes)
+    {
+        if (!_sumsSmall)
+        {
+            return 0;
+        }
+
+        lock (_gate!)
+        {
+            _small = Math.Max(0, _small - bytes);
+            long less = _smallCounted - _small;
+            if (_small > 0 && less < 2 * SmallStep)
+            {
+                return 0;
+            }
+
+            less -= less % LeastCounted;
+            _smallCounted -= less;
+            return less;
         }
     }
 
@@ -647,9 +731,18 @@ internal sealed class TableArrays
     /// <summary>The bytes of a block given back, out of the query's count: a lane's kept ahead, the core's kept reserved unless it drops them.</summary>
     private void Uncount(long bytes)
     {
-        if (_memory is not { } memory || _forgotten || bytes < LeastCounted)
+        if (_memory is not { } memory || _forgotten)
         {
             return;
+        }
+
+        if (bytes < LeastCounted)
+        {
+            bytes = UncountSmall(bytes);
+            if (bytes == 0)
+            {
+                return;
+            }
         }
 
         if (_lane)
@@ -692,7 +785,7 @@ internal sealed class TableArrays
                 // What it reserves ahead may be what does not fit: the block alone, before failing, or before taking it past
                 // the budget when the lane turns to the core at the next batch.
                 more = bytes - _credit;
-                if (!(Step is { } needing ? needing.TryGrow(more) : memory.TryGrowNeeded(more)))
+                if (!(Step is { } needing ? needing.TryGrow(more) : memory.TryGrow(more)))
                 {
                     if (!Overdraws)
                     {

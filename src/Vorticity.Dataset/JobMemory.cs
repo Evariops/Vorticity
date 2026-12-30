@@ -83,7 +83,7 @@ internal sealed class JobMemory : IAsyncDisposable
         _inputs = new WorkAccount(Inputs, "compaction's inputs");
         WriterReserve = new MemoryReserve(Writer);
         WriterRoom = new JobWriteRoom(this);
-        Shares = JobShares.Of(Jobs.CeilingBytes);
+        Shares = JobShares.Of(Jobs.GrantedBytes);
         _keptPastRoom = QueryMemoryBudget.Process.KeptPastRoom;
         _keptPastMargin = QueryMemoryBudget.Process.KeptPastMargin;
     }
@@ -131,7 +131,7 @@ internal sealed class JobMemory : IAsyncDisposable
     /// </remarks>
     internal bool HoldsWriter()
     {
-        if (Writer.ReservedBytes <= Shares.Writer && Jobs.ReservedBytes - Job.GrantLeft <= Jobs.CeilingBytes)
+        if (Writer.ReservedBytes <= Shares.Writer && Jobs.ReservedBytes - Job.GrantLeft <= Jobs.GrantedBytes)
         {
             return true;
         }
@@ -347,7 +347,7 @@ internal sealed class JobMemory : IAsyncDisposable
     /// What the jobs' budget leaves the job now: what the jobs running hold taken off, but what is left of the job's own grant,
     /// which is its to use.
     /// </summary>
-    internal long Room => Math.Max(0, Jobs.CeilingBytes - Jobs.ReservedBytes + Job.GrantLeft);
+    internal long Room => Math.Max(0, Jobs.GrantedBytes - Jobs.ReservedBytes + Job.GrantLeft);
 
     /// <summary>
     /// The bytes the writer of the job was counted to hold (<see cref="DatasetCompactor.WriterCost"/>), which the flows

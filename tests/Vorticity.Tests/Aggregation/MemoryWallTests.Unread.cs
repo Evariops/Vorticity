@@ -77,8 +77,7 @@ public sealed partial class MemoryWallTests
         }
 
         Assert.Equal(other, await Task.Run(() => s_questions["numbers"](file), Ct).WaitAsync(s_patience, Ct));
-        long most = Budget + Floor((Stopped + 1) * degree);
-        Assert.True(budget.PeakBytes <= most, $"{question} at {degree}: {budget.PeakBytes >> 10} KiB held at its peak under {Budget >> 10}");
+        Assert.True(budget.PeakBytes <= Budget, $"{question} at {degree}: {budget.PeakBytes >> 10} KiB held at its peak under {Budget >> 10}");
         stops.ForEach(static stop => stop.GoOn());
         Assert.All(await Task.WhenAll(stopped), answer => Assert.Equal(expected, answer));
         Assert.Equal(0, budget.ReservedBytes);
@@ -144,7 +143,7 @@ public sealed partial class MemoryWallTests
         await using VortexSession session = Session(budget, degree);
         await using VortexFile file = await session.OpenAsync(files.FewPath, cancellationToken: Ct);
         using QueryMemory holder = new QueryMemory(budget);
-        Assert.True(holder.TryGrow(Budget));
+        Assert.True(holder.TryGrow(budget.GrantedBytes));
         Vorticity.Aggregation numbers = file.Scan<Row>().GroupBy(r => r.Number).Select(g => (g.Key, g.Count(), g.Sum(r => r.Bytes)));
         Assert.Equal(file.RowCount, await numbers.As<ByNumber>().ToRecordsAsync(Ct).Select(static row => row.Count).SumAsync(Ct));
         Vorticity.Aggregation texts = file.Scan<Row>().GroupBy(r => r.Text).Select(g => (g.Key, g.Count()));
@@ -155,7 +154,7 @@ public sealed partial class MemoryWallTests
         Assert.True(parts < 10_000, $"{parts:N0} runs of the core's parts");
         int tables = texts.Plan.LastRun!.SpilledRuns;
         Assert.True(tables < 200, $"{tables:N0} runs of the lanes' tables");
-        Assert.True(budget.PeakBytes <= Budget + (2 * Floor(degree)), $"{(budget.PeakBytes - Budget) >> 10} KiB past the budget");
+        Assert.True(budget.PeakBytes <= Budget + Floor(degree), $"{(budget.PeakBytes - Budget) >> 10} KiB past the budget");
     }
 
     /// <summary>A reader that leaves while its question goes on without it: the question stops, and nothing is left of it, in memory or on the scratch.</summary>

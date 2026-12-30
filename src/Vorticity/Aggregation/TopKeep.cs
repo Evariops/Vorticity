@@ -145,6 +145,18 @@ internal sealed class TopKeep : IDisposable
         }
     }
 
+    /// <summary>How many edges the top set: another than the last one read when it moved.</summary>
+    internal int Edges { get; private set; }
+
+    /// <summary>Trims the rows held back to those kept, when they are as many at least, which sets the edge.</summary>
+    internal void Settle(CancellationToken cancellationToken)
+    {
+        if (_store.Rows >= _keep && (_edge is null || _store.Rows > _keep))
+        {
+            Trim(cancellationToken);
+        }
+    }
+
     /// <summary>The places of the rows kept, ascending: the best <c>keep</c> rows met, fewer when fewer were.</summary>
     internal long[] Places(CancellationToken cancellationToken)
     {
@@ -221,6 +233,7 @@ internal sealed class TopKeep : IDisposable
     /// <summary>Row <paramref name="row"/> of <paramref name="root"/>, the last row kept, copied apart as the edge.</summary>
     private void SetEdge(CanonicalArena arena, int root, int row)
     {
+        Edges++;
         _edge?.Release();
         if (_edgeStore is null)
         {

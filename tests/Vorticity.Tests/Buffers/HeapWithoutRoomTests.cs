@@ -87,12 +87,11 @@ public sealed class HeapWithoutRoomTests
             Assert.Equal(before, memory.Held);
         }
 
-        Assert.Equal(0, Assert.Throws<VortexMemoryException>(() => Blocks.Rent<byte>(memory, filled * Mib, "sort")).Asked);
-        Assert.Equal(before, memory.Held);
         Assert.False(Blocks.TryRent(memory, filled * Mib, out Block<byte> none));
         Assert.True(none.IsEmpty);
         Assert.Equal(before, memory.Held);
-        Blocks.Return(memory, Blocks.Rent<byte>(memory, 8 * Mib, "sort"));
+        Assert.True(Blocks.TryRent(memory, 8 * Mib, out Block<byte> some));
+        Blocks.Return(memory, some);
         GC.KeepAlive(blocks);
         Console.WriteLine($"ENDED {filled} MiB");
     }

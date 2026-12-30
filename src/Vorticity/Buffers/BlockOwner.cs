@@ -74,6 +74,7 @@ internal sealed class BlockOwner : SegmentOwner
         {
             GC.SuppressFinalize(this);
             Atomic.Add(ref s_ownBytes, Math.Max(capacity, 1));
+            ProcessHeap.Allocated(capacity);
         }
 
         _capacity = capacity;
@@ -207,7 +208,7 @@ internal sealed class BlockOwner : SegmentOwner
     /// Counts the block with the memory the process keeps from now on (<see cref="MemoryAccount.Kept"/>), for a cache that
     /// holds a reference to it past the work that read it: that work gives its bytes back now, not when the cache lets go.
     /// </summary>
-    internal void ChargeKept() => Interlocked.Exchange(ref _account, MemoryAccount.Kept)?.Give(_capacity, kept: true);
+    internal void ChargeKept() => Interlocked.Exchange(ref _account, MemoryAccount.Kept)?.Give(_capacity);
 
     /// <inheritdoc/>
     protected override void FreeCore()
@@ -220,34 +221,21 @@ internal sealed class BlockOwner : SegmentOwner
             BlockPool.Watch?.Released(this);
         }
 
-        // A parked owner keeps its array for the next rent; any other lets it go: an array of its own to the collector, which
-        // the process's budget counts as let go until a collection takes it, a piece back to its slab. One the pool lets go
-        // later is the registry's to count. Parked, or back in a slab alive, its bytes stay in the heap, kept by the pool:
-        // the account says so, its block given back.
-        if (pool is not null && pool.TryPark(this))
+        // A parked owner keeps its array for the next rent; any other lets it go: an array of its own to the collector, a piece
+        // back to its slab. The pool holds the block before its account gives it back, so that no reading of the process's
+        // memory misses it in both.
+        if (pool is null || !pool.TryPark(this))
         {
-            account?.Give(_capacity, kept: true);
-            return;
+            Drop(out _);
         }
 
-        account?.Give(_capacity, kept: _slab is not null);
-        if (Drop(out bool slabGone))
-        {
-            if (_slab is null)
-            {
-                QueryMemoryBudget.BlockFreed(_capacity);
-            }
-            else if (slabGone)
-            {
-                SlabGone();
-            }
-        }
+        account?.Give(_capacity);
     }
 
     /// <summary>
     /// Lets go of the array of a block that the pool took out of a bucket: the bytes that leave the heap at the next
     /// collection, the array's, or the slab's when this was its last piece out; none while the slab keeps another, the
-    /// piece only free in it. The caller counts them as let go, once.
+    /// piece only free in it.
     /// </summary>
     internal long FreeParked() => Drop(out bool slabGone) ? _slab is null ? _capacity : slabGone ? _slab.Bytes : 0 : 0;
 
@@ -285,6 +273,7 @@ internal sealed class BlockOwner : SegmentOwner
             else
             {
                 Atomic.Add(ref s_ownBytes, -Math.Max(_capacity, 1));
+                ProcessHeap.LetGo(_capacity);
             }
 
             return true;
@@ -293,20 +282,8 @@ internal sealed class BlockOwner : SegmentOwner
         return false;
     }
 
-    /// <summary>
-    /// A rented piece of a slab back, the slab gone with it: the slab's free bytes the rest of the process held, and the
-    /// whole slab in the heap until a collection takes it.
-    /// </summary>
-    private void SlabGone() => QueryMemoryBudget.SlabFreed(_slab!.Bytes - _capacity, _slab.Bytes);
-
     /// <summary>A piece of a slab its holder dropped without giving it back: back to its slab, which nothing else would give it.</summary>
-    ~BlockOwner()
-    {
-        if (Drop(out bool slabGone) && slabGone)
-        {
-            SlabGone();
-        }
-    }
+    ~BlockOwner() => Drop(out _);
 
     /// <summary>The view of <paramref name="length"/> bytes of <paramref name="array"/> from <paramref name="offset"/>, which the pinned heap never moves.</summary>
     private static unsafe VortexBuffer BufferOf(byte[] array, int offset, int length, int alignmentExponent) =>
@@ -355,7 +332,6 @@ internal sealed class BlockOwner : SegmentOwner
     private static (Slabs.Slab Slab, byte[] Array, int Offset, bool Made)? MakeRoom(BlockPool pool, int capacity)
     {
         long given = pool.GiveBack(KeptKind.Blocks, Slabs.SpanFor(capacity));
-        QueryMemoryBudget.Process.LetGoKept(given);
         if (Slabs.TryTakeHeld(capacity) is (Slabs.Slab held, byte[] heldArray, int heldOffset))
         {
             return (held, heldArray, heldOffset, false);
@@ -389,6 +365,7 @@ internal sealed class BlockOwner : SegmentOwner
         // piece of one, aligned to 64 as well.
         if (Slabs.Cuts(capacity))
         {
+            using QueryMemoryBudget.Way way = QueryMemoryBudget.MakeWay(Slabs.SpanFor(capacity));
             if ((Slabs.TryTake(capacity) ?? MakeRoom(pool, capacity)) is (Slabs.Slab slab, byte[] slabArray, int start, bool made))
             {
                 reused = !made;

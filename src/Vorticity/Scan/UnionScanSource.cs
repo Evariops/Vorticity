@@ -31,8 +31,8 @@ namespace Vorticity;
 /// <para>
 /// No snapshot holds across members: each is read at the version its source was made at. No order holds across them
 /// either, so the rows asked in the order of a column are asked of each member in that order and merged here
-/// (<see cref="ExternalSort"/>), and a window of them is read late (<see cref="ReadsTopLate"/>), from the places each
-/// member finds its own best rows at (<see cref="TopPositionsAsync"/>). A walk of keys has no walker over several
+/// (<see cref="ExternalSort"/>), and a window of them is read late (<see cref="ReadsTopLateAsync"/>), from the places of
+/// the one top every member fills (<see cref="FillTopAsync"/>). A walk of keys has no walker over several
 /// sources: the union has no keys.
 /// </para>
 /// </remarks>
@@ -725,103 +725,24 @@ internal sealed class UnionScanSource : ScanSource, IRowsCapability, IStatistics
     /// Any column: the members lie in no common order, so a window of the rows in a column's order reads the column and
     /// the filter first, keeps the places of its rows, then reads the other columns at those places (spec G, 2).
     /// </summary>
-    public bool ReadsTopLate(FieldExpr column, bool descending, long keep) => true;
+    public ValueTask<bool> ReadsTopLateAsync(FieldExpr column, bool descending, long keep, bool indexes, CancellationToken cancellationToken) => ValueTask.FromResult(true);
 
     /// <summary>
-    /// The places of the best <paramref name="keep"/> rows of the whole. Each member finds its own best
-    /// <paramref name="keep"/>, by the path it would take alone, a dataset its objects and granules from the best, the
-    /// members side by side: the best of the whole are among them, a row a member leaves out being beaten by
-    /// <paramref name="keep"/> rows of that member. When they are more than <paramref name="keep"/>, the column is read
-    /// at their places alone, and those rows settle which are kept, a tie to the earlier place.
+    /// Gives the one top the best rows of every member, each by the path it would take alone, a dataset its objects and
+    /// granules from the best, the members side by side: the edge any of them sets is every one's.
     /// </summary>
-    public async ValueTask<long[]?> TopPositionsAsync(ScanSpec spec, string path, bool descending, long keep, ScanCounters metrics, CancellationToken cancellationToken)
+    public async ValueTask<bool> FillTopAsync(ScanSpec spec, TopFeed top, ScanCounters metrics, CancellationToken cancellationToken)
     {
-        // One question over every member: their tops side by side, the candidates and the top among them under one memory.
-        using QueryMemory.Lease lease = QueryMemory.For(spec, Session);
-        QueryMemory memory = lease.Memory;
-        spec = spec.Under(memory);
-        long[]?[] found = await EachAsync<long[]?>(
-            spec,
-            async (member, asked) =>
-                await member.Rows.TopPositionsAsync(asked, path, descending, keep, metrics, cancellationToken).ConfigureAwait(false)
-                ?? await TopRows.PlacesAsync(member, asked, path, descending, keep, metrics, cancellationToken).ConfigureAwait(false),
-            null).ConfigureAwait(false);
-        int total = 0;
-        foreach (long[]? places in found)
+        _ = await AnswersAsync(async m =>
         {
-            total += places?.Length ?? 0;
-        }
-
-        // The members' places at their places in the whole: each member's ascend, and the members follow one another. Held in
-        // the question's memory, which bounds how many candidates the members may bring.
-        memory.HoldOn((long)total * sizeof(long));
-        long[] candidates = new long[total];
-        int at = 0;
-        for (int m = 0; m < found.Length; m++)
-        {
-            if (found[m] is not { } places)
+            if (MemberSpec(m, spec) is { } own)
             {
-                continue;
+                await TopRows.FillAsync(_members[m], own, top.At(_starts[m]), metrics, cancellationToken).ConfigureAwait(false);
             }
 
-            long start = _starts[m];
-            foreach (long place in places)
-            {
-                candidates[at++] = place + start;
-            }
-        }
-
-        if (total <= TopRows.Kept(keep))
-        {
-            return candidates;
-        }
-
-        ScanSpec take = spec with
-        {
-            Filter = null,
-            MatchesNothing = false,
-            Rows = null,
-            Take = candidates,
-            Projection = new FieldMaskBuilder().Include(ToolPaths.Resolve(Schema, path)).Build(),
-            OrderPath = null,
-            Descending = false,
-            Backward = false,
-            PositionsUnread = false,
-            KeepEncodings = false,
-            SinkDecodes = false,
-            Analysis = null,
-            Answering = null,
-            Options = spec.Options with { Compact = true },
-        };
-
-        // The candidates' values, numbered as the candidates are: the top keeps the numbers of the best, a tie to the lower.
-        using TopKeep top = new TopKeep(Session, TopRows.TypeOf(this, path), descending, TopRows.Kept(keep), memory);
-        FieldExpr column = new ColumnFieldExpr(path);
-        long read = 0;
-        await foreach (RecordBatch batch in ConcatAsync(take, metrics, cancellationToken).ConfigureAwait(false))
-        {
-            int rows = batch.RowCount;
-            if (read + rows > total)
-            {
-                throw new InvalidOperationException($"A take of {total} rows delivered more.");
-            }
-
-            top.Add(batch.Arena, FilterEvaluator.Resolve(batch.Arena, batch.RootIndex, column, rows), rows, batch.SelectionWords, read, cancellationToken);
-            read += rows;
-        }
-
-        if (read != total)
-        {
-            throw new InvalidOperationException($"A take of {total} rows delivered {read}.");
-        }
-
-        long[] best = top.Places(cancellationToken);
-        for (int i = 0; i < best.Length; i++)
-        {
-            best[i] = candidates[best[i]];
-        }
-
-        return best;
+            return true;
+        }).ConfigureAwait(false);
+        return true;
     }
 
     /// <summary>The loosest bounds the members' statistics give the column; none when a member that holds rows gives none.</summary>

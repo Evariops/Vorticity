@@ -18,6 +18,7 @@ Vorticity.Tests.Aggregation.ByteKeyArenaTests         # a test of 3 GB of memory
 # A class whose case is the child of another, run in a process of its own under a limit its parent sets.
 Vorticity.Tests.Aggregation.MemoryLimitTests
 Vorticity.Tests.Aggregation.PinnedFreeRestTests
+Vorticity.Tests.Aggregation.KeptBlocksGiveWayTests
 Vorticity.Tests.Aggregation.CappedHeapTests
 Vorticity.Tests.Buffers.HeapWithoutRoomTests
 Vorticity.Tests.Buffers.SlabRegionTests

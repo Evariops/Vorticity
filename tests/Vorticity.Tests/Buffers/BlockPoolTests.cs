@@ -913,12 +913,11 @@ public sealed class SharedPoolTests
     private static int OnSlab(BlockOwner[] owners, Slabs.Slab slab) => owners.Count(owner => owner.Slab == slab);
 
     /// <summary>
-    /// A reservation a process's budget refuses first has the registry take back the memory kept above its floors, the
-    /// blocks the pool parks for the next rents first: memory a container's limit counts, and the room of the queries is
-    /// what that limit leaves.
+    /// What the pool parks is room for the reservations as it is: one the process's budget refuses all the same would not
+    /// fit without it, and takes nothing from the pool. New blocks have it let go of as much as would pass the limit.
     /// </summary>
     [Fact]
-    public void The_shared_pool_gives_back_what_it_parks_when_a_process_budget_refuses()
+    public void The_shared_pool_keeps_what_it_parks_when_a_process_budget_refuses()
     {
         const int megabyte = 1024 * 1024;
         BlockOwner block = MemoryAccount.Pool.Rent(TestAccount.Shared, megabyte, 64);
@@ -927,7 +926,8 @@ public sealed class SharedPoolTests
 
         QueryMemoryBudget process = new QueryMemoryBudget(1 << 20, process: null);
         Assert.False(process.TryReserve(1L << 40));
-        Assert.Equal(0, MemoryAccount.Pool.ParkedCount(megabyte));
+        Assert.Equal(1, MemoryAccount.Pool.ParkedCount(megabyte));
+        MemoryAccount.Pool.Trim();
     }
 
     /// <summary>

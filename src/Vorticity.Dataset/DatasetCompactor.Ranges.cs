@@ -404,7 +404,7 @@ internal static partial class DatasetCompactor
     /// never pass (<see cref="JobMemory"/>).
     /// </summary>
     internal static long JobBudget(VortexDataset dataset) =>
-        QueryMemoryBudget.JobsOf(dataset.Session).CeilingBytes;
+        QueryMemoryBudget.JobsOf(dataset.Session).GrantedBytes;
 
     /// <summary>
     /// The share of the retention window, one in this many, a job or a piece of a consolidation commits within at the bytes
