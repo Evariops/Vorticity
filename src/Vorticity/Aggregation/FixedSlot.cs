@@ -1493,9 +1493,13 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>
     {
         if (_set is not null)
         {
-            _counts[group] += AddAll(new ReadOnlySpan<TValue>(in value));
+            AddAll(new ReadOnlySpan<TValue>(in value));
         }
-        else if (_sets is not null ? SetOf(group).Add(value) : _pairs.Add(group, value))
+        else if (_sets is not null)
+        {
+            _ = SetOf(group).Add(value);
+        }
+        else if (_pairs.Add(group, value))
         {
             _counts[group]++;
         }

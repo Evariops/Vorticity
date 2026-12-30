@@ -20,15 +20,17 @@ internal abstract class CardinalitySlot() : SketchSlot<CardinalitySketch, ulong,
     /// <summary>The distinct hashes a group keeps in line, before a cell of twice as many.</summary>
     private const int FirstHashes = 4;
 
-    /// <summary>What a value may add at most: a register entry, or a hash kept exactly.</summary>
-    private protected override long ValueBytes => sizeof(ulong);
-
     private protected override CardinalitySketch New() => new CardinalitySketch();
 
     private protected override CardinalitySketch Read(ref SpillReader reader) => CardinalitySketch.Read(ref reader);
 
-    /// <summary>Another table's sketch taken as it is: its arrays are its own, which no account hands out.</summary>
-    private protected override bool Adopts(CardinalitySketch sketch) => true;
+    /// <inheritdoc/>
+    private protected override CardinalitySketch Decoded(ReadOnlySpan<byte> encoded)
+    {
+        CardinalitySketch sketch = new CardinalitySketch();
+        sketch.MergeEncoded(encoded);
+        return sketch;
+    }
 
     private protected override void AddFirsts(CardinalitySketch sketch, ReadOnlySpan<ulong> firsts) => sketch.AddDistinct(firsts);
 
@@ -99,6 +101,9 @@ internal abstract class CardinalitySlot() : SketchSlot<CardinalitySketch, ulong,
         if (sketch.Bytes != before)
         {
             Grew(sketch, sketch.Bytes - before);
+
+            // A value met again changes nothing: it may be told in the middle of a batch, which then begins again.
+            Weigh();
         }
     }
 

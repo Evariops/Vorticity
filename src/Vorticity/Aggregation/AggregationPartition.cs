@@ -742,7 +742,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         Slots = NewSlots(_plan, _settledSlots, _source, out GroupRecords? records, _arrays);
         for (int i = 0; i < gone.Length; i++)
         {
-            Slots[i].Folded = gone[i].Folded;
+            Slots[i].GoOn(gone[i]);
             Slots[i].ShareFrom(_shared);
         }
 

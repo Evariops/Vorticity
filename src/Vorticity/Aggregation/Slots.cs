@@ -268,6 +268,12 @@ internal abstract class AggregateSlot
     internal int Folded { get; set; }
 
     /// <summary>
+    /// Goes on from where <paramref name="gone"/> stopped, the slot of the same aggregate that went to pages in the middle of a
+    /// batch or of a merge: what it took of it went with it.
+    /// </summary>
+    internal virtual void GoOn(AggregateSlot gone) => Folded = gone.Folded;
+
+    /// <summary>
     /// Whether the slot counts distinct values, each group's of which are counted a share at a time when no memory holds them
     /// all at once (<see cref="HashShare"/>): its count is the sum of the shares'.
     /// </summary>

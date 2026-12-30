@@ -196,6 +196,25 @@ internal sealed class TableArrays
         }
     }
 
+    /// <summary>
+    /// Counts <paramref name="now"/> bytes of objects the tables hold beside their blocks, <paramref name="told"/> of them
+    /// counted before.
+    /// </summary>
+    /// <exception cref="NoRoomException">There is no room for them: those counted stay as many.</exception>
+    internal void Weigh(ref long told, long now)
+    {
+        if (now > told)
+        {
+            Take(now - told);
+        }
+        else if (now < told)
+        {
+            Give(told - now);
+        }
+
+        told = now;
+    }
+
     /// <summary>The bytes of <see cref="Take"/> are free again.</summary>
     internal void Give(long bytes)
     {

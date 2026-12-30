@@ -3,6 +3,7 @@ using System.Buffers;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using Vorticity.Buffers;
+using Vorticity.Paging;
 using Vorticity.Compute;
 
 namespace Vorticity.Aggregating;
@@ -19,9 +20,6 @@ namespace Vorticity.Aggregating;
 internal sealed class DistributionSlot<TValue, TResult> : SketchSlot<QuantileSketch, int, TResult>
     where TValue : unmanaged, INumberBase<TValue>
 {
-    /// <summary>What a value adds at least to the growth the slot asks for: a sparse bucket's index and count.</summary>
-    private const long BytesPerValue = sizeof(int) + sizeof(long);
-
     /// <summary>
     /// The groups whose sketches a core's cache holds, their windows and all: a value is counted there as it comes. Past
     /// them it waits (<see cref="QuantileSketch.Wait(double)"/>): alike at 100 groups, a quarter faster and more from 200.
@@ -41,11 +39,8 @@ internal sealed class DistributionSlot<TValue, TResult> : SketchSlot<QuantileSke
     // The values a filter keeps of a range, compacted.
     private ScratchBlock<TValue> _picked;
 
-    // The bytes the sketches grew by, and the values and states stepped into them, over the slot's life: what a value
-    // costs them on average once their windows densify and widen, where a sparse bucket's twelve bytes left the budget
-    // short of a window's growth.
-    private long _grown;
-    private long _stepped;
+    // The row the slot is at, which it goes on from when it is refused room there.
+    private int _row;
 
     /// <param name="bits">The grid's mantissa bits.</param>
     /// <param name="final">A group's answer from its sketch.</param>
@@ -58,11 +53,17 @@ internal sealed class DistributionSlot<TValue, TResult> : SketchSlot<QuantileSke
         _accounted = accounted;
     }
 
-    private protected override long ValueBytes => Math.Max(BytesPerValue, _stepped == 0 ? 0 : _grown / _stepped);
-
     private protected override QuantileSketch New() => new QuantileSketch(_bits, _accounted ? Account : null);
 
     private protected override QuantileSketch Read(ref SpillReader reader) => QuantileSketch.Read(_bits, ref reader, _accounted ? Account : null);
+
+    /// <inheritdoc/>
+    private protected override QuantileSketch Decoded(ReadOnlySpan<byte> encoded)
+    {
+        QuantileSketch sketch = new QuantileSketch(_bits);
+        sketch.MergeEncoded(encoded);
+        return sketch;
+    }
 
     private protected override void AddFirsts(QuantileSketch sketch, ReadOnlySpan<int> firsts)
     {
@@ -110,12 +111,6 @@ internal sealed class DistributionSlot<TValue, TResult> : SketchSlot<QuantileSke
         return scratch;
     }
 
-    /// <summary>
-    /// Another table's sketch taken as it is: one whose arrays no query's memory counts, small ones, given back to this
-    /// slot's account from now on; or any, where the answers hold the sketches and nothing is given back.
-    /// </summary>
-    private protected override bool Adopts(QuantileSketch sketch) => !_accounted || sketch.TryRehome(Account);
-
     private protected override void Released(QuantileSketch sketch)
     {
         if (_accounted)
@@ -124,9 +119,6 @@ internal sealed class DistributionSlot<TValue, TResult> : SketchSlot<QuantileSke
         }
     }
 
-    private protected override void Stepped(long grown, long rows)
-    {
-        _grown += grown;
         _stepped += rows;
     }
 
@@ -142,6 +134,22 @@ internal sealed class DistributionSlot<TValue, TResult> : SketchSlot<QuantileSke
 
     internal override void StepRange(in BatchInput input, int start, int end, int group)
     {
+        Weigh();
+        _row = start;
+        try
+        {
+            Step(input, start, end, group);
+        }
+        catch (NoRoomException)
+        {
+            // The rows before are folded: the batch goes on from there.
+            Folded = _row;
+            throw;
+        }
+    }
+
+    private void Step(in BatchInput input, int start, int end, int group)
+    {
         ReadOnlySpan<TValue> values = FixedReader.Values(input.Arena, input.Node, StorageKind.Primitive, ref _values, out ReadOnlySpan<ulong> valid);
 
         // Every row of the range, none of them null: the group's values a block at a time.
@@ -149,36 +157,48 @@ internal sealed class DistributionSlot<TValue, TResult> : SketchSlot<QuantileSke
         {
             if (end - start <= FirstValues - Counts[group])
             {
-                foreach (TValue value in values[start..end])
+                for (; _row < end; _row++)
                 {
-                    AddOne(group, double.CreateTruncating(value));
+                    AddOne(group, double.CreateTruncating(values[_row]));
                 }
-
-                _stepped += end - start;
             }
             else if (end > start)
             {
-                QuantileSketch sketch = Sketch(group);
-                Took(sketch, sketch.AddAll(values[start..end]), end - start);
+                AddAll(Sketch(group), values[start..end], ref _row);
             }
 
             return;
         }
 
-        Selection rows = start == 0 && end == input.Rows && input.Selection.IsEmpty
-            ? new Selection(input.Rows)
-            : RowMasks.Window(input.Selection, input.Rows, start, end, ref _clip);
+        if (start == 0 && end == input.Rows && input.Selection.IsEmpty)
+        {
+            Step(new Selection(input.Rows), values, valid, start, end, group);
+            return;
+        }
+
+        try
+        {
+            Step(RowMasks.Window(input.Selection, input.Rows, start, end, ref _clip), values, valid, start, end, group);
+        }
+        finally
+        {
+            RowMasks.Unclip(_clip, start, end);
+        }
+    }
+
+    /// <summary>Counts the values of <paramref name="rows"/>, of the range from <paramref name="start"/> to <paramref name="end"/>.</summary>
+    private void Step(Selection rows, ReadOnlySpan<TValue> values, ReadOnlySpan<ulong> valid, int start, int end, int group)
+    {
         if (rows.Count <= FirstValues - Counts[group])
         {
             foreach (int row in rows)
             {
+                _row = row;
                 if (valid.IsEmpty || (valid[row >> 6] & (1UL << row)) != 0)
                 {
                     AddOne(group, double.CreateTruncating(values[row]));
                 }
             }
-
-            _stepped += rows.Count;
         }
         else if (rows.Count > 0 && valid.IsEmpty && end > start && Unsafe.SizeOf<TValue>() is 1 or 2 or 4 or 8)
         {
@@ -188,27 +208,61 @@ internal sealed class DistributionSlot<TValue, TResult> : SketchSlot<QuantileSke
             int from = start & ~63;
             Scratch.Grow(ref _picked, rows.Count);
             MaskFilter.Compress(values[from..end], _clip.AsSpan(from >> 6, (end - from + 63) >> 6), _picked.AsSpan(0, rows.Count));
-            QuantileSketch sketch = Sketch(group);
-            Took(sketch, sketch.AddAll<TValue>(_picked.AsSpan(0, rows.Count)), rows.Count);
+            int taken = 0;
+            try
+            {
+                AddAll(Sketch(group), _picked.AsSpan(0, rows.Count), ref taken);
+            }
+            catch (NoRoomException)
+            {
+                // The row of the first value left.
+                foreach (int row in rows)
+                {
+                    if (taken-- == 0)
+                    {
+                        _row = row;
+                        break;
+                    }
+                }
+
+                throw;
+            }
         }
         else if (rows.Count > 0)
         {
             QuantileSketch sketch = Sketch(group);
-            long grown = 0;
-            foreach (int row in rows)
+            long before = sketch.Bytes;
+            try
             {
-                if (valid.IsEmpty || (valid[row >> 6] & (1UL << row)) != 0)
+                foreach (int row in rows)
                 {
-                    grown += sketch.Add(double.CreateTruncating(values[row]));
+                    if (valid.IsEmpty || (valid[row >> 6] & (1UL << row)) != 0)
+                    {
+                        _row = row;
+                        sketch.Add(double.CreateTruncating(values[row]));
+                    }
                 }
             }
-
-            Took(sketch, grown, rows.Count);
+            finally
+            {
+                Grew(sketch, sketch.Bytes - before);
+            }
         }
+    }
 
-        if (!(start == 0 && end == input.Rows && input.Selection.IsEmpty))
+    /// <summary>Counts <paramref name="values"/> in <paramref name="sketch"/>, <paramref name="at"/> moved past those it counted, all of them unless it is refused room.</summary>
+    private void AddAll(QuantileSketch sketch, ReadOnlySpan<TValue> values, ref int at)
+    {
+        long before = sketch.Bytes;
+        int taken = 0;
+        try
         {
-            RowMasks.Unclip(_clip, start, end);
+            sketch.AddAll(values, ref taken);
+        }
+        finally
+        {
+            at += taken;
+            Grew(sketch, sketch.Bytes - before);
         }
     }
 
@@ -216,13 +270,24 @@ internal sealed class DistributionSlot<TValue, TResult> : SketchSlot<QuantileSke
     {
         ReadOnlySpan<TValue> values = FixedReader.Values(input.Arena, input.Node, StorageKind.Primitive, ref _values, out ReadOnlySpan<ulong> valid);
         RowCursor rows = new RowCursor(_rows.And(input, input.Selection, valid), input.Start, input.End);
-        if (Groups <= SketchesInCache)
+        Weigh();
+        _row = input.Start;
+        try
         {
-            Count(values, groups, ref rows);
+            if (Groups <= SketchesInCache)
+            {
+                Count(values, groups, ref rows);
+            }
+            else
+            {
+                Wait(values, groups, ref rows);
+            }
         }
-        else
+        catch (NoRoomException)
         {
-            Wait(values, groups, ref rows);
+            // The rows before are folded: the batch goes on from there.
+            Folded = _row;
+            throw;
         }
     }
 
@@ -233,35 +298,27 @@ internal sealed class DistributionSlot<TValue, TResult> : SketchSlot<QuantileSke
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void Count(ReadOnlySpan<TValue> values, ReadOnlySpan<int> groups, ref RowCursor rows)
     {
-        long grown = 0;
-        long stepped = 0;
         while (rows.Next(out int row))
         {
+            _row = row;
             QuantileSketch sketch = Sketch(groups[row]);
             long more = sketch.Add(double.CreateTruncating(values[row]));
             if (more != 0)
             {
                 Grew(sketch, more);
-                grown += more;
             }
-
-            stepped++;
         }
-
-        Stepped(grown, stepped);
     }
 
     /// <summary>Leaves each row's value to wait: in line among its group's first, then in its sketch, to be counted there with others.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void Wait(ReadOnlySpan<TValue> values, ReadOnlySpan<int> groups, ref RowCursor rows)
     {
-        long grown = 0;
-        long stepped = 0;
         Span<byte> counts = Counts;
         Span<int> firsts = Firsts;
         while (rows.Next(out int row))
         {
-            stepped++;
+            _row = row;
             double value = double.CreateTruncating(values[row]);
             int group = groups[row];
             ref byte held = ref counts[group];
@@ -280,11 +337,8 @@ internal sealed class DistributionSlot<TValue, TResult> : SketchSlot<QuantileSke
             if (more != 0)
             {
                 Grew(sketch, more);
-                grown += more;
             }
         }
-
-        Stepped(grown, stepped);
     }
 
     /// <summary>Counts one value of a group's, the NaN skipped.</summary>
@@ -322,12 +376,6 @@ internal sealed class DistributionSlot<TValue, TResult> : SketchSlot<QuantileSke
         return _final(firsts.IsEmpty ? null : SketchOf(firsts, ref scratch));
     }
 
-    /// <summary>Counts what <paramref name="values"/> values stepped into <paramref name="sketch"/> grew it by.</summary>
-    private void Took(QuantileSketch sketch, long grown, long values)
-    {
-        if (grown != 0)
-        {
-            Grew(sketch, grown);
         }
 
         Stepped(grown, values);

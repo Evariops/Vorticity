@@ -188,6 +188,22 @@ internal sealed class CardinalitySketch : IGroupSketch<CardinalitySketch>
         }
     }
 
+    /// <inheritdoc/>
+    public bool IsEmpty => IsExact && _exact == 0;
+
+    /// <summary><see cref="Merge"/>: a value met twice counts once, and <paramref name="other"/> keeps what it holds.</summary>
+    public void Drain(CardinalitySketch other) => Merge(other);
+
+    /// <inheritdoc/>
+    public void Clear()
+    {
+        _hashes = [];
+        _table = null;
+        _dense = null;
+        _exact = 0;
+        _held = 0;
+    }
+
     /// <summary>Merges <paramref name="other"/>: the union of their hashes, or each register's maximum.</summary>
     public void Merge(CardinalitySketch other)
     {
