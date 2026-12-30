@@ -134,7 +134,7 @@ public sealed partial class EstimateMemoryTests
                     using MemoryStep step = other.Step();
                     while (!done.IsCancellationRequested)
                     {
-                        Assert.Null(await budget.TurnAsync(127L << 20, step, gives: false, ct));
+                        Assert.Null(await budget.TurnAsync(127L << 20, step, gives: 0, ct));
                         await Task.Yield();
                     }
                 },

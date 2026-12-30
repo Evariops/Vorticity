@@ -513,6 +513,15 @@ internal sealed class QueryMemory : IDisposable
     /// <summary>Whether no work of a question goes on beside the piece that asks that would make room for <paramref name="bytes"/> more.</summary>
     internal bool NoneElseGoesOn(long bytes) => _budget.NoneGoesOn(bytes, asking: 1);
 
+    /// <summary>Whether no other question holds memory under its budget nor the process's.</summary>
+    internal bool IsAlone => _budget.ActiveQueries <= 1 && _budget.Root.ActiveQueries <= 1;
+
+    /// <summary>
+    /// Whether other questions share the budget that would not grant <paramref name="bytes"/> more, whose memory comes back in
+    /// the line: a lane goes there rather than write its groups to the scratch.
+    /// </summary>
+    internal bool OthersShare(long bytes) => _budget.OthersShare(bytes, Held);
+
     /// <summary>Whether no work waits for memory under the query's budget nor the process's: work that comes joins the line otherwise.</summary>
     internal bool LineIsEmpty => _budget.LineIsEmpty;
 
@@ -523,7 +532,7 @@ internal sealed class QueryMemory : IDisposable
     /// one that does; or, with <paramref name="gives"/>, when it is to give back what it holds to the first of the line.
     /// </summary>
     /// <exception cref="OperationCanceledException">The wait was cancelled; nothing is held.</exception>
-    internal async ValueTask<bool> TurnAsync(long bytes, MemoryStep step, bool gives, CancellationToken cancellationToken)
+    internal async ValueTask<bool> TurnAsync(long bytes, MemoryStep step, long gives, CancellationToken cancellationToken)
     {
         if (await _budget.TurnAsync(bytes, step, gives, cancellationToken).ConfigureAwait(false) is not { } grant)
         {

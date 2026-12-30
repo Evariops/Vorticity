@@ -191,10 +191,10 @@ internal sealed class MemoryStep : IDisposable
     /// <param name="cancellationToken">Cancels the wait.</param>
     /// <param name="writes">As for <see cref="HoldAsync"/>.</param>
     /// <param name="gives">
-    /// Whether the piece holds memory it gives back when told no, then asks again: false comes then for the first of the line
+    /// The bytes the piece holds that it gives back when told no, then asks again: false comes then for the first of the line
     /// too, another question's, which needs that memory (<see cref="ToldToGive"/>).
     /// </param>
-    internal async ValueTask<bool> RoomAsync(long bytes, CancellationToken cancellationToken, bool writes = false, bool gives = false)
+    internal async ValueTask<bool> RoomAsync(long bytes, CancellationToken cancellationToken, bool writes = false, long gives = 0)
     {
         long more = bytes - _ahead;
         if (more <= 0)
@@ -207,7 +207,7 @@ internal sealed class MemoryStep : IDisposable
         while (!held)
         {
             ToldToGive = false;
-            held = await _memory.TurnAsync(more, this, gives || givesWay is not null, cancellationToken).ConfigureAwait(false);
+            held = await _memory.TurnAsync(more, this, givesWay is null ? gives : Math.Max(gives, _memory.Held), cancellationToken).ConfigureAwait(false);
             if (held || givesWay is null)
             {
                 break;
@@ -261,7 +261,21 @@ internal sealed class MemoryStep : IDisposable
     internal void TellToGive()
     {
         ToldToGive = true;
+        _giving = true;
+        _memory.Budget.Giving(1);
         Resume();
+    }
+
+    // Told to give back what it holds, until it waits again or ends: the first of a line tells no other meanwhile.
+    private bool _giving;
+
+    private void Gave()
+    {
+        if (_giving)
+        {
+            _giving = false;
+            _memory.Budget.Giving(-1);
+        }
     }
 
     /// <summary><paramref name="bytes"/> of what the piece holds ahead are another account's of its question from now on, which gives them back.</summary>
@@ -273,6 +287,7 @@ internal sealed class MemoryStep : IDisposable
     /// <summary>The piece waits in its budget's line: out of the work that goes on.</summary>
     internal void Park()
     {
+        Gave();
         if (Interlocked.Exchange(ref _waiting, 1) == 0)
         {
             _memory.StepWaits(1);
@@ -365,6 +380,7 @@ internal sealed class MemoryStep : IDisposable
         }
 
         _ended = true;
+        Gave();
         GiveBackAhead();
         Resume();
         _memory.StepEnded();

@@ -24,15 +24,18 @@ internal sealed class InjectedRefusals : IDisposable
     private readonly int _oneIn;
     private readonly ulong _seed;
     private readonly bool _past;
+    private readonly bool _heap;
     private readonly InjectedRefusals? _outer;
     private long _asked;
     private long _refused;
+    private int _heapFailed;
     private bool _disposed;
 
-    private InjectedRefusals(int oneIn, int seed, bool past)
+    private InjectedRefusals(int oneIn, int seed, bool past, bool heap)
     {
         _oneIn = oneIn;
         _past = past;
+        _heap = heap;
         _seed = (ulong)seed;
         _outer = s_current.Value;
     }
@@ -40,18 +43,22 @@ internal sealed class InjectedRefusals : IDisposable
     /// <summary>The takes asked while armed.</summary>
     internal long Asked => Atomic.Read(ref _asked);
 
+    /// <summary>The times the heap ran out (<see cref="FailHeap"/>).</summary>
+    internal int HeapFailed => Volatile.Read(ref _heapFailed);
+
     /// <summary>The takes refused.</summary>
     internal long Refused => Atomic.Read(ref _refused);
 
     /// <summary>
     /// Refuses one take in <paramref name="oneIn"/> of the work this flow runs, until disposed: the draws follow
     /// <paramref name="seed"/>. With <paramref name="past"/>, the takes past a budget's ceiling are refused as often too, as in a
-    /// process that has no room left of its own (<see cref="RefusePast"/>).
+    /// process that has no room left of its own (<see cref="RefusePast"/>). With <paramref name="heap"/>, the heap itself runs
+    /// out as often where work that starts again makes objects of its own (<see cref="FailHeap"/>).
     /// </summary>
-    internal static InjectedRefusals Arm(int oneIn, int seed, bool past = false)
+    internal static InjectedRefusals Arm(int oneIn, int seed, bool past = false, bool heap = false)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(oneIn, 1);
-        InjectedRefusals armed = new InjectedRefusals(oneIn, seed, past);
+        InjectedRefusals armed = new InjectedRefusals(oneIn, seed, past, heap);
         s_current.Value = armed;
         Interlocked.Increment(ref s_armed);
         return armed;
@@ -67,6 +74,18 @@ internal sealed class InjectedRefusals : IDisposable
     /// <summary>Whether this take past a budget's ceiling is refused, as <see cref="Refuse"/> says of those within it.</summary>
     internal static bool RefusePast() =>
         Volatile.Read(ref s_armed) > 0 && s_current.Value is { _past: true } armed && !Volatile.Read(ref armed._disposed) && armed.Draw();
+
+    /// <summary>Throws as a heap with no room does, when this flow is armed for it and its draw falls.</summary>
+    internal static void FailHeap()
+    {
+        if (Volatile.Read(ref s_armed) > 0 && s_current.Value is { _heap: true } armed && !Volatile.Read(ref armed._disposed) && armed.Draw())
+        {
+            Interlocked.Increment(ref armed._heapFailed);
+
+            // Longer than any array may be: the runtime throws the very exception of a heap with no room.
+            GC.KeepAlive(new byte[int.MaxValue]);
+        }
+    }
 
     public void Dispose()
     {

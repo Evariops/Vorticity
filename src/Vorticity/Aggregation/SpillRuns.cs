@@ -534,6 +534,15 @@ internal sealed class SpillRun(SpillFile file)
     /// <summary>The bits a run's sections take of a hash.</summary>
     internal const int SectionBits = 8;
 
+    /// <summary>What a run holds in memory for as long as the query reads it: where its sections start, and their entries.</summary>
+    internal const int PlacesBytes = ((Sections + 1) * sizeof(long)) + (Sections * sizeof(int));
+
+    /// <summary>
+    /// The fewest bytes of groups worth a run: sixteen times its places. A share of the budget alone let the least fall with
+    /// it: 32 questions short of memory wrote runs of 64 rows, 118,000 of them, whose places held 370 MiB of the gibibyte.
+    /// </summary>
+    internal const int LeastBytes = 16 * PlacesBytes;
+
     internal SpillFile File { get; } = file;
 
     /// <summary>Where each section starts in the file, then where the last ends.</summary>
@@ -657,7 +666,8 @@ internal sealed class SpillRun(SpillFile file)
 /// <summary>
 /// The bytes of a spill on their way to its file, or read back from it: a page, appended to the file once
 /// full, grown past it only for a section that must be written whole, and counted in the query's memory,
-/// past its budget if it must, given back when it is let go.
+/// past its budget if it must, given back when it is let go. Its bytes are the pool's: a table that goes to the scratch
+/// takes one, as does each part read back, and 32 questions short of memory made 2.4 GiB of new arrays of them.
 /// </summary>
 internal sealed class SpillBuffer
 {
@@ -681,7 +691,7 @@ internal sealed class SpillBuffer
         _memory = memory;
         _writes = true;
         Page = page;
-        _bytes = new byte[page];
+        _bytes = Blocks.Rent<byte>(page).Bytes!;
     }
 
     /// <summary>
@@ -703,13 +713,17 @@ internal sealed class SpillBuffer
     internal static SpillBuffer Growing(QueryMemory memory) => new SpillBuffer(memory);
 
     /// <summary>
-    /// The bytes a lane writes or reads at a time: a 64th of the budget's ceiling shared by the lanes, a
-    /// power of two from 4 KiB to a megabyte. Taken past the budget while the lane gives back what it
-    /// spills, every lane's at once is a sixty-fourth of the ceiling at most.
+    /// The bytes a lane writes or reads at a time: a 64th of the budget's ceiling shared by the lanes, and by the questions
+    /// that hold memory under it, a power of two from 4 KiB to a megabyte. Taken past the budget while the lane gives back
+    /// what it spills, every lane's at once is a sixty-fourth of the ceiling at most.
     /// </summary>
+    /// <remarks>
+    /// Shared by the lanes alone, the pages of 32 questions of eight lanes held 256 MiB of the 600 that a limit of a gibibyte
+    /// left them, from their first run to their end, and the tables had the rest to fold in.
+    /// </remarks>
     internal static int PageOf(QueryMemory? memory, int lanes)
     {
-        long share = (memory?.Ceiling ?? (1L << 26)) / 64 / Math.Max(1, lanes);
+        long share = (memory?.Ceiling ?? (1L << 26)) / 64 / Math.Max(1, lanes) / Math.Max(1, memory?.Budget.ActiveQueries ?? 1);
         return (int)BitOperations.RoundUpToPowerOf2((ulong)Math.Clamp(share, LeastPage, 1 << 20));
     }
 
@@ -781,9 +795,11 @@ internal sealed class SpillBuffer
     /// <summary>The buffer let go, its bytes given back.</summary>
     internal void Release()
     {
-        _memory?.LetGo(_bytes.Length);
+        byte[] bytes = _bytes;
         _bytes = [];
         _length = 0;
+        _memory?.LetGo(bytes.Length);
+        Blocks.ReturnBytes(bytes);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -794,8 +810,7 @@ internal sealed class SpillBuffer
             return;
         }
 
-        int grown = Scratch.Capacity(length, _bytes.Length);
-
+        int grown = (int)Blocks.BytesFor<byte>(Scratch.Capacity(length, _bytes.Length));
         long more = grown - _bytes.Length;
         if (_writes)
         {
@@ -818,7 +833,20 @@ internal sealed class SpillBuffer
             }
         }
 
-        Array.Resize(ref _bytes, grown);
+        byte[] larger;
+        try
+        {
+            larger = Blocks.Rent<byte>(grown).Bytes!;
+        }
+        catch (OutOfMemoryException failure) when (_memory is not null)
+        {
+            _memory.LetGo(more);
+            throw _memory.HeapExceeded("group by", more, again: false, failure);
+        }
+
+        _bytes.AsSpan(0, _length).CopyTo(larger);
+        Blocks.ReturnBytes(_bytes);
+        _bytes = larger;
     }
 }
 
@@ -926,7 +954,8 @@ internal sealed class RunMerge(
     /// would make the room, it keeps half its hashes and leaves the others to a part of their own (<see cref="Halve"/>), a
     /// part of a section's when a section's are too many, read with the section's others and kept apart from them. One group
     /// that outweighs the budget by its distinct values is merged in four times as many passes, and so on, each a read of
-    /// the part's runs that keeps a share of the values alone (<see cref="PairPass"/>).
+    /// the part's runs that keeps a share of the values alone (<see cref="PairPass"/>). A heap that runs out refuses it as
+    /// the budget does.
     /// </summary>
     /// <remarks>
     /// Halves make the part's tables smaller, passes its tables and the distinct pairs of the section it reads, neither the
@@ -952,10 +981,26 @@ internal sealed class RunMerge(
             {
                 return await MergeAsync(SpanOf(part), passes, step, attempt, cancellationToken).ConfigureAwait(false);
             }
-            catch (VortexMemoryException refused) when (refused.Asked > 0)
+            catch (OutOfMemoryException failure) when (past)
+            {
+                throw memory.HeapExceeded("group by", 0, again: false, failure);
+            }
+            catch (Exception failure) when (failure is OutOfMemoryException or VortexMemoryException { Asked: > 0 })
             {
                 ahead?.Release();
-                step.Refused(attempt.Held, refused.Asked);
+                long asked = memory.Ceiling;
+                if (failure is VortexMemoryException refused)
+                {
+                    asked = refused.Asked;
+                }
+                else
+                {
+                    // The heap ran out on an object of its own, a section's states: no count tells what it lacks, and the whole
+                    // budget is asked for, as for a block (QueryMemory.HeapExceeded).
+                    QueryMemoryBudget.Process.MakeRoom();
+                }
+
+                step.Refused(attempt.Held, asked);
                 if (await step.RoomAsync(step.Asked, cancellationToken).ConfigureAwait(false))
                 {
                     continue;
@@ -1213,6 +1258,7 @@ internal sealed class RunMerge(
                 keys.ReadKeys(ref reader, into);
             }
 
+            InjectedRefusals.FailHeap();
             AggregateSlot[] read = AggregationPartition.NewSlots(plan, settled, source, out GroupRecords? records, attempt.Reading);
             try
             {

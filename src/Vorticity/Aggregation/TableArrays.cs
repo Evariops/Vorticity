@@ -278,11 +278,35 @@ internal sealed class TableArrays
     /// An array of <paramref name="length"/> elements that hold references, which no block can: the table's own, zeroed,
     /// its bytes counted as a block's would be.
     /// </summary>
-    /// <exception cref="VortexMemoryException">The query's budget does not grant its bytes.</exception>
+    /// <exception cref="VortexMemoryException">The query's budget does not grant its bytes, or the heap has no room for it.</exception>
     internal T[] Own<T>(int length)
     {
-        Count((long)length * Unsafe.SizeOf<T>(), overdraw: false);
-        return length == 0 ? [] : new T[length];
+        if (length == 0)
+        {
+            return [];
+        }
+
+        long bytes = (long)length * Unsafe.SizeOf<T>();
+        Count(bytes, overdraw: false);
+        try
+        {
+            return new T[length];
+        }
+        catch (OutOfMemoryException) when (_memory is not null)
+        {
+            QueryMemoryBudget.Process.MakeRoom();
+        }
+
+        try
+        {
+            return new T[length];
+        }
+        catch (OutOfMemoryException failure)
+        {
+            Uncount(bytes);
+            Refused = bytes;
+            throw _memory!.HeapExceeded("group by", bytes, again: !Overdraws, failure);
+        }
     }
 
     /// <summary>An array <see cref="Own{T}"/> made, let go to the collector, its bytes given back to the query's memory.</summary>

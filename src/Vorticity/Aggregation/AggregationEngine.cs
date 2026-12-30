@@ -1560,11 +1560,16 @@ internal sealed class AggregationPartition
     /// <summary>
     /// The lane's table emptied once another holds its groups, or the scratch: in place, its arrays kept
     /// at their length and still counted, once its keys are hashed, so that the next table fills them
-    /// without growing; made again otherwise, hashed, what it held given back.
+    /// without growing, while its question has the budget to itself; made again otherwise, hashed, what it held given back.
     /// </summary>
+    /// <remarks>
+    /// Kept whatever the budget had left, the arrays of an empty table were most of a small one: 5.2 MiB of 5.7, under which
+    /// a lane wrote each 64 rows as a run that gave nothing back, 16,600 of them for a group by that needs 50. And kept while
+    /// others shared the budget, they weighed a megabyte or two a lane that no one could have.
+    /// </remarks>
     internal void Emptied()
     {
-        if (_hashed)
+        if (_hashed && Memory is not { IsAlone: false })
         {
             Keys!.Keep([]);
             Records?.Keep([]);
@@ -1576,16 +1581,18 @@ internal sealed class AggregationPartition
             // What it reserved for the sketches it let go of goes back too: kept, it left the next ones no room.
             TrimOutside();
             Recount();
-        }
-        else
-        {
-            // The key blocks the table counted, kept: its keys go.
-            (long range, long code, long hashed) = Keys!.Blocks;
-            _evictedBlocks = (_evictedBlocks.ByRange + range, _evictedBlocks.ByCode + code, _evictedBlocks.Hashed + hashed);
-            GiveBack();
-            Renew();
+            if (Memory is not { } memory || Pressing() is not (> 0 and long pressing) || memory.CanGrow(pressing))
+            {
+                _arrays?.Relieved();
+                return;
+            }
         }
 
+        // The key blocks the table counted, kept: its keys go.
+        (long range, long code, long hashed) = Keys!.Blocks;
+        _evictedBlocks = (_evictedBlocks.ByRange + range, _evictedBlocks.ByCode + code, _evictedBlocks.Hashed + hashed);
+        GiveBack();
+        Renew();
         _arrays?.Relieved();
     }
 
@@ -2201,14 +2208,16 @@ internal sealed class AggregationPartition
 
     /// <summary>
     /// Whether the groups the lane can write to the scratch, the core's, or its table's, weigh too little to be worth a run: the
-    /// lanes' together a sixteenth of the budget at most.
+    /// lanes' together a sixteenth of the budget at most, or a lane's less than <see cref="SpillRun.LeastBytes"/>.
     /// </summary>
     private bool WeighsLittle
     {
         get
         {
             long least = Math.Min(Memory!.Ceiling / 16, MostKeptPast);
-            return _core is { } lane ? lane.Core.HeldBytes < least : TableBytes < least / Math.Max(1, Pressure?.Running ?? Lanes);
+            return _core is { } lane
+                ? lane.Core.HeldBytes < Math.Max(SpillRun.LeastBytes, least)
+                : TableBytes < Math.Max(SpillRun.LeastBytes, least / Math.Max(1, Pressure?.Running ?? Lanes));
         }
     }
 
@@ -2229,19 +2238,24 @@ internal sealed class AggregationPartition
     {
         MemoryStep step = Step!;
         bool gave = true;
-        while (gave && Gives)
+        long given = 0;
+        while (gave && (Gives || given > 0))
         {
             Stock(rows);
-            if (await step.RoomAsync(MostFor(rows), cancellationToken, gives: true).ConfigureAwait(false))
+            long holds = _core?.Core.HeldBytes ?? TableBytes;
+            if (await step.RoomAsync(given + MostFor(rows), cancellationToken, gives: Gives ? holds : 0).ConfigureAwait(false))
             {
                 return;
             }
 
-            if (!step.ToldToGive && WeighsLittle)
+            if (!step.ToldToGive && (given > 0 || WeighsLittle))
             {
                 break;
             }
 
+            // Told to give back what it held, for an older question, it goes on once there is room for as much: on the first
+            // bytes that came free, 32 questions each took a little again, and the first of them had them all write it anew.
+            given = step.ToldToGive ? holds : 0;
             gave = await GiveAsync(step, cancellationToken).ConfigureAwait(false);
         }
 
@@ -2496,7 +2510,7 @@ internal sealed class AggregationPartition
     private async ValueTask EmptyIntoAsync(GroupCore core, MemoryStep? step, CancellationToken cancellationToken)
     {
         long emptied = core.EmptyingBytes(Keys!.Count);
-        if (step is not null && !await step.RoomAsync(emptied, cancellationToken, gives: core.Spills).ConfigureAwait(false))
+        if (step is not null && !await step.RoomAsync(emptied, cancellationToken, gives: core.Spills ? TableBytes : 0).ConfigureAwait(false))
         {
             if (core.Spills)
             {
@@ -2634,8 +2648,10 @@ internal sealed class AggregationPartition
         {
             _stayed = true;
             _spilling = true;
-            if (!MemoryPressed())
+            if (!MemoryPressed() || Memory!.OthersShare(Pressing()))
             {
+                // What other questions hold comes back in the line, which the lane joins before its next rows: the first to
+                // begin has it from the last, whose groups go to the scratch instead of its own.
                 return;
             }
 
@@ -2950,14 +2966,20 @@ internal sealed class AggregationPartition
             return false;
         }
 
+        return Pressing() is > 0 and long pressing && !memory.CanGrow(pressing);
+    }
+
+    /// <summary>What the lanes that still grow a table ask the budget for before their next batch (<see cref="MemoryPressed"/>); 0 for nothing.</summary>
+    private long Pressing()
+    {
         int running = Math.Max(1, Pressure?.Running ?? 1);
         if (!_spilling)
         {
-            return !memory.CanGrow(((2 * _arrays!.Out) + QueryMemory.Chunk) * running);
+            return ((2 * _arrays!.Out) + QueryMemory.Chunk) * running;
         }
 
         long growth = GrowthFor(_coming);
-        return growth > 0 && !memory.CanGrow((growth + SpillBuffer.PageOf(memory, Lanes)) * running);
+        return growth > 0 ? (growth + SpillBuffer.PageOf(Memory, Lanes)) * running : 0;
     }
 
     /// <summary>

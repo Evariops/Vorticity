@@ -144,7 +144,7 @@ internal abstract class MemoryKeySource : KeySource
         }
 
         using MemoryStep step = _memory.Step();
-        if (!await step.RoomAsync(bytes, cancellationToken, gives: true).ConfigureAwait(false))
+        if (!await step.RoomAsync(bytes, cancellationToken, gives: _memory.Held).ConfigureAwait(false))
         {
             return false;
         }
