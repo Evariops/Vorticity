@@ -190,7 +190,7 @@ internal sealed class OrderedEntries<T, TOrder> : IDisposable
         try
         {
             int page = Math.Max(1, SpillBuffer.PageOf(memory, lanes: 1) / Unsafe.SizeOf<T>());
-            long room = Math.Max(memory!.Ceiling / 16, memory.Ceiling - memory.Held);
+            long room = memory!.Room;
             int most = (int)Math.Clamp(room / 4 / Blocks.BytesFor<T>(page), 2, int.MaxValue);
             while (runs.Count > most)
             {

@@ -275,7 +275,7 @@ internal sealed class RunGather : IDisposable
     internal static RunGather Of(RunSpan[] spans, QueryMemory memory, int lanes, SpillFile file)
     {
         long least = (long)BitOperations.RoundUpToPowerOf2((ulong)spans.Length * LeastShare);
-        long most = Math.Clamp((long)spans.Length * SpillBuffer.PageOf(memory, lanes), least, Math.Max(least, RunsAhead.BytesOf(memory.Ceiling) / Math.Max(1, lanes)));
+        long most = Math.Clamp((long)spans.Length * SpillBuffer.PageOf(memory, lanes), least, Math.Max(least, RunsAhead.BytesOf(memory.Share) / Math.Max(1, lanes)));
         long bytes = memory.Tool((long)BitOperations.RoundUpToPowerOf2((ulong)most), least);
         return new RunGather(spans, spans.Length, step: null, bytes, memory, lanes, file);
     }
@@ -304,7 +304,7 @@ internal sealed class RunGather : IDisposable
         MemoryStep step = memory.Step();
         try
         {
-            for (long bytes = RunsAhead.BytesOf(memory.Ceiling); bytes / fan > 0; bytes /= 2)
+            for (long bytes = RunsAhead.BytesOf(memory.Share); bytes / fan > 0; bytes /= 2)
             {
                 long gathering = Math.Max(spans.Length, written / (bytes / fan)) + (written / WriteBytes);
                 if (2 * (gathering + after) >= most)

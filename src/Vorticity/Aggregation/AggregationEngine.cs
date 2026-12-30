@@ -5293,7 +5293,7 @@ internal static class AggregationEngine
 
         double slack = Math.Clamp((double)bytes / Math.Max(1, written), 1, 4);
         long perEntry = Math.Max(1, (long)(slack * written / Math.Max(1, entries)));
-        long room = Math.Max(memory.Ceiling / 16, memory.Ceiling - memory.Held);
+        long room = memory.Room;
         int bits = 0;
         while (bits < SpillRun.SectionBits && 2 * (entries >> bits) * perEntry > room / 2)
         {

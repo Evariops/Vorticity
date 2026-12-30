@@ -761,7 +761,7 @@ internal sealed class DistinctBatches : ResultBatches
             }
 
             QueryMemory memory = _memory!;
-            long room = Math.Max(memory.Ceiling / 16, memory.Ceiling - memory.Held);
+            long room = memory.Room;
             int bits = 0;
             while (bits < SpillRun.SectionBits && 4 * (bytes >> bits) > room)
             {

@@ -244,6 +244,16 @@ public sealed class QueryMemoryBudget
     /// <summary>What the queries under the budget may hold at once as things stand: its ceiling, or the process's when that is less.</summary>
     internal long LeastCeiling => _process is null ? CeilingBytes : Math.Min(CeilingBytes, _process.LeastCeiling);
 
+    /// <summary>What each query under the budget may count on: as much as each of the others that hold memory under it, or under the process's when that is less.</summary>
+    internal long LeastShare
+    {
+        get
+        {
+            long share = CeilingBytes / Math.Max(1, ActiveQueries);
+            return _process is null ? share : Math.Min(share, _process.LeastShare);
+        }
+    }
+
     /// <summary>A child's own ceiling: its share of the process's limit as it stands, or the one it was given.</summary>
     private long OwnCeiling => _share > 0 ? ProcessLimit() / _share : _ceiling;
 
