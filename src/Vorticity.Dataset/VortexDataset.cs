@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using Vorticity.Execution;
 using Vorticity.Expressions;
 using Vorticity.IO;
+using Vorticity.Paging;
 using Vorticity.RowEncoding;
 using Vorticity.Scanning;
 using Vorticity.Types;
@@ -1212,8 +1213,7 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
         DatasetSchema schema, bool inKeyOrder = false, long rowBound = 0, bool contents = false, bool synopses = false,
         IReadOnlyDictionary<string, Types.Variants.VariantShredding>? shredded = null, IReadOnlyDictionary<string, int>? variantChunks = null,
         IReadOnlyDictionary<string, Indexes.VariantDirectory>? directories = null, long byteBound = -1, PartitionPostings? postings = null,
-        bool countsPaths = false, QueryMemoryBudget? budget = null, Writing.WriteRoom? room = null,
-        MemoryReserve? reserve = null)
+        bool countsPaths = false, WriterMemory? memory = null)
     {
         RequireConditionalCreation(_store);
         DateTimeOffset started = _options.TimeProvider.GetUtcNow();
@@ -1221,8 +1221,10 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
         Guid identity = Guid.NewGuid();
         string key = CommitKey.ForData(identity.ToString("N", CultureInfo.InvariantCulture));
 
-        // A job's object holds its blocks under the job's writer's budget, which never passes the jobs' (JobMemory).
-        PendingObject pending = new PendingObject(_store, key, budget ?? QueryMemoryBudget.JobsOf(_options.Session), _options.StreamedObjectBytes, byteBound);
+        // A job's object holds its blocks in the job's work (JobMemory), another in one of its own: the bytes that wait for
+        // their commit in a room, its writer's blocks in another, which goes back first.
+        WriterMemory held = memory?.Part() ?? new WriterMemory(_options.Session);
+        PendingObject pending = new PendingObject(_store, key, held, _options.StreamedObjectBytes, byteBound);
         ObjectSegmentSink sink = new ObjectSegmentSink(pending, _options.MaxObjectBytes);
 
         VortexWriteOptions write = _options.Write.WithIdentity(identity) with
@@ -1335,11 +1337,7 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
         write = write with { HashedUnitBytes = HashedUnitBytes };
 
         // The session's degree and its lanes, which every writer of the session shares.
-        // A job's writer takes first from what it reserved on the job's flow (JobMemory.WriterReserve).
-        Buffers.WorkAccount? account = budget is null ? null
-            : reserve is null ? new Buffers.WorkAccount(budget, "writer")
-            : new Buffers.ReservingAccount(budget, "writer", reserve);
-        return new ObjectOutput(this, identity, key, sink.Pending, VortexFileWriter.Create(sink, schema.DType, write, _options.Session, account), started, generation);
+        return new ObjectOutput(this, identity, key, sink.Pending, VortexFileWriter.Create(sink, schema.DType, write, _options.Session, held.Part()), started, generation);
     }
 
     /// <summary>

@@ -9,6 +9,7 @@ using Vorticity.Buffers;
 using Vorticity.Compute;
 using Vorticity.Indexes;
 using Vorticity.Layouts;
+using Vorticity.Paging;
 using Vorticity.RowEncoding;
 using Vorticity.Types;
 using Vorticity.Types.Variants;
@@ -74,10 +75,10 @@ public sealed class DatasetWriter
     private Type? _membersOf;
     private int[]? _members;
 
-    // The account its partitions' stores and its arenas are counted in, under the session's jobs' budget, the process's
-    // without one; closed when the writer is released, and by the collector for one never completed nor abandoned. It
-    // refuses nothing: short of room, the writer writes the rows it holds (HeldAsync).
-    private readonly WorkAccount _account;
+    // Where its partitions' stores and its arenas are counted, under the session's jobs' budget, the process's without one;
+    // given back when the writer is released, and by the collector for one never completed nor abandoned. It is refused
+    // nothing: short of room, the writer writes the rows it holds (HeldAsync).
+    private readonly WriterMemory _memory;
 
     private long _rows;
     private bool _done;
@@ -85,7 +86,7 @@ public sealed class DatasetWriter
     internal DatasetWriter(VortexDataset dataset, DatasetSchema schema, IReadOnlyDictionary<string, VariantShredding>? shredded)
     {
         _dataset = dataset;
-        _account = new WorkAccount(QueryMemoryBudget.JobsOf(dataset.Session), "dataset writer", refuses: false);
+        _memory = new WriterMemory(dataset.Session);
         _schema = schema;
         _shredded = shredded;
         _bufferBytes = dataset.Options.AppendBufferBytes;
@@ -747,7 +748,7 @@ public sealed class DatasetWriter
                 }
             }
 
-            bool lacks = held >= _account.Budget.WorthWriting && !_account.Budget.HasRoom(_account.Held);
+            bool lacks = _memory.Lacks(held);
             if (largest is null || (held < _bufferBytes && !lacks))
             {
                 return;
@@ -810,11 +811,11 @@ public sealed class DatasetWriter
             if (_key is { } key)
             {
                 // The keys of the whole part, their order and the sort's scratch weigh as much as the part: counted with its
-                // stores, in the writer's account.
+                // stores, in the writer's memory.
                 RecordBatch all = RecordBatch.Over(arena, root, 0, null);
                 try
                 {
-                    keys = key.Encode(all, _account);
+                    keys = key.Encode(all, _memory.Account);
                 }
                 finally
                 {
@@ -825,7 +826,7 @@ public sealed class DatasetWriter
                 // it was a copy of every column gathered.
                 if (!keys.IsAscending())
                 {
-                    order = Blocks.Rent<int>(_account, rows);
+                    order = Blocks.Rent<int>(_memory.Account, rows);
                     Span<int> places = order;
                     for (int i = 0; i < rows; i++)
                     {
@@ -848,7 +849,7 @@ public sealed class DatasetWriter
                 // do, and the object's lanes and ranges are cut there (DatasetOptions.GroupRows); a block at most without the
                 // room for as many rows again, which a batch is gathered in: the chunks are the writer's to cut either way.
                 int batchRows = writer.GroupRows is > 0 and < WrittenRows ? (int)writer.GroupRows : WrittenRows;
-                if (writer.BlockRows > 0 && !_account.Budget.HasRoom(store.CommittedBytes))
+                if (writer.BlockRows > 0 && !_memory.Room.HasRoomFor(store.CommittedBytes))
                 {
                     batchRows = Math.Min(batchRows, writer.BlockRows);
                 }
@@ -899,7 +900,7 @@ public sealed class DatasetWriter
             }
 
             keys?.Dispose();
-            Blocks.Return(_account, order);
+            Blocks.Return(_memory.Account, order);
 
             // The object's writer ended, or given up: it wrote what it reads of them.
             foreach (ObjectDictionary dictionary in _declared)
@@ -981,12 +982,12 @@ public sealed class DatasetWriter
     private StructStore NewStore()
     {
         VortexSessionOptions options = _dataset.Session.Options;
-        return ColumnStores.Root(_schema.DType, _account, options.Extensions);
+        return ColumnStores.Root(_schema.DType, _memory.Account, options.Extensions);
     }
 
-    private CanonicalArena Arena() => _arena ??= new CanonicalArena(64, _account);
+    private CanonicalArena Arena() => _arena ??= new CanonicalArena(64, _memory.Account);
 
-    private CanonicalArena Scratch() => _scratch ??= new CanonicalArena(64, _account);
+    private CanonicalArena Scratch() => _scratch ??= new CanonicalArena(64, _memory.Account);
 
     private void ThrowIfDone() => ObjectDisposedException.ThrowIf(_done, this);
 
@@ -1010,7 +1011,7 @@ public sealed class DatasetWriter
         _typedBuilder = null;
         _arena?.Reset();
         _scratch?.Reset();
-        _account.Dispose();
+        _memory.Dispose();
     }
 
     /// <summary>One partition's rows: its value, row-encoded, empty for the one partition, and the store that holds them.</summary>

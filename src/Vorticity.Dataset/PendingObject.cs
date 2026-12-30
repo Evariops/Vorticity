@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Buffers;
 using Vorticity.IO;
+using Vorticity.Paging;
 using Vorticity.Writing;
 
 namespace Vorticity.Dataset;
@@ -50,8 +51,8 @@ internal sealed class PendingObject : IAsyncDisposable
     private readonly string _key;
     private readonly long _streamedFrom;
 
-    // The chunks held and the segments the pipe streams through, counted under the object's account until it ends.
-    private readonly WorkAccount _account;
+    // Where the chunks held and the segments the pipe streams through are counted, until the object ends.
+    private readonly WriterMemory _memory;
     private readonly AccountMemoryPool _pool;
     private bool _released;
     private readonly List<IMemoryOwner<byte>> _chunks = [];
@@ -97,11 +98,11 @@ internal sealed class PendingObject : IAsyncDisposable
     private Ending? _end;
 
     /// <summary>
-    /// The bytes of <paramref name="key"/> to be, counted under <paramref name="budget"/>: held up to <paramref name="streamedFrom"/>
+    /// The bytes of <paramref name="key"/> to be, counted in <paramref name="memory"/>, which goes back as the object ends: held up to <paramref name="streamedFrom"/>
     /// bytes, and streamed past them. A <paramref name="bound"/> is the most bytes the object takes if it streams, which the
     /// store sizes its parts from (<see cref="ObjectBound"/>); -1 for none, the length then unknown to the store until the end.
     /// </summary>
-    internal PendingObject(IObjectStore store, string key, QueryMemoryBudget budget, long streamedFrom, long bound)
+    internal PendingObject(IObjectStore store, string key, WriterMemory memory, long streamedFrom, long bound)
     {
         ArgumentNullException.ThrowIfNull(store);
         ObjectKey.Check(key);
@@ -111,8 +112,8 @@ internal sealed class PendingObject : IAsyncDisposable
         _key = key;
         _streamedFrom = streamedFrom;
         Bound = bound < 0 ? -1 : Math.Max(bound, streamedFrom);
-        _account = new WorkAccount(budget, "segment sink", refuses: false);
-        _pool = new AccountMemoryPool(_account);
+        _memory = memory;
+        _pool = new AccountMemoryPool(memory.Account);
     }
 
     private enum Ending
@@ -179,12 +180,12 @@ internal sealed class PendingObject : IAsyncDisposable
 
     /// <summary>
     /// Takes <paramref name="data"/>, held in the chunks, or sent to the store once the object passes the threshold, or once
-    /// the memory has no room for as many bytes again (<see cref="QueryMemoryBudget.Lacks"/>).
+    /// the memory has no room for as many bytes again (<see cref="WriterMemory.Lacks"/>).
     /// </summary>
     internal ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_end is not null, this);
-        if (_pipe is not null || _written + data.Length > _streamedFrom || _account.Budget.Lacks(_written))
+        if (_pipe is not null || _written + data.Length > _streamedFrom || _memory.Lacks(_written))
         {
             return StreamAsync(data, cancellationToken);
         }
@@ -400,17 +401,17 @@ internal sealed class PendingObject : IAsyncDisposable
 
         if (_tail is null || _tailUsed + data.Length > _tail.Length)
         {
-            // Up to MostTailBytes an object written, counted in the object's account. The copy only spares a read of the
+            // Up to MostTailBytes an object written, counted in the object's memory. The copy only spares a read of the
             // object once put: without the room for it, it is given up as past its bound, and the write goes on.
             int length = Math.Max(_tailUsed + data.Length, Math.Max((_tail?.Length ?? 0) * 2, 64 << 10));
-            if (_account.Budget.Lacks(length))
+            if (_memory.Lacks(length))
             {
                 ReleaseTail();
                 _tailFrom = -1;
                 return;
             }
 
-            byte[] grown = Blocks.Rent<byte>(_account, length).Array();
+            byte[] grown = Blocks.Rent<byte>(_memory.Account, length).Array();
             _tail?.AsSpan(0, _tailUsed).CopyTo(grown);
             ReleaseTail();
             _tail = grown;
@@ -424,7 +425,7 @@ internal sealed class PendingObject : IAsyncDisposable
     {
         if (_tail is not null)
         {
-            Blocks.Return(_account, new Block<byte>(_tail, _tail.Length));
+            Blocks.Return(_memory.Account, new Block<byte>(_tail, _tail.Length));
             _tail = null;
         }
     }
@@ -517,7 +518,7 @@ internal sealed class PendingObject : IAsyncDisposable
         _chunks[chunk].Memory[..(chunk == _chunks.Count - 1 ? _used : SizeOf(chunk))];
 
     /// <summary>
-    /// Gives back what the object holds, once it ended: its chunks, its tail's copy, its pool and its account. A commit, a
+    /// Gives back what the object holds, once it ended: its chunks, its tail's copy, its pool and its memory. A commit, a
     /// discard and a dispose each call it, the first alone giving anything back.
     /// </summary>
     private void Release()
@@ -536,7 +537,7 @@ internal sealed class PendingObject : IAsyncDisposable
         _chunks.Clear();
         ReleaseTail();
         _pool.Dispose();
-        _account.Dispose();
+        _memory.Dispose();
         _stopPut?.Dispose();
     }
 

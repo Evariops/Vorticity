@@ -300,15 +300,14 @@ internal sealed partial class DatasetScanBuilder
         (RollupChoice? rollups, List<Planned> units) = await UnitsAsync(answer, explain: false, read: true, shelf, cancellationToken).ConfigureAwait(false);
         using CancellationTokenSource stopped = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         int width = Math.Max(1, _dataset.Session.Options.MaxConcurrentReads);
-        // Under the question's account; the process's for states asked of no question, which the arena's reset gives back.
-        CanonicalArena arena = new CanonicalArena(answer.Nodes, _account ?? QueryMemoryBudget.Process.Account);
+        CanonicalArena arena = new CanonicalArena(answer.Nodes, MadeAccount);
 
         // The objects that read their rows next, opened ahead by the scan's opener, so that each one's open is not a round trip
         // after the reads of the one before; the parts that read their rows take over their leases. A scan of one unit opens
         // nothing ahead, nor does a lane's piece whose question's opener did. Eight at most were opened ahead and left in the
         // handle's cache, one round trip of eight opens for every eight objects.
         ObjectOpener? opener = units.Count > 1 && _opener is null && _question?.Opener is null && MayOpenAhead
-            ? ObjectOpener.Start(_dataset, _version, _memory, _counters, stopped.Token)
+            ? ObjectOpener.Start(_dataset, _version, _work, _counters, stopped.Token)
             : null;
         _opener ??= opener;
         int openSeen = 0;

@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Execution;
 using Vorticity.IO;
+using Vorticity.Paging;
 using Vorticity.Scanning;
 using Vorticity.Types;
 using Vorticity.Types.Variants;
@@ -25,9 +26,10 @@ namespace Vorticity.Dataset;
 /// <remarks>
 /// <para>
 /// The copy holds the object's rows in their order, those deleted included, so the entry's deletion vector
-/// applies to it as to the object. Its memory, as large as the object, is reserved from the session's query
-/// memory budget before it is made; when the budget refuses it, no copy is made, and the questions parse the
-/// object as it lies. A copy is dropped once its object has left level 0, which the next read of the memo finds.
+/// applies to it as to the object. Its memory, as large as the object, is taken under the session's query
+/// memory budget before it is made; when there is no room for it, no copy is made, and the questions parse the
+/// object as it lies. A copy is dropped once its object has left level 0, which the next read of the memo finds, or
+/// when a question lacks its room.
 /// </para>
 /// <para>
 /// No question waits on a copy: one copy of an object is made at a time, beside the questions, which parse the
@@ -193,13 +195,14 @@ internal sealed class LevelZeroMemo : IAsyncDisposable
 
     /// <summary>
     /// The copy of the object <paramref name="entry"/> names, its keys <paramref name="keys"/> and those of the copy held
-    /// shredded, made beside the questions and kept for those after: its memory, as large as the object, reserved before it
-    /// is made, and refused, nothing made only to be let go. A copy that fails leaves the questions to parse the object as
+    /// shredded, made beside the questions and kept for those after: its memory, as large as the object, taken before it is
+    /// made, and refused, nothing made only to be let go. A copy that fails leaves the questions to parse the object as
     /// it lies.
     /// </summary>
     private async Task CopyBesideAsync(VortexDataset dataset, DatasetSnapshot version, ObjectEntry entry, IReadOnlyDictionary<string, string[]> keys)
     {
         CancellationToken stopping = _stopping.Token;
+        CopyMemory? memory = null;
         try
         {
             Dictionary<string, HashSet<string>> wanted = Wanted(keys, null);
@@ -219,47 +222,31 @@ internal sealed class LevelZeroMemo : IAsyncDisposable
                 wanted = Wanted(keys, held.Keys);
             }
 
-            QueryMemoryBudget budget = QueryMemoryBudget.Of(dataset.Session);
-            long reserved = Math.Max(entry.Bytes, 1);
-            if (!budget.TryReserve(reserved))
+            memory = new CopyMemory(dataset.Session);
+            if (!memory.TryHold(Math.Max(entry.Bytes, 1)))
             {
                 Atomic.Increment(ref _refused);
                 return;
             }
 
-            Copy? made;
-            try
-            {
-                made = await CopyAsync(dataset, version, entry, wanted, budget, reserved, stopping).ConfigureAwait(false);
-            }
-            catch
-            {
-                budget.Release(reserved);
-                throw;
-            }
-
+            Copy? made = await CopyAsync(dataset, version, entry, wanted, memory, stopping).ConfigureAwait(false);
             if (made is null)
             {
-                budget.Release(reserved);
                 return;
             }
 
-            // The reservation brought to the copy's bytes: past it, and refused the rest, the copy is let go.
+            // What is held brought to the copy's bytes: past it, and refused the rest, the copy is let go.
             Atomic.Increment(ref _shredded);
-            if (made.Bytes > reserved && !budget.TryReserve(made.Bytes - reserved))
+            if (!memory.TryHold(made.Bytes))
             {
-                budget.Release(reserved);
                 Atomic.Increment(ref _refused);
                 await made.DropAsync().ConfigureAwait(false);
                 return;
             }
 
-            if (made.Bytes < reserved)
-            {
-                budget.Release(reserved - made.Bytes);
-            }
-
-            made.Release = () => budget.Release(made.Bytes);
+            made.Memory = memory;
+            memory.LetGo = () => LetGo(entry.Uid, made);
+            memory = null;
             if (held is not null)
             {
                 await DropAsync(entry.Uid, held).ConfigureAwait(false);
@@ -288,6 +275,7 @@ internal sealed class LevelZeroMemo : IAsyncDisposable
         }
         finally
         {
+            memory?.Dispose();
             lock (_copies)
             {
                 _making.Remove(entry.Uid);
@@ -422,6 +410,31 @@ internal sealed class LevelZeroMemo : IAsyncDisposable
         }
     }
 
+    /// <summary>Drops <paramref name="copy"/> for a question that lacks its room, on any flow: closed once the last question on it is done.</summary>
+    private void LetGo(UInt128 uid, Copy copy)
+    {
+        lock (_copies)
+        {
+            if (_disposed || !_copies.TryGetValue(uid, out Copy? held) || !ReferenceEquals(held, copy))
+            {
+                return;
+            }
+
+            _copies.Remove(uid);
+            Recount();
+        }
+
+        Task dropped = Execution.Waits.StartAsync(copy.DropAsync);
+        lock (_copies)
+        {
+            _dropping.RemoveAll(static ended => ended.IsCompleted);
+            _dropping.Add(dropped);
+        }
+    }
+
+    // The copies being closed for want of their room, awaited as the memo is let go; under the lock of the copies.
+    private readonly List<Task> _dropping = [];
+
     private async ValueTask DropAsync(UInt128 uid, Copy copy)
     {
         lock (_copies)
@@ -457,15 +470,16 @@ internal sealed class LevelZeroMemo : IAsyncDisposable
 
     /// <summary>
     /// The object <paramref name="entry"/> names written again in memory (<see cref="ShredAsync"/>), its keys counted, then
-    /// its rows written, two passes over its rows: over its bytes read once into memory the budget holds as long as the copy
-    /// is made, as large as the object; through its open, which reads it twice, when the budget refuses them. Three objects
+    /// its rows written, two passes over its rows: over its bytes read once into memory held as long as the copy is made, as
+    /// large as the object; through its open, which reads it twice, when there is no room for them. Three objects
     /// of level 0 of the logs of S1, of 9 to 12 MB, read 66 MB for a question on one of their keys, twice their bytes.
     /// </summary>
     private static async ValueTask<Copy?> CopyAsync(
-        VortexDataset dataset, DatasetSnapshot version, ObjectEntry entry, Dictionary<string, HashSet<string>> wanted, QueryMemoryBudget budget,
-        long reserved, CancellationToken cancellationToken)
+        VortexDataset dataset, DatasetSnapshot version, ObjectEntry entry, Dictionary<string, HashSet<string>> wanted, CopyMemory memory,
+        CancellationToken cancellationToken)
     {
-        if (entry.Bytes <= 0 || entry.Bytes > Array.MaxLength || !budget.TryReserve(entry.Bytes))
+        long reserved = memory.Held;
+        if (entry.Bytes <= 0 || entry.Bytes > Array.MaxLength || !memory.TryHold(reserved + entry.Bytes))
         {
             ObjectLease original = await version.RentAsync(entry, cancellationToken, rows: true).ConfigureAwait(false);
             await using (original.ConfigureAwait(false))
@@ -501,7 +515,7 @@ internal sealed class LevelZeroMemo : IAsyncDisposable
         }
         finally
         {
-            budget.Release(entry.Bytes);
+            memory.TryHold(reserved);
         }
     }
 
@@ -607,6 +621,7 @@ internal sealed class LevelZeroMemo : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         List<(UInt128, Copy)> all;
+        Task[] dropping;
         lock (_copies)
         {
             if (_disposed)
@@ -626,11 +641,64 @@ internal sealed class LevelZeroMemo : IAsyncDisposable
         lock (_copies)
         {
             all = [.. System.Linq.Enumerable.Select(_copies, c => (c.Key, c.Value))];
+            dropping = [.. _dropping];
         }
 
         foreach ((UInt128 uid, Copy copy) in all)
         {
             await DropAsync(uid, copy).ConfigureAwait(false);
+        }
+
+        await Task.WhenAll(dropping).ConfigureAwait(false);
+    }
+
+    /// <summary>What a copy holds of the memory of its session's questions: a work of its own, which gives way to whoever lacks its room.</summary>
+    private sealed class CopyMemory : IDisposable
+    {
+        private readonly WorkOwner _owner;
+        private readonly Room _room;
+        private readonly Work.Visit _away;
+
+        internal CopyMemory(VortexSession session)
+        {
+            _owner = new WorkOwner(QueryMemoryBudget.Start(session));
+            _room = _owner.Work.OpenRoom();
+
+            // It goes on with nothing: nobody waits for what it would give back by itself.
+            _away = _owner.Work.AtCaller();
+        }
+
+        /// <summary>The bytes held.</summary>
+        internal long Held { get; private set; }
+
+        /// <summary>Has the copy let go of, for whoever lacks its room; null while it is made.</summary>
+        internal Action? LetGo
+        {
+            set => _room.LetAheadGo = value;
+        }
+
+        /// <summary>Holds <paramref name="bytes"/>, more or fewer than it did; false, and nothing changed, when there is no room for them.</summary>
+        internal bool TryHold(long bytes)
+        {
+            if (bytes > Held && !_room.Ahead.TryTake(bytes - Held))
+            {
+                return false;
+            }
+
+            if (bytes < Held)
+            {
+                _room.Ahead.Give(Held - bytes);
+            }
+
+            Held = bytes;
+            return true;
+        }
+
+        public void Dispose()
+        {
+            _away.Dispose();
+            _room.Dispose();
+            _owner.Dispose();
         }
     }
 
@@ -645,8 +713,8 @@ internal sealed class LevelZeroMemo : IAsyncDisposable
 
         internal Dictionary<string, HashSet<string>> Keys { get; } = keys;
 
-        /// <summary>What gives the copy's bytes back to the budget once it is closed; null when the budget never held them.</summary>
-        internal Action? Release { get; set; }
+        /// <summary>Where the copy's bytes are counted, given back once it is closed; null for a copy not kept.</summary>
+        internal CopyMemory? Memory { get; set; }
 
         internal bool Covers(Dictionary<string, HashSet<string>> wanted)
         {
@@ -701,8 +769,8 @@ internal sealed class LevelZeroMemo : IAsyncDisposable
 
         private async ValueTask CloseAsync()
         {
-            Release?.Invoke();
-            Release = null;
+            Memory?.Dispose();
+            Memory = null;
             await file.DisposeAsync().ConfigureAwait(false);
         }
     }

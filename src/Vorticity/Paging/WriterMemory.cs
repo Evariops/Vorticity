@@ -26,16 +26,41 @@ internal sealed class WriterMemory : IDisposable
     // The calls under way, one within the other.
     private int _calls;
 
+    // What this is a part of, whose work it is.
+    private readonly WriterMemory? _whole;
+
     /// <summary>The memory of a writer on its own in <paramref name="session"/>.</summary>
     internal WriterMemory(VortexSession session)
+        : this(new WorkOwner(QueryMemoryBudget.JobsOf(session).Begin(session)))
     {
-        _owner = new WorkOwner(QueryMemoryBudget.JobsOf(session).Begin(session));
-        Room = _owner.Work.OpenRoom();
-        _away = _owner.Work.AtCaller();
     }
 
     /// <summary>The memory of a writer that is part of <paramref name="work"/>.</summary>
     internal WriterMemory(Work work) => Room = work.OpenRoom();
+
+    private WriterMemory(WorkOwner owner)
+    {
+        _owner = owner;
+        Room = owner.Work.OpenRoom();
+        _away = owner.Work.AtCaller();
+    }
+
+    private WriterMemory(WriterMemory whole)
+    {
+        _whole = whole;
+        GiveBackAhead = whole.GiveBackAhead;
+        Room = whole.Room.Work.OpenRoom();
+    }
+
+    /// <summary>The memory of a sink of no session: under the process's budget.</summary>
+    internal static WriterMemory OfProcess()
+    {
+        QueryMemoryBudget process = QueryMemoryBudget.Process;
+        return new WriterMemory(new WorkOwner(process.Engine.Begin(process.Ceiling)));
+    }
+
+    /// <summary>A room of the same work, given back apart: a writer's, whose sink outlives it, or that of an object of several.</summary>
+    internal WriterMemory Part() => new WriterMemory(this);
 
     /// <summary>The room.</summary>
     internal Room Room { get; }
@@ -70,7 +95,11 @@ internal sealed class WriterMemory : IDisposable
     /// <summary>A call of the writer begins: until it ends (<see cref="IsAtCaller"/>), it gives memory back with nothing from outside.</summary>
     internal void GoesOn()
     {
-        if (_calls++ == 0)
+        if (_whole is not null)
+        {
+            _whole.GoesOn();
+        }
+        else if (_calls++ == 0)
         {
             _away.Dispose();
             _away = default;
@@ -80,7 +109,11 @@ internal sealed class WriterMemory : IDisposable
     /// <summary>A call of the writer ends: it has nothing to do until its caller calls again.</summary>
     internal void IsAtCaller()
     {
-        if (--_calls == 0)
+        if (_whole is not null)
+        {
+            _whole.IsAtCaller();
+        }
+        else if (--_calls == 0)
         {
             _away = _owner?.Work.AtCaller() ?? default;
         }

@@ -12,6 +12,7 @@ using Vorticity.Execution;
 using Vorticity.Expressions;
 using Vorticity.Keys;
 using Vorticity.Layouts;
+using Vorticity.Paging;
 using Vorticity.RowEncoding;
 using Vorticity.Scanning;
 using Vorticity.Types;
@@ -21,15 +22,14 @@ namespace Vorticity.Dataset;
 internal sealed partial class DatasetScanBuilder
 {
     /// <summary>
-    /// Has the scan of an object's rows read ahead (<see cref="ScanBuilder.ReserveReadsAhead"/>), reserved in the question's
-    /// memory. The reservation, held while the scan reads; null when it reads none ahead: an aggregation's lane, granted its
-    /// own, one of objects answered side by side, a scan of a take or in the key's order, or one asked to read nothing ahead,
-    /// or to decode several batches ahead, whose reads go as far.
+    /// The scan of an object's rows, which reads ahead (<see cref="ScanBuilder.WithReadsAhead"/>) but for an aggregation's
+    /// lane, granted its own, one of objects answered side by side, a scan of a take or in the key's order, or one asked to
+    /// read nothing ahead, or to decode several batches ahead, whose reads go as far.
     /// </summary>
-    private QueryMemory.Reservation ReadsAhead(ScanBuilder scan) =>
+    private ScanBuilder ReadsAhead(ScanBuilder scan) =>
         _readAheadGranted || _fannedOut || _options.Prefetch != 1 || _take is not null || _orderPaths is not null
-            ? default
-            : scan.ReserveReadsAhead(_memory);
+            ? scan
+            : scan.WithReadsAhead();
 
     /// <summary>
     /// A lease of <paramref name="held"/>: for a scan that reads keys of variant columns, an object of level 0
@@ -321,6 +321,7 @@ internal sealed partial class DatasetScanBuilder
         int count = 0;
         using CancellationTokenSource stopped = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         SemaphoreSlim? reading = null;
+        CopiedAhead? copies = null;
         Read[]? reads = null;
 
         // The objects the index of a consolidated partition covers are found by it, a page a partition; an object whose blocks
@@ -399,7 +400,7 @@ internal sealed partial class DatasetScanBuilder
                 objects[kept] = (held, null, reads[kept].Kind != ReadKind.Rows);
                 if (reads[kept].Kind != ReadKind.Rows && kept <= ObjectsAhead(held, LookupsAhead) && (kept == 0 || ahead + reads[kept].Rows <= LookupRowsAhead))
                 {
-                    objects[kept] = (held, StartAsync(reads[kept], held, lookup, columns, reading, stopped.Token), true);
+                    objects[kept] = (held, StartAsync(reads[kept], held, lookup, columns, reading, copies, stopped.Token), true);
                     ahead += reads[kept].Rows;
                 }
 
@@ -413,6 +414,7 @@ internal sealed partial class DatasetScanBuilder
             if (read > 1)
             {
                 reading = new SemaphoreSlim(LookupReads);
+                copies = new CopiedAhead(_work);
                 for (int i = 0; i < count; i++)
                 {
                     if (reads[i].Kind == ReadKind.Rows)
@@ -453,7 +455,7 @@ internal sealed partial class DatasetScanBuilder
                     }
 
                     PositionedObject next = objects[started].Held;
-                    objects[started] = (next, StartAsync(reads[started], next, lookup, columns, reading, stopped.Token), objects[started].Looked);
+                    objects[started] = (next, StartAsync(reads[started], next, lookup, columns, reading, copies, stopped.Token), objects[started].Looked);
                     ahead += reads[started].Rows;
                 }
 
@@ -468,9 +470,10 @@ internal sealed partial class DatasetScanBuilder
                     continue;
                 }
 
-                if (found is not null)
+                // Read again below when there was no room for its copies, or someone lacked theirs.
+                if (found is not null && await found.ConfigureAwait(false) is { } copied && copies!.TryTake(copied))
                 {
-                    foreach (RecordBatch batch in await found.ConfigureAwait(false) ?? [])
+                    foreach (RecordBatch batch in copied)
                     {
                         yield return batch;
                     }
@@ -507,7 +510,14 @@ internal sealed partial class DatasetScanBuilder
                 {
                     foreach (RecordBatch batch in await found.ConfigureAwait(false) ?? [])
                     {
-                        batch.Dispose();
+                        if (copies is null)
+                        {
+                            batch.Dispose();
+                        }
+                        else
+                        {
+                            copies.Release(batch);
+                        }
                     }
                 }
 
@@ -515,6 +525,7 @@ internal sealed partial class DatasetScanBuilder
             }
 
             reading?.Dispose();
+            copies?.Dispose();
             if (reads is not null)
             {
                 Array.Clear(reads);
@@ -559,12 +570,12 @@ internal sealed partial class DatasetScanBuilder
     /// its partition's index placed, by its own postings, or as any, <paramref name="reading"/> letting few at once.
     /// </summary>
     private Task<List<RecordBatch>?> StartAsync(
-        Read read, PositionedObject held, VortexExpr lookup, int[]? columns, SemaphoreSlim? reading, CancellationToken cancellationToken) =>
+        Read read, PositionedObject held, VortexExpr lookup, int[]? columns, SemaphoreSlim? reading, CopiedAhead? copies, CancellationToken cancellationToken) =>
         read.Kind switch
         {
             ReadKind.Blocks => _dataset.ReadBlocksAsync(held.Entry, read.Blocks!, read.BlockRows, lookup, columns, cancellationToken).AsTask(),
             ReadKind.Lookup => _dataset.LookupAsync(held.Entry, lookup, columns, cancellationToken).AsTask(),
-            ReadKind.Ahead => ReadAheadAsync(held, reading!, null, cancellationToken),
+            ReadKind.Ahead => ReadAheadAsync(held, reading!, copies!, cancellationToken),
             _ => throw new InvalidOperationException($"An object read {read.Kind} is read at its turn."),
         };
 
@@ -647,11 +658,11 @@ internal sealed partial class DatasetScanBuilder
     /// 100 for the 100 slowest of a month of requests. An object alone is read as a scan reads it.
     /// </summary>
     /// <remarks>
-    /// The copies are the question's: counted in its account, each let go once the consumer asks for the batch after it, as
-    /// any scan's batch is valid until then. The window reads ahead the object after the one given whatever it holds, and
-    /// the others while the question's memory could grant again what the copies ahead hold: a read ahead is optional, and
-    /// one the memory has no room for waits for the consumer, the object read at its turn. Held until the take's end and
-    /// counted nowhere, the copies of a top of 5 000 rows held 4.9 GB that no budget saw.
+    /// The copies are counted in the question's memory, each let go once the consumer asks for the batch after it, as any
+    /// scan's batch is valid until then. The window reads ahead the object after the one given whatever it holds, and the
+    /// others while there is room for as much again as the copies ahead hold: a read ahead is optional, and one the memory has
+    /// no room for, or whose room someone else asks for, is read again as the consumer comes to it, a batch at a time. Held
+    /// until the take's end and counted nowhere, the copies of a top of 5 000 rows held 4.9 GB that no budget saw.
     /// </remarks>
     private async IAsyncEnumerable<RecordBatch> TakenAsync([EnumeratorCancellation] CancellationToken cancellationToken)
     {
@@ -677,7 +688,7 @@ internal sealed partial class DatasetScanBuilder
         using CancellationTokenSource stopped = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         using SemaphoreSlim reading = new SemaphoreSlim(LookupReads);
         List<Task<List<RecordBatch>?>> found = new List<Task<List<RecordBatch>?>>(Math.Min(objects.Count, LookupReads));
-        CopiedAhead ahead = new CopiedAhead();
+        using CopiedAhead ahead = new CopiedAhead(_work);
         List<RecordBatch>? giving = null;
         int given = 0;
         try
@@ -701,6 +712,16 @@ internal sealed partial class DatasetScanBuilder
                 // The read this walk began, above.
                 giving = await found[o].ConfigureAwait(false);
                 found[o] = Given;
+                if (giving is null || !ahead.TryTake(giving))
+                {
+                    // No room for its copies, or someone lacked theirs.
+                    giving = null;
+                    await foreach (RecordBatch batch in RowsAsync(objects[o], 1, cancellationToken).ConfigureAwait(false))
+                    {
+                        yield return batch;
+                    }
+                }
+
                 for (given = 0; giving is not null && given < giving.Count; given++)
                 {
                     RecordBatch batch = giving[given];
@@ -728,9 +749,9 @@ internal sealed partial class DatasetScanBuilder
             foreach (Task<List<RecordBatch>?> rows in found)
             {
                 await ((Task)rows).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-                if (rows.IsCompletedSuccessfully)
+                if (rows.IsCompletedSuccessfully && await rows.ConfigureAwait(false) is { } copies && ahead.TryTake(copies))
                 {
-                    foreach (RecordBatch batch in await rows.ConfigureAwait(false) ?? [])
+                    foreach (RecordBatch batch in copies)
                     {
                         ahead.Release(batch);
                     }
@@ -743,18 +764,18 @@ internal sealed partial class DatasetScanBuilder
 
     /// <summary>
     /// Whether a take's read of the object <paramref name="object"/> starts now, the consumer coming to
-    /// <paramref name="next"/>: the next one always, so that its reads overlap the consumer's work; the others while the
-    /// question's memory could grant again the bytes the copies ahead hold, or always under no question's memory.
+    /// <paramref name="next"/>: the next one always, so that its reads overlap the consumer's work; the others while there is
+    /// room for as many bytes again as the copies ahead hold.
     /// </summary>
-    private bool MayReadAhead(int @object, int next, CopiedAhead ahead) =>
-        @object <= next || _memory is not { } memory || memory.CanGrow(ahead.Bytes);
+    private static bool MayReadAhead(int @object, int next, CopiedAhead ahead) => @object <= next || ahead.HasRoom;
 
     /// <summary>
     /// The rows of <paramref name="held"/> the scan keeps, read as the scan reads any object once <paramref name="reading"/>
-    /// lets one more be read, or at once when a request reads it whole, each batch that keeps a row copied under the question's account and counted in
-    /// <paramref name="ahead"/> when given one, the scan's own batches being let go as it moves on.
+    /// lets one more be read, or at once when a request reads it whole, each batch that keeps a row copied and counted in
+    /// <paramref name="ahead"/>, the scan's own batches being let go as it moves on. Null when there was no room for them: the
+    /// object is read as its consumer comes to it.
     /// </summary>
-    private async Task<List<RecordBatch>?> ReadAheadAsync(PositionedObject held, SemaphoreSlim reading, CopiedAhead? ahead, CancellationToken cancellationToken)
+    private async Task<List<RecordBatch>?> ReadAheadAsync(PositionedObject held, SemaphoreSlim reading, CopiedAhead ahead, CancellationToken cancellationToken)
     {
         bool gated = !ReadWhole(held);
         if (gated)
@@ -765,25 +786,30 @@ internal sealed partial class DatasetScanBuilder
         List<RecordBatch> kept = [];
         try
         {
-            MemoryAccount account = _account ?? MemoryAccount.Caller;
             await foreach (RecordBatch batch in RowsAsync(held, 1, cancellationToken).ConfigureAwait(false))
             {
                 if (batch.SelectedRows > 0)
                 {
                     RecordBatch copy = RecordBatch.Own(
-                        batch.Arena, batch.RootIndex, batch.StartRow, batch.Schema, batch.Session, batch.SelectionWords, batch.SelectedRows, account);
+                        batch.Arena, batch.RootIndex, batch.StartRow, batch.Schema, batch.Session, batch.SelectionWords, batch.SelectedRows, ahead.Account);
                     kept.Add(copy);
-                    ahead?.Hold(copy);
+                    ahead.Hold(copy);
                 }
             }
 
+            ahead.Waits(kept);
             return kept;
         }
-        catch
+        catch (Exception failure)
         {
             foreach (RecordBatch batch in kept)
             {
-                CopiedAhead.Release(ahead, batch);
+                ahead.Release(batch);
+            }
+
+            if (failure is VortexMemoryException)
+            {
+                return null;
             }
 
             throw;
@@ -797,34 +823,88 @@ internal sealed partial class DatasetScanBuilder
         }
     }
 
-    /// <summary>The bytes the copies of a take's reads ahead hold, those not given yet: what its window weighs.</summary>
-    private sealed class CopiedAhead
+    /// <summary>
+    /// The copies of the rows read ahead of a scan's consumer: counted in a room of the question's work, those of the objects
+    /// read whole let go of when someone else lacks their room (<see cref="Room.LetAheadGo"/>), to be read again.
+    /// </summary>
+    private sealed class CopiedAhead : IDisposable
     {
+        private readonly Room? _room;
+        private readonly Lock _gate = new Lock();
+
+        // The objects read whole that the consumer did not come to yet, each its copies.
+        private readonly List<List<RecordBatch>> _waiting = [];
         private long _bytes;
 
-        /// <summary>The bytes held now.</summary>
-        internal long Bytes => Atomic.Read(ref _bytes);
+        /// <summary>The copies of a scan of <paramref name="work"/>, or of no question when it is null, which count them nowhere.</summary>
+        internal CopiedAhead(Work? work)
+        {
+            _room = work?.OpenRoom();
+            if (_room is not null)
+            {
+                _room.LetAheadGo = LetGo;
+            }
+        }
+
+        /// <summary>What a copy is counted in, which it may be refused by.</summary>
+        internal MemoryAccount Account => _room?.Ahead ?? MemoryAccount.Caller;
+
+        /// <summary>Whether there is room for as many bytes again as the copies hold.</summary>
+        internal bool HasRoom => _room is null || _room.HasRoomFor(Atomic.Read(ref _bytes));
 
         /// <summary>Counts <paramref name="copy"/>, just made, by the blocks its arena holds.</summary>
         internal void Hold(RecordBatch copy) => Atomic.Add(ref _bytes, copy.Arena.HeldBytes(out _));
 
-        /// <summary>Lets <paramref name="copy"/> go, and its bytes; nothing for one already let go.</summary>
-        internal void Release(RecordBatch copy) => Release(this, copy);
-
-        /// <summary>Lets <paramref name="copy"/> go, and its bytes from <paramref name="ahead"/> when it counts them.</summary>
-        internal static void Release(CopiedAhead? ahead, RecordBatch copy)
+        /// <summary>The copies <paramref name="rows"/> of an object, all made, wait for the consumer.</summary>
+        internal void Waits(List<RecordBatch> rows)
         {
-            if (copy.IsDisposed)
+            lock (_gate)
             {
-                return;
+                _waiting.Add(rows);
+            }
+        }
+
+        /// <summary>The consumer comes to the copies <paramref name="rows"/>, its own to release from now on; false when they were let go of.</summary>
+        internal bool TryTake(List<RecordBatch> rows)
+        {
+            lock (_gate)
+            {
+                return _waiting.Remove(rows);
+            }
+        }
+
+        /// <summary>Lets <paramref name="copy"/> go, and its bytes; nothing for one already let go.</summary>
+        internal void Release(RecordBatch copy)
+        {
+            lock (_gate)
+            {
+                if (!copy.IsDisposed)
+                {
+                    Atomic.Add(ref _bytes, -copy.Arena.HeldBytes(out _));
+                    copy.Dispose();
+                }
+            }
+        }
+
+        public void Dispose() => _room?.Dispose();
+
+        /// <summary>Lets go of the copies the consumer did not come to, on any flow.</summary>
+        private void LetGo()
+        {
+            List<RecordBatch>[] left;
+            lock (_gate)
+            {
+                left = [.. _waiting];
+                _waiting.Clear();
             }
 
-            if (ahead is not null)
+            foreach (List<RecordBatch> rows in left)
             {
-                Atomic.Add(ref ahead._bytes, -copy.Arena.HeldBytes(out _));
+                foreach (RecordBatch copy in rows)
+                {
+                    Release(copy);
+                }
             }
-
-            copy.Dispose();
         }
     }
 
@@ -1066,8 +1146,7 @@ internal sealed partial class DatasetScanBuilder
                         ?? throw new InvalidOperationException($"The granules of '{held.Entry.Key}' its statistics leave are not the blocks of its scan."));
                 }
 
-                using QueryMemory.Reservation ahead = ReadsAhead(scan);
-                await foreach (RecordBatch batch in scan.ExecuteAsync()
+                await foreach (RecordBatch batch in ReadsAhead(scan).ExecuteAsync()
                     .WithCancellation(cancellationToken).ConfigureAwait(false))
                 {
                     yield return InDataset(batch, held.FirstRow, ref view);
@@ -1137,14 +1216,13 @@ internal sealed partial class DatasetScanBuilder
     private async IAsyncEnumerable<RecordBatch> SettledAsync(
         VortexFile file, PositionedObject held, ZoneSettling settling, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        // Under the question's account, which ends with it: the scratch is let go with the walk.
-        ZoneSettling.Scratch scratch = settling.NewScratch(_account ?? Vorticity.Buffers.MemoryAccount.Caller);
+        // In the question's memory, which ends with it: the scratch is let go with the walk.
+        ZoneSettling.Scratch scratch = settling.NewScratch(MadeAccount);
         DeletionVector deletions = held.Entry.Deletions;
         ScanBuilder? scan = held.Entry.HasDeletions
             ? null
             : Of(file, held).WithPruned(settling.Live).WithMaxBatchRows(BlockBatch(settling.Live)).WithGranules(GeometryOf(file));
-        using QueryMemory.Reservation ahead = scan is null ? default : ReadsAhead(scan);
-        IAsyncEnumerable<RecordBatch> rows = scan?.ExecuteAsync()
+        IAsyncEnumerable<RecordBatch> rows = (scan is null ? null : ReadsAhead(scan))?.ExecuteAsync()
             ?? LiveAsync(file, held, _filter, _mask, held.FirstRow, _options.Compact, reshaped: false, cancellationToken, pruned: settling.Live);
         RecordBatch? view = null;
         int block = 0;
@@ -1270,8 +1348,7 @@ internal sealed partial class DatasetScanBuilder
             ScanBuilder second = first.ByPlaces
                 ? Configure(file.ScanBuilder(), null, _mask, canonical: false).Take(first.Rows).WithGranules(GeometryOf(file))
                 : Of(file, held).WithGranuleMask(Masked(file, first.Granules)).WithGranules(GeometryOf(file));
-            using QueryMemory.Reservation reads = ReadsAhead(second);
-            await foreach (RecordBatch batch in second.ExecuteAsync().WithCancellation(cancellationToken).ConfigureAwait(false))
+            await foreach (RecordBatch batch in ReadsAhead(second).ExecuteAsync().WithCancellation(cancellationToken).ConfigureAwait(false))
             {
                 yield return InDataset(batch, held.FirstRow, ref view);
             }
@@ -1286,8 +1363,7 @@ internal sealed partial class DatasetScanBuilder
         ulong[]? blocked = notes ? new ulong[(blocks + 63) / 64] : null;
         long keptBlocks = 0;
         long selected = 0;
-        using QueryMemory.Reservation ahead = ReadsAhead(scan);
-        await foreach (RecordBatch batch in scan.ExecuteAsync().WithCancellation(cancellationToken).ConfigureAwait(false))
+        await foreach (RecordBatch batch in ReadsAhead(scan).ExecuteAsync().WithCancellation(cancellationToken).ConfigureAwait(false))
         {
             if (noted is not null)
             {
@@ -1908,8 +1984,8 @@ internal sealed partial class DatasetScanBuilder
         }
 
         // The question's reads: what its scans read of a variant's directories a filter may refute, and the schema they
-        // project, each read or made once; and its account, which every object's scan counts its blocks in.
-        scan.WithQuestionReads(Reads).WithAccount(_account);
+        // project, each read or made once; and its work, which every object's scan takes its memory in.
+        scan.WithQuestionReads(Reads).WithWork(_work);
 
         if (projection is { } mask)
         {

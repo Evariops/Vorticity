@@ -2,6 +2,7 @@ using System;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.IO;
+using Vorticity.Paging;
 using Vorticity.Writing;
 
 namespace Vorticity.Dataset;
@@ -36,7 +37,7 @@ internal sealed class ObjectSegmentSink : ISegmentSink, IAsyncDisposable
     /// bytes the object takes if it streams (<see cref="PendingObject.Bound"/>); -1 for none.
     /// </summary>
     public ObjectSegmentSink(IObjectStore store, string key, long maxBytes = 0, long streamedFrom = 0, long bound = -1)
-        : this(new PendingObject(store, key, QueryMemoryBudget.Process, streamedFrom == 0 ? DefaultStreamedFromBytes : streamedFrom, bound), maxBytes)
+        : this(new PendingObject(store, key, WriterMemory.OfProcess(), streamedFrom == 0 ? DefaultStreamedFromBytes : streamedFrom, bound), maxBytes)
     {
     }
 
