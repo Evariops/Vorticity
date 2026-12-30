@@ -1005,13 +1005,14 @@ internal sealed class ExternalSort : IAsyncDisposable
 
     /// <summary>
     /// What a batch of sorted rows, or a run merged from others, is built again under once memory was refused it: what it gave
-    /// back that its question had not reserved, and the block refused, waited for in the budget's line (<see cref="MemoryStep"/>),
-    /// then kept for its blocks, which draw on it first.
+    /// back that its question had not reserved, and the block refused, waited for in the line of the process's budget
+    /// (<see cref="MemoryStep"/>), which refused it, then kept for its blocks, which draw on it first.
     /// </summary>
     /// <remarks>
     /// Asked for whole, what all the question's blocks held was reserved twice, by the merge that reserved its cursors before
     /// it opened them and by the steps that still held theirs: under a process short of memory, the first of the line took
-    /// 4 MiB more past a budget of 4 that others filled.
+    /// 4 MiB more past a budget of 4 that others filled. And asked of the question's own budget, where its blocks are not
+    /// counted, it took up to 2.9 MiB of one of 4, once in two hundred sorts, for what another budget lacked.
     /// </remarks>
     private sealed class Resumption(QueryMemory? memory) : IDisposable
     {
@@ -1047,17 +1048,23 @@ internal sealed class ExternalSort : IAsyncDisposable
             long asked = _reserved + Math.Max(0, past) + refused;
             GiveBack();
 
-            // No step but while it waits: what is built again may wait in a step of its own.
-            using MemoryStep step = memory.Step();
-            if (!await step.HoldAsync(asked, cancellationToken).ConfigureAwait(false))
+            // The question waits on its own budget's side too: none there waits for it meanwhile as for work that goes on.
+            using QueryMemory process = new QueryMemory(memory.Budget.Root, memory.Began);
+            using MemoryStep step = process.Step();
+            using MemoryStep own = memory.Step();
+            Task<bool> wait = step.HoldAsync(asked, cancellationToken).AsTask();
+            using (own.Behind(wait))
             {
-                _alone = true;
-                memory.First(1);
+                if (!await wait.ConfigureAwait(false))
+                {
+                    _alone = true;
+                    memory.First(1);
+                }
             }
 
-            _reserved = step.Ahead;
-            memory.Measure(_reserved);
             step.Keep();
+            _reserved = process.HandOver();
+            memory.KeepPast(_reserved);
         }
 
         /// <summary>
@@ -1073,7 +1080,7 @@ internal sealed class ExternalSort : IAsyncDisposable
                 memory!.First(-1);
             }
 
-            if (_reserved > 0 && memory!.Budget.ReservedBytes > memory.Budget.CeilingBytes)
+            if (_reserved > 0 && memory!.Budget.Root is { } process && process.ReservedBytes > process.CeilingBytes)
             {
                 GiveBack();
             }
@@ -1081,11 +1088,10 @@ internal sealed class ExternalSort : IAsyncDisposable
 
         private void GiveBack()
         {
-            long reserved = _reserved;
-            _reserved = 0;
-            if (reserved > 0)
+            if (_reserved > 0)
             {
-                memory!.LetGo(reserved);
+                _reserved = 0;
+                memory!.LetKeptGo();
             }
         }
 
