@@ -74,7 +74,7 @@ internal static class ChurnMicro
                         {
                             QueryMemoryBudget process = QueryMemoryBudget.Process;
                             GCMemoryInfo gc = GC.GetGCMemoryInfo();
-                            var parts = process.RestParts;
+                            ProcessHeap.Parts parts = process.RestParts.Heap;
                             Console.WriteLine(string.Create(
                                 CultureInfo.InvariantCulture,
                                 $"OOM: budget ceiling {process.CeilingBytes >> 20} MiB, reserved {process.ReservedBytes >> 20}, rest {process.RestBytes >> 20} (live {parts.Live >> 20}, uncertain {parts.Uncertain >> 20}, reclaimable {parts.Reclaimable >> 20}, pinned free {parts.PinnedFree >> 20}, pending {parts.Pending >> 20}); slabs held {Slabs.HeldBytes >> 20}, pieces {Slabs.PieceBytes >> 20}, pool parked {MemoryAccount.Pool.ParkedBytes >> 20}; collector: committed {gc.TotalCommittedBytes >> 20} MiB, heap {gc.HeapSizeBytes >> 20}, poh {GC.GetGCMemoryInfo().GenerationInfo[4].SizeAfterBytes >> 20}, limit {gc.TotalAvailableMemoryBytes >> 20}; this thread held {bytes >> 20} MiB in {n} blocks"));

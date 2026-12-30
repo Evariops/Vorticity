@@ -2,8 +2,10 @@ using System;
 using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 using Vorticity.Aggregating;
+using Vorticity.Execution;
 
 namespace Vorticity.Buffers;
 
@@ -108,16 +110,25 @@ internal static class Blocks
     /// <exception cref="OutOfMemoryException">Even then the heap has no room for it.</exception>
     private static byte[] Made(int bytes)
     {
+        // The blocks kept that serve no rent of this size give way to it when the process has no room for both.
+        if (bytes >= FloorBytesPerClass)
+        {
+            QueryMemoryBudget.MakeWay(bytes);
+        }
+
+        byte[] made;
         try
         {
-            return GC.AllocateUninitializedArray<byte>(bytes);
+            made = GC.AllocateUninitializedArray<byte>(bytes);
         }
         catch (OutOfMemoryException)
         {
             QueryMemoryBudget.Process.MakeRoom();
+            made = GC.AllocateUninitializedArray<byte>(bytes);
         }
 
-        return GC.AllocateUninitializedArray<byte>(bytes);
+        ProcessHeap.Allocated(bytes);
+        return made;
     }
 
     /// <summary><see cref="Rent{T}(int)"/>, every element zeroed.</summary>
@@ -139,7 +150,14 @@ internal static class Blocks
         where T : unmanaged
     {
         ArgumentOutOfRangeException.ThrowIfNegative(length);
-        return length == 0 ? default : new Block<T>(new byte[checked(length * Unsafe.SizeOf<T>())], length);
+        if (length == 0)
+        {
+            return default;
+        }
+
+        byte[] bytes = new byte[checked(length * Unsafe.SizeOf<T>())];
+        ProcessHeap.Allocated(bytes.Length);
+        return new Block<T>(bytes, length);
     }
 
     /// <summary>
@@ -161,14 +179,10 @@ internal static class Blocks
         }
 
         int length = bytes.Length;
-        if (length < 1 << MinShift || length > 1 << MaxShift)
+        int index = length < 1 << MinShift || length > 1 << MaxShift ? -1 : ClassOf(length);
+        if (index < 0 || SizeOf(index) != length)
         {
-            return;
-        }
-
-        int index = ClassOf(length);
-        if (SizeOf(index) != length)
-        {
+            ProcessHeap.LetGo(length);
             return;
         }
 
@@ -465,6 +479,40 @@ internal static class Blocks
         return bytes == 0 ? 0 : bytes <= 1L << MaxShift ? SizeOf(ClassOf(bytes)) : bytes;
     }
 
+    /// <summary>
+    /// The bytes the pool keeps for the next rents, as counted beside the classes: read by every reservation the process
+    /// weighs, where the classes' stacks are two thousand counts.
+    /// </summary>
+    internal static long KeptBytes
+    {
+        get
+        {
+            long kept = 0;
+            foreach (ref readonly KeptCount count in s_kept.AsSpan())
+            {
+                kept += Atomic.Read(in count.Bytes);
+            }
+
+            return Math.Max(0, kept);
+        }
+    }
+
+    // What the stacks keep, counted by the thread that takes or gives as they are, each count on cache lines of its own: a
+    // block taken from another thread's stack leaves one count above what its stack keeps and one below.
+    private static readonly KeptCount[] s_kept = new KeptCount[Stack.Stripes];
+
+    /// <summary>One thread's count of the bytes the pool keeps, alone on its cache lines.</summary>
+    [StructLayout(LayoutKind.Explicit, Size = 128)]
+    private struct KeptCount
+    {
+        [FieldOffset(64)]
+        internal long Bytes;
+    }
+
+    /// <summary>The pool keeps <paramref name="bytes"/> more, or less.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Keep(long bytes) => Atomic.Add(ref s_kept[Environment.CurrentManagedThreadId & (Stack.Stripes - 1)].Bytes, bytes);
+
     /// <summary>The bytes the pool keeps for the next rents, each class read as it stands.</summary>
     internal static long HeldBytes
     {
@@ -550,7 +598,7 @@ internal static class Blocks
 
     private static byte[] Outsized(long bytes) =>
         bytes <= Array.MaxLength
-            ? GC.AllocateUninitializedArray<byte>((int)bytes)
+            ? Made((int)bytes)
             : throw new ArgumentOutOfRangeException(nameof(bytes), bytes, "A block holds at most the bytes of the longest array.");
 
     [DoesNotReturn]
@@ -585,7 +633,10 @@ internal static class Blocks
     /// </remarks>
     private sealed class Stack(int size, int floor)
     {
-        private static readonly int s_mask = (int)Math.Min(64, BitOperations.RoundUpToPowerOf2((uint)Environment.ProcessorCount)) - 1;
+        /// <summary>The stacks of a class, a power of two.</summary>
+        internal static readonly int Stripes = (int)Math.Min(64, BitOperations.RoundUpToPowerOf2((uint)Environment.ProcessorCount));
+
+        private static readonly int s_mask = Stripes - 1;
 
         // Made all at once at the class's first block given back, each with room for a few blocks, so that no thread's first
         // block given back allocates: a class no one gave a block to has none.
@@ -616,6 +667,7 @@ internal static class Blocks
 
             if (stripes[home].Take() is { } bytes)
             {
+                Keep(-size);
                 return bytes;
             }
 
@@ -624,6 +676,7 @@ internal static class Blocks
             {
                 if (stripes[(home + step) & s_mask] is { Count: > 0 } other && other.Take() is { } stolen)
                 {
+                    Keep(-size);
                     return stolen;
                 }
             }
@@ -635,6 +688,7 @@ internal static class Blocks
         {
             int home = Environment.CurrentManagedThreadId & s_mask;
             (Volatile.Read(ref _stripes) ?? Made())[home].Give(bytes);
+            Keep(size);
         }
 
         /// <summary>Whether one of the class's stacks keeps <paramref name="bytes"/>, looked for under each stack's lock.</summary>
@@ -714,6 +768,12 @@ internal static class Blocks
 
                 gone += taken;
                 left -= taken;
+            }
+
+            if (gone > 0)
+            {
+                Keep(-(long)gone * size);
+                ProcessHeap.LetGo((long)gone * size);
             }
 
             return gone;
@@ -826,6 +886,8 @@ internal static class Blocks
         }
 
         public string Holder => "pool";
+
+        public bool Pools => true;
 
         public long HeldBytes => Blocks.HeldBytes;
 

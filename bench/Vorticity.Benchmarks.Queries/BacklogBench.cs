@@ -715,7 +715,7 @@ internal static class BacklogBench
             if (timeline is not null)
             {
                 _timeline = timeline;
-                _rows.Add("ms\tround\tresident_MiB\tblocks_MiB\tpool_kept_MiB\tslabs_MiB\tslabs_free_MiB\theap_beside_MiB\treserved_MiB\theld_MiB\trest_MiB\trest_live_MiB\trest_uncertain_MiB\trest_reclaimable_MiB\trest_pinned_free_MiB\trest_pending_MiB\trest_container_MiB\tmeasured_MiB\tmeasured_low_MiB\tmeasured_at_collection_MiB");
+                _rows.Add("ms\tround\tresident_MiB\tblocks_MiB\tpool_kept_MiB\tslabs_MiB\tslabs_free_MiB\theap_beside_MiB\treserved_MiB\theld_MiB\trest_MiB\trest_live_MiB\trest_uncertain_MiB\trest_reclaimable_MiB\trest_pinned_free_MiB\trest_pending_MiB\trest_container_MiB\tmeasured_MiB");
                 _fine = new Timer(_ => Line(), null, 0, 10);
             }
         }
@@ -726,10 +726,10 @@ internal static class BacklogBench
         /// <summary>One row of the timeline, added under the rows' lock: two callbacks of a late timer may overlap.</summary>
         private void Line()
         {
-            (long live, long uncertain, long reclaimable, long pinnedFree, long pending, long container, long measured, long measuredLow, long measuredAtCollection) = QueryMemoryBudget.Process.RestParts;
+            (ProcessHeap.Parts heap, long container) = QueryMemoryBudget.Process.RestParts;
             string row = string.Create(
                 CultureInfo.InvariantCulture,
-                $"{_since.ElapsedMilliseconds}\t{Round}\t{Mib(MemoryPeaks.Read().Working)}\t{Mib(BlockOwner.LiveBytes)}\t{Mib(MemoryAccount.Pool.ParkedBytes)}\t{Mib(Slabs.HeldBytes)}\t{Mib(Slabs.FreeBytes)}\t{Mib(GC.GetTotalMemory(false) - Pinned())}\t{Mib(QueryMemoryBudget.Process.ReservedBytes)}\t{Mib(HeldMemory.TotalBytes())}\t{Mib(QueryMemoryBudget.Process.RestBytes)}\t{Mib(live)}\t{Mib(uncertain)}\t{Mib(reclaimable)}\t{Mib(pinnedFree)}\t{Mib(pending)}\t{Mib(container)}\t{Mib(measured)}\t{Mib(measuredLow)}\t{Mib(measuredAtCollection)}");
+                $"{_since.ElapsedMilliseconds}\t{Round}\t{Mib(MemoryPeaks.Read().Working)}\t{Mib(BlockOwner.LiveBytes)}\t{Mib(MemoryAccount.Pool.ParkedBytes)}\t{Mib(Slabs.HeldBytes)}\t{Mib(Slabs.FreeBytes)}\t{Mib(GC.GetTotalMemory(false) - Pinned())}\t{Mib(QueryMemoryBudget.Process.ReservedBytes)}\t{Mib(HeldMemory.TotalBytes())}\t{Mib(QueryMemoryBudget.Process.RestBytes)}\t{Mib(heap.Live)}\t{Mib(heap.Uncertain)}\t{Mib(heap.Reclaimable)}\t{Mib(heap.PinnedFree)}\t{Mib(heap.Pending)}\t{Mib(container)}\t{Mib(QueryMemoryBudget.Process.MeasuredBytes)}");
             lock (_rows)
             {
                 _rows.Add(row);

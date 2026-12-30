@@ -56,19 +56,8 @@ internal abstract class MemoryAccount
     /// </summary>
     internal virtual bool TryTake(long bytes, long reserved, bool kept) => TryTake(bytes);
 
-    /// <summary>
-    /// A block of <paramref name="bytes"/> taken came from what the pool kept, parked or free in a slab alive: memory the heap
-    /// holds already, which an account that measures it tells the process's budget.
-    /// </summary>
-    internal virtual void Reused(long bytes)
-    {
-    }
-
     /// <summary>Gives back <paramref name="bytes"/> taken; nothing once the account has given back everything at its end.</summary>
     internal abstract void Give(long bytes);
-
-    /// <summary><see cref="Give(long)"/> for a block of the pool, <paramref name="kept"/> when the pool keeps its bytes, parked or free in a slab alive.</summary>
-    internal virtual void Give(long bytes, bool kept) => Give(bytes);
 
     /// <summary>The exception a rent of <paramref name="bytes"/> the account refused throws.</summary>
     internal abstract VortexMemoryException Refused(long bytes);
@@ -152,35 +141,8 @@ internal class BudgetAccount : MemoryAccount
     internal override void Give(long bytes)
     {
         Budget.Release(bytes);
-        Budget.Returned(bytes);
+        Budget.Measure(-bytes);
     }
-
-    /// <summary>
-    /// A block the pool kept, measured from now on: no longer the rest of the process's, which the budget read in the heap
-    /// at the last full collection, as it reads the blocks the pool keeps. Counted there too, the blocks a job took back
-    /// from the pool left it no room under a limit of 4 GiB, and a consolidation ran in two jobs (2026-11-16).
-    /// </summary>
-    internal override void Reused(long bytes)
-    {
-        if (Measures)
-        {
-            Budget.Root.Reuse(bytes);
-        }
-    }
-
-    /// <summary>A block the pool keeps again, its bytes back with the rest of the process's.</summary>
-    internal override void Give(long bytes, bool kept)
-    {
-        bool measured = Measures;
-        Give(bytes);
-        if (kept && measured)
-        {
-            Budget.Root.Reuse(-bytes);
-        }
-    }
-
-    /// <summary>Whether the account measures what it takes now: a work's, until it ends.</summary>
-    private protected virtual bool Measures => true;
 
     internal override VortexMemoryException Refused(long bytes)
     {
@@ -219,9 +181,6 @@ internal class WorkAccount : BudgetAccount, IDisposable
     /// for a work that reserves nothing, any but a compaction job's writer.
     /// </summary>
     internal virtual MemoryReserve? Reserve => null;
-
-    /// <inheritdoc/>
-    private protected override bool Measures => Atomic.Read(ref _held) >= 0;
 
     internal override bool TryTake(long bytes) => TryTake(bytes, 0, kept: false);
 
@@ -321,12 +280,6 @@ internal sealed class RunAccount(QueryMemoryBudget jobs, MemoryAccount question)
 
     /// <inheritdoc/>
     private protected override void Return(long bytes) => question.Give(bytes);
-
-    /// <inheritdoc/>
-    internal override void Give(long bytes, bool kept) => Give(bytes);
-
-    /// <inheritdoc/>
-    internal override void Reused(long bytes) => question.Reused(bytes);
 
     internal override VortexMemoryException Refused(long bytes)
     {

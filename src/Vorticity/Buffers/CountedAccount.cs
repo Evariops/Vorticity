@@ -78,18 +78,10 @@ internal sealed class CountedAccount(MemoryAccount work, MemoryReserve? reserve 
         return true;
     }
 
-    internal override void Reused(long bytes) => work.Reused(bytes);
-
     internal override void Give(long bytes)
     {
         Atomic.Add(ref _held, -bytes);
         work.Give(bytes);
-    }
-
-    internal override void Give(long bytes, bool kept)
-    {
-        Atomic.Add(ref _held, -bytes);
-        work.Give(bytes, kept);
     }
 
     internal override VortexMemoryException Refused(long bytes)

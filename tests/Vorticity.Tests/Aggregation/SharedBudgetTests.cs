@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Aggregating;
+using Vorticity.Buffers;
 using Xunit;
 
 namespace Vorticity.Tests.Aggregation;
@@ -153,28 +154,19 @@ public sealed partial class SharedBudgetTests
     }
 
     /// <summary>
-    /// What the queries let go between two full collections counts with the rest of the process until the next one, never
-    /// past what the heap holds: a query's working memory admitted and given back again and again, which the heap never
-    /// held, left the process's budget nothing to grant until a full collection, and refused a lane its 64 KiB under load
-    /// (2026-11-08). After a collection of the youngest generation, the budget grants what it granted before, 128 GiB let go
-    /// whatever the machine and whatever the process holds: the ceiling is judged against itself, read before, half of it at
-    /// least, what the collector keeps committed between two readings moving it by some hundreds of megabytes, where the
-    /// let-gos counted whole would take it all.
+    /// What was let go between two full collections counts with the rest of the process until the next one, never past what
+    /// the heap holds: allocations told that the heap never held, 128 GiB of them whatever the machine and whatever the
+    /// process holds, leave the budget what it granted before. The ceiling is judged against itself, read before, half of it
+    /// at least, what the collector keeps committed between two readings moving it by some hundreds of megabytes.
     /// </summary>
     [Fact]
-    public void WhatTheQueriesLetGoNeverCountsPastWhatTheHeapHolds()
+    public void WhatWasLetGoNeverCountsPastWhatTheHeapHolds()
     {
         QueryMemoryBudget process = new QueryMemoryBudget(64L << 30, process: null);
         GC.Collect(0, GCCollectionMode.Forced, blocking: true);
         Assert.True(process.CanReserve(1));
         long before = process.CeilingBytes;
-        using QueryMemory memory = new QueryMemory(process);
-        for (int i = 0; i < 128; i++)
-        {
-            memory.Measure(1L << 30);
-            memory.Measure(-(1L << 30));
-        }
-
+        LetGo128();
         GC.Collect(0, GCCollectionMode.Forced, blocking: true);
         Assert.True(process.CanReserve(64 * 1024), $"{process.CeilingBytes:N0} bytes left to the queries, {before:N0} before");
         Assert.True(process.CeilingBytes >= before / 2, $"{process.CeilingBytes:N0} bytes left to the queries, {before:N0} before");
@@ -185,7 +177,7 @@ public sealed partial class SharedBudgetTests
     /// way or over by the time the budget is asked, it grants what it granted before.
     /// </summary>
     [Fact]
-    public void WhatTheQueriesLetGoIsBoundedBeforeACollectionTellsIt()
+    public void WhatWasLetGoIsBoundedBeforeACollectionTellsIt()
     {
         object[] held = new object[4_000_000];
         for (int i = 0; i < held.Length; i++)
@@ -197,15 +189,9 @@ public sealed partial class SharedBudgetTests
         GC.Collect(0, GCCollectionMode.Forced, blocking: true);
         Assert.True(process.CanReserve(1));
         long before = process.CeilingBytes;
-        using QueryMemory memory = new QueryMemory(process);
         for (int turn = 0; turn < 5; turn++)
         {
-            for (int i = 0; i < 128; i++)
-            {
-                memory.Measure(1L << 30);
-                memory.Measure(-(1L << 30));
-            }
-
+            LetGo128();
             GC.Collect(2, GCCollectionMode.Forced, blocking: false);
             Assert.True(process.CanReserve(64 * 1024), $"{process.CeilingBytes:N0} bytes left to the queries, {before:N0} before");
             Assert.True(process.CeilingBytes >= before / 2, $"{process.CeilingBytes:N0} bytes left to the queries, {before:N0} before");
@@ -214,61 +200,75 @@ public sealed partial class SharedBudgetTests
         GC.KeepAlive(held);
     }
 
+    private static void LetGo128()
+    {
+        for (int i = 0; i < 128; i++)
+        {
+            ProcessHeap.Allocated(1L << 30);
+            ProcessHeap.LetGo(1L << 30);
+        }
+    }
+
     /// <summary>
-    /// The rest read from a collection is the heap less what the work measured when the collector ran. Blocks the work gave
-    /// back to the pool and took again before the collection, a merge's windows from one of its slices to the next, are the
-    /// work's when it runs: read less the fewest bytes measured since the reading before, they counted as the rest's too,
-    /// 201 MiB of them under 2 GiB, and a lane of a compaction's writer was refused a block by a process that held less
-    /// than its ceiling (2026-11-22). Whether the collection is noted by the reading itself, nothing having moved since,
-    /// or by the first move of the measure after it.
+    /// Blocks a question gives back and takes again leave the budget the room it had, however many times they come and go, a
+    /// collection between or none: the heap holds them all the while. Each return counted as let go, a question of 200 MB
+    /// asked thirty times left the process's budget 6 GB less, and the next ones kept to the way they have for want of room.
     /// </summary>
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void WhatTheWorkGaveBackAndTookAgainBeforeACollectionIsNotReadAsTheRests(bool movesAfter)
+    public void BlocksThatComeAndGoLeaveTheBudgetItsRoom(bool collects)
     {
-        const int held = 256 << 20;
-
-        // The block, measured, then a full blocking collection read with it: the collector knows the block from then on,
-        // and its allocation asks for no collection of its own, a background one whose numbers are those of its end.
-        QueryMemoryBudget process = new QueryMemoryBudget(64L << 30, process: null);
-        byte[] block = GC.AllocateUninitializedArray<byte>(held, pinned: true);
-        process.Measure(held);
-        Assert.True(process.CanReserve(1));
+        const int Bytes = 64 << 20;
+        QueryMemoryBudget process = QueryMemoryBudget.Process;
+        using QueryMemory memory = new QueryMemory(process);
+        Assert.True(Blocks.TryRent(memory, Bytes, out Block<byte> block));
+        Blocks.Return(memory, block);
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
         Assert.True(process.CanReserve(1));
-
-        // Another collection of the process between the two readings leaves the second nothing to tell them apart by,
-        // and it falls back on the fewest bytes measured: the low is run again.
-        for (int attempt = 0; attempt < 8; attempt++)
+        long before = process.CeilingBytes;
+        for (int i = 0; i < 64; i++)
         {
-            GC.Collect(0, GCCollectionMode.Forced, blocking: true);
-            Assert.True(process.CanReserve(1));
-            long before = process.CeilingBytes;
-            int collections = GC.CollectionCount(0);
-
-            // The low: given back for the pool to keep, taken again from what it keeps; then the collection.
-            process.Returned(held);
-            process.Reuse(-held);
-            process.Measure(held);
-            process.Reuse(held);
-            GC.Collect(0, GCCollectionMode.Forced, blocking: true);
-            if (movesAfter)
+            Assert.True(Blocks.TryRent(memory, Bytes, out block));
+            if (collects && i % 16 == 0)
             {
-                process.Measure(4096);
+                GC.Collect(i % 32 == 0 ? 0 : 1, GCCollectionMode.Forced, blocking: true);
             }
 
-            Assert.True(process.CanReserve(1));
-            long after = process.CeilingBytes;
-            if (GC.CollectionCount(0) == collections + 1)
-            {
-                Assert.True(after >= before - (held / 2), $"{after:N0} bytes left to the work after the low, {before:N0} before it; the rest's parts {process.RestParts}");
-                GC.KeepAlive(block);
-                return;
-            }
+            Blocks.Return(memory, block);
         }
 
-        Assert.Fail("Another collection ran beside each of eight runs of the low.");
+        Assert.True(process.CanReserve(1));
+        long after = process.CeilingBytes;
+        Assert.True(after >= before - (2L * Bytes), $"{after:N0} bytes left to the questions, {before:N0} before; the rest's parts {process.RestParts}");
+    }
+
+    /// <summary>What the pools keep is room for the next question, which takes it as it is: the budget grants as much with it as before it was allocated.</summary>
+    [Fact]
+    public void WhatThePoolsKeepIsRoom()
+    {
+        const int Bytes = 48 << 20;
+        const int Count = 12;
+        QueryMemoryBudget process = QueryMemoryBudget.Process;
+        using QueryMemory memory = new QueryMemory(process);
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
+        Assert.True(process.CanReserve(1));
+        long before = process.CeilingBytes;
+        Block<byte>[] blocks = new Block<byte>[Count];
+        for (int i = 0; i < Count; i++)
+        {
+            Assert.True(Blocks.TryRent(memory, Bytes, out blocks[i]));
+        }
+
+        foreach (Block<byte> block in blocks)
+        {
+            Blocks.Return(memory, block);
+        }
+
+        Assert.True(ProcessHeap.Kept >= (long)Bytes * Count);
+        Assert.True(process.CanReserve(1));
+        long after = process.CeilingBytes;
+        Assert.True(after >= before - (4L * Bytes), $"{after:N0} bytes left to the questions, {before:N0} before; the rest's parts {process.RestParts}");
     }
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;

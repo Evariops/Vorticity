@@ -259,7 +259,7 @@ internal sealed class QueryMemory : IDisposable
                 if (seen == reserved)
                 {
                     memory._budget.Root.Release(reserved - need);
-                    memory._budget.Root.Returned(reserved - need);
+                    memory._budget.Root.Measure(need - reserved);
                     return;
                 }
 
@@ -275,7 +275,7 @@ internal sealed class QueryMemory : IDisposable
             if (reserved > 0)
             {
                 memory._budget.Root.Release(reserved);
-                memory._budget.Root.Returned(reserved);
+                memory._budget.Root.Measure(-reserved);
             }
         }
 
@@ -801,22 +801,13 @@ internal sealed class QueryMemory : IDisposable
     /// </summary>
     internal static Action<QueryMemory, long, long>? Overdrawn;
 
-    /// <summary>Its tables hold <paramref name="delta"/> bytes more, or less: what they let go stays in the heap until a collection takes it.</summary>
+    /// <summary>Its tables hold <paramref name="delta"/> bytes more, or less.</summary>
     internal void Measure(long delta)
     {
         if (delta != 0)
         {
             Atomic.Add(ref _measured, delta);
             _budget.Measure(delta);
-        }
-    }
-
-    /// <summary>Arrays of <paramref name="bytes"/> its tables replaced with larger ones: in the heap until a collection takes them.</summary>
-    internal void Discard(long bytes)
-    {
-        if (bytes > 0)
-        {
-            _budget.Discard(bytes);
         }
     }
 

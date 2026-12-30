@@ -293,6 +293,7 @@ internal sealed class TableArrays
 
         long bytes = (long)length * Unsafe.SizeOf<T>();
         Count(bytes, overdraw: false);
+        ProcessHeap.Allocated(bytes);
         try
         {
             return new T[length];
@@ -315,7 +316,12 @@ internal sealed class TableArrays
     }
 
     /// <summary>An array <see cref="Own{T}"/> made, let go to the collector, its bytes given back to the query's memory.</summary>
-    internal void Disown<T>(T[] array) => Uncount((long)array.Length * Unsafe.SizeOf<T>());
+    internal void Disown<T>(T[] array)
+    {
+        long bytes = (long)array.Length * Unsafe.SizeOf<T>();
+        Uncount(bytes);
+        ProcessHeap.LetGo(bytes);
+    }
 
     /// <summary>
     /// <paramref name="array"/>, an array of references the table owns, grown or shrunk to <paramref name="length"/>, its

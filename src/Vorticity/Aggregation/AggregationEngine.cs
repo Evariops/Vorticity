@@ -3872,8 +3872,7 @@ internal sealed class AggregationPartition
     /// as they come; the others are read here, until every
     /// table grows from an account. Twice, because a table doubles within a batch, before the next
     /// reading: its new arrays are reserved before they come, the old ones beside them only for the
-    /// copy, a moment no reading sees. What the groups hold is measured too: grown, the arrays they
-    /// replaced stay in the heap until a collection, as much as they grew by when they doubled. Past
+    /// copy, a moment no reading sees. What the groups hold is measured too. Past
     /// the budget, the query fails, its memory given back as it unwinds.
     /// </summary>
     /// <param name="memory">The query's memory.</param>
@@ -3886,11 +3885,6 @@ internal sealed class AggregationPartition
         long footprint = OutsideAccount;
         if (footprint != Measured)
         {
-            if (Measured > 0 && footprint > Measured)
-            {
-                memory.Discard(Math.Min(Measured, footprint - Measured));
-            }
-
             memory.Measure(footprint - Measured);
             Measured = footprint;
         }

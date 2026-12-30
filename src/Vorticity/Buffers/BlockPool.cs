@@ -146,6 +146,9 @@ internal sealed class BlockPool : IHeldMemory
     /// <inheritdoc/>
     public string Holder => "pool";
 
+    /// <inheritdoc/>
+    public bool Pools => true;
+
     /// <summary>
     /// The bytes the pool keeps for the next rents: its classes' blocks and the block its outsized slot keeps; and for the
     /// process's pool, what the slabs hold free between their pieces, which the next rents take without a new slab.
@@ -214,7 +217,6 @@ internal sealed class BlockPool : IHeldMemory
                 throw account.Refused(capacity);
             }
 
-            account.Reused(capacity);
             kept.Charge(account);
             Watch?.Rented(kept);
             return kept;
@@ -254,13 +256,6 @@ internal sealed class BlockPool : IHeldMemory
             Watch?.Rented(owner);
             owner.Release();
             throw account.Refused(owner.Capacity);
-        }
-
-        // A block the pool kept, parked or free in a slab alive, is memory the heap holds already: the account that measures it
-        // tells the process's budget, which no longer counts it with the rest of the process.
-        if (reused)
-        {
-            account.Reused(owner.Capacity);
         }
 
         owner.Charge(account);
@@ -327,8 +322,8 @@ internal sealed class BlockPool : IHeldMemory
                         return kept;
                     }
 
-                    // Too short, and let go of: up to 256 MiB the process's budget read as live, which it is told of.
-                    QueryMemoryBudget.Process.LetGoKept(kept.FreeParked());
+                    // Too short, and let go of.
+                    _ = kept.FreeParked();
                 }
 
                 return BlockOwner.AllocatePooled(this, OutsizedBucket, capacity: length, length: length, out reused);
