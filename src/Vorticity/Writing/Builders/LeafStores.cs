@@ -576,6 +576,46 @@ internal sealed unsafe class VarBinStore : ColumnStore
         }
     }
 
+    /// <summary>
+    /// Appends a value of each of <paramref name="sizes"/>, their bytes one after the other in <paramref name="bytes"/>, with
+    /// their validity <paramref name="valid"/>, a null's size being zero: bytes a store alike held, not checked again.
+    /// </summary>
+    internal void AppendPacked(ReadOnlySpan<int> sizes, ReadOnlySpan<byte> bytes, ReadOnlySpan<ulong> valid)
+    {
+        int first = Count;
+        long outOfLine = 0;
+        foreach (int size in sizes)
+        {
+            outOfLine += size > MaxInline ? size : 0;
+        }
+
+        InlineViews(sizes.Length);
+        EnsureData(checked((int)Math.Max(outOfLine, 1)));
+        int from = 0;
+        for (int row = 0; row < sizes.Length; row++)
+        {
+            ref byte view = ref _views[(long)(first + row) * ViewSize];
+            ReadOnlySpan<byte> value = bytes.Slice(from, sizes[row]);
+            from += value.Length;
+            if (value.Length <= MaxInline)
+            {
+                CanonicalSupport.WriteView(ref view, ref MemoryMarshal.GetReference(value), value.Length, 0, 0);
+                continue;
+            }
+
+            byte* at = _data + _dataLength;
+            value.CopyTo(new Span<byte>(at, value.Length));
+            CanonicalSupport.WriteView(ref view, ref *at, value.Length, 0, _dataLength);
+            _dataLength += value.Length;
+        }
+
+        Count = first + sizes.Length;
+        if (!valid.IsEmpty)
+        {
+            CopyValidity(first, valid, sizes.Length);
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsValid(ReadOnlySpan<ulong> valid, int row) =>
         valid.IsEmpty || ((valid[row >> 6] >> (row & 63)) & 1) != 0;

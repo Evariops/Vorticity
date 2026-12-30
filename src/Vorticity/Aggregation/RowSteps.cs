@@ -7,6 +7,7 @@ using Vorticity.Buffers;
 using Vorticity.Compute;
 using Vorticity.Expressions;
 using Vorticity.Layouts;
+using Vorticity.Paging;
 using Vorticity.Types;
 
 namespace Vorticity.Aggregating;
@@ -94,33 +95,36 @@ internal sealed class GroupSteps
 /// rows from one batch to the next, a filter reads the columns of its results. The rows a batch keeps next to one another
 /// are given without a copy.
 /// </summary>
-internal sealed class SteppedRows : IAsyncEnumerator<RecordBatch>, ILeavesBatches
+internal sealed class SteppedRows : IAsyncEnumerator<RecordBatch>
 {
     private readonly IAsyncEnumerator<RecordBatch> _rows;
     private readonly GroupOperator[] _steps;
     private readonly FilterEvaluator?[] _filters;
     private readonly long[] _skips;
     private readonly long[] _takes;
-    private readonly QueryMemory? _memory;
+    private readonly Room _room;
     private readonly CancellationToken _cancellationToken;
 
     // The columns given, the last ones of the rows: those before them serve the operators alone. The rows' own when null.
     private readonly DType? _delivered;
     private readonly int _hidden;
-    private CanonicalArena _cut;
-    private ScratchBlock<int> _kept;
+    private readonly CanonicalArena _cut;
+    private ScratchBlock<int> _places;
     private ScratchBlock<byte> _states;
     private RecordBatch? _current;
     private long _given;
+
+    // The rows of the batch in hand the steps keep: some of those listed (_places), or some next to one another.
+    private (bool AreListed, int First, int Count) _kept;
 
     /// <param name="rows">The rows, whose reader disposes them.</param>
     /// <param name="steps">The filters and windows they go through.</param>
     /// <param name="hidden">The first columns left out of what is given.</param>
     /// <param name="delivered">The type of the columns given, when some are left out.</param>
-    /// <param name="memory">What the batches are counted under.</param>
+    /// <param name="work">The query whose memory the batches are held in.</param>
     /// <param name="cancellationToken">Cancels the read.</param>
     internal SteppedRows(
-        IAsyncEnumerator<RecordBatch> rows, ReadOnlySpan<GroupOperator> steps, int hidden, DType? delivered, QueryMemory? memory, CancellationToken cancellationToken)
+        IAsyncEnumerator<RecordBatch> rows, ReadOnlySpan<GroupOperator> steps, int hidden, DType? delivered, Work work, CancellationToken cancellationToken)
     {
         _rows = rows;
         _steps = steps.ToArray();
@@ -129,20 +133,12 @@ internal sealed class SteppedRows : IAsyncEnumerator<RecordBatch>, ILeavesBatche
         _takes = Array.ConvertAll(_steps, static step => step is GroupWindow window ? window.Take : long.MaxValue);
         _hidden = hidden;
         _delivered = delivered;
-        _memory = memory;
+        _room = work.OpenRoom();
         _cancellationToken = cancellationToken;
-        _cut = new CanonicalArena(64, QueryMemory.AccountOf(memory));
+        _cut = new CanonicalArena(64, _room.Account);
     }
 
     public RecordBatch Current => _current!;
-
-    public IDisposable? Leave()
-    {
-        LeftBatch left = new LeftBatch(_current, null, _cut, (_rows as ILeavesBatches)?.Leave());
-        _current = null;
-        _cut = new CanonicalArena(64, QueryMemory.AccountOf(_memory));
-        return left;
-    }
 
     public async ValueTask<bool> MoveNextAsync()
     {
@@ -150,8 +146,13 @@ internal sealed class SteppedRows : IAsyncEnumerator<RecordBatch>, ILeavesBatche
         while (Array.IndexOf(_takes, 0) < 0 && await _rows.MoveNextAsync().ConfigureAwait(false))
         {
             _cancellationToken.ThrowIfCancellationRequested();
-            if (Step(_rows.Current))
+            RecordBatch batch = _rows.Current;
+            Count(batch);
+            if (_kept.Count > 0)
             {
+                _current?.Dispose();
+                _current = await _room.DoAsync(() => Given(batch), _cancellationToken).ConfigureAwait(false);
+                _given += _kept.Count;
                 return true;
             }
         }
@@ -164,13 +165,14 @@ internal sealed class SteppedRows : IAsyncEnumerator<RecordBatch>, ILeavesBatche
         _current?.Dispose();
         _current = null;
         _cut.Reset();
-        Scratch.Return(ref _kept);
+        _room.Dispose();
+        Scratch.Return(ref _places);
         Scratch.Return(ref _states);
         return ValueTask.CompletedTask;
     }
 
-    /// <summary>The rows of <paramref name="batch"/> the steps keep as the current batch; false when they keep none.</summary>
-    private bool Step(RecordBatch batch)
+    /// <summary>Takes <paramref name="batch"/> through the steps, once: which of its rows they keep (<see cref="_kept"/>).</summary>
+    private void Count(RecordBatch batch)
     {
         int first = 0;
         int count = batch.RowCount;
@@ -191,32 +193,33 @@ internal sealed class SteppedRows : IAsyncEnumerator<RecordBatch>, ILeavesBatche
             _takes[s] -= _takes[s] == long.MaxValue ? 0 : count;
         }
 
-        if (count == 0)
+        _kept = (listed, first, count);
+    }
+
+    /// <summary>The rows of <paramref name="batch"/> the steps keep, as a batch; built again when the room has no place for it.</summary>
+    private RecordBatch Given(RecordBatch batch)
+    {
+        (bool listed, int first, int count) = _kept;
+        _cut.ResetKeepingBlocks();
+        int root = CanonicalSlice.SliceAcross(batch.Arena, _cut, batch.RootIndex, listed ? 0 : first, listed ? batch.RowCount : count);
+        if (listed)
         {
-            return false;
+            root = CanonicalFilter.Apply(_cut, root, _places.AsSpan(first, count));
         }
 
-        _current?.Dispose();
-        _cut.ResetKeepingBlocks();
-        CanonicalArena arena = listed ? batch.Arena : _cut;
-        int root = listed
-            ? CanonicalFilter.Apply(arena, batch.RootIndex, _kept.AsSpan(first, count))
-            : CanonicalSlice.SliceAcross(batch.Arena, _cut, batch.RootIndex, first, count);
         if (_delivered is { } type)
         {
-            CanonicalNode row = arena.GetNode(root);
+            CanonicalNode row = _cut.GetNode(root);
             int[] columns = new int[type.FieldCount];
             for (int c = 0; c < columns.Length; c++)
             {
                 columns[c] = row.GetFieldIndex(_hidden + c);
             }
 
-            root = arena.AddStruct(type, count, Validity.NonNullable, columns);
+            root = _cut.AddStruct(type, count, Validity.NonNullable, columns);
         }
 
-        _current = RecordBatch.Over(arena, root, _given, _current);
-        _given += count;
-        return true;
+        return RecordBatch.Over(_cut, root, _given, _current);
     }
 
     /// <summary>The rows <paramref name="filter"/> keeps of those kept before it, listed from the first place on: how many.</summary>
@@ -224,10 +227,10 @@ internal sealed class SteppedRows : IAsyncEnumerator<RecordBatch>, ILeavesBatche
     {
         int rows = batch.RowCount;
         Scratch.Grow(ref _states, rows);
-        Scratch.Grow(ref _kept, rows);
+        Scratch.Grow(ref _places, rows);
         Span<byte> states = _states.AsSpan(0, rows);
         filter.Evaluate(batch.Arena, batch.RootIndex, rows, states);
-        Span<int> places = _kept.AsSpan(0, rows);
+        Span<int> places = _places.AsSpan(0, rows);
         int kept = 0;
         for (int i = first; i < first + count; i++)
         {

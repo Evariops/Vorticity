@@ -2,7 +2,7 @@ namespace Vorticity.Paging;
 
 /// <summary>
 /// What holds memory of a <see cref="Paging.Work"/>: the state of a lane (<see cref="Workspace"/>), its decoded batch
-/// (<see cref="FixedSpace"/>), pages set aside (<see cref="Spool"/>). Every byte rented has one holder.
+/// (<see cref="Room"/>), pages set aside (<see cref="Spool"/>). Every byte rented has one holder.
 /// </summary>
 internal abstract class MemoryHolder
 {

@@ -22,7 +22,7 @@ namespace Vorticity.Aggregating;
 /// at a time, 256 parts decoded the whole of it 256 times. The parts are built without those columns, a row a group with the
 /// position it chose; the rows are sorted by that position, and their columns taken a batch at a time, in the order of the
 /// source. As many sorts as the result has choices, a first row and a last one for two, then one for each of the query's
-/// orders: each under the memory, and on the scratch past it (<see cref="ExternalSort"/>). With neither, the rows go through
+/// orders: each in memory while there is room, in pages past it (<see cref="ExternalSort"/>). With neither, the rows go through
 /// as their parts come.
 /// </remarks>
 internal sealed class PartRows : IAsyncDisposable
@@ -45,10 +45,10 @@ internal sealed class PartRows : IAsyncDisposable
     // The choices read late, those of the plan when its chosen rows are, none otherwise.
     private readonly int _late;
 
-    // What the rows are held under, once they are read; null for none.
-    private QueryMemory? _memory;
+    // The query whose memory the rows are held in, once they are read.
+    private Work? _work;
 
-    // The sort that gathers rows, which writes them when the query waits for memory; and what the rows given come through.
+    // The sort that gathers rows, and what the rows given come through.
     private ExternalSort? _gathering;
     private readonly List<IAsyncDisposable> _stages = [];
 
@@ -182,16 +182,14 @@ internal sealed class PartRows : IAsyncDisposable
         return [.. columns];
     }
 
-    /// <summary>The rows gathered so far written to the scratch, for a step of the query about to wait for memory.</summary>
-    internal ValueTask GiveWayAsync(CancellationToken cancellationToken) => Volatile.Read(ref _gathering)?.GiveWayAsync(cancellationToken) ?? default;
-
     /// <summary>
     /// The rows of the result, a batch of its columns at a time, from those of its parts, batches of <see cref="PartSchema"/>
-    /// this disposes: every column read, through the query's operators. Held under <paramref name="memory"/>, null for none.
+    /// this disposes: every column read, through the query's operators. Held in the memory of <paramref name="work"/>.
     /// </summary>
-    internal async ValueTask<IAsyncEnumerator<RecordBatch>> RowsAsync(IAsyncEnumerator<RecordBatch> parts, QueryMemory? memory, CancellationToken cancellationToken)
+    internal async ValueTask<IAsyncEnumerator<RecordBatch>> RowsAsync(IAsyncEnumerator<RecordBatch> parts, Work work, CancellationToken cancellationToken)
     {
-        _memory = memory;
+        _work = work;
+
         // Rows in no order go through the windows that come first before their chosen columns are read.
         _stages.Add(parts);
         int first = _late > 0 ? _steps.FirstWindows : _steps.Runs[0].Length;
@@ -230,7 +228,7 @@ internal sealed class PartRows : IAsyncDisposable
         }
 
         DType? delivered = drops ? VortexTypes.ToDType(_query.Schema, new DTypeArena()) : null;
-        SteppedRows stepped = new SteppedRows(rows, steps, _hidden, delivered, _memory, cancellationToken);
+        SteppedRows stepped = new SteppedRows(rows, steps, _hidden, delivered, _work!, cancellationToken);
         _stages.Add(stepped);
         return stepped;
     }
@@ -238,7 +236,7 @@ internal sealed class PartRows : IAsyncDisposable
     /// <summary>The rows sorted: read to their last by <paramref name="sort"/>, then what gave them let go.</summary>
     private async ValueTask<IAsyncEnumerator<RecordBatch>> SortedAsync(ExternalSort sort, IAsyncEnumerator<RecordBatch> rows, CancellationToken cancellationToken)
     {
-        Volatile.Write(ref _gathering, sort);
+        _gathering = sort;
         long sorted = 0;
         while (await rows.MoveNextAsync().ConfigureAwait(false))
         {
@@ -249,7 +247,7 @@ internal sealed class PartRows : IAsyncDisposable
         await LetStagesGoAsync().ConfigureAwait(false);
         Sorted = sorted;
         _stages.Add(sort);
-        IAsyncEnumerator<RecordBatch> inOrder = await sort.SortedAsync(cancellationToken).ConfigureAwait(false);
+        IAsyncEnumerator<RecordBatch> inOrder = sort.Sorted(cancellationToken);
         _stages.Add(inOrder);
         return inOrder;
     }
@@ -319,7 +317,7 @@ internal sealed class PartRows : IAsyncDisposable
     {
         VortexSchema schema = SchemaOf(choice);
         SortKey position = new SortKey(new ColumnFieldExpr($"$row{choice}"), VortexType.Int64, Descending: false);
-        return new ExternalSort(_query.Session, schema, [position], Numbered(0, schema.Count), _memory, ChosenFetch.Batched(_spec, _memory, _batchRows));
+        return new ExternalSort(_query.Session, schema, [position], Numbered(0, schema.Count), _work!, _batchRows);
     }
 
     /// <summary>The sort of the rows by order <paramref name="order"/>, its ties by the key, which gives every column when <paramref name="whole"/>, the result's alone otherwise.</summary>
@@ -334,7 +332,7 @@ internal sealed class PartRows : IAsyncDisposable
         }
 
         int[] delivered = whole ? Numbered(0, _columns.Length) : Numbered(_hidden, _columns.Length - _hidden);
-        return new ExternalSort(_query.Session, SchemaOf(_late), chain, delivered, _memory, _batchRows);
+        return new ExternalSort(_query.Session, SchemaOf(_late), chain, delivered, _work!, _batchRows);
     }
 
     private static int[] Numbered(int first, int count)
@@ -372,7 +370,7 @@ internal sealed class PartRows : IAsyncDisposable
     /// The rows sorted by the position of a choice, with the columns read from it: each batch's rows taken from the source,
     /// written beside the columns it came with.
     /// </summary>
-    private sealed class Taken : IAsyncEnumerator<RecordBatch>, ILeavesBatches
+    private sealed class Taken : IAsyncEnumerator<RecordBatch>
     {
         private readonly PartRows _rows;
         private readonly int _choice;
@@ -381,17 +379,18 @@ internal sealed class PartRows : IAsyncDisposable
         private readonly FieldExpr _position;
         private readonly RowPositions _positions = new RowPositions();
         private readonly AggregationOutcome _outcome;
-        private readonly VortexSchema _schema;
-        private StructStore _store;
-        private CanonicalArena _arena;
+        private readonly Room _room;
+        private readonly StructStore _store;
+        private readonly CanonicalArena _arena;
 
         // The columns written: the one a choice gives at its place, or null for one its batch holds, read by its name.
         private readonly (ResultColumn? Read, FieldExpr? Held)[] _written;
         private RecordBatch? _current;
         private long _given;
 
-        // The rows of the sorted batch in hand that are written out already.
+        // The rows of the sorted batch in hand that are written out already, and how many are read at once.
         private int _done;
+        private int _most = int.MaxValue;
 
         internal Taken(PartRows rows, int choice, IAsyncEnumerator<RecordBatch> sorted, CancellationToken cancellationToken)
         {
@@ -405,7 +404,8 @@ internal sealed class PartRows : IAsyncDisposable
             AggregationPlan plan = rows._query.Plan;
             AggregateSlot[] slots = new AggregateSlot[plan.Aggregates.Length];
             slots[plan.IndexOf(plan.ChosenRows[choice].Row)] = _positions;
-            _outcome = new AggregationOutcome(plan, slots, null, default, count: 0) { Memory = rows._memory };
+            _room = rows._work!.OpenRoom();
+            _outcome = new AggregationOutcome(plan, slots, null, default, count: 0) { Room = _room };
 
             VortexSchema schema = rows.SchemaOf(choice + 1);
             _written = new (ResultColumn?, FieldExpr?)[schema.Count];
@@ -423,26 +423,11 @@ internal sealed class PartRows : IAsyncDisposable
                 _written[at] = (null, new ColumnFieldExpr(schema[at].Name));
             }
 
-            _schema = schema;
-            (_store, _arena) = NewStore();
+            _store = (StructStore)ColumnStores.Create(VortexTypes.ToDType(schema, new DTypeArena()), _room.Account, rows._query.Session.Options.Extensions);
+            _arena = new CanonicalArena(GroupBatches.ResultNodes(schema.Count), _room.Account);
         }
 
         public RecordBatch Current => _current!;
-
-        public IDisposable? Leave()
-        {
-            LeftBatch left = new LeftBatch(_current, _store, _arena);
-            _current = null;
-            (_store, _arena) = NewStore();
-            return left;
-        }
-
-        private (StructStore Store, CanonicalArena Arena) NewStore()
-        {
-            MemoryAccount account = QueryMemory.AccountOf(_rows._memory);
-            StructStore store = (StructStore)ColumnStores.Create(VortexTypes.ToDType(_schema, new DTypeArena()), account, _rows._query.Session.Options.Extensions);
-            return (store, new CanonicalArena(GroupBatches.ResultNodes(_schema.Count), account));
-        }
 
         public async ValueTask<bool> MoveNextAsync()
         {
@@ -457,9 +442,46 @@ internal sealed class PartRows : IAsyncDisposable
                 _positions.Read(next.Arena, FilterEvaluator.Resolve(next.Arena, next.RootIndex, _position, next.RowCount), next.RowCount);
             }
 
+            _current?.Dispose();
             RecordBatch batch = _sorted.Current;
-            int first = _done;
-            int count = ChosenFetch.AtOnce(_outcome.Memory, batch.RowCount - first);
+            while (true)
+            {
+                _cancellationToken.ThrowIfCancellationRequested();
+                int count = Math.Min(_most, batch.RowCount - _done);
+                if (!await _room.FitAsync(_cancellationToken).ConfigureAwait(false))
+                {
+                    // The memory will never have room for the rows of so many.
+                    _most = count == 1 ? throw _room.TooMuch() : count / 2;
+                    _room.Smaller();
+                    continue;
+                }
+
+                try
+                {
+                    await TakeAsync(batch, _done, count).ConfigureAwait(false);
+                    _done = _done + count < batch.RowCount ? _done + count : 0;
+                    _given += count;
+                    return true;
+                }
+                catch (VortexMemoryException) when (_room.IsRefused)
+                {
+                    // Taken again, once the memory had back what they held and has all they lacked.
+                    _store.Release();
+                    _arena.Reset();
+                }
+                finally
+                {
+                    _outcome.LetChosen();
+                }
+            }
+        }
+
+        /// <summary>
+        /// The <paramref name="count"/> rows of <paramref name="batch"/> from <paramref name="first"/>, with the columns read of
+        /// the row each chose, as the current batch.
+        /// </summary>
+        private async ValueTask TakeAsync(RecordBatch batch, int first, int count)
+        {
             Block<int> groups = Blocks.Rent<int>(count);
             try
             {
@@ -471,7 +493,6 @@ internal sealed class PartRows : IAsyncDisposable
                 await ChosenFetch.FetchAsync(
                     _outcome, _rows._query.Host.Source, _rows._spec, _rows._query.Host.Counters, new BlockSlice<int>(groups, 0, count), _cancellationToken, _choice)
                     .ConfigureAwait(false);
-                _current?.Dispose();
                 _store.Truncate(0);
                 for (int c = 0; c < _written.Length; c++)
                 {
@@ -492,12 +513,8 @@ internal sealed class PartRows : IAsyncDisposable
                 Blocks.Return(groups);
             }
 
-            _done = first + count < batch.RowCount ? first + count : 0;
-            _outcome.LetBuiltChosen();
             _arena.ResetKeepingBlocks();
             _current = RecordBatch.Over(_arena, _store.Build(_arena, count), _given, _current);
-            _given += count;
-            return true;
         }
 
         public ValueTask DisposeAsync()
@@ -508,6 +525,7 @@ internal sealed class PartRows : IAsyncDisposable
             _positions.Release();
             _store.Release();
             _arena.Reset();
+            _room.Dispose();
             return ValueTask.CompletedTask;
         }
     }

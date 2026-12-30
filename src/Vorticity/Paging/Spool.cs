@@ -29,10 +29,11 @@ internal sealed class Spool : MemoryHolder, IDisposable
 {
     private const long None = -1;
 
-    // The pages from the first still there to the next to come, by number: each at its number, modulo the length.
+    // The pages from the first still there to the next to come, by number: each at its number, modulo the length. The first of
+    // all is far from zero: pages come back before it (PutBack).
     private Entry[] _entries = new Entry[4];
-    private long _first;
-    private long _next;
+    private long _first = 1L << 40;
+    private long _next = 1L << 40;
 
     // The pages in memory that can leave, linked from the last that came to the first.
     private long _newest = None;
@@ -80,7 +81,15 @@ internal sealed class Spool : MemoryHolder, IDisposable
     /// A block smaller than a page goes as well: what one hardly filled is copied to, which then leaves no empty page behind.
     /// </remarks>
     /// <exception cref="ArgumentException">It is larger than a page, or a block of another work.</exception>
-    internal void Add(in Step from, ref Block page, int used)
+    internal void Add(in Step from, ref Block page, int used) => Add(in from, ref page, used, isFirst: false);
+
+    /// <summary>
+    /// <paramref name="page"/> comes back before all the others, <paramref name="used"/> of its bytes filled: what its reader
+    /// had taken and did not read, set aside again for want of room.
+    /// </summary>
+    internal void PutBack(in Step from, ref Block page, int used) => Add(in from, ref page, used, isFirst: true);
+
+    private void Add(in Step from, ref Block page, int used, bool isFirst)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(used);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(used, page.Length);
@@ -92,6 +101,20 @@ internal sealed class Spool : MemoryHolder, IDisposable
 
         lock (Engine.Gate)
         {
+            if (giver.TryGiveAway(page, out PageAddress address))
+            {
+                // Its reader never had it in memory.
+                page = default;
+                if (Ended)
+                {
+                    Work.File.Free(address);
+                    return;
+                }
+
+                At(Place(used, isFirst)).Address = address;
+                return;
+            }
+
             byte[] bytes = giver.GivePage(page);
             page = default;
             if (Ended)
@@ -102,7 +125,9 @@ internal sealed class Spool : MemoryHolder, IDisposable
                 return;
             }
 
-            long number = Append(bytes, used);
+            long number = Place(used, isFirst);
+            At(number).Bytes = bytes;
+            Link(number);
             giver.Gave(this, number);
         }
     }
@@ -138,6 +163,13 @@ internal sealed class Spool : MemoryHolder, IDisposable
             await HeldLane.AwaitAsync(new ValueTask(landing.Task.WaitAsync(cancellationToken))).ConfigureAwait(false);
         }
     }
+
+    /// <summary>
+    /// <see cref="TakeAsync"/> within a step of the taker's, which so knows of the page before anyone lays it out: the next
+    /// page, none once the spool is empty, read back before its next step if it lies on disk
+    /// (<see cref="Workspace.Away"/>). Or what completes once the page, on its way to the disk, lands there: it is asked for again then.
+    /// </summary>
+    internal Task? TryTake(in Step step, out SpooledPage page) => Next(step.Space, out page)?.Task;
 
     /// <summary>Gives every page back, wherever it lies; one under way to the disk, once it lands.</summary>
     public void Dispose()
@@ -299,7 +331,8 @@ internal sealed class Spool : MemoryHolder, IDisposable
 
     private ref Entry At(long number) => ref _entries[number & (_entries.Length - 1)];
 
-    private long Append(byte[] bytes, int used)
+    /// <summary>The number of a page of <paramref name="used"/> bytes that comes after all the others, or before.</summary>
+    private long Place(int used, bool isFirst)
     {
         if (_next - _first == _entries.Length)
         {
@@ -312,13 +345,11 @@ internal sealed class Spool : MemoryHolder, IDisposable
             _entries = more;
         }
 
-        long number = _next++;
+        long number = isFirst ? --_first : _next++;
         ref Entry entry = ref At(number);
         entry = default;
-        entry.Bytes = bytes;
         entry.Used = used;
         _used += used;
-        Link(number);
         return number;
     }
 

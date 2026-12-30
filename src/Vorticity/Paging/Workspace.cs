@@ -75,10 +75,21 @@ internal sealed class Workspace : MemoryHolder, IDisposable
         _places[0].Turn = uint.MaxValue;
         _ready = _scratchBytes == 0;
         Wanted = Work.InPages(_scratchBytes);
+        Account = new SpaceAccount(this);
     }
 
     /// <summary>The bytes of its blocks in memory, its scratch among them. Written by who holds it, read by the engine to choose.</summary>
     internal long Present => Atomic.Read(in _present);
+
+    /// <summary>
+    /// What the columns a state gathers its rows in are charged to (<see cref="Writing.ColumnStore"/>): within a step alone, as
+    /// its blocks are. A refusal is a <see cref="VortexMemoryException"/> thrown before the block is there, and the space then
+    /// asks for something (<see cref="IsRefused"/>): the step undoes what it had begun, ends, and is made again.
+    /// </summary>
+    internal MemoryAccount Account { get; }
+
+    /// <summary>Whether the step was refused memory, which the next one waits for.</summary>
+    internal bool IsRefused => Wanted > 0;
 
     /// <summary>The bytes it took from the engine and did not cut into blocks.</summary>
     internal long Credit => _credit;
@@ -289,6 +300,35 @@ internal sealed class Workspace : MemoryHolder, IDisposable
         byte[] bytes = Out(page);
         Atomic.Write(ref _present, _present - bytes.Length);
         return bytes;
+    }
+
+    /// <summary>
+    /// A page received while it lay on disk, and not read back since, leaves as it came: where it lies. False for one in
+    /// memory. Under the engine's lock.
+    /// </summary>
+    internal bool TryGiveAway(Block page, out PageAddress address)
+    {
+        address = default;
+        AwayPage[] away = _away.ToArray();
+        int at = Array.FindIndex(away, one => one.Place == page.Place);
+        if (at < 0 || _places[page.Place].Turn != page.Turn)
+        {
+            return false;
+        }
+
+        // The last pushed comes first in the array.
+        _away.Clear();
+        for (int i = away.Length - 1; i >= 0; i--)
+        {
+            if (i != at)
+            {
+                _away.Push(away[i]);
+            }
+        }
+
+        address = away[at].Address;
+        Leave(page.Place);
+        return true;
     }
 
     /// <summary>A page arrives from a spool, in memory. Under the engine's lock.</summary>
@@ -601,13 +641,33 @@ internal sealed class Workspace : MemoryHolder, IDisposable
             return [];
         }
 
-        place.Bytes = null;
-        place.Turn = (place.Turn + 1) & (uint.MaxValue >> Block.PlaceBits);
-        _free.Push(block.Place);
+        Leave(block.Place);
         return bytes;
     }
 
+    /// <summary>The place <paramref name="at"/> is free, and serves again under another turn.</summary>
+    private void Leave(int at)
+    {
+        ref Place place = ref _places[at];
+        place.Bytes = null;
+        place.Turn = (place.Turn + 1) & (uint.MaxValue >> Block.PlaceBits);
+        _free.Push(at);
+    }
+
     private static void ThrowReturned() => throw new InvalidOperationException("The block was returned, or never rented.");
+
+    /// <summary>The space as an account.</summary>
+    private sealed class SpaceAccount(Workspace space) : MemoryAccount
+    {
+        internal override bool TryTake(long bytes) => space.TryTake(bytes);
+
+        internal override bool TrySpare(long bytes) => space.TryStock(bytes) && space.TryTake(bytes);
+
+        internal override void Give(long bytes) => space.Give(bytes);
+
+        internal override VortexMemoryException Refused(long bytes) =>
+            new VortexMemoryException(string.Create(CultureInfo.InvariantCulture, $"A state of {space.Present:N0} bytes waits for room for {bytes:N0} more."));
+    }
 
     /// <summary>Where a block lies, and the turn that tells it from those before it at the same place.</summary>
     private struct Place

@@ -30,10 +30,10 @@ internal static class TopRows
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         // One question: the places found and the rows sorted back under one memory, which the sources below take.
-        using QueryMemory.Lease lease = QueryMemory.For(spec, source.Session);
-        QueryMemory memory = lease.Memory;
+        using WorkLease lease = new WorkLease(spec.Work, source.Session);
+        Work work = lease.Work;
         string path = spec.OrderPath!;
-        ScanSpec unordered = spec.Under(memory) with { OrderPath = null, Descending = false };
+        ScanSpec unordered = spec.Under(work) with { OrderPath = null, Descending = false };
 
         // Rows asked for by their places are few already: read as they are asked for, all of them sorted.
         if (spec.Take is null)
@@ -78,7 +78,7 @@ internal static class TopRows
         DType dtype = VortexTypes.ToDType(schema, new DTypeArena());
         int[] nodes = new int[fields.Length];
         SortKey key = new SortKey(new ColumnFieldExpr(order), fields[^1].Type, spec.Descending);
-        ExternalSort sort = new ExternalSort(source.Session, schema, [key], delivered, memory, GroupBatches.Rows);
+        ExternalSort sort = new ExternalSort(source.Session, schema, [key], delivered, work, GroupBatches.Rows);
         await using (sort.ConfigureAwait(false))
         {
             await foreach (RecordBatch batch in source.Rows.BatchesAsync(take, metrics).WithCancellation(cancellationToken).ConfigureAwait(false))
@@ -93,17 +93,13 @@ internal static class TopRows
                 await sort.AddAsync(batch.Arena, batch.Arena.AddStruct(dtype, rows, Validity.NonNullable, nodes), cancellationToken).ConfigureAwait(false);
             }
 
-            IAsyncEnumerator<RecordBatch> sorted = await sort.SortedAsync(cancellationToken).ConfigureAwait(false);
-            try
+            IAsyncEnumerator<RecordBatch> sorted = sort.Sorted(cancellationToken);
+            await using (sorted.ConfigureAwait(false))
             {
                 while (await sorted.MoveNextAsync().ConfigureAwait(false))
                 {
                     yield return sorted.Current;
                 }
-            }
-            finally
-            {
-                await sorted.DisposeAsync().ConfigureAwait(false);
             }
         }
     }
@@ -115,10 +111,13 @@ internal static class TopRows
     internal static async ValueTask<long[]> PlacesAsync(
         ScanSource source, ScanSpec spec, string path, bool descending, long keep, ScanCounters metrics, CancellationToken cancellationToken)
     {
-        using QueryMemory.Lease lease = QueryMemory.For(spec, source.Session);
-        using TopKeep top = new TopKeep(source.Session, TypeOf(source, path), descending, Kept(keep), lease.Memory);
-        await FillAsync(source, spec.Under(lease.Memory), new TopFeed(top, path, descending), metrics, cancellationToken).ConfigureAwait(false);
-        return top.Places(cancellationToken);
+        using WorkLease lease = new WorkLease(spec.Work, source.Session);
+        TopKeep top = new TopKeep(source.Session, TypeOf(source, path), descending, Kept(keep), lease.Work);
+        await using (top.ConfigureAwait(false))
+        {
+            await FillAsync(source, spec.Under(lease.Work), new TopFeed(top, path, descending), metrics, cancellationToken).ConfigureAwait(false);
+            return await top.PlacesAsync(cancellationToken).ConfigureAwait(false);
+        }
     }
 
     /// <summary>Gives <paramref name="top"/> the rows <paramref name="spec"/> keeps of <paramref name="source"/>, as the source knows best, or by one read of the filter and the column.</summary>
@@ -148,7 +147,7 @@ internal static class TopRows
         }
 
         await FeedAsync(source, spec with { Rows = lead }, top, metrics, cancellationToken).ConfigureAwait(false);
-        top.Settle(cancellationToken);
+        await top.SettleAsync(cancellationToken).ConfigureAwait(false);
         Func<int, CancellationToken, ValueTask> read = (piece, token) =>
             reaches is null || top.Edge is null || reaches(pieces[piece])
                 ? FeedAsync(source, spec with { Rows = pieces[piece] }, top, metrics, token)
@@ -228,7 +227,7 @@ internal static class TopRows
         FieldExpr column = new ColumnFieldExpr(top.Path);
         await foreach (RecordBatch batch in source.Rows.BatchesAsync(pass, metrics).WithCancellation(cancellationToken).ConfigureAwait(false))
         {
-            top.Add(batch, FilterEvaluator.Resolve(batch.Arena, batch.RootIndex, column, batch.RowCount), cancellationToken);
+            await top.AddAsync(batch, FilterEvaluator.Resolve(batch.Arena, batch.RootIndex, column, batch.RowCount), cancellationToken).ConfigureAwait(false);
 
             // Its rows are in the top, and nothing it holds is waited for: where more lanes are held than there are, a read that
             // came back from a wait on one, this one goes on once it has its turn.
