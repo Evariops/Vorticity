@@ -1,0 +1,585 @@
+// Who gets memory, who waits and what goes to disk: the ceiling holds whatever the works ask for, nothing leaves while
+// there is room, and every request ends, served or told why not.
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using Vorticity.Paging;
+using Xunit;
+
+namespace Vorticity.Tests.Paging;
+
+public sealed class MemoryEngineTests : IDisposable
+{
+    private const int Page = 4096;
+
+    private readonly string _directory = TestScratch.Create("paging-");
+
+    private static CancellationToken Token => TestContext.Current.CancellationToken;
+
+    public void Dispose() => Directory.Delete(_directory, recursive: true);
+
+    [Theory]
+    [InlineData(4L << 20, 64 << 10)]
+    [InlineData(64L << 20, 256 << 10)]
+    [InlineData(100L << 20, 256 << 10)]
+    [InlineData(256L << 20, 1 << 20)]
+    [InlineData(64L << 30, 1 << 20)]
+    public void A_page_is_a_256th_of_the_memory_between_64_KiB_and_1_MiB(long ceiling, int page) =>
+        Assert.Equal(page, new MemoryEngine(ceiling).PageBytes);
+
+    [Fact]
+    public async Task Nothing_is_laid_out_nor_written_while_there_is_room()
+    {
+        MemoryEngine engine = new MemoryEngine(256L << 20);
+        int laidOut = 0;
+        using (Work work = engine.Begin(new PageFileOptions(_directory)))
+        {
+            Spool[] packets = TotalsByKey.NewPackets(work);
+            TotalsTable table = new TotalsTable(packets, level: 0) { OnToPages = () => laidOut++ };
+            using Workspace space = work.Open(table);
+            await TotalsByKey.OpenAsync(space, table, Token);
+            await AddAsync(space, table, Enumerable.Range(0, 200_000));
+        }
+
+        Assert.Equal(0, laidOut);
+        Assert.Equal(0, engine.State.LaidOut);
+        Assert.Equal(0, engine.State.Written);
+        Assert.Equal(0, engine.State.Taken);
+    }
+
+    /// <summary>
+    /// Questions of one to three lanes at once, under a memory a fraction of what they hold together: every group whole, the
+    /// ceiling never passed, everything given back, those cancelled in the middle included.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(6)]
+    [InlineData(7)]
+    [InlineData(8)]
+    public async Task Questions_that_share_too_little_memory_all_end_with_every_group(int seed)
+    {
+        Random random = new Random(seed);
+        int questions = random.Next(1, 9);
+        MemoryEngine engine = new MemoryEngine(80L * Page * questions, Page);
+        await Task.WhenAll(Enumerable.Range(0, questions).Select(question =>
+        {
+            // The first is never cancelled, and does not hold in its part of the memory.
+            int own = random.Next();
+            return Task.Run(() => AskAsync(engine, own, stops: question > 0 && own % 4 == 0), Token);
+        }));
+
+        MemoryEngineState state = engine.State;
+        Assert.True(state.Written > 0, "The draw held in memory: it tests nothing.");
+        Assert.InRange(state.Peak, 1, engine.Ceiling);
+        Assert.Equal((0, 0L, 0), (state.Works, state.Taken, state.Waiting));
+    }
+
+    [Fact]
+    public async Task A_state_at_rest_goes_by_the_flow_of_who_needs_its_room()
+    {
+        MemoryEngine engine = new MemoryEngine(128 * Page, Page);
+        using Work older = engine.Begin(new PageFileOptions(_directory));
+        using Work younger = engine.Begin(new PageFileOptions(_directory));
+
+        // The younger fills more than its part, and stops there, between two steps, for good.
+        TotalsTable table = new TotalsTable(TotalsByKey.NewPackets(younger), level: 0);
+        using Workspace space = younger.Open(table);
+        await TotalsByKey.OpenAsync(space, table, Token);
+        await AddAsync(space, table, Enumerable.Range(0, 2_000));
+        Assert.True(space.Present > 20 * Page);
+        Assert.False(table.WentToPages);
+
+        using Workspace asks = older.Open(new TotalsByKey.Nothing());
+        List<Block> pages = await RentAsync(asks, 110);
+
+        Assert.True(table.WentToPages);
+        Assert.Equal(110, pages.Count);
+        Assert.InRange(engine.State.Peak, 1, engine.Ceiling);
+    }
+
+    [Fact]
+    public async Task What_a_caller_reads_away_from_goes_before_a_work_that_goes_on()
+    {
+        MemoryEngine engine = new MemoryEngine(128 * Page, Page);
+        using Work asker = engine.Begin(new PageFileOptions(_directory));
+        using Work read = engine.Begin(new PageFileOptions(_directory));
+        using Work goesOn = engine.Begin(new PageFileOptions(_directory));
+        (TotalsTable readTable, Workspace readSpace) = await FillAsync(read, 2_000);
+        (TotalsTable ownTable, Workspace ownSpace) = await FillAsync(goesOn, 2_000);
+        using Work.Visit visit = read.AtCaller();
+
+        using Workspace asks = asker.Open(new TotalsByKey.Nothing());
+        _ = await RentAsync(asks, 90);
+
+        Assert.True(readTable.WentToPages);
+        Assert.False(ownTable.WentToPages);
+        readSpace.Dispose();
+        ownSpace.Dispose();
+    }
+
+    /// <summary>Four states too small to be worth laying out fill the memory, and nothing moves: one goes all the same.</summary>
+    [Fact]
+    public async Task When_nothing_else_can_go_a_small_state_does()
+    {
+        MemoryEngine engine = new MemoryEngine(16 * Page, Page);
+        using Work work = engine.Begin(new PageFileOptions(_directory));
+        Spool spool = work.NewSpool();
+        List<KeptPages> states = [];
+        for (int state = 0; state < 4; state++)
+        {
+            KeptPages kept = new KeptPages(work, spool);
+            states.Add(kept);
+            kept.Pages.AddRange(await RentAsync(kept.Space, 4));
+            Assert.False(kept.Space.CanGive);
+        }
+
+        using Workspace asks = work.Open(new TotalsByKey.Nothing());
+        _ = await RentAsync(asks, 1);
+
+        Assert.Equal(1, states.Count(state => state.Pages.Count == 0));
+        Assert.Equal((4, 1), (spool.Count, engine.State.Written));
+    }
+
+    /// <summary>
+    /// A state gave a page and waits for an empty one in its place, but a reader took the page first, and its room with it:
+    /// another state makes room for it.
+    /// </summary>
+    [Fact]
+    public async Task Who_gave_a_page_that_a_reader_took_gets_room_elsewhere()
+    {
+        MemoryEngine engine = new MemoryEngine(16 * Page, Page);
+        using Work work = engine.Begin(new PageFileOptions(_directory));
+        Spool given = work.NewSpool();
+        KeptPages other = new KeptPages(work, work.NewSpool());
+        other.Pages.AddRange(await RentAsync(other.Space, 8));
+        using Workspace reader = work.Open(new TotalsByKey.Nothing());
+        _ = await RentAsync(reader, 1);
+        using Workspace gives = work.Open(new TotalsByKey.Nothing());
+        List<Block> pages = await RentAsync(gives, 7);
+        using (Step step = await gives.StepAsync(Token))
+        {
+            Block page = pages[0];
+            given.Add(step, ref page, Page);
+            Assert.False(step.TryRentPage(out _));
+        }
+
+        Assert.False((await given.TakeAsync(reader, Token)).IsNone);
+        Assert.Equal(0, engine.State.Written);
+
+        Assert.Single(await RentAsync(gives, 1));
+        Assert.Empty(other.Pages);
+        Assert.Equal(16 * Page, engine.State.Peak);
+    }
+
+    /// <summary>The first in line asks for more than anything can give back: whoever comes after gets on with what is free.</summary>
+    [Fact]
+    public async Task What_nobody_can_make_room_for_holds_up_nobody_else()
+    {
+        MemoryEngine engine = new MemoryEngine(16 * Page, Page);
+        using Work older = engine.Begin(new PageFileOptions(_directory));
+        using Work younger = engine.Begin(new PageFileOptions(_directory));
+        using Workspace holds = older.Open(new TotalsByKey.Nothing());
+        List<Block> held = await RentAsync(holds, 6);
+
+        // Past what the younger is sure of, so that it comes after the older.
+        using Workspace after = younger.Open(new TotalsByKey.Nothing());
+        _ = await RentAsync(after, 5);
+        using Workspace asks = older.Open(new TotalsByKey.Nothing());
+        Task wait = RentWholeAsync(asks, 12);
+        Assert.False(wait.IsCompleted);
+
+        Assert.Single(await RentAsync(after, 1));
+
+        Assert.False(wait.IsCompleted);
+        after.Dispose();
+        await ReturnAsync(holds, held);
+        await wait;
+    }
+
+    /// <summary>
+    /// A state that waited for room was laid out for another work's need: it needs nothing any more, and goes on, although a
+    /// work that came before it in the line meanwhile still waits there.
+    /// </summary>
+    [Fact]
+    public async Task A_state_laid_out_while_it_waited_goes_on_at_once()
+    {
+        MemoryEngine engine = new MemoryEngine(32 * Page, Page);
+        using Work oldest = engine.Begin(new PageFileOptions(_directory));
+        using Work older = engine.Begin(new PageFileOptions(_directory));
+        using Work younger = engine.Begin(new PageFileOptions(_directory));
+        using Work youngest = engine.Begin(new PageFileOptions(_directory));
+        using Workspace fills = oldest.Open(new TotalsByKey.Nothing());
+        _ = await RentAsync(fills, 7);
+
+        // The younger stays past what it is sure of once the state is gone, so that it comes after the older ones.
+        using Workspace beside = younger.Open(new TotalsByKey.Nothing());
+        _ = await RentAsync(beside, 5);
+        Workspace first = oldest.Open(new TotalsByKey.Nothing());
+        Task? firstWaits = null;
+        KeptPages state = new KeptPages(younger, to: null) { OnToPages = () => firstWaits = RentWholeAsync(first, 16) };
+        state.Pages.AddRange(await RentAsync(state.Space, 8));
+        Workspace works = youngest.Open(new TotalsByKey.Nothing());
+        _ = await RentAsync(works, 8);
+
+        // The youngest is in the middle of a step, whose end the state waits for.
+        Assert.True(works.TryHold());
+        using (Step step = await state.Space.StepAsync(Token))
+        {
+            Assert.False(step.TryRent(6 * Page, out _));
+        }
+
+        Task goesOn = StepOnceAsync(state.Space, Token);
+        Assert.False(goesOn.IsCompleted);
+
+        using Workspace asks = older.Open(new TotalsByKey.Nothing());
+        Task alsoWaits = RentWholeAsync(asks, 6);
+        await goesOn;
+
+        Assert.Empty(state.Pages);
+        Assert.NotNull(firstWaits);
+        Assert.Equal((false, false), (firstWaits.IsCompleted, alsoWaits.IsCompleted));
+
+        // Disposed in the middle of its step, the youngest gives everything back as the step ends.
+        works.Dispose();
+        works.EndStep();
+        await firstWaits;
+        first.Dispose();
+        await alsoWaits;
+        state.Space.Dispose();
+    }
+
+    [Fact]
+    public async Task A_step_that_asks_for_more_than_there_is_says_so()
+    {
+        MemoryEngine engine = new MemoryEngine(16 * Page, Page);
+        using Work work = engine.Begin(new PageFileOptions(_directory));
+        using Workspace space = work.Open(new TotalsByKey.Nothing());
+        using (Step step = await space.StepAsync(Token))
+        {
+            Assert.False(step.TryRent(17 * Page, out _));
+        }
+
+        await Assert.ThrowsAsync<VortexMemoryException>(() => StepOnceAsync(space, Token));
+    }
+
+    [Fact]
+    public async Task A_wait_ends_when_it_is_cancelled_and_leaves_nothing_behind()
+    {
+        MemoryEngine engine = new MemoryEngine(16 * Page, Page);
+        using Work work = engine.Begin(new PageFileOptions(_directory));
+        using Workspace holds = work.Open(new TotalsByKey.Nothing());
+        _ = await RentAsync(holds, 8);
+        using Workspace also = work.Open(new TotalsByKey.Nothing());
+        _ = await RentAsync(also, 8);
+        using Workspace waits = work.Open(new TotalsByKey.Nothing());
+        using (Step step = await waits.StepAsync(Token))
+        {
+            Assert.False(step.TryRentPage(out _));
+        }
+
+        using CancellationTokenSource stop = new CancellationTokenSource();
+        Task wait = StepOnceAsync(waits, stop.Token);
+        Assert.False(wait.IsCompleted);
+        await stop.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => wait);
+        Assert.Equal(0, engine.State.Waiting);
+        Assert.Equal(16 * Page, engine.State.Taken);
+    }
+
+    [Fact]
+    public async Task A_wait_ends_when_its_work_does()
+    {
+        MemoryEngine engine = new MemoryEngine(16 * Page, Page);
+        using Work other = engine.Begin(new PageFileOptions(_directory));
+        using Workspace holds = other.Open(new TotalsByKey.Nothing());
+        _ = await RentAsync(holds, 8);
+        using Workspace also = other.Open(new TotalsByKey.Nothing());
+        _ = await RentAsync(also, 8);
+        Work work = engine.Begin(new PageFileOptions(_directory));
+        Workspace waits = work.Open(new TotalsByKey.Nothing());
+        using (Step step = await waits.StepAsync(Token))
+        {
+            Assert.False(step.TryRentPage(out _));
+        }
+
+        Task wait = StepOnceAsync(waits, Token);
+        work.Dispose();
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => wait);
+        Assert.Equal(0, engine.State.Waiting);
+        Assert.Throws<ObjectDisposedException>(() => work.NewSpool());
+    }
+
+    [Fact]
+    public async Task A_state_a_step_holds_is_given_back_as_the_step_ends()
+    {
+        MemoryEngine engine = new MemoryEngine(16 * Page, Page);
+        Work work = engine.Begin(new PageFileOptions(_directory));
+        Workspace space = work.Open(new TotalsByKey.Nothing());
+        _ = await RentAsync(space, 4);
+        using (Step step = await space.StepAsync(Token))
+        {
+            work.Dispose();
+            Assert.Equal(4 * Page, engine.State.Taken);
+        }
+
+        Assert.Equal(0, engine.State.Taken);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => StepOnceAsync(space, Token));
+    }
+
+    /// <summary>
+    /// The disk is full: whoever needed the room is told, the state that was being laid out keeps every group, and goes on
+    /// with it once there is room there again.
+    /// </summary>
+    [Fact]
+    public async Task A_full_disk_fails_who_asked_and_loses_nothing_of_what_was_leaving()
+    {
+        MemoryEngine engine = new MemoryEngine(128 * Page, Page);
+        ScratchBudget disk = new ScratchBudget(6 * Page);
+        using Work older = engine.Begin(new PageFileOptions(_directory, Budget: disk));
+        using Work younger = engine.Begin(new PageFileOptions(_directory, Budget: disk));
+        Spool[] packets = TotalsByKey.NewPackets(younger);
+        TotalsTable table = new TotalsTable(packets, level: 0);
+        using Workspace space = younger.Open(table);
+        await TotalsByKey.OpenAsync(space, table, Token);
+        await AddAsync(space, table, Enumerable.Range(0, 2_500));
+        Assert.True(disk.TryReserve(4 * Page));
+
+        using (Workspace asks = older.Open(new TotalsByKey.Nothing()))
+        {
+            await Assert.ThrowsAsync<VortexMemoryException>(() => RentAsync(asks, 110));
+        }
+
+        Assert.True(table.WentToPages);
+        disk.Release(4 * Page);
+        await AddAsync(space, table, Enumerable.Range(0, 2_500));
+        await TotalsByKey.CloseAsync(space, table, Token);
+        Dictionary<long, long> counts = [];
+        foreach (Spool packet in packets)
+        {
+            using Workspace reader = younger.Open(new TotalsByKey.Nothing());
+            while (await packet.TakeAsync(reader, Token) is { IsNone: false } page)
+            {
+                using Step step = await reader.StepAsync(Token);
+                foreach (KeyTotal group in System.Runtime.InteropServices.MemoryMarshal.Cast<byte, KeyTotal>(step.Span(page.Page)[..page.Used]))
+                {
+                    counts[group.Key] = counts.GetValueOrDefault(group.Key) + group.Count;
+                }
+
+                Block done = page.Page;
+                step.Return(ref done);
+            }
+        }
+
+        Assert.Equal(2_500, counts.Count);
+        Assert.All(counts, count => Assert.Equal(2, count.Value));
+    }
+
+    [Fact]
+    public async Task A_state_that_fails_to_lay_itself_out_fails_its_owner_and_nobody_else()
+    {
+        MemoryEngine engine = new MemoryEngine(128 * Page, Page);
+        using Work older = engine.Begin(new PageFileOptions(_directory));
+        using Work younger = engine.Begin(new PageFileOptions(_directory));
+        TotalsTable table = new TotalsTable(TotalsByKey.NewPackets(younger), level: 0) { OnToPages = () => throw new InvalidDataException("no page for this one") };
+        Workspace space = younger.Open(table);
+        await TotalsByKey.OpenAsync(space, table, Token);
+        await AddAsync(space, table, Enumerable.Range(0, 2_000));
+
+        using Workspace asks = older.Open(new TotalsByKey.Nothing());
+        Task<List<Block>> asked = RentAsync(asks, 110);
+        await Assert.ThrowsAsync<InvalidDataException>(() => StepOnceAsync(space, Token));
+        space.Dispose();
+
+        Assert.Equal(110, (await asked).Count);
+    }
+
+    [Fact]
+    public async Task A_block_returned_cannot_be_opened_nor_returned_again()
+    {
+        MemoryEngine engine = new MemoryEngine(16 * Page, Page);
+        using Work work = engine.Begin();
+        using Workspace space = work.Open(new TotalsByKey.Nothing(), scratchBytes: 100);
+        using Step step = await space.StepAsync(Token);
+        Assert.True(step.TryRent(100, out Block block));
+        Assert.Equal(-1, step.Span(block).IndexOfAnyExcept((byte)0));
+        Block copy = block;
+        step.Return(ref block);
+        Assert.True(block.IsEmpty);
+        Assert.True(step.TryRent(100, out Block other));
+        Assert.Equal(copy.Place, other.Place);
+
+        Assert.True(Throws(step, static (in Step step, Block block) => _ = step.Span(block), copy));
+        Assert.True(Throws(step, static (in Step step, Block block) => step.Return(ref block), copy));
+        Assert.True(Throws(step, static (in Step step, Block block) => _ = step.Span(default), copy));
+        Assert.Equal(100, step.Scratch(100).Length);
+        Assert.True(Throws(step, static (in Step step, Block block) => _ = step.Scratch(100), copy));
+    }
+
+    [Fact]
+    public async Task A_step_that_finds_its_memory_allocates_nothing()
+    {
+        MemoryEngine engine = new MemoryEngine(16 * Page, Page);
+        using Work work = engine.Begin();
+        using Workspace space = work.Open(new TotalsByKey.Nothing());
+        await StepOnceAsync(space, Token);
+
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int turn = 0; turn < 10_000; turn++)
+        {
+            using Step step = await space.StepAsync(CancellationToken.None);
+        }
+
+        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+    }
+
+    /// <summary>A state that is a list of full pages, and gives them all to a spool, or back for good without one, as a cache would.</summary>
+    private sealed class KeptPages : ISpillable
+    {
+        private readonly Spool? _to;
+
+        internal KeptPages(Work work, Spool? to)
+        {
+            _to = to;
+            Space = work.Open(this);
+        }
+
+        internal Workspace Space { get; }
+
+        internal List<Block> Pages { get; } = [];
+
+        internal Action? OnToPages { get; init; }
+
+        public bool ToPages(in Step step)
+        {
+            OnToPages?.Invoke();
+            foreach (Block page in Pages)
+            {
+                Block given = page;
+                _to?.Add(step, ref given, Page);
+                step.Return(ref given);
+            }
+
+            Pages.Clear();
+            return true;
+        }
+    }
+
+    private delegate void OnBlock(in Step step, Block block);
+
+    private static bool Throws(in Step step, OnBlock act, Block block)
+    {
+        try
+        {
+            act(step, block);
+            return false;
+        }
+        catch (InvalidOperationException)
+        {
+            return true;
+        }
+    }
+
+    private async Task AskAsync(MemoryEngine engine, int seed, bool stops)
+    {
+        Random random = new Random(seed);
+        int keys = random.Next(50_000, 60_000);
+        KeyTotal[][] lanes = new KeyTotal[random.Next(1, 4)][];
+        Dictionary<long, KeyTotal> expected = [];
+        for (int lane = 0; lane < lanes.Length; lane++)
+        {
+            lanes[lane] = new KeyTotal[random.Next(40_000, 60_000)];
+            foreach (ref KeyTotal row in lanes[lane].AsSpan())
+            {
+                row = new KeyTotal(random.Next(keys), random.Next(1_000), 1);
+                KeyTotal known = expected.GetValueOrDefault(row.Key);
+                expected[row.Key] = new KeyTotal(row.Key, known.Total + row.Total, known.Count + 1);
+            }
+        }
+
+        using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        if (stops)
+        {
+            stop.CancelAfter(random.Next(1, 20));
+        }
+
+        using Work work = engine.Begin(new PageFileOptions(_directory, Seals: random.Next(3) == 0));
+        Spool result = work.NewSpool();
+        try
+        {
+            await TotalsByKey.RunAsync(work, lanes, result, stop.Token);
+            Assert.Equal(expected, await TotalsByKey.ReadAsync(work, result, stop.Token));
+        }
+        catch (OperationCanceledException) when (stops)
+        {
+            Assert.True(stop.IsCancellationRequested);
+        }
+    }
+
+    private static async Task<(TotalsTable Table, Workspace Space)> FillAsync(Work work, int groups)
+    {
+        TotalsTable table = new TotalsTable(TotalsByKey.NewPackets(work), level: 0);
+        Workspace space = work.Open(table);
+        await TotalsByKey.OpenAsync(space, table, Token);
+        await AddAsync(space, table, Enumerable.Range(0, groups));
+        return (table, space);
+    }
+
+    private static async Task AddAsync(Workspace space, TotalsTable table, IEnumerable<int> keys)
+    {
+        KeyTotal[] rows = [.. keys.Select(key => new KeyTotal(key, key, 1))];
+        for (int at = 0; at < rows.Length;)
+        {
+            using Step step = await space.StepAsync(Token);
+            at = table.Add(step, rows, at);
+        }
+    }
+
+    private static async Task<List<Block>> RentAsync(Workspace space, int pages)
+    {
+        List<Block> rented = [];
+        while (rented.Count < pages)
+        {
+            using Step step = await space.StepAsync(Token);
+            while (rented.Count < pages && step.TryRentPage(out Block page))
+            {
+                rented.Add(page);
+            }
+        }
+
+        return rented;
+    }
+
+    /// <summary>One block of <paramref name="pages"/> pages, asked for until there is room.</summary>
+    private static async Task RentWholeAsync(Workspace space, int pages)
+    {
+        for (bool rented = false; !rented;)
+        {
+            using Step step = await space.StepAsync(Token);
+            rented = step.TryRent(pages * Page, out _);
+        }
+    }
+
+    private static async Task ReturnAsync(Workspace space, List<Block> pages)
+    {
+        using Step step = await space.StepAsync(Token);
+        foreach (Block page in pages)
+        {
+            Block done = page;
+            step.Return(ref done);
+        }
+    }
+
+    private static async Task StepOnceAsync(Workspace space, CancellationToken cancellationToken)
+    {
+        using Step step = await space.StepAsync(cancellationToken);
+    }
+}

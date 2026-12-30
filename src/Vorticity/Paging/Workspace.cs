@@ -1,0 +1,533 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
+using System.Threading;
+using System.Threading.Tasks;
+using Vorticity.Buffers;
+using Vorticity.Execution;
+
+namespace Vorticity.Paging;
+
+/// <summary>
+/// The memory of a piece of state: a lane's, a packet's. It is at rest, or it is held, by its owner's step or by whoever lays
+/// it out in pages; there is no other state.
+/// </summary>
+/// <remarks>
+/// <para>
+/// It takes whole pages from the engine and cuts its blocks from them on its own: a small block disturbs nobody. What it
+/// has taken and not cut is its credit, which goes back at the end of the step but for less than a page.
+/// </para>
+/// <para>
+/// Only who holds it touches its blocks, its credit and its scratch, which need no lock: taking hold is one exchange, 4 ns
+/// for a step that finds its memory there.
+/// </para>
+/// </remarks>
+internal sealed class Workspace : MemoryHolder, IDisposable
+{
+    /// <summary>The pages a state must hold, past its scratch, to be worth laying out: fewer come back as they went.</summary>
+    private const int LeastPages = 4;
+
+    private const int AtRest = 0;
+    private const int Held = 1;
+
+    private readonly ISpillable _user;
+    private readonly int _scratchBytes;
+    private byte[]? _scratch;
+    private int _scratchUsed;
+
+    // The blocks by number; the first place names no block, so that a block never rented is not one.
+    private Place[] _places = new Place[8];
+    private readonly Stack<int> _free = new Stack<int>();
+    private int _placed = 1;
+
+    // The pages received from a spool while they were on disk, read back before the next step.
+    private readonly Stack<AwayPage> _away = new Stack<AwayPage>();
+
+    private int _state;
+    private int _doomed;
+
+    // Nothing stands between the space and its next step: no room to wait for, no page to read back, no state half laid out.
+    private bool _ready;
+
+    private long _present;
+    private long _credit;
+    private long _least;
+
+    // The last page it gave, for as long as it has not taken another in its place. Under the engine's lock.
+    private Spool? _gaveTo;
+    private long _gave;
+
+    // A layout that a failure of the disk stopped halfway, which goes on before anything else; one the state itself failed.
+    private bool _halfway;
+    private ExceptionDispatchInfo? _failure;
+
+    /// <summary>The memory of <paramref name="user"/>'s state, a lane of <paramref name="work"/> (<see cref="Work.Open"/>).</summary>
+    internal Workspace(Work work, ISpillable user, int scratchBytes)
+        : base(work)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(scratchBytes);
+        _user = user;
+        _scratchBytes = (int)Blocks.BytesFor<byte>(scratchBytes);
+        _places[0].Turn = uint.MaxValue;
+        _ready = _scratchBytes == 0;
+        Wanted = Engine.InPages(_scratchBytes);
+    }
+
+    /// <summary>The bytes of its blocks in memory, its scratch among them. Written by who holds it, read by the engine to choose.</summary>
+    internal long Present => Atomic.Read(in _present);
+
+    /// <summary>The bytes it took from the engine and did not cut into blocks.</summary>
+    internal long Credit => _credit;
+
+    /// <summary>The bytes of the pages it received that lie on disk.</summary>
+    internal long Away => (long)_away.Count * Engine.PageBytes;
+
+    /// <summary>Whether nobody holds it.</summary>
+    internal bool IsAtRest => Volatile.Read(ref _state) == AtRest;
+
+    /// <summary>Whether it is being laid out in pages: what it asks for then is to give more back.</summary>
+    internal bool IsGiving { get; private set; }
+
+    /// <summary>Whether it gave a page and has not taken one since: the room of that page waits for it.</summary>
+    internal bool IsOwed => _gaveTo is not null;
+
+    /// <summary>Whether laying it out gives enough back: it holds a quarter more than the last layout left it with.</summary>
+    internal bool CanGive => _failure is null && Present > Math.Max(Atomic.Read(in _least) * 5 / 4, _scratchBytes + ((long)LeastPages * Engine.PageBytes));
+
+    /// <summary>Whether laying it out gives anything back: for the last resort, when nothing else moves.</summary>
+    internal bool HasMore => _failure is null && Present > Math.Max(Atomic.Read(in _least), _scratchBytes);
+
+    /// <summary>What a layout is known to give back.</summary>
+    internal long Promise => Math.Max(0, Present - Atomic.Read(in _least));
+
+    /// <summary>
+    /// The next step, once the space has the room the last one lacked and its pages are in memory: at once most of the time.
+    /// </summary>
+    /// <exception cref="VortexMemoryException">The step asks for more than the engine's whole memory, or a page had no room on disk either.</exception>
+    /// <exception cref="ObjectDisposedException">The space, or its work, ended.</exception>
+    internal StepAwaitable StepAsync(CancellationToken cancellationToken)
+    {
+        if (!cancellationToken.IsCancellationRequested && TryHold())
+        {
+            if (_ready)
+            {
+                _scratchUsed = 0;
+                return new StepAwaitable(this, null);
+            }
+
+            LetGo();
+        }
+
+        return new StepAwaitable(this, SettleAsync(cancellationToken));
+    }
+
+    /// <summary>Takes hold of the space, if nobody does.</summary>
+    internal bool TryHold() => Interlocked.CompareExchange(ref _state, Held, AtRest) == AtRest;
+
+    /// <summary>The bytes of <paramref name="block"/> (<see cref="Step.Span"/>).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal Span<byte> Bytes(Block block)
+    {
+        ref Place place = ref _places[block.Place];
+        if (place.Turn != block.Turn)
+        {
+            ThrowReturned();
+        }
+
+        return new Span<byte>(place.Bytes, 0, block.Length);
+    }
+
+    /// <summary>A block cut from the credit, more pages taken for it when there is room (<see cref="Step.TryRent"/>).</summary>
+    internal bool TryRent(int bytes, bool clears, out Block block)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(bytes);
+        long size = Blocks.BytesFor<byte>(bytes);
+        if (_credit < size)
+        {
+            long pages = Engine.InPages(size - _credit);
+            if (!Engine.TryTake(this, pages))
+            {
+                Wanted = pages;
+                block = default;
+                return false;
+            }
+
+            _credit += pages;
+        }
+
+        if (IsOwed)
+        {
+            Engine.Forget(this);
+        }
+
+        byte[] rented = Blocks.Rent<byte>(bytes).Array();
+        if (clears)
+        {
+            rented.AsSpan(0, bytes).Clear();
+        }
+
+        block = new Block(Put(rented), bytes);
+        Cut(size);
+        return true;
+    }
+
+    /// <summary>Gives a block back to the credit (<see cref="Step.Return"/>).</summary>
+    internal void Return(Block block)
+    {
+        byte[] bytes = Out(block);
+        Cut(-bytes.Length);
+        Blocks.ReturnBytes(bytes);
+    }
+
+    /// <summary>Scratch for the step (<see cref="Step.Scratch"/>), each piece on cache lines of its own.</summary>
+    internal Span<byte> Scratch(int bytes)
+    {
+        const int Line = 64;
+        ArgumentOutOfRangeException.ThrowIfNegative(bytes);
+        int at = _scratchUsed;
+        if (bytes > _scratchBytes - at)
+        {
+            throw new InvalidOperationException(string.Create(
+                CultureInfo.InvariantCulture,
+                $"The step takes {bytes:N0} bytes of scratch past the {at:N0} it has: its workspace was opened for {_scratchBytes:N0}."));
+        }
+
+        _scratchUsed = Math.Min(_scratchBytes, at + ((bytes + Line - 1) & -Line));
+        return _scratch.AsSpan(at, bytes);
+    }
+
+    /// <summary>A whole page leaves for a spool: its array, no longer the space's. Under the engine's lock.</summary>
+    internal byte[] GivePage(Block page)
+    {
+        byte[] bytes = Out(page);
+        Atomic.Write(ref _present, _present - bytes.Length);
+        return bytes;
+    }
+
+    /// <summary>A page arrives from a spool, in memory. Under the engine's lock.</summary>
+    internal Block Receive(byte[] page)
+    {
+        Block block = new Block(Put(page), page.Length);
+        Atomic.Write(ref _present, _present + page.Length);
+        return block;
+    }
+
+    /// <summary>A page arrives from a spool, on disk: the next step begins once it is read back. Under the engine's lock.</summary>
+    internal Block Receive(PageAddress address, int used)
+    {
+        uint id = Put(null);
+        Block block = new Block(id, Engine.PageBytes);
+        _away.Push(new AwayPage(block.Place, address, used));
+        _ready = false;
+        return block;
+    }
+
+    /// <summary>It gave page <paramref name="number"/> to <paramref name="spool"/>: the room is its own until it takes another. Under the engine's lock.</summary>
+    internal void Gave(Spool spool, long number)
+    {
+        ForgetGiven();
+        _gaveTo = spool;
+        _gave = number;
+        spool.Mark(number, this);
+    }
+
+    /// <summary>The page it gave is anyone's to write from now on. Under the engine's lock.</summary>
+    internal void ForgetGiven()
+    {
+        _gaveTo?.Mark(_gave, null);
+        _gaveTo = null;
+    }
+
+    /// <summary>The engine grants <paramref name="bytes"/>, which it counted. Under its lock, the space held.</summary>
+    internal void Grant(long bytes)
+    {
+        _credit += bytes;
+        Wanted = 0;
+    }
+
+    /// <summary>
+    /// The step ends. Short of room, it asks again for all it needed: a growth that takes two blocks and is refused the second
+    /// returned the first, whose room someone else may have by then. Unless it gives pages back, and keeps the room it has.
+    /// </summary>
+    internal void EndStep()
+    {
+        long unused = _credit;
+        if (Wanted > 0)
+        {
+            _ready = false;
+            if (IsOwed)
+            {
+                unused = 0;
+            }
+            else
+            {
+                Wanted = Engine.InPages(Wanted + unused);
+            }
+        }
+        else
+        {
+            unused -= unused % Engine.PageBytes;
+            if (IsOwed)
+            {
+                Engine.Forget(this);
+            }
+        }
+
+        _credit -= unused;
+        LetGo();
+        Engine.StepEnded(Work, unused);
+    }
+
+    /// <summary>
+    /// Lays the state out in pages, on the flow of whoever needs the room, who holds the space by now: another work's most
+    /// often. <paramref name="promised"/> is what the engine counts on meanwhile.
+    /// </summary>
+    internal async ValueTask LayOutAsync(long promised, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await LayAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            Wanted = 0;
+            long unused = _credit;
+            _credit = 0;
+            LetGo();
+            Engine.LaidOut(Work, promised, unused);
+        }
+    }
+
+    /// <summary>
+    /// Gives everything back; what a step, or a layout, holds, as that ends.
+    /// </summary>
+    public void Dispose()
+    {
+        if (!TryHold())
+        {
+            // Told, then tried again: whoever holds it lets go, then looks whether it was told (LetGo).
+            Interlocked.Exchange(ref _doomed, 1);
+            if (!TryHold())
+            {
+                return;
+            }
+        }
+
+        // Held for good from here on: nobody takes it, and a second call stops above.
+        Engine.End(this);
+        foreach (ref Place place in _places.AsSpan(0, _placed))
+        {
+            Blocks.ReturnBytes(place.Bytes);
+            place = default;
+        }
+
+        while (_away.TryPop(out AwayPage page))
+        {
+            Work.File.Free(page.Address);
+        }
+
+        Blocks.ReturnBytes(_scratch);
+        _scratch = null;
+        long held = _present + _credit;
+        Atomic.Write(ref _present, 0);
+        _credit = 0;
+        Engine.Release(Work, held);
+    }
+
+    /// <summary>
+    /// Waits for what stands between the space and its next step: the room the last one lacked, the pages that lie on disk, a
+    /// layout to go on with. Held when it returns.
+    /// </summary>
+    private async Task SettleAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!await Engine.TurnAsync(this, laysOut: false, cancellationToken).ConfigureAwait(false))
+        {
+            throw new VortexMemoryException(string.Create(
+                CultureInfo.InvariantCulture,
+                $"One step asks for {Wanted:N0} bytes at once, and its state holds {Present:N0}: more than the {Engine.Ceiling:N0} bytes the whole memory has."));
+        }
+
+        try
+        {
+            // First of all: its room is asked for once, and what follows can fail.
+            if (_scratchBytes > 0 && _scratch is null)
+            {
+                _scratch = Blocks.Rent<byte>(_scratchBytes).Array();
+                Cut(_scratchBytes);
+            }
+
+            _failure?.Throw();
+            if (_halfway)
+            {
+                Engine.GoesOn(begins: true);
+                try
+                {
+                    await LayAsync(cancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    Engine.GoesOn(begins: false);
+                }
+
+                _failure?.Throw();
+            }
+
+            while (_away.TryPeek(out AwayPage page))
+            {
+                byte[] bytes = Blocks.Rent<byte>(Engine.PageBytes).Array();
+                bool read = false;
+                try
+                {
+                    await Work.File.ReadAsync(page.Address, bytes.AsMemory(0, page.Used), cancellationToken).ConfigureAwait(false);
+                    read = true;
+                }
+                finally
+                {
+                    if (!read)
+                    {
+                        Blocks.ReturnBytes(bytes);
+                    }
+                }
+
+                _away.Pop();
+                Work.File.Free(page.Address);
+                _places[page.Place].Bytes = bytes;
+                Cut(bytes.Length);
+            }
+
+            _scratchUsed = 0;
+            _ready = true;
+        }
+        finally
+        {
+            if (!_ready)
+            {
+                EndStep();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Has the state lay itself out, page after page, the room for the next one waited for in between. Held throughout; done,
+    /// the space has nothing left to give. A failure of the disk leaves it halfway, and goes to whoever needed the room.
+    /// </summary>
+    private async ValueTask LayAsync(CancellationToken cancellationToken)
+    {
+        IsGiving = true;
+        _halfway = true;
+        _ready = false;
+        try
+        {
+            while (!Lay())
+            {
+                if (Volatile.Read(ref _doomed) != 0)
+                {
+                    return;
+                }
+
+                await Engine.TurnAsync(this, laysOut: true, cancellationToken).ConfigureAwait(false);
+            }
+
+            _halfway = false;
+            _ready = _failure is null && _away.Count == 0 && (_scratchBytes == 0 || _scratch is not null);
+            Atomic.Write(ref _least, _present);
+        }
+        finally
+        {
+            IsGiving = false;
+            Engine.Forget(this);
+        }
+    }
+
+    /// <summary>One call of the state's: true once it is all in pages, or failed, which its owner is told at its next step.</summary>
+    private bool Lay()
+    {
+        _scratchUsed = 0;
+        Wanted = 0;
+        try
+        {
+            if (_user.ToPages(new Step(this)))
+            {
+                return true;
+            }
+
+            return Wanted > 0 ? false : throw new InvalidOperationException("A state stopped laying itself out in pages with no page refused.");
+        }
+        catch (Exception failure)
+        {
+            _failure = ExceptionDispatchInfo.Capture(failure);
+            return true;
+        }
+    }
+
+    /// <summary>Lets go of the space, then of its memory if it was disposed meanwhile (<see cref="Dispose"/>).</summary>
+    private void LetGo()
+    {
+        Interlocked.Exchange(ref _state, AtRest);
+        if (Volatile.Read(ref _doomed) != 0)
+        {
+            Dispose();
+        }
+    }
+
+    /// <summary><paramref name="size"/> bytes go from the credit to the blocks, or come back.</summary>
+    private void Cut(long size)
+    {
+        _credit -= size;
+        Atomic.Write(ref _present, _present + size);
+    }
+
+    /// <summary>A place for <paramref name="bytes"/>; its number and its turn.</summary>
+    private uint Put(byte[]? bytes)
+    {
+        if (!_free.TryPop(out int at))
+        {
+            if (_placed == 1 << Block.PlaceBits)
+            {
+                throw new InvalidOperationException("A workspace holds a million blocks at most: states that small share one, a piece each.");
+            }
+
+            if (_placed == _places.Length)
+            {
+                Array.Resize(ref _places, _placed * 2);
+            }
+
+            at = _placed++;
+        }
+
+        ref Place place = ref _places[at];
+        place.Bytes = bytes;
+        return (place.Turn << Block.PlaceBits) | (uint)at;
+    }
+
+    /// <summary>Takes <paramref name="block"/>'s bytes out of its place, which serves again under another turn.</summary>
+    private byte[] Out(Block block)
+    {
+        ref Place place = ref _places[block.Place];
+        if (place.Turn != block.Turn || place.Bytes is not { } bytes)
+        {
+            ThrowReturned();
+            return [];
+        }
+
+        place.Bytes = null;
+        place.Turn = (place.Turn + 1) & (uint.MaxValue >> Block.PlaceBits);
+        _free.Push(block.Place);
+        return bytes;
+    }
+
+    private static void ThrowReturned() => throw new InvalidOperationException("The block was returned, or never rented.");
+
+    /// <summary>Where a block lies, and the turn that tells it from those before it at the same place.</summary>
+    private struct Place
+    {
+        internal byte[]? Bytes;
+        internal uint Turn;
+    }
+
+    /// <summary>A page received while it lay on disk.</summary>
+    private readonly record struct AwayPage(int Place, PageAddress Address, int Used);
+}
