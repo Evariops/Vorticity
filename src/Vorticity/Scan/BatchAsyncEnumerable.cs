@@ -855,6 +855,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         context.Granules = _granules is { } geometry
             ? new Indexes.GranulePlans(geometry, bound.File, _take, _live, Scanned, context.GranuleScratch)
             : null;
+        LaneMade?.Invoke();
         return lane;
     }
 
@@ -1306,6 +1307,9 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
 
     /// <summary>What a test runs in the middle of a filter's pass, its lane's context reading a variant's keys alone.</summary>
     internal static Action? FilterPassHeld;
+
+    /// <summary>What a test runs each time a scan makes another lane.</summary>
+    internal static Action? LaneMade;
 
     /// <summary>
     /// The lanes of a scan of several: every lane made so far, and those holding no split, the one

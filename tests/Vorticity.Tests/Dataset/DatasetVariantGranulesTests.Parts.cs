@@ -215,13 +215,13 @@ public sealed partial class DatasetVariantGranulesTests
         Call[] expected = [.. calls.Where(static c => c.Code >= 500)];
         await using VortexDataset dataset = await VortexDataset.OpenAsync(store, new DatasetOptions { ContentsObjectBytes = 0, SheetObjectBytes = 0 }, Ct);
 
-        // Each pass goes on once another begins, of a lane made meanwhile, or after a while: the last has none after it.
-        int passes = 0;
+        // Each pass goes on once a lane is made, or after a while: no lane is made after the last.
         int beside = 0;
+        TaskCompletionSource made = new TaskCompletionSource();
+        BatchAsyncEnumerator.LaneMade = () => Interlocked.Exchange(ref made, new TaskCompletionSource()).SetResult();
         BatchAsyncEnumerator.FilterPassHeld = () =>
         {
-            int pass = Interlocked.Increment(ref passes);
-            if (SpinWait.SpinUntil(() => Volatile.Read(ref passes) > pass, TimeSpan.FromMilliseconds(20)))
+            if (Volatile.Read(ref made).Task.Wait(20, Ct))
             {
                 Interlocked.Increment(ref beside);
             }
@@ -236,8 +236,9 @@ public sealed partial class DatasetVariantGranulesTests
         finally
         {
             BatchAsyncEnumerator.FilterPassHeld = null;
+            BatchAsyncEnumerator.LaneMade = null;
         }
 
-        Assert.True(beside > 0, $"{passes} passes read a variant by its keys, none beside another");
+        Assert.True(beside > 0, "no lane was made as a filter read a variant by its keys");
     }
 }
