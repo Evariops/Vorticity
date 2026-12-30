@@ -173,6 +173,12 @@ internal sealed class TableArrays
         }
     }
 
+    /// <summary>
+    /// Whether there is room now for <paramref name="bytes"/> in blocks rented next, which are then not refused: for one that
+    /// the tables can do without. Refused, nothing waits for it.
+    /// </summary>
+    internal bool TryAhead(long bytes) => _space is null || _space.TryStock(bytes);
+
     /// <summary>Counts <paramref name="bytes"/> the tables hold in objects of their own, outside any block or array of theirs.</summary>
     /// <exception cref="NoRoomException">There is no room for them: nothing was taken.</exception>
     internal void Take(long bytes)

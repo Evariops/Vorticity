@@ -260,7 +260,7 @@ internal sealed class PacketWriter(AggregationPartition table)
         _met = table.ToLayOut();
         if (into.Bits > 0 && !into.ByValue && _met.IsDefault)
         {
-            Place(in step, table.Keys!.Count);
+            Place(in step, table.Known);
         }
     }
 
@@ -288,7 +288,7 @@ internal sealed class PacketWriter(AggregationPartition table)
         int[] ends = new int[into.Count];
         Span<int> groups = stackalloc int[GroupKeys.HashedAtOnce];
         Span<ulong> hashes = stackalloc ulong[GroupKeys.HashedAtOnce];
-        for (int from = 0, read; (read = table.Keys!.HashesFrom(from, groups, hashes)) > 0; from += read)
+        for (int from = 0, read; (read = table.Keys!.HashesFrom(from, count, groups, hashes)) > 0; from += read)
         {
             foreach (ulong hash in hashes[..read])
             {
@@ -304,7 +304,7 @@ internal sealed class PacketWriter(AggregationPartition table)
         }
 
         Span<int> placed = MemoryMarshal.Cast<byte, int>(step.Span(_placed));
-        for (int from = 0, read; (read = table.Keys!.HashesFrom(from, groups, hashes)) > 0; from += read)
+        for (int from = 0, read; (read = table.Keys!.HashesFrom(from, count, groups, hashes)) > 0; from += read)
         {
             for (int i = 0; i < read; i++)
             {
@@ -365,7 +365,7 @@ internal sealed class PacketWriter(AggregationPartition table)
     {
         if (_group < 0)
         {
-            int count = !_met.IsDefault ? _met.Length : table.Keys?.Count ?? 1;
+            int count = !_met.IsDefault ? _met.Length : table.Known;
             if (_next == count)
             {
                 return false;
@@ -415,7 +415,7 @@ internal sealed class PacketWriter(AggregationPartition table)
         }
 
         Packets into = _into!;
-        int all = _met.IsDefault ? table.Keys?.Count ?? 1 : _met.Length;
+        int all = _met.IsDefault ? table.Known : _met.Length;
         int chosen = 0;
         if (into.Bits == 0)
         {

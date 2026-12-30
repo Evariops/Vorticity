@@ -550,8 +550,16 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     {
         if (_disposed || _writer is not { IsUnderWay: true })
         {
-            if (_disposed || !CanLayOut || IsEmpty)
+            if (_disposed || !CanLayOut)
             {
+                return true;
+            }
+
+            if (Known == 0)
+            {
+                // No group has a state: the keys met are met again.
+                ReturnTables();
+                Renew();
                 return true;
             }
 
@@ -690,8 +698,6 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         return more;
     }
 
-    private bool IsEmpty => _begun ? Keys is { Count: 0 } : true;
-
     /// <summary>What a table that never goes to pages alone knows before its first step: a table of one group makes its state then.</summary>
     private void Begin()
     {
@@ -710,10 +716,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
                 }
             }
 
-            foreach (AggregateSlot slot in Slots)
-            {
-                slot.EnsureGroups(1);
-            }
+            EnsureGroups(1);
         }
 
         _begun = true;
@@ -746,6 +749,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         Records = records;
         Keys = Keys?.ForSpill(_arrays);
         _begun = false;
+        Known = 0;
         _twins = null;
     }
 
@@ -1024,14 +1028,22 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         _done.AsSpan().Clear();
     }
 
-    /// <summary>Room for the state of every group, each seeded; done twice, nothing more.</summary>
+    /// <summary>
+    /// Room for the states of <paramref name="groups"/> groups. Refused, the new ones have none yet, and no row folded: their
+    /// keys alone are known, and only those before them are laid out (<see cref="Known"/>).
+    /// </summary>
     private void EnsureGroups(int groups)
     {
         foreach (AggregateSlot slot in Slots)
         {
             slot.EnsureGroups(groups);
         }
+
+        Known = Math.Max(Known, groups);
     }
+
+    /// <summary>The groups that have states, the first ones.</summary>
+    internal int Known { get; private set; }
 
     /// <summary>The rows past which the first of them tell how many values a key has.</summary>
     internal const long JudgedRows = 65_536;
@@ -1338,6 +1350,8 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         {
             slot.Keep(groups);
         }
+
+        Known = groups.Length;
     }
 
     /// <summary>
@@ -1481,14 +1495,8 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             return;
         }
 
-        // Every table it moves to is in hand before the first moves: none is refused halfway.
-        if (_space is { } space && !space.TryStock(((long)known.Span + 1) * (bytes + keys.EntryBytes + sizeof(ulong))))
-        {
-            return;
-        }
-
         int groups = keys.Count;
-        if (!keys.TryNumberDense(out Block<int> numbers))
+        if (!keys.TryNumberDense(Records, out Block<int> numbers))
         {
             return;
         }
@@ -1499,10 +1507,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             Records?.Renumber(moved, keys.Count);
             LastValueGroup = LastValueGroup < 0 ? -1 : moved[LastValueGroup];
             NumberedDense = true;
-            foreach (AggregateSlot slot in Slots)
-            {
-                slot.EnsureGroups(keys.Count);
-            }
+            EnsureGroups(keys.Count);
         }
         finally
         {

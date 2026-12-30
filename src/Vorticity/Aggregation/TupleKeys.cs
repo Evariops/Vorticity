@@ -1,11 +1,9 @@
 using System;
-using System.Collections.Concurrent;
-using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Threading;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
+using Vorticity.Paging;
 using Vorticity.Types;
 using Vorticity.Writing;
 
@@ -66,12 +64,11 @@ internal struct KeyTuple : IEquatable<KeyTuple>, IComparable<KeyTuple>
 }
 
 /// <summary>
-/// Where each column of a key lies in a <see cref="KeyTuple"/>, a run's: a text a word of 16 bytes, its
+/// Where each column of a key lies in a <see cref="KeyTuple"/>: a text a word of 16 bytes, its
 /// length then its bytes as a canonical view holds a value of 12 bytes or less (<see cref="TextWord"/>);
 /// an integer its bytes, as wide as its type; the nulls a bit each in the last byte. A text longer than a
-/// word is a mark, a length no word has, and its number among the run's long texts, the same in every
-/// lane, numbered once by whichever lane meets it first: a tuple is the same tuple in every lane, which
-/// the core takes as a key of a known width. The long texts are held once for the run, under its memory.
+/// word is a mark, a length no word has, then its number among the long texts of its table, and its hash, which is the same
+/// in every table: a table finds a tuple by its words, and two tables tell one tuple by the same hash.
 /// </summary>
 internal sealed class TupleLayout
 {
@@ -87,26 +84,11 @@ internal sealed class TupleLayout
     /// <summary>The length a long text's mark holds in place of a word's: none has it.</summary>
     private const uint LongMark = uint.MaxValue;
 
-    /// <summary>What a long text holds past its bytes: its array's header, its node in the dictionary and its place in the list.</summary>
-    private const int LongOverhead = 96;
-
-    private readonly QueryMemory? _memory;
-    private readonly ConcurrentDictionary<byte[], int> _longIds;
-    private readonly ConcurrentDictionary<byte[], int>.AlternateLookup<ReadOnlySpan<byte>> _longLookup;
-    private readonly Lock _gate = new Lock();
-    private byte[][] _longs = new byte[16][];
-    private int _longCount;
-
-    private TupleLayout(ColumnShape[] shapes, int[] offsets, QueryMemory? memory)
+    private TupleLayout(ColumnShape[] shapes, int[] offsets)
     {
         Shapes = shapes;
         Offsets = offsets;
-        _memory = memory;
-
-        // One lock, since the texts are numbered one at a time under the gate and looked up without
-        // it: the default, a lock and a count per processor, made every run pay for the machine's cores.
-        _longIds = new ConcurrentDictionary<byte[], int>(concurrencyLevel: 1, capacity: 31, LongComparer.Instance);
-        _longLookup = _longIds.GetAlternateLookup<ReadOnlySpan<byte>>();
+        TextColumns = Array.FindAll(Numbers.Upto(shapes.Length).ToArray(), Text);
     }
 
     internal ColumnShape[] Shapes { get; }
@@ -114,12 +96,14 @@ internal sealed class TupleLayout
     /// <summary>The byte each column starts at.</summary>
     internal int[] Offsets { get; }
 
+    /// <summary>The columns that are texts.</summary>
+    internal int[] TextColumns { get; }
+
     /// <summary>
-    /// The layout of a key of <paramref name="shapes"/> for a run under <paramref name="memory"/>, or null
-    /// when a tuple cannot hold it: more than eight columns, a column neither a text nor an integer, or more
+    /// The layout of a key of <paramref name="shapes"/>, or null when a tuple cannot hold it: more than eight columns, a column neither a text nor an integer, or more
     /// than 63 bytes. Texts first, each on a word, then the integers from the widest down.
     /// </summary>
-    internal static TupleLayout? Of(ColumnShape[] shapes, QueryMemory? memory)
+    internal static TupleLayout? Of(ColumnShape[] shapes)
     {
         if (!Fits(shapes))
         {
@@ -141,7 +125,7 @@ internal sealed class TupleLayout
             }
         }
 
-        return new TupleLayout(shapes, offsets, memory);
+        return new TupleLayout(shapes, offsets);
     }
 
     /// <summary>Whether a tuple can hold a key of <paramref name="shapes"/>, as <see cref="Of"/> decides, without making its layout.</summary>
@@ -185,112 +169,40 @@ internal sealed class TupleLayout
     /// <summary>Whether column <paramref name="component"/> is a text.</summary>
     internal bool Text(int component) => Shapes[component].Kind == StorageKind.Bytes;
 
-    /// <summary>The word of a text longer than a word holds: its mark and its number, numbered the first time.</summary>
-    internal TextWord LongWord(ReadOnlySpan<byte> value)
-    {
-        if (!_longLookup.TryGetValue(value, out int id))
-        {
-            id = AddLong(value.ToArray());
-        }
+    /// <summary>The word of a text longer than a word holds: its mark, its number <paramref name="id"/> and its <paramref name="hash"/>.</summary>
+    internal static TextWord LongWord(int id, ulong hash) => new TextWord(LongMark | ((ulong)(uint)id << 32), hash);
 
-        return new TextWord(LongMark | ((ulong)(uint)id << 32), 0);
-    }
+    /// <summary>The number of the long text a word stands for.</summary>
+    internal static int LongId(TextWord word) => (int)(word.Low >> 32);
 
-    private int AddLong(byte[] value)
-    {
-        lock (_gate)
-        {
-            if (_longIds.TryGetValue(value, out int known))
-            {
-                return known;
-            }
-
-            // Counted before it is kept: a text the run's memory refuses fails the query with nothing kept.
-            _memory?.HoldBeside(value.Length + LongOverhead);
-            int id = _longCount;
-            if (id == _longs.Length)
-            {
-                Array.Resize(ref _longs, id * 2);
-            }
-
-            _longs[id] = value;
-            _longCount = id + 1;
-            _longIds[value] = id;
-            return id;
-        }
-    }
-
-    /// <summary>The long texts numbered so far.</summary>
-    internal int LongTexts => Volatile.Read(ref _longCount);
-
-    /// <summary>The bytes of the text a word holds, through <paramref name="buffer"/> of 16 bytes for a short one.</summary>
-    internal ReadOnlySpan<byte> TextOf(TextWord word, Span<byte> buffer) => IsLong(word) ? LongText(word) : ShortTextKeys.BytesOf(word, buffer);
+    /// <summary>The word of a long text, its number left out: the same in every table.</summary>
+    internal static TextWord Shared(TextWord word) => new TextWord(LongMark, word.High);
 
     /// <summary>Whether a word holds a long text's mark and number rather than a text.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static bool IsLong(TextWord word) => (uint)word.Low == LongMark;
 
-    /// <summary>
-    /// The long text whose number a word holds. Read without the lock: a text is in the list before its
-    /// number is handed out, and the list a reader sees holds every number below its length, a longer
-    /// one being copied from it before it replaces it; a number past the list read is looked up again
-    /// under the lock.
-    /// </summary>
-    internal byte[] LongText(TextWord word)
-    {
-        int id = (int)(word.Low >> 32);
-        byte[][] longs = Volatile.Read(ref _longs);
-        if ((uint)id < (uint)longs.Length && longs[id] is { } text)
-        {
-            return text;
-        }
-
-        lock (_gate)
-        {
-            return _longs[id];
-        }
-    }
-
-    /// <summary>Byte arrays equal by their bytes, found by a span of them.</summary>
-    private sealed class LongComparer : IEqualityComparer<byte[]>, IAlternateEqualityComparer<ReadOnlySpan<byte>, byte[]>
-    {
-        internal static readonly LongComparer Instance = new LongComparer();
-
-        public bool Equals(byte[]? x, byte[]? y) => x.AsSpan().SequenceEqual(y);
-
-        public int GetHashCode(byte[] obj) => (int)MergeHash.Of(obj, MergeHash.Seed);
-
-        public bool Equals(ReadOnlySpan<byte> alternate, byte[] other) => alternate.SequenceEqual(other);
-
-        public int GetHashCode(ReadOnlySpan<byte> alternate) => (int)MergeHash.Of(alternate, MergeHash.Seed);
-
-        public byte[] Create(ReadOnlySpan<byte> alternate) => alternate.ToArray();
-    }
 }
 
 /// <summary>
 /// A key of two to eight text and integer columns as the tuple of its values (<see cref="KeyTuple"/>): one
 /// table of tuples, where <see cref="PackedKeys{TKey}"/> numbers each column in an index of its own, then
-/// the tuple of the numbers; and a key of a known width, the same in every lane, which the core takes. Its
-/// tables, entries, merges and spills are those of <see cref="FixedKeys{TValue}"/> of tuples; its columns
-/// come out of the tuples, each in its type.
+/// the tuple of the numbers. Its table is that of <see cref="FixedKeys{TValue}"/> of tuples, and beside it the texts too long
+/// for a word, each once; its columns come out of the tuples, each in its type.
 /// </summary>
-/// <remarks>
-/// db-benchmark's q10, six columns of which three short texts and a group nearly a row, held a table of
-/// numbers a lane at fourteen lanes, ≈ 714 000 groups each, then merged them, copying every one: half its
-/// time. Its tuples go to the core, which holds each group once.
-/// </remarks>
 internal sealed class TupleKeys : GroupKeys
 {
     /// <summary>
     /// The rows whose tuples are made and found at a time: 64 KB of tuples a lane, in the first level of
-    /// cache of current cores, where a block of 65 536 rows at once held 4 MB of them, which a lane on the
-    /// core reserved twice past its budget.
+    /// cache of current cores.
     /// </summary>
     private const int Chunk = 1 << 10;
 
     private readonly TupleLayout _layout;
     private readonly FixedKeys<KeyTuple> _tuples;
+
+    // The texts longer than a word, by the number their word holds; past a keep, some of groups let go.
+    private readonly ByteKeyTable _longs;
     private ScratchBlock<KeyTuple> _block;
     private ScratchBlock<TextWord> _words;
 
@@ -298,26 +210,36 @@ internal sealed class TupleKeys : GroupKeys
     private EntryWords[]? _entries;
     private long _assigned;
 
-    internal TupleKeys(TupleLayout layout, FixedKeys<KeyTuple> tuples)
-    {
-        _layout = layout;
-        _tuples = tuples;
-        Count = tuples.Count;
-    }
+    /// <summary>The texts no kept group holds any more that a keep leaves at least, not worth a pass over them.</summary>
+    private const int LeastForgotten = 1_024;
 
     /// <summary>The keys of a plan's columns as tuples, their arrays from <paramref name="account"/>.</summary>
     internal TupleKeys(TupleLayout layout, int probeAhead, TableArrays? account)
-        : this(layout, new FixedKeys<KeyTuple>(TupleShape(layout), sorted: false, probeAhead: probeAhead, account: account))
+        : this(layout, new FixedKeys<KeyTuple>(TupleShape(layout), sorted: false, probeAhead: probeAhead, account: account), account)
     {
+    }
+
+    private TupleKeys(TupleLayout layout, FixedKeys<KeyTuple> tuples, TableArrays? account)
+    {
+        _layout = layout;
+        _tuples = tuples;
+        _longs = new ByteKeyTable(account);
     }
 
     /// <summary>The shape a tuple's table reads: the first column's, which it never reads by.</summary>
     private static ColumnShape TupleShape(TupleLayout layout) => layout.Shapes[0];
 
-    /// <summary>Where the tuples' columns lie, and the run's long texts.</summary>
-    internal TupleLayout Layout => _layout;
+    /// <summary>The long texts numbered so far.</summary>
+    internal int LongTexts => _longs.Count;
 
-    private TupleKeys Wrap(GroupKeys tuples) => new TupleKeys(_layout, (FixedKeys<KeyTuple>)tuples);
+    private TextWord LongWord(ReadOnlySpan<byte> value) => LongWord(value, MergeHash.Of(value, MergeHash.Seed));
+
+    /// <summary>The word of a long text of hash <paramref name="hash"/>, numbered the first time.</summary>
+    private TextWord LongWord(ReadOnlySpan<byte> value, ulong hash) => TupleLayout.LongWord(_longs.GetOrAdd(value, hash, out _), hash);
+
+    /// <summary>The bytes of the text a word holds, through <paramref name="buffer"/> of 16 bytes for a short one.</summary>
+    private ReadOnlySpan<byte> TextOf(TextWord word, Span<byte> buffer) =>
+        TupleLayout.IsLong(word) ? _longs.KeyOf(TupleLayout.LongId(word)) : ShortTextKeys.BytesOf(word, buffer);
 
     internal override bool Assign(CanonicalArena arena, ReadOnlySpan<int> nodes, int rows, ReadOnlySpan<ulong> selection, Block<int> rowGroups, GroupRanges ranges)
     {
@@ -429,7 +351,7 @@ internal sealed class TupleKeys : GroupKeys
                 continue;
             }
 
-            TextWord word = values.TryWord(row, out TextWord shortWord) ? shortWord : _layout.LongWord(values[row]);
+            TextWord word = values.TryWord(row, out TextWord shortWord) ? shortWord : LongWord(values[row]);
             Unsafe.WriteUnaligned(ref Unsafe.Add(ref tuple, offset), word);
         }
     }
@@ -460,7 +382,7 @@ internal sealed class TupleKeys : GroupKeys
 
             if ((known[code >> 6] & (1UL << code)) == 0)
             {
-                made[code] = dictionary.TryWord(code, out TextWord shortWord) ? shortWord : _layout.LongWord(dictionary[code]);
+                made[code] = dictionary.TryWord(code, out TextWord shortWord) ? shortWord : LongWord(dictionary[code]);
                 known[code >> 6] |= 1UL << code;
             }
 
@@ -516,10 +438,10 @@ internal sealed class TupleKeys : GroupKeys
 
     /// <summary>The bytes of text column <paramref name="component"/> of a tuple, through <paramref name="buffer"/> of 16 bytes.</summary>
     private ReadOnlySpan<byte> TextOf(ref byte tuple, int component, Span<byte> buffer) =>
-        _layout.TextOf(Read<TextWord>(ref tuple, _layout.Offsets[component]), buffer);
+        TextOf(Read<TextWord>(ref tuple, _layout.Offsets[component]), buffer);
 
-    /// <summary>Column <paramref name="component"/> of two tuples, by its type: a text by its bytes, an integer by its value, a null last.</summary>
-    private int Compare(ref byte left, ref byte right, int component)
+    /// <summary>Column <paramref name="component"/> of two tuples, the right one of <paramref name="other"/>'s, by its type: a text by its bytes, an integer by its value, a null last.</summary>
+    private int Compare(ref byte left, TupleKeys other, ref byte right, int component)
     {
         bool leftNull = IsNull(ref left, component);
         bool rightNull = IsNull(ref right, component);
@@ -533,7 +455,7 @@ internal sealed class TupleKeys : GroupKeys
         {
             Span<byte> a = stackalloc byte[16];
             Span<byte> b = stackalloc byte[16];
-            return TextOf(ref left, component, a).SequenceCompareTo(TextOf(ref right, component, b));
+            return TextOf(ref left, component, a).SequenceCompareTo(other.TextOf(ref right, component, b));
         }
 
         return _layout.Shapes[component].PType switch
@@ -549,18 +471,12 @@ internal sealed class TupleKeys : GroupKeys
         };
     }
 
-    internal override GroupKeys Fresh() => Wrap(_tuples.Fresh());
+    internal override GroupKeys Fresh() => new TupleKeys(_layout, (FixedKeys<KeyTuple>)_tuples.Fresh(), account: null);
 
-    internal override GroupKeys ForPart(TableArrays? account = null) => Wrap(_tuples.ForPart(account));
-
-    internal override GroupKeys ForTable(TableArrays account) => Wrap(_tuples.ForTable(account));
-
-    internal override GroupKeys ForSpill(TableArrays? account) => Wrap(_tuples.ForSpill(account));
-
-    internal override GroupKeys? Appending(TableArrays? account) => _tuples.Appending(account) is { } appending ? Wrap(appending) : null;
+    internal override GroupKeys ForSpill(TableArrays? account) => new TupleKeys(_layout, (FixedKeys<KeyTuple>)_tuples.ForSpill(account), account);
 
     internal override long Footprint =>
-        _tuples.Footprint + ((long)_block.Length * TupleLayout.Bytes) + ((long)_words.Length * TupleLayout.WordBytes) + EntriesFootprint();
+        _tuples.Footprint + _longs.Footprint + ((long)_block.Length * TupleLayout.Bytes) + ((long)_words.Length * TupleLayout.WordBytes) + EntriesFootprint();
 
     private long EntriesFootprint()
     {
@@ -573,20 +489,23 @@ internal sealed class TupleKeys : GroupKeys
         return bytes;
     }
 
-    internal override long GrowthFor(int more) => _tuples.GrowthFor(more);
-
-    internal override bool Squeeze(int more) => _tuples.Squeeze(more);
-
     internal override int NullNumber => _tuples.NullNumber;
 
-    internal override bool Spills => _tuples.Spills;
+    internal override bool Spills => true;
 
     internal override void Release()
     {
         _tuples.Release();
+        _longs.Release();
         Count = 0;
         Scratch.Return(ref _block);
         Scratch.Return(ref _words);
+        ForgetEntries();
+    }
+
+    /// <summary>Forgets the words of the dictionaries read, which hold the numbers of long texts.</summary>
+    private void ForgetEntries()
+    {
         foreach (ref EntryWords entries in _entries.AsSpan())
         {
             entries.Release();
@@ -595,12 +514,9 @@ internal sealed class TupleKeys : GroupKeys
         _entries = null;
     }
 
-    internal override void Reserve(int groups) => _tuples.Reserve(groups);
-
-    internal override void ReserveAllNew(int groups) => _tuples.ReserveAllNew(groups);
-
     internal override void Keep(ReadOnlySpan<int> groups)
     {
+        Forget(groups);
         _tuples.Keep(groups);
         Count = _tuples.Count;
         Renumbered();
@@ -608,54 +524,205 @@ internal sealed class TupleKeys : GroupKeys
 
     internal override void Carry(ReadOnlySpan<int> groups)
     {
+        Forget(groups);
         _tuples.Carry(groups);
         Count = _tuples.Count;
         Renumbered();
     }
 
+    /// <summary>
+    /// Forgets the long texts that none of <paramref name="groups"/>, about to be kept alone, holds, once they are most of
+    /// them: the others are numbered again, and the tuples of the groups under those numbers, before their table finds them
+    /// again by their words.
+    /// </summary>
+    private void Forget(ReadOnlySpan<int> groups)
+    {
+        int held = _longs.Count;
+        if (held == 0 || (!groups.IsEmpty && held <= (2L * groups.Length * _layout.TextColumns.Length) + LeastForgotten))
+        {
+            return;
+        }
+
+        ForgetEntries();
+        if (groups.IsEmpty)
+        {
+            _longs.Clear();
+            return;
+        }
+
+        ScratchBlock<int> given = default;
+        Scratch.Grow(ref given, 2 * held);
+        Span<int> numbers = given.AsSpan(0, held);
+        Span<int> kept = given.AsSpan(held, held);
+        numbers.Clear();
+        foreach (int group in groups)
+        {
+            ref byte tuple = ref TupleOf(group);
+            foreach (int text in _layout.TextColumns)
+            {
+                TextWord word = Read<TextWord>(ref tuple, _layout.Offsets[text]);
+                if (TupleLayout.IsLong(word))
+                {
+                    numbers[TupleLayout.LongId(word)] = 1;
+                }
+            }
+        }
+
+        int count = 0;
+        for (int id = 0; id < held; id++)
+        {
+            if (numbers[id] != 0)
+            {
+                numbers[id] = count;
+                kept[count++] = id;
+            }
+        }
+
+        foreach (int group in groups)
+        {
+            ref byte tuple = ref TupleOf(group);
+            foreach (int text in _layout.TextColumns)
+            {
+                ref byte at = ref Unsafe.Add(ref tuple, _layout.Offsets[text]);
+                TextWord word = Unsafe.ReadUnaligned<TextWord>(ref at);
+                if (TupleLayout.IsLong(word))
+                {
+                    Unsafe.WriteUnaligned(ref at, TupleLayout.LongWord(numbers[TupleLayout.LongId(word)], word.High));
+                }
+            }
+        }
+
+        _longs.Retain(kept[..count]);
+        Scratch.Return(ref given);
+    }
+
     internal override void MergeInto(GroupKeys target, ReadOnlySpan<int> groups, Span<int> map)
     {
         TupleKeys into = (TupleKeys)target;
-        _tuples.MergeInto(into._tuples, groups, map);
+        if (_longs.Count == 0)
+        {
+            _tuples.MergeInto(into._tuples, groups, map);
+        }
+        else
+        {
+            // The number each of the long texts has there, asked for once.
+            ScratchBlock<int> given = default;
+            Scratch.Grow(ref given, _longs.Count);
+            try
+            {
+                Span<int> numbers = given.AsSpan(0, _longs.Count);
+                numbers.Fill(-1);
+                for (int i = 0; i < groups.Length; i++)
+                {
+                    KeyTuple tuple = _tuples.KeyRef(groups[i]);
+                    foreach (int text in _layout.TextColumns)
+                    {
+                        ref byte at = ref Unsafe.Add(ref Unsafe.As<KeyTuple, byte>(ref tuple), _layout.Offsets[text]);
+                        TextWord word = Unsafe.ReadUnaligned<TextWord>(ref at);
+                        if (TupleLayout.IsLong(word))
+                        {
+                            ref int number = ref numbers[TupleLayout.LongId(word)];
+                            if (number < 0)
+                            {
+                                number = into._longs.GetOrAdd(_longs.KeyOf(TupleLayout.LongId(word)), word.High, out _);
+                            }
+
+                            Unsafe.WriteUnaligned(ref at, TupleLayout.LongWord(number, word.High));
+                        }
+                    }
+
+                    map[i] = into._tuples.Lookup(tuple);
+                }
+            }
+            finally
+            {
+                Scratch.Return(ref given);
+            }
+        }
+
         into.Count = into._tuples.Count;
     }
 
-    internal override void Parts(ulong seed, int shift, Span<byte> parts) => _tuples.Parts(seed, shift, parts);
+    internal override void Hashes(ReadOnlySpan<int> groups, Span<ulong> hashes)
+    {
+        if (_longs.Count == 0)
+        {
+            _tuples.Hashes(groups, hashes);
+            return;
+        }
 
-    internal override void Hashes(ReadOnlySpan<int> groups, Span<ulong> hashes) => _tuples.Hashes(groups, hashes);
+        for (int i = 0; i < groups.Length; i++)
+        {
+            // A long text by its hash alone: its number is this table's.
+            KeyTuple tuple = _tuples.KeyRef(groups[i]);
+            foreach (int text in _layout.TextColumns)
+            {
+                ref byte at = ref Unsafe.Add(ref Unsafe.As<KeyTuple, byte>(ref tuple), _layout.Offsets[text]);
+                TextWord word = Unsafe.ReadUnaligned<TextWord>(ref at);
+                if (TupleLayout.IsLong(word))
+                {
+                    Unsafe.WriteUnaligned(ref at, TupleLayout.Shared(word));
+                }
+            }
 
-    internal override void WriteKeys(ReadOnlySpan<int> groups, SpillBuffer buffer) => _tuples.WriteKeys(groups, buffer);
+            hashes[i] = MergeHash.OfKey(tuple);
+        }
+    }
+
+    /// <summary>Each tuple, then the long texts of each, in the order of the columns.</summary>
+    internal override void WriteKeys(ReadOnlySpan<int> groups, SpillBuffer buffer)
+    {
+        Span<byte> tuples = buffer.Take(groups.Length * TupleLayout.Bytes);
+        for (int i = 0; i < groups.Length; i++)
+        {
+            MemoryMarshal.Write(tuples[(i * TupleLayout.Bytes)..], in _tuples.KeyRef(groups[i]));
+        }
+
+        if (_longs.Count == 0)
+        {
+            return;
+        }
+
+        foreach (int group in groups)
+        {
+            foreach (int text in _layout.TextColumns)
+            {
+                TextWord word = Read<TextWord>(ref TupleOf(group), _layout.Offsets[text]);
+                if (TupleLayout.IsLong(word))
+                {
+                    buffer.WriteBytes(_longs.KeyOf(TupleLayout.LongId(word)));
+                }
+            }
+        }
+    }
 
     internal override void ReadKeys(ref SpillReader reader, Span<int> groups)
     {
-        _tuples.ReadKeys(ref reader, groups);
+        ReadOnlySpan<byte> tuples = reader.Bytes(groups.Length * TupleLayout.Bytes);
+        for (int i = 0; i < groups.Length; i++)
+        {
+            KeyTuple tuple = MemoryMarshal.Read<KeyTuple>(tuples[(i * TupleLayout.Bytes)..]);
+            foreach (int text in _layout.TextColumns)
+            {
+                ref byte at = ref Unsafe.Add(ref Unsafe.As<KeyTuple, byte>(ref tuple), _layout.Offsets[text]);
+                TextWord word = Unsafe.ReadUnaligned<TextWord>(ref at);
+                if (TupleLayout.IsLong(word))
+                {
+                    Unsafe.WriteUnaligned(ref at, LongWord(reader.Bytes(), word.High));
+                }
+            }
+
+            groups[i] = _tuples.Lookup(tuple);
+        }
+
         Count = _tuples.Count;
     }
 
     internal override int EntryBytes => _tuples.EntryBytes;
 
-    internal override void Scatter(ReadOnlySpan<ulong> records, LaneCore lane) => _tuples.Scatter(records, lane);
-
-    internal override void CountParts(Span<int> counts, LaneCore lane) => _tuples.CountParts(counts, lane);
-
-    internal override void PartsOf(PartBatch batch, int first, LaneCore lane, Span<int> parts) => _tuples.PartsOf(batch, first, lane, parts);
-
-    internal override int CopyEntries(ReadOnlySpan<ulong> records, EntryShape shape, int from, Span<ulong> entries, out int written) =>
-        _tuples.CopyEntries(records, shape, from, entries, out written);
-
-    internal override void TablesOf(PartBatch batch, EntryShape shape, int shift, int mask, Span<int> tables) => _tuples.TablesOf(batch, shape, shift, mask, tables);
-
-    internal override ulong HashAt(PartBatch batch, EntryShape shape, int entry) => _tuples.HashAt(batch, shape, entry);
-
-    internal override void GroupsOf(PartBatch batch, EntryShape shape, ReadOnlySpan<int> entries, Span<int> groups, Span<ulong> scratch)
-    {
-        _tuples.GroupsOf(batch, shape, entries, groups, scratch);
-        Count = _tuples.Count;
-    }
-
     internal override bool Orders(int component) => true;
 
-    internal override int CompareKeys(int a, int b, int component) => Compare(ref TupleOf(a), ref TupleOf(b), component);
+    internal override int CompareKeys(int a, int b, int component) => Compare(ref TupleOf(a), this, ref TupleOf(b), component);
 
     internal override bool IsNullKey(int group, int component) => IsNull(ref TupleOf(group), component);
 
@@ -703,7 +770,7 @@ internal sealed class TupleKeys : GroupKeys
         return any && Unsafe.SizeOf<TValue>() == sizeof(ulong);
     }
 
-    internal override int CompareKeys(GroupKeys other, int a, int b, int component) => Compare(ref TupleOf(a), ref ((TupleKeys)other).TupleOf(b), component);
+    internal override int CompareKeys(GroupKeys other, int a, int b, int component) => Compare(ref TupleOf(a), (TupleKeys)other, ref ((TupleKeys)other).TupleOf(b), component);
 
     internal override Func<int, T> Reader<T>(int component)
     {
@@ -784,7 +851,7 @@ internal sealed class TupleKeys : GroupKeys
                 TextWord word = Read<TextWord>(ref tuple, offset);
                 if (TupleLayout.IsLong(word))
                 {
-                    leaf.AppendValidated(_layout.LongText(word));
+                    leaf.AppendValidated(_longs.KeyOf(TupleLayout.LongId(word)));
                 }
                 else
                 {

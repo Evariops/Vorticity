@@ -39,9 +39,6 @@ internal sealed class GroupRecords
     // The account the records' words are rented under, the query's memory's.
     private readonly TableArrays _account;
 
-    // Whether the words are another's, a batch's the records view (Over): never grown, never given back.
-    private bool _viewed;
-
     internal GroupRecords(RecordLayout layout, TableArrays? account = null)
     {
         _layout = layout;
@@ -52,10 +49,6 @@ internal sealed class GroupRecords
 
     /// <summary>The groups whose records are made and seeded.</summary>
     internal int Groups => _groups;
-
-    /// <summary>The bytes the records would take more were <paramref name="more"/> new groups to come.</summary>
-    internal long GrowthFor(int more) =>
-        _groups + (long)more <= _capacity ? 0 : (long)Scratch.Capacity(_groups + more, _capacity) * _layout.Stride * sizeof(ulong);
 
     /// <summary>The bytes the records hold, made or not: what they cost.</summary>
     internal long Footprint => (long)_words.Length * sizeof(ulong);
@@ -71,10 +64,7 @@ internal sealed class GroupRecords
         int stride = _layout.Stride;
         if (groups > _capacity)
         {
-            // Doubled as the records were, the words past them aside: counted, they would round the
-            // next capacity up to four times this one. No further than the groups foretold, until passed.
-            int capacity = Scratch.Capacity(groups, _capacity);
-            Reserve(_doublesUpTo >= groups && _doublesUpTo < capacity ? _doublesUpTo : capacity);
+            Reserve(Scratch.Capacity(groups, _capacity));
         }
 
         // The seed once, then the records seeded copied onto the next as many, doubling: a call a
@@ -97,20 +87,6 @@ internal sealed class GroupRecords
         _groups = groups;
     }
 
-    /// <summary>
-    /// Room for half of <paramref name="groups"/> records, doubling once up to <paramref name="groups"/>:
-    /// a lane whose first rows were all new groups, which a key whose values come back later holds half of
-    /// at most (<see cref="GroupKeys.ReserveAllNew"/>).
-    /// </summary>
-    internal void ReserveAllNew(int groups)
-    {
-        _doublesUpTo = groups;
-        Reserve(groups / 2);
-    }
-
-    // The capacity the records double to at most (ReserveAllNew).
-    private int _doublesUpTo = int.MaxValue;
-
     /// <summary>Room for <paramref name="capacity"/> records, those made kept: a sub-table of the core made at its bound, which then never grows.</summary>
     internal void Reserve(int capacity)
     {
@@ -120,13 +96,11 @@ internal sealed class GroupRecords
         }
 
         int stride = _layout.Stride;
-        int words = checked((capacity * stride) + (Line / sizeof(ulong)) - 1);
-        Block<ulong> grown = _account.Rent<ulong>(words, zeroed: false);
+        Block<ulong> grown = _account.Rent<ulong>(WordsFor(capacity), zeroed: false);
         int start = LineStart(grown);
         _words.AsSpan(_base, _groups * stride).CopyTo(grown.AsSpan(start));
-        Release(_words);
+        _account.Return(_words);
         _words = grown;
-        _viewed = false;
         _base = start;
         _capacity = capacity;
     }
@@ -134,22 +108,13 @@ internal sealed class GroupRecords
     /// <summary>Gives the words back to the account: a sub-table split, whose groups another holds.</summary>
     internal void Release()
     {
-        Release(_words);
+        _account.Return(_words);
         _words = default;
-        _viewed = false;
         _base = 0;
         _capacity = 0;
         _groups = 0;
     }
 
-    /// <summary>The records' own words given back; a batch's they viewed are left alone.</summary>
-    private void Release(Block<ulong> words)
-    {
-        if (!_viewed)
-        {
-            _account.Return(words);
-        }
-    }
 
     /// <summary>Keeps the records of <paramref name="groups"/> alone, ascending, record <c>groups[i]</c> becoming <c>i</c>.</summary>
     internal void Keep(ReadOnlySpan<int> groups)
@@ -194,19 +159,18 @@ internal sealed class GroupRecords
     }
 
     /// <summary>
-    /// Makes the records of <paramref name="groups"/> groups, each a copy of the seeds, and moves record <c>g</c> of those
-    /// made to group <c>numbers[g]</c>: a key numbered whole (<see cref="GroupKeys.TryNumberDense"/>).
+    /// The record of each group <c>g</c> as group <c>numbers[g]</c>'s, among <paramref name="groups"/>, the others seeded, in a
+    /// new block. Refused it, the records are as they were.
     /// </summary>
     internal void Renumber(ReadOnlySpan<int> numbers, int groups)
     {
         Block<ulong> held = _words;
         int start = _base;
-        bool viewed = _viewed;
-        _words = default;
-        _base = 0;
-        _capacity = 0;
+        Block<ulong> words = _account.Rent<ulong>(WordsFor(groups), zeroed: false);
+        _words = words;
+        _base = LineStart(words);
+        _capacity = groups;
         _groups = 0;
-        Reserve(groups);
         EnsureGroups(groups);
         int stride = _layout.Stride;
         ReadOnlySpan<ulong> from = held.AsSpan(start);
@@ -216,11 +180,14 @@ internal sealed class GroupRecords
             from.Slice(g * stride, stride).CopyTo(into.Slice(numbers[g] * stride, stride));
         }
 
-        if (!viewed)
-        {
-            _account.Return(held);
-        }
+        _account.Return(held);
     }
+
+    /// <summary>The words of a block for <paramref name="groups"/> records, a line more than they fill, the first of them at the start of one.</summary>
+    private int WordsFor(int groups) => checked((groups * _layout.Stride) + (Line / sizeof(ulong)) - 1);
+
+    /// <summary>The bytes of that block.</summary>
+    internal long BytesFor(int groups) => Blocks.BytesFor<ulong>(WordsFor(groups));
 
     /// <summary>
     /// Asks the caches for the records of <paramref name="groups"/>, which a pass over them reads next: as many misses in
@@ -274,21 +241,6 @@ internal sealed class GroupRecords
         reader.Read(_words.AsSpan(_base, groups * _layout.Stride));
     }
 
-    /// <summary>
-    /// Reads <paramref name="groups"/> records of <paramref name="words"/>, from word
-    /// <paramref name="start"/>, at the layout's stride: the entries of a part's batch, a record each,
-    /// which the slots that merge them view this way. Records read so are
-    /// never grown, seeded nor kept.
-    /// </summary>
-    internal void Over(Block<ulong> words, int start, int groups)
-    {
-        _words = words;
-        _viewed = true;
-        _base = start;
-        _capacity = groups;
-        _groups = groups;
-    }
-
     /// <summary>The words of <paramref name="words"/> before the first that starts a line, where the block lies now.</summary>
     private static unsafe int LineStart(Block<ulong> words)
     {
@@ -313,14 +265,6 @@ internal sealed class RecordLayout
 
     /// <summary>The bytes the states take from a record's first: past them, its words are padding.</summary>
     internal int Width { get; }
-
-    /// <summary>The same states at a stride of <paramref name="words"/>, at least the record's: the entries of a part's batch, a record and a key each.</summary>
-    internal RecordLayout Widened(int words)
-    {
-        ulong[] seed = new ulong[words];
-        Seed.CopyTo(seed, 0);
-        return new RecordLayout(words, seed, Offsets, Width);
-    }
 
     /// <summary>A record each of whose states is its slot's seed: what a group starts as.</summary>
     internal ulong[] Seed { get; }

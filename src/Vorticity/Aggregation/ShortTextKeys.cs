@@ -119,7 +119,7 @@ internal readonly struct TextWord : IEquatable<TextWord>, IComparable<TextWord>
 /// ×0.814, 10⁶ names ×0.753 and ×0.924, q10 ×0.948 and ×0.971; the state by <c>id3</c> ×0.66 and ×0.71,
 /// by 10⁶ names ×1.54 at one lane, whose first rows, all new, foretold twice as many, and ×1.01 at
 /// fourteen. A lane whose first rows are all new reserves the keys for half its rows, which brings the
-/// names' state to ×1.00 of the bytes' at one lane (<see cref="GroupKeys.ReserveAllNew"/>).
+/// names' state to ×1.00 of the bytes' at one lane.
 /// </para>
 /// <para>
 /// Kept to the lanes' tables: the core, which holds a key's entries apart from any lane, stays with the
@@ -465,6 +465,27 @@ internal sealed class ShortTextKeys : GroupKeys
     {
         FixedKeys<TextWord> words = _words!;
         BytesKeys bytes = new BytesKeys(_shape, _sorted, _account);
+        try
+        {
+            Copy(words, bytes);
+        }
+        catch
+        {
+            // Refused room halfway: the words are as they were.
+            bytes.Release();
+            throw;
+        }
+
+        words.Release();
+        _words = null;
+        _bytes = bytes;
+        Scratch.Return(ref _block);
+        Renumbered();
+    }
+
+    /// <summary>Every key of <paramref name="words"/>, in the order of its groups, in <paramref name="bytes"/>, which has none.</summary>
+    private static void Copy(FixedKeys<TextWord> words, BytesKeys bytes)
+    {
         Span<byte> buffer = stackalloc byte[16];
         int nullGroup = words.NullNumber;
         for (int g = 0; g < words.Count; g++)
@@ -475,12 +496,6 @@ internal sealed class ShortTextKeys : GroupKeys
                 throw new InvalidOperationException($"A short text key's group {g} became {added} in its table of bytes.");
             }
         }
-
-        words.Release();
-        _words = null;
-        _bytes = bytes;
-        Scratch.Return(ref _block);
-        Renumbered();
     }
 
     /// <summary>The bytes a word holds, written into <paramref name="buffer"/> of 16 bytes.</summary>
@@ -514,17 +529,9 @@ internal sealed class ShortTextKeys : GroupKeys
 
     internal override GroupKeys Fresh() => new ShortTextKeys(_shape, _sorted, _probeAhead, aheadBytes: _aheadBytes);
 
-    internal override GroupKeys ForPart(TableArrays? account = null) => new ShortTextKeys(_shape, _sorted, _probeAhead, account, _aheadBytes);
-
-    internal override GroupKeys ForTable(TableArrays account) => new ShortTextKeys(_shape, sorted: false, _probeAhead, account);
-
     internal override GroupKeys ForSpill(TableArrays? account) => new ShortTextKeys(_shape, sorted: false, _probeAhead, account);
 
     internal override long Footprint => (_words?.Footprint ?? _bytes!.Footprint) + ((long)_block.Length * 16);
-
-    internal override long GrowthFor(int more) => _words?.GrowthFor(more) ?? _bytes!.GrowthFor(more);
-
-    internal override bool Squeeze(int more) => _words?.Squeeze(more) ?? false;
 
     internal override int NullNumber => _words?.NullNumber ?? _bytes!.NullNumber;
 
@@ -534,19 +541,6 @@ internal sealed class ShortTextKeys : GroupKeys
         _bytes?.Release();
         Scratch.Return(ref _block);
         ReleaseCodes();
-    }
-
-    /// <summary>Room for <paramref name="groups"/> groups, foretold by a lane's first rows, in the table the keys are in.</summary>
-    internal override void Reserve(int groups)
-    {
-        _words?.Reserve(groups);
-        _bytes?.Reserve(groups);
-    }
-
-    internal override void ReserveAllNew(int groups)
-    {
-        _words?.ReserveAllNew(groups);
-        _bytes?.ReserveAllNew(groups);
     }
 
     internal override void Keep(ReadOnlySpan<int> groups) => Keep(groups, carry: false);
@@ -612,23 +606,6 @@ internal sealed class ShortTextKeys : GroupKeys
         }
 
         MergeSeen(target);
-    }
-
-    /// <summary>Each group's part by the hash of its bytes, as a table of bytes cuts them: the same part for a key in every lane, of words or of bytes.</summary>
-    internal override void Parts(ulong seed, int shift, Span<byte> parts)
-    {
-        if (_bytes is { } bytes)
-        {
-            bytes.Parts(seed, shift, parts);
-            return;
-        }
-
-        Span<byte> buffer = stackalloc byte[16];
-        int nullGroup = NullNumber;
-        for (int g = 0; g < Count; g++)
-        {
-            parts[g] = g == nullGroup ? (byte)0 : (byte)(MergeHash.Of(KeyOf(g, buffer), seed) >> shift);
-        }
     }
 
     internal override bool Spills => true;

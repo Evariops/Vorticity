@@ -91,29 +91,6 @@ internal struct KeyTable<TValue>
     /// <summary>The keys the table holds.</summary>
     internal readonly int Count => _count;
 
-    /// <summary>
-    /// The bytes the table would take more were <paramref name="more"/> new keys to come: past its fill (six
-    /// tenths, a quarter for a short text's small table, <see cref="Roomy"/>) it doubles, its store and its
-    /// chains twice what they hold. Its chains may make it grow sooner.
-    /// </summary>
-    internal readonly long GrowthFor(int more)
-    {
-        // Past three tenths full, a table whose chains hold keys may grow before six tenths.
-        long fills = _overflowed > 0 ? Math.Min(_growAt, 3L * _length / 10) : _growAt;
-        if (_count + (long)more <= fills)
-        {
-            return 0;
-        }
-
-        long bytes = Math.Max(2 * Footprint, (long)FirstSlots * Unsafe.SizeOf<Slot>());
-        for (long fill = Math.Max(1, _growAt) * 2; _count + (long)more > fill; fill *= 2)
-        {
-            bytes *= 2;
-        }
-
-        return bytes;
-    }
-
     /// <summary>Whether a chain grew long enough for the table to take a seed.</summary>
     internal readonly bool Seeded => _seed != 0;
 
@@ -325,7 +302,7 @@ internal struct KeyTable<TValue>
 
         if (slots > _length)
         {
-            Resize(PrimeAtLeast((int)Math.Min(int.MaxValue / 2, slots)));
+            Resize(PrimeAtLeast((int)Math.Min(int.MaxValue / 2, slots)), _seed);
         }
     }
 
@@ -353,35 +330,48 @@ internal struct KeyTable<TValue>
     private readonly int FillOf(int length) => !_carried && Roomy(length) ? length / 4 : (int)(6L * length / 10);
 
     /// <summary>
-    /// Forgets every key, keeping the slots and the seed, with room for <paramref name="room"/> keys: a table
-    /// about to take as many keys as it held, beside those kept, doubles now, empty, rather than in the
-    /// middle of its next batch (<see cref="WideKeyTable{TValue}.Clear"/>).
+    /// Forgets every key, in the blocks it holds: a table cleared to take some of them back (<see cref="Put"/>), a stream's from
+    /// batch to batch, which fills to six tenths from then on: a quarter full, a stream of sorted names grew its table once
+    /// more after its first read, where its reads allocate nothing (AllocationContractTests).
     /// </summary>
-    internal void Clear(int room)
+    internal void Clear()
     {
         _store.Clear();
         _chains.Clear();
         _overflowed = 0;
         _count = 0;
-
-        // A table cleared to keep some groups, a stream's from batch to batch or a cache's, fills to six tenths
-        // from then on: a quarter full, a stream of sorted names grew its table once more after its first
-        // read, where its reads allocate nothing (AllocationContractTests).
         if (!_carried)
         {
             _carried = true;
             _growAt = FillOf(_length);
         }
+    }
 
-        if (_length > 0 && room > _growAt)
+    /// <summary>
+    /// Puts back <paramref name="key"/>, one of those a table held before it was cleared, as group <paramref name="group"/>: in
+    /// the room they had, which some of them never outgrow.
+    /// </summary>
+    internal void Put(TValue key, int group)
+    {
+        Place(key, group + 1);
+        _count++;
+    }
+
+    /// <summary>Makes room for <paramref name="keys"/> keys, if there is memory for it now; the table grows later otherwise, as they come.</summary>
+    internal void TryReserve(int keys)
+    {
+        if (_length > 0 && keys > _growAt)
         {
             int length = _length;
-            while (FillOf(length) < room)
+            while (FillOf(length) < keys)
             {
                 length = PrimeAtLeast(GroupKeys.Doubled(length));
             }
 
-            Resize(length);
+            if (Arrays.TryAhead(2L * length * Unsafe.SizeOf<Slot>()))
+            {
+                Resize(length, _seed);
+            }
         }
     }
 
@@ -391,7 +381,7 @@ internal struct KeyTable<TValue>
     {
         if (_length == 0)
         {
-            Resize(FirstSlots);
+            Resize(FirstSlots, _seed);
         }
 
         Span<Slot> slots = Slots;
@@ -406,7 +396,7 @@ internal struct KeyTable<TValue>
             {
                 if (_count >= _growAt)
                 {
-                    Resize(PrimeAtLeast(GroupKeys.Doubled(slots.Length)));
+                    Resize(PrimeAtLeast(GroupKeys.Doubled(slots.Length)), _seed);
                     return Search(key, next);
                 }
 
@@ -441,14 +431,13 @@ internal struct KeyTable<TValue>
         // eight while it is past three tenths full, or takes a seed if the chain is long.
         if (_count >= _growAt || (8L * _overflowed > _count && 10L * _count > 3L * slots.Length))
         {
-            Resize(PrimeAtLeast(GroupKeys.Doubled(slots.Length)));
+            Resize(PrimeAtLeast(GroupKeys.Doubled(slots.Length)), _seed);
             return Search(key, next);
         }
 
         if (links >= MaxChain && _seed == 0)
         {
-            _seed = (ulong)Random.Shared.NextInt64(1, long.MaxValue) | 1;
-            Resize(slots.Length);
+            Resize(slots.Length, (ulong)Random.Shared.NextInt64(1, long.MaxValue) | 1);
             return Search(key, next);
         }
 
@@ -535,32 +524,76 @@ internal struct KeyTable<TValue>
     internal static uint SlotOf(uint hash, uint length, ulong multiplier) =>
         typeof(TValue) == typeof(TextWord) ? (uint)(((ulong)hash * length) >> 32) : FastMod(hash, length, multiplier);
 
-    /// <summary>Places every key again in <paramref name="length"/> slots, a prime, under the seed the table has.</summary>
-    private void Resize(int length)
+    /// <summary>
+    /// The slots at <paramref name="length"/>, a prime, homes taken under <paramref name="seed"/>, every key placed again.
+    /// Refused room, the table is as it was.
+    /// </summary>
+    private void Resize(int length, ulong seed)
     {
-        Block<ulong> oldStore = _store;
-        Span<Slot> old = Slots;
-        Block<int> chains = _chains;
-        Block<Entry> overflow = _overflow;
-        int overflowed = _overflowed;
+        KeyTable<TValue> before = this;
+        bool moved = false;
+        try
+        {
+            Move(length, seed, in before);
+            moved = true;
+        }
+        finally
+        {
+            if (moved)
+            {
+                // Links placed again in a block of their own; with none, the one there was, which the next chains fill.
+                before.GiveBut(in this, before._overflowed == 0);
+            }
+            else
+            {
+                before._overflow = before._overflowed == 0 ? _overflow : before._overflow;
+                GiveBut(in before, before._overflowed == 0);
+                this = before;
+            }
+        }
+    }
 
+    /// <summary>Gives back the blocks that are not <paramref name="other"/>'s; the links' as well, unless <paramref name="shared"/>.</summary>
+    private readonly void GiveBut(in KeyTable<TValue> other, bool shared)
+    {
+        TableArrays arrays = Arrays;
+        if (!_store.SameBytes(other._store))
+        {
+            arrays.Return(_store);
+        }
+
+        if (!_chains.SameBytes(other._chains))
+        {
+            arrays.Return(_chains);
+        }
+
+        if (!shared && !_overflow.SameBytes(other._overflow))
+        {
+            arrays.Return(_overflow);
+        }
+    }
+
+    private void Move(int length, ulong seed, in KeyTable<TValue> from)
+    {
         // The store a line longer than the slots, which start at its first line.
         _store = NewArray<ulong>(checked((int)((((long)length * Unsafe.SizeOf<Slot>()) + GroupRecords.Line - sizeof(ulong)) / sizeof(ulong))));
         _base = LineStart(_store);
         _length = length;
         _chains = NewArray<int>((length >> WidthShift) + 1);
+        if (from._overflowed > 0)
+        {
+            _overflow = NewArray<Entry>(from._overflowed);
+        }
 
-        // Links to place again in an array of their own; none, the array kept, which the next chains
-        // reuse: a cleared table's, else a doubling empty grew it again past the first read.
-        bool kept = overflowed == 0;
-        _overflow = kept ? overflow : NewArray<Entry>(overflowed);
         _overflowed = 0;
         _multiplier = (ulong.MaxValue / (uint)length) + 1;
         _growAt = FillOf(length);
+        _seed = seed;
 
         // The low bits no key has set, left out of the homes; under a seed, every bit goes to the mix.
-        _shift = Shift(old, overflow.AsSpan(0, overflowed));
-        foreach (Slot slot in old)
+        ReadOnlySpan<Entry> links = from._overflow.AsSpan(0, from._overflowed);
+        _shift = Shift(from.Slots, links);
+        foreach (Slot slot in from.Slots)
         {
             if (slot.Group != 0)
             {
@@ -568,17 +601,9 @@ internal struct KeyTable<TValue>
             }
         }
 
-        for (int i = 0; i < overflowed; i++)
+        foreach (Entry link in links)
         {
-            Place(overflow[i].Key, overflow[i].Group);
-        }
-
-        TableArrays arrays = Arrays;
-        arrays.Return(oldStore);
-        arrays.Return(chains);
-        if (!kept)
-        {
-            arrays.Return(overflow);
+            Place(link.Key, link.Group);
         }
     }
 

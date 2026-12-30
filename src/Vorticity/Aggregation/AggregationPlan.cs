@@ -409,17 +409,13 @@ internal sealed class AggregationPlan
     /// <param name="sorted">Whether the statistics say the key of one column is sorted.</param>
     /// <param name="facts">What the statistics say of each column, which a composite's parts and a bounded integer read.</param>
     /// <param name="account">The lane's account under its query's memory, which the key's tables grow from; null for tables nothing counts.</param>
-    /// <param name="work">
-    /// The run's work, the account's when not given: a key held as its tuples numbers its long texts once
-    /// for the run, under it. Null for keys that only tell what they are.
-    /// </param>
-    internal GroupKeys CreateKeys(bool sorted, KeyFacts? facts = null, TableArrays? account = null, Work? work = null) => Keys.Length switch
+    internal GroupKeys CreateKeys(bool sorted, KeyFacts? facts = null, TableArrays? account = null) => Keys.Length switch
     {
         1 => Single(Keys[0], sorted, sorted ? null : facts?.Bounds[0], ProbeAhead, facts?.Rows ?? -1, account, ReadAheadBytes),
         2 or 3 or 4 when Raw(facts) is { } layout => layout.Bits <= 64 ? new RawKeys<ulong>(layout, account: account) : new RawKeys<UInt128>(layout, account: account),
         2 => new PackedKeys<ulong>(Keys, facts, account: account),
         3 or 4 => new PackedKeys<UInt128>(Keys, facts, account: account),
-        <= 8 when Tuples && TupleLayout(work ?? account?.Work) is { } layout => new TupleKeys(layout, ProbeAhead, account),
+        <= 8 when Tuples && (_tuples ??= TupleLayout.Of(Keys)) is { } layout => new TupleKeys(layout, ProbeAhead, account),
         <= 8 => new PackedKeys<PackedTuple>(Keys, facts, account: account),
         _ when Array.Find(Keys, key => key.ListElement is not null) is { } list => throw list.Unsupported("a key of more than eight columns"),
         _ => new CompositeKeys(Keys, account),
@@ -432,27 +428,7 @@ internal sealed class AggregationPlan
     /// </summary>
     internal bool Tuples { get; set; } = true;
 
-    // Whether a tuple holds the key (null before it is asked); the layout of each run's tuples is kept by the run's memory:
-    // its long texts numbered once for the run, the same in every lane, and dropped with it.
-    private bool? _tuplesFit;
-
-    /// <summary>
-    /// The layout of the key's tuples for the run <paramref name="run"/> counts, the same for every lane of
-    /// it; one of its own without a run, which only tells what the keys are. Null when a tuple cannot hold
-    /// the key.
-    /// </summary>
-    private TupleLayout? TupleLayout(Work? run)
-    {
-        _tuplesFit ??= Aggregating.TupleLayout.Fits(Keys);
-        if (_tuplesFit != true)
-        {
-            return null;
-        }
-
-        return run is null
-            ? Aggregating.TupleLayout.Of(Keys, work: null)
-            : run.StateOf(this, static (plan, work) => Aggregating.TupleLayout.Of(((AggregationPlan)plan).Keys, work)!);
-    }
+    private TupleLayout? _tuples;
 
     /// <summary>
     /// The layout of the key as the tuple of its values in one word, unless the statistics say a
