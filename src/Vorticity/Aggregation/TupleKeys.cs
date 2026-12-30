@@ -622,7 +622,7 @@ internal sealed class TupleKeys : GroupKeys
 
     internal override void Parts(ulong seed, int shift, Span<byte> parts) => _tuples.Parts(seed, shift, parts);
 
-    internal override void Hashes(Span<ulong> hashes) => _tuples.Hashes(hashes);
+    internal override void Hashes(ReadOnlySpan<int> groups, Span<ulong> hashes) => _tuples.Hashes(groups, hashes);
 
     internal override void WriteKeys(ReadOnlySpan<int> groups, SpillBuffer buffer) => _tuples.WriteKeys(groups, buffer);
 

@@ -89,6 +89,34 @@ public sealed class NeverRefusedTests(MemoryWallTests.Files files) : IClassFixtu
         Assert.True(refused > 0, "no take was refused: the refusals did not reach the question");
     }
 
+    /// <summary>
+    /// Four questions at once whose sorts are refused a block now and then, as in a process short of memory for reasons of its
+    /// own, stay under their budget's wall: a sort that starts again asks for what it gave back, not for all its question holds.
+    /// </summary>
+    [Fact]
+    public async Task ASortRefusedByTheProcessStaysUnderItsOwnBudget()
+    {
+        const int Together = 4;
+        const int Lanes = 4;
+        Func<VortexFile, Task<long>> ask = MemoryWallTests.s_questions["filtered once taken"];
+        long expected = await AskAsync(ask, Lanes, new QueryMemoryBudget(2L << 30), scratch: null);
+        for (int seed = 0; seed < 3; seed++)
+        {
+            QueryMemoryBudget budget = new QueryMemoryBudget(MemoryWallTests.Budget);
+            await using VortexSession session = VortexSession.Create(options =>
+            {
+                options.MaxDegreeOfParallelism = Lanes;
+                options.MemoryBudget = budget;
+            });
+            await using VortexFile file = await session.OpenAsync(files.FewPath, cancellationToken: Ct);
+            using InjectedRefusals refusals = InjectedRefusals.Arm(200, seed, past: true);
+            Assert.All(await Task.WhenAll(Enumerable.Range(0, Together).Select(_ => Task.Run(() => ask(file), Ct))), answer => Assert.Equal(expected, answer));
+            long most = MemoryWallTests.Budget + MemoryWallTests.Floor(Lanes * Together);
+            Assert.True(budget.PeakBytes <= most, $"seed {seed}: {budget.PeakBytes >> 10} KiB held at the peak, under {most >> 10}");
+            Assert.Equal(0, budget.ReservedBytes);
+        }
+    }
+
     private static async Task<long> SumAsync(Scan<MemoryWallTests.Row> rows)
     {
         long sum = 0;

@@ -26,7 +26,8 @@ public sealed partial class AllocationContractTests
     /// <summary>Measured scans whose floor is taken where other threads can add to the count.</summary>
     private const int Runs = 5;
 
-    private static readonly ScanOptions Sequential = new ScanOptions { Prefetch = 0 };
+    /// <summary>A scan that stays on the thread that enumerates it, whose own count is then the scan's.</summary>
+    private static readonly ScanOptions Sequential = new ScanOptions { DegreeOfParallelism = 1, Prefetch = 0 };
 
     [Fact]
     public async Task ATypedScanAllocatesNothingPerBatchAfterTheFirst()

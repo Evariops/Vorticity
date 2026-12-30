@@ -1288,7 +1288,8 @@ internal sealed partial class GroupCore
             PartResult result = await BuildAsync(part, builder, cancellationToken).ConfigureAwait(false);
             try
             {
-                await writer.WriteAsync(result, cancellationToken).ConfigureAwait(false);
+                // The reader makes room, which takes a lane to do it.
+                await Execution.HeldLane.AwaitAsync(writer.WriteAsync(result, cancellationToken)).ConfigureAwait(false);
             }
             catch
             {
@@ -1299,6 +1300,7 @@ internal sealed partial class GroupCore
             // The result's reader goes on in the pool's queue, behind the workers, which hold every
             // thread of it: each worker queues itself behind it after each part.
             await Execution.Lanes.YieldBehind();
+            await Execution.HeldLane.GiveWayAsync(cancellationToken).ConfigureAwait(false);
         }
 
         applier.Release();
@@ -1515,7 +1517,7 @@ internal sealed partial class GroupCore
         Room room = default;
         if (Spills && (part.Runs is not null || !Affords(Volatile.Read(ref part.Pending.Value), out room)))
         {
-            await _spilling.WaitAsync(cancellationToken).ConfigureAwait(false);
+            await Execution.HeldLane.AwaitAsync(new ValueTask(_spilling.WaitAsync(cancellationToken))).ConfigureAwait(false);
             try
             {
                 if (part.Runs is null && part.Tables.Count > 0)

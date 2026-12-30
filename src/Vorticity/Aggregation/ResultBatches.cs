@@ -249,7 +249,7 @@ internal sealed class UnreadRows
     {
         if (_going is not null)
         {
-            await _stopped!.WaitAsync().ConfigureAwait(false);
+            await Execution.HeldLane.AwaitAsync(_stopped!.WaitAsync()).ConfigureAwait(false);
             _going = null;
         }
 
@@ -316,8 +316,12 @@ internal sealed class UnreadRows
     private async Task GoOnAsync(QueryMemory.Doing running)
     {
         await Lanes.LeaveFromTask();
+        HeldLane lane = new HeldLane(_result.Session.Lanes);
         try
         {
+            // It computes on a lane of its own, the reader's going with its steps: awaited holding nothing, as a step's is.
+            await lane.EnterAsync(_result.CancellationToken).ConfigureAwait(false);
+            HeldLane.MakeCurrent(lane);
             // The batch in hand is the question's own, but when it was read back.
             if (_aside.Count == 0)
             {
@@ -367,6 +371,7 @@ internal sealed class UnreadRows
         finally
         {
             running.Dispose();
+            lane.Exit();
             _stopped!.Set(true);
         }
     }

@@ -16,8 +16,11 @@ public sealed class MemoryReservationTests
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
-    /// <summary>A budget of its own ceiling under the process's, as a host's is.</summary>
-    private static QueryMemoryBudget Budget(long ceiling) => new QueryMemoryBudget(ceiling, QueryMemoryBudget.Process);
+    /// <summary>
+    /// A budget of its own ceiling under one with room, as a host's is under the process's: the process's own leaves what
+    /// the tests beside this one do not hold, and refuses in its turn.
+    /// </summary>
+    private static QueryMemoryBudget Budget(long ceiling) => new QueryMemoryBudget(ceiling, new QueryMemoryBudget(64L << 30, process: null));
 
     [Fact]
     public async Task AReservationThatFitsIsGrantedAtOnce()

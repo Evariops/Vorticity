@@ -43,6 +43,9 @@ namespace Vorticity.Tests.Writing;
 [Trait("Category", "RunsAlone")]
 public sealed class WriteAllocationTests
 {
+    // One lane, which the ceilings are of; made once, since the options themselves would count in every write.
+    private static readonly VortexWriteOptions s_alone = new VortexWriteOptions { DegreeOfParallelism = 1 };
+
     /// <summary>
     /// Runs discarded before measuring: JIT, statics, and the encoding registry.
     /// </summary>
@@ -136,7 +139,7 @@ public sealed class WriteAllocationTests
         // the same two ceilings go up by 8 (2026-11-21). A writer holds the validity of a root that is a nullable struct,
         // a reference null under any other root: 8 bytes more a file, and the same two ceilings go up by 8 (2026-11-22).
         ("containers/zoned_many_zones_nulls", 70_524),   // 69 376 measured, including 40 bytes more on each batch it reads, the public writer and report, and its text column's string bounds; the read back decompresses through one zstd decoder a scan and, reading only, in batches of several zones
-        ("distributions/high_cardinality_i64_r8193", 10_316),   // 10 312 measured on 2026-12-29, 128 bytes more: what the writer waits for memory by, where it went past the budget; 10 184 measured on 2026-11-22 with the reference to a nullable root's validity; 10 176 on 2026-11-21 with the open weights' counts and a batch's weight, 10 132 its ceiling before them; 9 864 measured earlier, including the file statistics segment -- a FlatBufferBuilder, a ScalarStore, the bounds in protobuf -- per file, not per row
+        ("distributions/high_cardinality_i64_r8193", 10_508),   // 10 504 measured on 2026-12-29, 192 bytes more: the lane its calls compute on and the context it is current in; 10 312 measured on 2026-12-29, 128 bytes more: what the writer waits for memory by, where it went past the budget; 10 184 measured on 2026-11-22 with the reference to a nullable root's validity; 10 176 on 2026-11-21 with the open weights' counts and a batch's weight, 10 132 its ceiling before them; 9 864 measured earlier, including the file statistics segment -- a FlatBufferBuilder, a ScalarStore, the bounds in protobuf -- per file, not per row
         ("encodings/fsst", 8_952),   // 8 576 measured
         ("encodings/onpair", 9_888),   // 9 528 measured, including the public writer and report and the text column's string bounds
         ("types/utf8_nullable_r1025", 14_012),   // 13 520 measured, its FSST tables reordered on the stack and the trained one reused, including the public writer and report and the text column's string bounds
@@ -148,11 +151,11 @@ public sealed class WriteAllocationTests
         // this SHAPE of data cost", which is the question a ratchet can answer. Whether our writer
         // re-elects the same encoding is a different question and `bench/crosscheck.sh` is where
         // it is asked.
-        ("encodings/fastlanes_delta", 7_860),   // 7 856 measured on 2026-12-29: 128 bytes more for what the writer waits for memory by, and 48 that came between the two dates; 7 680 measured on 2026-12-28, 72 bytes more: the file Vortex 0.99.0 wrote declares 50 array ids for 43, which the read back opens; 7 648 measured on 2026-11-22 with the reference to a nullable root's validity; 7 640 on 2026-11-21 with the open weights' counts and a batch's weight, 7 604 its ceiling before them; 7 352 measured earlier, including the file statistics segment: per file, not per row; 7 608 on 2026-10-27, 256 bytes more: the writer's fields for object dictionaries, chunk geometry and gathered columns, the NaN counts its blocks' statistics keep, and the read back's scan, which holds its granules' geometry and its pushed predicates
-        ("encodings/pco", 7_700),   // 7 696 measured on 2026-12-29: 128 bytes more for what the writer waits for memory by, and 8 that came between the two dates; 7 560 measured on 2026-10-27, 256 bytes more as fastlanes_delta's above; 7 304 measured in the suite before, where dynamic PGO adds the JIT's instrumentation, 72 bytes that are not the writer's; the read half reads its page sizes in place and keeps the chunk metadata, its ANS tables and the latent states from one decode to the next
+        ("encodings/fastlanes_delta", 8_052),   // 8 048 measured on 2026-12-29, 192 bytes more as high_cardinality_i64_r8193's above; 7 856 measured on 2026-12-29: 128 bytes more for what the writer waits for memory by, and 48 that came between the two dates; 7 680 measured on 2026-12-28, 72 bytes more: the file Vortex 0.99.0 wrote declares 50 array ids for 43, which the read back opens; 7 648 measured on 2026-11-22 with the reference to a nullable root's validity; 7 640 on 2026-11-21 with the open weights' counts and a batch's weight, 7 604 its ceiling before them; 7 352 measured earlier, including the file statistics segment: per file, not per row; 7 608 on 2026-10-27, 256 bytes more: the writer's fields for object dictionaries, chunk geometry and gathered columns, the NaN counts its blocks' statistics keep, and the read back's scan, which holds its granules' geometry and its pushed predicates
+        ("encodings/pco", 7_892),   // 7 888 measured on 2026-12-29, 192 bytes more as high_cardinality_i64_r8193's above; 7 696 measured on 2026-12-29: 128 bytes more for what the writer waits for memory by, and 8 that came between the two dates; 7 560 measured on 2026-10-27, 256 bytes more as fastlanes_delta's above; 7 304 measured in the suite before, where dynamic PGO adds the JIT's instrumentation, 72 bytes that are not the writer's; the read half reads its page sizes in place and keeps the chunk metadata, its ANS tables and the latent states from one decode to the next
         // The read half of this axis decompresses through the scan's `ZstdFrameDecoder`, so a
         // change on the zstd read path can move this ceiling while the write path stays put.
-        ("encodings/zstd", 8_792),   // 8 464 measured, the FSST table its trial trains reused, including the public writer and report and the text column's string bounds, whose two zone-map fields bring the writer's encoding table enough encodings to grow it once more
+        ("encodings/zstd", 8_820),   // 8 816 measured on 2026-12-29, 192 bytes more as high_cardinality_i64_r8193's above; 8 464 measured, the FSST table its trial trains reused, including the public writer and report and the text column's string bounds, whose two zone-map fields bring the writer's encoding table enough encodings to grow it once more
         ("encodings/map", 11_988),   // 11 968 measured on 2026-10-27, 488 bytes more as fastlanes_delta's above, the NaN counts kept for each block of the three nodes under the map; 11 480 measured before, including the three nodes the column tree keeps under a map -- the entries, the key, the value -- each with its block lists, its previous row and the map's window cursor: per column, not per row
         ("encodings/variant", 10_248),   // 10 152 measured, including the file statistics segment and the public writer and report: per file, not per row
 
@@ -410,7 +413,7 @@ public sealed class WriteAllocationTests
         long values = (long)Rows * (sizeof(long) + sizeof(double));
         using CanonicalArena.Listening listening = CanonicalArena.CountMaterialized();
         long before = CanonicalArena.BytesMaterialized;
-        _ = await WriteDense(schema, arena, root, new VortexWriteOptions());
+        _ = await WriteDense(schema, arena, root, s_alone);
         long copied = CanonicalArena.BytesMaterialized - before;
         Console.Out.WriteLine(string.Create(
             CultureInfo.InvariantCulture, $"ONE CALL: {copied} bytes copied for {values} bytes of values"));
@@ -498,7 +501,7 @@ public sealed class WriteAllocationTests
         // The batch's arena gives its blocks back once written: kept by nothing, they would be the collector's, and the next
         // batch built would take from the pool the blocks the writer gave back, leaving the writer to allocate its own.
         using CanonicalArenaReset reset = new CanonicalArenaReset(arena);
-        await using VortexFileWriter writer = VortexFileWriter.Create(new NullSink(), schema);
+        await using VortexFileWriter writer = VortexFileWriter.Create(new NullSink(), schema, s_alone);
         using (RecordBatch batch = new RecordBatch(arena, root, 0))
         {
             await writer.WriteAsync(batch, CancellationToken.None);
@@ -585,9 +588,9 @@ public sealed class WriteAllocationTests
     {
         long rows = 0;
         await using VortexFile source = await VortexFile.OpenAsync(path, CancellationToken.None);
-        await using VortexFileWriter writer = VortexFileWriter.Create(new NullSink(), source.DType);
+        await using VortexFileWriter writer = VortexFileWriter.Create(new NullSink(), source.DType, s_alone);
 
-        await foreach (RecordBatch batch in source.ScanBuilder().ExecuteAsync()
+        await foreach (RecordBatch batch in source.ScanBuilder().WithDegreeOfParallelism(1).ExecuteAsync()
             .WithCancellation(CancellationToken.None))
         {
             rows += batch.RowCount;

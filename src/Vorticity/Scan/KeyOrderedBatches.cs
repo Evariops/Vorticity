@@ -226,9 +226,6 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
         private readonly ScanContext[]? _lanes;
         private readonly GroupWaiter[]? _waiters;
 
-        /// <summary>The entries of the lanes of the session's a window's decode took, one per group past the caller's.</summary>
-        private readonly long[] _entered = [];
-
         // Each lane's decode of a window's group, awaited once a window, and each group's root, kept from one window to the next.
         private readonly Execution.Begun<int>[] _groups = [];
         private readonly int[] _roots = [];
@@ -310,14 +307,13 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
             {
                 _lanes = new ScanContext[_scan.Degree];
                 _waiters = new GroupWaiter[_scan.Degree];
-                _entered = new long[_scan.Degree - 1];
                 _groups = new Execution.Begun<int>[_scan.Degree];
                 _roots = new int[_scan.Degree];
                 for (int i = 0; i < _lanes.Length; i++)
                 {
                     _lanes[i] = Lent();
                     _lanes[i].ShareRetained(_retained);
-                    _waiters[i] = new GroupWaiter();
+                    _waiters[i] = new GroupWaiter(_scan.File.Session.Lanes);
                 }
             }
         }
@@ -872,12 +868,15 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
             // groups are cut once the lanes are known, since a group waits for segments the others read and so cannot wait
             // for a lane.
             int splits = _splits.Count;
-            int taken = _lanes is null || splits < 2
-                ? 0
-                : Execution.Lanes.TakeInto(_scan.File.Session.Lanes, _entered.AsSpan(0, Math.Min(_lanes.Length, splits) - 1));
-            return taken == 0
+            int groups = 1;
+            while (_waiters is { } waiters && groups < Math.Min(waiters.Length, splits) && waiters[groups].Lane.TryEnter())
+            {
+                groups++;
+            }
+
+            return groups == 1
                 ? await DecodeGroupAsync(_context, null, 0, splits, selection).ConfigureAwait(false)
-                : await DecodeLanesAsync(taken + 1, selection).ConfigureAwait(false);
+                : await DecodeLanesAsync(groups, selection).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -888,14 +887,14 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
         private async ValueTask<int> DecodeLanesAsync(int groups, RowSelection selection)
         {
             int splits = _splits.Count;
-            Execution.LaneBudget budget = _scan.File.Session.Lanes;
             for (int g = 1; g < groups; g++)
             {
                 // The group goes to a static worker as state rather than captured: a window costs no closure or delegate. Kept
                 // to be awaited below, exactly once.
+                GroupWaiter own = _waiters![g];
                 _groups[g].Keep(Execution.Lanes.RunOnAsync(
-                    budget,
-                    _entered[g - 1],
+                    own.Lane,
+                    own.Under ??= Execution.HeldLane.Within(null, own.Lane),
                     (Owner: this, Group: g, From: g * splits / groups, To: (g + 1) * splits / groups, Selection: selection),
                     static work => work.Owner.DecodeGroupAsync(work.Owner._lanes![work.Group], work.Owner._waiters![work.Group], work.From, work.To, work.Selection)));
             }
@@ -916,7 +915,7 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
             {
                 try
                 {
-                    _roots[g] = await _groups[g].TakeAsync().ConfigureAwait(false);
+                    _roots[g] = await Execution.HeldLane.AwaitAsync(_groups[g].TakeAsync()).ConfigureAwait(false);
                 }
                 catch (Exception error)
                 {
@@ -959,14 +958,14 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
             {
                 while (_held.Claim(context.Segments, ticket, waiter))
                 {
-                    await _held.ReadOwnAsync(context.Segments, ticket, _scan.File.Segments, context.OwnSegments(), _scan.Metrics, _token)
-                        .ConfigureAwait(false);
-                    await waiter!.ReadByOthersAsync().ConfigureAwait(false);
+                    await Execution.HeldLane.AwaitAsync(_held.ReadOwnAsync(
+                        context.Segments, ticket, _scan.File.Segments, context.OwnSegments(), _scan.Metrics, _token)).ConfigureAwait(false);
+                    await Execution.HeldLane.AwaitAsync(waiter!.ReadByOthersAsync()).ConfigureAwait(false);
                 }
 
                 if (ScanCounters.Note(_scan.Metrics, context.Segments))
                 {
-                    await _scan.File.Segments.ReadManyAsync(context.Segments, _token).ConfigureAwait(false);
+                    await Execution.HeldLane.AwaitAsync(_scan.File.Segments.ReadManyAsync(context.Segments, _token)).ConfigureAwait(false);
                 }
                 else
                 {
@@ -1033,8 +1032,13 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
         }
 
         /// <summary>One group of a window, able to wait for a segment another group of it is reading.</summary>
-        private sealed class GroupWaiter : SegmentWaiter
+        private sealed class GroupWaiter(Execution.LaneBudget lanes) : SegmentWaiter
         {
+            /// <summary>The lane the group is decoded on, one of the session's taken for each window: none for the caller's group, which has its own.</summary>
+            internal readonly Execution.HeldLane Lane = new Execution.HeldLane(lanes);
+
+            /// <summary>The scan's context with that lane current, made with the first window that hands the group over.</summary>
+            internal System.Threading.ExecutionContext? Under;
         }
     }
 }

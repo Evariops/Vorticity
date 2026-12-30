@@ -532,10 +532,14 @@ internal sealed partial class DatasetScanBuilder
                     {
                         if (opened is not null)
                         {
-                            await ((Task)opened).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                            using (Execution.HeldLane.While(opened))
+                            {
+                                await ((Task)opened).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                            }
                         }
 
-                        await slots.WaitAsync(stop.Token).ConfigureAwait(false);
+                        // A lane that gives its slot back may be waiting for the one this flow holds.
+                        await Execution.HeldLane.AwaitAsync(new ValueTask(slots.WaitAsync(stop.Token))).ConfigureAwait(false);
                     }
                     catch
                     {
@@ -567,7 +571,7 @@ internal sealed partial class DatasetScanBuilder
         }
 
         // No lane throws: each keeps its failure in the state.
-        await Task.WhenAll(running).ConfigureAwait(false);
+        await Execution.HeldLane.AwaitAsync(new ValueTask(Task.WhenAll(running))).ConfigureAwait(false);
         _fannedOut = false;
         if (state.Stopped)
         {

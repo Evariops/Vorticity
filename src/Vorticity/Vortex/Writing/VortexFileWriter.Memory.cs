@@ -105,7 +105,7 @@ public sealed partial class VortexFileWriter
             }
         }
 
-        return await own.WaitAsync(bytes, Account.Reserve!, cancellationToken).ConfigureAwait(false) ? bytes : 0;
+        return await Execution.HeldLane.AwaitAsync(own.WaitAsync(bytes, Account.Reserve!, cancellationToken)).ConfigureAwait(false) ? bytes : 0;
     }
 
     /// <summary>Ends the writer's group of rows for want of memory: what its columns gather, and what waits for its chunk, is written.</summary>

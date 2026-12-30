@@ -386,7 +386,7 @@ internal sealed class ColumnChunkWriter : IDisposable
     {
         while (running is not null)
         {
-            await running.JoinAsync().ConfigureAwait(false);
+            await Execution.HeldLane.AwaitAsync(running.JoinAsync()).ConfigureAwait(false);
             running = StoreSettled(steal: true);
         }
     }
@@ -412,7 +412,7 @@ internal sealed class ColumnChunkWriter : IDisposable
     {
         foreach (PendingPage page in _pending)
         {
-            await page.JoinAsync().ConfigureAwait(false);
+            await Execution.HeldLane.AwaitAsync(page.JoinAsync()).ConfigureAwait(false);
         }
     }
 

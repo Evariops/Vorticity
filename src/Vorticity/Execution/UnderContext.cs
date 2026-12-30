@@ -18,35 +18,8 @@ internal sealed class UnderContext<T>(IAsyncEnumerable<T> items, ExecutionContex
 {
     public IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default)
     {
-        ExecutionContext? caller = Enter(context);
-        try
-        {
-            return new Enumerator(items.GetAsyncEnumerator(cancellationToken), context);
-        }
-        finally
-        {
-            Leave(caller);
-        }
-    }
-
-    /// <summary>Sets <paramref name="context"/> on the thread: the caller's, to put back, or null where it does not flow.</summary>
-    private static ExecutionContext? Enter(ExecutionContext context)
-    {
-        ExecutionContext? caller = ExecutionContext.Capture();
-        if (caller is not null)
-        {
-            ExecutionContext.Restore(context);
-        }
-
-        return caller;
-    }
-
-    private static void Leave(ExecutionContext? caller)
-    {
-        if (caller is not null)
-        {
-            ExecutionContext.Restore(caller);
-        }
+        using ContextScope scope = ContextScope.Enter(context);
+        return new Enumerator(items.GetAsyncEnumerator(cancellationToken), context);
     }
 
     private sealed class Enumerator(IAsyncEnumerator<T> inner, ExecutionContext context) : IAsyncEnumerator<T>
@@ -55,28 +28,14 @@ internal sealed class UnderContext<T>(IAsyncEnumerable<T> items, ExecutionContex
 
         public ValueTask<bool> MoveNextAsync()
         {
-            ExecutionContext? caller = Enter(context);
-            try
-            {
-                return inner.MoveNextAsync();
-            }
-            finally
-            {
-                Leave(caller);
-            }
+            using ContextScope scope = ContextScope.Enter(context);
+            return inner.MoveNextAsync();
         }
 
         public ValueTask DisposeAsync()
         {
-            ExecutionContext? caller = Enter(context);
-            try
-            {
-                return inner.DisposeAsync();
-            }
-            finally
-            {
-                Leave(caller);
-            }
+            using ContextScope scope = ContextScope.Enter(context);
+            return inner.DisposeAsync();
         }
     }
 }

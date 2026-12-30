@@ -1609,7 +1609,7 @@ public sealed partial class VortexFileWriter
                     continue;
                 }
 
-                await _wake.WaitAsync().ConfigureAwait(false);
+                await Execution.HeldLane.AwaitAsync(_wake.WaitAsync()).ConfigureAwait(false);
             }
         }
 

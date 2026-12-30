@@ -74,7 +74,7 @@ internal sealed partial class DatasetScanSource
         ScanSpec spec, string path, int field, bool descending, List<(PositionedObject Held, FilterLiteral? Bound)> objects,
         TopKeep top, ScanCounters metrics, CancellationToken cancellationToken)
     {
-        int reads = Math.Max(Math.Max(1, Session.Options.MaxDegreeOfParallelism), TopReads);
+        int reads = Math.Max(Session.Degree, TopReads);
         long from = spec.Rows?.Start ?? 0;
         long to = spec.Rows?.End ?? long.MaxValue;
         TopFloor floor = new TopFloor(descending, top.Keep);
@@ -175,7 +175,7 @@ internal sealed partial class DatasetScanSource
     {
         long from = spec.Rows?.Start ?? 0;
         long to = spec.Rows?.End ?? long.MaxValue;
-        int reads = Math.Max(Math.Max(1, Session.Options.MaxDegreeOfParallelism), TopReads);
+        int reads = Math.Max(Session.Degree, TopReads);
         Lock gate = new Lock();
 
         // A walk no bound ends reads every object: they are opened ahead, as many at once as the session reads.

@@ -239,7 +239,10 @@ jobs:
               --filter-class Vorticity.Tests.Compute.CodeAnswersTests
           # The library in a 32-bit process, x86's: its own choices of a codec and of reads that map nothing, and every
           # size that would be a pointer's. The whole suite, but the classes that run alone, whose ceilings are a 64-bit
-          # process's, in six processes that hold 2 GiB each at the most, two on each runner (tests/process32.sh).
+          # process's, in six processes that hold 2 GiB each at the most (tests/process32.sh): two on a runner, but those
+          # that hold their questions to a few megabytes, which have one each. Side by side they took 11 to 16 minutes on
+          # an AMD runner and were cut at 30 on an Intel one, three runs in nine: a 32-bit process reads each count its
+          # lanes share by a locked instruction, which takes that processor two to three times as long.
           - name: Vorticity in a 32-bit process on Windows, the query engine
             key: x86-engine
             os: windows-latest
@@ -247,11 +250,17 @@ jobs:
             runtime: win-x86
             processes: large,engine
           - name: Vorticity in a 32-bit process on Windows, the questions held to a few megabytes
-            key: x86-memory
+            key: x86-wall
             os: windows-latest
             projects: tests/Vorticity.Tests
             runtime: win-x86
-            processes: wall,scarce
+            processes: wall
+          - name: Vorticity in a 32-bit process on Windows, the questions short of memory together
+            key: x86-scarce
+            os: windows-latest
+            projects: tests/Vorticity.Tests
+            runtime: win-x86
+            processes: scarce
           - name: Vorticity in a 32-bit process on Windows, the datasets and every other namespace
             key: x86-others
             os: windows-latest

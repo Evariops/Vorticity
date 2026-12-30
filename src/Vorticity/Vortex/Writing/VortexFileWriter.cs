@@ -842,7 +842,12 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     private int _lanes = 1;
 
     /// <summary>The session's lanes its helpers compute on, shared with every writer of the session; null outside one.</summary>
-    private LaneBudget? _budget;
+    private LaneBudget _budget = LaneBudget.Process;
+
+    /// <summary>The lane of the session's each of the caller's calls computes on, past the copy of its rows into the builder.</summary>
+    private HeldCalls Calls => _calls ??= new HeldCalls(_budget);
+
+    private HeldCalls? _calls;
 
     /// <summary>
     /// The loops that run the writer's pieces and units beside its caller, made with the first work that uses them, and ended
@@ -1156,8 +1161,8 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
             _zstdLevel = options.ZstdLevel,
             _metadata = UserMetadata.Ordered(options.Metadata),
             _automaticChunks = options.AutomaticChunks,
-            _lanes = options.DegreeOfParallelism > 0 ? options.DegreeOfParallelism : session?.Options.MaxDegreeOfParallelism ?? 1,
-            _budget = session?.Lanes,
+            _lanes = (session?.Lanes ?? LaneBudget.Process).DegreeOf(options.DegreeOfParallelism),
+            _budget = session?.Lanes ?? LaneBudget.Process,
             _located = options.Located,
             _zones = options.Zones && !rootNullable,
             _zoneMapsOfOneZone = options.ZoneMapsOfOneZone,
@@ -3590,7 +3595,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
 
         try
         {
-            await flight.ConfigureAwait(false);
+            await Execution.HeldLane.AwaitAsync(new ValueTask(flight)).ConfigureAwait(false);
         }
         finally
         {
@@ -4241,7 +4246,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
             {
                 long before = _sink.Position;
                 long aligned = await PadAsync(cancellationToken).ConfigureAwait(false);
-                await _sink.WriteAsync(blob.Memory, cancellationToken).ConfigureAwait(false);
+                await Execution.HeldLane.AwaitAsync(_sink.WriteAsync(blob.Memory, cancellationToken)).ConfigureAwait(false);
                 IndexSegment segment = IndexSegment.Of(
                     aligned, blob.Memory.Span, (byte)VortexLimits.MaxAlignmentExponent);
                 indexes.Placed(payload!, segment, _sink.Position - before, _sink.Position);
@@ -4263,7 +4268,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
             {
                 long before = _sink.Position;
                 long aligned = await PadAsync(cancellationToken).ConfigureAwait(false);
-                await _sink.WriteAsync(blob.Memory, cancellationToken).ConfigureAwait(false);
+                await Execution.HeldLane.AwaitAsync(_sink.WriteAsync(blob.Memory, cancellationToken)).ConfigureAwait(false);
                 IndexSegment segment = IndexSegment.Of(
                     aligned, blob.Memory.Span, (byte)VortexLimits.MaxAlignmentExponent);
                 indexes.Placed(payload!, segment, _sink.Position - before, _sink.Position);
@@ -4291,7 +4296,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     /// The writer's crew, made with the first work that uses it (<see cref="_crew"/>), its loops under the write's activity
     /// when something listens: what they run is the activity's.
     /// </summary>
-    private LaneCrew Crew => _crew ??= new LaneCrew(_budget ?? LaneBudget.Process, Math.Max(0, _lanes - 1), VortexTelemetry.Within(_activity));
+    private LaneCrew Crew => _crew ??= new LaneCrew(_budget, Math.Max(0, _lanes - 1), VortexTelemetry.Within(_activity));
 
     /// <summary>The arena the pending rows live in, created on first use.</summary>
     private CanonicalArena Transit()
@@ -5403,11 +5408,11 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
                     if (pages.Length > 0)
                     {
                         keyPages = IndexSegment.Of(_sink.Position, pages, 0);
-                        await _sink.WriteAsync(pages, cancellationToken).ConfigureAwait(false);
+                        await Execution.HeldLane.AwaitAsync(_sink.WriteAsync(pages, cancellationToken)).ConfigureAwait(false);
                     }
 
                     keyIndex = IndexSegment.Of(_sink.Position, table, 0);
-                    await _sink.WriteAsync(table, cancellationToken).ConfigureAwait(false);
+                    await Execution.HeldLane.AwaitAsync(_sink.WriteAsync(table, cancellationToken)).ConfigureAwait(false);
                     closed.AddKeyIndex(table, keyPages, _rowCount, _blockRows);
                 }
 
@@ -5415,7 +5420,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
                 foreach ((int component, byte[] region, long ones) in _rowCount > 0 ? _keyRuns ?? [] : [])
                 {
                     keyRuns.Add((component, IndexSegment.Of(_sink.Position, region, 0), ones));
-                    await _sink.WriteAsync(region, cancellationToken).ConfigureAwait(false);
+                    await Execution.HeldLane.AwaitAsync(_sink.WriteAsync(region, cancellationToken)).ConfigureAwait(false);
                 }
 
                 // The columns of more than a page of chunks, which start at the same rows, lay their directories in pages,
@@ -5535,7 +5540,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
             builder.Clear();
             ReadOnlyMemory<byte> statistics = BuildFileStatistics(builder);
             statisticsLength = statistics.Length;
-            await _sink.WriteAsync(statistics, cancellationToken).ConfigureAwait(false);
+            await Execution.HeldLane.AwaitAsync(_sink.WriteAsync(statistics, cancellationToken)).ConfigureAwait(false);
         }
 
         // The index directory, last before the footer: one postscript metadata entry, the only
@@ -5545,7 +5550,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         byte[]? directory = _indexes?.Directory(_rowCount, located: located);
         if (directory is not null)
         {
-            await _sink.WriteAsync(directory, cancellationToken).ConfigureAwait(false);
+            await Execution.HeldLane.AwaitAsync(_sink.WriteAsync(directory, cancellationToken)).ConfigureAwait(false);
         }
 
         // A file's table of contents names the directory too, now that it is written, and the entry of each index
@@ -5563,20 +5568,20 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         builder.Clear();
         ReadOnlyMemory<byte> dtype = builder.FinishMemory(DTypeFlatBuffers.Write(builder, _schema));
         int dtypeLength = dtype.Length;
-        await _sink.WriteAsync(dtype, cancellationToken).ConfigureAwait(false);
+        await Execution.HeldLane.AwaitAsync(_sink.WriteAsync(dtype, cancellationToken)).ConfigureAwait(false);
 
         long layoutOffset = _sink.Position;
         builder.Clear();
         ReadOnlyMemory<byte> layout = BuildLayout(builder);
         int layoutLength = layout.Length;
-        await _sink.WriteAsync(layout, cancellationToken).ConfigureAwait(false);
+        await Execution.HeldLane.AwaitAsync(_sink.WriteAsync(layout, cancellationToken)).ConfigureAwait(false);
 
         long footerOffset = _sink.Position;
         builder.Clear();
         ReadOnlyMemory<byte> footer = Footer(
             builder, _arrayEncodings.Ids, _layoutEncodings.Ids, Segments);
         int footerLength = footer.Length;
-        await _sink.WriteAsync(footer, cancellationToken).ConfigureAwait(false);
+        await Execution.HeldLane.AwaitAsync(_sink.WriteAsync(footer, cancellationToken)).ConfigureAwait(false);
 
         // A file that ends within what an open reads first holds its table of contents itself, when its writer is asked
         // to: the read that opens it brings the table, and the entry a dataset keeps of it need not repeat it. The schema
@@ -5604,7 +5609,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
             builder,
             _filePipe is { Durable: true } durable ? durable : null).ConfigureAwait(false);
 
-        await _sink.FinishAsync(cancellationToken).ConfigureAwait(false);
+        await Execution.HeldLane.AwaitAsync(_sink.FinishAsync(cancellationToken)).ConfigureAwait(false);
         await FlushSinkAsync(cancellationToken).ConfigureAwait(false);
 
         // What an open reads in one request: from the statistics, or the dtype when there are none,
@@ -5825,7 +5830,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         }
 
         _started = true;
-        await _sink.WriteAsync(Magic, cancellationToken).ConfigureAwait(false);
+        await Execution.HeldLane.AwaitAsync(_sink.WriteAsync(Magic, cancellationToken)).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -5837,7 +5842,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         ArrayBlobWriter.BlobLease blob, CancellationToken cancellationToken)
     {
         long aligned = await PadAsync(cancellationToken).ConfigureAwait(false);
-        await _sink.WriteAsync(blob.Memory, cancellationToken).ConfigureAwait(false);
+        await Execution.HeldLane.AwaitAsync(_sink.WriteAsync(blob.Memory, cancellationToken)).ConfigureAwait(false);
 
         // blob.Length, never the rented array's: the rental is longer than the blob.
         return AddSegment(new SegmentSpec(
@@ -5880,7 +5885,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         int padding = (int)(aligned - position);
         if (padding > 0)
         {
-            await _sink.WriteAsync(Padding.AsMemory(0, padding), cancellationToken).ConfigureAwait(false);
+            await Execution.HeldLane.AwaitAsync(_sink.WriteAsync(Padding.AsMemory(0, padding), cancellationToken)).ConfigureAwait(false);
         }
 
         return aligned;

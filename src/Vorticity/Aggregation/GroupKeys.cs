@@ -405,10 +405,31 @@ internal abstract class GroupKeys
     internal virtual void Sections(Span<byte> sections) => Parts(MergeHash.Seed, 64 - SpillRun.SectionBits, sections);
 
     /// <summary>
-    /// The hash of each group's key under <see cref="MergeHash.Seed"/>, 0 for the null group: what a key
-    /// of several columns takes its sections from, its columns' combined.
+    /// The hash of the key of each of <paramref name="groups"/> under <see cref="MergeHash.Seed"/>, 0 for the null group: what
+    /// a key of several columns takes its sections from, its columns' combined. Asked a few groups at a time, into a span of
+    /// the stack: a table lets its keys go, or goes to the scratch, when no memory is left for as many hashes as it has groups.
     /// </summary>
-    internal virtual void Hashes(Span<ulong> hashes) => throw NotSpilled();
+    internal virtual void Hashes(ReadOnlySpan<int> groups, Span<ulong> hashes) => throw NotSpilled();
+
+    /// <summary>The groups whose hashes a caller of <see cref="HashesFrom"/> has room for on its stack.</summary>
+    internal const int HashedAtOnce = 256;
+
+    /// <summary>
+    /// The hashes (<see cref="Hashes"/>) of the groups from <paramref name="first"/> on, as many as <paramref name="groups"/>
+    /// holds, their numbers left there.
+    /// </summary>
+    /// <returns>How many: 0 past the last group.</returns>
+    internal int HashesFrom(int first, Span<int> groups, Span<ulong> hashes)
+    {
+        int count = Math.Min(groups.Length, Count - first);
+        for (int i = 0; i < count; i++)
+        {
+            groups[i] = first + i;
+        }
+
+        Hashes(groups[..count], hashes);
+        return count;
+    }
 
     /// <summary>
     /// Writes the keys of <paramref name="groups"/>, in order: what <see cref="ReadKeys"/> reads back. Each group once at most:
@@ -2766,11 +2787,11 @@ internal sealed class FixedKeys<TValue> : GroupKeys
 
     internal override bool Spills => !_appending;
 
-    internal override void Hashes(Span<ulong> hashes)
+    internal override void Hashes(ReadOnlySpan<int> groups, Span<ulong> hashes)
     {
-        for (int g = 0; g < Count; g++)
+        for (int i = 0; i < groups.Length; i++)
         {
-            hashes[g] = g == _null ? 0 : EntryKeys.Hash(_keys[g], MergeHash.Seed);
+            hashes[i] = groups[i] == _null ? 0 : EntryKeys.Hash(_keys[groups[i]], MergeHash.Seed);
         }
     }
 
@@ -3600,11 +3621,11 @@ internal sealed class BytesKeys : GroupKeys
 
     internal override long GrowthFor(int more) => _table.GrowthFor(more);
 
-    internal override void Hashes(Span<ulong> hashes)
+    internal override void Hashes(ReadOnlySpan<int> groups, Span<ulong> hashes)
     {
-        for (int g = 0; g < Count; g++)
+        for (int i = 0; i < groups.Length; i++)
         {
-            hashes[g] = g == _null ? 0 : HashOf(g);
+            hashes[i] = groups[i] == _null ? 0 : HashOf(groups[i]);
         }
     }
 
@@ -3897,11 +3918,12 @@ internal sealed class BoolKeys : GroupKeys
     /// <summary>Three groups at most, held from the start.</summary>
     internal override long GrowthFor(int more) => 0;
 
-    internal override void Hashes(Span<ulong> hashes)
+    internal override void Hashes(ReadOnlySpan<int> groups, Span<ulong> hashes)
     {
-        for (int g = 0; g < Count; g++)
+        for (int i = 0; i < groups.Length; i++)
         {
-            hashes[g] = _keyOf[g] == 2 ? 0 : MergeHash.Of(_keyOf[g] + 1UL, MergeHash.Seed);
+            int key = _keyOf[groups[i]];
+            hashes[i] = key == 2 ? 0 : MergeHash.Of((ulong)key + 1UL, MergeHash.Seed);
         }
     }
 

@@ -275,7 +275,7 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>, IFilteredB
 
         // A scan given lanes decompresses each column's next pages on them while the pages before are
         // read: as many at once as its degree, shared by the columns.
-        int degree = spec.Options.DegreeOfParallelism > 0 ? spec.Options.DegreeOfParallelism : file.Session.Options.MaxDegreeOfParallelism;
+        int degree = file.Session.DegreeOf(spec.Options.DegreeOfParallelism);
         _crew = degree > 1 ? new LaneCrew(file.Session.Lanes, degree - 1) : null;
         PageLanes? lanes = _crew is { } crew ? new PageLanes(degree, crew) : null;
         _lanes = lanes;
@@ -356,7 +356,7 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>, IFilteredB
             if (_piped >= 0 && _judges)
             {
                 // The next batch the filter keeps a row of, judged and decoded ahead; the group ends when it keeps no more.
-                int kept = await _pipeline!.WaitAsync(_piped, _cancellationToken).ConfigureAwait(false);
+                int kept = await Execution.HeldLane.AwaitAsync(_pipeline!.WaitAsync(_piped, _cancellationToken)).ConfigureAwait(false);
                 if (!_pipeline.TryBatch(_piped, out BatchStep step))
                 {
                     Passed(_groupRows);
@@ -425,7 +425,7 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>, IFilteredB
             {
                 // Decoded ahead, a field at a time: the batch's arena references their nodes where they lie.
                 long asked = Stopwatch.GetTimestamp();
-                Reference(await _pipeline!.WaitAsync(_piped++, _cancellationToken).ConfigureAwait(false));
+                Reference(await Execution.HeldLane.AwaitAsync(_pipeline!.WaitAsync(_piped++, _cancellationToken)).ConfigureAwait(false));
                 Took(asked);
                 Deliver(rows);
                 return true;
@@ -742,21 +742,12 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>, IFilteredB
             return;
         }
 
-        _pipeline ??= new FieldPipeline(_fields, _context.Options, PipelineLanes(_degree), _lanes, _crew!, _account);
+        _pipeline ??= new FieldPipeline(_fields, _context.Options, _degree, _lanes, _crew!, _account);
         _pipeline.Start(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_steps), _judges ? _first : null, _owed);
         _owed = 0;
         _before = 0;
         _piped = 0;
     }
-
-    /// <summary>
-    /// The lanes a row group's fields decode on ahead of the read: the scan's degree, one for two of the
-    /// machine's threads at most. The read waits on the chains of its slowest fields, not on the sum of
-    /// their work, and where a core runs two threads a chain that shares its core runs slower:
-    /// ClickBench's first file scanned in 31 ms on 32 lanes against 27 on 16. The pages, most of the
-    /// work, still decompress on every lane of the degree.
-    /// </summary>
-    private static int PipelineLanes(int degree) => Math.Min(degree, Math.Max(1, Environment.ProcessorCount / 2));
 
     /// <summary>A context a field, with the batch's read options, taken from the pool of detached contexts.</summary>
     private ScanContext[] FieldContexts()
@@ -803,7 +794,7 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>, IFilteredB
                     _file.Counters.AddAwaited();
                 }
 
-                await page.JoinAsync().ConfigureAwait(false);
+                await Execution.HeldLane.AwaitAsync(page.JoinAsync()).ConfigureAwait(false);
             }
         }
     }
@@ -886,7 +877,7 @@ internal sealed class ParquetBatches : IAsyncEnumerator<RecordBatch>, IFilteredB
         _live = read.Live;
         Task reading = read.Reading!;
         read.Reading = null;
-        await reading.ConfigureAwait(false);
+        await Execution.HeldLane.AwaitAsync(new ValueTask(reading)).ConfigureAwait(false);
         _judges = Judges();
         _owed = 0;
         if (_first is not null)

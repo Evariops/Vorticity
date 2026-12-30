@@ -86,7 +86,7 @@ internal sealed class CoreParts : ResultParts
                     return Delivered(await _core.BuildAsync(own, Builder, cancellationToken).ConfigureAwait(false));
                 }
 
-                if (!taken && !await built.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
+                if (!taken && !await Execution.HeldLane.AwaitAsync(built.WaitToReadAsync(cancellationToken)).ConfigureAwait(false))
                 {
                     break;
                 }

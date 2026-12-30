@@ -20,7 +20,7 @@ public sealed partial class SelectedRecordsTests
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
-    /// <summary>No row selected, one, a few, most and all, of columns of every kind: the records of those rows, in order.</summary>
+    /// <summary>No row selected, one, a few, most and all, of columns of every kind: the records of those rows, in order, however many are read at a time.</summary>
     [Fact]
     public async Task TheRowsABatchSelectsAreReadInItsOrder()
     {
@@ -33,8 +33,19 @@ public sealed partial class SelectedRecordsTests
             {
                 int[] picked = [.. Enumerable.Range(0, batch.RowCount).Where(row => row % step == Math.Min(1, step - 1))];
                 Select(batch, picked);
-                int count = SelectedRecords.Fill(batch, binding, ref rows, projected: true, scratch: null);
-                Assert.Equal(picked.Select(row => Text(items[(int)batch.StartRow + row])), rows.Take(count).Select(static item => Text(item)));
+                foreach (int window in (int[])[batch.RowCount, SelectedRecords.Window, 77])
+                {
+                    List<Item> read = [];
+                    (int root, int count) = SelectedRecords.Gather(batch);
+                    for (int start = 0; start < count; start += window)
+                    {
+                        int taken = Math.Min(window, count - start);
+                        SelectedRecords.Fill(batch, root, start, taken, binding, ref rows, projected: true, scratch: null);
+                        read.AddRange(rows.AsSpan(0, taken));
+                    }
+
+                    Assert.Equal(picked.Select(row => Text(items[(int)batch.StartRow + row])), read.Select(static item => Text(item)));
+                }
             }
         });
     }
@@ -47,9 +58,10 @@ public sealed partial class SelectedRecordsTests
             Item[] rows = [];
             RecordBinding binding = RecordBinding.For<Item>(batch.Schema, null);
             Select(batch, [1, 2_000, 4_000, 8_000]);
-            SelectedRecords.Fill(batch, binding, ref rows, projected: true, scratch: null);
+            SelectedRecords.Fill(batch, SelectedRecords.Gather(batch).Root, 0, 4, binding, ref rows, projected: true, scratch: null);
             long start = GC.GetAllocatedBytesForCurrentThread();
-            int count = SelectedRecords.Fill(batch, binding, ref rows, projected: true, scratch: null);
+            (int root, int count) = SelectedRecords.Gather(batch);
+            SelectedRecords.Fill(batch, root, 0, count, binding, ref rows, projected: true, scratch: null);
             long allocated = GC.GetAllocatedBytesForCurrentThread() - start;
             Assert.Equal(4, count);
             Assert.True(allocated < 8_192, $"{allocated} bytes for four rows");

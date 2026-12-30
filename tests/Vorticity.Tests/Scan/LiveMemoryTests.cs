@@ -128,7 +128,8 @@ public sealed class LiveMemoryTests
     {
         await using VortexFile file = await VortexFile.OpenAsync(path, CancellationToken.None);
         long rows = 0;
-        await foreach (RecordBatch batch in file.ScanBuilder().ExecuteAsync()
+        // One lane: how many blocks several hold at once, and so what the pool keeps, follows how they overlap.
+        await foreach (RecordBatch batch in file.ScanBuilder().WithDegreeOfParallelism(1).ExecuteAsync()
             .WithCancellation(CancellationToken.None))
         {
             rows += batch.RowCount;

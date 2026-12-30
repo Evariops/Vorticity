@@ -133,10 +133,10 @@ public sealed partial class ResultAllocationTests
     }
 
     private static Scan<KeyCount> Query(VortexFile file) =>
-        file.Scan<Keyed>().With(new ScanOptions { BatchRows = BatchRows }).GroupBy(r => r.Key).Select(g => (g.Key, g.Count())).As<KeyCount>();
+        file.Scan<Keyed>().With(new ScanOptions { BatchRows = BatchRows, DegreeOfParallelism = 1 }).GroupBy(r => r.Key).Select(g => (g.Key, g.Count())).As<KeyCount>();
 
     private static Aggregation<long> Counts(VortexFile file) =>
-        file.Scan<Keyed>().With(new ScanOptions { BatchRows = BatchRows }).GroupBy(r => r.Key).Select(g => g.Count());
+        file.Scan<Keyed>().With(new ScanOptions { BatchRows = BatchRows, DegreeOfParallelism = 1 }).GroupBy(r => r.Key).Select(g => g.Count());
 
     private static bool Next(ValueTask<bool> move)
     {

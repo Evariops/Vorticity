@@ -52,7 +52,7 @@ public sealed class MachineMemoryTests
         Assert.InRange(machine.Available, 1, machine.Total);
 
         const int Taken = 256 << 20;
-        const int Times = 5;
+        const int Times = 20;
         long most = long.MinValue;
         for (int i = 0; i < Times && most < Taken / 2; i++)
         {

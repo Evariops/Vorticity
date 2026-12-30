@@ -28,8 +28,6 @@ namespace Vorticity.Scanning;
 /// </remarks>
 internal sealed class ScanBuilder
 {
-    private static int s_defaultDegree = 1;
-
     private readonly VortexFile _file;
     private FieldMaskBuilder? _fields;
     private VortexExpr? _filter;
@@ -41,7 +39,7 @@ internal sealed class ScanBuilder
     private bool _rowsSet;
     private int _maxBatchRows;
     private int _windowRows = FlatLayoutReader.WindowRows;
-    private int _degree = Volatile.Read(ref s_defaultDegree);
+    private int _degree = 1;
     private ScanCounters? _metrics;
     private TerminalTiers _tiers = TerminalTiers.All;
     private string? _orderPath;
@@ -614,49 +612,13 @@ internal sealed class ScanBuilder
         return this;
     }
 
-    /// <summary>
-    /// The degree every scan starts from when it does not ask for one. Defaults to <c>1</c>.
-    /// </summary>
-    /// <remarks>
-    /// <para>
-    /// Without this, a host that wants concurrency has to call
-    /// <see cref="WithDegreeOfParallelism"/> at every call site, and nothing obliges it to: one
-    /// forgotten site and that scan is sequential, one careless site and it is not. This is the
-    /// setting made once, in the place a host configures things — the server-side half of what an
-    /// engine spells <c>MAXDOP</c>, where the per-scan call is the query-side half and wins.
-    /// </para>
-    /// <para>
-    /// <b>It is a default and not a total.</b> Ten concurrent scans at a default of four may have
-    /// forty splits in flight between them; this bounds one scan, not the process. Bounding the
-    /// process would mean scans waiting on each other through a shared gate, which is a different
-    /// contract and is not offered here.
-    /// </para>
-    /// <para>
-    /// Read once, when a <see cref="ScanBuilder"/> is constructed, so changing it never disturbs a
-    /// builder already made or an enumeration already running. Setting it from one thread while
-    /// another builds a scan is safe and leaves that scan with either value.
-    /// </para>
-    /// </remarks>
-    /// <exception cref="ArgumentOutOfRangeException">The value is not positive.</exception>
-    public static int DefaultDegreeOfParallelism
-    {
-        get => Volatile.Read(ref s_defaultDegree);
-        set
-        {
-            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(value);
-            Volatile.Write(ref s_defaultDegree, value);
-        }
-    }
-
-    /// <summary>Opts in to decoding independent splits concurrently.</summary>
+    /// <summary>How many splits decode at once, which the source of the scan reads from its options or its session; 1 for a builder never told.</summary>
     /// <param name="degree">How many splits may decode at once. Must be positive.</param>
     /// <returns>This builder.</returns>
     /// <remarks>
     /// <para>
-    /// Overrides <see cref="DefaultDegreeOfParallelism"/>, which is <c>1</c> unless the host has
-    /// set it: a library must not appropriate the host's thread pool. Each concurrent split gets
-    /// its <b>own</b> <see cref="Vorticity.Arrays.ScanContext"/> with its own arenas; nothing is
-    /// shared. Batches are still delivered in row order.
+    /// Each concurrent split gets its <b>own</b> <see cref="Vorticity.Arrays.ScanContext"/> with its
+    /// own arenas; nothing is shared. Batches are still delivered in row order.
     /// </para>
     /// <para>
     /// I/O concurrency is separate and always on: one <c>ReadManyAsync</c> per batch issues

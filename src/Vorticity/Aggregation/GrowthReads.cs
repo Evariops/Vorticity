@@ -159,7 +159,7 @@ internal static class GrowthReads
         // The ranges side by side, a stretch of them a lane, each lane with a table of keys of its own: a key's first point
         // in a range names its group whatever the other ranges hold. A lane reads its ranges in order: a key's first point is
         // told by the row it lies at.
-        int degree = spec.Options.DegreeOfParallelism > 0 ? spec.Options.DegreeOfParallelism : source.Session.Options.MaxDegreeOfParallelism;
+        int degree = source.Session.DegreeOf(spec.Options.DegreeOfParallelism);
         ScanSpec pass = AggregationEngine.PassSpec(spec, columns, plan, source.Schema) with { Answering = null };
         using Rereading rereading = await Rereading.BeginAsync(memory, Math.Clamp(degree, 1, ranges.Count), pass, beside: 0, cancellationToken).ConfigureAwait(false);
         Reading reading = new Reading(
@@ -207,7 +207,8 @@ internal static class GrowthReads
             }
 
             tasks[0] = ReadLeftAsync(read, entered.Length, cancellationToken);
-            await Task.WhenAll(tasks).ConfigureAwait(false);
+            await tasks[0].ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await Execution.HeldLane.AwaitAsync(new ValueTask(Task.WhenAll(tasks))).ConfigureAwait(false);
             await read[0].Points.SettleAsync(Array.ConvertAll(read, static lane => lane.Points), crossed, cancellationToken).ConfigureAwait(false);
         }
         finally

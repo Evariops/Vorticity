@@ -310,7 +310,7 @@ internal sealed class LevelZeroMemo : IAsyncDisposable
                 return;
             }
 
-            await Task.WhenAll(making).ConfigureAwait(false);
+            await Execution.HeldLane.AwaitAsync(new ValueTask(Task.WhenAll(making))).ConfigureAwait(false);
         }
     }
 

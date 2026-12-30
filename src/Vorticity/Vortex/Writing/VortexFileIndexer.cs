@@ -213,7 +213,12 @@ public static class VortexFileIndexer
         }
     }
 
-    private static async ValueTask<IReadOnlyList<IndexWriteReport>> AppendCoreAsync(
+    private static ValueTask<IReadOnlyList<IndexWriteReport>> AppendCoreAsync(
+        string path, WritePolicy policy, VortexWriteOptions? options, IndexPolicy? declared, VortexSession session,
+        CancellationToken cancellationToken) =>
+        Execution.HeldLane.StepAsync(session.Lanes, () => AppendOnLaneAsync(path, policy, options, declared, session, cancellationToken), cancellationToken);
+
+    private static async ValueTask<IReadOnlyList<IndexWriteReport>> AppendOnLaneAsync(
         string path, WritePolicy policy, VortexWriteOptions? options, IndexPolicy? declared, VortexSession session,
         CancellationToken cancellationToken)
     {
@@ -396,7 +401,15 @@ public static class VortexFileIndexer
     }
 
     /// <summary>The fragment, in memory: sealed under the file's session's keys when <paramref name="seal"/> says so.</summary>
-    private static async ValueTask<IndexFragment> FragmentCoreAsync(
+    private static ValueTask<IndexFragment> FragmentCoreAsync(
+        VortexFile file, WritePolicy policy, RowRange rows, string? storeToken, UInt128? contentHash,
+        VortexWriteOptions? options, IndexPolicy? declared, bool seal, CancellationToken cancellationToken) =>
+        Execution.HeldLane.StepAsync(
+            file.Session.Lanes,
+            () => FragmentOnLaneAsync(file, policy, rows, storeToken, contentHash, options, declared, seal, cancellationToken),
+            cancellationToken);
+
+    private static async ValueTask<IndexFragment> FragmentOnLaneAsync(
         VortexFile file, WritePolicy policy, RowRange rows, string? storeToken, UInt128? contentHash,
         VortexWriteOptions? options, IndexPolicy? declared, bool seal, CancellationToken cancellationToken)
     {

@@ -51,7 +51,7 @@ public sealed partial class VortexFileWriter
         SemaphoreSlim slots;
         lock (_partsGate)
         {
-            slots = _partSlots ??= new SemaphoreSlim(Math.Max(2, 2 * Session.Options.MaxDegreeOfParallelism));
+            slots = _partSlots ??= new SemaphoreSlim(Math.Max(2, 2 * Session.Degree));
             _partTurn ??= new SemaphoreSlim(1, 1);
         }
 
@@ -62,7 +62,7 @@ public sealed partial class VortexFileWriter
             await TakePartAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        await slots.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await Execution.HeldLane.AwaitAsync(new ValueTask(slots.WaitAsync(cancellationToken))).ConfigureAwait(false);
         StructStore root;
         try
         {
@@ -92,11 +92,18 @@ public sealed partial class VortexFileWriter
     /// <param name="records">The records, read before this returns.</param>
     /// <param name="cancellationToken">Cancels the writes.</param>
     /// <returns>A task that completes when every record is taken.</returns>
-    public async ValueTask WriteRecordsAsync<TRecord>(ReadOnlyMemory<TRecord> records, CancellationToken cancellationToken = default)
+    public ValueTask WriteRecordsAsync<TRecord>(ReadOnlyMemory<TRecord> records, CancellationToken cancellationToken = default)
         where TRecord : IVortexRecord<TRecord>
     {
         ThrowIfDone();
-        int degree = Math.Clamp(_lanes, 1, Math.Max(1, Session.Options.MaxDegreeOfParallelism));
+        return Calls.RunAsync(
+            static call => call.Writer.WriteInPartsAsync(call.Records, call.Cancellation), (Writer: this, Records: records, Cancellation: cancellationToken), cancellationToken);
+    }
+
+    private async ValueTask WriteInPartsAsync<TRecord>(ReadOnlyMemory<TRecord> records, CancellationToken cancellationToken)
+        where TRecord : IVortexRecord<TRecord>
+    {
+        int degree = Math.Clamp(_lanes, 1, Session.Degree);
         int block = _blockRows > 0 ? _blockRows : VortexWriteOptions.Default.BlockRows;
 
         // Whole blocks a part, and two parts a lane at most, the parts a writer holds open at once: a share rounded down left
@@ -152,10 +159,12 @@ public sealed partial class VortexFileWriter
     internal async ValueTask TakePartAsync(CancellationToken cancellationToken)
     {
         SemaphoreSlim turn = _partTurn!;
-        await turn.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await Execution.HeldLane.AwaitAsync(new ValueTask(turn.WaitAsync(cancellationToken))).ConfigureAwait(false);
         try
         {
-            await TakeHeadsAsync(cancellationToken).ConfigureAwait(false);
+            // The turn first and the writer's lane after, which one flow has at a time.
+            await Calls.RunAsync(static call => call.Writer.TakeHeadsAsync(call.Cancellation), (Writer: this, Cancellation: cancellationToken), cancellationToken)
+                .ConfigureAwait(false);
         }
         finally
         {

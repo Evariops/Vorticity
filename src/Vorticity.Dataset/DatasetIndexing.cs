@@ -164,7 +164,7 @@ internal static class DatasetIndexing
             // The fragments of the walk's next objects are built side by side, a lane of the session's each, and taken in the
             // walk's order: an object at a time, each waited on its open, its directory and its columns with one core at work.
             Ahead<PositionedObject, IndexFragment?> building = new(
-                Math.Max(1, dataset.Session.Options.MaxDegreeOfParallelism), "dataset.index", cancellationToken);
+                dataset.Session.Degree, "dataset.index", cancellationToken);
             await using (building.ConfigureAwait(false))
             {
                 long rowsAhead = 0;

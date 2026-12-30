@@ -542,7 +542,7 @@ internal sealed class MergedParts : ResultParts
                 return _handed.Result;
             }
 
-            if (!await built.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
+            if (!await Execution.HeldLane.AwaitAsync(built.WaitToReadAsync(cancellationToken)).ConfigureAwait(false))
             {
                 break;
             }
@@ -607,7 +607,8 @@ internal sealed class MergedParts : ResultParts
             Built built = await BuildAsync(part, cancellationToken).ConfigureAwait(false);
             try
             {
-                await writer.WriteAsync(built, cancellationToken).ConfigureAwait(false);
+                // The reader makes room, which takes a lane to do it.
+                await Execution.HeldLane.AwaitAsync(writer.WriteAsync(built, cancellationToken)).ConfigureAwait(false);
             }
             catch
             {
@@ -618,6 +619,7 @@ internal sealed class MergedParts : ResultParts
 
             // The pool's queue: the reader's continuation behind the workers' own gets its turn.
             await Execution.Lanes.YieldBehind();
+            await Execution.HeldLane.GiveWayAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 

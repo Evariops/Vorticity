@@ -1073,7 +1073,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
             // source is not called at all. Issued here rather than by the caller so that it is
             // awaited where it is created: a ValueTask handed across a method boundary to be
             // awaited later is one an exception path can drop unawaited.
-            await ReadAsync(lane.Context.Segments, read).ConfigureAwait(false);
+            await Execution.HeldLane.AwaitAsync(ReadAsync(lane.Context.Segments, read)).ConfigureAwait(false);
             if (read)
             {
                 _segments.Publish(lane.Context.Segments, lane.Sequence);
@@ -1124,7 +1124,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         }
 
         (Lane lane, ValueTask read) = ahead.TakeOldest();
-        await read.ConfigureAwait(false);
+        await Execution.HeldLane.AwaitAsync(read).ConfigureAwait(false);
         ahead.Settle();
 
         _currentLane = lane;
@@ -3066,7 +3066,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         int root;
         try
         {
-            root = held ? HeldRoot : parked ? ReadRootOnly : await lane.Completion.ConfigureAwait(false);
+            root = held ? HeldRoot : parked ? ReadRootOnly : await Execution.HeldLane.AwaitAsync(lane.Completion).ConfigureAwait(false);
 
             // A batch decoded ahead that the consumer's job had given back, short of room, is decoded again here.
             if (lane.Dropped)
@@ -3204,7 +3204,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
                 if (busy is { } met)
                 {
                     // The chunk another lane of the scan decodes: its table says once it is published, or given up.
-                    await _retained.WhenFreeAsync(met).ConfigureAwait(false);
+                    await Execution.HeldLane.AwaitAsync(new ValueTask(_retained.WhenFreeAsync(met))).ConfigureAwait(false);
                     busy = null;
                 }
 

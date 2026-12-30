@@ -72,7 +72,7 @@ public sealed partial class DatasetQuestionReadAheadTests
         {
             long before = store.DataReads;
             int taken = 0;
-            await foreach (RecordBatch batch in dataset.ScanBuilder().ExecuteAsync(Ct))
+            await foreach (RecordBatch batch in dataset.ScanBuilder().WithOptions(new ScanOptions { DegreeOfParallelism = 1 }, keepEncodings: false).ExecuteAsync(Ct))
             {
                 if (++taken == 3)
                 {

@@ -1,6 +1,6 @@
 # Threads
 
-Configure a session, share what is safe to share, and turn on parallelism where it pays.
+Configure a session, share what is safe to share, and say how many cores its work may take.
 
 ```csharp
 await using VortexSession session = VortexSession.Create(o =>
@@ -36,7 +36,7 @@ A `VortexSession` holds what would otherwise be process-wide state, so a host de
 |---|---|---|
 | `SegmentCache` | the process's, `SegmentCache.Shared`, with no budget of its own: what the work leaves, given back above a floor when the work needs the room or no scan read it of late; none for a session with a `Keyring` | segments kept across scans, one budget for every file of the sessions that share it whose reads do I/O. A cache of 0 bytes keeps none |
 | `MaxConcurrentReads` | 128 | reads in flight across every scan of every file of the session whose reads do I/O |
-| `MaxDegreeOfParallelism` | 1 | how many chunks a scan decodes and aggregates at once, and how many threads a writer uses |
+| `MaxDegreeOfParallelism` | 0, the cores the process has: the machine's, or its container's. The sessions left at 0 share them | the cores the session's work computes on, all of it together: how many chunks a scan decodes and aggregates at once, how many threads a writer uses, and what they share when they run side by side |
 | `IndexCacheBytes` | 64 MiB | decoded index runs kept per open file, in blocks of the pool given back when the file is disposed |
 | `MappedFileCacheCount` | 64 | files opened from a path that stay mapped after they are closed, so the next open reuses the mapping |
 | `MapFiles` | true | whether a file opened from a path is mapped by its first scan. When false, it is read positionally, and a file truncated during a scan fails the read instead of the process. A 32-bit process always reads positionally |
@@ -48,9 +48,10 @@ A `VortexSession` holds what would otherwise be process-wide state, so a host de
 
 The options are set inside `Create` and frozen when it returns. Setting one afterwards throws
 `InvalidOperationException: The session is created; its options are frozen. Set them inside
-VortexSession.Create.` `VortexFile.OpenAsync(path)` uses `VortexSession.Default`, which is
-immutable: the shared pool, no cache, 128 reads in flight, no parallelism, and 64 closed files kept
-mapped.
+VortexSession.Create.` The number of cores alone may change later, on the session itself
+([below](#parallelism)). `VortexFile.OpenAsync(path)` uses `VortexSession.Default`, which is
+immutable: the shared pool, no cache, 128 reads in flight, the cores the process has, and 64 closed
+files kept mapped.
 
 Up to version 0.13, `MemoryPool` took an `AlignedMemoryPool` or any `MemoryPool<byte>` for the session's buffers, and `AlignedMemoryPool` was public. Both are gone: every block the library rents comes from its one pool, which the memory limit governs ([The memory limit](#the-memory-limit)). A store, a sink or a transport written against the public surface rents its buffers from `VortexBytePool.Instance`, an `ArrayPool<byte>` over the same pool, kept and let go as the library's blocks are.
 
@@ -167,14 +168,36 @@ one for another sink.` A scan is cheap to build, so build one per question.
 
 ## Parallelism
 
-Parallelism is off by default, because a library should not take a host's cores without being asked.
-The host asks once, with `MaxDegreeOfParallelism` on its session, and a single scan can say otherwise:
+A session computes on every core the process has, unless you give it a number: `MaxDegreeOfParallelism`,
+once, on the session. Give it one when the host has other work for its cores, or to keep a background
+job off some of them. The cores are the machine's, a container's limit rounded up to a whole core, or
+the ones the process is bound to: what `Environment.ProcessorCount` says.
+
+The sessions given no number share the same cores, so that two of them take the machine once and not
+twice. A session given a number has as many of its own: one at 4 beside one at 8 may compute on twelve.
+
+The number may change while the session works, to leave the host its cores by day and take them back by
+night:
+
+```csharp
+session.MaxDegreeOfParallelism = 8;   // 0 is the cores the process has
+```
+
+The questions, the writers and the jobs that run follow it. More cores go at once to what waits for one.
+Fewer, and what computes on those past the number stops between two batches and waits its turn. A
+question divides its work by the number there is as it starts: one that runs alone takes the cores added
+at its next execution. `VortexSession.Default` refuses a number, since the whole process shares it.
+
+A single scan can ask for its own degree:
 
 ```csharp
 ScanOptions four = new ScanOptions { DegreeOfParallelism = 4 };   // 0, the default, is the session's
 ```
 
-The session's degree is the number of cores its work takes beside its callers' own threads, all of it together: the writers' helpers and the parts of `WriteRecordsAsync`, the scans' decodes ahead of their loops, a count's lanes, a dataset's objects answered side by side, an aggregation's lanes and its merge, a Parquet file's pages and columns, and the compaction jobs. Every one of them past the first, which runs on your thread, starts only on a lane of the session's that is free, and holds it until it ends: a group by and a job run together never take more cores than the degree beside your thread. Your thread is one of a scan's degree: a scan at 4 decodes on three pool threads at most beside your loop. A compaction job has no caller, and holds one of the session's lanes for its own flow, its reads' decodes and its writer's helpers taking the others; its flow gives that lane back while an object it writes waits for the store, and takes it again after: at a degree of 8, a maintainer's jobs compute on eight threads at most, however many run at once. What waits on the store or the disk and computes little, the objects a question opens ahead of its readers, a count's and an aggregation's included, a top's reads of its best granules, the reads of a local file, the writes of the synopsis cache, goes beside the degree, since a lane held while a request is out does nothing the degree is for. The runtime's own work comes on top: the garbage collector, and the thread pool's idle spin (below). Whatever holds a lane takes another only when one is free, or does the work itself, so that a session never waits on its own degree; a question's work that must run whatever the lanes, an object of a dataset answered beside the others, waits for a lane holding none, as a job does before it starts.
+At a degree of 1, a scan stays on the thread that enumerates it. That suits a host that runs as many
+questions as it has cores, whose threads are busy already ([below](#many-questions-at-once)).
+
+The session's degree is the number of cores its work takes, all of it together: the questions your code awaits, the writers' helpers and the parts of `WriteRecordsAsync`, the scans' decodes ahead of their loops, a count's lanes, a dataset's objects answered side by side, an aggregation's lanes and its merge, a Parquet file's pages and columns, and the compaction jobs. Each runs on a lane of the session's, of which there are as many as the degree: fifty questions asked at once of a session at 4 compute on four cores, the others waiting their turn without a thread. A step of a question you await, the next batch or the answer, takes a lane as it starts and gives it back as it ends, so that your loop holds none while it reads a batch; it gives it back as well whenever it waits, for the store or for memory. A question that has computed for 10 ms lets those that wait go first. A scan at 4 decodes on three lanes at most beside the one of your loop's step. A call on a writer takes a lane where it hands your rows on, and none where it only leaves them in the builder; the copy of your records into its columns, before the call returns, is your thread's, and not counted. A compaction job has no caller, and holds one of the session's lanes for its own flow, its reads' decodes and its writer's helpers taking the others; its flow gives that lane back while an object it writes waits for the store, and takes it again after: at a degree of 8, a maintainer's jobs compute on eight threads at most, however many run at once. What waits on the store or the disk and computes little, the objects a question opens ahead of its readers, a count's and an aggregation's included, a top's reads of its best granules, the reads of a local file, the writes of the synopsis cache, goes beside the degree, since a lane held while a request is out does nothing the degree is for. The runtime's own work comes on top: the garbage collector, and the thread pool's idle spin (below). Whatever holds a lane takes another only when one is free, or does the work itself, so that a session never waits on its own degree; a question's work that must run whatever the lanes, an object of a dataset answered beside the others, waits for a lane holding none, as a job does before it starts.
 
 The library creates no thread, and queues no work of its own on the pool by hand. Each helper is an async method that whatever started it awaits: it goes to the pool through a forced yield and takes its lane as it starts, so that a helper the pool runs late holds none meanwhile. A writer's pieces and a Parquet scan's pages and fields, which come ready block after block, run on their owner's crew: as many loops as its degree less your thread, parked between two pieces holding neither a thread nor a lane, and stopped as the writer or the scan is disposed. Helpers and loops run under the execution context their owner had, so an `AsyncLocal` your code set, and the activity current when the work started, are theirs too.
 

@@ -4,6 +4,8 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Aggregating;
+using Vorticity.Arrays;
+using Vorticity.Buffers;
 using Vorticity.Parquet;
 using Vorticity.Writing;
 using Xunit;
@@ -53,6 +55,22 @@ public sealed partial class WriterWallTests
             few.PeakBytes <= most && many.PeakBytes <= most,
             $"{writers} at {degree}: {few.PeakBytes >> 10} KiB held at the peak of {Few} rows, {many.PeakBytes >> 10} of {Many}, under {most >> 10}");
         Assert.Equal(0, many.ReservedBytes);
+    }
+
+    /// <summary>
+    /// A writer that gives a transit context back holds none of its blocks: they stayed in it, counted for that writer until
+    /// another had taken the context, which filled them with rows no one counted.
+    /// </summary>
+    [Fact]
+    public void AContextGivenBackHoldsNoBlock()
+    {
+        QueryMemoryBudget budget = new QueryMemoryBudget(8L << 20);
+        using WorkAccount work = new WorkAccount(budget, "a writer");
+        ScanContext context = TransitContexts.Rent(work);
+        _ = context.Canonical.Allocate(1 << 20, 64);
+        Assert.True(work.Held >= 1 << 20, $"{work.Held} bytes counted");
+        TransitContexts.Return(context);
+        Assert.Equal(0, work.Held);
     }
 
     /// <summary>What another holds of the budget, and never gives back, neither fails a writer nor has it wait for good.</summary>

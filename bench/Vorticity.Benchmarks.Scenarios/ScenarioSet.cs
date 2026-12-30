@@ -126,7 +126,7 @@ public static class ScenarioSet
     public static async Task<long> ScanParts(string path)
     {
         await using VortexFile file = await OpenAsync(path);
-        int degree = Math.Max(1, ScanBuilder.DefaultDegreeOfParallelism);
+        int degree = Threads;
         IReadOnlyList<Scan> parts = await file.Scan([]).SplitAsync(4 * degree, CancellationToken.None);
         long rows = 0;
         await Parallel.ForEachAsync(parts, new ParallelOptions { MaxDegreeOfParallelism = degree }, async (part, ct) =>
@@ -142,11 +142,14 @@ public static class ScenarioSet
         return rows;
     }
 
+    /// <summary>The lanes every scan and every writer of the scenarios has: one, unless <see cref="TakeThreads"/> took more.</summary>
+    public static int Threads { get; private set; } = 1;
+
     /// <summary>
     /// Takes <c>--threads &lt;n&gt;</c> or <c>--threads all</c> out of <paramref name="args"/> and
     /// gives every scan that many lanes, one per processor for <c>all</c>: the reader's counterpart
     /// of the reference's multi-threaded runtime, and the write-back's writer as many threads.
-    /// Absent, both keep the library's default of one.
+    /// Absent, both have one.
     /// </summary>
     /// <param name="args">The arguments, the option anywhere among them.</param>
     /// <returns>The arguments without the option, and the lanes every scan now has.</returns>
@@ -156,7 +159,7 @@ public static class ScenarioSet
         int at = Array.IndexOf(args, "--threads");
         if (at < 0)
         {
-            return (args, ScanBuilder.DefaultDegreeOfParallelism);
+            return (args, Threads);
         }
 
         string? value = at + 1 < args.Length ? args[at + 1] : null;
@@ -165,7 +168,7 @@ public static class ScenarioSet
             : int.TryParse(value, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int count) && count > 0
                 ? count
                 : throw new ArgumentException($"--threads: '{value}' is neither a positive count nor 'all'.", nameof(args));
-        ScanBuilder.DefaultDegreeOfParallelism = threads;
+        Threads = threads;
         return ([.. args[..at], .. args[(at + 2)..]], threads);
     }
 
@@ -218,7 +221,7 @@ public static class ScenarioSet
             long start = appender.RowCount;
             await using VortexFile source = await OpenAsync(path);
             long written = 0;
-            await foreach (RecordBatch batch in source.ScanBuilder()
+            await foreach (RecordBatch batch in source.ScanBuilder().WithDegreeOfParallelism(Threads)
                 .Rows(new RowRange(0, rows)).ExecuteAsync().WithCancellation(CancellationToken.None))
             {
                 using (batch)
@@ -260,7 +263,7 @@ public static class ScenarioSet
 
         await using VortexFile file = await VortexFile.OpenAsync(
             new Vorticity.IO.MemorySegmentSource(prepared.Bytes), new VortexOpenOptions(), CancellationToken.None);
-        ScanExplanation plan = await file.ScanBuilder()
+        ScanExplanation plan = await file.ScanBuilder().WithDegreeOfParallelism(Threads)
             .Where(Expr.In(Expr.Field(prepared.Column), prepared.Probes))
             .ExplainAsync(analyze: true, CancellationToken.None);
         return plan.LiveBlocks;
@@ -337,7 +340,7 @@ public static class ScenarioSet
         };
         await using (VortexFileWriter writer = VortexFileWriter.Create(new StreamSegmentSink(written), source.DType, options))
         {
-            await foreach (RecordBatch batch in source.ScanBuilder().ExecuteAsync().WithCancellation(CancellationToken.None))
+            await foreach (RecordBatch batch in source.ScanBuilder().WithDegreeOfParallelism(Threads).ExecuteAsync().WithCancellation(CancellationToken.None))
             {
                 await writer.WriteAsync(batch, CancellationToken.None);
             }
@@ -368,7 +371,7 @@ public static class ScenarioSet
     {
         await using VortexFile file = await OpenAsync(path);
         long rows = 0;
-        await foreach (RecordBatch batch in file.ScanBuilder().ExecuteAsync()
+        await foreach (RecordBatch batch in file.ScanBuilder().WithDegreeOfParallelism(Threads).ExecuteAsync()
             .WithCancellation(CancellationToken.None))
         {
             rows += Consume.Batch(batch);
@@ -404,7 +407,7 @@ public static class ScenarioSet
     {
         await using VortexFile file = await OpenAsync(path);
         long rows = 0;
-        await foreach (RecordBatch batch in file.ScanBuilder().Project(Field).ExecuteAsync()
+        await foreach (RecordBatch batch in file.ScanBuilder().WithDegreeOfParallelism(Threads).Project(Field).ExecuteAsync()
             .WithCancellation(CancellationToken.None))
         {
             rows += Consume.Batch(batch);
@@ -420,7 +423,7 @@ public static class ScenarioSet
     {
         await using VortexFile file = await OpenAsync(path);
         long rows = 0;
-        await foreach (RecordBatch batch in file.ScanBuilder().Project(field).ExecuteAsync()
+        await foreach (RecordBatch batch in file.ScanBuilder().WithDegreeOfParallelism(Threads).Project(field).ExecuteAsync()
             .WithCancellation(CancellationToken.None))
         {
             rows += Consume.Batch(batch);
@@ -463,7 +466,7 @@ public static class ScenarioSet
         }
 
         long rows = 0;
-        await foreach (RecordBatch batch in file.ScanBuilder()
+        await foreach (RecordBatch batch in file.ScanBuilder().WithDegreeOfParallelism(Threads)
             .Take(indices.AsSpan(0, wanted).ToArray()).ExecuteAsync()
             .WithCancellation(CancellationToken.None))
         {
@@ -485,7 +488,7 @@ public static class ScenarioSet
 
         await using VortexFile file = await OpenAsync(path);
         long rows = 0;
-        await foreach (RecordBatch batch in file.ScanBuilder().Where(band).ExecuteAsync()
+        await foreach (RecordBatch batch in file.ScanBuilder().WithDegreeOfParallelism(Threads).Where(band).ExecuteAsync()
             .WithCancellation(CancellationToken.None))
         {
             rows += Consume.Batch(batch);
@@ -531,7 +534,7 @@ public static class ScenarioSet
         await using VortexFile file = await VortexFile.OpenAsync(
             new Vorticity.IO.MemorySegmentSource(bytes), new VortexOpenOptions(), CancellationToken.None);
         long rows = 0;
-        await foreach (RecordBatch batch in file.ScanBuilder().Where(Expr.In(Expr.Field(PrunedField), PrunedNeedles))
+        await foreach (RecordBatch batch in file.ScanBuilder().WithDegreeOfParallelism(Threads).Where(Expr.In(Expr.Field(PrunedField), PrunedNeedles))
             .WithPruning(true).ExecuteAsync()
             .WithCancellation(CancellationToken.None))
         {
@@ -689,10 +692,10 @@ public static class ScenarioSet
         await using VortexFileWriter writer = VortexFileWriter.Create(
             sink,
             source.DType,
-            (options ?? new VortexWriteOptions()) with { DegreeOfParallelism = ScanBuilder.DefaultDegreeOfParallelism });
+            (options ?? new VortexWriteOptions()) with { DegreeOfParallelism = Threads });
 
         long rows = 0;
-        await foreach (RecordBatch batch in source.ScanBuilder().ExecuteAsync()
+        await foreach (RecordBatch batch in source.ScanBuilder().WithDegreeOfParallelism(Threads).ExecuteAsync()
             .WithCancellation(CancellationToken.None))
         {
             // The writer is the reader of every value here, as the reference's is.

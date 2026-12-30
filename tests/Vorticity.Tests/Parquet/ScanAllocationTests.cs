@@ -86,12 +86,12 @@ public sealed class ScanAllocationTests : IDisposable
             string.Create(CultureInfo.InvariantCulture, $"48 batches more moved a scan's allocations by {drift} bytes ({manyBytes[0]} against {fewBytes[0]})"));
     }
 
-    /// <summary>What a full scan of <paramref name="file"/> allocates, on every thread.</summary>
+    /// <summary>What a full scan of <paramref name="file"/> at one lane allocates, on every thread.</summary>
     private static async Task<long> MeasureAsync(ParquetFile file, long rows)
     {
         long seen = 0;
         long before = GC.GetTotalAllocatedBytes(precise: true);
-        await foreach (BatchView batch in file.Scan().WithCancellation(Ct))
+        await foreach (BatchView batch in file.Scan().With(new ScanOptions { DegreeOfParallelism = 1 }).WithCancellation(Ct))
         {
             seen += batch.RowCount;
         }

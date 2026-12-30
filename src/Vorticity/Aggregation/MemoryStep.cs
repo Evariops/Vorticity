@@ -1,6 +1,7 @@
 using System;
 using System.Threading;
 using System.Threading.Tasks;
+using Vorticity.Execution;
 
 namespace Vorticity.Aggregating;
 
@@ -18,6 +19,10 @@ namespace Vorticity.Aggregating;
 internal sealed class MemoryStep : IDisposable
 {
     private readonly QueryMemory _memory;
+
+    // The lane of the flow that drives the piece, given back while it waits: held then, it kept from computing the very work
+    // the piece waited for.
+    private readonly HeldLane? _lane = HeldLane.Current;
 
     // Reserved in the question's memory, and drawn by no block yet.
     private long _ahead;
@@ -259,6 +264,9 @@ internal sealed class MemoryStep : IDisposable
         Resume();
     }
 
+    /// <summary><paramref name="bytes"/> of what the piece holds ahead are another account's of its question from now on, which gives them back.</summary>
+    internal void HandOver(long bytes) => _ahead -= bytes;
+
     /// <summary>What the piece holds ahead stays the question's when it ends: a lane's working memory, which the pass gives back.</summary>
     internal void Keep() => _ahead = 0;
 
@@ -268,6 +276,7 @@ internal sealed class MemoryStep : IDisposable
         if (Interlocked.Exchange(ref _waiting, 1) == 0)
         {
             _memory.StepWaits(1);
+            _lane?.Leave();
         }
     }
 
@@ -277,6 +286,7 @@ internal sealed class MemoryStep : IDisposable
         if (Interlocked.Exchange(ref _waiting, 0) == 1)
         {
             _memory.StepWaits(-1);
+            _lane?.Retake();
         }
     }
 
@@ -305,6 +315,22 @@ internal sealed class MemoryStep : IDisposable
         internal Waiting(MemoryStep step) => _step = step;
 
         public void Dispose() => _step?.Resume();
+    }
+
+    /// <summary>Whether the flow that drives the piece is to give its lane to others now (<see cref="HeldLane.MustStandAside"/>).</summary>
+    internal bool MustStandAside => _lane is { MustStandAside: true };
+
+    /// <summary>
+    /// Where <see cref="MustStandAside"/>, and the piece holds nothing another waits for, between two batches: its flow's lane
+    /// given to the works that wait for one, and the piece out of the work that goes on until it has one again.
+    /// </summary>
+    internal async ValueTask StandAsideAsync(CancellationToken cancellationToken)
+    {
+        Task aside = _lane!.StandAsideAsync(cancellationToken).AsTask();
+        using (Behind(aside))
+        {
+            await aside.ConfigureAwait(false);
+        }
     }
 
     /// <summary>What the piece holds ahead, which its blocks did not draw, given back, and the room it went on by left to others.</summary>

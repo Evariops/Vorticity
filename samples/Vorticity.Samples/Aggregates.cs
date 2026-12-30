@@ -10,7 +10,8 @@ internal static class Aggregates
     internal static async Task RunAsync()
     {
         string path = await Demo.ReadingsAsync();
-        await using VortexFile file = await VortexFile.OpenAsync(path);
+        await using VortexSession alone = VortexSession.Create(options => options.MaxDegreeOfParallelism = 1);
+        await using VortexFile file = await alone.OpenAsync(path);
 
         await BestOfThreeAsync("AggregateAsync, four answers", async () =>
         {
@@ -148,9 +149,8 @@ internal static class Aggregates
 
         await BestOfThreeAsync("GroupBy(City, Day), degree 1", () => CompositeAsync(file));
 
-        await using VortexSession parallel = VortexSession.Create(options => options.MaxDegreeOfParallelism = Environment.ProcessorCount);
-        await using VortexFile shared = await parallel.OpenAsync(path);
-        int degree = parallel.Options.MaxDegreeOfParallelism;
+        await using VortexFile shared = await VortexFile.OpenAsync(path);
+        int degree = Environment.ProcessorCount;
         await BestOfThreeAsync($"GroupBy(City, Day), degree {degree}", () => CompositeAsync(shared));
         await BestOfThreeAsync($"Welford(Celsius), degree {degree}", async () =>
         {

@@ -37,8 +37,9 @@ public sealed partial class ShortTextKeysTests
 
         ulong[] wordHashes = new ulong[words.Count];
         ulong[] byteHashes = new ulong[bytes.Count];
-        words.Hashes(wordHashes);
-        bytes.Hashes(byteHashes);
+        int[] groups = [.. Enumerable.Range(0, words.Count)];
+        words.Hashes(groups, wordHashes);
+        bytes.Hashes(groups, byteHashes);
         Assert.Equal(byteHashes, wordHashes);
 
         byte[] wordParts = new byte[words.Count];

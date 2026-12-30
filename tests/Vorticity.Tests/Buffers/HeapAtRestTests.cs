@@ -44,7 +44,9 @@ public sealed class HeapAtRestTests
             return;
         }
 
-        // A process where more lives than the test leaves behind is asked for none, whoever holds it.
+        // A process where more lives than the test leaves behind is asked for none, whoever holds it. The pool gives back first
+        // what the tests before left it, which it keeps past a collection or two.
+        _ = HeldMemory.GiveBack(long.MaxValue);
         long others = GC.GetTotalMemory(forceFullCollection: true);
         Assert.True(others <= 256 * Mebibyte, $"{others} bytes live before the test, which the tests before hold");
         Work();

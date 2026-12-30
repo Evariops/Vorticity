@@ -633,19 +633,19 @@ internal sealed class ShortTextKeys : GroupKeys
 
     internal override bool Spills => true;
 
-    internal override void Hashes(Span<ulong> hashes)
+    internal override void Hashes(ReadOnlySpan<int> groups, Span<ulong> hashes)
     {
         if (_bytes is { } bytes)
         {
-            bytes.Hashes(hashes);
+            bytes.Hashes(groups, hashes);
             return;
         }
 
         Span<byte> buffer = stackalloc byte[16];
         int nullGroup = NullNumber;
-        for (int g = 0; g < Count; g++)
+        for (int i = 0; i < groups.Length; i++)
         {
-            hashes[g] = g == nullGroup ? 0 : MergeHash.Of(KeyOf(g, buffer), MergeHash.Seed);
+            hashes[i] = groups[i] == nullGroup ? 0 : MergeHash.Of(KeyOf(groups[i], buffer), MergeHash.Seed);
         }
     }
 

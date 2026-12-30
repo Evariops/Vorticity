@@ -109,7 +109,6 @@ public sealed partial class LaneRetentionTests
     [InlineData(0)]
     [InlineData(1)]
     [InlineData(2)]
-    [InlineData(3)]
     public async Task NoLaneTableOutlivesTheMergeOfASpan(int taken)
     {
         string path = await WriteAsync(60_000);

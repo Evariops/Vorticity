@@ -458,20 +458,20 @@ public sealed partial class DatasetPlanAlternativesTests
 
     /// <summary>
     /// The plan <paramref name="explain"/> gives through a handle of its own, then the reads and bytes <paramref name="ask"/>
-    /// asks of the store through a cold one.
+    /// asks of the store through a cold one, each at one lane: at more, a scan joins reads the plan counts apart.
     /// </summary>
     private static async Task<(ScanPlan Plan, long Reads, long Bytes)> PredictedAndAskedAsync(
         IObjectStore memory, DatasetOptions options, Func<VortexDataset, ValueTask<ScanPlan>> explain, Func<VortexDataset, Task> ask)
     {
         ScanPlan plan;
-        await using (VortexSession explaining = VortexSession.Create(_ => { }))
+        await using (VortexSession explaining = VortexSession.Create(o => o.MaxDegreeOfParallelism = 1))
         await using (VortexDataset explained = await VortexDataset.OpenAsync(memory, options with { Session = explaining }, Ct))
         {
             plan = await explain(explained);
         }
 
         await using CountingObjectStore store = new CountingObjectStore(memory);
-        await using VortexSession session = VortexSession.Create(_ => { });
+        await using VortexSession session = VortexSession.Create(o => o.MaxDegreeOfParallelism = 1);
         await using VortexDataset dataset = await VortexDataset.OpenAsync(store, options with { Session = session }, Ct);
         store.Reset();
         await ask(dataset);

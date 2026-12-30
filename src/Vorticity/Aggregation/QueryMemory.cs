@@ -153,9 +153,11 @@ internal sealed class QueryMemory : IDisposable
     /// </summary>
     internal sealed class QuestionAccount(QueryMemory memory) : MemoryAccount
     {
-        // What the question's blocks hold now, -1 once its memory is given back; and what they reserved past its own.
+        // What the question's blocks hold now, -1 once its memory is given back; and what they reserved past its own, of which
+        // what is kept for the next ones (Keep).
         private long _held;
         private long _reserved;
+        private long _kept;
 
         /// <summary>What the question's blocks hold.</summary>
         internal long Held => Math.Max(0, Volatile.Read(ref _held));
@@ -214,8 +216,41 @@ internal sealed class QueryMemory : IDisposable
                 return;
             }
 
-            // What the blocks reserved past what they still need is given back.
-            long need = Math.Max(0, held - memory.Held);
+            GiveBackPast(held);
+        }
+
+        /// <summary>
+        /// <paramref name="bytes"/> the process's budget reserved for the question's blocks to come are theirs, whatever they
+        /// give back meanwhile, until <see cref="LetKeptGo"/>: they draw on them where they are counted themselves.
+        /// </summary>
+        internal void Keep(long bytes)
+        {
+            QueryMemoryBudget budget = memory._budget.Root;
+            if (Volatile.Read(ref _held) < 0)
+            {
+                budget.Release(bytes);
+                return;
+            }
+
+            Interlocked.Add(ref _kept, bytes);
+            Interlocked.Add(ref _reserved, bytes);
+            budget.Measure(bytes);
+        }
+
+        /// <summary>What was kept for the question's blocks to come (<see cref="Keep"/>) goes back, but what they drew of it.</summary>
+        internal void LetKeptGo()
+        {
+            Interlocked.Exchange(ref _kept, 0);
+            if (Volatile.Read(ref _held) is >= 0 and long held)
+            {
+                GiveBackPast(held);
+            }
+        }
+
+        /// <summary>What the blocks, which hold <paramref name="held"/> bytes, reserved past what they still need is given back.</summary>
+        private void GiveBackPast(long held)
+        {
+            long need = Math.Max(Volatile.Read(ref _kept), held - memory.Held);
             long reserved = Volatile.Read(ref _reserved);
             while (reserved > need)
             {
@@ -293,6 +328,18 @@ internal sealed class QueryMemory : IDisposable
 
     /// <summary>The bytes the query holds of its budget, and its blocks past them of the process's.</summary>
     internal long HeldWhole => Held + (Volatile.Read(ref _account)?.ReservedPast ?? 0);
+
+    /// <summary>The bytes its blocks hold past what the query reserved, reserved in the process's budget.</summary>
+    internal long BlocksPast => Volatile.Read(ref _account)?.ReservedPast ?? 0;
+
+    /// <summary>What the process's budget reserved for the query's blocks to come (<see cref="QuestionAccount.Keep"/>).</summary>
+    internal void KeepPast(long bytes) => OwnAccount().Keep(bytes);
+
+    /// <summary>What was kept for the query's blocks to come (<see cref="KeepPast"/>) goes back.</summary>
+    internal void LetKeptGo() => Volatile.Read(ref _account)?.LetKeptGo();
+
+    /// <summary>What the query holds of its budget is another's to give back from now on: how much.</summary>
+    internal long HandOver() => Interlocked.Exchange(ref _held, 0);
 
     /// <summary>The bytes of the blocks its account counts, drawn on what the query reserved or past it.</summary>
     internal long BlocksHeld => Volatile.Read(ref _account)?.Held ?? 0;

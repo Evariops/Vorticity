@@ -135,4 +135,31 @@ public sealed class LaneBudgetTests
         budget.Exit(entered);
         Assert.True(budget.HeldTicks > 0);
     }
+
+    /// <summary>Lanes added go at once to the works that wait; lanes taken away are given back by those that hold them, to no one until they are as few as there are.</summary>
+    [Fact]
+    public async Task TheLanesFollowTheirNumberAsItChanges()
+    {
+        LaneBudget budget = new LaneBudget(1);
+        long first = await budget.EnterAsync(Ct);
+        Task<long> second = budget.EnterAsync(Ct).AsTask();
+        Task<long> third = budget.EnterAsync(Ct).AsTask();
+        Task<long> fourth = budget.EnterAsync(Ct).AsTask();
+        Assert.False(second.IsCompleted);
+
+        budget.Resize(3);
+        await Task.WhenAll(second, third).WaitAsync(Eventually.Patience, Ct);
+        Assert.False(fourth.IsCompleted);
+        Assert.Equal(3, budget.Held);
+
+        budget.Resize(1);
+        Assert.True(budget.Crowded);
+        budget.Exit(first);
+        budget.Exit(await second);
+        Assert.False(fourth.IsCompleted, "a lane past the number went to a work that waits");
+        Assert.Equal(1, budget.Held);
+        budget.Exit(await third);
+        budget.Exit(await fourth.WaitAsync(Eventually.Patience, Ct));
+        Assert.Equal(0, budget.Held);
+    }
 }

@@ -51,8 +51,8 @@ endorsed by The Apache Software Foundation, the Vortex project or LF Projects, L
   and each call opens its file again, as a first read does. The session keeps no mapping, so on
   Windows each call copies the segments it reads rather than mapping the file, as it does for every
   file on this page.
-* **Threads** are the scan's or the writer's degree of parallelism (`DegreeOfParallelism`), 1 unless
-  set, and 32 is every hardware thread of the machine.
+* **Threads** are the scan's or the writer's degree of parallelism (`DegreeOfParallelism`), and 32 is
+  every hardware thread of the machine.
 * **Allocated** is what a call allocates on the managed heap once warm.
 * **Vortex is the yardstick**, measured the same way. [benchmarks-x64.md](benchmarks-x64.md)
   measures it on its own.

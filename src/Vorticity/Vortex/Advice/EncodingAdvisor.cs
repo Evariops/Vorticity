@@ -106,7 +106,8 @@ internal static class EncodingAdvisor
                 "An encoding advice is given per column of a table, and this file's root is not a struct.", nameof(file));
         }
 
-        return await AdviseCoreAsync(new FileSource(file), goal, session, cancellationToken).ConfigureAwait(false);
+        return await Execution.HeldLane.StepAsync(
+            session.Lanes, () => AdviseCoreAsync(new FileSource(file), goal, session, cancellationToken), cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Advises on every column of <paramref name="rows"/> the advice can measure.</summary>
@@ -118,7 +119,8 @@ internal static class EncodingAdvisor
         RecordSource<TRecord> source = new RecordSource<TRecord>(rows);
         await using (source.ConfigureAwait(false))
         {
-            return await AdviseCoreAsync(source, goal, session, cancellationToken).ConfigureAwait(false);
+            return await Execution.HeldLane.StepAsync(
+                session.Lanes, () => AdviseCoreAsync(source, goal, session, cancellationToken), cancellationToken).ConfigureAwait(false);
         }
     }
 

@@ -160,7 +160,7 @@ internal sealed class ExternalSort : IAsyncDisposable
     /// <summary>As <see cref="AddAsync(RecordBatch, CancellationToken)"/>, of the rows of node <paramref name="root"/>.</summary>
     internal async ValueTask AddAsync(CanonicalArena arena, int root, CancellationToken cancellationToken)
     {
-        await _gathering.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await Execution.HeldLane.AwaitAsync(new ValueTask(_gathering.WaitAsync(cancellationToken))).ConfigureAwait(false);
         try
         {
             await GatherAsync(arena, root, cancellationToken).ConfigureAwait(false);
@@ -185,7 +185,7 @@ internal sealed class ExternalSort : IAsyncDisposable
             return;
         }
 
-        await _gathering.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await Execution.HeldLane.AwaitAsync(new ValueTask(_gathering.WaitAsync(cancellationToken))).ConfigureAwait(false);
         try
         {
             if (_disposed || _sorting || _store is null)
@@ -215,7 +215,7 @@ internal sealed class ExternalSort : IAsyncDisposable
         }
 
         // Written as a run while other work waits for memory, too, once the query holds its share.
-        if (reserved <= _runBytes && (_memory is null || (_memory.CanGrow(reserved - _held) && _memory.TryGrow(reserved - _held))))
+        if (reserved <= _runBytes && (_memory is null || (_memory.CanGrow(reserved - _held) && _memory.TryGrowInRoom(reserved - _held))))
         {
             // Measured as it is let go: counted out alone, each run written had the process take the query's own rows for the
             // rest of its memory, and leave its questions that much less.
@@ -428,7 +428,7 @@ internal sealed class ExternalSort : IAsyncDisposable
 
         _scratch += budget is null ? 0 : reserved;
         _rowBytes = Math.Max(_rowBytes, (store.CommittedBytes / rows) + 1);
-        int parts = Math.Clamp(rows / LeastPartRows, 1, _session.Options.MaxDegreeOfParallelism);
+        int parts = Math.Clamp(rows / LeastPartRows, 1, _session.Degree);
         int run = _runs.Count;
         for (int p = 0; p < parts; p++)
         {
@@ -764,7 +764,7 @@ internal sealed class ExternalSort : IAsyncDisposable
 
                 merged.Delete();
                 merged.Clear();
-                await again.HoldAsync(held, asked, cancellationToken).ConfigureAwait(false);
+                await again.HoldAsync(Math.Max(0, held - again.Kept), asked, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -943,9 +943,9 @@ internal sealed class ExternalSort : IAsyncDisposable
                 catch (VortexMemoryException refused) when (_again.Can(refused))
                 {
                     // The rows gathered stay: the batch alone is built again, from its first row.
-                    long held = _again.Held;
+                    long past = _again.Past;
                     LetBatchGo();
-                    await _again.HoldAsync(held, refused.Asked, cancellationToken).ConfigureAwait(false);
+                    await _again.HoldAsync(past - _again.Past, refused.Asked, cancellationToken).ConfigureAwait(false);
                 }
             }
         }
@@ -1004,21 +1004,29 @@ internal sealed class ExternalSort : IAsyncDisposable
     }
 
     /// <summary>
-    /// What a batch of sorted rows, or a run merged from others, is built again under once memory was refused it: what it held
-    /// then and the block refused, waited for in the budget's line (<see cref="MemoryStep"/>), then kept for its blocks, which
-    /// draw on it first.
+    /// What a batch of sorted rows, or a run merged from others, is built again under once memory was refused it: what it gave
+    /// back that its question had not reserved, and the block refused, waited for in the line of the process's budget
+    /// (<see cref="MemoryStep"/>), which refused it, then kept for its blocks, which draw on it first.
     /// </summary>
+    /// <remarks>
+    /// Asked for whole, what all the question's blocks held was reserved twice, by the merge that reserved its cursors before
+    /// it opened them and by the steps that still held theirs: under a process short of memory, the first of the line took
+    /// 4 MiB more past a budget of 4 that others filled. And asked of the question's own budget, where its blocks are not
+    /// counted, it took up to 2.9 MiB of one of 4, once in two hundred sorts, for what another budget lacked.
+    /// </remarks>
     private sealed class Resumption(QueryMemory? memory) : IDisposable
     {
         private long _reserved;
-        private long _asked;
         private bool _alone;
 
         /// <summary>Whether nothing else goes on that would make the room refused: what is built again is refused nothing.</summary>
         internal bool Alone => _alone;
 
-        /// <summary>What the query's blocks hold.</summary>
-        internal long Held => memory?.BlocksHeld ?? 0;
+        /// <summary>What the last wait reserved, kept for the blocks of what is built again.</summary>
+        internal long Kept => _reserved;
+
+        /// <summary>What the query's blocks hold past what it reserved.</summary>
+        internal long Past => memory?.BlocksPast ?? 0;
 
         /// <summary>
         /// Whether waiting may give what <paramref name="refused"/> lacked: not for a full scratch, nor for what was refused
@@ -1026,48 +1034,64 @@ internal sealed class ExternalSort : IAsyncDisposable
         /// </summary>
         internal bool Can(VortexMemoryException refused) => memory is not null && refused.Asked > 0 && !_alone;
 
-        /// <summary>Waits for the <paramref name="held"/> bytes given back since the block of <paramref name="refused"/> bytes was refused, and for that block.</summary>
-        internal async ValueTask HoldAsync(long held, long refused, CancellationToken cancellationToken)
+        /// <summary>
+        /// Waits for the <paramref name="past"/> bytes held past what the question reserved, given back since the block of
+        /// <paramref name="refused"/> bytes was refused, and for that block, beside what is kept from the wait before.
+        /// </summary>
+        internal async ValueTask HoldAsync(long past, long refused, CancellationToken cancellationToken)
         {
             if (memory is null)
             {
                 return;
             }
 
+            long asked = _reserved + Math.Max(0, past) + refused;
             GiveBack();
 
-            // No step but while it waits: what is built again may wait in a step of its own.
-            using MemoryStep step = memory.Step();
-            _asked = Math.Max(_asked, held) + refused;
-            if (!await step.HoldAsync(_asked, cancellationToken).ConfigureAwait(false))
+            // The question waits on its own budget's side too: none there waits for it meanwhile as for work that goes on.
+            using QueryMemory process = new QueryMemory(memory.Budget.Root, memory.Began);
+            using MemoryStep step = process.Step();
+            using MemoryStep own = memory.Step();
+            Task<bool> wait = step.HoldAsync(asked, cancellationToken).AsTask();
+            using (own.Behind(wait))
             {
-                _alone = true;
-                memory.First(1);
+                if (!await wait.ConfigureAwait(false))
+                {
+                    _alone = true;
+                    memory.First(1);
+                }
             }
 
-            _reserved = step.Ahead;
-            memory.Measure(_reserved);
             step.Keep();
+            _reserved = process.HandOver();
+            memory.KeepPast(_reserved);
         }
 
-        /// <summary>What was refused memory is built: what was held for it is kept for the next.</summary>
+        /// <summary>
+        /// What was refused memory is built: what was held for it is kept for the next, unless the budget is passed, whose
+        /// room is the others' then. Four questions that each kept what their sorts had gone past it by held 7 MiB under one
+        /// of 4.
+        /// </summary>
         internal void Built()
         {
-            _asked = 0;
             if (_alone)
             {
                 _alone = false;
                 memory!.First(-1);
             }
+
+            if (_reserved > 0 && memory!.Budget.Root is { } process && process.ReservedBytes > process.CeilingBytes)
+            {
+                GiveBack();
+            }
         }
 
         private void GiveBack()
         {
-            long reserved = _reserved;
-            _reserved = 0;
-            if (reserved > 0)
+            if (_reserved > 0)
             {
-                memory!.LetGo(reserved);
+                _reserved = 0;
+                memory!.LetKeptGo();
             }
         }
 
@@ -1194,9 +1218,9 @@ internal sealed class ExternalSort : IAsyncDisposable
                 catch (VortexMemoryException refused) when (_again.Can(refused))
                 {
                     // Every block of the runs goes back, and the batch starts again from the rows they stood on.
-                    long held = _again.Held;
+                    long past = _again.Past;
                     await LetGoAsync().ConfigureAwait(false);
-                    await _again.HoldAsync(held, refused.Asked, cancellationToken).ConfigureAwait(false);
+                    await _again.HoldAsync(past - _again.Past, refused.Asked, cancellationToken).ConfigureAwait(false);
                 }
             }
         }

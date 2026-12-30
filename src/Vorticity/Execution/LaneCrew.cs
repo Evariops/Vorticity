@@ -25,7 +25,7 @@ namespace Vorticity.Execution;
 /// </para>
 /// <para>
 /// The loops run under the execution context the owner had when it made the crew, whichever flow wakes them: the activity
-/// current then is current in every piece of work they run.
+/// current then is current in every piece of work they run, but not the owner's lane, which is none of theirs.
 /// </para>
 /// <para>
 /// The queue is one lock, taken once per claim, never per row.
@@ -70,7 +70,7 @@ internal sealed class LaneCrew
         Lanes = lanes;
         _idle = new Helper?[helpers];
         _idleCount = helpers;
-        _context = context ?? ExecutionContext.Capture();
+        _context = context is null && ExecutionContext.IsFlowSuppressed() ? null : HeldLane.Within(context, null);
     }
 
     /// <summary>The lanes the loops compute on.</summary>
@@ -590,7 +590,7 @@ internal abstract class AheadUnit : CrewWork
         // Awaited while its loop runs it: the loop gives its lane back before it completes the wait. Done already, the wait
         // completes at once.
         Interlocked.CompareExchange(ref _state, Awaited, Running);
-        return _done.WaitAsync();
+        return HeldLane.AwaitAsync(_done.WaitAsync());
     }
 
     internal override bool TryClaim(out bool more, out long ticket)
@@ -817,7 +817,7 @@ internal sealed class CrewPiece : CrewWork
             return default;
         }
 
-        return _left.WaitAsync();
+        return HeldLane.AwaitAsync(_left.WaitAsync());
     }
 
     internal override bool TryClaim(out bool more, out long ticket)

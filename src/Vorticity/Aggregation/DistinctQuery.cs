@@ -580,7 +580,7 @@ internal sealed class DistinctBatches : ResultBatches
     }
 
     private static int Degree(ScanSource source, ScanSpec spec) =>
-        spec.Options.DegreeOfParallelism > 0 ? spec.Options.DegreeOfParallelism : source.Session.Options.MaxDegreeOfParallelism;
+        source.Session.DegreeOf(spec.Options.DegreeOfParallelism);
 
     /// <summary>
     /// The first rows read: the rest goes to lanes with an index each when the values met say that they spare this thread
@@ -1095,7 +1095,9 @@ internal sealed class DistinctBatches : ResultBatches
     private async ValueTask<bool> NextEmittedAsync()
     {
         DistinctEmitter emitter = _emitter!;
-        while (await emitter.Emitted.WaitToReadAsync(_cancellationToken).ConfigureAwait(false))
+
+        // Waited for without the reader's lane, which the pass may be waiting for.
+        while (await Execution.HeldLane.AwaitAsync(emitter.Emitted.WaitToReadAsync(_cancellationToken)).ConfigureAwait(false))
         {
             if (!emitter.Emitted.TryRead(out PartSlate? slate))
             {
@@ -1433,7 +1435,7 @@ internal sealed class DistinctEmitter : CoreEmitter
                 freed = awaited.Task;
             }
 
-            await freed.WaitAsync(cancellationToken).ConfigureAwait(false);
+            await Execution.HeldLane.AwaitAsync(new ValueTask(freed.WaitAsync(cancellationToken))).ConfigureAwait(false);
         }
     }
 

@@ -625,6 +625,9 @@ internal partial class CanonicalArena
     private System.Collections.Generic.Dictionary<int, ValueRun>? _runs;
     private System.Collections.Generic.List<long>? _placed;
 
+    // The strings made of a dictionary's entries, by the node of the entries, for every window of its codes to share.
+    private System.Collections.Generic.List<(int Entries, string?[] Texts)>? _texts;
+
     private readonly BlockPool _pool;
 
     /// <summary>
@@ -928,6 +931,27 @@ internal partial class CanonicalArena
         // The runs view blocks the reset has just returned or kept, and the nodes placed in them are gone.
         _runs?.Clear();
         _placed?.Clear();
+        _texts?.Clear();
+    }
+
+    /// <summary>
+    /// The strings of the entries of a dictionary, node <paramref name="entries"/>: null where none was made yet, for whoever
+    /// reads an entry first to make. The rows of a batch are read a window at a time, and each window would make its own.
+    /// </summary>
+    internal string?[] TextsOf(int entries)
+    {
+        _texts ??= [];
+        foreach ((int known, string?[] texts) in _texts)
+        {
+            if (known == entries)
+            {
+                return texts;
+            }
+        }
+
+        string?[] made = new string?[RecordRef(entries).Length];
+        _texts.Add((entries, made));
+        return made;
     }
 
     /// <summary>How many idle blocks a rent looks at, from the cursor on, before it rents from the pool.</summary>

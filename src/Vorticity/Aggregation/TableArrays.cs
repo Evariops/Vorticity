@@ -1,4 +1,5 @@
 using System;
+using System.Threading.Tasks;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using Vorticity.Buffers;
@@ -64,7 +65,7 @@ internal sealed class TableArrays
     private readonly Lock? _gate;
 
     // The bytes of the blocks handed out that the tables hold, what was reserved ahead of the next ones, and whether all of
-    // it is kept until GiveBackAhead, reserved for a merge (ReserveAhead).
+    // it is kept until GiveBackAhead, reserved for a merge (ReserveAheadAsync).
     private long _out;
     private long _credit;
     private bool _keepsAhead;
@@ -471,14 +472,26 @@ internal sealed class TableArrays
     /// Reserves <paramref name="bytes"/> ahead of a merge into the account's tables, what the merge is expected to grow
     /// them by, and keeps it with what they give back meanwhile until <see cref="GiveBackAhead"/>: the merge's blocks come
     /// out of it. A merge that only checked the room left it to the lanes that kept folding while it ran, and its doubling
-    /// then went past the budget, 8 % past it at 4 lanes under a tenth of what one lane holds alone. False, and nothing
-    /// reserved, when the budget would not grant them now.
+    /// then went past the budget, 8 % past it at 4 lanes under a tenth of what one lane holds alone. The room another lane
+    /// folds a batch by (<see cref="MemoryStep.Sees"/>) is waited for by <paramref name="step"/> until that batch is done:
+    /// taken from under it, that lane's doubling went past the budget by a fifth. False, and nothing reserved, when the
+    /// budget would not grant them.
     /// </summary>
-    internal bool ReserveAhead(long bytes)
+    internal async ValueTask<bool> ReserveAheadAsync(long bytes, MemoryStep? step, CancellationToken cancellationToken)
     {
-        if (!_lane || !_memory!.CanGrow(bytes) || !_memory.TryGrow(bytes))
+        if (!_lane || !_memory!.CanGrow(bytes))
         {
             return false;
+        }
+
+        if (bytes > 0 && !_memory.TryGrowInRoom(bytes))
+        {
+            if (step is null || !await step.RoomAsync(step.Ahead + bytes, cancellationToken).ConfigureAwait(false))
+            {
+                return false;
+            }
+
+            step.HandOver(bytes);
         }
 
         _credit += bytes;
@@ -487,7 +500,7 @@ internal sealed class TableArrays
     }
 
     /// <summary>
-    /// Up to <paramref name="bytes"/> of what a lane's account still holds reserved ahead of a merge (<see cref="ReserveAhead"/>),
+    /// Up to <paramref name="bytes"/> of what a lane's account still holds reserved ahead of a merge (<see cref="ReserveAheadAsync"/>),
     /// counted from now on by the caller, for what the merge made apart from the account's blocks: how many.
     /// </summary>
     internal long TakeAhead(long bytes)
@@ -677,7 +690,7 @@ internal sealed class TableArrays
 
     /// <summary>
     /// The bytes of a block a lane's table let go: kept ahead up to twice <see cref="_ahead"/>, the rest given back, all of
-    /// them while a merge runs on what it reserved (<see cref="ReserveAhead"/>).
+    /// them while a merge runs on what it reserved (<see cref="ReserveAheadAsync"/>).
     /// </summary>
     private void Unreserve(QueryMemory memory, long bytes)
     {

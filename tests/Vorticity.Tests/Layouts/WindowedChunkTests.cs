@@ -41,7 +41,7 @@ public sealed partial class WindowedChunkTests
         try
         {
             await using VortexFile file = await VortexFile.OpenAsync(path, TestContext.Current.CancellationToken);
-            Scan<Wide> scan = file.Scan<Wide>().With(new ScanOptions { Prefetch = prefetch, BatchRows = BatchRows });
+            Scan<Wide> scan = file.Scan<Wide>().With(new ScanOptions { Prefetch = prefetch, BatchRows = BatchRows, DegreeOfParallelism = prefetch + 1 });
             long seen = 0;
             Wide[] buffer = new Wide[FlatLayoutReader.WindowRows];
             await foreach (Columns<Wide> columns in scan.WithCancellation(TestContext.Current.CancellationToken))
@@ -85,7 +85,7 @@ public sealed partial class WindowedChunkTests
         try
         {
             await using VortexFile file = await VortexFile.OpenAsync(path, TestContext.Current.CancellationToken);
-            Scan<Runs> scan = file.Scan<Runs>();
+            Scan<Runs> scan = file.Scan<Runs>().With(new ScanOptions { DegreeOfParallelism = 1 });
             long seen = 0;
             await foreach (Columns<Runs> columns in scan.WithCancellation(TestContext.Current.CancellationToken))
             {
@@ -249,7 +249,7 @@ public sealed partial class WindowedChunkTests
             }
 
             await using VortexFile file = await VortexFile.OpenAsync(path, TestContext.Current.CancellationToken);
-            Scan<Note> scan = file.Scan<Note>().With(new ScanOptions { Prefetch = 0 });
+            Scan<Note> scan = file.Scan<Note>().With(new ScanOptions { DegreeOfParallelism = 1, Prefetch = 0 });
             long seen = 0;
             await foreach (RecordBatch batch in scan.ToBatchesAsync(TestContext.Current.CancellationToken))
             {

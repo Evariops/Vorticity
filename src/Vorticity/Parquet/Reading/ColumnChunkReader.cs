@@ -1694,7 +1694,7 @@ internal sealed partial class ColumnChunkReader : IDisposable
     {
         foreach (AheadPage page in _given)
         {
-            await page.JoinAsync().ConfigureAwait(false);
+            await Execution.HeldLane.AwaitAsync(page.JoinAsync()).ConfigureAwait(false);
         }
 
         _given.Clear();

@@ -130,12 +130,6 @@ internal sealed class PendingObject : IAsyncDisposable
     /// <summary>The most bytes a streamed object takes, which the store sizes its parts from; -1 when unknown.</summary>
     internal long Bound { get; }
 
-    /// <summary>
-    /// The lane of the flow that writes the object, a compaction job's, given back while it waits for the store: for a
-    /// pipe the put has not emptied, or for the put itself at the commit; null for a writer that holds none of the session's.
-    /// </summary>
-    internal Execution.HeldLane? Lane { get; set; }
-
     /// <summary>Whether the object passed the threshold and goes to the store as it is written: its bytes are not held.</summary>
     internal bool IsStreamed => _pipe is not null;
 
@@ -246,7 +240,7 @@ internal sealed class PendingObject : IAsyncDisposable
             long stored;
             using (cancellationToken.UnsafeRegister(static stop => ((CancellationTokenSource)stop!).Cancel(), _stopPut))
             {
-                (outcome, stored) = await StoreAsync(_put.TakeAsync()).ConfigureAwait(false);
+                (outcome, stored) = await Execution.HeldLane.AwaitAsync(_put.TakeAsync()).ConfigureAwait(false);
             }
 
             StoredLength = stored >= 0 ? stored : _written;
@@ -256,12 +250,12 @@ internal sealed class PendingObject : IAsyncDisposable
             PutCondition condition = SealedObjectStore.TryUid(_key, out _) ? PutCondition.None : PutCondition.IfAbsent;
             if (_store is SealedObjectStore sealedStore)
             {
-                (outcome, long stored) = await StoreAsync(sealedStore.PutSealedAsync(_key, Bytes(), condition, cancellationToken)).ConfigureAwait(false);
+                (outcome, long stored) = await Execution.HeldLane.AwaitAsync(sealedStore.PutSealedAsync(_key, Bytes(), condition, cancellationToken)).ConfigureAwait(false);
                 StoredLength = stored;
             }
             else
             {
-                outcome = await StoreAsync(_store.PutAsync(_key, Bytes(), condition, cancellationToken)).ConfigureAwait(false);
+                outcome = await Execution.HeldLane.AwaitAsync(_store.PutAsync(_key, Bytes(), condition, cancellationToken)).ConfigureAwait(false);
                 StoredLength = _written;
             }
         }
@@ -302,9 +296,6 @@ internal sealed class PendingObject : IAsyncDisposable
         await DiscardAsync().ConfigureAwait(false);
         Release();
     }
-
-    /// <summary>Awaits <paramref name="wait"/>, the store's, the writer's lane given back meanwhile when it holds one (<see cref="Lane"/>).</summary>
-    private ValueTask<T> StoreAsync<T>(ValueTask<T> wait) => Lane is { } lane ? lane.WhileAsync(wait) : wait;
 
     /// <summary>Holds <paramref name="data"/> in the chunks.</summary>
     private void Hold(ReadOnlySpan<byte> data)
@@ -459,7 +450,7 @@ internal sealed class PendingObject : IAsyncDisposable
             }
 
             _unsent = 0;
-            FlushResult flushed = await StoreAsync(_pipe.Writer.FlushAsync(cancellationToken)).ConfigureAwait(false);
+            FlushResult flushed = await Execution.HeldLane.AwaitAsync(_pipe.Writer.FlushAsync(cancellationToken)).ConfigureAwait(false);
             if (flushed.IsCompleted)
             {
                 // The put stopped reading, which only its failure does.
@@ -475,6 +466,7 @@ internal sealed class PendingObject : IAsyncDisposable
     /// </summary>
     private async Task<(PutOutcome Outcome, long StoredLength)> PutStreamedAsync(PipeReader content)
     {
+        Execution.HeldLane.MakeCurrent(null);
         await Execution.Lanes.LeaveFromTask();
         PutCondition condition = SealedObjectStore.TryUid(_key, out _) ? PutCondition.None : PutCondition.IfAbsent;
 

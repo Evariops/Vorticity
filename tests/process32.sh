@@ -5,8 +5,8 @@
 # take 6. So the namespaces go to processes side by side, two tests at a time in each, and the classes that take the
 # most memory to one that runs one test at a time. The classes that hold a question to a few megabytes, which it answers
 # from the disk, take four fifths of the engine's time: they go to two processes of their own. The last process takes what
-# the others do not name, so a class or a namespace added later is never left out. CI runs the six two and two, on three
-# runners: name the ones to run, or all. The engine's took 18 to 24 minutes on one, and past 30 on a slow one.
+# the others do not name, so a class or a namespace added later is never left out. CI runs the six on four runners, the
+# two that hold their questions to a few megabytes on one each: name the ones to run, or all.
 # The tests are built first, for the runtime given, whose own host each process then starts by:
 #
 #   dotnet build tests/Vorticity.Tests -c Release --runtime win-x86 --self-contained

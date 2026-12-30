@@ -27,6 +27,9 @@ internal static class Threads
             Console.WriteLine($"after Create: {e.Message}");
         }
 
+        session.MaxDegreeOfParallelism = 8;
+        Console.WriteLine($"the session computes on {session.MaxDegreeOfParallelism} cores from now on");
+
         await using VortexFile file = await session.OpenAsync(new FileSegmentSource(path));
 
         Task<long>[] concurrent = new Task<long>[4];

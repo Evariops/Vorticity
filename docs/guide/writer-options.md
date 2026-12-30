@@ -42,7 +42,7 @@ that does not fit throws `ArgumentException` there, before a single byte is writ
 | `Compression` | `Auto` | what the encoder optimises for: `Auto`, `Fastest`, `Smallest` or `None` |
 | `Hints` | empty | an encoding to try first, by column path |
 | `ZstdLevel` | 0, zstd's own 3 | the zstd level of the columns zstd takes. Lower writes faster and larger, higher writes slower and smaller ([zstd level](#zstd-level)) |
-| `DegreeOfParallelism` | 0, the session's | the threads the writer summarizes its columns and compresses zstd frames on. The file is byte for byte the same whatever the degree ([threads.md](threads.md)) |
+| `DegreeOfParallelism` | 0, the session's, or the cores the process has for a writer made without a session | the threads the writer summarizes its columns and compresses zstd frames on. The file is byte for byte the same whatever the degree ([threads.md](threads.md)) |
 | `TargetEdition` | `VortexEditions.Default` | the edition every component must belong to ([editions.md](editions.md)) |
 | `WriteStatistics` | `true` | the per-column statistics the open reads back: null count, order, and the minimum and maximum of a numeric column |
 | `StringBoundBytes` | 16 | the length of the bounds a text or binary column's zones carry, 0 for none |

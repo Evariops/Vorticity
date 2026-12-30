@@ -38,7 +38,7 @@ public sealed partial class ExecutionShapeTests
     private static partial Regex LaneEntered();
 
     /// <summary>A lane taken by a caller to hand over to work beside it.</summary>
-    [GeneratedRegex(@"\bLanes\.(TryTake|Take|TakeInto)\(")]
+    [GeneratedRegex(@"\bLanes\.(TryTake|Take)\(|\.Lane\.TryEnter\(")]
     private static partial Regex LaneHandedOver();
 
     /// <summary>

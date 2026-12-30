@@ -372,7 +372,7 @@ internal static class ChosenFetch
         // list their own. The take reads the sorted positions in place.
         int entries = groups.Length * choices.Length;
         long beside = ((entries < LeastSorted ? 3 : 5) * Blocks.BytesFor<long>(entries)) + (2 * Blocks.BytesFor<int>(entries));
-        int degree = spec.Options.DegreeOfParallelism > 0 ? spec.Options.DegreeOfParallelism : source.Session.Options.MaxDegreeOfParallelism;
+        int degree = source.Session.DegreeOf(spec.Options.DegreeOfParallelism);
         QueryMemory? memory = outcome.Memory;
         using Rereading rereading = await Rereading.BeginAsync(memory, degree, spec, beside, cancellationToken).ConfigureAwait(false);
         IChosenColumn[] chosen = outcome.Plan.Chosen;

@@ -13,8 +13,7 @@ using Xunit;
 namespace Vorticity.Tests.Scan;
 
 /// <summary>
-/// That the degree of parallelism bounds what is actually in flight, set per scan or once for the
-/// process.
+/// That the degree of parallelism bounds what is actually in flight.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -145,73 +144,6 @@ public sealed class DegreeOfParallelismTests
 
         await batches.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30), ct);
     }
-
-    [Fact]
-    public async Task TheProcessDefaultAppliesToAScanThatAsksForNothing()
-    {
-        Assert.Equal(1, ScanBuilder.DefaultDegreeOfParallelism);
-
-        (int sequential, int batches) = await ScanAsync(builder => builder);
-        Report("process default 1", sequential, batches);
-        Assert.Equal(1, sequential);
-
-        int peak;
-        ScanBuilder.DefaultDegreeOfParallelism = 3;
-        try
-        {
-            (peak, batches) = await ScanAsync(builder => builder);
-        }
-        finally
-        {
-            ScanBuilder.DefaultDegreeOfParallelism = 1;
-        }
-
-        Report("process default 3", peak, batches);
-        Assert.InRange(peak, 1, 3);
-
-        // The point of the setting: a scan that names no degree is not stuck at one.
-        Assert.True(peak > 1, $"a default of 3 left the scan sequential, peak {peak}");
-    }
-
-    [Fact]
-    public async Task APerScanDegreeOverridesTheProcessDefault()
-    {
-        int peak;
-        ScanBuilder.DefaultDegreeOfParallelism = 4;
-        try
-        {
-            (peak, int batches) = await ScanAsync(builder => builder.WithDegreeOfParallelism(1));
-            Report("default 4, scan asks 1", peak, batches);
-        }
-        finally
-        {
-            ScanBuilder.DefaultDegreeOfParallelism = 1;
-        }
-
-        Assert.Equal(1, peak);
-    }
-
-    [Fact]
-    public void TheProcessDefaultIsReadWhenTheBuilderIsMade()
-    {
-        try
-        {
-            ScanBuilder.DefaultDegreeOfParallelism = 2;
-            Assert.Equal(2, ScanBuilder.DefaultDegreeOfParallelism);
-        }
-        finally
-        {
-            ScanBuilder.DefaultDegreeOfParallelism = 1;
-        }
-
-        Assert.Equal(1, ScanBuilder.DefaultDegreeOfParallelism);
-    }
-
-    [Theory]
-    [InlineData(0)]
-    [InlineData(-3)]
-    public void TheProcessDefaultRejectsANonPositiveValue(int degree) =>
-        Assert.Throws<ArgumentOutOfRangeException>(() => ScanBuilder.DefaultDegreeOfParallelism = degree);
 
     /// <summary>The file's chunks, of <see cref="BatchRows"/> rows each.</summary>
     private const int Chunks = 64;
