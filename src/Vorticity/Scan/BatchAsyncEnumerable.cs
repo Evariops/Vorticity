@@ -682,7 +682,7 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
             readAhead = 0;
             if (windows.Alone)
             {
-                windows.Pass.Account = _room.Ahead;
+                windows.Pass.Under(_room.Work);
             }
         }
         else if (take is not null && !filterProven && ReadAheadPool.IsForRows(readAhead))

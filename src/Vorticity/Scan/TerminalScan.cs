@@ -9,6 +9,7 @@ using Vorticity.Execution;
 using Vorticity.Expressions;
 using Vorticity.Keys;
 using Vorticity.Layouts;
+using Vorticity.Paging;
 using Vorticity.Serialization.Schemas;
 using Vorticity.Types;
 using Vorticity.Types.Numerics;
@@ -34,15 +35,20 @@ namespace Vorticity.Scanning;
 /// It reads and decodes exactly as the batch enumerator does, take push-down included, so it cannot count
 /// a row the materialized scan would not return.
 /// </para>
+/// <para>
+/// A split makes nothing that lasts but its count, so one the memory has no room for is given back whole and decoded again.
+/// The caller's lane alone waits for room: the lanes beside it leave it the splits they lacked room for and end, and what is
+/// read ahead is let go. By itself, a split the memory will never have the room for is decoded a half at a time.
+/// </para>
 /// </remarks>
 internal sealed partial class TerminalScan
 {
     /// <summary>
-    /// Whom the pass's blocks are counted for: the question it serves, or its session's budget, whose own account the work
-    /// that gives its blocks back itself counts under, since the pass gives every context back before it returns and
-    /// delivers a value, not a batch.
+    /// The work of the question the pass serves; null for one asked of no question, which begins its own as it comes to its
+    /// first split to decode (<see cref="Decodes"/>), a count the zone maps answer taking no memory.
     /// </summary>
-    internal required Buffers.MemoryAccount Account { get; init; }
+    internal required Work? Work { get; init; }
+
 
     private readonly VortexFile _file;
     private readonly LayoutTree _tree;
@@ -258,7 +264,9 @@ internal sealed partial class TerminalScan
             return await LanesAsync(plan, live, zones, blockRows, stopAtFirst, groups, cancellationToken).ConfigureAwait(false);
         }
 
-        using LentContext lent = new LentContext(Rent(live));
+        BlockTally pruned = new BlockTally(blockRows);
+        using Decodes decodes = new Decodes(this, plan, lanes: 1, blockRows, live);
+        using LentContext lent = new LentContext(Rent(live, decodes.Room.Account));
         ScanContext context = lent.Context;
         // The count reads a chunk by its granules as the batches would: those of the rows it counts that hold a live block.
         context.Granules = _granules is { } geometry ? new Indexes.GranulePlans(geometry, _file, _take, live, _rows, context.GranuleScratch) : null;
@@ -268,9 +276,6 @@ internal sealed partial class TerminalScan
         {
             context.VariantKeys = await Indexes.VariantKeyReads.LoadAsync(_file, _variantKeys, cancellationToken).ConfigureAwait(false);
         }
-
-        using ScanSegments held = new ScanSegments(1);
-        Decodes decodes = new Decodes(plan, held, blockRows, live);
 
         // One evaluation window for the whole count, sized for the largest split the plan
         // produces: rented once, so a block costs no allocation.
@@ -286,7 +291,7 @@ internal sealed partial class TerminalScan
                     continue;
                 }
 
-                _metrics?.AddBlocksPruned(decodes.Pruned.Add(split, _take, live, alive: false));
+                _metrics?.AddBlocksPruned(pruned.Add(split, _take, live, alive: false));
                 if (live is not null && !live.AnyLive(split))
                 {
                     continue;
@@ -303,8 +308,7 @@ internal sealed partial class TerminalScan
                 {
                     Diagnostics.VortexEventSource.Counted(0, blocks);
                     cancellationToken.ThrowIfCancellationRequested();
-                    rows = await DecodeAndCountAsync(context, decodes, split, states, cancellationToken)
-                        .ConfigureAwait(false);
+                    rows = await CountInTurnAsync(context, decodes, split, states, cancellationToken).ConfigureAwait(false);
                 }
 
                 total += rows;
@@ -329,18 +333,18 @@ internal sealed partial class TerminalScan
     /// meets them; those they leave undecided are decoded and counted by lanes of their own, each with its own context, which
     /// take the next window's run of splits in turn and share the segments they read: a segment another lane is reading is
     /// waited for, not read again. The memory bound is a window a lane. A count on one lane decoded every split of a large
-    /// file one after the other, whatever the scan's degree.
+    /// file one after the other, whatever the scan's degree. Short of room for all of them, the lanes beside the caller's end,
+    /// and it counts what they left.
     /// </summary>
     private async ValueTask<long> LanesAsync(
         SplitPlan plan, BlockMask? live, ZonePruner? zones, long blockRows, bool stopAtFirst, GroupCounts? groups, CancellationToken cancellationToken)
     {
         long total = 0;
-        using ScanSegments held = new ScanSegments(Math.Max(_degree, 2));
-        Decodes decodes = new Decodes(plan, held, blockRows, live);
+        BlockTally pruned = new BlockTally(blockRows);
 
-        // The undecided splits, their runs of one window, and which of them are counted: blocks of the pool counted in the
-        // pass's account, since their number grows with the file's splits (132 000 in a day's object), where a list of
-        // them, its runs and its marks were allocated past the governor at every count on lanes.
+        // The undecided splits, their runs of one window, and which of them are counted: blocks of the pool, since their number
+        // grows with the file's splits (132 000 in a day's object), where a list of them, its runs and its marks were allocated
+        // at every count on lanes.
         Block<RowRange> undecided = default;
         Block<int> runs = default;
         Block<bool> done = default;
@@ -355,7 +359,7 @@ internal sealed partial class TerminalScan
                     continue;
                 }
 
-                _metrics?.AddBlocksPruned(decodes.Pruned.Add(split, _take, live, alive: false));
+                _metrics?.AddBlocksPruned(pruned.Add(split, _take, live, alive: false));
                 if (live is not null && !live.AnyLive(split))
                 {
                     continue;
@@ -406,19 +410,26 @@ internal sealed partial class TerminalScan
             }
 
             Append(ref runs, runCount, splits);
-            done = Blocks.Rent<bool>(Account, splits);
+            done = Blocks.Rent<bool>(splits);
             done.Clear();
-            LaneWork work = new LaneWork(runCount, done, stopAtFirst);
+            using Decodes decodes = new Decodes(this, plan, Math.Max(_degree, 2), blockRows, live);
+            LaneWork work = new LaneWork(runs, runCount, done, stopAtFirst);
             using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             using ReadsAhead? ahead = await ReadsAhead.StartAsync(
-                this, held, plan, undecided, splits, grows: stopAtFirst, live, keys, stop.Token).ConfigureAwait(false);
+                this, decodes, undecided, splits, grows: stopAtFirst, live, keys, stop.Token).ConfigureAwait(false);
 
             // The caller's lane and lanes of the session's free, the degree at most, each holding its lane until it ends. No
             // lane throws: each keeps its failure in the work's state, the first of them thrown here.
-            Task[] running = Execution.Lanes.Start(_file.Session.Lanes, Math.Min(_degree, runCount) - 1, _ => new ValueTask(LaneAsync()));
-            await LaneAsync().ConfigureAwait(false);
-            await Execution.HeldLane.AwaitAsync(new ValueTask(Task.WhenAll(running))).ConfigureAwait(false);
-            await ReadsAhead.EndAsync(ahead).ConfigureAwait(false);
+            Task[] running = Execution.Lanes.Start(
+                _file.Session.Lanes, Math.Min(_degree, runCount) - 1, _ => new ValueTask(LaneAsync(isCallers: false)));
+            decodes.Alone = AloneAsync;
+            await LaneAsync(isCallers: true).ConfigureAwait(false);
+            await AloneAsync().ConfigureAwait(false);
+            if (work.HasLeft)
+            {
+                await LaneAsync(isCallers: true).ConfigureAwait(false);
+            }
+
             if (work.Failure is { } failed && !work.Found)
             {
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failed);
@@ -426,7 +437,14 @@ internal sealed partial class TerminalScan
 
             return total + work.Counted;
 
-            async Task LaneAsync()
+            // Waits for the lanes beside the caller's and for the reads ahead, called off.
+            async ValueTask AloneAsync()
+            {
+                await Execution.HeldLane.AwaitAsync(new ValueTask(Task.WhenAll(running))).ConfigureAwait(false);
+                await ReadsAhead.EndAsync(ahead).ConfigureAwait(false);
+            }
+
+            async Task LaneAsync(bool isCallers)
             {
                 // Rented inside the guard, so that a lane short of its context or its block fails into the work's state, as
                 // its decode does, and never out of the lane.
@@ -434,18 +452,42 @@ internal sealed partial class TerminalScan
                 Block<byte> states = default;
                 try
                 {
-                    context = Rent(live);
+                    context = Rent(live, isCallers ? decodes.Room.Account : decodes.Room.Ahead);
                     context.Granules = _granules is { } geometry ? new Indexes.GranulePlans(geometry, _file, _take, live, _rows, context.GranuleScratch) : null;
                     context.VariantKeys = keys;
                     Lane lane = new Lane();
                     states = Blocks.Rent<byte>(Math.Max(capacity, 1));
-                    for (int run = work.Take(); run >= 0; run = work.Take())
+                    while (work.TryTake(isCallers, out int i, out int end))
                     {
-                        for (int i = runs[run]; i < runs[run + 1]; i++)
+                        for (; i < end; i++)
                         {
+                            if (!isCallers && decodes.IsNarrow)
+                            {
+                                work.Leave(i, end);
+                                return;
+                            }
+
                             lane.Start(i);
                             ahead?.Begun(i);
-                            long rows = await DecodeAndCountAsync(context, decodes, undecided[i], states, stop.Token, lane).ConfigureAwait(false);
+                            long rows;
+                            if (isCallers)
+                            {
+                                rows = await CountInTurnAsync(context, decodes, undecided[i], states, stop.Token, lane).ConfigureAwait(false);
+                            }
+                            else
+                            {
+                                try
+                                {
+                                    rows = await DecodeAndCountAsync(context, decodes, undecided[i], states, stop.Token, lane).ConfigureAwait(false);
+                                }
+                                catch (VortexMemoryException refused) when (refused.Asked > 0)
+                                {
+                                    // One lane fewer: the caller's counts what this one leaves.
+                                    work.Leave(i, end);
+                                    return;
+                                }
+                            }
+
                             groups?.Counted(undecided[i], rows);
 
                             // The segments no split from the last one counted before the first still uncounted asked for,
@@ -454,7 +496,7 @@ internal sealed partial class TerminalScan
                             // the chunk is larger than a split, and has not claimed it yet.
                             if (work.Done(i) is int floor and > 0)
                             {
-                                held.Release(Lane.FirstBatch(floor - 1));
+                                decodes.Held.Release(Lane.FirstBatch(floor - 1));
                             }
 
                             if (work.Add(rows))
@@ -475,6 +517,10 @@ internal sealed partial class TerminalScan
                         }
                     }
                 }
+                catch (VortexMemoryException refused) when (!isCallers && refused.Asked > 0)
+                {
+                    // No room for the lane's context: it took nothing yet.
+                }
                 catch (Exception failure)
                 {
                     if (work.Fail(failure))
@@ -494,33 +540,36 @@ internal sealed partial class TerminalScan
         }
         finally
         {
-            Blocks.Return(Account, undecided);
-            Blocks.Return(Account, runs);
-            Blocks.Return(Account, done);
+            Blocks.Return(undecided);
+            Blocks.Return(runs);
+            Blocks.Return(done);
         }
     }
 
-    /// <summary>Puts <paramref name="value"/> at <paramref name="at"/>, the block doubled in the pass's account when full.</summary>
+    /// <summary>Puts <paramref name="value"/> at <paramref name="at"/>, the block doubled when full.</summary>
     private void Append<T>(ref Block<T> block, int at, T value)
         where T : unmanaged
     {
         if (at >= block.Length)
         {
-            Blocks.Grow(Account, ref block, (int)Math.Min(Math.Max(64L, 2L * block.Length), Array.MaxLength));
+            Blocks.Grow(ref block, (int)Math.Min(Math.Max(64L, 2L * block.Length), Array.MaxLength));
         }
 
         block[at] = value;
     }
 
     /// <summary>
-    /// The runs of splits the lanes of a count take in turn, the rows they counted, the first split not counted yet, and how
-    /// the count ended.
+    /// The runs of splits the lanes of a count take in turn, those a lane short of room left to the caller's, the rows they
+    /// counted, the first split not counted yet, and how the count ended.
     /// </summary>
-    private sealed class LaneWork(int runs, Block<bool> done, bool stopAtFirst)
+    private sealed class LaneWork(Block<int> runs, int count, Block<bool> done, bool stopAtFirst)
     {
         // One mark a split, cleared; the pass's block, given back by the pass once every lane ended.
         private readonly Block<bool> _done = done;
         private readonly Lock _gate = new Lock();
+
+        // What the lanes that ended left of the run they were counting, each from a split to the end of its run.
+        private readonly Stack<(int Split, int End)> _left = new Stack<(int Split, int End)>();
         private int _floor;
         private int _next = -1;
         private long _counted;
@@ -554,16 +603,59 @@ internal sealed partial class TerminalScan
         /// <summary>Whether a lane found the row a count that stops at its first asked for, or failed.</summary>
         internal bool Ended => Volatile.Read(ref _ended) != 0;
 
-        /// <summary>The next run to count, or -1 once none is left or the count has ended.</summary>
-        internal int Take()
+        /// <summary>
+        /// Takes the next run to count, its splits from <paramref name="split"/> to before <paramref name="end"/>: for the
+        /// caller's lane, what the others left comes first. False once none is left or the count has ended.
+        /// </summary>
+        internal bool TryTake(bool isCallers, out int split, out int end)
         {
+            (split, end) = (0, 0);
             if (Ended)
             {
-                return -1;
+                return false;
+            }
+
+            if (isCallers)
+            {
+                lock (_gate)
+                {
+                    if (_left.TryPop(out (int Split, int End) left))
+                    {
+                        (split, end) = left;
+                        return true;
+                    }
+                }
             }
 
             int next = Interlocked.Increment(ref _next);
-            return next < runs ? next : -1;
+            if (next >= count)
+            {
+                return false;
+            }
+
+            (split, end) = (runs[next], runs[next + 1]);
+            return true;
+        }
+
+        /// <summary>Leaves the splits from <paramref name="split"/> to before <paramref name="end"/> to the caller's lane.</summary>
+        internal void Leave(int split, int end)
+        {
+            lock (_gate)
+            {
+                _left.Push((split, end));
+            }
+        }
+
+        /// <summary>Whether a lane left splits nobody took since.</summary>
+        internal bool HasLeft
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _left.Count > 0;
+                }
+            }
         }
 
         /// <summary>Adds a split's rows; true when that ends a count that stops at its first row.</summary>
@@ -610,12 +702,20 @@ internal sealed partial class TerminalScan
     private sealed class Lane : SegmentWaiter
     {
         private long _batch;
+        private int _split;
 
         /// <summary>The number of the first read of the <paramref name="split"/>-th split of the walk, made ahead of the lane.</summary>
         internal static long FirstBatch(int split) => (long)split * 3;
 
         /// <summary>Starts the <paramref name="split"/>-th split of the walk.</summary>
-        internal void Start(int split) => _batch = FirstBatch(split) + 1;
+        internal void Start(int split)
+        {
+            _split = split;
+            StartAgain();
+        }
+
+        /// <summary>Starts the split again, or another part of it: its reads take the same numbers.</summary>
+        internal void StartAgain() => _batch = FirstBatch(_split) + 1;
 
         /// <summary>The number of the lane's next read of its split.</summary>
         internal long NextBatch() => _batch++;
@@ -715,6 +815,38 @@ internal sealed partial class TerminalScan
         count = 0;
         return verdict.IsNoneTrue;
     }
+
+    /// <summary>
+    /// <see cref="DecodeAndCountAsync"/> on the caller's flow, which waits for the room a split lacks once nothing else of the
+    /// pass holds any, and decodes it a part at a time when the memory will never have room for all of it.
+    /// </summary>
+    /// <exception cref="VortexMemoryException">The memory will never have the room for one row of the split, or for a block of the file it is read from.</exception>
+    private async ValueTask<long> CountInTurnAsync(
+        ScanContext context, Decodes decodes, RowRange split, Block<byte> states, CancellationToken cancellationToken, Lane? lane = null)
+    {
+        long rows = 0;
+        RowRange part = split;
+        while (!part.IsEmpty)
+        {
+            part = await decodes.FitAsync(part, cancellationToken).ConfigureAwait(false);
+            lane?.StartAgain();
+            try
+            {
+                rows += await DecodeAndCountAsync(context, decodes, part, states, cancellationToken, lane).ConfigureAwait(false);
+                part = Next(split, part);
+            }
+            catch (VortexMemoryException refused) when (decodes.IsRefused(refused))
+            {
+                context.LetBatchBlocksGo();
+            }
+        }
+
+        return rows;
+    }
+
+    /// <summary>What comes after <paramref name="part"/> in <paramref name="split"/>, as many rows at most; empty at its end.</summary>
+    private static RowRange Next(RowRange split, RowRange part) =>
+        part.End >= split.End ? RowRange.Empty : new RowRange(part.End, Math.Min(split.End, part.End + part.Length));
 
     /// <summary>
     /// The third tier: the filter offered to its column's encoding, which answers with the rows it keeps, as a scan offers it;
@@ -868,9 +1000,18 @@ internal sealed partial class TerminalScan
                 context.Segments.Complete();
             }
         }
-        catch
+        catch (Exception failure)
         {
-            decodes.Held.Abandon(batch);
+            if (failure is VortexMemoryException { Asked: > 0 })
+            {
+                // Asked again, once there is room.
+                decodes.Held.Withdraw(batch);
+            }
+            else
+            {
+                decodes.Held.Abandon(batch);
+            }
+
             throw;
         }
 
@@ -895,25 +1036,115 @@ internal sealed partial class TerminalScan
         return root;
     }
 
-    /// <summary>What the decodes of one terminal share: the plan, the segments held between splits, and the blocks counted.</summary>
-    /// <param name="plan">The plan that cut the splits, which says the window each belongs to.</param>
-    /// <param name="held">The segments held between splits.</param>
-    /// <param name="blockRows">The rows of a block of <paramref name="live"/>.</param>
-    /// <param name="live">The filter's mask of live blocks, which says which blocks of a split count as decoded; null for all.</param>
-    private sealed class Decodes(SplitPlan plan, ScanSegments held, long blockRows, BlockMask? live)
+    /// <summary>
+    /// What the decodes of one terminal share: the plan, the segments held between splits, the blocks counted, and the room
+    /// they take their memory in.
+    /// </summary>
+    private sealed class Decodes : IDisposable
     {
-        internal SplitPlan Plan { get; } = plan;
+        private readonly WorkLease _lease;
 
-        internal ScanSegments Held { get; } = held;
+        // Over the end of the segments held, which whoever lacks room lets go of at any time.
+        private readonly Lock _gate = new Lock();
+        private bool _isNarrow;
+        private bool _ended;
 
-        internal BlockMask? Live { get; } = live;
+        /// <param name="scan">The terminal.</param>
+        /// <param name="plan">The plan that cut the splits, which says the window each belongs to.</param>
+        /// <param name="lanes">The lanes that decode them.</param>
+        /// <param name="blockRows">The rows of a block of <paramref name="live"/>.</param>
+        /// <param name="live">The filter's mask of live blocks, which says which blocks of a split count as decoded; null for all.</param>
+        internal Decodes(TerminalScan scan, SplitPlan plan, int lanes, long blockRows, BlockMask? live)
+        {
+            Plan = plan;
+            Live = live;
+            Decoded = new BlockTally(blockRows);
+            _lease = new WorkLease(scan.Work, scan._file.Session);
+            Room = _lease.Work.OpenRoom();
+            Held = new ScanSegments(lanes);
+            Room.LetAheadGo = LetAheadGo;
+        }
+
+        internal SplitPlan Plan { get; }
+
+        internal ScanSegments Held { get; }
+
+        internal BlockMask? Live { get; }
+
+        /// <summary>The terminal's memory: its caller's lane waits for it, the others and what is read ahead take what is there.</summary>
+        internal Room Room { get; }
+
+        /// <summary>Whether someone lacked the room the terminal had: its lanes but the caller's end, and nothing more is read ahead.</summary>
+        internal bool IsNarrow => Volatile.Read(ref _isNarrow);
+
+        /// <summary>Waits for all that takes memory beside the caller's lane to end, told to by <see cref="IsNarrow"/>; null for nothing.</summary>
+        internal Func<ValueTask>? Alone { get; set; }
 
         /// <summary>The number of the next split decoded.</summary>
-        internal long Next;
+        internal long Next { get; set; }
 
-        internal BlockTally Decoded = new BlockTally(blockRows);
+        // A field, whose state each split counted moves: a block two splits share counts once.
+        internal BlockTally Decoded;
 
-        internal BlockTally Pruned = new BlockTally(blockRows);
+        /// <summary>Whether <paramref name="refused"/> says the caller's lane lacked room.</summary>
+        internal bool IsRefused(VortexMemoryException refused) => refused.Asked > 0 && Room.IsRefused;
+
+        /// <summary>
+        /// Before the caller's lane decodes <paramref name="part"/>, or decodes it again: waits for all its last attempt lacked.
+        /// The part to decode, its first half when the memory will never have that much.
+        /// </summary>
+        /// <exception cref="VortexMemoryException">One row takes more than the memory will ever have.</exception>
+        internal ValueTask<RowRange> FitAsync(RowRange part, CancellationToken cancellationToken) =>
+            Room.IsRefused ? WaitAsync(part, cancellationToken) : new ValueTask<RowRange>(part);
+
+        private async ValueTask<RowRange> WaitAsync(RowRange part, CancellationToken cancellationToken)
+        {
+            // Nothing of the terminal is held while its caller waits but what others would have to give back.
+            LetAheadGo();
+            if (Alone is { } alone)
+            {
+                await alone().ConfigureAwait(false);
+                LetAheadGo();
+            }
+
+            if (await Room.FitAsync(cancellationToken).ConfigureAwait(false))
+            {
+                return part;
+            }
+
+            if (part.Length <= 1)
+            {
+                throw Room.TooMuch();
+            }
+
+            Room.Smaller();
+            return new RowRange(part.Start, part.Start + (part.Length / 2));
+        }
+
+        /// <summary>Has the lanes beside the caller's end, and lets go of the segments held, which whoever asks for reads again. On any flow.</summary>
+        private void LetAheadGo()
+        {
+            Volatile.Write(ref _isNarrow, true);
+            lock (_gate)
+            {
+                if (!_ended)
+                {
+                    Held.Forget(-1);
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (_gate)
+            {
+                _ended = true;
+                Held.Dispose();
+            }
+
+            Room.Dispose();
+            _lease.Dispose();
+        }
     }
 
     /// <summary>The rows of a decoded split the filter keeps; without a take, row <c>i</c> of the split is file row <paramref name="start"/> + <c>i</c>.</summary>
@@ -958,9 +1189,9 @@ internal sealed partial class TerminalScan
     /// stays as it is encoded, and a filter judges a dictionary's distinct values once: a count of two conditions over texts
     /// of a thousand values takes a third of the time it does on the texts put back a row each.
     /// </summary>
-    private ScanContext Rent(BlockMask? live)
+    private ScanContext Rent(BlockMask? live, MemoryAccount account)
     {
-        ScanContext context = ScanContexts.Shared.Rent(_file, Account);
+        ScanContext context = ScanContexts.Shared.Rent(_file, account);
         context.KeepEncodings = true;
         context.LiveBlocks = live;
         context.Metrics = _metrics;
@@ -1141,10 +1372,9 @@ internal sealed partial class TerminalScan
         int unbounded = undecided?.Count ?? 0;
         int count = unbounded + (candidates?.Count ?? 0);
         BlockMask scope = new BlockMask(_tree.Root.RowCount, SplitPlan.NaturalBatchRows(_tree));
-        using LentContext lent = new LentContext(Rent(scope));
+        using Decodes decodes = new Decodes(this, plan, lanes: 2, live?.BlockRows ?? scope.BlockRows, live);
+        using LentContext lent = new LentContext(Rent(scope, decodes.Room.Account));
         ScanContext context = lent.Context;
-        using ScanSegments held = new ScanSegments(2);
-        Decodes decodes = new Decodes(plan, held, live?.BlockRows ?? scope.BlockRows, live);
         int capacity = (int)Math.Min(plan.MaxRows, int.MaxValue);
         Block<byte> states = default;
         Block<int> indices = default;
@@ -1154,7 +1384,7 @@ internal sealed partial class TerminalScan
         {
             states = Blocks.Rent<byte>(Math.Max(capacity, 1));
             indices = Blocks.Rent<int>(Math.Max(capacity, 1));
-            splits = Blocks.Rent<RowRange>(Account, count);
+            splits = Blocks.Rent<RowRange>(count);
             for (int i = 0; i < count; i++)
             {
                 splits[i] = i < unbounded ? undecided![i] : candidates![i - unbounded].Split;
@@ -1162,7 +1392,8 @@ internal sealed partial class TerminalScan
 
             Lane lane = new Lane();
             ahead = await ReadsAhead.StartAsync(
-                this, held, plan, splits, count, grows: true, live: null, keys: null, cancellationToken).ConfigureAwait(false);
+                this, decodes, splits, count, grows: true, live: null, keys: null, cancellationToken).ConfigureAwait(false);
+            decodes.Alone = () => ReadsAhead.EndAsync(ahead);
             for (int i = 0; i < count; i++)
             {
                 if (i >= unbounded && best.Kind != FilterLiteralKind.Null && !Beats(candidates![i - unbounded].Bound, best, wantMin, numeric))
@@ -1177,14 +1408,28 @@ internal sealed partial class TerminalScan
                 }
 
                 cancellationToken.ThrowIfCancellationRequested();
-                scope.KeepOnly(splits[i]);
                 lane.Start(i);
                 ahead?.Begun(i);
-                FilterLiteral found = await DecodeExtremeAsync(
-                    context, decodes, splits[i], field, wantMin, states, indices, lane, cancellationToken)
-                    .ConfigureAwait(false);
-                held.Release(Lane.FirstBatch(i));
-                Keep(ref best, found, wantMin, numeric);
+                RowRange part = splits[i];
+                while (!part.IsEmpty)
+                {
+                    part = await decodes.FitAsync(part, cancellationToken).ConfigureAwait(false);
+                    scope.KeepOnly(part);
+                    lane.StartAgain();
+                    try
+                    {
+                        FilterLiteral found = await DecodeExtremeAsync(context, decodes, part, field, wantMin, states, indices, lane, cancellationToken)
+                            .ConfigureAwait(false);
+                        Keep(ref best, found, wantMin, numeric);
+                        part = Next(splits[i], part);
+                    }
+                    catch (VortexMemoryException refused) when (decodes.IsRefused(refused))
+                    {
+                        context.LetBatchBlocksGo();
+                    }
+                }
+
+                decodes.Held.Release(Lane.FirstBatch(i));
             }
         }
         finally
@@ -1192,7 +1437,7 @@ internal sealed partial class TerminalScan
             // The reads of the splits that no longer matter are called off, and waited for.
             await ReadsAhead.EndAsync(ahead).ConfigureAwait(false);
             ahead?.Dispose();
-            Blocks.Return(Account, splits);
+            Blocks.Return(splits);
             Blocks.Return(indices);
             Blocks.Return(states);
         }

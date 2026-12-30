@@ -7,6 +7,7 @@ using Vorticity.Compute;
 using Vorticity.Execution;
 using Vorticity.IO;
 using Vorticity.Layouts;
+using Vorticity.Paging;
 using Vorticity.Serialization.Schemas;
 
 namespace Vorticity.Scanning;
@@ -18,7 +19,7 @@ namespace Vorticity.Scanning;
 /// <remarks>
 /// <para>
 /// A window is what lies between two boundaries of the plan, where a chunk of some column ends: every split of a window asks
-/// for the same segments, so that a window is what a read brings and what the memory reserved for one holds. Splits counted
+/// for the same segments, so that a window is what a read brings. Splits counted
 /// one by one, eight of 8 192 rows read ahead lay in one chunk of 65 536 and made one read.
 /// </para>
 /// <para>
@@ -37,6 +38,11 @@ namespace Vorticity.Scanning;
 /// A read ahead that fails is no failure of the pass: nothing more is read ahead, and the lanes read what they lack
 /// themselves, and meet the failure again if it lasts.
 /// </para>
+/// <para>
+/// What it holds is counted as it is read, and may be let go of at any time by whoever lacks the room
+/// (<see cref="LetGoOfAll"/>): the lanes read it again in their own. It then reads half as far ahead, as it does when it is
+/// itself refused a block, and one window further at each read that lands.
+/// </para>
 /// </remarks>
 internal sealed class SegmentsAhead : IAsyncDisposable
 {
@@ -47,7 +53,7 @@ internal sealed class SegmentsAhead : IAsyncDisposable
     private readonly BlockMask? _live;
     private readonly RowSelection? _take;
     private readonly Range[] _ranges;
-    private readonly int _places;
+    private readonly int _most;
     private readonly bool _forRows;
     private readonly ReadAheadPool? _pool;
     private readonly int _borrowable;
@@ -63,6 +69,9 @@ internal sealed class SegmentsAhead : IAsyncDisposable
 
     // The first range of the order no lane may have begun, the windows read that no lane entered, and those none left behind.
     private int _queued;
+
+    // The windows read ahead at most now: under the most it was given while the memory is short.
+    private int _places;
     private int _ahead;
     private int _kept;
     private int _borrowed;
@@ -72,6 +81,10 @@ internal sealed class SegmentsAhead : IAsyncDisposable
     private bool _atOnce;
     private bool _stopped;
     private bool _disposed;
+
+    // Where what is read is counted; null until the first lane reads.
+    private WorkLease _lease;
+    private Room? _room;
 
     /// <param name="file">The file read.</param>
     /// <param name="tree">Its layout.</param>
@@ -98,6 +111,7 @@ internal sealed class SegmentsAhead : IAsyncDisposable
         _plan = plan;
         _live = live;
         _take = take;
+        _most = places;
         _places = places;
         _forRows = forRows;
         _pool = pool;
@@ -116,8 +130,54 @@ internal sealed class SegmentsAhead : IAsyncDisposable
         _ended = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
     }
 
-    /// <summary>Whom the blocks the reads fill are counted for; set before the first lane reads.</summary>
-    internal MemoryAccount Account { get; set; } = MemoryAccount.Kept;
+    /// <summary>
+    /// Counts what is read in the memory of <paramref name="work"/>, or of a work of its own when it is null: called once,
+    /// before the first lane reads.
+    /// </summary>
+    internal void Under(Work? work)
+    {
+        _lease = new WorkLease(work, _file.Session);
+        _room = _lease.Work.OpenRoom();
+        _room.LetAheadGo = LetGoOfAll;
+    }
+
+    /// <summary>
+    /// Lets go of every segment held, for whoever lacks the room: a lane that took one keeps its own reference, and one that
+    /// comes to it reads it itself. On any flow.
+    /// </summary>
+    private void LetGoOfAll()
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _places /= 2;
+            foreach (Held held in _held.Values)
+            {
+                if (held.Owner is { } owner)
+                {
+                    held.Owner = null;
+                    held.View = default;
+                    owner.Release();
+                    _dropped.Add(held);
+                }
+            }
+
+            foreach (Held held in _dropped)
+            {
+                _held.Remove((held.Offset, held.Length));
+            }
+
+            _dropped.Clear();
+        }
+    }
+
+    // What the last call of LetGoOfAll let go of, under the lock.
+    private readonly List<Held> _dropped = [];
+
 
     /// <summary>The chunks of the variant columns the lanes read through some shredded keys alone; null for none.</summary>
     internal Indexes.VariantKeyReads? VariantKeys { get; set; }
@@ -221,6 +281,8 @@ internal sealed class SegmentsAhead : IAsyncDisposable
 
             _asked.Dispose();
             _ended.Dispose();
+            _room?.Dispose();
+            _lease.Dispose();
         }
     }
 
@@ -365,7 +427,8 @@ internal sealed class SegmentsAhead : IAsyncDisposable
     {
         foreach (Held held in window.Needs)
         {
-            if (--held.Uses == 0)
+            // One let go of for want of room is held no more: what is under its place was read again since.
+            if (--held.Uses == 0 && (held.Owner is not null || held.Landing is not null))
             {
                 _held.Remove((held.Offset, held.Length));
                 held.Owner?.Release();
@@ -535,7 +598,7 @@ internal sealed class SegmentsAhead : IAsyncDisposable
         _kept++;
         if (flight is not null)
         {
-            flight.Requests.Account = Account;
+            flight.Requests.Account = _room?.Ahead ?? MemoryAccount.Kept;
             _flights.Add(flight);
             flight.Read = new ValueTask(ReadAsync(flight));
         }
@@ -575,12 +638,18 @@ internal sealed class SegmentsAhead : IAsyncDisposable
     {
         await Execution.Lanes.LeaveFromTask();
         bool read = false;
+        bool refused = false;
         try
         {
             ValueTask reading = _file.Segments.ReadManyAsync(flight.Requests, _ended.Token);
             Volatile.Write(ref _atOnce, reading.IsCompleted);
             await reading.ConfigureAwait(false);
             read = true;
+        }
+        catch (VortexMemoryException failure) when (failure.Asked > 0)
+        {
+            // The lanes that wait for what it was to bring read it in the room they have.
+            refused = true;
         }
         catch (Exception failure) when (failure is not OutOfMemoryException)
         {
@@ -589,12 +658,15 @@ internal sealed class SegmentsAhead : IAsyncDisposable
         }
         finally
         {
-            Land(flight, read);
+            Land(flight, read, refused);
         }
     }
 
-    /// <summary>Holds what <paramref name="flight"/> brought for the windows that need it, and wakes the lanes that wait for it.</summary>
-    private void Land(Flight flight, bool read)
+    /// <summary>
+    /// Holds what <paramref name="flight"/> brought for the windows that need it, and wakes the lanes that wait for it: nothing
+    /// when it did not read, and the reads go on when it was <paramref name="refused"/> its room.
+    /// </summary>
+    private void Land(Flight flight, bool read, bool refused)
     {
         TaskCompletionSource landing = flight.Landing;
         lock (_gate)
@@ -620,7 +692,8 @@ internal sealed class SegmentsAhead : IAsyncDisposable
                 }
             }
 
-            _stopped |= !read;
+            _stopped |= !read && !refused;
+            _places = read ? Math.Min(_most, _places + 1) : _places / 2;
             flight.Requests.Release();
             flight.Brings.Clear();
             flight.Landing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -694,7 +767,8 @@ internal sealed class SegmentsAhead : IAsyncDisposable
         {
             foreach (Held held in range.Windows[w].Needs)
             {
-                if (held.Offset <= spec.Offset && spec.Offset + spec.Length <= held.Offset + held.Length)
+                if ((held.Owner is not null || held.Landing is not null)
+                    && held.Offset <= spec.Offset && spec.Offset + spec.Length <= held.Offset + held.Length)
                 {
                     return held;
                 }
@@ -766,7 +840,7 @@ internal sealed class SegmentsAhead : IAsyncDisposable
         /// </summary>
         internal void Past(RowRange split, long delivered)
         {
-            if (Oldest == 0 || split.Start >= Oldest || (_pass._forRows && _pass._reach < _pass._places))
+            if (Oldest == 0 || split.Start >= Oldest || (_pass._forRows && _pass._reach < _pass._most))
             {
                 _pass.Past(this, split, delivered);
             }

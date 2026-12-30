@@ -10,6 +10,7 @@ using Vorticity.Expressions;
 using Vorticity.IO;
 using Vorticity.Keys;
 using Vorticity.Layouts;
+using Vorticity.Paging;
 using Vorticity.Scanning;
 
 namespace Vorticity;
@@ -50,7 +51,7 @@ internal sealed class UnionScanSource : ScanSource, IRowsCapability, IStatistics
     private readonly MovedPlaces?[] _moved;
 
     /// <summary>A member's places, counted from its first row, and the take and the memory they were moved and held for.</summary>
-    private sealed record MovedPlaces(ReadOnlyMemory<long> Take, Aggregating.QueryMemory? Memory, long[] Places);
+    private sealed record MovedPlaces(ReadOnlyMemory<long> Take, Work? Work, long[] Places);
 
     /// <param name="members">The sources, in the order of their rows: one or more, of one session and one schema, each knowing its rows before a read.</param>
     /// <exception cref="ArgumentException">No source, sources of two sessions or two schemas, or one that does not know its rows.</exception>
@@ -154,18 +155,19 @@ internal sealed class UnionScanSource : ScanSource, IRowsCapability, IStatistics
     public IAsyncEnumerable<RecordBatch> BatchesAsync(ScanSpec spec, ScanCounters metrics) =>
         spec.MatchesNothing ? System.Linq.AsyncEnumerable.Empty<RecordBatch>()
         : spec.OrderPath is not null ? SortedAsync(spec, metrics)
-        : spec.Memory is null ? QuestionAsync(spec, metrics)
+        : spec.Work is null ? QuestionAsync(spec, metrics)
         : ConcatAsync(spec, metrics);
 
     /// <summary>
-    /// The batches of a scan of the set that is a question of its own: every member's scan under one memory, made as it
-    /// starts and given back as it ends, where each member's made its own.
+    /// The batches of a scan of the set that is a question of its own: every member's scan in one work, begun as it
+    /// starts and ended as it ends, where each member's began its own.
     /// </summary>
     private async IAsyncEnumerable<RecordBatch> QuestionAsync(ScanSpec spec, ScanCounters metrics, [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        using QueryMemory.Lease lease = QueryMemory.For(spec, Session);
-        await foreach (RecordBatch batch in ConcatAsync(spec.Under(lease.Memory), metrics, cancellationToken).ConfigureAwait(false))
+        using WorkOwner owner = new WorkOwner(QueryMemoryBudget.Start(Session));
+        await foreach (RecordBatch batch in ConcatAsync(spec.Under(owner.Work), metrics, cancellationToken).ConfigureAwait(false))
         {
+            using Work.Visit away = owner.Work.AtCaller();
             yield return batch;
         }
     }
@@ -348,8 +350,8 @@ internal sealed class UnionScanSource : ScanSource, IRowsCapability, IStatistics
     /// The rows <paramref name="spec"/> keeps, in the order of the column it asks, nulls last, ties in the order of the
     /// rows. Each member is asked for its own rows in that order, so that a member that orders by no key source refuses as
     /// it would alone, and a set orders what its members order and nothing else. One member's rows come as it gives them;
-    /// those of several are merged under the session's memory budget, in memory while it holds them and by runs on the
-    /// scratch otherwise: a blocking stage, the members sharing no order a merge could follow as they are read.
+    /// those of several are sorted under the session's memory budget, in memory while it holds them and by runs set aside
+    /// otherwise: a blocking stage, the members sharing no order a merge could follow as they are read.
     /// </summary>
     private async IAsyncEnumerable<RecordBatch> SortedAsync(ScanSpec spec, ScanCounters metrics, [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
@@ -373,10 +375,10 @@ internal sealed class UnionScanSource : ScanSource, IRowsCapability, IStatistics
         FieldMask mask = new FieldMaskBuilder().Include(spec.Projection ?? FieldMask.All).Include(ToolPaths.Resolve(Schema, path)).Build();
         VortexSchema schema = mask.IsAll ? Schema : ToolPaths.Project(Schema, mask);
 
-        // One question over every member: their rows and the sort under one memory.
-        using QueryMemory.Lease lease = QueryMemory.For(spec, Session);
-        QueryMemory memory = lease.Memory;
-        ScanSpec kept = spec.Under(memory) with
+        // One question over every member: their rows and the sort in one work.
+        using WorkOwner? owner = spec.Work is null ? new WorkOwner(QueryMemoryBudget.Start(Session)) : null;
+        Work work = spec.Work ?? owner!.Work;
+        ScanSpec kept = spec.Under(work) with
         {
             Backward = false,
             Projection = mask,
@@ -398,7 +400,7 @@ internal sealed class UnionScanSource : ScanSource, IRowsCapability, IStatistics
         }
 
         SortKey key = new SortKey(new ColumnFieldExpr(path), TopRows.TypeOf(this, path), spec.Descending);
-        ExternalSort sort = new ExternalSort(Session, schema, [key], delivered, memory, GroupBatches.Rows);
+        ExternalSort sort = new ExternalSort(Session, schema, [key], delivered, work, GroupBatches.Rows);
         await using (sort.ConfigureAwait(false))
         {
             await foreach (RecordBatch batch in ConcatAsync(kept, metrics, cancellationToken).ConfigureAwait(false))
@@ -406,11 +408,12 @@ internal sealed class UnionScanSource : ScanSource, IRowsCapability, IStatistics
                 await sort.AddAsync(batch, cancellationToken).ConfigureAwait(false);
             }
 
-            IAsyncEnumerator<RecordBatch> sorted = await sort.SortedAsync(cancellationToken).ConfigureAwait(false);
+            IAsyncEnumerator<RecordBatch> sorted = sort.Sorted(cancellationToken);
             try
             {
                 while (await sorted.MoveNextAsync().ConfigureAwait(false))
                 {
+                    using Work.Visit away = owner?.Work.AtCaller() ?? default;
                     yield return sorted.Current;
                 }
             }
@@ -458,25 +461,24 @@ internal sealed class UnionScanSource : ScanSource, IRowsCapability, IStatistics
                 return null;
             }
 
-            // The first member reads its places where they lie; another one a copy counted from its first row, held in the
-            // question's memory until the question ends, and made once for the question's asks of the same take.
+            // The first member reads its places where they lie; another one a copy counted from its first row, made once for
+            // the question's asks of the same take.
             ReadOnlyMemory<long> own = take.Slice(first, last - first);
             if (start != 0)
             {
-                if (Volatile.Read(ref _moved[m]) is { } kept && kept.Take.Equals(take) && ReferenceEquals(kept.Memory, spec.Memory))
+                if (Volatile.Read(ref _moved[m]) is { } kept && kept.Take.Equals(take) && ReferenceEquals(kept.Work, spec.Work))
                 {
                     own = kept.Places;
                 }
                 else
                 {
-                    spec.Memory?.HoldOn((long)(last - first) * sizeof(long));
                     long[] moved = new long[last - first];
                     for (int i = 0; i < moved.Length; i++)
                     {
                         moved[i] = places[first + i] - start;
                     }
 
-                    Volatile.Write(ref _moved[m], new MovedPlaces(take, spec.Memory, moved));
+                    Volatile.Write(ref _moved[m], new MovedPlaces(take, spec.Work, moved));
                     own = moved;
                 }
             }

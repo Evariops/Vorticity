@@ -223,19 +223,7 @@ internal sealed class FileScanSource : ScanSource, IRowsCapability, IStatisticsC
         : Refuted(spec) ? RefusedAsync(spec, metrics)
         : _file.Source.CostsNoRoundTrip || spec is not { ReadAhead: null, OrderPath: null, Handover: null, Options.Prefetch: 1 }
             ? Builder(spec, metrics).ExecuteAsync()
-            : AheadAsync(spec, metrics);
-
-    /// <summary>The batches of a scan of rows over a store whose read is a round trip, its reads ahead reserved while it reads.</summary>
-    private async IAsyncEnumerable<RecordBatch> AheadAsync(
-        ScanSpec spec, ScanCounters metrics, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
-    {
-        ScanBuilder scan = Builder(spec, metrics);
-        using Aggregating.QueryMemory.Reservation ahead = scan.ReserveReadsAhead(spec.Memory);
-        await foreach (RecordBatch batch in scan.ExecuteAsync().WithCancellation(cancellationToken).ConfigureAwait(false))
-        {
-            yield return batch;
-        }
-    }
+            : Builder(spec, metrics).WithReadsAhead().ExecuteAsync();
 
     /// <summary>The file's rows the pass reads as the ranges of one list; none when its statistics refute the filter.</summary>
     public ValueTask<RowRange[][]?> StrataAsync(ScanSpec pass, long rangeBytes, CancellationToken cancellationToken)
@@ -281,8 +269,7 @@ internal sealed class FileScanSource : ScanSource, IRowsCapability, IStatisticsC
         ScanBuilder builder = Builder(spec, metrics);
         if (await builder.TallyDirectoriesAsync(question, excluded: null, cancellationToken).ConfigureAwait(false) is { } left)
         {
-            using Aggregating.QueryMemory.Reservation ahead = builder.ForCensus().ReserveReadsAhead(question.Memory);
-            await PathQuestions.CountAsync(builder.ExecuteAsync(), question, left, cancellationToken).ConfigureAwait(false);
+            await PathQuestions.CountAsync(builder.ForCensus().WithReadsAhead().ExecuteAsync(), question, left, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -551,7 +538,7 @@ internal sealed class FileScanSource : ScanSource, IRowsCapability, IStatisticsC
     /// <summary>The engine's builder for <paramref name="spec"/>.</summary>
     internal ScanBuilder Builder(ScanSpec spec, ScanCounters metrics)
     {
-        ScanBuilder builder = _file.ScanBuilder().WithMetrics(metrics).WithVariantKeys(spec.VariantKeys).WithZoneKeys(spec.ZoneKeys).WithAccount(spec.Account);
+        ScanBuilder builder = _file.ScanBuilder().WithMetrics(metrics).WithVariantKeys(spec.VariantKeys).WithZoneKeys(spec.ZoneKeys).WithWork(spec.Work);
         if (spec.Projection is { } mask)
         {
             builder.ProjectMask(in mask);

@@ -76,33 +76,24 @@ internal sealed class ReadAheadPool : IDisposable
     internal static int ForRows(int splits) => splits | RowsBit;
 
     /// <summary>
-    /// Reserves the splits a scan that serves no pass reads ahead, each of <paramref name="split"/> bytes at most: as many as
-    /// a pass's lanes keep in flight together (<see cref="AggregationEngine.TotalAhead"/>), <paramref name="most"/> at most,
-    /// in <paramref name="question"/>'s memory or in one of its own for a scan asked of no question; half as many at a time
-    /// while they would take more than a quarter of what the budget has left. The default, and <paramref name="ahead"/> 0,
-    /// when that leaves fewer than two: the scan then reads what it decodes.
+    /// The splits a scan reads ahead, each of <paramref name="split"/> bytes at most: as many as a pass's lanes keep in flight
+    /// together (<see cref="AggregationEngine.TotalAhead"/>), <paramref name="most"/> at most, half as many at a time while
+    /// they would take more than a quarter of <paramref name="limit"/>, the bytes its work may ever hold. 0 when that leaves
+    /// fewer than two: the scan then reads what it decodes.
     /// </summary>
-    internal static QueryMemory.Reservation Reserve(QueryMemory? question, VortexSession session, long split, int most, out int ahead)
+    /// <remarks>
+    /// How far a scan looks, and nothing it is owed: what it reads is counted as it is read (<see cref="Room.Ahead"/>), and
+    /// what the memory has no room for then is read in its turn.
+    /// </remarks>
+    internal static int Within(long limit, long split, int most)
     {
-        QueryMemory memory = question ?? QueryMemory.Start(session);
-        ahead = Math.Min(AggregationEngine.TotalAhead(split), most);
-        while (ahead >= BatchAsyncEnumerator.ReadAheadSplits && !(memory.CanGrow(4 * ahead * split) && memory.TryGrow(ahead * split)))
+        int ahead = Math.Min(AggregationEngine.TotalAhead(split), most);
+        while (ahead >= BatchAsyncEnumerator.ReadAheadSplits && ahead * split > limit / 4)
         {
             ahead /= 2;
         }
 
-        if (ahead >= BatchAsyncEnumerator.ReadAheadSplits)
-        {
-            return new QueryMemory.Reservation(memory, ahead * split, owned: question is null);
-        }
-
-        if (question is null)
-        {
-            memory.Dispose();
-        }
-
-        ahead = 0;
-        return default;
+        return ahead >= BatchAsyncEnumerator.ReadAheadSplits ? ahead : 0;
     }
 
     /// <summary>Whether <see cref="ForRows"/> made the count.</summary>
@@ -169,20 +160,18 @@ internal sealed class ReadAheadPool : IDisposable
 }
 
 /// <summary>
-/// What the ranges of a stream of groups read, read ahead for all their lanes together: the segments, the pool that carries
-/// them to the lanes' scans, and their bytes reserved in the question's memory.
+/// What the ranges of a stream of groups read, read ahead for all their lanes together: the segments, and the pool that
+/// carries them to the lanes' scans.
 /// </summary>
 internal sealed class PassReads : IAsyncDisposable
 {
     private readonly ReadAheadPool _pool;
     private readonly SegmentsAhead _reads;
-    private readonly QueryMemory.Reservation _reserved;
 
-    private PassReads(ReadAheadPool pool, SegmentsAhead reads, QueryMemory.Reservation reserved)
+    private PassReads(ReadAheadPool pool, SegmentsAhead reads)
     {
         _pool = pool;
         _reads = reads;
-        _reserved = reserved;
         pool.Reads = reads;
     }
 
@@ -191,24 +180,31 @@ internal sealed class PassReads : IAsyncDisposable
 
     /// <summary>
     /// The segments <paramref name="lanes"/> lanes at once ask for as they read <paramref name="ranges"/> of
-    /// <paramref name="pass"/>, in that order, under <paramref name="memory"/>; null when nothing is read ahead for them all.
+    /// <paramref name="pass"/>, in that order, in the memory of <paramref name="work"/>; null when nothing is read ahead for them all.
     /// </summary>
     internal static PassReads? Begin(
-        ScanSource source, ScanSpec pass, RowRange[] ranges, int lanes, QueryMemory memory, CancellationToken cancellationToken)
+        ScanSource source, ScanSpec pass, RowRange[] ranges, int lanes, Work work, CancellationToken cancellationToken)
     {
         if (source is not FileScanSource file || file.File.Source.CostsNoRoundTrip || file.ReadAheadBytes(pass) is not (> 0 and var window))
         {
             return null;
         }
 
-        QueryMemory.Reservation reserved = ReadAheadPool.Reserve(memory, source.Session, window, AggregationEngine.ReadAheadMost, out int places);
-        if (AggregationEngine.ReadsAhead(source, pass, ranges, lanes, places, cancellationToken) is { } reads
-            && ReadAheadPool.Lend(lanes) is { } pool)
+        int places = ReadAheadPool.Within(work.Limit, window, AggregationEngine.ReadAheadMost);
+        return places > 0 && ReadAheadPool.Lend(lanes) is { } pool
+            ? Under(pool, AggregationEngine.ReadsAhead(source, pass.Under(work), ranges, lanes, places, cancellationToken))
+            : null;
+    }
+
+    /// <summary><paramref name="reads"/> carried by <paramref name="pool"/>, which goes back when there are none.</summary>
+    private static PassReads? Under(ReadAheadPool pool, SegmentsAhead? reads)
+    {
+        if (reads is not null)
         {
-            return new PassReads(pool, reads, reserved);
+            return new PassReads(pool, reads);
         }
 
-        reserved.Dispose();
+        pool.Dispose();
         return null;
     }
 
@@ -216,6 +212,5 @@ internal sealed class PassReads : IAsyncDisposable
     {
         _pool.Dispose();
         await _reads.DisposeAsync().ConfigureAwait(false);
-        _reserved.Dispose();
     }
 }
