@@ -68,15 +68,14 @@ public sealed class PinnedFreeRestTests
 
         // The room taken but 1 MiB, then 4 MiB asked: short of room, the budget asks the memory kept back, and no collection,
         // where the holes counted as what a collection gives back had it ask one, a sixteenth of the ceiling being less. Nor
-        // does what the collector keeps committed, but in a 32-bit process on Windows, where it is more than that.
+        // does what the collector keeps committed and free, which the next blocks take without one.
         long room = process.CeilingBytes - Mib;
         Assert.True(process.TryReserve(room));
-        long worth = VortexDiagnostics.GetMemoryReport().LimitBytes / 16;
-        long expected = QueryMemoryBudget.CollectionsAsked + (reclaimable >= worth && !Environment.Is64BitProcess ? 1 : 0);
+        long asked = QueryMemoryBudget.CollectionsAsked;
         try
         {
             Assert.False(process.TryReserve(4 * Mib));
-            Assert.True(expected == QueryMemoryBudget.CollectionsAsked, $"{QueryMemoryBudget.CollectionsAsked} collections asked for {reclaimable:N0} reclaimable, {worth:N0} being worth one");
+            Assert.True(asked == QueryMemoryBudget.CollectionsAsked, $"{QueryMemoryBudget.CollectionsAsked - asked} collections asked for, {reclaimable:N0} bytes committed and free");
         }
         finally
         {
