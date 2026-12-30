@@ -29,7 +29,7 @@ internal sealed class RunPaths(VortexSessionOptions options)
         if (_directory is null)
         {
             string directory = ScratchDirectories.Of(options.ScratchDirectory);
-            if (GroupCore.InMemory(directory))
+            if (DiskSpace.InMemory(directory))
             {
                 throw new VortexMemoryException(
                     $"The sort needs to write runs, and its scratch directory {directory} lies on a file system in memory, which would take the memory the runs give back. Give its session a ScratchDirectory on a disk.");
@@ -39,7 +39,7 @@ internal sealed class RunPaths(VortexSessionOptions options)
             SweepLeftovers(directory);
         }
 
-        if (GroupCore.Free(_directory) is long free && free - bytes < free / 10)
+        if (DiskSpace.Free(_directory) is long free && free - bytes < free / 10)
         {
             throw new VortexMemoryException($"The sort needs to write a run of {bytes:N0} bytes, and its scratch directory {_directory} keeps too little free space.");
         }

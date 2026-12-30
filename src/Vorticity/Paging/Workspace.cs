@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
+using Vorticity.Aggregating;
 using Vorticity.Buffers;
 using Vorticity.Execution;
 
@@ -72,7 +73,7 @@ internal sealed class Workspace : MemoryHolder, IDisposable
         _scratchBytes = (int)Blocks.BytesFor<byte>(scratchBytes);
         _places[0].Turn = uint.MaxValue;
         _ready = _scratchBytes == 0;
-        Wanted = Engine.InPages(_scratchBytes);
+        Wanted = Work.InPages(_scratchBytes);
     }
 
     /// <summary>The bytes of its blocks in memory, its scratch among them. Written by who holds it, read by the engine to choose.</summary>
@@ -82,7 +83,7 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     internal long Credit => _credit;
 
     /// <summary>The bytes of the pages it received that lie on disk.</summary>
-    internal long Away => (long)_away.Count * Engine.PageBytes;
+    internal long Away => (long)_away.Count * Work.PageBytes;
 
     /// <summary>Whether nobody holds it.</summary>
     internal bool IsAtRest => Volatile.Read(ref _state) == AtRest;
@@ -94,7 +95,7 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     internal bool IsOwed => _gaveTo is not null;
 
     /// <summary>Whether laying it out gives enough back: it holds a quarter more than the last layout left it with.</summary>
-    internal bool CanGive => _failure is null && Present > Math.Max(Atomic.Read(in _least) * 5 / 4, _scratchBytes + ((long)LeastPages * Engine.PageBytes));
+    internal bool CanGive => _failure is null && Present > Math.Max(Atomic.Read(in _least) * 5 / 4, _scratchBytes + ((long)LeastPages * Work.PageBytes));
 
     /// <summary>Whether laying it out gives anything back: for the last resort, when nothing else moves.</summary>
     internal bool HasMore => _failure is null && Present > Math.Max(Atomic.Read(in _least), _scratchBytes);
@@ -143,14 +144,39 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     internal bool TryRent(int bytes, bool clears, out Block block)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(bytes);
-        long size = Blocks.BytesFor<byte>(bytes);
+        if (!TryTake(Blocks.BytesFor<byte>(bytes)))
+        {
+            block = default;
+            return false;
+        }
+
+        byte[] rented = Blocks.Rent<byte>(bytes).Array();
+        if (clears)
+        {
+            rented.AsSpan(0, bytes).Clear();
+        }
+
+        block = new Block(Put(rented), bytes);
+        return true;
+    }
+
+    /// <summary>
+    /// Counts <paramref name="size"/> bytes the state takes, more pages taken for them when there is room: what a table holds
+    /// behind views of its elements, and not as blocks of the space (<see cref="TableArrays"/>).
+    /// </summary>
+    internal bool TryTake(long size)
+    {
+        if (IsAtRest)
+        {
+            throw new InvalidOperationException("A state takes memory within a step alone: nothing else keeps it from being laid out meanwhile.");
+        }
+
         if (_credit < size)
         {
-            long pages = Engine.InPages(size - _credit);
+            long pages = Work.InPages(size - _credit);
             if (!Engine.TryTake(this, pages))
             {
                 Wanted = pages;
-                block = default;
                 return false;
             }
 
@@ -162,16 +188,12 @@ internal sealed class Workspace : MemoryHolder, IDisposable
             Engine.Forget(this);
         }
 
-        byte[] rented = Blocks.Rent<byte>(bytes).Array();
-        if (clears)
-        {
-            rented.AsSpan(0, bytes).Clear();
-        }
-
-        block = new Block(Put(rented), bytes);
         Cut(size);
         return true;
     }
+
+    /// <summary>The <paramref name="size"/> bytes the state took go back to the credit (<see cref="TryTake"/>).</summary>
+    internal void Give(long size) => Cut(-size);
 
     /// <summary>Gives a block back to the credit (<see cref="Step.Return"/>).</summary>
     internal void Return(Block block)
@@ -218,7 +240,7 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     internal Block Receive(PageAddress address, int used)
     {
         uint id = Put(null);
-        Block block = new Block(id, Engine.PageBytes);
+        Block block = new Block(id, Work.PageBytes);
         _away.Push(new AwayPage(block.Place, address, used));
         _ready = false;
         return block;
@@ -263,12 +285,12 @@ internal sealed class Workspace : MemoryHolder, IDisposable
             }
             else
             {
-                Wanted = Engine.InPages(Wanted + unused);
+                Wanted = Work.InPages(Wanted + unused);
             }
         }
         else
         {
-            unused -= unused % Engine.PageBytes;
+            unused -= unused % Work.PageBytes;
             if (IsOwed)
             {
                 Engine.Forget(this);
@@ -347,7 +369,7 @@ internal sealed class Workspace : MemoryHolder, IDisposable
         {
             throw new VortexMemoryException(string.Create(
                 CultureInfo.InvariantCulture,
-                $"One step asks for {Wanted:N0} bytes at once, and its state holds {Present:N0}: more than the {Engine.Ceiling:N0} bytes the whole memory has."));
+                $"One step asks for {Wanted:N0} bytes at once, and its state holds {Present:N0}: more than the {Work.Limit:N0} bytes its memory budget has."));
         }
 
         try
@@ -362,14 +384,14 @@ internal sealed class Workspace : MemoryHolder, IDisposable
             _failure?.Throw();
             if (_halfway)
             {
-                Engine.GoesOn(begins: true);
+                Engine.GoesOn(Work, begins: true);
                 try
                 {
                     await LayAsync(cancellationToken).ConfigureAwait(false);
                 }
                 finally
                 {
-                    Engine.GoesOn(begins: false);
+                    Engine.GoesOn(Work, begins: false);
                 }
 
                 _failure?.Throw();
@@ -377,7 +399,7 @@ internal sealed class Workspace : MemoryHolder, IDisposable
 
             while (_away.TryPeek(out AwayPage page))
             {
-                byte[] bytes = Blocks.Rent<byte>(Engine.PageBytes).Array();
+                byte[] bytes = Blocks.Rent<byte>(Work.PageBytes).Array();
                 bool read = false;
                 try
                 {

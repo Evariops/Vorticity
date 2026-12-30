@@ -2,6 +2,7 @@ using System;
 using System.Threading;
 using Vorticity.Buffers;
 using Vorticity.Execution;
+using Vorticity.Paging;
 
 namespace Vorticity;
 
@@ -40,10 +41,13 @@ internal sealed class ProcessHeap
     // Taken by every writer of the last reading.
     private readonly Lock _gate = new Lock();
     private Reading _last = new Reading(-1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-    private long _measured;
+    private readonly MemoryCeiling _ceiling;
 
-    /// <summary>The bytes the work measures now, its blocks' for nearly all of them.</summary>
-    internal long Measured => Atomic.Read(ref _measured);
+    /// <summary>The heap of the process, whose work is under <paramref name="ceiling"/>.</summary>
+    internal ProcessHeap(MemoryCeiling ceiling) => _ceiling = ceiling;
+
+    /// <summary>The bytes the work holds now, which the engine counts.</summary>
+    internal long Measured => _ceiling.Taken;
 
     // What the threads that make way for a new block are about to allocate (QueryMemoryBudget.MakeWay).
     private static long s_coming;
@@ -74,9 +78,6 @@ internal sealed class ProcessHeap
 
     /// <summary>The bytes the pools keep for the next blocks, those free in the slabs with them.</summary>
     internal static long Kept => Blocks.KeptBytes + MemoryAccount.Pool.HeldBytes;
-
-    /// <summary>The work measures <paramref name="delta"/> bytes more, or less.</summary>
-    internal void Measure(long delta) => Atomic.Add(ref _measured, delta);
 
     /// <summary>The bytes in use in the heap now, garbage and the pinned heap's holes with them, as far as the counts tell.</summary>
     internal long InUse => InUseOf(Volatile.Read(ref _last)) + Volatile.Read(ref _last).PinnedFree;

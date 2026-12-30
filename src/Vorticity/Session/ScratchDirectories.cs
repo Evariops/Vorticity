@@ -59,7 +59,7 @@ internal static class ScratchDirectories
             temporary,
             Environment.GetEnvironmentVariable("XDG_CACHE_HOME"),
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            GroupCore.InMemory);
+            DiskSpace.InMemory);
         if (string.Equals(chosen, temporary, StringComparison.Ordinal))
         {
             return temporary;

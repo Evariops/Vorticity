@@ -82,7 +82,7 @@ internal sealed class Spool : MemoryHolder, IDisposable
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(used);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(used, page.Length);
         Workspace giver = from.Space;
-        if (page.Length != Engine.PageBytes || giver.Work != Work)
+        if (page.Length != Work.PageBytes || giver.Work != Work)
         {
             throw new ArgumentException("A spool takes whole pages, of its own work.", nameof(page));
         }

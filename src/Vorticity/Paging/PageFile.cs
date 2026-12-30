@@ -244,7 +244,7 @@ internal sealed class PageFile : IDisposable
 
             if (_stream is null)
             {
-                _directory = ScratchDirectories.Of(_options.Directory);
+                _directory = ScratchDirectory();
                 _stream = Create(_directory);
                 _cipher = _options.Seals ? Cipher() : null;
             }
@@ -260,6 +260,16 @@ internal sealed class PageFile : IDisposable
             address = new PageAddress(slot, _writes++, Tag: default);
             return true;
         }
+    }
+
+    /// <summary>Where the file goes: on a disk, or the pages would take the memory they are to give back.</summary>
+    private string ScratchDirectory()
+    {
+        string directory = ScratchDirectories.Of(_options.Directory);
+        return !DiskSpace.InMemory(directory)
+            ? directory
+            : throw new VortexMemoryException(
+                $"The work needs to write what its memory has no room for, and its scratch directory {directory} lies on a file system in memory, which would take the memory writing gives back. Give its session a ScratchDirectory on a disk, or a larger QueryMemoryBudget.");
     }
 
     private FileStream Enter()

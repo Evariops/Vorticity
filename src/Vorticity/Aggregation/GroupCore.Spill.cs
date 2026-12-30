@@ -939,38 +939,6 @@ internal sealed partial class GroupCore
             System.Globalization.CultureInfo.InvariantCulture,
             $"The {what} asks for {bytes:N0} bytes of scratch more, past its scratch budget of {budget.CeilingBytes:N0} bytes, {budget.ReservedBytes:N0} of which the queries under it hold. Give its session a larger ScratchBudget, a larger QueryMemoryBudget, which spills less, or group by fewer keys at once."));
 
-    /// <summary>The bytes free where <paramref name="directory"/> lies, or null when the system does not tell.</summary>
-    internal static long? Free(string directory)
-    {
-        try
-        {
-            string? full = Path.GetFullPath(directory);
-            if (OperatingSystem.IsWindows())
-            {
-                // A drive's letter alone names a drive there: a share's root names none.
-                return Path.GetPathRoot(full) is [_, ':', ..] root ? new DriveInfo(root).AvailableFreeSpace : null;
-            }
-
-            // The system tells of any directory it is asked, so of the first of its parents when it is not made yet. Looked for
-            // among the mounts instead, 26 of them listed at each call, a plan of a compaction took 61 us and 21 KB a partition
-            // due, where the directory asked takes 1.3 us (2026-12-24).
-            while (full is not null && !Directory.Exists(full))
-            {
-                full = Path.GetDirectoryName(full);
-            }
-
-            return full is null ? null : new DriveInfo(full).AvailableFreeSpace;
-        }
-        catch (IOException)
-        {
-            return null;
-        }
-        catch (UnauthorizedAccessException)
-        {
-            return null;
-        }
-    }
-
     /// <summary>
     /// The parts never spilled let go once their groups are delivered, before the spilled ones come back,
     /// and what the account kept reserved, the slabs of the batches among it, given back to the query: the parts
@@ -989,39 +957,4 @@ internal sealed partial class GroupCore
         _account.Clear();
     }
 
-    /// <summary>Whether <paramref name="directory"/> lies on a file system in memory, <c>tmpfs</c> or <c>ramfs</c>, as Linux's mounts say.</summary>
-    internal static bool InMemory(string directory)
-    {
-        if (!OperatingSystem.IsLinux())
-        {
-            return false;
-        }
-
-        try
-        {
-            string full = Path.GetFullPath(directory);
-            string? type = null;
-            int longest = -1;
-            foreach (string line in System.IO.File.ReadLines("/proc/mounts"))
-            {
-                string[] fields = line.Split(' ');
-                if (fields.Length >= 3 && full.StartsWith(fields[1], StringComparison.Ordinal) && fields[1].Length > longest
-                    && (full.Length == fields[1].Length || fields[1] == "/" || full[fields[1].Length] == '/'))
-                {
-                    longest = fields[1].Length;
-                    type = fields[2];
-                }
-            }
-
-            return type is "tmpfs" or "ramfs";
-        }
-        catch (IOException)
-        {
-            return false;
-        }
-        catch (UnauthorizedAccessException)
-        {
-            return false;
-        }
-    }
 }

@@ -440,7 +440,7 @@ internal static partial class DatasetCompactor
         }
 
         string scratch = ScratchDirectories.Of(dataset.Session.Options.ScratchDirectory);
-        return GroupCore.Free(scratch) is long free ? free - (free / 10) : long.MaxValue;
+        return DiskSpace.Free(scratch) is long free ? free - (free / 10) : long.MaxValue;
     }
 
 

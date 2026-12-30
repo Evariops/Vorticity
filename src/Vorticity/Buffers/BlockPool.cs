@@ -209,7 +209,7 @@ internal sealed class BlockPool : IHeldMemory
         // its slabs, and the job lost the object it was writing (2026-11-21).
         if (length <= MaxPooledLength && RentKept(length, capacity) is { } kept)
         {
-            if (!account.TryTake(capacity, reserved: 0, kept: true))
+            if (!account.TryTake(capacity))
             {
                 // Told as rented and given back, for what watches the blocks; counted nowhere, the release parks it again.
                 Watch?.Rented(kept);

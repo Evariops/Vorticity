@@ -91,7 +91,7 @@ internal sealed class JobInputs : IAsyncDisposable
 
         // A scratch in memory would take what it saves, and one with no room for the inputs would end the job half way.
         string scratch = ScratchDirectories.Of(dataset.Session.Options.ScratchDirectory);
-        if (GroupCore.InMemory(scratch))
+        if (DiskSpace.InMemory(scratch))
         {
             return null;
         }
@@ -99,7 +99,7 @@ internal sealed class JobInputs : IAsyncDisposable
         Directory.CreateDirectory(scratch);
         SweepLeftovers(scratch);
         ScratchBudget? budget = dataset.Session.Options.ScratchBudget;
-        if (budget is not null ? !budget.TryReserve(bytes) : GroupCore.Free(scratch) is long free && bytes > free - (free / 10))
+        if (budget is not null ? !budget.TryReserve(bytes) : DiskSpace.Free(scratch) is long free && bytes > free - (free / 10))
         {
             return null;
         }
