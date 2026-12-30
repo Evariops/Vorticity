@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 
 namespace Vorticity.Aggregating;
 
@@ -420,7 +421,7 @@ internal sealed partial class GroupCore
     private long _turnedAfter = -1;
 
     /// <summary>A lane turns to the core after folding <paramref name="rows"/> rows into its own table: the first one's count is kept.</summary>
-    internal void TurnedAfter(long rows) => Interlocked.CompareExchange(ref _turnedAfter, rows, -1);
+    internal void TurnedAfter(long rows) => Atomic.CompareExchange(ref _turnedAfter, rows, -1);
 
     internal AggregateSlot?[] Settled => _settled;
 
@@ -522,7 +523,7 @@ internal sealed partial class GroupCore
     }
 
     /// <summary>Counts rows a lane folded apart from its cache.</summary>
-    internal void Bypassed(int rows) => Interlocked.Add(ref _bypassed, rows);
+    internal void Bypassed(int rows) => Atomic.Add(ref _bypassed, rows);
 
     /// <summary>
     /// What the statistics say of the key, as a lane's cache reads it: no table of groups by value
@@ -558,12 +559,12 @@ internal sealed partial class GroupCore
     /// <summary>Counts a cache copied into its batches, and its groups.</summary>
     internal void Flushed(int groups)
     {
-        Interlocked.Increment(ref _flushes);
-        Interlocked.Add(ref _flushed, groups);
+        Atomic.Increment(ref _flushes);
+        Atomic.Add(ref _flushed, groups);
     }
 
     /// <summary>Counts the bytes of a sub-table a burst reads again.</summary>
-    internal void Reloaded(long bytes) => Interlocked.Add(ref _reloaded, bytes);
+    internal void Reloaded(long bytes) => Atomic.Add(ref _reloaded, bytes);
 
     /// <summary>
     /// The bytes of the slabs that <paramref name="entries"/> entries scattered over the parts may take at most, for a lane that
@@ -589,7 +590,7 @@ internal sealed partial class GroupCore
     /// </summary>
     internal PartBatch NewSlab(LaneCore lane)
     {
-        Interlocked.Add(ref _batches, SlabBatches);
+        Atomic.Add(ref _batches, SlabBatches);
         Block<ulong> slab = _account.Rent<ulong>(SlabBatches * _batchWords, zeroed: false, overdraw: lane.Pressed, lane.Step);
         lock (_freeGate)
         {
@@ -685,7 +686,7 @@ internal sealed partial class GroupCore
     internal PartBatch NewAlone(int entries, LaneCore lane)
     {
         Block<ulong> words = _account.Rent<ulong>(entries * Shape.Words, zeroed: false, overdraw: true, lane.Step);
-        Interlocked.Add(ref _alone, words.Length * sizeof(ulong));
+        Atomic.Add(ref _alone, words.Length * sizeof(ulong));
         PartBatch batch = PartBatch.Own(words, entries);
         lock (_freeGate)
         {
@@ -720,11 +721,11 @@ internal sealed partial class GroupCore
     internal void Drop(PartBatch batch)
     {
         _account.Drop(batch.Words);
-        Interlocked.Add(ref _alone, -batch.Words.Length * sizeof(ulong));
+        Atomic.Add(ref _alone, -batch.Words.Length * sizeof(ulong));
     }
 
     /// <summary>The bytes of the batches of their own not applied yet: memory that comes back as their parts apply them.</summary>
-    internal long AloneBytes => Interlocked.Read(ref _alone);
+    internal long AloneBytes => Atomic.Read(ref _alone);
 
     /// <summary>
     /// The batches lanes gave back for any lane, linked, and their <paramref name="count"/>, <paramref name="most"/> of them at
@@ -855,8 +856,8 @@ internal sealed partial class GroupCore
     {
         get
         {
-            long applied = Interlocked.Read(ref _applied);
-            return applied >= JudgedEntries && Interlocked.Read(ref _made) * 4 >= applied * 3
+            long applied = Atomic.Read(ref _applied);
+            return applied >= JudgedEntries && Atomic.Read(ref _made) * 4 >= applied * 3
                 && (_memory is null || _memory.CanGrow(_memory.Ceiling / 2));
         }
     }
@@ -878,7 +879,7 @@ internal sealed partial class GroupCore
 
                 int applied = applier.Apply(part, Interlocked.Exchange(ref part.Head.Value, null), burst: true);
                 Interlocked.Add(ref part.Pending.Value, -applied);
-                Interlocked.Increment(ref _bursts);
+                Atomic.Increment(ref _bursts);
 
                 // A burst that found the stack empty makes no progress: a lane that failed while it
                 // applied took the stack and left its count, and the next would spin on the lock forever.
@@ -905,11 +906,11 @@ internal sealed partial class GroupCore
     /// <summary>Counts entries deposited, or applied when negative, and the most pending at once: a lane's deposits come a few batches at a time, which leaves the peak a few batches a lane short.</summary>
     internal void Pend(int entries)
     {
-        long now = Interlocked.Add(ref _pending, entries);
-        long peak = Volatile.Read(ref _pendingPeak);
+        long now = Atomic.Add(ref _pending, entries);
+        long peak = Atomic.Read(ref _pendingPeak);
         while (now > peak)
         {
-            long seen = Interlocked.CompareExchange(ref _pendingPeak, now, peak);
+            long seen = Atomic.CompareExchange(ref _pendingPeak, now, peak);
             if (seen == peak)
             {
                 break;
@@ -922,8 +923,8 @@ internal sealed partial class GroupCore
     /// <summary>Counts entries applied and the groups they made.</summary>
     internal void Applied(int entries, int groups)
     {
-        Interlocked.Add(ref _applied, entries);
-        Interlocked.Add(ref _made, groups);
+        Atomic.Add(ref _applied, entries);
+        Atomic.Add(ref _made, groups);
     }
 
     /// <summary>
@@ -935,8 +936,8 @@ internal sealed partial class GroupCore
     /// </summary>
     internal void Presplit(CorePart part, int entries, CoreApplier applier)
     {
-        long applied = Interlocked.Read(ref _applied);
-        double share = applied > 0 ? (double)Interlocked.Read(ref _made) / applied : 1;
+        long applied = Atomic.Read(ref _applied);
+        double share = applied > 0 ? (double)Atomic.Read(ref _made) / applied : 1;
         long expected = part.Groups + (long)(entries * share);
         long target = Math.Max(1, _tableGroups * 3 / 4);
         if (expected <= part.Tables.Count * target)
@@ -1064,7 +1065,7 @@ internal sealed partial class GroupCore
             await Execution.Lanes.RunAsync(SessionLanes, workers, _ => ApplyPartsAsync(queue, token), failed).ConfigureAwait(false);
         }
 
-        long bytes = (Interlocked.Read(ref _batches) * _batchWords * sizeof(ulong)) + MergeNulls(lanes);
+        long bytes = (Atomic.Read(ref _batches) * _batchWords * sizeof(ulong)) + MergeNulls(lanes);
         List<GroupKeys> keys = [];
         List<AggregateSlot[]> slots = [];
         List<CorePart> spilled = [];
@@ -1142,15 +1143,15 @@ internal sealed partial class GroupCore
     /// </summary>
     internal void Held(long groups)
     {
-        long held = Interlocked.Add(ref _heldGroups, groups);
+        long held = Atomic.Add(ref _heldGroups, groups);
         long peak;
-        while (held > (peak = Volatile.Read(ref _peakGroups)) && Interlocked.CompareExchange(ref _peakGroups, held, peak) != peak)
+        while (held > (peak = Atomic.Read(ref _peakGroups)) && Atomic.CompareExchange(ref _peakGroups, held, peak) != peak)
         {
         }
     }
 
     /// <summary>The most groups the parts applied and not let go held at once, delivered part by part.</summary>
-    internal long PeakGroups => Volatile.Read(ref _peakGroups);
+    internal long PeakGroups => Atomic.Read(ref _peakGroups);
 
     /// <summary>Every lane's cache and open batches deposited, the lanes side by side, for the end to apply.</summary>
     private static ValueTask CloseAsync(Execution.LaneBudget budget, AggregationPartition[] lanes, CancellationTokenSource failed) =>
@@ -1609,24 +1610,24 @@ internal sealed partial class GroupCore
         return new CoreRun(
             Alpha,
             Capacity,
-            Interlocked.Read(ref _flushes),
-            Interlocked.Read(ref _flushed),
-            Interlocked.Read(ref _bypassed),
-            Interlocked.Read(ref _bursts),
-            Interlocked.Read(ref _pendingPeak) * Shape.Words * sizeof(ulong),
-            Interlocked.Read(ref _reloaded),
+            Atomic.Read(ref _flushes),
+            Atomic.Read(ref _flushed),
+            Atomic.Read(ref _bypassed),
+            Atomic.Read(ref _bursts),
+            Atomic.Read(ref _pendingPeak) * Shape.Words * sizeof(ulong),
+            Atomic.Read(ref _reloaded),
             tables,
             Volatile.Read(ref _splits),
-            Interlocked.Read(ref _batches) * _batchWords * sizeof(ulong))
+            Atomic.Read(ref _batches) * _batchWords * sizeof(ulong))
         {
             SpilledParts = SpilledParts,
             SpilledBytes = SpilledBytes,
             SpilledRuns = SpilledRuns,
             SpillReads = SpillReads,
-            AppliedEntries = Interlocked.Read(ref _applied),
-            MadeGroups = Interlocked.Read(ref _made),
+            AppliedEntries = Atomic.Read(ref _applied),
+            MadeGroups = Atomic.Read(ref _made),
             Reason = Reason,
-            TurnedAfterRows = Interlocked.Read(ref _turnedAfter),
+            TurnedAfterRows = Atomic.Read(ref _turnedAfter),
         };
     }
 }

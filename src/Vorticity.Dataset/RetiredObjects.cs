@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using Vorticity.Execution;
 using Vorticity.IO;
 
 namespace Vorticity.Dataset;
@@ -55,7 +56,7 @@ internal sealed class RetiredObjects
     }
 
     /// <summary>The objects deleted since the handle was opened.</summary>
-    internal long Deleted => Interlocked.Read(ref _deleted);
+    internal long Deleted => Atomic.Read(ref _deleted);
 
     private long _deleted;
 
@@ -131,7 +132,7 @@ internal sealed class RetiredObjects
             }
             finally
             {
-                Interlocked.Add(ref _deleted, deleted);
+                Atomic.Add(ref _deleted, deleted);
                 if (deleted < keys.Count)
                 {
                     // Noted again before what is not due yet, so that the next turn takes them, whether the store refused the

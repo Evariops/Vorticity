@@ -8,6 +8,7 @@ using Vorticity.Aggregating;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.Compute;
+using Vorticity.Execution;
 using Vorticity.Expressions;
 using Vorticity.Keys;
 using Vorticity.Layouts;
@@ -802,10 +803,10 @@ internal sealed partial class DatasetScanBuilder
         private long _bytes;
 
         /// <summary>The bytes held now.</summary>
-        internal long Bytes => Interlocked.Read(ref _bytes);
+        internal long Bytes => Atomic.Read(ref _bytes);
 
         /// <summary>Counts <paramref name="copy"/>, just made, by the blocks its arena holds.</summary>
-        internal void Hold(RecordBatch copy) => Interlocked.Add(ref _bytes, copy.Arena.HeldBytes(out _));
+        internal void Hold(RecordBatch copy) => Atomic.Add(ref _bytes, copy.Arena.HeldBytes(out _));
 
         /// <summary>Lets <paramref name="copy"/> go, and its bytes; nothing for one already let go.</summary>
         internal void Release(RecordBatch copy) => Release(this, copy);
@@ -820,7 +821,7 @@ internal sealed partial class DatasetScanBuilder
 
             if (ahead is not null)
             {
-                Interlocked.Add(ref ahead._bytes, -copy.Arena.HeldBytes(out _));
+                Atomic.Add(ref ahead._bytes, -copy.Arena.HeldBytes(out _));
             }
 
             copy.Dispose();

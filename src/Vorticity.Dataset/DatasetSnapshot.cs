@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
+using Vorticity.Execution;
 using Vorticity.Expressions;
 using Vorticity.IO;
 using Vorticity.Scanning;
@@ -61,7 +62,7 @@ internal sealed class DatasetSnapshot
     /// it was created later, and vacuum takes a commit only a retention window after the next one
     /// superseded it: until then every version after this one is still in the store.
     /// </summary>
-    internal DateTimeOffset KnownAt => new DateTimeOffset(Interlocked.Read(ref _knownAt), TimeSpan.Zero);
+    internal DateTimeOffset KnownAt => new DateTimeOffset(Atomic.Read(ref _knownAt), TimeSpan.Zero);
 
     /// <summary>The version's schema, which every object it holds reads as.</summary>
     internal DatasetSchema Schema { get; }
@@ -91,10 +92,10 @@ internal sealed class DatasetSnapshot
     internal void Confirm(DateTimeOffset at)
     {
         long ticks = at.UtcTicks;
-        long seen = Interlocked.Read(ref _knownAt);
+        long seen = Atomic.Read(ref _knownAt);
         while (ticks > seen)
         {
-            long found = Interlocked.CompareExchange(ref _knownAt, ticks, seen);
+            long found = Atomic.CompareExchange(ref _knownAt, ticks, seen);
             if (found == seen)
             {
                 return;

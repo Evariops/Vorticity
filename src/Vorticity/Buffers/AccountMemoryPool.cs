@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Threading;
+using Vorticity.Execution;
 
 namespace Vorticity.Buffers;
 
@@ -22,7 +23,7 @@ internal sealed class AccountMemoryPool : MemoryPool<byte>
     internal AccountMemoryPool(MemoryAccount account) => _account = account;
 
     /// <summary>The bytes the pool lent over its life: what a pipe needed of its own beside the bytes it was lent.</summary>
-    internal long Rented => Interlocked.Read(ref _rented);
+    internal long Rented => Atomic.Read(ref _rented);
 
     /// <summary>The longest block: the longest array, less the bytes it takes to align its start.</summary>
     public override int MaxBufferSize => Array.MaxLength - (VortexLimits.MaxAlignment - 1);
@@ -47,7 +48,7 @@ internal sealed class AccountMemoryPool : MemoryPool<byte>
         }
 
         BlockOwner block = _account.Rent(minBufferSize, VortexLimits.MaxAlignment);
-        Interlocked.Add(ref _rented, block.Capacity);
+        Atomic.Add(ref _rented, block.Capacity);
         return new Lease(block, block.Capacity);
     }
 

@@ -11,6 +11,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 using Vorticity.IO;
 
 namespace Vorticity.Dataset;
@@ -1244,9 +1245,9 @@ public sealed class FileObjectStore : IObjectStore
         long now = DateTime.UtcNow.Ticks;
         while (true)
         {
-            long last = Volatile.Read(ref s_lastStamp);
+            long last = Atomic.Read(ref s_lastStamp);
             long next = Math.Max(now, last + 1);
-            if (Interlocked.CompareExchange(ref s_lastStamp, next, last) == last)
+            if (Atomic.CompareExchange(ref s_lastStamp, next, last) == last)
             {
                 return new DateTime(next, DateTimeKind.Utc);
             }

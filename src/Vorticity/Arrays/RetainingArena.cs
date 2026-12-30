@@ -1,6 +1,7 @@
 using System;
 using System.Threading;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 
 namespace Vorticity.Arrays;
 
@@ -65,7 +66,7 @@ internal sealed class RetainingArena : CanonicalArena
     /// Names what the arena holds for the arenas its nodes are lent to, until it is reset: what a
     /// retained chunk is once published, after which it changes no node.
     /// </summary>
-    internal void Seal() => _generation = Interlocked.Increment(ref s_generations);
+    internal void Seal() => _generation = Atomic.Increment(ref s_generations);
 
     internal override CanonicalOrigin OriginOf(int index)
     {

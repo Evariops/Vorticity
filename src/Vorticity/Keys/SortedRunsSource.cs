@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.Compute;
+using Vorticity.Execution;
 using Vorticity.Expressions;
 using Vorticity.File;
 using Vorticity.Indexes;
@@ -579,7 +580,7 @@ internal sealed partial class SortedRunsSource : KeySource
         }
 
         Forget();
-        long most = Math.Min(Interlocked.Read(ref _walked), AheadBytes);
+        long most = Math.Min(Atomic.Read(ref _walked), AheadBytes);
         if ((long)fence.Regions[0].Length + fence.Regions[1].Length >= most)
         {
             // Read alone, by its own load.
@@ -1652,7 +1653,7 @@ internal sealed partial class SortedRunsSource : KeySource
                 rowSlot = requests.Add(SpecOf(fence.Regions[1]));
             }
 
-            Interlocked.Add(ref _walked, (long)keys.Length + (HasRows ? fence.Regions[1].Length : 0));
+            Atomic.Add(ref _walked, (long)keys.Length + (HasRows ? fence.Regions[1].Length : 0));
             int left = Take(requests, run.Meta.Origin);
             if (left > 0)
             {

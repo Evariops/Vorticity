@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.Threading;
+using Vorticity.Execution;
 
 namespace Vorticity.Writing;
 
@@ -37,10 +38,10 @@ internal sealed class RunLedger
     internal Types.Variants.VariantTake[]? Takes { get; init; }
 
     /// <summary>The runs noted so far, on the merge's thread.</summary>
-    internal long Noted => Volatile.Read(ref _noted);
+    internal long Noted => Atomic.Read(ref _noted);
 
     /// <summary>Every run numbered below is copied out of the inputs' batches.</summary>
-    internal long Copied => Volatile.Read(ref _copied);
+    internal long Copied => Atomic.Read(ref _copied);
 
     /// <summary>Notes one run that <paramref name="holder"/>, a writer's staging, keeps where it lies; on the merge's thread.</summary>
     internal void Note(object holder, ref long first)
@@ -51,13 +52,13 @@ internal sealed class RunLedger
             {
                 first = _noted;
                 _open.Add(new Opened(holder, first));
-                Volatile.Write(ref _noted, _noted + 1);
+                Atomic.Write(ref _noted, _noted + 1);
             }
 
             return;
         }
 
-        Volatile.Write(ref _noted, _noted + 1);
+        Atomic.Write(ref _noted, _noted + 1);
     }
 
     /// <summary>
@@ -83,7 +84,7 @@ internal sealed class RunLedger
             }
 
             first = -1;
-            Volatile.Write(ref _copied, _open.Count > 0 ? _open[0].First : Volatile.Read(ref _noted));
+            Atomic.Write(ref _copied, _open.Count > 0 ? _open[0].First : Atomic.Read(ref _noted));
         }
     }
 

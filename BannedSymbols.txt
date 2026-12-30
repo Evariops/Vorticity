@@ -139,3 +139,28 @@ M:System.Buffers.ArrayPool`1.Create; rent from Blocks, which every array of the 
 # the tools': their blocks are the caller's, counted nowhere.
 M:Vorticity.Arrays.CanonicalArena.#ctor(System.Int32); name the account of the arena's work: new CanonicalArena(capacity, account).
 M:Vorticity.Arrays.RetainingArena.#ctor(System.Int32); name the account of the scan whose chunks it retains: new RetainingArena(account, capacity).
+# ---------------------------------------------------------------- shared values of 64 bits
+# A 32-bit process reads and changes one by a locked instruction, which stops every core's access to memory where the value lies
+# across two lines of the cache, as one in sixteen does there: 105 microseconds each on an Intel server, 10 ns otherwise.
+# Execution.Atomic holds the one way of doing it, the same instructions in a 64-bit process, and .editorconfig lets it alone
+# call these.
+M:System.Threading.Interlocked.Add(System.Int64@,System.Int64); Execution.Atomic, whose name for it is the same: in a 32-bit process a value across two lines of the cache holds the bus of every core.
+M:System.Threading.Interlocked.Increment(System.Int64@); Execution.Atomic, whose name for it is the same: in a 32-bit process a value across two lines of the cache holds the bus of every core.
+M:System.Threading.Interlocked.Decrement(System.Int64@); Execution.Atomic, whose name for it is the same: in a 32-bit process a value across two lines of the cache holds the bus of every core.
+M:System.Threading.Interlocked.Read(System.Int64@); Execution.Atomic, whose name for it is the same: in a 32-bit process a value across two lines of the cache holds the bus of every core.
+M:System.Threading.Interlocked.Exchange(System.Int64@,System.Int64); Execution.Atomic, whose name for it is the same: in a 32-bit process a value across two lines of the cache holds the bus of every core.
+M:System.Threading.Interlocked.CompareExchange(System.Int64@,System.Int64,System.Int64); Execution.Atomic, whose name for it is the same: in a 32-bit process a value across two lines of the cache holds the bus of every core.
+M:System.Threading.Volatile.Read(System.Int64@); Execution.Atomic, whose name for it is the same: in a 32-bit process a value across two lines of the cache holds the bus of every core.
+M:System.Threading.Volatile.Write(System.Int64@,System.Int64); Execution.Atomic, whose name for it is the same: in a 32-bit process a value across two lines of the cache holds the bus of every core.
+M:System.Threading.Interlocked.Add(System.UInt64@,System.UInt64); Execution.Atomic, whose name for it is the same: in a 32-bit process a value across two lines of the cache holds the bus of every core.
+M:System.Threading.Interlocked.Increment(System.UInt64@); Execution.Atomic, whose name for it is the same: in a 32-bit process a value across two lines of the cache holds the bus of every core.
+M:System.Threading.Interlocked.Decrement(System.UInt64@); Execution.Atomic, whose name for it is the same: in a 32-bit process a value across two lines of the cache holds the bus of every core.
+M:System.Threading.Interlocked.Read(System.UInt64@); Execution.Atomic, whose name for it is the same: in a 32-bit process a value across two lines of the cache holds the bus of every core.
+M:System.Threading.Interlocked.Exchange(System.UInt64@,System.UInt64); Execution.Atomic, whose name for it is the same: in a 32-bit process a value across two lines of the cache holds the bus of every core.
+M:System.Threading.Interlocked.CompareExchange(System.UInt64@,System.UInt64,System.UInt64); Execution.Atomic, whose name for it is the same: in a 32-bit process a value across two lines of the cache holds the bus of every core.
+M:System.Threading.Volatile.Read(System.UInt64@); Execution.Atomic, whose name for it is the same: in a 32-bit process a value across two lines of the cache holds the bus of every core.
+M:System.Threading.Volatile.Write(System.UInt64@,System.UInt64); Execution.Atomic, whose name for it is the same: in a 32-bit process a value across two lines of the cache holds the bus of every core.
+M:System.Threading.Interlocked.Exchange(System.Double@,System.Double); Execution.Atomic, whose name for it is the same: in a 32-bit process a value across two lines of the cache holds the bus of every core.
+M:System.Threading.Interlocked.CompareExchange(System.Double@,System.Double,System.Double); Execution.Atomic, whose name for it is the same: in a 32-bit process a value across two lines of the cache holds the bus of every core.
+M:System.Threading.Volatile.Read(System.Double@); Execution.Atomic, whose name for it is the same: in a 32-bit process a value across two lines of the cache holds the bus of every core.
+M:System.Threading.Volatile.Write(System.Double@,System.Double); Execution.Atomic, whose name for it is the same: in a 32-bit process a value across two lines of the cache holds the bus of every core.

@@ -7,6 +7,7 @@ using System.Runtime.CompilerServices;
 using System.Threading;
 using Microsoft.Win32.SafeHandles;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 using Vorticity.Serialization.Schemas;
 
 namespace Vorticity.IO;
@@ -68,7 +69,7 @@ internal sealed unsafe class MappedFileOwner : SegmentOwner
     {
         if (Unmap())
         {
-            Interlocked.Increment(ref s_finalizedMappings);
+            Atomic.Increment(ref s_finalizedMappings);
         }
     }
 
@@ -76,7 +77,7 @@ internal sealed unsafe class MappedFileOwner : SegmentOwner
     /// How many mappings this process has unmapped from the finalizer rather than from a last
     /// release: none for a reader used correctly, and one more for each owner a test drops.
     /// </summary>
-    internal static long FinalizedMappingCount => Interlocked.Read(ref s_finalizedMappings);
+    internal static long FinalizedMappingCount => Atomic.Read(ref s_finalizedMappings);
 
     /// <summary>Maps the first <paramref name="length"/> bytes of the file behind <paramref name="handle"/>.</summary>
     /// <param name="handle">A readable file handle.</param>

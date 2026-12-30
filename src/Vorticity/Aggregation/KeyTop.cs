@@ -5,6 +5,7 @@ using System.Threading;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.Compute;
+using Vorticity.Execution;
 using Vorticity.Types;
 
 namespace Vorticity.Aggregating;
@@ -121,7 +122,7 @@ internal sealed class KeyTop
     internal bool Descending { get; }
 
     /// <summary>The groups the lanes held at most, summed: what the pass held at once at worst.</summary>
-    internal long Peak => Interlocked.Read(ref _peak);
+    internal long Peak => Atomic.Read(ref _peak);
 
     /// <summary>
     /// The tightest edge any lane's trim has set on a column's extreme, which narrows the rows of every
@@ -139,7 +140,7 @@ internal sealed class KeyTop
         get
         {
             // A row says nothing of what its group will hold, but on an extreme.
-            long edge = Closed ? long.MaxValue : Volatile.Read(ref _sharedEdge);
+            long edge = Closed ? long.MaxValue : Atomic.Read(ref _sharedEdge);
             return edge == long.MaxValue ? null : edge;
         }
     }
@@ -327,7 +328,7 @@ internal sealed class KeyTop
         if (final)
         {
             // Each lane counts once, at its fullest, however many ranges it reads.
-            Interlocked.Add(ref _peak, partition.PeakGroups - partition.PeakCounted);
+            Atomic.Add(ref _peak, partition.PeakGroups - partition.PeakCounted);
             partition.PeakCounted = partition.PeakGroups;
         }
     }
@@ -432,7 +433,7 @@ internal sealed class KeyTop
     /// </summary>
     private int Reaching(AggregationOutcome outcome, Block<int> groups, int count)
     {
-        long edge = Volatile.Read(ref _sharedEdge);
+        long edge = Atomic.Read(ref _sharedEdge);
         ResultColumn column = _order!.Keys[0].Field.Column(_query.Keys);
         if (edge == long.MaxValue || count == 0 || !column.ReadsOrder)
         {
@@ -454,10 +455,10 @@ internal sealed class KeyTop
     /// <summary>Lowers <see cref="SharedEdge"/> to <paramref name="edge"/> when it is tighter: a smaller key reaches less.</summary>
     private void Tighten(long edge)
     {
-        long shared = Volatile.Read(ref _sharedEdge);
+        long shared = Atomic.Read(ref _sharedEdge);
         while (edge < shared)
         {
-            long seen = Interlocked.CompareExchange(ref _sharedEdge, edge, shared);
+            long seen = Atomic.CompareExchange(ref _sharedEdge, edge, shared);
             if (seen == shared)
             {
                 return;

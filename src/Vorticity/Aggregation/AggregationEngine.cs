@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.Compute;
+using Vorticity.Execution;
 using Vorticity.Expressions;
 using Vorticity.Layouts;
 using Vorticity.Scanning;
@@ -151,16 +152,16 @@ internal sealed class AggregationPlan
     internal long LastGroups { get; set; }
 
     /// <summary>The groups whose runs of points crossed in the plan's last run, their rows read again (<see cref="GrowthReads"/>).</summary>
-    internal long LastGroupsReadAgain => Interlocked.Read(ref _groupsReadAgain);
+    internal long LastGroupsReadAgain => Atomic.Read(ref _groupsReadAgain);
 
     /// <summary>The rows those groups' runs lay between, read again.</summary>
-    internal long LastRowsReadAgain => Interlocked.Read(ref _rowsReadAgain);
+    internal long LastRowsReadAgain => Atomic.Read(ref _rowsReadAgain);
 
     /// <summary>The time those reads took, in <see cref="Stopwatch"/> ticks.</summary>
-    internal long LastReadAgainTicks => Interlocked.Read(ref _readAgainTicks);
+    internal long LastReadAgainTicks => Atomic.Read(ref _readAgainTicks);
 
     /// <summary>The time the settling of the growths took, the folds of every group's runs and the reads again, in <see cref="Stopwatch"/> ticks.</summary>
-    internal long LastSettleTicks => Interlocked.Read(ref _settleTicks);
+    internal long LastSettleTicks => Atomic.Read(ref _settleTicks);
 
     private long _groupsReadAgain;
     private long _rowsReadAgain;
@@ -170,21 +171,21 @@ internal sealed class AggregationPlan
     /// <summary>Counts what a settling read again, which the next run starts from nothing.</summary>
     internal void ReadAgain(long groups, long rows, long ticks = 0)
     {
-        Interlocked.Add(ref _groupsReadAgain, groups);
-        Interlocked.Add(ref _rowsReadAgain, rows);
-        Interlocked.Add(ref _readAgainTicks, ticks);
+        Atomic.Add(ref _groupsReadAgain, groups);
+        Atomic.Add(ref _rowsReadAgain, rows);
+        Atomic.Add(ref _readAgainTicks, ticks);
     }
 
     /// <summary>Counts the time a settling took.</summary>
-    internal void Settled(long ticks) => Interlocked.Add(ref _settleTicks, ticks);
+    internal void Settled(long ticks) => Atomic.Add(ref _settleTicks, ticks);
 
     /// <summary>Forgets what the last run read again.</summary>
     internal void ReadNothingAgain()
     {
-        Interlocked.Exchange(ref _groupsReadAgain, 0);
-        Interlocked.Exchange(ref _rowsReadAgain, 0);
-        Interlocked.Exchange(ref _readAgainTicks, 0);
-        Interlocked.Exchange(ref _settleTicks, 0);
+        Atomic.Exchange(ref _groupsReadAgain, 0);
+        Atomic.Exchange(ref _rowsReadAgain, 0);
+        Atomic.Exchange(ref _readAgainTicks, 0);
+        Atomic.Exchange(ref _settleTicks, 0);
     }
 
     /// <summary>The most bytes the plan's last run held of its memory budget at once.</summary>
@@ -323,10 +324,10 @@ internal sealed class AggregationPlan
     private long _peakGroups;
 
     /// <summary>The most groups the plan's last run held at once (<see cref="AggregationQuery.PeakGroups"/>).</summary>
-    internal long PeakGroups => Volatile.Read(ref _peakGroups);
+    internal long PeakGroups => Atomic.Read(ref _peakGroups);
 
     /// <summary>A run begins: it has held no group yet.</summary>
-    internal void HoldsNoGroup() => Volatile.Write(ref _peakGroups, 0);
+    internal void HoldsNoGroup() => Atomic.Write(ref _peakGroups, 0);
 
     /// <summary>
     /// The run held <paramref name="groups"/> at once, said by whichever part of it counted them: those that build its result
@@ -335,7 +336,7 @@ internal sealed class AggregationPlan
     internal void Held(long groups)
     {
         long peak;
-        while (groups > (peak = Volatile.Read(ref _peakGroups)) && Interlocked.CompareExchange(ref _peakGroups, groups, peak) != peak)
+        while (groups > (peak = Atomic.Read(ref _peakGroups)) && Atomic.CompareExchange(ref _peakGroups, groups, peak) != peak)
         {
         }
     }

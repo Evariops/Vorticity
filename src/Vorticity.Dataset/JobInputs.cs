@@ -5,6 +5,7 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Aggregating;
+using Vorticity.Execution;
 using Vorticity.IO;
 
 namespace Vorticity.Dataset;
@@ -69,7 +70,7 @@ internal sealed class JobInputs : IAsyncDisposable
     }
 
     /// <summary>The bytes copied to the scratch.</summary>
-    internal long CopiedBytes => Interlocked.Read(ref _copied);
+    internal long CopiedBytes => Atomic.Read(ref _copied);
 
     /// <summary>The store's own bytes: under a sealed dataset, those under its sealing, which the copy keeps sealed.</summary>
     private static IObjectStore StoreOf(VortexDataset dataset) => dataset.Store is SealedObjectStore sealedStore ? sealedStore.Inner : dataset.Store;
@@ -164,7 +165,7 @@ internal sealed class JobInputs : IAsyncDisposable
             }
         }
 
-        Interlocked.Add(ref _copied, length);
+        Atomic.Add(ref _copied, length);
     }
 
     /// <summary>Removes the directories of jobs a process left behind when it died, once a day old.</summary>

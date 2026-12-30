@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.IO.Hashing;
 using System.Threading;
 using System.Threading.Tasks;
+using Vorticity.Execution;
 using Vorticity.IO;
 
 namespace Vorticity.Dataset;
@@ -56,7 +57,7 @@ internal sealed class CommitPageSource : IPageSource
     }
 
     /// <summary>How many pages were read through the store rather than found in hand.</summary>
-    public long Reads => Interlocked.Read(ref _reads);
+    public long Reads => Atomic.Read(ref _reads);
 
     /// <summary>
     /// Whether the pages read through this source stay in hand for as long as it lives, besides the
@@ -319,12 +320,12 @@ internal sealed class CommitPageSource : IPageSource
             if (!TryGetLearnedStart(reference.Version, out long start))
             {
                 start = await ReadStartAsync(reference.Version, key, cancellationToken).ConfigureAwait(false);
-                Interlocked.Increment(ref _reads);
+                Atomic.Increment(ref _reads);
                 return await CommitObject
                     .ReadPageAsync(_store, key, reference, start, cancellationToken, disk).ConfigureAwait(false);
             }
 
-            Interlocked.Increment(ref _reads);
+            Atomic.Increment(ref _reads);
             try
             {
                 return await CommitObject
@@ -342,7 +343,7 @@ internal sealed class CommitPageSource : IPageSource
                     throw;
                 }
 
-                Interlocked.Increment(ref _reads);
+                Atomic.Increment(ref _reads);
                 return await CommitObject
                     .ReadPageAsync(_store, key, reference, now, cancellationToken, disk).ConfigureAwait(false);
             }
@@ -373,7 +374,7 @@ internal sealed class CommitPageSource : IPageSource
     /// <summary>Where a version's body starts, read from its preamble: one small read, remembered by the handle.</summary>
     private async ValueTask<long> ReadStartAsync(ulong version, string key, CancellationToken cancellationToken)
     {
-        Interlocked.Increment(ref _reads);
+        Atomic.Increment(ref _reads);
         long start = await CommitObject.PagesStartAsync(_store, key, cancellationToken).ConfigureAwait(false);
         Know(version, start);
         return start;

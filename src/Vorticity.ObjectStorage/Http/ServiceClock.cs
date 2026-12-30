@@ -17,10 +17,11 @@ internal sealed class ServiceClock(TimeProvider time, string header, string form
     /// <summary>The gap past which a request is taken as refused for its date, under the 15 minutes S3 and Azure tolerate.</summary>
     private static readonly TimeSpan Tolerance = TimeSpan.FromMinutes(5);
 
-    private long _offsetTicks;
+    // In seconds, all a Date tells.
+    private int _offset;
 
     /// <summary>The service's time now.</summary>
-    internal DateTimeOffset Now => time.GetUtcNow() + TimeSpan.FromTicks(Interlocked.Read(ref _offsetTicks));
+    internal DateTimeOffset Now => time.GetUtcNow() + TimeSpan.FromSeconds(Volatile.Read(ref _offset));
 
     /// <summary>
     /// Learns the service's clock from the <c>Date</c> of a refusal, and says whether the refused request
@@ -35,7 +36,7 @@ internal sealed class ServiceClock(TimeProvider time, string header, string form
             return false;
         }
 
-        Interlocked.Exchange(ref _offsetTicks, (service - time.GetUtcNow()).Ticks);
+        Volatile.Write(ref _offset, (int)Math.Round((service - time.GetUtcNow()).TotalSeconds));
         return HttpAnswers.RequestHeader(response, header) is { } value
             && DateTimeOffset.TryParseExact(value, format, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out DateTimeOffset sent)
             && (service - sent).Duration() >= Tolerance;

@@ -1280,7 +1280,7 @@ public sealed partial class VortexFileWriter
     /// <summary>Takes what <paramref name="chunk"/> held off the writer's ceiling, once: as it is written, or given up.</summary>
     private void Uncount(ColumnEmission chunk)
     {
-        Interlocked.Add(ref _gatheredHeld, -chunk.Held);
+        Atomic.Add(ref _gatheredHeld, -chunk.Held);
         chunk.Held = 0;
     }
 

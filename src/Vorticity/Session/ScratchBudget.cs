@@ -1,5 +1,6 @@
 using System;
 using System.Threading;
+using Vorticity.Execution;
 
 namespace Vorticity;
 
@@ -39,12 +40,12 @@ public sealed class ScratchBudget
     public long CeilingBytes => _ceiling;
 
     /// <summary>The bytes of scratch they hold now.</summary>
-    public long ReservedBytes => Volatile.Read(ref _reserved);
+    public long ReservedBytes => Atomic.Read(ref _reserved);
 
     /// <summary>Reserves <paramref name="bytes"/>; false, and nothing reserved, past the ceiling.</summary>
     internal bool TryReserve(long bytes)
     {
-        long reserved = Volatile.Read(ref _reserved);
+        long reserved = Atomic.Read(ref _reserved);
         while (true)
         {
             if (reserved + bytes > _ceiling)
@@ -52,7 +53,7 @@ public sealed class ScratchBudget
                 return false;
             }
 
-            long seen = Interlocked.CompareExchange(ref _reserved, reserved + bytes, reserved);
+            long seen = Atomic.CompareExchange(ref _reserved, reserved + bytes, reserved);
             if (seen == reserved)
             {
                 return true;
@@ -67,7 +68,7 @@ public sealed class ScratchBudget
     {
         if (bytes != 0)
         {
-            Interlocked.Add(ref _reserved, -bytes);
+            Atomic.Add(ref _reserved, -bytes);
         }
     }
 }

@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 using Vorticity.Serialization.Schemas;
 
 namespace Vorticity.IO;
@@ -118,7 +119,7 @@ internal sealed class ObjectStoreSource : ISegmentReader
     public async ValueTask<long> GetLengthAsync(CancellationToken cancellationToken)
     {
         ThrowIfDisposed();
-        long known = Interlocked.Read(ref _length);
+        long known = Atomic.Read(ref _length);
         if (known >= 0)
         {
             return known;
@@ -149,7 +150,7 @@ internal sealed class ObjectStoreSource : ISegmentReader
             }
 
             NoteLength(read.ObjectLength);
-            Volatile.Write(ref _tailStart, start);
+            Atomic.Write(ref _tailStart, start);
             Volatile.Write(ref _tailBytes, pad + read.BytesRead);
             if (Interlocked.CompareExchange(ref _tail, block, null) is null)
             {
@@ -189,8 +190,8 @@ internal sealed class ObjectStoreSource : ISegmentReader
         // after its start and size, so reading it first makes them current.
         if (Volatile.Read(ref _tail) is not null)
         {
-            long tailStart = Volatile.Read(ref _tailStart);
-            long known = Interlocked.Read(ref _length);
+            long tailStart = Atomic.Read(ref _tailStart);
+            long known = Atomic.Read(ref _length);
             int available = (int)Math.Min(length, known - offset);
             int pad = (int)(tailStart & (VortexLimits.MaxAlignment - 1));
             long relative = offset - tailStart + pad;
@@ -432,7 +433,7 @@ internal sealed class ObjectStoreSource : ISegmentReader
     /// </summary>
     private void NoteLength(long objectLength)
     {
-        long known = Interlocked.CompareExchange(ref _length, objectLength, -1);
+        long known = Atomic.CompareExchange(ref _length, objectLength, -1);
         if (known >= 0 && known != objectLength)
         {
             Volatile.Write(ref _lengthRefused, 1);

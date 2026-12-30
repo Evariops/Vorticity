@@ -1842,7 +1842,7 @@ public sealed partial class VortexFileWriter
             {
                 if (code == Prologues)
                 {
-                    if (failed || !writer.Prologue(flight, first: flight.Index == Volatile.Read(ref _landed)))
+                    if (failed || !writer.Prologue(flight, first: flight.Index == Atomic.Read(ref _landed)))
                     {
                         flight.Phase = FlightPhase.Alone;
                         flight.Cuts = false;

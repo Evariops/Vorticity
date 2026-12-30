@@ -8,6 +8,7 @@ using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 using Vorticity.IO;
 using Vorticity.Sealing;
 
@@ -159,14 +160,14 @@ internal sealed class SealedObjectStore : IObjectStore
     /// below the count when its commit is put, says the object may be sealed under a key the dataset no longer seals
     /// with (<see cref="DatasetOperation.KeyGeneration"/>).
     /// </summary>
-    internal long KeyGeneration => Interlocked.Read(ref _keyGeneration);
+    internal long KeyGeneration => Atomic.Read(ref _keyGeneration);
 
     /// <summary>Makes <paramref name="name"/> the key writers seal under, counting a generation when it is another key; under the gate.</summary>
     private void Adopt(KeyName name)
     {
         if (_current is not { } held || held.KeyId != name.KeyId || !held.Wrapped.AsSpan().SequenceEqual(name.Wrapped))
         {
-            Interlocked.Increment(ref _keyGeneration);
+            Atomic.Increment(ref _keyGeneration);
         }
 
         _current = name;

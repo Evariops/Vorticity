@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Threading;
+using Vorticity.Execution;
 
 namespace Vorticity.Dataset;
 
@@ -71,7 +72,7 @@ internal sealed class ClockMemo<TKey, TValue>
     internal long Floor { get; }
 
     /// <summary>The bytes it holds now.</summary>
-    internal long Held => Interlocked.Read(ref _held);
+    internal long Held => Atomic.Read(ref _held);
 
     /// <summary>The values it holds now.</summary>
     internal int Count => _slots.Count;
@@ -142,7 +143,7 @@ internal sealed class ClockMemo<TKey, TValue>
                 held -= oldest.Bytes;
             }
 
-            Interlocked.Exchange(ref _held, held);
+            Atomic.Exchange(ref _held, held);
             return true;
         }
     }
@@ -180,7 +181,7 @@ internal sealed class ClockMemo<TKey, TValue>
                 given += oldest.Bytes;
             }
 
-            Interlocked.Exchange(ref _held, held);
+            Atomic.Exchange(ref _held, held);
             if (stale)
             {
                 _turn++;
@@ -210,7 +211,7 @@ internal sealed class ClockMemo<TKey, TValue>
             }
 
             slot.Forgotten = true;
-            Interlocked.Exchange(ref _held, _held - slot.Bytes);
+            Atomic.Exchange(ref _held, _held - slot.Bytes);
             if (++_forgotten > _order.Count - _forgotten)
             {
                 for (int left = _order.Count; left > 0; left--)

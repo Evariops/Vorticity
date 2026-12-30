@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.Compute;
+using Vorticity.Execution;
 using Vorticity.Expressions;
 using Vorticity.IO;
 using Vorticity.Layouts;
@@ -180,7 +181,7 @@ internal sealed class ExternalSort : IAsyncDisposable
     /// </summary>
     internal async ValueTask GiveWayAsync(CancellationToken cancellationToken)
     {
-        if (Volatile.Read(ref _held) is > 0 and long held && held < Math.Min(QueryMemory.Chunk, _runBytes / 2) && !Volatile.Read(ref _worn))
+        if (Atomic.Read(ref _held) is > 0 and long held && held < Math.Min(QueryMemory.Chunk, _runBytes / 2) && !Volatile.Read(ref _worn))
         {
             return;
         }
@@ -233,8 +234,7 @@ internal sealed class ExternalSort : IAsyncDisposable
     /// </summary>
     private async ValueTask AppendAsync(CanonicalArena arena, int root, CancellationToken cancellationToken)
     {
-        MemoryStep? step = null;
-        bool alone = false;
+        Resumption? again = null;
         try
         {
             while (true)
@@ -243,26 +243,24 @@ internal sealed class ExternalSort : IAsyncDisposable
                 int before = store.Rows;
                 try
                 {
-                    using QueryMemory.AttemptAccount.Attempt? trying = Tries(alone);
+                    using QueryMemory.AttemptAccount.Attempt? trying = Tries(again is { Alone: true });
                     StoreRows.Append(store, arena, root, validated: true);
                     store.Commit();
                     return;
                 }
-                catch (VortexMemoryException refused) when (_memory is { } memory && refused.Asked > 0 && !alone)
+                catch (VortexMemoryException refused) when ((again ??= new Resumption(_memory)).Can(refused))
                 {
-                    long held = memory.BlocksHeld;
+                    long past = again.Past;
                     store.Truncate(before);
                     await WriteRunAsync(cancellationToken).ConfigureAwait(false);
                     LetStoreGo();
-                    step ??= memory.Step();
-                    step.Refused(Math.Max(0, held - memory.BlocksHeld), refused.Asked);
-                    alone = !await step.HoldAsync(step.Asked, cancellationToken, writes: true).ConfigureAwait(false);
+                    await again.HoldAsync(past - again.Past, refused.Asked, cancellationToken).ConfigureAwait(false);
                 }
             }
         }
         finally
         {
-            step?.Dispose();
+            again?.Dispose();
         }
     }
 
@@ -489,23 +487,22 @@ internal sealed class ExternalSort : IAsyncDisposable
         }
 
         using MemoryStep step = memory.Step();
-        bool alone = false;
+        using Resumption again = new Resumption(memory, step);
         while (true)
         {
-            using RunAccount account = AccountOfRun(memory, alone);
+            using RunAccount account = AccountOfRun(memory, again.Alone);
             long asked;
             try
             {
                 return await WritePartAsync(account, root, start, run, cancellationToken).ConfigureAwait(false);
             }
-            catch (VortexMemoryException refused) when (refused.Asked > 0 && !alone)
+            catch (VortexMemoryException refused) when (again.Can(refused))
             {
                 // The rows are the store's still, and the file its writer left unfinished is deleted: written again whole.
                 asked = refused.Asked;
             }
 
-            step.Refused(account.HeldRefused, asked);
-            alone = !await step.HoldAsync(step.Asked, cancellationToken, writes: true).ConfigureAwait(false);
+            await again.HoldAsync(Math.Max(0, account.HeldRefused - again.Kept), asked, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -1004,17 +1001,19 @@ internal sealed class ExternalSort : IAsyncDisposable
     }
 
     /// <summary>
-    /// What a batch of sorted rows, or a run merged from others, is built again under once memory was refused it: what it gave
-    /// back that its question had not reserved, and the block refused, waited for in the line of the process's budget
-    /// (<see cref="MemoryStep"/>), which refused it, then kept for its blocks, which draw on it first.
+    /// What rows gathered, a run written or merged from others, or a batch of sorted rows is built again under once memory was
+    /// refused it: what it gave back that its question had not reserved, and the block refused, waited for in the line of the
+    /// process's budget (<see cref="MemoryStep"/>), which refused it, then kept for its blocks, which draw on it first.
     /// </summary>
+    /// <param name="memory">The question's memory; null for a sort that counts none.</param>
+    /// <param name="piece">The piece of the question's work it is part of, out of the work that goes on while it waits; null for none.</param>
     /// <remarks>
     /// Asked for whole, what all the question's blocks held was reserved twice, by the merge that reserved its cursors before
     /// it opened them and by the steps that still held theirs: under a process short of memory, the first of the line took
     /// 4 MiB more past a budget of 4 that others filled. And asked of the question's own budget, where its blocks are not
     /// counted, it took up to 2.9 MiB of one of 4, once in two hundred sorts, for what another budget lacked.
     /// </remarks>
-    private sealed class Resumption(QueryMemory? memory) : IDisposable
+    private sealed class Resumption(QueryMemory? memory, MemoryStep? piece = null) : IDisposable
     {
         private long _reserved;
         private bool _alone;
@@ -1051,9 +1050,9 @@ internal sealed class ExternalSort : IAsyncDisposable
             // The question waits on its own budget's side too: none there waits for it meanwhile as for work that goes on.
             using QueryMemory process = new QueryMemory(memory.Budget.Root, memory.Began);
             using MemoryStep step = process.Step();
-            using MemoryStep own = memory.Step();
+            using MemoryStep? own = piece is null ? memory.Step() : null;
             Task<bool> wait = step.HoldAsync(asked, cancellationToken).AsTask();
-            using (own.Behind(wait))
+            using (MemoryStep.Behind(piece ?? own, wait))
             {
                 if (!await wait.ConfigureAwait(false))
                 {

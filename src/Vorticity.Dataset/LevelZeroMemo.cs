@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using Vorticity.Execution;
 using Vorticity.IO;
 using Vorticity.Scanning;
 using Vorticity.Types;
@@ -53,16 +54,16 @@ internal sealed class LevelZeroMemo : IAsyncDisposable
     private bool _disposed;
 
     /// <summary>How many times an object was read whole and shredded in memory.</summary>
-    internal long Shredded => Interlocked.Read(ref _shredded);
+    internal long Shredded => Atomic.Read(ref _shredded);
 
     /// <summary>How many leases a copy held served, with no parse.</summary>
-    internal long Served => Interlocked.Read(ref _served);
+    internal long Served => Atomic.Read(ref _served);
 
     /// <summary>How many copies the memory budget refused to keep.</summary>
-    internal long Refused => Interlocked.Read(ref _refused);
+    internal long Refused => Atomic.Read(ref _refused);
 
     /// <summary>How many leases an object served as it lies, an append having shredded the keys asked.</summary>
-    internal long AsAppended => Interlocked.Read(ref _asAppended);
+    internal long AsAppended => Atomic.Read(ref _asAppended);
 
     private long _asAppended;
 
@@ -133,7 +134,7 @@ internal sealed class LevelZeroMemo : IAsyncDisposable
         // keys as it lies: no copy is made of it, and a later question on them reads it with no look at its path maps.
         if (Lying(entry.Uid, wanted))
         {
-            Interlocked.Increment(ref _asAppended);
+            Atomic.Increment(ref _asAppended);
             return await version.RentAsync(entry, cancellationToken, rows: true).ConfigureAwait(false);
         }
 
@@ -142,7 +143,7 @@ internal sealed class LevelZeroMemo : IAsyncDisposable
         {
             if (await Indexes.VariantKeyReads.ShredsEveryAsync(lying.File, keys, cancellationToken).ConfigureAwait(false))
             {
-                Interlocked.Increment(ref _asAppended);
+                Atomic.Increment(ref _asAppended);
                 lock (_copies)
                 {
                     if (!_disposed)
@@ -222,7 +223,7 @@ internal sealed class LevelZeroMemo : IAsyncDisposable
             long reserved = Math.Max(entry.Bytes, 1);
             if (!budget.TryReserve(reserved))
             {
-                Interlocked.Increment(ref _refused);
+                Atomic.Increment(ref _refused);
                 return;
             }
 
@@ -244,11 +245,11 @@ internal sealed class LevelZeroMemo : IAsyncDisposable
             }
 
             // The reservation brought to the copy's bytes: past it, and refused the rest, the copy is let go.
-            Interlocked.Increment(ref _shredded);
+            Atomic.Increment(ref _shredded);
             if (made.Bytes > reserved && !budget.TryReserve(made.Bytes - reserved))
             {
                 budget.Release(reserved);
-                Interlocked.Increment(ref _refused);
+                Atomic.Increment(ref _refused);
                 await made.DropAsync().ConfigureAwait(false);
                 return;
             }
@@ -328,7 +329,7 @@ internal sealed class LevelZeroMemo : IAsyncDisposable
                 return null;
             }
 
-            Interlocked.Increment(ref _served);
+            Atomic.Increment(ref _served);
             return held.Lease();
         }
     }
@@ -339,7 +340,7 @@ internal sealed class LevelZeroMemo : IAsyncDisposable
     /// </summary>
     internal async ValueTask ForgetMovedAsync(DatasetSnapshot version, CancellationToken cancellationToken)
     {
-        if (!Remembers() || Interlocked.Read(ref _checked) >= (long)version.Version || Volatile.Read(ref _disposed))
+        if (!Remembers() || Atomic.Read(ref _checked) >= (long)version.Version || Volatile.Read(ref _disposed))
         {
             return;
         }
@@ -380,12 +381,12 @@ internal sealed class LevelZeroMemo : IAsyncDisposable
     /// <summary>Drops the copies of objects no longer in level 0 of <paramref name="version"/>, and forgets those it read as they lie.</summary>
     private async ValueTask ForgetAsync(DatasetSnapshot version, CancellationToken cancellationToken)
     {
-        if (!Remembers() || Interlocked.Read(ref _checked) >= (long)version.Version)
+        if (!Remembers() || Atomic.Read(ref _checked) >= (long)version.Version)
         {
             return;
         }
 
-        Interlocked.Exchange(ref _checked, (long)version.Version);
+        Atomic.Exchange(ref _checked, (long)version.Version);
 
         HashSet<UInt128> levelZero = [];
         await foreach (TreeEntry leaf in version.Levels[0].EnumerateAsync(version.Pages, cancellationToken).ConfigureAwait(false))

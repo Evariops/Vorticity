@@ -1,4 +1,5 @@
 using System.Threading;
+using Vorticity.Execution;
 
 namespace Vorticity.Buffers;
 
@@ -27,10 +28,10 @@ internal sealed class CountedAccount(MemoryAccount work, MemoryReserve? reserve 
     private long _peak;
 
     /// <summary>The bytes the piece's blocks hold now.</summary>
-    internal long Held => Volatile.Read(ref _held);
+    internal long Held => Atomic.Read(ref _held);
 
     /// <summary>The most bytes the piece's blocks held at once.</summary>
-    internal long Peak => Volatile.Read(ref _peak);
+    internal long Peak => Atomic.Read(ref _peak);
 
     /// <summary>What the piece reserves in before it rents; null for a piece that reserves nothing.</summary>
     internal MemoryReserve? Reserve => reserve;
@@ -61,11 +62,11 @@ internal sealed class CountedAccount(MemoryAccount work, MemoryReserve? reserve 
         }
 
         // A block is rented a chunk or a batch, never a row: the peak is kept on that path, one compare a block.
-        long held = Interlocked.Add(ref _held, bytes);
-        long peak = Volatile.Read(ref _peak);
+        long held = Atomic.Add(ref _held, bytes);
+        long peak = Atomic.Read(ref _peak);
         while (held > peak)
         {
-            long seen = Interlocked.CompareExchange(ref _peak, held, peak);
+            long seen = Atomic.CompareExchange(ref _peak, held, peak);
             if (seen == peak)
             {
                 break;
@@ -81,13 +82,13 @@ internal sealed class CountedAccount(MemoryAccount work, MemoryReserve? reserve 
 
     internal override void Give(long bytes)
     {
-        Interlocked.Add(ref _held, -bytes);
+        Atomic.Add(ref _held, -bytes);
         work.Give(bytes);
     }
 
     internal override void Give(long bytes, bool kept)
     {
-        Interlocked.Add(ref _held, -bytes);
+        Atomic.Add(ref _held, -bytes);
         work.Give(bytes, kept);
     }
 

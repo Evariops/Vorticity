@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Threading;
+using Vorticity.Execution;
 using Vorticity.Types;
 
 namespace Vorticity;
@@ -355,9 +356,9 @@ internal static class TimeZones
         {
             found = Find(zone);
             long bytes = KeptEntryBytes + (2L * zone.Length);
-            if (Interlocked.Read(ref s_keptBytes) + bytes <= MaxKeptBytes && Resolved.TryAdd(zone, found))
+            if (Atomic.Read(ref s_keptBytes) + bytes <= MaxKeptBytes && Resolved.TryAdd(zone, found))
             {
-                Interlocked.Add(ref s_keptBytes, bytes);
+                Atomic.Add(ref s_keptBytes, bytes);
             }
         }
 
@@ -366,7 +367,7 @@ internal static class TimeZones
     }
 
     /// <summary>What the ids kept take, as <see cref="MaxKeptBytes"/> counts them: for the tests.</summary>
-    internal static long KeptBytes => Interlocked.Read(ref s_keptBytes);
+    internal static long KeptBytes => Atomic.Read(ref s_keptBytes);
 
     private static TimeZoneInfo? Find(string zone)
     {

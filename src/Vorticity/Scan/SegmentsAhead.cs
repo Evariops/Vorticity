@@ -4,6 +4,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Buffers;
 using Vorticity.Compute;
+using Vorticity.Execution;
 using Vorticity.IO;
 using Vorticity.Layouts;
 using Vorticity.Serialization.Schemas;
@@ -291,7 +292,7 @@ internal sealed class SegmentsAhead : IAsyncDisposable
                 _ahead--;
             }
 
-            Volatile.Write(ref range.Entered, entered);
+            Atomic.Write(ref range.Entered, entered);
             WalkAhead();
         }
     }
@@ -753,7 +754,7 @@ internal sealed class SegmentsAhead : IAsyncDisposable
         /// <summary>The lane is about to ask for the segments of <paramref name="split"/>.</summary>
         internal void Enter(RowRange split)
         {
-            if (split.End > Volatile.Read(ref Entered))
+            if (split.End > Atomic.Read(ref Entered))
             {
                 _pass.Enter(this, split);
             }

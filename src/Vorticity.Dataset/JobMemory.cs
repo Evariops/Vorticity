@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 
 namespace Vorticity.Dataset;
 
@@ -135,12 +136,12 @@ internal sealed class JobMemory : IAsyncDisposable
             return true;
         }
 
-        Interlocked.Increment(ref _arenasGivenBack);
+        Atomic.Increment(ref _arenasGivenBack);
         return false;
     }
 
     /// <summary>The times an arena of the job's writers gave its blocks back rather than keep them, the job not holding what its writer held.</summary>
-    internal long ArenasGivenBack => Interlocked.Read(ref _arenasGivenBack);
+    internal long ArenasGivenBack => Atomic.Read(ref _arenasGivenBack);
 
     private long _arenasGivenBack;
 

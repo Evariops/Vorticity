@@ -3,6 +3,7 @@ using System.Threading;
 using Vorticity.Arrays;
 using Vorticity.Arrays.Decoders.Canonical;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 using Vorticity.Expressions;
 using Vorticity.Types;
 
@@ -403,7 +404,7 @@ internal sealed class FilterEvaluator
     private void EvaluateConjuncts(CanonicalArena arena, int rootIndex, int rows, Span<byte> destination)
     {
         VortexExpr[] conjuncts = _conjuncts!;
-        long order = Volatile.Read(ref _order);
+        long order = Atomic.Read(ref _order);
         int first = (int)(order & 15);
         Evaluate(conjuncts[first], arena, rootIndex, rows, default, destination, 1);
         int evaluated = destination.Length;
@@ -494,7 +495,7 @@ internal sealed class FilterEvaluator
             order |= (long)ranked[place] << (4 * place);
         }
 
-        Volatile.Write(ref _order, order);
+        Atomic.Write(ref _order, order);
     }
 
     /// <summary>

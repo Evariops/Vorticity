@@ -52,17 +52,17 @@ internal sealed class PageLanes
     /// </summary>
     internal bool TryReserve(int size, bool first)
     {
-        if (Interlocked.Add(ref _ahead, size) <= _budget || first)
+        if (Atomic.Add(ref _ahead, size) <= _budget || first)
         {
             return true;
         }
 
-        Interlocked.Add(ref _ahead, -size);
+        Atomic.Add(ref _ahead, -size);
         return false;
     }
 
     /// <summary>Gives back the bytes <see cref="TryReserve"/> reserved for a page ahead, read or dropped.</summary>
-    internal void Unreserve(int size) => Interlocked.Add(ref _ahead, -size);
+    internal void Unreserve(int size) => Atomic.Add(ref _ahead, -size);
 
     /// <summary>
     /// The decompressed bytes from which a page of <paramref name="codec"/> is worth a lane: about ten

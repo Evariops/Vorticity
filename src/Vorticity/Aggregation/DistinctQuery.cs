@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.Compute;
+using Vorticity.Execution;
 using Vorticity.Expressions;
 using Vorticity.Layouts;
 using Vorticity.Scanning;
@@ -1345,7 +1346,7 @@ internal sealed class DistinctEmitter : CoreEmitter
     }
 
     /// <summary>The most bytes of batches handed on and not given back at once.</summary>
-    internal long PeakWaiting => Volatile.Read(ref _peak);
+    internal long PeakWaiting => Atomic.Read(ref _peak);
 
     /// <summary>The batches of values handed on, in the order they were.</summary>
     internal ChannelReader<PartSlate> Emitted => _emitted.Reader;
@@ -1396,7 +1397,7 @@ internal sealed class DistinctEmitter : CoreEmitter
         Scratch.Return(ref emission.Groups);
     }
 
-    internal override bool Overflowing => !_released && Volatile.Read(ref _waiting) > Volatile.Read(ref _reserved);
+    internal override bool Overflowing => !_released && Atomic.Read(ref _waiting) > Atomic.Read(ref _reserved);
 
     /// <summary>
     /// Completes once the batches waiting for the reader fit what the budget holds for them, a tranche more asked of it
@@ -1414,11 +1415,11 @@ internal sealed class DistinctEmitter : CoreEmitter
             lock (_room)
             {
                 // Released, the result lets every tranche go under this lock: none is reserved after.
-                while (!_released && Volatile.Read(ref _waiting) > _reserved && Grow())
+                while (!_released && Atomic.Read(ref _waiting) > _reserved && Grow())
                 {
                 }
 
-                if (_released || Volatile.Read(ref _waiting) <= _reserved)
+                if (_released || Atomic.Read(ref _waiting) <= _reserved)
                 {
                     return;
                 }
@@ -1427,7 +1428,7 @@ internal sealed class DistinctEmitter : CoreEmitter
                 // awaited: one of the two sees the other.
                 TaskCompletionSource awaited = _freed ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 Interlocked.MemoryBarrier();
-                if (Volatile.Read(ref _waiting) <= _reserved)
+                if (Atomic.Read(ref _waiting) <= _reserved)
                 {
                     return;
                 }
@@ -1517,7 +1518,7 @@ internal sealed class DistinctEmitter : CoreEmitter
         {
             // The awaited read after the bytes leave, as an applier reads the bytes after it sets what it awaits: one of
             // the two sees the other.
-            Interlocked.Add(ref _waiting, -slate.Held);
+            Atomic.Add(ref _waiting, -slate.Held);
             slate.Held = 0;
             if (Volatile.Read(ref _freed) is not null)
             {
@@ -1537,7 +1538,7 @@ internal sealed class DistinctEmitter : CoreEmitter
         lock (_room)
         {
             // Released, the result lets every tranche go under this lock: none is reserved after.
-            while (!_released && Volatile.Read(ref _waiting) + bytes > _reserved && Grow())
+            while (!_released && Atomic.Read(ref _waiting) + bytes > _reserved && Grow())
             {
             }
         }
@@ -1555,7 +1556,7 @@ internal sealed class DistinctEmitter : CoreEmitter
             if (_memory is null || _memory.TryGrow(ask))
             {
                 _memory?.Measure(ask);
-                Volatile.Write(ref _reserved, _reserved + ask);
+                Atomic.Write(ref _reserved, _reserved + ask);
                 return true;
             }
         }
@@ -1570,7 +1571,7 @@ internal sealed class DistinctEmitter : CoreEmitter
     private void Peak(long waiting)
     {
         long seen;
-        while (waiting > (seen = Volatile.Read(ref _peak)) && Interlocked.CompareExchange(ref _peak, waiting, seen) != seen)
+        while (waiting > (seen = Atomic.Read(ref _peak)) && Atomic.CompareExchange(ref _peak, waiting, seen) != seen)
         {
         }
     }
@@ -1613,14 +1614,14 @@ internal sealed class DistinctEmitter : CoreEmitter
         // Counted until the reader gives it back: a reader slower than the appliers let the batches pile up in the
         // channel, uncounted, the whole result once the core's parts came back from the scratch one at a time.
         long bytes = slate.Arena.ByteSize(slate.Root);
-        if (Volatile.Read(ref _waiting) + bytes > Volatile.Read(ref _reserved))
+        if (Atomic.Read(ref _waiting) + bytes > Atomic.Read(ref _reserved))
         {
             Reserve(bytes);
         }
 
         slate.Held = bytes;
-        long waiting = Interlocked.Add(ref _waiting, bytes);
-        if (waiting > Volatile.Read(ref _peak))
+        long waiting = Atomic.Add(ref _waiting, bytes);
+        if (waiting > Atomic.Read(ref _peak))
         {
             Peak(waiting);
         }

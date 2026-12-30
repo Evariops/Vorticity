@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Threading;
+using Vorticity.Execution;
 
 namespace Vorticity.Dataset;
 
@@ -77,8 +78,8 @@ internal sealed class LayoutAdvisor
             }
 
             Counted counted = _values.GetOrAdd(value, static _ => new Counted());
-            Interlocked.Add(ref counted.Bytes, avoided);
-            Interlocked.Increment(ref counted.Objects);
+            Atomic.Add(ref counted.Bytes, avoided);
+            Atomic.Increment(ref counted.Objects);
             DatasetTelemetry.LayoutAvoidable(value, avoided);
         }
     }
@@ -89,7 +90,7 @@ internal sealed class LayoutAdvisor
         List<(string Path, long Bytes, long Objects)> ranked = [];
         foreach (KeyValuePair<string, Counted> value in _values)
         {
-            ranked.Add((value.Key, Volatile.Read(ref value.Value.Bytes), Volatile.Read(ref value.Value.Objects)));
+            ranked.Add((value.Key, Atomic.Read(ref value.Value.Bytes), Atomic.Read(ref value.Value.Objects)));
         }
 
         ranked.Sort(static (left, right) => right.Bytes != left.Bytes

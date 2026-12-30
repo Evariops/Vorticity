@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.Arm;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 using Vorticity.Types;
 using Vorticity.Types.Numerics;
 
@@ -2715,7 +2716,7 @@ internal partial class CanonicalArena
     {
         if (CountsMaterialized)
         {
-            System.Threading.Interlocked.Add(ref BytesMaterialized, bytes);
+            Atomic.Add(ref BytesMaterialized, bytes);
         }
     }
 

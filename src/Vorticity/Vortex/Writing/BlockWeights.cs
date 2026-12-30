@@ -1,4 +1,5 @@
 using System.Threading;
+using Vorticity.Execution;
 
 namespace Vorticity.Writing;
 
@@ -31,14 +32,14 @@ internal sealed class BlockWeights
     internal void Weigh(long flight, long named)
     {
         _total += named;
-        Volatile.Write(ref _through[flight % Ring], _total);
+        Atomic.Write(ref _through[flight % Ring], _total);
     }
 
     /// <summary>
     /// The bytes the flights up to <paramref name="flight"/> named, together: one of the last <see cref="Ring"/> counted;
     /// 0 for none.
     /// </summary>
-    internal long Through(long flight) => flight < 0 ? 0 : Volatile.Read(ref _through[flight % Ring]);
+    internal long Through(long flight) => flight < 0 ? 0 : Atomic.Read(ref _through[flight % Ring]);
 
     /// <summary>Forgets every flight, for the next object's writer.</summary>
     internal void Reset()

@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Threading;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 using Vorticity.IO;
 
 namespace Vorticity;
@@ -119,7 +120,7 @@ public sealed class SegmentCache : IHeldMemory
     internal static bool Passing => s_passing.Value;
 
     /// <summary>The bytes held now.</summary>
-    public long HeldBytes => Interlocked.Read(ref _size);
+    public long HeldBytes => Atomic.Read(ref _size);
 
     /// <summary>Segments served from the cache since it was created.</summary>
     public long Hits => _counts.Sum(StripedCounts.Hits);
@@ -158,7 +159,7 @@ public sealed class SegmentCache : IHeldMemory
             _sources.Clear();
             _count = 0;
             _mapped = 0;
-            Interlocked.Exchange(ref _size, 0);
+            Atomic.Exchange(ref _size, 0);
         }
 
         foreach (SegmentOwner owner in released)
@@ -337,7 +338,7 @@ public sealed class SegmentCache : IHeldMemory
                 _sources[source] = entry;
                 _count++;
                 _mapped += mapped ? 1 : 0;
-                Interlocked.Add(ref _size, length);
+                Atomic.Add(ref _size, length);
             }
         }
 
@@ -469,7 +470,7 @@ public sealed class SegmentCache : IHeldMemory
 
         _count--;
         _mapped -= entry.Mapped ? 1 : 0;
-        Interlocked.Add(ref _size, -entry.Length);
+        Atomic.Add(ref _size, -entry.Length);
     }
 
     /// <summary>Puts <paramref name="entry"/>, out of the order of use, at its head: the most recently used.</summary>
@@ -613,14 +614,14 @@ public sealed class SegmentCache : IHeldMemory
         }
 
         internal void Add(int which, long count) =>
-            Interlocked.Add(ref _counts[Stride + ((Thread.GetCurrentProcessorId() & _mask) * Stride) + which], count);
+            Atomic.Add(ref _counts[Stride + ((Thread.GetCurrentProcessorId() & _mask) * Stride) + which], count);
 
         internal long Sum(int which)
         {
             long sum = 0;
             for (int i = Stride + which; i < _counts.Length; i += Stride)
             {
-                sum += Interlocked.Read(ref _counts[i]);
+                sum += Atomic.Read(ref _counts[i]);
             }
 
             return sum;

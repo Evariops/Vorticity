@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 using Vorticity.Writing;
 
 namespace Vorticity.Aggregating;
@@ -47,10 +48,10 @@ internal sealed partial class GroupCore
     internal int SpilledParts => Volatile.Read(ref _spilledParts);
 
     /// <summary>The bytes it wrote there.</summary>
-    internal long SpilledBytes => Interlocked.Read(ref _spilledBytes);
+    internal long SpilledBytes => Atomic.Read(ref _spilledBytes);
 
     /// <summary>The runs it wrote there.</summary>
-    internal long SpilledRuns => Interlocked.Read(ref _spilledRuns);
+    internal long SpilledRuns => Atomic.Read(ref _spilledRuns);
 
     /// <summary>The reads of its scratch so far.</summary>
     internal long SpillReads => _spill?.Reads ?? 0;
@@ -412,7 +413,7 @@ internal sealed partial class GroupCore
         }
 
         (part.Runs ??= []).Add(new PartRun(start, entries, emitted));
-        Interlocked.Increment(ref _spilledRuns);
+        Atomic.Increment(ref _spilledRuns);
         if (part.Runs.Count == 1)
         {
             Interlocked.Increment(ref _spilledParts);
@@ -431,7 +432,7 @@ internal sealed partial class GroupCore
         _scratch ??= _spill.NewFile();
         int bytes = entries * Shape.Words * sizeof(ulong);
         long at = await _scratch.AppendAsync(Page().AsMemory(0, bytes), cancellationToken).ConfigureAwait(false);
-        Interlocked.Add(ref _spilledBytes, bytes);
+        Atomic.Add(ref _spilledBytes, bytes);
         return at;
     }
 

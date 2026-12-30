@@ -102,22 +102,22 @@ internal sealed class LaneBudget
     }
 
     /// <summary>The lanes taken while <see cref="TimesHolds"/>, by a take, a wait or a hand-over.</summary>
-    internal long Taken => Interlocked.Read(ref _counts.Taken);
+    internal long Taken => Atomic.Read(ref _counts.Taken);
 
     /// <summary>The loops of the crews woken since the budget was made: each a trip through the pool.</summary>
-    internal long HelpersWoken => Interlocked.Read(ref _counts.Woken);
+    internal long HelpersWoken => Atomic.Read(ref _counts.Woken);
 
     /// <summary>The claims the crews' loops ran, a claim of a piece counted as one.</summary>
-    internal long EntriesRun => Interlocked.Read(ref _counts.EntriesRun);
+    internal long EntriesRun => Atomic.Read(ref _counts.EntriesRun);
 
     /// <summary>The loops that gave their lane to work waiting for one, at a claim's end.</summary>
-    internal long Yields => Interlocked.Read(ref _counts.Yields);
+    internal long Yields => Atomic.Read(ref _counts.Yields);
 
     /// <summary>
     /// The time the lanes were held while <see cref="TimesHolds"/>, every lane's added up, in <see cref="Stopwatch"/> ticks:
     /// the degree the session used.
     /// </summary>
-    internal long HeldTicks => Interlocked.Read(ref _counts.HeldTicks);
+    internal long HeldTicks => Atomic.Read(ref _counts.HeldTicks);
 
     /// <summary>The lanes held now.</summary>
     internal int Held => Volatile.Read(ref _taken.Held);
@@ -206,7 +206,7 @@ internal sealed class LaneBudget
     {
         if (entered != 0)
         {
-            Interlocked.Add(ref _counts.HeldTicks, Stopwatch.GetTimestamp() - entered);
+            Atomic.Add(ref _counts.HeldTicks, Stopwatch.GetTimestamp() - entered);
         }
 
         // Handed over held to the work that waits first, if one does, unless a flow back from a wait took one past the count
@@ -318,13 +318,13 @@ internal sealed class LaneBudget
     }
 
     /// <summary>A loop of a crew woken, for <see cref="HelpersWoken"/>.</summary>
-    internal void NoteWoken() => Interlocked.Increment(ref _counts.Woken);
+    internal void NoteWoken() => Atomic.Increment(ref _counts.Woken);
 
     /// <summary>A claim a crew's loop ran, for <see cref="EntriesRun"/>.</summary>
-    internal void NoteEntryRun() => Interlocked.Increment(ref _counts.EntriesRun);
+    internal void NoteEntryRun() => Atomic.Increment(ref _counts.EntriesRun);
 
     /// <summary>A loop gave its lane to a waiter at a claim's end, for <see cref="Yields"/>.</summary>
-    internal void NoteYield() => Interlocked.Increment(ref _counts.Yields);
+    internal void NoteYield() => Atomic.Increment(ref _counts.Yields);
 
     /// <summary>Starts <see cref="PeakHeld"/> again from the lanes held now, for a measure of one work: a bench's job.</summary>
     internal void ResetPeak() => Volatile.Write(ref _read.Peak, Held);
@@ -463,7 +463,7 @@ internal sealed class LaneBudget
             return 0;
         }
 
-        Interlocked.Increment(ref _counts.Taken);
+        Atomic.Increment(ref _counts.Taken);
         return Stopwatch.GetTimestamp();
     }
 

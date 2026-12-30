@@ -137,3 +137,7 @@ dotnet_diagnostic.CA1835.severity = error
 [src/Vorticity/{Compute/CanonicalFilter,Layouts/CanonicalSlice,Writing/ArrayBlobWriter,Arrays/Decoders/Canonical/CanonicalRewrap,Arrays/Decoders/Canonical/CanonicalConcat}.cs]
 
 dotnet_diagnostic.IDE0072.severity = error
+
+# The one file that calls the locked instructions on 64 bits BannedSymbols.txt refuses to the rest of the library.
+[src/Vorticity/Execution/Atomic.cs]
+dotnet_diagnostic.RS0030.severity = none

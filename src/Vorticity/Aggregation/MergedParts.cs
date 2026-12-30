@@ -4,6 +4,7 @@ using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 
 namespace Vorticity.Aggregating;
 
@@ -640,7 +641,7 @@ internal sealed class MergedParts : ResultParts
 
         // The groups the reader counts as it takes each part (GroupBatches); the last part merged reads
         // every part's, each added before its part counted as merged.
-        Interlocked.Add(ref _groups, count);
+        Atomic.Add(ref _groups, count);
         if (Interlocked.Increment(ref _merged) == _merge.Parts)
         {
             if (_plan.LastRun is { } run)
@@ -649,7 +650,7 @@ internal sealed class MergedParts : ResultParts
             }
 
             LetLanesGo();
-            _plan.Held(Interlocked.Read(ref _groups));
+            _plan.Held(Atomic.Read(ref _groups));
         }
 
         Built built = new Built(reserved, measured);
@@ -694,7 +695,7 @@ internal sealed class MergedParts : ResultParts
     /// <summary>What a part's table, or its batches, held of the query's memory given back, once: its batches delivered or let go.</summary>
     private void GiveBack(Built? built)
     {
-        if (built is null || Interlocked.Exchange(ref built.Reserved, 0) is not (> 0 and long reserved))
+        if (built is null || Atomic.Exchange(ref built.Reserved, 0) is not (> 0 and long reserved))
         {
             return;
         }

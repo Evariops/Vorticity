@@ -837,7 +837,7 @@ internal sealed class CrewPiece : CrewWork
 
     internal override bool Run(long ticket)
     {
-        if (_open && ticket == Volatile.Read(ref _generation))
+        if (_open && ticket == Atomic.Read(ref _generation))
         {
             Work();
         }

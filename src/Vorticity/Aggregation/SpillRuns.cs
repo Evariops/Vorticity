@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 using Vorticity.Writing;
 
 namespace Vorticity.Aggregating;
@@ -60,10 +61,10 @@ internal static class SpillSpace
     /// <summary>As <see cref="TryClaim(string, long)"/>, the directory's free space read already, or null when the system does not tell.</summary>
     internal static bool TryClaim(long? free, long bytes)
     {
-        long spilled = Interlocked.Add(ref s_spilled, bytes);
+        long spilled = Atomic.Add(ref s_spilled, bytes);
         if (free is long left && left - bytes < (left + spilled) / 10)
         {
-            Interlocked.Add(ref s_spilled, -bytes);
+            Atomic.Add(ref s_spilled, -bytes);
             return false;
         }
 
@@ -71,7 +72,7 @@ internal static class SpillSpace
     }
 
     /// <summary>Gives back <paramref name="bytes"/> a spill counted: its file is gone.</summary>
-    internal static void Release(long bytes) => Interlocked.Add(ref s_spilled, -bytes);
+    internal static void Release(long bytes) => Atomic.Add(ref s_spilled, -bytes);
 }
 
 /// <summary>
@@ -166,13 +167,13 @@ internal sealed class SpillScope : IDisposable
     internal int Runs => Volatile.Read(ref _runs);
 
     /// <summary>The bytes the runs took in the scratch.</summary>
-    internal long WrittenBytes => Interlocked.Read(ref _written);
+    internal long WrittenBytes => Atomic.Read(ref _written);
 
     /// <summary>The bytes read back from them.</summary>
-    internal long ReadBytes => Interlocked.Read(ref _read);
+    internal long ReadBytes => Atomic.Read(ref _read);
 
     /// <summary>The reads that took.</summary>
-    internal long Reads => Interlocked.Read(ref _reads);
+    internal long Reads => Atomic.Read(ref _reads);
 
     /// <summary>
     /// What the query held of its budget when its first run was written, a share of the ceiling; -1 before.
@@ -211,7 +212,7 @@ internal sealed class SpillScope : IDisposable
     /// <summary>A run of <paramref name="bytes"/> written: the first notes what the query held then.</summary>
     internal void Ran(long bytes)
     {
-        Interlocked.Add(ref _written, bytes);
+        Atomic.Add(ref _written, bytes);
         if (Interlocked.Increment(ref _runs) == 1)
         {
             _firstHeld = Memory.Held;
@@ -221,8 +222,8 @@ internal sealed class SpillScope : IDisposable
     /// <summary><paramref name="bytes"/> read back.</summary>
     internal void Read(long bytes)
     {
-        Interlocked.Add(ref _read, bytes);
-        Interlocked.Increment(ref _reads);
+        Atomic.Add(ref _read, bytes);
+        Atomic.Increment(ref _reads);
     }
 
     /// <summary>The most passes a part read back took (<see cref="RunMerge.MostPasses"/>); 1 when every part fit at once.</summary>
