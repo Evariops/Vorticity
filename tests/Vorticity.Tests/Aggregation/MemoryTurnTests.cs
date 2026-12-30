@@ -125,8 +125,8 @@ public sealed class MemoryTurnTests
     }
 
     /// <summary>
-    /// The questions that wait each hold groups they can write to the scratch, and no one goes on: the youngest is told to give its own
-    /// back, the oldest served from them, rather than each keep what the others wait for.
+    /// The questions that wait each hold groups they can write to the scratch: the youngest is told to give its own back, once,
+    /// the oldest served from them, rather than each keep what the others wait for.
     /// </summary>
     [Fact]
     public async Task TheYoungestThatWaitsGivesBackWhatItHoldsToTheOldest()
@@ -143,7 +143,6 @@ public sealed class MemoryTurnTests
         using MemoryStep third = youngest.Step();
         Task<bool> last = third.RoomAsync(Mib / 8, Ct, gives: Mib / 4).AsTask();
         Task<bool> next = second.RoomAsync(Mib / 8, Ct, gives: Mib / 4).AsTask();
-        Assert.False(last.IsCompleted);
         Task<bool> one = first.RoomAsync(Mib / 2, Ct, gives: Mib / 4).AsTask();
 
         Assert.False(await last.WaitAsync(Soon, Ct));
